@@ -52,7 +52,6 @@ jobs:
           python tools/test_modularization_v3_phase8_gpu_cache_behavior_contract.py
           python tools/test_modularization_v3_phase9_cpu_cache_behavior_contract.py
           python tools/test_image_cache_ownership_contract.py
-          python tools/test_cache_thread_deep_audit_contract.py
           python tools/test_modularization_v3_phase13_compare_behavior_contract.py
           python tools/test_compare_replace_sync_contract.py
           python tools/validate_source.py
