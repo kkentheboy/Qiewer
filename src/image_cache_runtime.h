@@ -763,6 +763,7 @@ public:
     std::atomic<std::size_t>& MaximumCacheBytes() noexcept { return maximumCacheBytes_; }
     const std::atomic<std::size_t>& MaximumCacheBytes() const noexcept { return maximumCacheBytes_; }
     std::atomic<bool>& SequenceBudgetMode() noexcept { return sequenceBudgetMode_; }
+    const std::atomic<bool>& SequenceBudgetMode() const noexcept { return sequenceBudgetMode_; }
 
 
 private:

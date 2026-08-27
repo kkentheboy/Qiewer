@@ -20804,7 +20804,7 @@ private:
         }
         entry.sequence = true;
         imageCache_.StoreGpuFrame(path, entry, [](ID2D1Bitmap* bitmap) { SafeRelease(bitmap); });
-        if (addsReadyFrame) ++sequenceSession_.GpuReadyCount();
+        if (addsReadyFrame) sequenceSession_.IncrementGpuReadyCount();
         TrimGpuFrameCache();
         if (!imageCache_.HasGpuFrame(path)) return false;
         ReleaseSequenceCpuCopyIfGpuResident(path);
@@ -25029,6 +25029,7 @@ private:
     void EnsureSequenceSecondMarkerCache() {
         const bool embedded = SequenceUsesEmbeddedAnimation();
         const size_t frameCount = sequenceSession_.Frames().size();
+        const DecodedImage* source = embedded ? sequenceSession_.AnimatedSource().get() : nullptr;
         if (sequenceSession_.SecondMarkerCacheMatches(source, frameCount, embedded)) {
             return;
         }
@@ -34362,6 +34363,8 @@ private:
     void InitializeEditorMaskTool() {
         if (!editWorkspaceRuntime_.Active() || !editWorkspaceRuntime_.OriginalPreview()) return;
         EnsureChromaControls();
+        fasticc::EditSessionState baselineState = editWorkspaceRuntime_.Session().State();
+        fasticc::EditSessionState workingState = baselineState;
         baselineState.mask = {};
         baselineState.crop = {};
         baselineState.annotation = {};
@@ -40781,7 +40784,7 @@ private:
     }
 
     bool RestoreDirectCompareRecallIfEligible(const std::wstring& originalPath) {
-        const CompareDirectRecallSnapshot recall = compareSession_.SnapshotDirectRecall();
+        const fasticc::CompareDirectRecallSnapshot recall = compareSession_.SnapshotDirectRecall();
         if (!recall.valid || originalPath.empty()) return false;
         const FileIdentityRecord currentOriginalIdentity = displayedSourceIdentity_.valid &&
             SamePath(displayedSourceIdentityPath_, originalPath)

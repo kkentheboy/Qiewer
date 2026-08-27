@@ -189,6 +189,7 @@ public:
 
     // ---- UI-oriented state kept exposed for this phase. ----
     bool& PageSelectionActive() noexcept { return pageSelectionActive_; }
+    bool PageSelectionActive() const noexcept { return pageSelectionActive_; }
     bool& ThumbnailBatchBusy() noexcept { return thumbnailBatchBusy_; }
     bool& PhotoshopBusy() noexcept { return photoshopBusy_; }
     bool& SearchPanelActive() noexcept { return searchPanelActive_; }
@@ -207,11 +208,16 @@ public:
     const std::vector<bool>& PageSelection() const noexcept { return pageSelection_; }
     std::optional<std::uint32_t>& SelectionAnchor() noexcept { return selectionAnchor_; }
     int& GalleryScrollRow() noexcept { return galleryScrollRow_; }
+    int GalleryScrollRow() const noexcept { return galleryScrollRow_; }
     int& WheelRemainder() noexcept { return wheelRemainder_; }
     std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>>& ThumbnailImages() noexcept { return thumbnailImages_; }
+    const std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>>& ThumbnailImages() const noexcept { return thumbnailImages_; }
     std::unordered_map<std::uint32_t,ID2D1Bitmap*>& ThumbnailBitmaps() noexcept { return thumbnailBitmaps_; }
+    const std::unordered_map<std::uint32_t,ID2D1Bitmap*>& ThumbnailBitmaps() const noexcept { return thumbnailBitmaps_; }
     std::deque<std::uint32_t>& ThumbnailGpuPromotionQueue() noexcept { return thumbnailGpuPromotionQueue_; }
+    const std::deque<std::uint32_t>& ThumbnailGpuPromotionQueue() const noexcept { return thumbnailGpuPromotionQueue_; }
     bool& GalleryPrefetchPending() noexcept { return galleryPrefetchPending_; }
+    bool GalleryPrefetchPending() const noexcept { return galleryPrefetchPending_; }
     std::shared_ptr<std::atomic<bool>>& GalleryCancel() noexcept { return galleryCancel_; }
     std::shared_ptr<std::atomic<bool>>& PhotoshopCancel() noexcept { return photoshopCancel_; }
     std::shared_ptr<std::atomic<bool>>& ExportCancel() noexcept { return exportCancel_; }

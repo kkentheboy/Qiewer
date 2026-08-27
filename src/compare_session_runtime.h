@@ -381,6 +381,7 @@ public:
     }
 
     std::array<ID2D1Bitmap*,4>& PaneBitmap() noexcept { return paneBitmap_; }
+    const std::array<ID2D1Bitmap*,4>& PaneBitmap() const noexcept { return paneBitmap_; }
     const std::array<std::shared_ptr<DecodedImage>,4>& InteractiveProxyImage() const noexcept { return interactiveProxyImage_; }
     void ClearInteractiveProxyImage(std::size_t index) noexcept { if(index<kPaneCount) interactiveProxyImage_[index].reset(); }
     void SetInteractiveProxyImage(std::size_t index,std::shared_ptr<DecodedImage> image) noexcept {

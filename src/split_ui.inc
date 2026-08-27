@@ -654,7 +654,7 @@
         bool forceLong = false, bool forceWide = false, bool redetect = false) {
         if (!IsSplitMode()) return;
         const std::uint64_t generation = ++splitGeneration_;
-        const std::uint64_t loadGeneration = loadGeneration_.load();
+        const std::uint64_t loadGeneration = imageLoad_.CurrentGeneration();
         const std::wstring path = CurrentSourcePath();
         const std::shared_ptr<DecodedImage> current = splitSourceImage_
             ? splitSourceImage_ : currentImage_;
@@ -677,7 +677,7 @@
                 result->redetect = redetect;
                 const auto cancelled = [this, generation, loadGeneration]() {
                     return shuttingDown_.load() || generation != splitGeneration_.load() ||
-                        loadGeneration != loadGeneration_.load();
+                        loadGeneration != imageLoad_.CurrentGeneration();
                 };
                 std::shared_ptr<DecodedImage> source = current;
                 HRESULT com = S_FALSE;
@@ -757,7 +757,7 @@
     void HandleSplitReady(SplitAsyncResult* rawResult) {
         std::unique_ptr<SplitAsyncResult> result(rawResult);
         if (!result || !IsSplitMode() || result->generation != splitGeneration_.load() ||
-            result->loadGeneration != loadGeneration_.load() || !SamePath(result->path, CurrentSourcePath())) return;
+            result->loadGeneration != imageLoad_.CurrentGeneration() || !SamePath(result->path, CurrentSourcePath())) return;
         splitPreparing_ = false;
         loadStatusOverlayText_.clear();
         if (FAILED(result->result) || !result->image) {

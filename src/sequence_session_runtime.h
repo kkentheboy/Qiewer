@@ -306,6 +306,7 @@ public:
         gpuReadyCount_ = readyCount;
         allFramesResident_ = allResident;
     }
+    void IncrementGpuReadyCount() noexcept { ++gpuReadyCount_; }
     void RemoveGpuReadyFrames(std::size_t removedCount) noexcept {
         gpuReadyCount_ = removedCount >= gpuReadyCount_ ? 0u : gpuReadyCount_ - removedCount;
         allFramesResident_ = false;
