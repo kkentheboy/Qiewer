@@ -1,6 +1,0 @@
-LIBRARY QiewerThumbnail
-EXPORTS
-    DllCanUnloadNow
-    DllGetClassObject
-    DllRegisterServer
-    DllUnregisterServer
