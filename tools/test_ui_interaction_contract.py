@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+ocr_h = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
+ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
+compression = (ROOT / 'src/custom_compression_ui.cpp').read_text(encoding='utf-8')
+edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
+settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
+compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
+
+failures = []
+def require(condition, message):
+    if not condition:
+        failures.append(message)
+
+def block(text, start_token, end_token):
+    start = text.find(start_token)
+    if start < 0:
+        return ''
+    end = text.find(end_token, start + len(start_token))
+    return text[start:] if end < 0 else text[start:end]
+
+# Hotkey routing / input focus / press-hold original.
+require('bool IsTextEntryFocused() const noexcept' in main,
+        'text-entry focus guard is missing')
+require('bool BlockGlobalShortcutInNestedMode' in main,
+        'nested-mode global shortcut guard is missing')
+require('case WM_KEYUP:' in main and 'HandleKeyUp(wParam);' in main,
+        'WM_KEYUP routing is missing')
+require('BeginHoldOriginalPreview()' in main and 'holdOriginalView_' in main,
+        'press-hold original preview is missing')
+require('autoOptimizeBitmap_ && !holdOriginalView_' in main,
+        'optimized overlay is not suppressed while holding original')
+ctrl_o_region = block(main, "if (BlockGlobalShortcutInNestedMode(key, control)) return;", "if (IsChromaMode())")
+require('SetSequencePreviewEnabled(false)' not in ctrl_o_region,
+        'Ctrl+O still silently exits sequence mode')
+require('CanReplaceCurrentSource(&replaceReason)' in block(main, 'void OpenPath(', 'void QueueFolderScan('),
+        'OpenPath does not route through the source-replacement guard')
+require('SequenceActive() || IsSequenceWorkspace()' in block(main, 'bool CanReplaceCurrentSource(', 'bool PrepareActiveWorkspaceForWindowClose('),
+        'sequence mode is missing from source-replacement protection')
+handle_key = block(main, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+sequence_keys = block(handle_key, 'if (SequenceActive()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
+for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()', 'SetSequencePreviewEnabled(false)'):
+    require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
+require("R/Delete/Open/Save/Undo" in sequence_keys,
+        'sequence keyboard guard does not document swallowed browse/edit keys')
+compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', 'if (key == VK_SPACE && BeginHoldOriginalPreview())')
+require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
+        'compare keyboard routing is not self-contained')
+require('PrepareActiveWorkspaceForWindowClose()' in main and
+        'if (!PrepareActiveWorkspaceForWindowClose()) return 0;' in main,
+        'window close does not protect active modal workspaces')
+require('workspaceMode_ != WorkspaceMode::Normal || SequenceActive()' in block(main, 'void ReloadCurrentFromDisk(', 'void ReloadBitmapsAfterDeviceLoss('),
+        'reload can still cut through an active special mode')
+
+# Crop: visible actions, ratios, fixed-aspect implementation, thirds grid.
+for token in ('kButtonCropAspectFree', 'kButtonCropAspectSquare', 'kButtonCropAspectFourThree',
+              'kButtonCropAspectThreeTwo', 'kButtonCropAspectSixteenNine', 'kButtonCropAspectThreeFour',
+              'kButtonCropAspectTwoThree', 'kButtonCropAspectNineSixteen'):
+    require(token in main, f'crop aspect control missing: {token}')
+for bad in ('kButtonCropAspectFreeAspectSquareAspectFourThree',
+            'kButtonCropAspectThreeTwoAspectSixteenNine',
+            'kButtonCropAspectThreeFourAspectTwoThreeAspectNineSixteen'):
+    require(bad not in main, f'composite crop aspect identifier returned: {bad}')
+require('SetCropAspectPreset(CropAspectPreset preset)' in main,
+        'crop aspect preset handler is missing')
+require('const double activeAspect = ActiveCropAspect();' in main,
+        'crop dragging does not use the active preset aspect')
+require('for (int third = 1; third <= 2; ++third)' in main,
+        'crop thirds grid is missing')
+require('L"确认裁剪缩放"' in main and 'L"取消"' in main and 'kEditCropScale' in main,
+        'crop-scale visible confirm/cancel/factor controls are missing')
+
+# Compare: one unified session. Original keeps its label but is replaceable too.
+require('case CompareRole::Original: return L"原图";' in main,
+        'compare original role label is missing')
+require('CompareSessionKind' not in main and 'compareSessionKind_' not in main and
+        'role += L" · 锁定";' not in main,
+        'legacy AutoMerged compare lock/session state returned')
+require('DrawThumbnailCardLabel(cell, L"添加文件"' in main and 'DrawCompareEmptyPicker' in main,
+        'empty compare-pane thumbnail/add affordance is missing')
+require('ComparePaneIsEmptyReplaceable(pane)' in main and 'HitCompareEmptyPicker' in main and
+        'OpenDialog(pane);' in main and 'StartCompareLoad(files_[fileIndex], pane, CompareLoadReason::Thumbnail);' in main,
+        'replaceable empty compare roles are not clickable through add/folder thumbnails')
+require('void OpenDialog(int compareTargetPane = -1)' in main,
+        'OpenDialog cannot target a comparison pane')
+
+# Chroma: stable row + parameter disclosure instead of dumping every parameter.
+require('constexpr UINT kButtonChromaParameters = 1049;' in main,
+        'chroma parameters toggle is missing')
+require('bool chromaParametersVisible_' in main,
+        'chroma parameters visibility state is missing')
+require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 'L"区域"' in main,
+        'chroma scope/operation terminology is missing')
+require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
+        'chroma controls are not split into stable primary/parameter layers')
+
+# Sequence: keep the normal left utility order, then the player controls.
+sequence_layout = block(main, 'if (sequenceActive) {', 'if (redact) {')
+for token in ('place(settingsButton_', 'place(sequenceButton_', 'place(openButton_',
+              'place(buttons_[0]', 'place(sequencePlayButton_', 'place(buttons_[1]'):
+    require(token in sequence_layout, f'sequence control missing: {token}')
+order = [sequence_layout.find(token) for token in (
+    'place(settingsButton_', 'place(sequenceButton_', 'place(openButton_',
+    'place(buttons_[0]', 'place(sequencePlayButton_', 'place(buttons_[1]')]
+require(order == sorted(order), 'sequence toolbar order is not Settings / Sequence / Open / Previous / Play / Next')
+require('(normalWorkspace || sequenceActive)' in main, 'Open is not enabled while sequence mode is active')
+require('id == kButtonOpen' in block(main, 'bool IsCommandAllowedDuringSequenceBuffering', 'void UpdateToolbarState()'),
+        'Open is blocked while sequence buffering is active')
+
+delete_hotkey = block(main, 'case VK_DELETE:', 'case VK_F11:')
+require('!compression_.busy && !autoOptimizeBusy_' in delete_hotkey and
+        'pendingRecipeSaves_.load() == 0u' in delete_hotkey and
+        'activeFileCommitCount_.load(std::memory_order_acquire) == 0u' in delete_hotkey,
+        'destructive Delete hotkey is not protected from async source owners')
+
+# Visual-state semantics: no retired Selection destructive toolbar action remains.
+require('const bool dangerAction = false;' in main,
+        'retired selection destructive toolbar state returned')
+require('Cancel/Exit stays neutral on the original light toolbar theme.' in main,
+        'cancel/exit neutral-color contract is missing')
+require('RGB(66, 119, 164)' not in main and 'D2D1::ColorF(0.0f, 0.47f, 0.84f)' not in main and 'COLOR_HIGHLIGHT' not in main,
+        'legacy/system blue active accent remains in the main UI')
+
+# Auto-optimize: numeric visibility.
+require('autoOptimizeStrength_, autoOptimizeLuminanceStrength_, autoOptimizeColorStrength_' in main,
+        'auto-optimize numeric slider values are not rendered')
+require('StrengthThumbX(int index)' in main and 'L"效果强度"' in main and
+        '按住 Space 查看原图' in main,
+        'auto-optimize panel is not the horizontal side-panel interaction')
+
+# Thumbnail navigation clarity: 4.5.97+ uses the in-canvas F browser, not the retired bottom strip.
+require('ToggleViewportThumbnailBrowserAtCursor' in main and 'DrawNormalThumbnailBrowser' in main and
+        'HandleNormalThumbnailBrowserWheel' in main and 'HandleNormalThumbnailBrowserClick' in main,
+        'normal viewport thumbnail browser routing is incomplete')
+require('ToggleCompareThumbnailBrowser' in main and 'ComparePaneAtPoint(point.x, point.y)' in main,
+        'compare viewport thumbnail browser cannot target the pane under the cursor')
+for dead in ('BeginThumbnailStripPan', 'UpdateThumbnailStripPan', 'EndThumbnailStripPan',
+             'thumbnailStripPanning_', 'thumbnailDragging_', 'thumbnailStripVisible_'):
+    require(dead not in main, f'retired thumbnail-strip state remains: {dead}')
+
+# OCR: explicit copy-all and single-column reading-order protection.
+require('RECT copyButtonRect_' in ocr_h and 'bool CopyAllToClipboard();' in ocr_h,
+        'OCR copy-all control state is missing')
+require('L"复制全部"' in ocr and 'CopyAllToClipboard()' in ocr,
+        'OCR copy-all action is missing')
+require('const bool canUseTwoColumns = false' in ocr,
+        'OCR still auto-splits long plain text into two columns')
+
+# OCR result remains a bounded reading card inside the right-hand split pane.
+require('RECT cardRect_' in ocr_h and 'overlay->resultTitle_.c_str()' in ocr and
+        'const int cardLeft = (width - cardWidth) / 2;' in ocr and
+        'const int cardTop = (height - cardHeight) / 2;' in ocr and
+        'const int maximumCardWidth = availableWidth;' in ocr,
+        'OCR result is not laid out as the right-hand reading pane')
+require('availableWidth' in ocr and 'availableHeight' in ocr,
+        'OCR card lacks small-window bounds protection')
+
+# Navigation and shared toolbar commands have direct mode guards, not just hidden buttons.
+for function_name, end_marker in ((
+        'void Navigate(int direction)', 'void NavigateTo(size_t index)'),
+        ('void NavigateTo(size_t index)', 'void LoadCurrent')):
+    segment = block(main, function_name, end_marker)
+    require('workspaceMode_ != WorkspaceMode::Normal && workspaceMode_ != WorkspaceMode::Sequence' in segment,
+            f'navigation direct-call mode guard is missing: {function_name}')
+require('if (workspaceMode_ == WorkspaceMode::Compare) ExitWorkspaceMode();' in main,
+        'compare-exit command can still exit an unrelated workspace')
+require('workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence' in
+        block(main, 'case kButtonSettings:', 'case kContextEdit:'),
+        'settings command can still open through an unrelated modal workspace')
+
+require('notification == BN_CLICKED && IsSequenceWorkspace()' in
+        block(main, 'case kButtonSequenceLoop:', 'case kButtonSettings:'),
+        'sequence-only loop command can still mutate settings outside sequence workspace')
+
+# Direct entry points reject cross-mode activation even if a stray command reaches them.
+
+for function_name, end_marker in ((
+        'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)'),
+        ('void FlipCurrent(bool horizontal)', 'void DisarmFlipToggle()'),
+        ('void ToggleAutoOptimize()', 'void HandleAutoOptimizeReady')):
+    segment = block(main, function_name, end_marker)
+    require('workspaceMode_ != WorkspaceMode::Normal' in segment,
+            f'direct edit entry lacks normal-workspace guard: {function_name}')
+require('if (enabled && (workspaceMode_ != WorkspaceMode::Normal || clipboardPasteBusy_)) return;' in main,
+        'sequence direct-entry guard is missing')
+require('bool EnterCustomCompressionCrop' in main and
+        'if (workspaceMode_ != WorkspaceMode::Normal) return false;' in
+        block(main, 'bool EnterCustomCompressionCrop', 'void ClearPendingCustomCompressionRequest'),
+        'custom compression crop direct-entry guard is missing')
+require('QueuePendingCustomCompression(spec, sourcePath, sourceIdentity);' in main and
+        'TryResumePendingCustomCompression();' in main,
+        'custom compression reload-resume guard is missing')
+viewport_browser = block(main, 'void ToggleViewportThumbnailBrowserAtCursor', 'bool ComparePaneIsEmptyReplaceable')
+require('workspaceMode_ == WorkspaceMode::Normal' in viewport_browser and
+        'workspaceMode_ == WorkspaceMode::Compare' in viewport_browser and
+        'advancedPreviewHost_.AdvancedActive()' in viewport_browser and 'SequenceActive()' in viewport_browser,
+        'viewport thumbnail browser direct-entry guards are incomplete')
+left_down = block(main, 'void HandleLeftButtonDown(int x, int y)', 'void HandleLeftButtonUp')
+require('ComparePaneExplicitThumbnailBrowser(browserPane)' in left_down and
+        'StartCompareLoad(files_[fileIndex], browserPane, CompareLoadReason::Thumbnail)' in left_down,
+        'compare viewport thumbnail click does not fill the pane under the pointer')
+
+# Geometry/visual regressions found after the first UI refactor.
+require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterCropMode()') and
+        'centerX' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterCropMode()'),
+        'crop aspect switching still resets composition instead of preserving center/area')
+require('DragQueryPoint(drop, &dropPoint)' in main and
+        'ComparePaneAtPoint(point.x, point.y)' in main and
+        'HandleDroppedImagePath(selected, dropPoint, hasClientDropPoint, count)' in main,
+        'Explorer compare drop does not honor the actual pane under the pointer')
+require('bool CanReplaceCompareRole(CompareRole role) const noexcept' in main and
+        'if (role == CompareRole::Original)' in main and
+        'SyncComparisonRolesForReplacementOriginal' in main and
+        'ConfirmManualOriginalReplacement()' not in main and
+        '自动合并对比中的原图不可替换' not in main,
+        'unified compare Original replacement policy is missing')
+grid_layout = block(main, 'CompareEmptyPickerLayout BuildThumbnailGridLayout',
+                    'bool ViewportThumbnailBrowserActive() const noexcept')
+normal_browser_layout = block(main, 'CompareEmptyPickerLayout BuildNormalThumbnailBrowserLayout',
+                              'std::vector<std::size_t> NormalThumbnailBrowserCandidateIndices')
+require('layout.visibleRows' in grid_layout and 'layout.visibleCapacity' in grid_layout and
+        'scrollRow = std::clamp' in grid_layout and 'BuildThumbnailGridLayout(' in normal_browser_layout and
+        'normalThumbnailBrowserState_.scrollRow' in normal_browser_layout,
+        'viewport thumbnail browser adaptive shared grid/scroll layout is incomplete')
+require(('std::vector<std::vector<ToolbarMeasuredRect>> rows;' in main and 'maximumRowSpan' in main) or
+        ('void UpdateToolbarMinimumWidth()' in main and 'toolbarMinimumWindowWidth_ = 0;' in main),
+        'expanded multi-row toolbar sizing contract is missing')
+minmax = block(main, 'case WM_GETMINMAXINFO:', 'case WM_DPICHANGED:')
+require('kMinimumWindowWidthDip = 640' in main and 'kMinimumWindowHeightDip = 480' in main and
+        'Ui(kMinimumWindowWidthDip)' in minmax and 'Ui(kMinimumWindowHeightDip)' in minmax,
+        '640x480 DIP minimum window protection is missing')
+require('void DrawSharedPanelChrome(' in main and
+        'DrawSharedPanelChrome(panel, fasticc::UiPanelChromeVariant::Toolbar);' in main and
+        'panelControlBrush_ = CreateSolidBrush(RGB(246, 246, 246))' in main,
+        'main toolbar did not preserve the shared Qiewer light panel theme')
+for token in ('kToolbarAutoHideDurationMs = 400', 'kToolbarAutoShowDurationMs = 200',
+              'settings_.toolbarAutoHideSeconds', 'kToolbarAutoHideIdleTimerId = 116',
+              'ScheduleToolbarAutoHideAfterIdle', 'HandleToolbarAutoHideIdleTimer',
+              'ToolbarPanelBaseRect()', 'ToolbarRevealZoneContainsPoint',
+              'SetToolbarAutoHideTarget(true, true)', 'AdvanceToolbarAutoHideAnimation()',
+              'toolbarAutoHideAnimating_ || rightLoopSelectionVeilFading_',
+              'uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)', 'UiAnimationTickMs()'):
+    require(token in main, f'idle-aware screenshot-safe shared-motion toolbar missing: {token}')
+reveal_zone = block(main, 'bool ToolbarRevealZoneContainsPoint',
+                    'void CancelToolbarAutoHideIdleTimer')
+require('clientHeight * 0.32f' in reveal_zone and 'UiF(220.0f)' in reveal_zone and
+        'UiF(420.0f)' in reveal_zone and '* 0.60f' in reveal_zone and
+        'const float revealWidth = baseWidth * 1.10f;' in reveal_zone and
+        'horizontalPadding' not in reveal_zone,
+        'toolbar reveal zone does not match the reduced-height / 110%-width contract')
+require('toolbarRevealWaitsForMovement_' in main and 'genuinelyMoved' in
+        block(main, 'void UpdateToolbarAutoHideFromCursor()',
+              'void CaptureToolbarControlsForAnimation()'),
+        'idle-hidden toolbar can reappear without genuine pointer movement')
+require('justLeftRevealZone' in main and
+        'ScheduleToolbarAutoHideAfterIdle(justLeftRevealZone)' in main,
+        'motion outside the reveal zone can still postpone hiding indefinitely')
+require('0.985f * opacity' not in block(main, 'void DrawToolbarBackground()',
+                                       'void DrawStrengthPopupBackground()'),
+        'toolbar panel still alpha-fades independently from native child buttons')
+toolbar_animation = block(main, 'void MoveToolbarControlsForAnimation(float previousProgress)',
+                          'bool ToolbarPanelContainsPoint(')
+require('BeginDeferWindowPos' in toolbar_animation and 'DeferWindowPos' in toolbar_animation and
+        'MoveToolbarControlsForAnimation(previousProgress);' in toolbar_animation and
+        'toolbarAutoHideTarget_ >= 0.5f ? SWP_NOREDRAW : 0u' in toolbar_animation and
+        'offsetFromStart' in toolbar_animation,
+        'toolbar animation still lacks batched native-control movement')
+require('if (toolbarAutoHideAnimating_) AdvanceToolbarAutoHideAnimation();' in main and
+        'uiFeedbackTicker_.Acknowledge' in main and
+        'SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr)' in main,
+        'toolbar animation is not routed through the shared high-resolution UI ticker with fallback')
+advance_animation = block(main, 'void AdvanceToolbarAutoHideAnimation()',
+                          'bool ToolbarPanelContainsPoint(')
+require('RedrawWindow(control.hwnd' in advance_animation and
+        'RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW' in advance_animation,
+        'toolbar show completion does not force a clean native-control repaint')
+require(advance_animation.find('MoveToolbarControlsForAnimation(previousProgress);') >= 0 and
+        advance_animation.find('LayoutToolbarButtons();') > advance_animation.find('if (t >= 1.0f)'),
+        'toolbar animation still performs a full layout on every frame')
+cursor_autohide = block(main, 'bool ToolbarCursorAutoHideEligible() const noexcept',
+                        'bool ToolbarInteractionOwnsFocusOrCapture() const')
+require('const WorkspaceSurface surface = ActiveWorkspaceSurface();' in cursor_autohide and
+        'surface == WorkspaceSurface::Image' in cursor_autohide and
+        'surface == WorkspaceSurface::Compare' in cursor_autohide and
+        'surface == WorkspaceSurface::PdfReading' in cursor_autohide and
+        'WorkspaceSurface::AdvancedPreview' not in cursor_autohide and
+        'WorkspaceSurface::PdfPageSelection' not in cursor_autohide and
+        'WorkspaceSurface::Edit' not in cursor_autohide and
+        'IsCompareVisualMode()' not in cursor_autohide,
+        'cursor auto-hide eligibility must be limited to passive workspace surfaces')
+activate_handler = block(main, 'case WM_ACTIVATE:', 'case WM_COMMAND:')
+require('GetWindowThreadProcessId(activatedWindow, &activatedProcessId)' in activate_handler and
+        'activatedProcessId != GetCurrentProcessId()' in activate_handler and
+        'toolbarExternalDeactivated_' in activate_handler,
+        'same-process Qiewer popups can still be mistaken for an external screenshot overlay')
+mouse_leave_start = main.rfind('case WM_MOUSELEAVE:')
+mouse_leave_end = main.find('case WM_LBUTTONUP:', mouse_leave_start)
+mouse_leave = main[mouse_leave_start:mouse_leave_end] if mouse_leave_start >= 0 and mouse_leave_end > mouse_leave_start else ''
+require('UpdateToolbarAutoHideFromCursor();' in mouse_leave and
+        'SetToolbarAutoHideTarget(true);' not in mouse_leave,
+        'main-window mouse leave bypasses the interactive-workspace auto-hide gate')
+toolbar_state = block(main, 'void UpdateToolbarState()', 'void UpdateSequencePositionControls(')
+require('!ToolbarCursorAutoHideEligible()' in toolbar_state and
+        'SetToolbarAutoHideTarget(false);' in toolbar_state,
+        'entering an interactive workspace does not restore its persistent toolbar')
+require('D2D1::ColorF(0.15f, 0.45f, 0.88f' not in main and
+        'RGB(151, 181, 206)' not in main,
+        'legacy blue selection/hover accents remain')
+compression_summary = block(main, 'void DrawCompressionSummary', 'void DrawModeGuidanceOverlay')
+require('L" → "' in compression_summary and 'FormatFileSize(' in compression_summary and 'sizeChange' not in compression_summary,
+        'compression summary is not the concise old-size to new-size presentation')
+require('const int maximumCardWidth = availableWidth;' in ocr and
+        'const int maximumCardHeight = availableHeight;' in ocr and
+        'contentOverflow_' in ocr,
+        'OCR reading pane does not fill its bounded column or preserve scrolling')
+for token in ('scale(18)', 'scale(28)', 'scale(12)'):
+    require(token in ocr, f'OCR paint geometry is not DPI-scaled: {token}')
+require('SetWindowTextW(GetDlgItem(hwnd, kIdThumbnailRepair), L"已修复")' not in settings,
+        'thumbnail repair button still becomes a stale success state')
+
+# Custom compression: concise source facts, explicit aspect sync, valid size-cap guard.
+require('FormatDisplayAspectRatio(state->sourceWidth, state->sourceHeight)' in compression and 'FormatDisplayFileSize(state->sourceBytes)' in compression and 'L" — "' in compression,
+        'custom compression source summary is missing shared resolution/aspect/size formatting')
+require('constexpr UINT kSyncDimensions' in compression and 'SyncDimensions(*state)' in compression and 'lastEditedDimension' in compression,
+        'custom compression proportional sync control is missing')
+require('state->sourceBytes > 0u && maximumBytes >= state->sourceBytes' in compression and '体积上限必须小于原文件' in compression,
+        'custom compression does not reject a cap at/above source size')
+require('输出目标：' not in compression and '输出预估' not in compression,
+        'custom compression still contains redundant output-target copy')
+require(compression.find('0, L"BUTTON", L"取消"') < compression.find('0, L"BUTTON", L"下一步"'),
+        'custom compression action order is not cancel-left / primary-right')
+nc_paint = block(edit_centering, 'case WM_NCPAINT:', 'case WM_ERASEBKGND:')
+require('DefSubclassProc(hwnd, message, wParam, lParam)' in nc_paint and
+        'GetWindowDC' not in nc_paint and 'FillRect' not in nc_paint,
+        'centered edit subclass still paints over the native unfocused border')
+quick_compression = block(main, 'void StartCompression()', 'void HandleCompressionReady(')
+require('if (!savedFileValid && !png && !cancelled())' in quick_compression and
+        'hr = EncodeImageToFile(' in quick_compression and
+        quick_compression.count('savedFileValid = SUCCEEDED(hr) && VerifySavedImageFile(') == 1,
+        'quick JPEG compression does not retry a WIC-verified candidate after fast-path validation failure')
+require('constexpr UINT kNext = IDOK;' in compression and 'constexpr UINT kCancel = IDCANCEL;' in compression,
+        'custom compression Enter/Esc dialog semantics are not standardized')
+
+
+
+# Risk hardening: role-local Compare loads, hidden-role preservation, stale-source overwrite protection, checked D2D stride.
+require('std::array<std::atomic<std::uint64_t>,4> upgradeGeneration_{}, loadGeneration_{}' in compare_session and
+        'std::array<std::optional<ImageLoadSource>,4> pendingSourceByRole_{}' in compare_session and
+        'compareLoadGeneration_' not in main and 'comparePendingPath_' not in main,
+        'compare initial loads are still globally cancelling unrelated roles')
+compare_load = block(main, 'void StartCompareLoadForRole(', 'void StartCompareLoad(')
+compare_worker = block(main, 'void StartCompareLoadWorker(', 'bool EnsureCompareLoadWorkerStarted(')
+require('const std::size_t roleIndex = CompareRoleIndex(role);' in compare_load and
+        '++compareSession_.LoadGeneration()[roleIndex]' in compare_load and
+        'compareSession_.PendingSourceByRole()[roleIndex] = source;' in compare_load and
+        'CancelCompareLoadIo(roleIndex);' in compare_load and
+        'compareSession_.LoadGeneration()[roleIndex].load(std::memory_order_acquire) != generation' in compare_worker,
+        'compare load cancellation is not role-local')
+auto_merge_result = block(main, 'void ApplyAutoCompareIpcResult(', 'void BeginAutoCompareFromOtherWindows()')
+require('for (CompareRole role : {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3})' in auto_merge_result and
+        'StartCompareLoadForRole(FileImageLoadSource(committedPaths[i]), emptyRoles[i]' in auto_merge_result and
+        'emptyRoles[emptyCount++] = role;' in auto_merge_result,
+        'auto-merge IPC loader can target the Original role')
+compare_layout = block(main, 'void SetCompareLayout(', 'void SwitchHiddenComparePaneRole(')
+require('Hidden roles keep image, pending load, generation and pane-local transform.' in compare_layout and
+        '++compareSession_.LoadGeneration()' not in compare_layout and
+        'compareSession_.PendingPathByPane()' not in compare_layout,
+        'shrinking compare layout mutates hidden-role content or pending work')
+compare_ready = block(main, 'void HandleCompareImageReady(', 'void QueueComparePaneUpgrade(')
+require('result->generation != compareSession_.LoadGeneration()[roleIndex].load()' in compare_ready and
+        'compareSession_.PendingSourceByRole()[roleIndex].reset();' in compare_ready,
+        'compare completion generation guard is not role-local')
+require('FileIdentityRecord displayedSourceIdentity_' in main and
+        'DisplayedSourceStillMatchesDisk' in main and
+        '原文件在当前画面加载后已被其他程序修改或替换' in main,
+        'destructive save lacks edit-session source identity protection')
+save_current = block(main, 'bool SaveCurrentEdits(bool notifyUser = true)', 'void InitializeCropRect()')
+require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
+        'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
+require('displayedSourceIdentity_ = {};' in block(main, 'void LoadCurrent(', 'void DispatchPendingRawNavigation'),
+        'new foreground loads do not reset the displayed source identity baseline')
+recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
+recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
+require('result->sourceFileIdentity = sourceFileIdentity;' in recipe_queue and
+        'SameFileIdentity(result.sourceFileIdentity, QueryFileIdentity(source))' in recipe_save,
+        'background recipe save is not anchored to the identity that produced the displayed pixels')
+rotate = block(main, 'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
+require('rotateExpectedSourceIdentity = displayedSourceIdentity_;' in rotate and
+        rotate.count('const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;') == 2,
+        'rotate auto-save can reacquire a newer external file identity after the edit starts')
+require('image->width > std::numeric_limits<UINT>::max() / 4u' in
+        block(main, 'HRESULT CreateBitmapForImage', 'void ResetCompareTransforms') and
+        'currentImage_->width > std::numeric_limits<UINT>::max() / 4u' in
+        block(main, 'HRESULT RecreateD2DBitmap()', 'void ReloadBitmapsAfterDeviceLoss'),
+        'D2D bitmap upload stride lacks checked-width protection')
+require(('std::max<int>(effectiveWidth' in main and 'static_cast<int>(measured.cx)' in main) or
+        ('void UpdateToolbarMinimumWidth()' in main and 'toolbarMinimumWindowWidth_ = 0;' in main),
+        'toolbar width sizing contract is inconsistent')
+
+# Newly added controls must participate in lifecycle/font/state chains.
+destructor = block(main, '~ViewerApp()', 'int Run(')
+fonts = block(main, 'void ApplyToolbarFonts()', 'void RecreateToolbarFonts()')
+for token in ('chromaParametersButton_', 'cropAspectFreeButton_'):
+    require(token in destructor, f'new UI control missing destruction coverage: {token}')
+    require(token in fonts, f'new UI control missing font/DPI coverage: {token}')
+require('#include <cstring>' in ocr,
+        'OCR clipboard implementation lacks explicit <cstring> include')
+
+# Settings: user-facing thumbnail repair wording should not expose only provider jargon.
+
+require('kIdAdvancedToggle' not in settings and 'advancedToggle' not in settings and
+        'SetAdvancedControlsVisible' not in settings,
+        'dead advanced-settings disclosure logic remains even though the UI has no advanced toggle')
+require('L"重新接管全部缩略图"' in settings and
+        'RetakeAllThumbnailFormats(hwnd)' in block(settings, 'if (id == kIdThumbnailRepair)', 'if (id == kIdThumbnailRefresh)'),
+        'settings thumbnail retakeover action is not consolidated')
+
+
+
+# Bottom-toolbar / image canvas contract.
+# Default Fit is centered in the whole canvas with a small edge margin and may sit
+# beneath the floating toolbar. UI overlays keep their toolbar-safe viewport.
+require('RECT ImageCanvasRect() const' in main and
+        'GetClientRect(hwnd_, &client);' in block(main, '    RECT ImageCanvasRect() const {', '    RECT ImageViewportRect() const {'),
+        'full client image canvas is missing')
+require('CurrentViewportGeometry().imageViewport' in block(main, '    RECT ImageViewportRect() const {', '    RECT ImagePresentationInvalidationRect() const {') and
+        'CurrentToolbarHeight()' in block(main, '    fasticc::ViewportGeometry CurrentViewportGeometry() const {', '    RECT ImageViewportRect() const {'),
+        'UI-safe viewport no longer reserves the bottom control band')
+fit_viewport = block(main, '    RECT ImageFitViewportRect() const {',
+                     '    RECT ImagePresentationInvalidationRect() const {')
+require('CurrentViewportGeometry().fitViewport' in fit_viewport and
+        'BuildViewportGeometry' in main and 'RoundedUi(18.0f' in (ROOT / 'src/viewport_geometry.cpp').read_text(encoding='utf-8'),
+        'default Fit is not centered in the full canvas with an edge margin')
+presentation = block(main, '    RECT ImagePresentationInvalidationRect() const {', '    RECT OverlaySafeViewportRect() const {')
+require('IsCompareVisualMode()' in presentation and
+        'if (bitmap_) return ImageCanvasRect();' in presentation and
+        'return ImageViewportRect();' in presentation,
+        'image redraw no longer expands beneath the floating toolbar')
+overlay_safe = block(main, '    RECT OverlaySafeViewportRect() const {', '    POINT ViewportCenterPoint() const {')
+require('RECT OverlaySafeViewportRect() const' in main and
+        'CurrentViewportGeometry().overlaySafeViewport' in overlay_safe and
+        'ToolbarPanelBaseRect()' in block(main, '    fasticc::ViewportGeometry CurrentViewportGeometry() const {', '    RECT ImageViewportRect() const {'),
+        'overlay safe viewport no longer keeps overlays clear of the stable toolbar footprint')
+require('toolbarAutoHideAnimating_' not in overlay_safe and 'toolbarAutoHideProgress_' not in overlay_safe,
+        'help/toast/navigation overlays still move when the toolbar auto-hides')
+hud_clear = block(main, '    D2D1_RECT_F KeepHudClearOfToolbar(', '    D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(')
+require('ToolbarPanelBaseRect()' in hud_clear and 'toolbarAutoHideAnimating_' not in hud_clear and
+        'toolbarAutoHideProgress_' not in hud_clear,
+        'metadata HUD still changes position with toolbar reveal/hide state')
+browser_layout = block(main, '    CompareEmptyPickerLayout BuildNormalThumbnailBrowserLayout(',
+                       '    std::vector<std::size_t> NormalThumbnailBrowserCandidateIndices() const')
+shared_grid = block(main, '    CompareEmptyPickerLayout BuildThumbnailGridLayout(',
+                    '    bool ViewportThumbnailBrowserActive() const noexcept')
+require('ImageCanvasRect()' in block(main, 'void QueueNormalThumbnailBrowserPrefetch()',
+                                    'void DrawThumbnailBrowserModelFallback') and
+        'side.left + style.horizontalPadding' in shared_grid and
+        'side.right - style.horizontalPadding' in shared_grid and
+        'BuildThumbnailGridLayout(' in browser_layout,
+        'viewport thumbnail browser no longer stays bounded to the image canvas/shared grid')
+require('GetClientRect(hwnd_, &viewport);' in
+        block(main, '    void DrawCurrentImageInfo(', '    void Paint()'),
+        'single-image file info is not anchored to the window client bottom-right')
+require('ocrOverlay_.BeginWorkspace(' in main and
+        'ocrOverlay_.UpdatePosition(OcrWorkspacePanelRect());' in main and
+        'OcrWorkspaceImageRect()' in main,
+        'OCR image-left/content-right workspace is missing')
+for fn in ('void InvalidateImageViewport()', 'void InvalidateMouseDrivenViewport()',
+           'void InvalidateImageViewportOnly()'):
+    require('ImagePresentationInvalidationRect()' in block(main, '    ' + fn + ' {', '    void '),
+            f'{fn} no longer repaints the full client while zoomed')
+zoom_start = block(main, '    void StartSmoothZoom(', '    void FinishSmoothZoomImmediately()')
+require('fitMode_ ? ImageFitViewportRect() : ImageCanvasRect()' in zoom_start,
+        'zoomed mouse anchor is still clamped to the Fit-safe toolbar boundary')
+context_menu = block(main, '    void ShowImageContextMenu(', '    void ToggleFullscreen()')
+require('fitMode_ ? ImageFitViewportRect() : ImageCanvasRect()' in context_menu,
+        'zoomed image context-menu hit test still rejects visible pixels below the Fit-safe boundary')
+
+# File info must stay below the toolbar panel in the D2D paint order.
+# Toolbar buttons are native child HWNDs, so painting file info after the panel makes
+# the info visually sit between the panel and the buttons in narrow windows.
+paint_block = block(main, '    void Paint() {', '    void DrawToastOverlay()')
+file_info_draw = paint_block.find('DrawCurrentImageInfo(D2D1::RectF());')
+toolbar_background_draw = paint_block.find('DrawToolbarBackground();')
+require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
+        file_info_draw < toolbar_background_draw,
+        'file info must be painted before the toolbar background so it stays below the toolbar')
+
+if failures:
+    print('UI INTERACTION CONTRACT FAILED')
+    for failure in failures:
+        print(f'- {failure}')
+    sys.exit(1)
+print('UI INTERACTION CONTRACT PASSED')

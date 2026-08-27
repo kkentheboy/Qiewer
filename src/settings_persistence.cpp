@@ -1,0 +1,701 @@
+#include "settings_persistence.h"
+#include "atomic_file_writer.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <cwctype>
+#include <dpapi.h>
+#include <filesystem>
+#include <limits>
+#include <shlobj.h>
+
+namespace fasticc {
+namespace {
+
+constexpr std::uint32_t kWindowStateMagic = 0x444E5751u; // "QWND"
+constexpr std::uint32_t kWindowStateVersion = 1u;
+constexpr DWORD kSettingsLoadLockWaitMs = 250u;
+constexpr DWORD kSettingsSaveLockWaitMs = 0u;
+
+std::wstring NormalizeIniToken(std::wstring_view text) {
+    std::wstring result(text);
+    std::transform(result.begin(), result.end(), result.begin(), [](wchar_t value) {
+        return static_cast<wchar_t>(std::towlower(value));
+    });
+    return result;
+}
+
+std::wstring Trim(std::wstring_view value) {
+    std::size_t first = 0;
+    while (first < value.size() && std::iswspace(value[first])) ++first;
+    std::size_t last = value.size();
+    while (last > first && std::iswspace(value[last - 1u])) --last;
+    return std::wstring(value.substr(first, last - first));
+}
+
+std::wstring Unquote(std::wstring value) {
+    if (value.size() >= 2u &&
+        ((value.front() == L'\"' && value.back() == L'\"') ||
+            (value.front() == L'\'' && value.back() == L'\''))) {
+        return value.substr(1u, value.size() - 2u);
+    }
+    return value;
+}
+
+int ClampInt(const SettingsIniDocument& document, const wchar_t* section, const wchar_t* key,
+    int fallback, int lower, int upper) {
+    return std::clamp(document.GetInt(section, key, fallback), lower, upper);
+}
+
+std::uint16_t DecodeShortcutBinding(const SettingsIniDocument& document,
+    const wchar_t* key, std::uint16_t fallback) {
+    const int raw = document.GetInt(L"Shortcuts", key, static_cast<int>(fallback));
+    if (raw <= 0 || raw > 0x07ff) return fallback;
+    const auto binding = static_cast<std::uint16_t>(raw);
+    if (ShortcutVirtualKey(binding) == 0u || ShortcutModifiers(binding) > 0x07u) return fallback;
+    return binding;
+}
+
+std::wstring FormatAutoHideSeconds(double value) {
+    wchar_t text[32]{};
+    swprintf_s(text, L"%.2f", std::clamp(value, 0.1, 10.0));
+    std::wstring result(text);
+    while (result.size() > 1u && result.back() == L'0') result.pop_back();
+    if (!result.empty() && result.back() == L'.') result.pop_back();
+    return result;
+}
+
+void StoreLe32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    for (std::size_t index = 0; index < 4u; ++index) {
+        bytes[offset + index] = static_cast<std::uint8_t>((value >> (index * 8u)) & 0xffu);
+    }
+}
+
+std::uint32_t LoadLe32(const std::vector<std::uint8_t>& bytes, std::size_t offset) {
+    std::uint32_t value = 0u;
+    for (std::size_t index = 0; index < 4u; ++index) {
+        value |= static_cast<std::uint32_t>(bytes[offset + index]) << (index * 8u);
+    }
+    return value;
+}
+
+std::uint32_t WindowStateChecksum(const std::vector<std::uint8_t>& bytes) noexcept {
+    std::uint32_t hash = 2166136261u;
+    for (std::size_t index = 0; index < 28u; ++index) {
+        hash ^= bytes[index];
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+#define QIEWER_MERGE_FIELD(field) \
+    do { if (!baseline || current.field != baseline->field) merged.field = current.field; } while (false)
+
+constexpr std::array<const wchar_t*, 11> kIniSections = {
+    L"Playback", L"Editing", L"General", L"Viewing", L"Interaction", L"Performance",
+    L"Session", L"OCR", L"Compression", L"Window", L"Shortcuts"};
+
+std::wstring KnownFolderLocalAppData() {
+    PWSTR path = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &path)) && path) {
+        result = path;
+    }
+    CoTaskMemFree(path);
+    return result.empty() ? L"." : result;
+}
+
+std::wstring ControlledGuiTestRoot() {
+    constexpr wchar_t variable[] = L"QIEWER_CONTROLLED_GUI_TEST_ROOT";
+    const DWORD length = GetEnvironmentVariableW(variable, nullptr, 0u);
+    if (length == 0u) return {};
+    std::vector<wchar_t> buffer(static_cast<std::size_t>(length), L'\0');
+    const DWORD copied = GetEnvironmentVariableW(variable, buffer.data(), length);
+    return copied == 0u || copied >= length ? std::wstring{} : std::wstring(buffer.data(), copied);
+}
+
+std::uint32_t StablePathHash(std::wstring_view path) noexcept {
+    std::uint32_t hash = 2166136261u;
+    for (wchar_t character : path) {
+        const wchar_t normalized = static_cast<wchar_t>(std::towlower(character));
+        hash ^= static_cast<std::uint8_t>(normalized & 0xffu);
+        hash *= 16777619u;
+        hash ^= static_cast<std::uint8_t>((static_cast<unsigned int>(normalized) >> 8u) & 0xffu);
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+SettingsIniDocument ReadProfileDocument(const std::wstring& path) {
+    SettingsIniDocument document;
+    std::vector<wchar_t> buffer(4096u, L'\0');
+    for (const wchar_t* section : kIniSections) {
+        for (;;) {
+            std::fill(buffer.begin(), buffer.end(), L'\0');
+            const DWORD copied = GetPrivateProfileSectionW(section, buffer.data(),
+                static_cast<DWORD>(buffer.size()), path.c_str());
+            if (copied < buffer.size() - 2u || buffer.size() >= 65536u) break;
+            buffer.resize((std::min)(std::size_t{65536u}, buffer.size() * 2u), L'\0');
+        }
+        const wchar_t* item = buffer.data();
+        while (*item != L'\0') {
+            const wchar_t* equals = std::wcschr(item, L'=');
+            if (equals && equals != item) {
+                std::wstring value(equals + 1);
+                document.Set(section, std::wstring(item, equals), Unquote(std::move(value)));
+            }
+            item += std::wcslen(item) + 1u;
+        }
+    }
+    return document;
+}
+
+int HexValue(wchar_t value) noexcept {
+    if (value >= L'0' && value <= L'9') return value - L'0';
+    if (value >= L'a' && value <= L'f') return value - L'a' + 10;
+    if (value >= L'A' && value <= L'F') return value - L'A' + 10;
+    return -1;
+}
+
+bool ProtectSecretForStorage(const std::wstring& secret, std::wstring& stored) {
+    stored.clear();
+    if (secret.empty()) return true;
+    DATA_BLOB input{};
+    input.pbData = reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.data()));
+    input.cbData = static_cast<DWORD>(secret.size() * sizeof(wchar_t));
+    DATA_BLOB output{};
+    if (!CryptProtectData(&input, L"Qiewer OCR SecretKey", nullptr, nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN, &output)) return false;
+    static constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    stored.assign(L"DPAPI:");
+    stored.reserve(stored.size() + static_cast<std::size_t>(output.cbData) * 2u);
+    for (DWORD index = 0; index < output.cbData; ++index) {
+        stored.push_back(hex[output.pbData[index] >> 4u]);
+        stored.push_back(hex[output.pbData[index] & 0x0fu]);
+    }
+    LocalFree(output.pbData);
+    return true;
+}
+
+std::wstring UnprotectSecretFromStorage(const std::wstring& stored, bool* legacyPlaintext) {
+    if (legacyPlaintext) *legacyPlaintext = false;
+    if (stored.empty()) return {};
+    constexpr std::wstring_view prefix = L"DPAPI:";
+    if (stored.compare(0u, prefix.size(), prefix) != 0) {
+        if (legacyPlaintext) *legacyPlaintext = true;
+        return stored;
+    }
+    const std::wstring_view hex(stored.c_str() + prefix.size(), stored.size() - prefix.size());
+    if (hex.empty() || (hex.size() & 1u) != 0u) return {};
+    std::vector<BYTE> encrypted(hex.size() / 2u);
+    for (std::size_t index = 0; index < encrypted.size(); ++index) {
+        const int high = HexValue(hex[index * 2u]);
+        const int low = HexValue(hex[index * 2u + 1u]);
+        if (high < 0 || low < 0) return {};
+        encrypted[index] = static_cast<BYTE>((high << 4) | low);
+    }
+    DATA_BLOB input{};
+    input.pbData = encrypted.data(); input.cbData = static_cast<DWORD>(encrypted.size());
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
+            CRYPTPROTECT_UI_FORBIDDEN, &output)) return {};
+    std::wstring secret;
+    if (output.pbData && output.cbData % sizeof(wchar_t) == 0u) {
+        secret.assign(reinterpret_cast<const wchar_t*>(output.pbData), output.cbData / sizeof(wchar_t));
+    }
+    if (output.pbData && output.cbData) SecureZeroMemory(output.pbData, output.cbData);
+    LocalFree(output.pbData);
+    return secret;
+}
+
+bool ReadWindowStateFile(const std::wstring& path, AppSettings& settings) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    std::vector<std::uint8_t> bytes(kWindowPlacementRecordSize);
+    DWORD read = 0;
+    const BOOL ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
+    CloseHandle(file);
+    return ok && read == bytes.size() && DecodeWindowPlacement(bytes, settings);
+}
+
+bool WriteWindowStateFile(const std::wstring& path, const AppSettings& settings, unsigned long sequence) {
+    (void)sequence;
+    const std::vector<std::uint8_t> bytes = EncodeWindowPlacement(settings);
+    if (bytes.empty()) return false;
+    std::error_code error;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), error);
+    if (error) return false;
+    AtomicWriteOptions options;
+    options.shareMode = FILE_SHARE_READ;
+    options.fileAttributes = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH;
+    options.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    options.flushFileBuffers = true;
+    return WriteFileAtomically(path, bytes, options);
+}
+
+}  // namespace
+
+std::wstring SettingsIniDocument::Get(std::wstring_view section, std::wstring_view key,
+    std::wstring_view fallback) const {
+    const auto foundSection = sections_.find(NormalizeIniToken(section));
+    if (foundSection == sections_.end()) return std::wstring(fallback);
+    const auto foundValue = foundSection->second.find(NormalizeIniToken(key));
+    return foundValue == foundSection->second.end() ? std::wstring(fallback) : foundValue->second;
+}
+
+int SettingsIniDocument::GetInt(std::wstring_view section, std::wstring_view key, int fallback) const {
+    const std::wstring value = Get(section, key);
+    if (value.empty()) return fallback;
+    wchar_t* end = nullptr;
+    const long parsed = std::wcstol(value.c_str(), &end, 10);
+    if (!end || end == value.c_str() || parsed < std::numeric_limits<int>::min() ||
+        parsed > std::numeric_limits<int>::max()) {
+        return fallback;
+    }
+    return static_cast<int>(parsed);
+}
+
+void SettingsIniDocument::Set(std::wstring_view section, std::wstring_view key, std::wstring value) {
+    sections_[NormalizeIniToken(section)][NormalizeIniToken(key)] = std::move(value);
+}
+
+SettingsIniDocument ParseSettingsIni(std::wstring_view text) {
+    SettingsIniDocument document;
+    std::wstring section;
+    std::size_t cursor = 0;
+    while (cursor <= text.size()) {
+        const std::size_t end = text.find_first_of(L"\r\n", cursor);
+        const std::wstring line = Trim(text.substr(cursor, end == std::wstring_view::npos ?
+            text.size() - cursor : end - cursor));
+        if (!line.empty() && line.front() != L';' && line.front() != L'#') {
+            if (line.front() == L'[' && line.back() == L']' && line.size() >= 3u) {
+                section = Trim(std::wstring_view(line).substr(1u, line.size() - 2u));
+            } else if (!section.empty()) {
+                const std::size_t equals = line.find(L'=');
+                if (equals != std::wstring::npos && equals != 0u) {
+                    const std::wstring key = Trim(std::wstring_view(line).substr(0u, equals));
+                    if (!key.empty()) {
+                        document.Set(section, key, Unquote(Trim(std::wstring_view(line).substr(equals + 1u))));
+                    }
+                }
+            }
+        }
+        if (end == std::wstring_view::npos) break;
+        cursor = end + 1u;
+        if (text[end] == L'\r' && cursor < text.size() && text[cursor] == L'\n') ++cursor;
+    }
+    return document;
+}
+
+std::wstring SerializeSettingsIni(const SettingsIniDocument& document) {
+    std::wstring result;
+    for (const auto& [section, values] : document.sections_) {
+        result += L"[" + section + L"]\r\n";
+        for (const auto& [key, value] : values) result += key + L"=" + value + L"\r\n";
+        result += L"\r\n";
+    }
+    return result;
+}
+
+AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
+    AppSettings settings;
+    settings.lastSequenceFps = ClampInt(document, L"Playback", L"DefaultFps", 30, 1, 240);
+    settings.cropJpegQuality = ClampInt(document, L"Editing", L"CropJpegQuality", 95, 60, 100);
+    settings.quickJpegQuality = ClampInt(document, L"Compression", L"QuickJpegQuality", 90, 1, 100);
+    settings.quickPngQuality = ClampInt(document, L"Compression", L"QuickPngQuality", 90, 1, 100);
+    settings.sequenceAutoLoop = document.GetInt(L"Playback", L"AutoLoop", 1) != 0;
+    settings.preferRasterCompanion = document.GetInt(L"General", L"PreferRasterCompanion", 1) != 0;
+    const int defaultsRevision = document.GetInt(L"General", L"DefaultsRevision", 0);
+    settings.overwriteOriginal = document.GetInt(L"Editing", L"OverwriteOriginal", 0) != 0;
+    settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
+    settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
+    settings.toolbarShowOnStartup = defaultsRevision >= 510 &&
+        document.GetInt(L"Viewing", L"ToolbarShowOnStartup", 0) != 0;
+    settings.toolbarAutoHideEnabled = document.GetInt(L"Viewing", L"ToolbarAutoHideEnabled", 1) != 0;
+    const std::wstring autoHide = document.Get(L"Viewing", L"ToolbarAutoHideSeconds", L"0.25");
+    wchar_t* end = nullptr;
+    const double parsedAutoHide = std::wcstod(autoHide.c_str(), &end);
+    settings.toolbarAutoHideSeconds = (end && end != autoHide.c_str() && std::isfinite(parsedAutoHide))
+        ? std::clamp(std::round(parsedAutoHide * 100.0) / 100.0, 0.1, 10.0) : 0.25;
+    if (defaultsRevision < 520 && std::fabs(settings.toolbarAutoHideSeconds - 1.0) < 0.0001) {
+        settings.toolbarAutoHideSeconds = 0.25;
+    }
+    settings.rightMouseGestures = document.GetInt(L"Interaction", L"RightMouseGestures", 1) != 0;
+    settings.showGestureResultHint = document.GetInt(L"Interaction", L"ShowGestureResultHint", 1) != 0;
+    settings.preserveTemporaryGroup = document.GetInt(L"Interaction", L"PreserveTemporaryGroup", 1) != 0;
+    settings.compareDefaultSync = document.GetInt(L"Interaction", L"CompareDefaultSync", 1) != 0;
+    settings.rememberZoomMode = document.GetInt(L"Viewing", L"RememberZoomMode", 0) != 0;
+    settings.confirmDelete = document.GetInt(L"Interaction", L"ConfirmDelete", 0) != 0;
+    settings.autoRefreshExternalChanges = document.GetInt(L"Interaction", L"AutoRefreshExternalChanges", 1) != 0;
+    settings.uiAnimations = document.GetInt(L"Viewing", L"UiAnimations", 1) != 0;
+    settings.shortcutOpen = DecodeShortcutBinding(document, L"Open", settings.shortcutOpen);
+    settings.shortcutSave = DecodeShortcutBinding(document, L"Save", settings.shortcutSave);
+    settings.shortcutCopy = DecodeShortcutBinding(document, L"Copy", settings.shortcutCopy);
+    settings.shortcutInvert = DecodeShortcutBinding(document, L"Invert", settings.shortcutInvert);
+    settings.shortcutUndo = DecodeShortcutBinding(document, L"Undo", settings.shortcutUndo);
+    settings.shortcutRedo = DecodeShortcutBinding(document, L"Redo", settings.shortcutRedo);
+    settings.shortcutFit = DecodeShortcutBinding(document, L"Fit", settings.shortcutFit);
+    settings.shortcutActual = DecodeShortcutBinding(document, L"Actual", settings.shortcutActual);
+    settings.shortcutFullscreen = DecodeShortcutBinding(document, L"Fullscreen", settings.shortcutFullscreen);
+    settings.shortcutColorSampler = DecodeShortcutBinding(document, L"ColorSampler", settings.shortcutColorSampler);
+    settings.shortcutPrevious = DecodeShortcutBinding(document, L"Previous", settings.shortcutPrevious);
+    settings.shortcutNext = DecodeShortcutBinding(document, L"Next", settings.shortcutNext);
+    settings.startMaximized = document.GetInt(L"Window", L"StartMaximized", 1) != 0;
+    settings.openLastSessionOnStartup = document.GetInt(L"Session", L"OpenLastOnStartup", 0) != 0;
+    settings.autoSaveEdits = document.GetInt(L"Editing", L"AutoSaveEdits", 0) != 0;
+    settings.replaceSourceAfterFormatChange = document.GetInt(L"Editing", L"ReplaceSourceAfterFormatChange", 0) != 0;
+    int optimizeStrength = document.GetInt(L"Editing", L"AutoOptimizeStrength", 100);
+    int optimizeLuminance = ClampInt(document, L"Editing", L"AutoOptimizeLuminanceStrength", optimizeStrength, 0, 100);
+    int optimizeColor = ClampInt(document, L"Editing", L"AutoOptimizeColorStrength", optimizeStrength, 0, 100);
+    // 4.5.147: Restore V13 at 100/100 is the canonical product output. Migrate only
+    // the old factory-default triplet; preserve every other user-authored combination.
+    if (defaultsRevision < 530 && optimizeStrength == 80 && optimizeLuminance == 80 && optimizeColor == 80) {
+        optimizeStrength = 100;
+        optimizeLuminance = 100;
+        optimizeColor = 100;
+    }
+    settings.autoOptimizeStrength = std::clamp(optimizeStrength, 0, 100);
+    settings.autoOptimizeLuminanceStrength = optimizeLuminance;
+    settings.autoOptimizeColorStrength = optimizeColor;
+    settings.chromaLastCombineMode = ClampInt(document, L"Editing", L"ChromaLastCombineMode", 0, 0, 2);
+    settings.browseSortMode = ClampInt(document, L"Viewing", L"BrowseSortMode", 0, 0, 6);
+    settings.staticImageEditorExecutable = document.Get(L"Editing", L"StaticEditorExecutable",
+        document.Get(L"Editing", L"EditorExecutable"));
+    settings.rawEditorExecutable = document.Get(L"Editing", L"RawEditorExecutable");
+    settings.psdEditorExecutable = document.Get(L"Editing", L"PsdEditorExecutable");
+    settings.aiEditorExecutable = document.Get(L"Editing", L"AiEditorExecutable");
+    settings.lastViewedPath = document.Get(L"Session", L"LastViewedPath");
+    settings.normalWindowPlacementValid = document.GetInt(L"Window", L"NormalPlacementValid", 0) != 0;
+    settings.normalWindowLeft = document.GetInt(L"Window", L"NormalLeft", 0);
+    settings.normalWindowTop = document.GetInt(L"Window", L"NormalTop", 0);
+    settings.normalWindowWidth = ClampInt(document, L"Window", L"NormalWidth", 1280, 320, 32767);
+    settings.normalWindowHeight = ClampInt(document, L"Window", L"NormalHeight", 820, 240, 32767);
+    settings.normalWindowDpi = ClampInt(document, L"Window", L"NormalDpi", 96, 48, 768);
+    settings.ocrSecretId = document.Get(L"OCR", L"SecretId");
+    settings.ocrSecretKey = document.Get(L"OCR", L"SecretKey");
+    const std::wstring mask = document.Get(L"General", L"AssociationExtensionMask");
+    wchar_t* maskEnd = nullptr;
+    const unsigned long long parsedMask = std::wcstoull(mask.c_str(), &maskEnd, 10);
+    if (maskEnd && maskEnd != mask.c_str() && *maskEnd == L'\0') {
+        settings.associationExtensionMask = static_cast<std::uint64_t>(parsedMask) & ((std::uint64_t{1} << 52) - 1);
+    }
+    if (defaultsRevision < 490) settings.associationExtensionMask &=
+        ~((std::uint64_t{1} << 19) | (std::uint64_t{1} << 20) | (std::uint64_t{1} << 51));
+    settings.editorAutoDetectionCompleted = document.GetInt(L"Editing", L"EditorAutoDetectionCompleted", 0) != 0;
+    return settings;
+}
+
+SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
+    SettingsIniDocument document;
+#define QIEWER_STORE(section, key, field) document.Set(section, key, std::to_wstring(settings.field))
+    QIEWER_STORE(L"Playback", L"DefaultFps", lastSequenceFps);
+    document.Set(L"Playback", L"AutoLoop", settings.sequenceAutoLoop ? L"1" : L"0");
+    QIEWER_STORE(L"Editing", L"CropJpegQuality", cropJpegQuality);
+    QIEWER_STORE(L"Compression", L"QuickJpegQuality", quickJpegQuality);
+    QIEWER_STORE(L"Compression", L"QuickPngQuality", quickPngQuality);
+    document.Set(L"Editing", L"OverwriteOriginal", settings.overwriteOriginal ? L"1" : L"0");
+    document.Set(L"Editing", L"RotateAutoSave", settings.rotateAutoSave ? L"1" : L"0");
+    document.Set(L"Viewing", L"AutoFit", settings.autoFit ? L"1" : L"0");
+    document.Set(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup ? L"1" : L"0");
+    document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
+    document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
+    QIEWER_STORE(L"Viewing", L"BrowseSortMode", browseSortMode);
+    document.Set(L"Interaction", L"RightMouseGestures", settings.rightMouseGestures ? L"1" : L"0");
+    document.Set(L"Interaction", L"ShowGestureResultHint", settings.showGestureResultHint ? L"1" : L"0");
+    document.Set(L"Interaction", L"PreserveTemporaryGroup", settings.preserveTemporaryGroup ? L"1" : L"0");
+    document.Set(L"Interaction", L"CompareDefaultSync", settings.compareDefaultSync ? L"1" : L"0");
+    document.Set(L"Viewing", L"RememberZoomMode", settings.rememberZoomMode ? L"1" : L"0");
+    document.Set(L"Interaction", L"ConfirmDelete", settings.confirmDelete ? L"1" : L"0");
+    document.Set(L"Interaction", L"AutoRefreshExternalChanges", settings.autoRefreshExternalChanges ? L"1" : L"0");
+    document.Set(L"Viewing", L"UiAnimations", settings.uiAnimations ? L"1" : L"0");
+    document.Set(L"Shortcuts", L"Open", std::to_wstring(settings.shortcutOpen));
+    document.Set(L"Shortcuts", L"Save", std::to_wstring(settings.shortcutSave));
+    document.Set(L"Shortcuts", L"Copy", std::to_wstring(settings.shortcutCopy));
+    document.Set(L"Shortcuts", L"Invert", std::to_wstring(settings.shortcutInvert));
+    document.Set(L"Shortcuts", L"Undo", std::to_wstring(settings.shortcutUndo));
+    document.Set(L"Shortcuts", L"Redo", std::to_wstring(settings.shortcutRedo));
+    document.Set(L"Shortcuts", L"Fit", std::to_wstring(settings.shortcutFit));
+    document.Set(L"Shortcuts", L"Actual", std::to_wstring(settings.shortcutActual));
+    document.Set(L"Shortcuts", L"Fullscreen", std::to_wstring(settings.shortcutFullscreen));
+    document.Set(L"Shortcuts", L"ColorSampler", std::to_wstring(settings.shortcutColorSampler));
+    document.Set(L"Shortcuts", L"Previous", std::to_wstring(settings.shortcutPrevious));
+    document.Set(L"Shortcuts", L"Next", std::to_wstring(settings.shortcutNext));
+    document.Set(L"Window", L"StartMaximized", settings.startMaximized ? L"1" : L"0");
+    document.Set(L"Session", L"OpenLastOnStartup", settings.openLastSessionOnStartup ? L"1" : L"0");
+    document.Set(L"Editing", L"AutoSaveEdits", settings.autoSaveEdits ? L"1" : L"0");
+    document.Set(L"Editing", L"ReplaceSourceAfterFormatChange", settings.replaceSourceAfterFormatChange ? L"1" : L"0");
+    QIEWER_STORE(L"Editing", L"AutoOptimizeStrength", autoOptimizeStrength);
+    QIEWER_STORE(L"Editing", L"AutoOptimizeLuminanceStrength", autoOptimizeLuminanceStrength);
+    QIEWER_STORE(L"Editing", L"AutoOptimizeColorStrength", autoOptimizeColorStrength);
+    QIEWER_STORE(L"Editing", L"ChromaLastCombineMode", chromaLastCombineMode);
+    document.Set(L"Editing", L"StaticEditorExecutable", settings.staticImageEditorExecutable);
+    document.Set(L"Editing", L"RawEditorExecutable", settings.rawEditorExecutable);
+    document.Set(L"Editing", L"PsdEditorExecutable", settings.psdEditorExecutable);
+    document.Set(L"Editing", L"AiEditorExecutable", settings.aiEditorExecutable);
+    document.Set(L"Editing", L"EditorAutoDetectionCompleted", settings.editorAutoDetectionCompleted ? L"1" : L"0");
+    document.Set(L"Session", L"LastViewedPath", settings.lastViewedPath);
+    document.Set(L"Window", L"NormalPlacementValid", settings.normalWindowPlacementValid ? L"1" : L"0");
+    QIEWER_STORE(L"Window", L"NormalLeft", normalWindowLeft);
+    QIEWER_STORE(L"Window", L"NormalTop", normalWindowTop);
+    QIEWER_STORE(L"Window", L"NormalWidth", normalWindowWidth);
+    QIEWER_STORE(L"Window", L"NormalHeight", normalWindowHeight);
+    QIEWER_STORE(L"Window", L"NormalDpi", normalWindowDpi);
+    document.Set(L"OCR", L"SecretId", settings.ocrSecretId);
+    document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
+    document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
+    document.Set(L"General", L"DefaultsRevision", L"530");
+    document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & ((std::uint64_t{1} << 52) - 1)));
+#undef QIEWER_STORE
+    return document;
+}
+
+AppSettings MergeSettings(const AppSettings& current, const AppSettings* baseline, const AppSettings& disk) {
+    AppSettings merged = baseline ? disk : current;
+    QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
+    QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(autoOptimizeStrength); QIEWER_MERGE_FIELD(autoOptimizeLuminanceStrength);
+    QIEWER_MERGE_FIELD(autoOptimizeColorStrength); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(sequenceAutoLoop);
+    QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
+    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
+    QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
+    QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
+    QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
+    QIEWER_MERGE_FIELD(shortcutOpen); QIEWER_MERGE_FIELD(shortcutSave); QIEWER_MERGE_FIELD(shortcutCopy);
+    QIEWER_MERGE_FIELD(shortcutInvert); QIEWER_MERGE_FIELD(shortcutUndo); QIEWER_MERGE_FIELD(shortcutRedo);
+    QIEWER_MERGE_FIELD(shortcutFit); QIEWER_MERGE_FIELD(shortcutActual); QIEWER_MERGE_FIELD(shortcutFullscreen);
+    QIEWER_MERGE_FIELD(shortcutColorSampler); QIEWER_MERGE_FIELD(shortcutPrevious); QIEWER_MERGE_FIELD(shortcutNext);
+    QIEWER_MERGE_FIELD(startMaximized); QIEWER_MERGE_FIELD(openLastSessionOnStartup); QIEWER_MERGE_FIELD(autoSaveEdits);
+    QIEWER_MERGE_FIELD(replaceSourceAfterFormatChange); QIEWER_MERGE_FIELD(editorAutoDetectionCompleted); QIEWER_MERGE_FIELD(associationExtensionMask);
+    QIEWER_MERGE_FIELD(staticImageEditorExecutable); QIEWER_MERGE_FIELD(rawEditorExecutable); QIEWER_MERGE_FIELD(psdEditorExecutable);
+    QIEWER_MERGE_FIELD(aiEditorExecutable); QIEWER_MERGE_FIELD(lastViewedPath);
+    const bool placementChanged = !baseline || current.normalWindowPlacementValid != baseline->normalWindowPlacementValid ||
+        current.normalWindowLeft != baseline->normalWindowLeft || current.normalWindowTop != baseline->normalWindowTop ||
+        current.normalWindowWidth != baseline->normalWindowWidth || current.normalWindowHeight != baseline->normalWindowHeight ||
+        current.normalWindowDpi != baseline->normalWindowDpi;
+    if (placementChanged) {
+        merged.normalWindowPlacementValid = current.normalWindowPlacementValid; merged.normalWindowLeft = current.normalWindowLeft;
+        merged.normalWindowTop = current.normalWindowTop; merged.normalWindowWidth = current.normalWindowWidth;
+        merged.normalWindowHeight = current.normalWindowHeight; merged.normalWindowDpi = current.normalWindowDpi;
+    }
+    QIEWER_MERGE_FIELD(ocrSecretId); QIEWER_MERGE_FIELD(ocrSecretKey);
+    return merged;
+}
+
+bool ValidateWindowPlacement(const AppSettings& settings) noexcept {
+    return settings.normalWindowPlacementValid && settings.normalWindowWidth >= 320 &&
+        settings.normalWindowWidth <= 32767 && settings.normalWindowHeight >= 240 &&
+        settings.normalWindowHeight <= 32767 && settings.normalWindowDpi >= 48 && settings.normalWindowDpi <= 768;
+}
+
+std::vector<std::uint8_t> EncodeWindowPlacement(const AppSettings& settings) {
+    if (!ValidateWindowPlacement(settings)) return {};
+    std::vector<std::uint8_t> bytes(kWindowPlacementRecordSize, 0u);
+    StoreLe32(bytes, 0u, kWindowStateMagic); StoreLe32(bytes, 4u, kWindowStateVersion);
+    StoreLe32(bytes, 8u, static_cast<std::uint32_t>(settings.normalWindowLeft));
+    StoreLe32(bytes, 12u, static_cast<std::uint32_t>(settings.normalWindowTop));
+    StoreLe32(bytes, 16u, static_cast<std::uint32_t>(settings.normalWindowWidth));
+    StoreLe32(bytes, 20u, static_cast<std::uint32_t>(settings.normalWindowHeight));
+    StoreLe32(bytes, 24u, static_cast<std::uint32_t>(settings.normalWindowDpi));
+    StoreLe32(bytes, 28u, WindowStateChecksum(bytes));
+    return bytes;
+}
+
+bool DecodeWindowPlacement(const std::vector<std::uint8_t>& bytes, AppSettings& settings) {
+    if (bytes.size() != kWindowPlacementRecordSize || LoadLe32(bytes, 0u) != kWindowStateMagic ||
+        LoadLe32(bytes, 4u) != kWindowStateVersion || LoadLe32(bytes, 28u) != WindowStateChecksum(bytes)) return false;
+    AppSettings candidate = settings;
+    candidate.normalWindowPlacementValid = true;
+    candidate.normalWindowLeft = static_cast<std::int32_t>(LoadLe32(bytes, 8u));
+    candidate.normalWindowTop = static_cast<std::int32_t>(LoadLe32(bytes, 12u));
+    candidate.normalWindowWidth = static_cast<std::int32_t>(LoadLe32(bytes, 16u));
+    candidate.normalWindowHeight = static_cast<std::int32_t>(LoadLe32(bytes, 20u));
+    candidate.normalWindowDpi = static_cast<std::int32_t>(LoadLe32(bytes, 24u));
+    if (!ValidateWindowPlacement(candidate)) return false;
+    settings = candidate;
+    return true;
+}
+
+SettingsPersistenceStore::SettingsPersistenceStore(SettingsPersistenceOptions options)
+    : options_(std::move(options)) {
+    const bool useControlledGuiRoot = options_.settingsPath.empty() && options_.legacySettingsPath.empty() &&
+        options_.windowStatePath.empty() && options_.mutexName.empty() && options_.migrateLegacySettings;
+    const std::wstring controlledRoot = useControlledGuiRoot ? ControlledGuiTestRoot() : std::wstring{};
+    if (!controlledRoot.empty()) {
+        const std::filesystem::path root(controlledRoot);
+        options_.settingsPath = (root / L"settings.ini").wstring();
+        options_.windowStatePath = (root / L"window_state.bin").wstring();
+        options_.legacySettingsPath.clear();
+        options_.migrateLegacySettings = false;
+        options_.mutexName = L"Local\\Qiewer.SettingsWrite.Controlled." +
+            std::to_wstring(StablePathHash(options_.settingsPath));
+        return;
+    }
+    const std::wstring root = KnownFolderLocalAppData();
+    if (options_.settingsPath.empty()) options_.settingsPath =
+        (std::filesystem::path(root) / L"Qiewer" / L"settings.ini").wstring();
+    if (options_.legacySettingsPath.empty()) options_.legacySettingsPath =
+        (std::filesystem::path(root) / L"FastICCView" / L"settings.ini").wstring();
+    if (options_.windowStatePath.empty()) options_.windowStatePath =
+        (std::filesystem::path(options_.settingsPath).parent_path() / L"window_state.bin").wstring();
+    if (options_.mutexName.empty()) options_.mutexName = L"Local\\Qiewer.SettingsWrite";
+}
+
+AppSettings SettingsPersistenceStore::Load() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    HANDLE namedMutex = CreateMutexW(nullptr, FALSE, options_.mutexName.c_str());
+    bool acquired = false;
+    if (namedMutex) {
+        const DWORD result = WaitForSingleObject(namedMutex, kSettingsLoadLockWaitMs);
+        acquired = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    }
+    const std::filesystem::path settingsPath(options_.settingsPath);
+    std::error_code error;
+    if (options_.migrateLegacySettings && !std::filesystem::exists(settingsPath, error)) {
+        error.clear();
+        const std::filesystem::path legacyPath(options_.legacySettingsPath);
+        if (std::filesystem::exists(legacyPath, error)) {
+            error.clear();
+            std::filesystem::create_directories(settingsPath.parent_path(), error);
+            if (!error) std::filesystem::copy_file(legacyPath, settingsPath,
+                std::filesystem::copy_options::skip_existing, error);
+        }
+    }
+    AppSettings settings = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath));
+    bool legacyPlaintext = false;
+    settings.ocrSecretKey = UnprotectSecretFromStorage(settings.ocrSecretKey, &legacyPlaintext);
+    ReadWindowStateFile(options_.windowStatePath, settings);
+    if (acquired && legacyPlaintext && !settings.ocrSecretKey.empty()) {
+        // Save performs the same DPAPI migration as the existing implementation.
+        AppSettings migration = settings;
+        baseline_.reset();
+        if (namedMutex) ReleaseMutex(namedMutex);
+        if (namedMutex) CloseHandle(namedMutex);
+        lock.unlock();
+        Save(migration);
+        return migration;
+    }
+    baseline_ = settings;
+    if (acquired && namedMutex) ReleaseMutex(namedMutex);
+    if (namedMutex) CloseHandle(namedMutex);
+    return settings;
+}
+
+bool SettingsPersistenceStore::Save(AppSettings& settings) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lastError_ = ERROR_SUCCESS;
+    HANDLE namedMutex = CreateMutexW(nullptr, FALSE, options_.mutexName.c_str());
+    if (!namedMutex) { lastError_ = GetLastError(); return false; }
+    const DWORD wait = WaitForSingleObject(namedMutex, kSettingsSaveLockWaitMs);
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        lastError_ = wait == WAIT_FAILED ? GetLastError() : ERROR_LOCK_VIOLATION;
+        CloseHandle(namedMutex); return false;
+    }
+    const auto release = [&] { ReleaseMutex(namedMutex); CloseHandle(namedMutex); };
+    const AppSettings disk = [&] {
+        AppSettings loaded = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath));
+        loaded.ocrSecretKey = UnprotectSecretFromStorage(loaded.ocrSecretKey, nullptr);
+        return loaded;
+    }();
+    const AppSettings merged = MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
+    std::wstring protectedSecret;
+    if (!ProtectSecretForStorage(merged.ocrSecretKey, protectedSecret)) {
+        lastError_ = GetLastError(); release(); return false;
+    }
+    SettingsIniDocument document = EncodeSettingsIni(merged);
+    document.Set(L"OCR", L"SecretKey", protectedSecret);
+    const std::filesystem::path path(options_.settingsPath);
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) { lastError_ = ERROR_PATH_NOT_FOUND; release(); return false; }
+    const auto writeOnce = [&]() {
+        const std::wstring temporary = (path.parent_path() /
+            (L"settings." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(tempSequence_++) + L".ini")).wstring();
+        DeleteFileW(temporary.c_str());
+        if (GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE)) {
+                lastError_ = GetLastError(); return false;
+            }
+        } else {
+            HANDLE empty = CreateFileW(temporary.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (empty == INVALID_HANDLE_VALUE) { lastError_ = GetLastError(); return false; }
+            constexpr std::array<std::uint8_t, 2> utf16LeBom = {0xffu, 0xfeu};
+            DWORD written = 0;
+            const BOOL initialized = WriteFile(empty, utf16LeBom.data(),
+                static_cast<DWORD>(utf16LeBom.size()), &written, nullptr);
+            if (!initialized || written != utf16LeBom.size()) {
+                lastError_ = GetLastError();
+                CloseHandle(empty);
+                DeleteFileW(temporary.c_str());
+                return false;
+            }
+            CloseHandle(empty);
+        }
+        struct Field { const wchar_t* section; const wchar_t* key; };
+        static constexpr std::array<Field, 45> fields = {{
+            {L"Playback", L"DefaultFps"}, {L"Playback", L"AutoLoop"}, {L"Editing", L"CropJpegQuality"},
+            {L"Compression", L"QuickJpegQuality"}, {L"Compression", L"QuickPngQuality"}, {L"Editing", L"OverwriteOriginal"},
+            {L"Editing", L"RotateAutoSave"}, {L"Viewing", L"AutoFit"}, {L"Viewing", L"ToolbarShowOnStartup"},
+            {L"Viewing", L"ToolbarAutoHideEnabled"}, {L"Viewing", L"ToolbarAutoHideSeconds"}, {L"Interaction", L"RightMouseGestures"},
+            {L"Interaction", L"ShowGestureResultHint"}, {L"Interaction", L"PreserveTemporaryGroup"}, {L"Interaction", L"CompareDefaultSync"},
+            {L"Viewing", L"RememberZoomMode"}, {L"Interaction", L"ConfirmDelete"}, {L"Interaction", L"AutoRefreshExternalChanges"},
+            {L"Viewing", L"UiAnimations"}, {L"Window", L"StartMaximized"}, {L"Session", L"OpenLastOnStartup"},
+            {L"Editing", L"AutoSaveEdits"}, {L"Editing", L"ReplaceSourceAfterFormatChange"}, {L"Editing", L"AutoOptimizeStrength"},
+            {L"Editing", L"AutoOptimizeLuminanceStrength"}, {L"Editing", L"AutoOptimizeColorStrength"}, {L"Editing", L"ChromaLastCombineMode"},
+            {L"Editing", L"StaticEditorExecutable"}, {L"Editing", L"RawEditorExecutable"}, {L"Editing", L"PsdEditorExecutable"},
+            {L"Editing", L"AiEditorExecutable"}, {L"Editing", L"EditorAutoDetectionCompleted"}, {L"Session", L"LastViewedPath"},
+            {L"Window", L"NormalPlacementValid"}, {L"Window", L"NormalLeft"}, {L"Window", L"NormalTop"},
+            {L"Window", L"NormalWidth"}, {L"Window", L"NormalHeight"}, {L"Window", L"NormalDpi"},
+            {L"OCR", L"SecretId"}, {L"OCR", L"SecretKey"}, {L"General", L"PreferRasterCompanion"},
+            {L"General", L"DefaultsRevision"}, {L"General", L"AssociationExtensionMask"}, {L"Performance", L"Reserved"}
+        }};
+        bool ok = true;
+        for (const Field& field : fields) {
+            if (std::wstring_view(field.section) == L"Performance") continue;
+            const std::wstring value = document.Get(field.section, field.key);
+            if (!WritePrivateProfileStringW(field.section, field.key, value.c_str(), temporary.c_str())) {
+                lastError_ = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+                ok = false;
+                break;
+            }
+        }
+        // Some Windows profile-API mappings report ERROR_FILE_NOT_FOUND for the
+        // explicit cache-flush form even after every field write succeeded. The
+        // temporary file is still flushed below with FlushFileBuffers, which is
+        // the durability boundary of this atomic writer.
+        if (ok) (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary.c_str());
+        HANDLE file = CreateFileW(temporary.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) { lastError_ = GetLastError(); ok = false; }
+        else {
+            if (!FlushFileBuffers(file)) { lastError_ = GetLastError(); ok = false; }
+            CloseHandle(file);
+        }
+        if (!ok) { DeleteFileW(temporary.c_str()); return false; }
+        BOOL committed = FALSE;
+        if (GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            committed = ReplaceFileW(options_.settingsPath.c_str(), temporary.c_str(), nullptr,
+                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
+        }
+        if (!committed) committed = MoveFileExW(temporary.c_str(), options_.settingsPath.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!committed) { lastError_ = GetLastError(); DeleteFileW(temporary.c_str()); }
+        return committed != FALSE;
+    };
+    bool saved = writeOnce();
+    if (!saved) { Sleep(10u); saved = writeOnce(); }
+    if (saved) { settings = merged; baseline_ = merged; lastError_ = ERROR_SUCCESS; }
+    release();
+    return saved;
+}
+
+bool SettingsPersistenceStore::SaveWindowPlacement(const AppSettings& settings) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return WriteWindowStateFile(options_.windowStatePath, settings, tempSequence_++);
+}
+
+}  // namespace fasticc

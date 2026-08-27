@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8", errors="replace")
+THUMB_H = (ROOT / "src" / "thumbnail_registration.h").read_text(encoding="utf-8", errors="replace")
+THUMB_CPP = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8", errors="replace")
+BADGE = (ROOT / "src" / "thumbnail_badge.h").read_text(encoding="utf-8", errors="replace")
+INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")
+CMYK_SCRIPT = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8", errors="replace")
+AI_RUNTIME_H = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runtime.h").read_text(encoding="utf-8", errors="replace")
+AI_RUNTIME_CPP = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runtime.cpp").read_text(encoding="utf-8", errors="replace")
+AI_DOC_H = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_document.h").read_text(encoding="utf-8", errors="replace")
+AI_DOC = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_document.cpp").read_text(encoding="utf-8", errors="replace")
+AI_WORKER = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_worker.cpp").read_text(encoding="utf-8", errors="replace")
+AI_UI = (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_edit_window.cpp").read_text(encoding="utf-8", errors="replace")
+
+
+def need(condition: bool, message: str) -> None:
+    if not condition:
+        raise SystemExit("FAIL: " + message)
+
+
+def function_body(source: str, signature: str, next_signature: str) -> str:
+    start = source.find(signature)
+    need(start >= 0, f"missing function: {signature}")
+    end = source.find(next_signature, start + len(signature))
+    need(end > start, f"cannot bound function: {signature}")
+    return source[start:end]
+
+# AI editor source ownership: only Illustrator's PDF-compatible vector payload is
+# accepted; no browser/shell/XMP bitmap may become the editing surface.
+ai_entry = function_body(MAIN, "void EnterAiElementEdit()", "void HandleAiPhotoshopSend")
+need("InspectAiDocument(path)" in ai_entry and "HasEmbeddedPdf()" in ai_entry,
+     "AI edit entry no longer requires the PDF-compatible Illustrator payload")
+need("CaptureEmbeddedEditorPreview" not in ai_entry and "hostPreviewBgra" not in ai_entry,
+     "AI edit entry regressed to feeding the browse bitmap into the editor")
+need("hostPreviewBgra" not in (ROOT / "external" / "AiElementEdit" / "src" / "ai_element_edit.h").read_text(encoding="utf-8", errors="replace") and
+     "hostEntryPreview" not in AI_UI,
+     "AiElementEdit still contains a raster host-preview fallback")
+need("document_->RenderViewport(pageIndex, workspaceBounds" in AI_WORKER,
+     "interactive AI preview is not re-rendered from the vector/PDF document")
+
+# Nested Illustrator Forms: PDFium child object bounds are relative to their
+# containing Form, so ancestor matrices must be accumulated before UI/hit/export.
+need("struct FS_MATRIX" in AI_RUNTIME_H and "PageObjGetMatrixFn" in AI_RUNTIME_H and
+     'LoadOptional(api->module, "FPDFPageObj_GetMatrix", api->pageObjGetMatrix);' in AI_RUNTIME_CPP,
+     "FPDFPageObj_GetMatrix support is missing")
+need("AffineMatrix containerToPage{};" in AI_DOC_H,
+     "element records do not retain their containing coordinate system")
+need("childContainerToPage = Compose(containerToPage, formToContainer);" in AI_DOC,
+     "ancestor Form transforms are not accumulated")
+need("record.state.bounds = TransformRect(AiRectF{left, bottom, right, top}, containerToPage);" in AI_DOC,
+     "nested object bounds are not normalized to page coordinates")
+need("AiRectF out = record.state.bounds;" in AI_DOC and
+     "for (const auto child : record.children) out = UnionRect(out, self(self, child));" in AI_DOC,
+     "document bounds can discard the Form page-space fallback")
+need("AiRectF out = element->bounds;" in AI_UI and
+     "out = UnionRect(out, VisibleSubtreeBounds(s, child));" in AI_UI,
+     "UI Fit Artwork can discard the Form page-space fallback")
+need("Compose(pageToContainer," in AI_DOC and
+     "Compose(pageTransform, element->containerToPage)" in AI_DOC,
+     "nested object editing is not converted from page-space to container-space")
+
+# PDF/HDR small-mark repair: badge geometry must scale with the bitmap cache
+# bucket itself, and installer refresh must use Explorer's real current view size.
+need("static_cast<std::int64_t>(size) * 29ll" in BADGE and
+     "scaledFont, 13ll" in BADGE and "29)" not in BADGE[BADGE.index("scaledFont"):BADGE.index("HFONT font")],
+     "baked badge still has a fixed 29px ceiling across cache buckets")
+need("ExplorerIconSize" in THUMB_CPP and "GetViewModeAndIconSize" in THUMB_CPP,
+     "thumbnail refresh does not query Explorer's actual current icon size")
+need("static_cast<UINT>(folderView.iconSize)" in THUMB_CPP and
+     "WTS_FORCEEXTRACTION | WTS_SCALETOREQUESTEDSIZE" in THUMB_CPP,
+     "current-view refresh does not force the exact Explorer cache bucket")
+need("IsBadgeRefreshExtension" in THUMB_CPP and 'L".pdf"' in THUMB_CPP and 'L".hdr"' in THUMB_CPP,
+     "installer badge refresh is not restricted to PDF/HDR")
+need("--thumbnail-cache-refresh-badges-current-view" in MAIN and
+     "RefreshOpenExplorerBadgeThumbnails" in THUMB_H and
+     "QueueCurrentViewBadgeThumbnailRefresh" in INSTALLER,
+     "size-aware PDF/HDR refresh is not connected from installer to Qiewer")
+need('L"--thumbnail-cache-refresh-badges"' not in MAIN and
+     "GetThumbnail(shellItem, 512" not in THUMB_CPP,
+     "obsolete guessed-size badge refresh path is still present")
+post = INSTALLER[INSTALLER.index("if CurStep = ssPostInstall"):]
+need("QueueCurrentViewBadgeThumbnailRefresh" in post and
+     "--thumbnail-cache-refresh-badges-current-view" in INSTALLER,
+     "post-install path does not queue the size-aware badge refresh")
+need("PendingCacheRefresh" not in CMYK_SCRIPT,
+     "dead PendingCacheRefresh state was reintroduced without a consumer")
+
+# Windows default-app program badges are independent from Qiewer's baked format
+# badges and Thumbnail Handler ownership. Old empty TypeOverlay writes are only
+# migrated/restored; active takeover paths must not suppress the Shell badge.
+need("ForceTakeoverTypeOverlay" not in THUMB_CPP and
+     'L"TypeOverlay", L""' not in THUMB_CPP,
+     "thumbnail takeover still suppresses the Windows associated-app overlay")
+need("RestoreLegacyTakeoverTypeOverlay" in THUMB_CPP and
+     "MigrateLegacyTakeoverTypeOverlay" in THUMB_CPP and
+     "DirectTypeOverlay" in THUMB_CPP and "SystemTypeOverlay" in THUMB_CPP,
+     "legacy PDF/HDR TypeOverlay migration is missing")
+need("kUserQiewerProgIdsWithLegacyTypeOverlay" in THUMB_CPP and
+     "current.empty()" in THUMB_CPP,
+     "legacy per-user Qiewer ProgID empty TypeOverlay cleanup is missing")
+need("BackupAndSuppressModelTypeOverlay" not in INSTALLER and
+     "RestoreLegacyModelTypeOverlay" in INSTALLER,
+     "model thumbnail registration still owns TypeOverlay or lacks migration")
+need('ValueName: "TypeOverlay"; ValueData: ""' not in INSTALLER and
+     "'TypeOverlay', '');" not in INSTALLER,
+     "installer still creates empty TypeOverlay suppression values")
+need("--shell-overlay-refresh-current-view" in MAIN and
+     "RefreshExplorerAssociationOverlays" in THUMB_H and
+     "QueueAssociationOverlayRefresh" in INSTALLER,
+     "default-app overlay refresh is not separated from thumbnail pixel refresh")
+
+# Numeric regression for the exact PDF affine convention used by the C++ code.
+def compose(outer, inner):
+    oa, ob, oc, od, oe, of = outer
+    ia, ib, ic, id_, ie, iff = inner
+    return (
+        oa * ia + oc * ib,
+        ob * ia + od * ib,
+        oa * ic + oc * id_,
+        ob * ic + od * id_,
+        oa * ie + oc * iff + oe,
+        ob * ie + od * iff + of,
+    )
+
+
+def inverse(m):
+    a, b, c, d, e, f = m
+    det = a * d - b * c
+    need(abs(det) > 1e-12, "test matrix unexpectedly singular")
+    ia, ib, ic, id_ = d / det, -b / det, -c / det, a / det
+    return ia, ib, ic, id_, -(ia * e + ic * f), -(ib * e + id_ * f)
+
+
+def point(m, p):
+    a, b, c, d, e, f = m
+    x, y = p
+    return a * x + c * y + e, b * x + d * y + f
+
+container_to_page = (2.0, 0.0, 0.0, -1.0, 0.0, 300.0)
+page_edit = (1.0, 0.0, 0.0, 1.0, 30.0, 40.0)
+local_edit = compose(inverse(container_to_page), compose(page_edit, container_to_page))
+for test_point in ((10.0, 100.0), (20.0, 120.0), (-3.0, 7.0)):
+    lhs = point(container_to_page, point(local_edit, test_point))
+    rhs = point(page_edit, point(container_to_page, test_point))
+    need(max(abs(lhs[0] - rhs[0]), abs(lhs[1] - rhs[1])) < 1e-9,
+         "nested Form page-space edit conjugation is mathematically wrong")
+
+# Preserve the established 256px visual size while keeping 512px cache entries
+# exactly scale-equivalent when Explorer downsamples them to 256px.
+def badge_font(size):
+    return max(13, (size * 29 + 128) // 256)
+
+need(badge_font(256) == 29 and badge_font(512) == 58,
+     "badge scale no longer preserves the 256/512 ratio")
+need(abs(badge_font(512) / 2 - badge_font(256)) < 1e-9,
+     "512px cached badge would shrink after 2x downscale")
+
+print("PASS: AI nested-Form matrix math + PDF/HDR cache-stable badge repair contract")

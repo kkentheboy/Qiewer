@@ -1,0 +1,131 @@
+#pragma once
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <queue>
+#include <stdexcept>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace fasticc {
+
+enum class TaskPriority : std::uint8_t {
+    Interactive = 0,
+    Normal = 1,
+    Background = 2
+};
+
+TaskPriority CurrentTaskPriority() noexcept;
+
+class ScopedTaskPriority {
+public:
+    explicit ScopedTaskPriority(TaskPriority priority) noexcept;
+    ~ScopedTaskPriority();
+    ScopedTaskPriority(const ScopedTaskPriority&) = delete;
+    ScopedTaskPriority& operator=(const ScopedTaskPriority&) = delete;
+private:
+    TaskPriority previous_;
+};
+
+class ThreadPool {
+public:
+    explicit ThreadPool(std::size_t workerCount = 0);
+    ~ThreadPool();
+
+    ThreadPool(const ThreadPool&) = delete;
+    ThreadPool& operator=(const ThreadPool&) = delete;
+
+    std::size_t WorkerCount() const noexcept { return workers_.size(); }
+    void DiscardPendingTasks() noexcept;
+    void Shutdown(bool discardPending = true) noexcept;
+
+    template <typename Fn>
+    auto Submit(Fn&& fn, TaskPriority priority = CurrentTaskPriority())
+        -> std::future<typename std::invoke_result_t<Fn>> {
+        using Result = typename std::invoke_result_t<Fn>;
+        auto task = std::make_shared<std::packaged_task<Result()>>(std::forward<Fn>(fn));
+        std::future<Result> future = task->get_future();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) throw std::runtime_error("thread pool is stopping");
+            QueuedTask queued;
+            queued.priority = priority;
+            queued.sequence = sequence_++;
+            queued.task = [task]() { (*task)(); };
+            tasks_.push(std::move(queued));
+        }
+        condition_.notify_one();
+        return future;
+    }
+
+private:
+    struct QueuedTask {
+        TaskPriority priority = TaskPriority::Normal;
+        std::uint64_t sequence = 0;
+        std::function<void()> task;
+    };
+    struct TaskCompare {
+        bool operator()(const QueuedTask& left, const QueuedTask& right) const noexcept {
+            if (left.priority != right.priority) {
+                return static_cast<unsigned int>(left.priority) >
+                    static_cast<unsigned int>(right.priority);
+            }
+            return left.sequence > right.sequence;
+        }
+    };
+
+    void WorkerLoop();
+
+    std::mutex mutex_;
+    std::condition_variable condition_;
+    std::priority_queue<QueuedTask, std::vector<QueuedTask>, TaskCompare> tasks_;
+    std::vector<std::thread> workers_;
+    std::uint64_t sequence_ = 0;
+    bool stopping_ = false;
+};
+
+ThreadPool& GlobalThreadPool();
+
+// Synchronous bounded parallel-for built on the shared process-wide pool.
+// The caller normally runs on a module worker, not a pool thread; nested image
+// kernels therefore reuse a bounded native-thread set instead of oversubscribing.
+template <typename Fn>
+bool ParallelFor(
+    std::size_t begin,
+    std::size_t end,
+    std::size_t minimumChunk,
+    Fn&& fn,
+    const std::function<bool()>& shouldCancel = {},
+    TaskPriority priority = CurrentTaskPriority()) {
+    if (end <= begin) return true;
+    const std::size_t total = end - begin;
+    ThreadPool& pool = GlobalThreadPool();
+    const std::size_t workerCount = std::max<std::size_t>(1u, pool.WorkerCount());
+    const std::size_t useful = std::max<std::size_t>(1u, (total + minimumChunk - 1u) / minimumChunk);
+    const std::size_t taskCount = std::min(workerCount, useful);
+    if (taskCount <= 1u) {
+        fn(begin, end);
+        return !(shouldCancel && shouldCancel());
+    }
+
+    const std::size_t chunk = (total + taskCount - 1u) / taskCount;
+    std::vector<std::future<void>> futures;
+    futures.reserve(taskCount);
+    for (std::size_t task = 0; task < taskCount; ++task) {
+        const std::size_t first = begin + task * chunk;
+        const std::size_t last = std::min(end, first + chunk);
+        if (first >= last) break;
+        futures.emplace_back(pool.Submit([first, last, &fn]() { fn(first, last); }, priority));
+    }
+    for (auto& future : futures) future.get();
+    return !(shouldCancel && shouldCancel());
+}
+
+}  // namespace fasticc

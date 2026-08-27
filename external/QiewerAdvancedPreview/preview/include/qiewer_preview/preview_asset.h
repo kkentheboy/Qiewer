@@ -1,0 +1,137 @@
+#pragma once
+#include <qiewer_preview/preview_api.h>
+#include <DirectXMath.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace qiewer::preview {
+
+enum class TextureStorage : uint8_t {
+    Rgba8 = 0,
+    Dds = 1,
+};
+
+struct TextureImageData {
+    int width = 0;
+    int height = 0;
+    TextureStorage storage = TextureStorage::Rgba8;
+    std::vector<uint8_t> rgba8;
+    // DDS stays in its native BC/uncompressed payload so D3D11 can upload it
+    // directly without a large CPU-side decompression copy.
+    std::vector<uint8_t> encoded;
+    std::wstring sourceLabel;
+    bool empty() const {
+        if (width <= 0 || height <= 0) return true;
+        return storage == TextureStorage::Dds ? encoded.empty() : rgba8.empty();
+    }
+};
+using TextureImagePtr = std::shared_ptr<TextureImageData>;
+
+enum class AlphaMode : uint8_t {
+    Opaque = 0,
+    Mask = 1,
+    Blend = 2,
+};
+
+enum class TextureWrap : uint8_t {
+    Repeat = 0,
+    Clamp = 1,
+    Mirror = 2,
+};
+enum class TextureFilter : uint8_t {
+    Linear = 0,
+    Nearest = 1,
+};
+
+struct TextureSamplingData {
+    uint8_t texCoord = 0; // 0 => TEXCOORD_0, 1 => TEXCOORD_1
+    DirectX::XMFLOAT2 offset{0.0f, 0.0f};
+    DirectX::XMFLOAT2 scale{1.0f, 1.0f};
+    float rotation = 0.0f;
+    TextureWrap wrapU = TextureWrap::Repeat;
+    TextureWrap wrapV = TextureWrap::Repeat;
+    TextureFilter filter = TextureFilter::Linear;
+    uint8_t channel = 0; // scalar maps: 0=R, 1=G, 2=B, 3=A
+};
+
+struct Vertex {
+    DirectX::XMFLOAT3 position{};
+    DirectX::XMFLOAT3 normal{0, 1, 0};
+    DirectX::XMFLOAT2 uv0{};
+    DirectX::XMFLOAT2 uv1{};
+    DirectX::XMFLOAT4 tangent{1, 0, 0, 1};
+};
+
+struct MaterialData {
+    DirectX::XMFLOAT4 baseColor{0.78f, 0.78f, 0.80f, 1.0f};
+    float metallic = 0.0f;
+    float roughness = 0.55f;
+    float ao = 1.0f;
+    float normalScale = 1.0f;
+    float normalYSign = 1.0f;
+    float heightScale = 0.035f;
+    float opacity = 1.0f;
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    float alphaCutoff = 0.5f;
+    bool doubleSided = true;
+
+    TextureImagePtr baseColorTexture;
+    TextureImagePtr normalTexture;
+    TextureImagePtr roughnessTexture;
+    TextureImagePtr metallicTexture;
+    TextureImagePtr aoTexture;
+    TextureImagePtr heightTexture;
+    TextureImagePtr opacityTexture;
+
+    TextureSamplingData baseColorSampling;
+    TextureSamplingData normalSampling;
+    TextureSamplingData roughnessSampling;
+    TextureSamplingData metallicSampling;
+    TextureSamplingData aoSampling;
+    TextureSamplingData heightSampling;
+    TextureSamplingData opacitySampling;
+};
+
+struct SubmeshData {
+    uint32_t indexStart = 0;
+    uint32_t indexCount = 0;
+    uint32_t materialIndex = 0;
+    DirectX::XMFLOAT3 center{};
+};
+
+struct ModelData {
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<MaterialData> materials;
+    std::vector<SubmeshData> submeshes;
+    DirectX::XMFLOAT3 boundsMin{};
+    DirectX::XMFLOAT3 boundsMax{};
+    std::wstring sourcePath;
+    std::wstring formatLabel;
+    std::wstring materialSetName;
+    bool materialPreview = false;
+
+    bool empty() const { return vertices.empty() || indices.empty(); }
+};
+
+struct HdrImageData {
+    int width = 0;
+    int height = 0;
+    // Native half-float RGBA payload. Keeping EXR in half precision avoids the old
+    // Rgba-half -> float32 RGBA -> half conversion chain and cuts peak CPU memory.
+    std::vector<uint16_t> rgba16;
+    std::wstring sourcePath;
+    // Explicit environment evidence (eg. OpenEXR envmap=LATLONG). This enables
+    // the Advanced Preview button but normal browsing still stays in 2D until
+    // the host explicitly enters Hdr360 mode.
+    bool explicitEquirectangular = false;
+    // 2:1 without explicit metadata is only a hint. It may also enable the
+    // Advanced Preview button, but never forces 360 during normal browsing.
+    bool suggestedEquirectangular = false;
+    bool empty() const { return width <= 0 || height <= 0 || rgba16.empty(); }
+};
+
+
+} // namespace qiewer::preview

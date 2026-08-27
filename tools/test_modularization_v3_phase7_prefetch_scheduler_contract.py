@@ -1,0 +1,79 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
+CACHE = (ROOT / "src/image_cache_runtime.h").read_text(encoding="utf-8")
+
+
+def section(begin: str, end: str) -> str:
+    start = MAIN.find(begin)
+    assert start >= 0, f"missing {begin}"
+    finish = MAIN.find(end, start + len(begin))
+    assert finish >= 0, f"missing {end}"
+    return MAIN[start:finish]
+
+# Scheduler policy/state must be behind intent-level APIs.
+for token in (
+    "QueuePrefetchCandidate", "WaitTakePrefetch", "TryBeginPrefetch",
+    "CompletePrefetchInFlight", "RecordPrefetchFailure", "RecordPrefetchSuccess",
+    "ResetPrefetchForNewEpoch", "PreparePrefetchWorkers",
+    "RequestPrefetchWorkersStop", "ResetPrefetchAfterStop",
+    "TryMarkPrefetchNotificationPending", "ClearPrefetchNotificationPending",
+):
+    assert token in CACHE, token
+
+# Phase 7 retires the mutable scheduler surface. Read-only status methods and
+# OS thread handles are allowed; queue/maps/stop/condition/tickets are not.
+for forbidden in (
+    "PrefetchQueue() noexcept", "PrefetchInFlight() noexcept",
+    "PrefetchFailedEpoch() noexcept", "PrefetchFailureAttempts() noexcept",
+    "PrefetchRetryAfterTick() noexcept", "SequenceFailedPaths() noexcept",
+    "SequenceFailedCount() noexcept", "PrefetchBatchTicket() noexcept",
+    "PrefetchNotificationPending() noexcept",
+    "PrefetchFailureNotificationPending() noexcept",
+    "PrefetchCondition() noexcept", "StopPrefetch() noexcept",
+    "PrefetchThreads() noexcept",
+):
+    assert forbidden not in CACHE, forbidden
+
+for forbidden in (
+    "imageCache_.PrefetchQueue()", "imageCache_.PrefetchInFlight()",
+    "imageCache_.PrefetchFailedEpoch()", "imageCache_.PrefetchFailureAttempts()",
+    "imageCache_.PrefetchRetryAfterTick()", "imageCache_.SequenceFailedPaths()",
+    "imageCache_.PrefetchBatchTicket()", "imageCache_.PrefetchCondition()",
+    "imageCache_.StopPrefetch()", "imageCache_.PrefetchThreads()",
+):
+    assert forbidden not in MAIN, forbidden
+
+worker = section("void StartPrefetchWorker()", "void RequestPrefetchWorkersStop()")
+for token in (
+    "imageCache_.PreparePrefetchWorkers(workerCount);",
+    "imageCache_.WaitTakePrefetch(",
+    "imageCache_.TryBeginPrefetch(request)",
+    "imageCache_.CompletePrefetchInFlight(request.path, request.epoch);",
+    "imageCache_.RecordPrefetchFailure(",
+    "imageCache_.RecordPrefetchSuccess(request.path, request.sequenceProxy);",
+    "imageCache_.TryMarkPrefetchNotificationPending(false)",
+    "imageCache_.TryMarkPrefetchNotificationPending(true)",
+    "imageCache_.StoreCpuImage(request.path, image, decodedIdentity, false);",
+):
+    assert token in worker, token
+
+# Scheduler cancellation must preserve old in-flight ownership until the worker
+# unwinds, while clearing queued/retry state for the new epoch.
+cancel = section("void CancelSpeculativePrefetch()", "void PauseSpeculativePrefetchForViewportInteraction()")
+assert "imageCache_.ResetPrefetchForNewEpoch(" in cancel
+assert "Preserve in-flight ownership until the cancelled worker unwinds" in CACHE
+assert "prefetchInFlight_.clear();" not in CACHE[CACHE.find("void ResetPrefetchForNewEpoch"):CACHE.find("void ClearCpuAndPrefetchBookkeepingForContextChange")]
+
+stop = section("void RequestPrefetchWorkersStop()", "static size_t DecodedImageByteSize")
+assert "imageCache_.RequestPrefetchWorkersStop();" in stop
+assert "imageCache_.ResetPrefetchAfterStop();" in stop
+
+# Context/cache invalidation may clear speculative queue/failure bookkeeping but
+# must not expose those containers back to ViewerApp.
+clear_all = section("void ClearAllMemoryCaches(bool reloadCurrent)", "void OpenSettings(")
+assert "imageCache_.ClearCpuAndPrefetchBookkeepingForContextChange();" in clear_all
+assert "imageCache_.PrefetchQueue()" not in clear_all
+
+print("PASS: Phase 7 prefetch scheduler behavior is encapsulated")

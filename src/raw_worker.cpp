@@ -1,0 +1,1470 @@
+#include "raw_worker.h"
+#include "atomic_file_writer.h"
+#include "diagnostics.h"
+
+#include <wincodec.h>
+#include <shobjidl_core.h>
+#include <shlwapi.h>
+#include <propvarutil.h>
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cmath>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "shlwapi.lib")
+
+namespace fasticc {
+namespace {
+
+constexpr std::size_t kMaximumPreviewBytes = 128u * 1024u * 1024u;
+constexpr std::size_t kMaximumFullRawBytes = 768u * 1024u * 1024u;
+constexpr std::size_t kFastHeadBytes = 48u * 1024u * 1024u;
+constexpr std::size_t kFastTailBytes = 16u * 1024u * 1024u;
+
+std::wstring QuoteArgument(const std::wstring& value) {
+    std::wstring quoted = L"\"";
+    std::size_t backslashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        if (ch == L'\"') {
+            quoted.append(backslashes * 2 + 1, L'\\');
+            quoted.push_back(L'\"');
+            backslashes = 0;
+            continue;
+        }
+        quoted.append(backslashes, L'\\');
+        backslashes = 0;
+        quoted.push_back(ch);
+    }
+    quoted.append(backslashes * 2, L'\\');
+    quoted.push_back(L'\"');
+    return quoted;
+}
+
+std::wstring ExecutablePath() {
+    std::vector<wchar_t> buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) {
+        return {};
+    }
+    return std::wstring(buffer.data(), length);
+}
+
+std::wstring LocalAppDataFolder() {
+    std::vector<wchar_t> buffer(32768, L'\0');
+    const DWORD length = GetEnvironmentVariableW(
+        L"LOCALAPPDATA", buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) {
+        return {};
+    }
+    return std::wstring(buffer.data(), length);
+}
+
+std::uint64_t Fnv1a64(const void* data, std::size_t size, std::uint64_t seed = 1469598103934665603ull) {
+    const auto* bytes = static_cast<const unsigned char*>(data);
+    std::uint64_t hash = seed;
+    for (std::size_t index = 0; index < size; ++index) {
+        hash ^= bytes[index];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+UINT NormalizeRawPreviewEdge(UINT edge) noexcept {
+    edge = std::clamp<UINT>(edge == 0u ? 2048u : edge, 512u, 4096u);
+    if (edge <= 1280u) return 1280u;
+    if (edge <= 2048u) return 2048u;
+    if (edge <= 2560u) return 2560u;
+    return 4096u;
+}
+
+std::wstring PersistentPreviewPath(const std::wstring& source, UINT edge, bool allowShell) {
+    edge = NormalizeRawPreviewEdge(edge);
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &attributes)) {
+        return {};
+    }
+    const std::wstring localAppData = LocalAppDataFolder();
+    if (localAppData.empty()) return {};
+
+    std::uint64_t hash = Fnv1a64(source.data(), source.size() * sizeof(wchar_t));
+    hash = Fnv1a64(&attributes.nFileSizeHigh, sizeof(attributes.nFileSizeHigh), hash);
+    hash = Fnv1a64(&attributes.nFileSizeLow, sizeof(attributes.nFileSizeLow), hash);
+    hash = Fnv1a64(&attributes.ftLastWriteTime, sizeof(attributes.ftLastWriteTime), hash);
+    hash = Fnv1a64(&edge, sizeof(edge), hash);
+    const BYTE shell = allowShell ? 1u : 0u;
+    hash = Fnv1a64(&shell, sizeof(shell), hash);
+    constexpr std::uint32_t kCacheVersion = 6;
+    hash = Fnv1a64(&kCacheVersion, sizeof(kCacheVersion), hash);
+
+    wchar_t hashText[32]{};
+    swprintf_s(hashText, L"%016llx", static_cast<unsigned long long>(hash));
+    const std::filesystem::path folder =
+        std::filesystem::path(localAppData) / L"Qiewer" / L"RawCache";
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    if (error) return {};
+    const std::filesystem::path target = folder / (std::wstring(hashText) + L".preview");
+    // Preserve useful cache work across the FastICCView -> Qiewer rename. Move
+    // individual cache entries lazily instead of copying a potentially huge RAW
+    // cache during application startup.
+    if (!std::filesystem::exists(target, error)) {
+        error.clear();
+        const std::filesystem::path legacy = std::filesystem::path(localAppData) /
+            L"FastICCView" / L"RawCache" / target.filename();
+        if (std::filesystem::exists(legacy, error)) {
+            error.clear();
+            std::filesystem::rename(legacy, target, error);
+            if (error) {
+                error.clear();
+                std::filesystem::copy_file(legacy, target,
+                    std::filesystem::copy_options::skip_existing, error);
+            }
+        }
+        error.clear();
+    }
+    return target.wstring();
+}
+
+std::wstring PersistentFailurePath(const std::wstring& previewPath) {
+    if (previewPath.empty()) return {};
+    std::filesystem::path path(previewPath);
+    path.replace_extension(L".fail");
+    return path.wstring();
+}
+
+bool ReadPersistentFailure(const std::wstring& path, HRESULT& result) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    FILETIME writeTime{};
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const bool hasTime = GetFileTime(file, nullptr, nullptr, &writeTime) != FALSE;
+    ULARGE_INTEGER written{};
+    ULARGE_INTEGER current{};
+    written.LowPart = writeTime.dwLowDateTime;
+    written.HighPart = writeTime.dwHighDateTime;
+    current.LowPart = now.dwLowDateTime;
+    current.HighPart = now.dwHighDateTime;
+    constexpr ULONGLONG kFailureTtl100Ns = 10ull * 60ull * 10000000ull;
+    if (!hasTime || current.QuadPart < written.QuadPart ||
+        current.QuadPart - written.QuadPart > kFailureTtl100Ns) {
+        CloseHandle(file);
+        DeleteFileW(path.c_str());
+        return false;
+    }
+
+    DWORD read = 0;
+    HRESULT value = E_FAIL;
+    const BOOL ok = ReadFile(file, &value, sizeof(value), &read, nullptr);
+    CloseHandle(file);
+    if (!ok || read != sizeof(value)) {
+        DeleteFileW(path.c_str());
+        return false;
+    }
+    result = value;
+    return true;
+}
+
+void WritePersistentFailure(const std::wstring& path, HRESULT result) {
+    if (path.empty()) return;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(file, &result, sizeof(result), &written, nullptr);
+    // Failure markers are disposable cache metadata. Closing the handle is
+    // sufficient; forcing every marker to physical storage stalls RAW navigation.
+    CloseHandle(file);
+    if (written != sizeof(result)) DeleteFileW(path.c_str());
+}
+
+void TrimPersistentRawCache(std::uintmax_t maximumBytes = 1024ull * 1024ull * 1024ull) {
+    const std::wstring localAppData = LocalAppDataFolder();
+    if (localAppData.empty()) return;
+    const std::filesystem::path folder =
+        std::filesystem::path(localAppData) / L"Qiewer" / L"RawCache";
+    std::error_code error;
+    if (!std::filesystem::exists(folder, error)) return;
+
+    struct Entry {
+        std::filesystem::path path;
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type modified{};
+    };
+    std::vector<Entry> entries;
+    std::uintmax_t total = 0;
+    for (const auto& item : std::filesystem::directory_iterator(folder, error)) {
+        if (error) break;
+        if (!item.is_regular_file(error)) continue;
+        Entry entry;
+        entry.path = item.path();
+        entry.size = item.file_size(error);
+        if (error) { error.clear(); continue; }
+        entry.modified = item.last_write_time(error);
+        if (error) { error.clear(); continue; }
+        total += entry.size;
+        entries.push_back(std::move(entry));
+    }
+    if (total <= maximumBytes) return;
+    std::sort(entries.begin(), entries.end(), [](const Entry& left, const Entry& right) {
+        return left.modified < right.modified;
+    });
+    for (const Entry& entry : entries) {
+        if (total <= maximumBytes * 9ull / 10ull) break;
+        std::filesystem::remove(entry.path, error);
+        if (!error) total = total > entry.size ? total - entry.size : 0;
+        error.clear();
+    }
+}
+
+std::wstring TemporaryPreviewPath() {
+    std::vector<wchar_t> temp(MAX_PATH + 1, L'\0');
+    DWORD length = GetTempPathW(static_cast<DWORD>(temp.size()), temp.data());
+    if (length == 0 || length >= temp.size()) {
+        return {};
+    }
+    static std::atomic<unsigned long> counter{0};
+    const std::filesystem::path folder = std::filesystem::path(temp.data()) / L"Qiewer";
+    std::error_code error;
+    std::filesystem::create_directories(folder, error);
+    const std::wstring name = L"raw_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(counter.fetch_add(1)) + L".preview";
+    return (folder / name).wstring();
+}
+
+bool ReadFileLimited(
+    const std::wstring& path,
+    std::vector<BYTE>& output,
+    std::size_t maximumBytes = kMaximumPreviewBytes) {
+    output.clear();
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    LARGE_INTEGER size{};
+    const bool valid = GetFileSizeEx(file, &size) && size.QuadPart > 0 &&
+        static_cast<unsigned long long>(size.QuadPart) <=
+            static_cast<unsigned long long>(maximumBytes);
+    if (!valid) {
+        CloseHandle(file);
+        return false;
+    }
+    try {
+        output.resize(static_cast<std::size_t>(size.QuadPart));
+    } catch (...) {
+        CloseHandle(file);
+        output.clear();
+        return false;
+    }
+    DWORD read = 0;
+    std::size_t offset = 0;
+    while (offset < output.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(output.size() - offset, 16u * 1024u * 1024u));
+        if (!ReadFile(file, output.data() + offset, chunk, &read, nullptr) || read == 0) {
+            output.clear();
+            break;
+        }
+        offset += read;
+    }
+    CloseHandle(file);
+    return !output.empty();
+}
+
+bool WriteBytes(const std::wstring& path, const BYTE* data, std::size_t size) {
+    // RAW previews are rebuildable cache data. Do not force a durable flush.
+    return WriteFileBytes(path, data, size);
+}
+
+bool WriteBytesAtomic(const std::wstring& path, const BYTE* data, std::size_t size) {
+    AtomicWriteOptions options;
+    options.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED;
+    return WriteFileAtomically(path, data, size, options);
+}
+
+struct EmbeddedPreviewCandidate {
+    std::size_t offset = 0;
+    std::size_t length = 0;
+    UINT width = 0;
+    UINT height = 0;
+};
+
+UINT CandidateEdge(const EmbeddedPreviewCandidate& candidate) noexcept {
+    return std::max(candidate.width, candidate.height);
+}
+
+bool ReadJpegDimensions(
+    const BYTE* bytes,
+    std::size_t length,
+    std::size_t offset,
+    std::size_t jpegLength,
+    UINT& width,
+    UINT& height) noexcept {
+    width = 0;
+    height = 0;
+    if (!bytes || offset > length || jpegLength > length - offset || jpegLength < 4u) return false;
+    const BYTE* jpeg = bytes + offset;
+    if (jpeg[0] != 0xFF || jpeg[1] != 0xD8) return false;
+    std::size_t position = 2u;
+    const std::size_t end = jpegLength;
+    while (position + 3u < end) {
+        while (position < end && jpeg[position] == 0xFF) ++position;
+        if (position >= end) break;
+        const BYTE marker = jpeg[position++];
+        if (marker == 0xD8 || marker == 0xD9) continue;
+        if (marker == 0xDA) break;
+        if (position + 1u >= end) break;
+        const std::size_t segmentLength =
+            (static_cast<std::size_t>(jpeg[position]) << 8u) | jpeg[position + 1u];
+        if (segmentLength < 2u || segmentLength > end - position) break;
+        const bool sof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (sof && segmentLength >= 7u) {
+            height = (static_cast<UINT>(jpeg[position + 3u]) << 8u) | jpeg[position + 4u];
+            width = (static_cast<UINT>(jpeg[position + 5u]) << 8u) | jpeg[position + 6u];
+            return width != 0u && height != 0u;
+        }
+        position += segmentLength;
+    }
+    return false;
+}
+
+bool BetterPreviewCandidate(
+    const EmbeddedPreviewCandidate& candidate,
+    const EmbeddedPreviewCandidate& current,
+    UINT requestedEdge) noexcept {
+    if (candidate.length == 0u) return false;
+    if (current.length == 0u) return true;
+    const UINT candidateEdge = CandidateEdge(candidate);
+    const UINT currentEdge = CandidateEdge(current);
+    if (candidateEdge != 0u && currentEdge != 0u && requestedEdge != 0u) {
+        const bool candidateEnough = candidateEdge >= requestedEdge;
+        const bool currentEnough = currentEdge >= requestedEdge;
+        if (candidateEnough != currentEnough) return candidateEnough;
+        if (candidateEnough) {
+            if (candidateEdge != currentEdge) return candidateEdge < currentEdge;
+        } else if (candidateEdge != currentEdge) {
+            return candidateEdge > currentEdge;
+        }
+    } else if (candidateEdge != currentEdge) {
+        return candidateEdge > currentEdge;
+    }
+    return candidate.length > current.length;
+}
+
+bool ReadU16(const BYTE* bytes, std::size_t length, std::size_t offset, bool littleEndian, std::uint16_t& value) {
+    if (!bytes || offset > length || length - offset < 2u) return false;
+    value = littleEndian
+        ? static_cast<std::uint16_t>(bytes[offset] | (static_cast<std::uint16_t>(bytes[offset + 1]) << 8u))
+        : static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[offset]) << 8u) | bytes[offset + 1]);
+    return true;
+}
+
+bool ReadU32(const BYTE* bytes, std::size_t length, std::size_t offset, bool littleEndian, std::uint32_t& value) {
+    if (!bytes || offset > length || length - offset < 4u) return false;
+    if (littleEndian) {
+        value = static_cast<std::uint32_t>(bytes[offset]) |
+            (static_cast<std::uint32_t>(bytes[offset + 1]) << 8u) |
+            (static_cast<std::uint32_t>(bytes[offset + 2]) << 16u) |
+            (static_cast<std::uint32_t>(bytes[offset + 3]) << 24u);
+    } else {
+        value = (static_cast<std::uint32_t>(bytes[offset]) << 24u) |
+            (static_cast<std::uint32_t>(bytes[offset + 1]) << 16u) |
+            (static_cast<std::uint32_t>(bytes[offset + 2]) << 8u) |
+            static_cast<std::uint32_t>(bytes[offset + 3]);
+    }
+    return true;
+}
+
+std::size_t TiffTypeWidth(std::uint16_t type) {
+    switch (type) {
+        case 1: case 2: case 6: case 7: return 1u;
+        case 3: case 8: return 2u;
+        case 4: case 9: case 11: return 4u;
+        case 5: case 10: case 12: return 8u;
+        default: return 0u;
+    }
+}
+
+bool ReadTiffUnsignedValue(
+    const BYTE* bytes,
+    std::size_t length,
+    std::size_t tiffBase,
+    std::size_t entryOffset,
+    bool littleEndian,
+    std::uint16_t type,
+    std::uint32_t count,
+    std::size_t index,
+    std::uint32_t& value) {
+    const std::size_t width = TiffTypeWidth(type);
+    if (width == 0 || index >= count || (type != 1 && type != 3 && type != 4)) return false;
+    if (count > std::numeric_limits<std::size_t>::max() / width) return false;
+    const std::size_t bytesNeeded = static_cast<std::size_t>(count) * width;
+    std::size_t dataOffset = entryOffset + 8u;
+    if (bytesNeeded > 4u) {
+        std::uint32_t relative = 0;
+        if (!ReadU32(bytes, length, entryOffset + 8u, littleEndian, relative)) return false;
+        if (relative > length || tiffBase > length - relative) return false;
+        dataOffset = tiffBase + static_cast<std::size_t>(relative);
+    }
+    if (index > (std::numeric_limits<std::size_t>::max() - dataOffset) / width) return false;
+    dataOffset += index * width;
+    if (type == 1) {
+        if (dataOffset >= length) return false;
+        value = bytes[dataOffset];
+        return true;
+    }
+    if (type == 3) {
+        std::uint16_t shortValue = 0;
+        if (!ReadU16(bytes, length, dataOffset, littleEndian, shortValue)) return false;
+        value = shortValue;
+        return true;
+    }
+    return ReadU32(bytes, length, dataOffset, littleEndian, value);
+}
+
+void ParseTiffPreviewCandidates(
+    const BYTE* bytes,
+    std::size_t length,
+    std::size_t tiffBase,
+    std::vector<EmbeddedPreviewCandidate>& candidates) {
+    if (!bytes || tiffBase > length || length - tiffBase < 8u) return;
+    const bool littleEndian = bytes[tiffBase] == 'I' && bytes[tiffBase + 1] == 'I';
+    const bool bigEndian = bytes[tiffBase] == 'M' && bytes[tiffBase + 1] == 'M';
+    if (!littleEndian && !bigEndian) return;
+    std::uint16_t magic = 0;
+    if (!ReadU16(bytes, length, tiffBase + 2u, littleEndian, magic) || magic != 42u) return;
+    std::uint32_t firstIfd = 0;
+    if (!ReadU32(bytes, length, tiffBase + 4u, littleEndian, firstIfd)) return;
+
+    std::vector<std::uint32_t> pending;
+    pending.push_back(firstIfd);
+    std::vector<std::uint32_t> visited;
+    while (!pending.empty() && visited.size() < 64u) {
+        const std::uint32_t relativeIfd = pending.back();
+        pending.pop_back();
+        if (relativeIfd == 0 || std::find(visited.begin(), visited.end(), relativeIfd) != visited.end()) continue;
+        visited.push_back(relativeIfd);
+        if (relativeIfd > length || tiffBase > length - relativeIfd) continue;
+        const std::size_t ifd = tiffBase + relativeIfd;
+        std::uint16_t entryCount = 0;
+        if (!ReadU16(bytes, length, ifd, littleEndian, entryCount)) continue;
+        if (entryCount > 4096u) continue;
+        const std::size_t entriesStart = ifd + 2u;
+        if (entriesStart > length || static_cast<std::size_t>(entryCount) > (length - entriesStart) / 12u) continue;
+
+        std::uint32_t jpegOffset = 0;
+        std::uint32_t jpegLength = 0;
+        for (std::size_t index = 0; index < entryCount; ++index) {
+            const std::size_t entry = entriesStart + index * 12u;
+            std::uint16_t tag = 0;
+            std::uint16_t type = 0;
+            std::uint32_t count = 0;
+            if (!ReadU16(bytes, length, entry, littleEndian, tag) ||
+                !ReadU16(bytes, length, entry + 2u, littleEndian, type) ||
+                !ReadU32(bytes, length, entry + 4u, littleEndian, count)) {
+                continue;
+            }
+            std::uint32_t value = 0;
+            if (tag == 0x0201u && ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value)) {
+                jpegOffset = value;
+            } else if (tag == 0x0202u && ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value)) {
+                jpegLength = value;
+            } else if (tag == 0x014Au || tag == 0x8769u || tag == 0x8825u) {
+                const std::uint32_t limit = std::min<std::uint32_t>(count, 64u);
+                for (std::uint32_t item = 0; item < limit; ++item) {
+                    if (ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, item, value) && value != 0u) {
+                        pending.push_back(value);
+                    }
+                }
+            }
+        }
+
+        if (jpegOffset != 0u && jpegLength >= 32u * 1024u && jpegLength <= kMaximumPreviewBytes &&
+            jpegOffset <= length && tiffBase <= length - jpegOffset) {
+            const std::size_t absolute = tiffBase + static_cast<std::size_t>(jpegOffset);
+            const std::size_t candidateLength = static_cast<std::size_t>(jpegLength);
+            if (absolute <= length && candidateLength <= length - absolute &&
+                candidateLength >= 2u && bytes[absolute] == 0xFF && bytes[absolute + 1] == 0xD8) {
+                EmbeddedPreviewCandidate candidate{absolute, candidateLength};
+                ReadJpegDimensions(bytes, length, absolute, candidateLength, candidate.width, candidate.height);
+                candidates.push_back(candidate);
+            }
+        }
+
+        const std::size_t nextOffsetPosition = entriesStart + static_cast<std::size_t>(entryCount) * 12u;
+        std::uint32_t nextIfd = 0;
+        if (ReadU32(bytes, length, nextOffsetPosition, littleEndian, nextIfd) && nextIfd != 0u) {
+            pending.push_back(nextIfd);
+        }
+    }
+}
+
+bool FindStructuredEmbeddedPreview(
+    const BYTE* bytes,
+    std::size_t length,
+    UINT requestedEdge,
+    EmbeddedPreviewCandidate& best) {
+    if (!bytes || length < 8u) return false;
+    std::vector<EmbeddedPreviewCandidate> candidates;
+    const std::size_t headerSearch = std::min<std::size_t>(length, 1024u * 1024u);
+    for (std::size_t offset = 0; offset + 8u <= headerSearch; ++offset) {
+        const bool tiffHeader =
+            ((bytes[offset] == 'I' && bytes[offset + 1] == 'I' && bytes[offset + 2] == 42 && bytes[offset + 3] == 0) ||
+             (bytes[offset] == 'M' && bytes[offset + 1] == 'M' && bytes[offset + 2] == 0 && bytes[offset + 3] == 42));
+        if (!tiffHeader) continue;
+        ParseTiffPreviewCandidates(bytes, length, offset, candidates);
+        offset += 3u;
+    }
+    for (const auto& candidate : candidates) {
+        if (BetterPreviewCandidate(candidate, best, requestedEdge)) best = candidate;
+    }
+    return best.length > 0u;
+}
+
+bool ExtractEmbeddedJpegToBytes(
+    const std::wstring& source,
+    std::vector<BYTE>& output,
+    UINT requestedEdge = 0u,
+    const std::function<bool()>& shouldCancel = {}) {
+    output.clear();
+    if (shouldCancel && shouldCancel()) return false;
+    requestedEdge = requestedEdge == 0u ? 0u : NormalizeRawPreviewEdge(requestedEdge);
+    HANDLE file = CreateFileW(
+        source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart <= 0 ||
+        static_cast<unsigned long long>(fileSize.QuadPart) > std::numeric_limits<std::size_t>::max()) {
+        CloseHandle(file);
+        return false;
+    }
+    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mapping) {
+        CloseHandle(file);
+        return false;
+    }
+    const BYTE* bytes = static_cast<const BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    if (!bytes) {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        return false;
+    }
+
+    const std::size_t length = static_cast<std::size_t>(fileSize.QuadPart);
+    EmbeddedPreviewCandidate best{};
+    FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best);
+
+    auto enough = [&]() noexcept {
+        return requestedEdge != 0u && CandidateEdge(best) >= requestedEdge;
+    };
+    auto scan = [&](std::size_t begin, std::size_t end) {
+        begin = std::min(begin, length);
+        end = std::min(end, length);
+        std::size_t position = begin;
+        std::size_t start = std::numeric_limits<std::size_t>::max();
+        while (position + 1u < end) {
+            if (shouldCancel && shouldCancel()) return;
+            const std::size_t remaining = end - position - 1u;
+            // Bound each memchr chunk so superseded RAW navigation can stop
+            // after at most ~1 MiB of additional demand-paged scanning.
+            const std::size_t chunk = std::min<std::size_t>(remaining, 1024u * 1024u);
+            const void* found = memchr(bytes + position, 0xFF, chunk);
+            if (!found && chunk < remaining) {
+                position += chunk;
+                continue;
+            }
+            if (!found) break;
+            position = static_cast<const BYTE*>(found) - bytes;
+            const BYTE marker = bytes[position + 1u];
+            if (start == std::numeric_limits<std::size_t>::max() && marker == 0xD8) {
+                start = position;
+                position += 2u;
+                continue;
+            }
+            if (start != std::numeric_limits<std::size_t>::max() && marker == 0xD9) {
+                const std::size_t candidateLength = position + 2u - start;
+                if (candidateLength >= 32u * 1024u && candidateLength <= kMaximumPreviewBytes) {
+                    EmbeddedPreviewCandidate candidate{start, candidateLength};
+                    ReadJpegDimensions(bytes, length, start, candidateLength,
+                        candidate.width, candidate.height);
+                    if (BetterPreviewCandidate(candidate, best, requestedEdge)) best = candidate;
+                }
+                start = std::numeric_limits<std::size_t>::max();
+                position += 2u;
+                continue;
+            }
+            ++position;
+        }
+    };
+
+    // A structured IFD preview that already satisfies the viewport makes the
+    // old 48 MiB + 16 MiB heuristic scan pure I/O, so stop immediately.
+    if (!enough()) scan(0u, std::min(length, kFastHeadBytes));
+    if (!enough() && length > kFastHeadBytes) {
+        scan(length > kFastTailBytes ? length - kFastTailBytes : 0u, length);
+    }
+    if ((!best.length || !enough()) && length <= 512u * 1024u * 1024u) {
+        // Memory mapping is demand-paged. A full scan is reserved for files
+        // whose structured/fast scans did not provide a sufficiently large preview.
+        scan(0u, length);
+    }
+
+    bool copied = false;
+    if (!(shouldCancel && shouldCancel()) && best.length > 0u &&
+        best.offset <= length && best.length <= length - best.offset) {
+        try {
+            output.assign(bytes + best.offset, bytes + best.offset + best.length);
+            copied = true;
+        } catch (...) {
+            output.clear();
+        }
+    }
+    UnmapViewOfFile(bytes);
+    CloseHandle(mapping);
+    CloseHandle(file);
+    return copied;
+}
+
+bool ExtractEmbeddedJpegToFile(
+    const std::wstring& source,
+    const std::wstring& outputPath,
+    UINT requestedEdge = 0u) {
+    std::vector<BYTE> encoded;
+    return ExtractEmbeddedJpegToBytes(source, encoded, requestedEdge) &&
+        WriteBytes(outputPath, encoded.data(), encoded.size());
+}
+
+bool EncodeHBitmapPngToBytes(HBITMAP bitmap, std::vector<BYTE>& output) {
+    output.clear();
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmap* wicBitmap = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    IStream* memoryStream = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) hr = factory->CreateBitmapFromHBITMAP(bitmap, nullptr, WICBitmapUsePremultipliedAlpha, &wicBitmap);
+    if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, TRUE, &memoryStream);
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(memoryStream);
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    UINT width = 0;
+    UINT height = 0;
+    if (SUCCEEDED(hr)) hr = wicBitmap->GetSize(&width, &height);
+    if (SUCCEEDED(hr)) hr = frame->SetSize(width, height);
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+    if (SUCCEEDED(hr)) hr = frame->WriteSource(wicBitmap, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (SUCCEEDED(hr) && memoryStream) {
+        STATSTG stat{};
+        hr = memoryStream->Stat(&stat, STATFLAG_NONAME);
+        if (SUCCEEDED(hr) && stat.cbSize.QuadPart > 0 &&
+            static_cast<unsigned long long>(stat.cbSize.QuadPart) <= kMaximumPreviewBytes) {
+            try {
+                output.resize(static_cast<std::size_t>(stat.cbSize.QuadPart));
+            } catch (...) {
+                hr = E_OUTOFMEMORY;
+            }
+            if (SUCCEEDED(hr)) {
+                LARGE_INTEGER zero{};
+                hr = memoryStream->Seek(zero, STREAM_SEEK_SET, nullptr);
+                std::size_t offset = 0;
+                while (SUCCEEDED(hr) && offset < output.size()) {
+                    ULONG read = 0;
+                    const ULONG chunk = static_cast<ULONG>(std::min<std::size_t>(
+                        output.size() - offset, 16u * 1024u * 1024u));
+                    hr = memoryStream->Read(output.data() + offset, chunk, &read);
+                    if (FAILED(hr) || read == 0) { hr = E_FAIL; break; }
+                    offset += read;
+                }
+            }
+        } else if (SUCCEEDED(hr)) {
+            hr = E_FAIL;
+        }
+    }
+    if (frame) frame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (memoryStream) memoryStream->Release();
+    if (wicBitmap) wicBitmap->Release();
+    if (factory) factory->Release();
+    if (FAILED(hr)) output.clear();
+    return SUCCEEDED(hr) && !output.empty();
+}
+
+UINT ReadRawExifOrientation(IWICBitmapFrameDecode* frame) {
+    if (!frame) return 1u;
+    IWICMetadataQueryReader* reader = nullptr;
+    if (FAILED(frame->GetMetadataQueryReader(&reader)) || !reader) return 1u;
+    static const wchar_t* kQueries[] = {
+        L"/app1/ifd/{ushort=274}",
+        L"/ifd/{ushort=274}",
+        L"/xmp/tiff:Orientation"};
+    UINT orientation = 1u;
+    for (const wchar_t* query : kQueries) {
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(reader->GetMetadataByName(query, &value))) {
+            switch (value.vt) {
+                case VT_UI1: orientation = value.bVal; break;
+                case VT_UI2: orientation = value.uiVal; break;
+                case VT_UI4: orientation = value.ulVal; break;
+                case VT_I1: orientation = static_cast<UINT>(value.cVal); break;
+                case VT_I2: orientation = static_cast<UINT>(value.iVal); break;
+                case VT_I4: orientation = static_cast<UINT>(value.lVal); break;
+                default: orientation = 1u; break;
+            }
+        }
+        PropVariantClear(&value);
+        if (orientation >= 1u && orientation <= 8u) break;
+        orientation = 1u;
+    }
+    reader->Release();
+    return orientation;
+}
+
+
+struct LibRawDataOpaque;
+// ABI mirror for LibRaw 0.22.2 libraw_processed_image_t. Keep this in
+// lock-step with the pinned runtime in CMakeLists.txt; using the wrong offsets
+// corrupts data_size/pixel access even though the code still compiles.
+struct LibRawProcessedImage {
+    int type;
+    unsigned short height;
+    unsigned short width;
+    unsigned short colors;
+    unsigned short bits;
+    unsigned int dataSize;
+    unsigned char data[1];
+};
+static_assert(offsetof(LibRawProcessedImage, dataSize) == 12u);
+static_assert(offsetof(LibRawProcessedImage, data) == 16u);
+
+struct LibRawApi {
+    HMODULE module = nullptr;
+    using InitFn = LibRawDataOpaque* (__cdecl*)(unsigned int);
+    using OpenWFileFn = int (__cdecl*)(LibRawDataOpaque*, const wchar_t*);
+    using UnpackFn = int (__cdecl*)(LibRawDataOpaque*);
+    using SetIntFn = void (__cdecl*)(LibRawDataOpaque*, int);
+    using GetCamMulFn = float (__cdecl*)(LibRawDataOpaque*, int);
+    using SetUserMulFn = void (__cdecl*)(LibRawDataOpaque*, int, float);
+    using ProcessFn = int (__cdecl*)(LibRawDataOpaque*);
+    using MakeMemFn = LibRawProcessedImage* (__cdecl*)(LibRawDataOpaque*, int*);
+    using ClearMemFn = void (__cdecl*)(LibRawProcessedImage*);
+    using CloseFn = void (__cdecl*)(LibRawDataOpaque*);
+
+    InitFn init = nullptr;
+    OpenWFileFn openWFile = nullptr;
+    UnpackFn unpack = nullptr;
+    SetIntFn setDemosaic = nullptr;
+    SetIntFn setOutputColor = nullptr;
+    SetIntFn setOutputBps = nullptr;
+    SetIntFn setNoAutoBright = nullptr;
+    GetCamMulFn getCamMul = nullptr;
+    SetUserMulFn setUserMul = nullptr;
+    ProcessFn process = nullptr;
+    MakeMemFn makeMemImage = nullptr;
+    ClearMemFn clearMem = nullptr;
+    CloseFn close = nullptr;
+
+    ~LibRawApi() {
+        if (module) FreeLibrary(module);
+    }
+
+    template <typename T>
+    bool LoadProc(T& target, const char* name) noexcept {
+        target = reinterpret_cast<T>(GetProcAddress(module, name));
+        return target != nullptr;
+    }
+
+    bool Load() noexcept {
+        std::filesystem::path executable(ExecutablePath());
+        if (executable.empty()) return false;
+        const std::wstring dllPath = (executable.parent_path() / L"libraw.dll").wstring();
+        module = LoadLibraryExW(dllPath.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) return false;
+        return LoadProc(init, "libraw_init") &&
+            LoadProc(openWFile, "libraw_open_wfile") &&
+            LoadProc(unpack, "libraw_unpack") &&
+            LoadProc(setDemosaic, "libraw_set_demosaic") &&
+            LoadProc(setOutputColor, "libraw_set_output_color") &&
+            LoadProc(setOutputBps, "libraw_set_output_bps") &&
+            LoadProc(setNoAutoBright, "libraw_set_no_auto_bright") &&
+            LoadProc(getCamMul, "libraw_get_cam_mul") &&
+            LoadProc(setUserMul, "libraw_set_user_mul") &&
+            LoadProc(process, "libraw_dcraw_process") &&
+            LoadProc(makeMemImage, "libraw_dcraw_make_mem_image") &&
+            LoadProc(clearMem, "libraw_dcraw_clear_mem") &&
+            LoadProc(close, "libraw_close");
+    }
+};
+
+bool WriteLibRawBitmap(const std::wstring& outputPath, const LibRawProcessedImage& image) {
+    if (image.width == 0u || image.height == 0u || image.bits != 8u ||
+        image.colors != 3u) {
+        return false;
+    }
+    const std::size_t pixelCount = static_cast<std::size_t>(image.width) * image.height;
+    if (pixelCount == 0u || pixelCount > kMaximumFullRawBytes / 3u) return false;
+    const std::size_t inputBytes = pixelCount * image.colors;
+    if (image.dataSize < inputBytes) return false;
+    const std::size_t stride = (static_cast<std::size_t>(image.width) * 3u + 3u) & ~std::size_t(3u);
+    const std::size_t bitmapBytes = stride * image.height;
+    if (bitmapBytes == 0u || bitmapBytes > kMaximumFullRawBytes) return false;
+
+    BITMAPFILEHEADER fileHeader{};
+    BITMAPINFOHEADER infoHeader{};
+    fileHeader.bfType = 0x4D42u;
+    fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    const std::uint64_t totalBytes = static_cast<std::uint64_t>(fileHeader.bfOffBits) + bitmapBytes;
+    if (totalBytes > std::numeric_limits<DWORD>::max()) return false;
+    fileHeader.bfSize = static_cast<DWORD>(totalBytes);
+    infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+    infoHeader.biWidth = static_cast<LONG>(image.width);
+    infoHeader.biHeight = -static_cast<LONG>(image.height); // LibRaw memory output is top-down.
+    infoHeader.biPlanes = 1u;
+    infoHeader.biBitCount = 24u;
+    infoHeader.biCompression = BI_RGB;
+    infoHeader.biSizeImage = static_cast<DWORD>(bitmapBytes);
+
+    const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    auto writeExact = [&](const void* data, DWORD bytes) {
+        DWORD written = 0u;
+        return WriteFile(file, data, bytes, &written, nullptr) && written == bytes;
+    };
+    ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
+    std::vector<unsigned char> row(stride, 0u);
+    for (unsigned int y = 0u; ok && y < image.height; ++y) {
+        const unsigned char* source = image.data +
+            static_cast<std::size_t>(y) * image.width * image.colors;
+        for (unsigned int x = 0u; x < image.width; ++x) {
+            const std::size_t in = static_cast<std::size_t>(x) * image.colors;
+            const std::size_t out = static_cast<std::size_t>(x) * 3u;
+            row[out + 0u] = source[in + 2u];
+            row[out + 1u] = source[in + 1u];
+            row[out + 2u] = source[in + 0u];
+        }
+        ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
+    }
+    CloseHandle(file);
+    if (!ok) DeleteFileW(outputPath.c_str());
+    return ok;
+}
+
+HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+    LibRawApi api;
+    if (!api.Load()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    LibRawDataOpaque* raw = api.init(0u);
+    if (!raw) return E_OUTOFMEMORY;
+    int error = api.openWFile(raw, source.c_str());
+    if (error == 0) error = api.unpack(raw);
+    if (error == 0) {
+        // Viewer-oriented rendering: full raster, sRGB 8-bit output and a quality
+        // demosaic. Camera WB is used when the RAW exposes a valid multiplier.
+        api.setDemosaic(raw, 3);
+        api.setOutputColor(raw, 1);
+        api.setOutputBps(raw, 8);
+        api.setNoAutoBright(raw, 0);
+        bool validCameraWhiteBalance = true;
+        float multipliers[4]{};
+        for (int channel = 0; channel < 4; ++channel) {
+            multipliers[channel] = api.getCamMul(raw, channel);
+            if (!std::isfinite(multipliers[channel]) || multipliers[channel] <= 0.0f) {
+                validCameraWhiteBalance = false;
+            }
+        }
+        if (validCameraWhiteBalance) {
+            for (int channel = 0; channel < 4; ++channel) {
+                api.setUserMul(raw, channel, multipliers[channel]);
+            }
+        }
+        error = api.process(raw);
+    }
+
+    LibRawProcessedImage* image = nullptr;
+    int memoryError = 0;
+    if (error == 0) {
+        image = api.makeMemImage(raw, &memoryError);
+        if (!image) error = memoryError != 0 ? memoryError : -1;
+    }
+    const bool written = error == 0 && image && WriteLibRawBitmap(outputPath, *image);
+    if (image) api.clearMem(image);
+    api.close(raw);
+    if (!written) {
+        DeleteFileW(outputPath.c_str());
+        return error == 0 ? E_FAIL : HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
+    }
+    return S_OK;
+}
+
+WICBitmapTransformOptions RawOrientationToTransform(UINT orientation) noexcept {
+    switch (orientation) {
+        case 2u: return WICBitmapTransformFlipHorizontal;
+        case 3u: return WICBitmapTransformRotate180;
+        case 4u: return WICBitmapTransformFlipVertical;
+        case 5u: return static_cast<WICBitmapTransformOptions>(
+            WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
+        case 6u: return WICBitmapTransformRotate90;
+        case 7u: return static_cast<WICBitmapTransformOptions>(
+            WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
+        case 8u: return WICBitmapTransformRotate270;
+        default: return WICBitmapTransformRotate0;
+    }
+}
+
+HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICDevelopRaw* developRaw = nullptr;
+    IWICColorContext* srgb = nullptr;
+    IWICBitmapFlipRotator* rotator = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* outputFrame = nullptr;
+    IPropertyBag2* properties = nullptr;
+
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) {
+        hr = factory->CreateDecoderFromFilename(
+            source.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &decoder);
+    }
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
+    if (SUCCEEDED(hr)) hr = frame->QueryInterface(IID_PPV_ARGS(&developRaw));
+    if (SUCCEEDED(hr) && developRaw) {
+        // A full-detail request must use the RAW codec's real developed raster,
+        // not another embedded JPEG. RAW codecs are required to support render
+        // mode; treat a rejected BestQuality request as an unavailable full path.
+        developRaw->LoadParameterSet(WICAsShotParameterSet);
+        hr = developRaw->SetRenderMode(WICRawRenderModeBestQuality);
+        if (SUCCEEDED(hr) && SUCCEEDED(factory->CreateColorContext(&srgb)) && srgb &&
+            SUCCEEDED(srgb->InitializeFromExifColorSpace(1u))) {
+            // Destination profile support varies by codec, so keep this best-effort.
+            developRaw->SetDestinationColorContext(srgb);
+        }
+    }
+
+    IWICBitmapSource* orientedSource = developRaw;
+    const WICBitmapTransformOptions transform = RawOrientationToTransform(ReadRawExifOrientation(frame));
+    if (SUCCEEDED(hr) && transform != WICBitmapTransformRotate0) {
+        hr = factory->CreateBitmapFlipRotator(&rotator);
+        if (SUCCEEDED(hr)) hr = rotator->Initialize(developRaw, transform);
+        if (SUCCEEDED(hr)) orientedSource = rotator;
+    }
+
+    UINT width = 0u;
+    UINT height = 0u;
+    if (SUCCEEDED(hr) && orientedSource) hr = orientedSource->GetSize(&width, &height);
+    if (SUCCEEDED(hr) && (width == 0u || height == 0u)) hr = E_FAIL;
+    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(&converter);
+    if (SUCCEEDED(hr)) {
+        hr = converter->Initialize(
+            orientedSource,
+            GUID_WICPixelFormat24bppBGR,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeCustom);
+    }
+    if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(outputPath.c_str(), GENERIC_WRITE);
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatBmp, nullptr, &encoder);
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&outputFrame, &properties);
+    if (SUCCEEDED(hr)) hr = outputFrame->Initialize(properties);
+    if (SUCCEEDED(hr)) hr = outputFrame->SetSize(width, height);
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    if (SUCCEEDED(hr)) hr = outputFrame->SetPixelFormat(&format);
+    if (SUCCEEDED(hr) && !IsEqualGUID(format, GUID_WICPixelFormat24bppBGR)) {
+        hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    }
+    if (SUCCEEDED(hr)) hr = outputFrame->WriteSource(converter, nullptr);
+    if (SUCCEEDED(hr)) hr = outputFrame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+
+    if (properties) properties->Release();
+    if (outputFrame) outputFrame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (converter) converter->Release();
+    if (rotator) rotator->Release();
+    if (srgb) srgb->Release();
+    if (developRaw) developRaw->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    if (hr == E_NOINTERFACE) {
+        // A decoder that can open the file but does not expose IWICDevelopRaw
+        // only provides preview/container access; it is not a full RAW codec.
+        hr = WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    if (FAILED(hr)) DeleteFileW(outputPath.c_str());
+    return hr;
+}
+
+bool ExtractShellThumbnailToBytes(const std::wstring& source, std::vector<BYTE>& output, UINT edge) {
+    output.clear();
+    IShellItem* item = nullptr;
+    IShellItemImageFactory* imageFactory = nullptr;
+    HBITMAP bitmap = nullptr;
+    HRESULT hr = SHCreateItemFromParsingName(source.c_str(), nullptr, IID_PPV_ARGS(&item));
+    if (SUCCEEDED(hr)) hr = item->QueryInterface(IID_PPV_ARGS(&imageFactory));
+    if (SUCCEEDED(hr)) {
+        const SIZE size{static_cast<LONG>(std::clamp(edge, 512u, 4096u)),
+                        static_cast<LONG>(std::clamp(edge, 512u, 4096u))};
+        hr = imageFactory->GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT, &bitmap);
+    }
+    const bool ok = SUCCEEDED(hr) && bitmap && EncodeHBitmapPngToBytes(bitmap, output);
+    if (bitmap) DeleteObject(bitmap);
+    if (imageFactory) imageFactory->Release();
+    if (item) item->Release();
+    return ok;
+}
+
+bool ExtractShellThumbnailToFile(const std::wstring& source, const std::wstring& outputPath, UINT edge) {
+    std::vector<BYTE> encoded;
+    return ExtractShellThumbnailToBytes(source, encoded, edge) &&
+        WriteBytes(outputPath, encoded.data(), encoded.size());
+}
+
+// Long-lived RAW worker servers were intentionally removed.  Embedded previews
+// are parsed in-process and the rare Shell/vendor fallback uses one kill-on-close
+// child process per request, so closing the viewer cannot leave a resident helper.
+
+struct ParentWatchContext {
+    HANDLE parent = nullptr;
+    HANDLE stopEvent = nullptr;
+};
+
+DWORD WINAPI ParentWatchProc(LPVOID value) {
+    auto* context = static_cast<ParentWatchContext*>(value);
+    if (!context) return 0;
+    HANDLE handles[2]{context->parent, context->stopEvent};
+    const DWORD wait = WaitForMultipleObjects(2u, handles, FALSE, INFINITE);
+    if (wait == WAIT_OBJECT_0) {
+        // The viewer vanished without getting a chance to close its Job handle
+        // (crash, forced termination, Job assignment failure). Never leave a
+        // vendor RAW codec helper orphaned in that case.
+        TerminateProcess(GetCurrentProcess(), ERROR_PROCESS_ABORTED);
+    }
+    if (context->parent) CloseHandle(context->parent);
+    delete context;
+    return 0;
+}
+
+}  // namespace
+
+bool ExtractEmbeddedRawPreview(
+    const std::wstring& sourcePath,
+    UINT requestedEdge,
+    std::vector<BYTE>& encodedPreview,
+    const std::function<bool()>& shouldCancel) {
+    return ExtractEmbeddedJpegToBytes(sourcePath, encodedPreview, requestedEdge, shouldCancel);
+}
+
+bool IsRawWorkerInvocation(int argc, wchar_t** argv) {
+    if (!argv || argc < 4) return false;
+    return wcscmp(argv[1], L"--raw-worker") == 0 ||
+        wcscmp(argv[1], L"--raw-worker-full") == 0;
+}
+
+int RunRawWorkerInvocation(int argc, wchar_t** argv) {
+    if (!IsRawWorkerInvocation(argc, argv)) return 2;
+    const bool fullResolution = wcscmp(argv[1], L"--raw-worker-full") == 0;
+    const std::wstring source = argv[2];
+    const std::wstring output = argv[3];
+    const bool allowShell = !fullResolution && argc >= 5 && wcstol(argv[4], nullptr, 10) != 0;
+    const UINT edge = !fullResolution && argc >= 6
+        ? static_cast<UINT>(std::max<long>(512, wcstol(argv[5], nullptr, 10)))
+        : 2048u;
+    const DWORD parentPid = fullResolution
+        ? (argc >= 5 ? static_cast<DWORD>(wcstoul(argv[4], nullptr, 10)) : 0u)
+        : (argc >= 7 ? static_cast<DWORD>(wcstoul(argv[6], nullptr, 10)) : 0u);
+
+    HANDLE parentWatchStop = nullptr;
+    HANDLE parentWatchThread = nullptr;
+    if (parentPid != 0u) {
+        HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+        if (!parent) return 4;
+        parentWatchStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!parentWatchStop) {
+            CloseHandle(parent);
+            return 4;
+        }
+        auto* context = new (std::nothrow) ParentWatchContext{parent, parentWatchStop};
+        if (!context) {
+            CloseHandle(parent);
+            CloseHandle(parentWatchStop);
+            return 4;
+        }
+        parentWatchThread = CreateThread(nullptr, 0, ParentWatchProc, context, 0, nullptr);
+        if (!parentWatchThread) {
+            CloseHandle(parent);
+            delete context;
+            CloseHandle(parentWatchStop);
+            return 4;
+        }
+    }
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool ok = false;
+    HRESULT fullResolutionHr = E_FAIL;
+    if (fullResolution) {
+        // LibRaw ships with Qiewer and is the primary full-resolution RAW path.
+        // WIC remains only a secondary fallback for unusual vendor codecs.
+        fullResolutionHr = DecodeLibRawFullToFile(source, output);
+        if (FAILED(fullResolutionHr)) {
+            fullResolutionHr = DecodeWicRawFullToFile(source, output);
+        }
+        ok = SUCCEEDED(fullResolutionHr);
+    } else {
+        ok = ExtractEmbeddedJpegToFile(source, output, edge);
+        if (!ok && allowShell) {
+            ok = ExtractShellThumbnailToFile(source, output, edge);
+        }
+    }
+    if (SUCCEEDED(com)) {
+        CoUninitialize();
+    }
+    if (parentWatchStop) SetEvent(parentWatchStop);
+    if (parentWatchThread) {
+        // The watcher owns the parent handle and reads stopEvent until it
+        // returns. Do not close stopEvent while that thread may still be in
+        // WaitForMultipleObjects; the stop signal makes this an orderly join.
+        WaitForSingleObject(parentWatchThread, INFINITE);
+        CloseHandle(parentWatchThread);
+    }
+    if (parentWatchStop) CloseHandle(parentWatchStop);
+    if (ok) return 0;
+    if (fullResolution && fullResolutionHr == WINCODEC_ERR_COMPONENTNOTFOUND) return 10;
+    return 3;
+}
+
+RawWorkerResult DecodeRawPreviewIsolated(
+    const std::wstring& sourcePath,
+    int timeoutMs,
+    bool allowShellFallback,
+    UINT requestedEdge,
+    std::uintmax_t maximumCacheBytes,
+    bool backgroundLane,
+    const std::function<bool()>& shouldCancel) {
+    (void)backgroundLane;
+    RawWorkerResult result;
+    requestedEdge = NormalizeRawPreviewEdge(requestedEdge);
+    const std::wstring persistentCache = PersistentPreviewPath(
+        sourcePath, requestedEdge, allowShellFallback);
+    const std::wstring persistentFailure = PersistentFailurePath(persistentCache);
+    if (!persistentCache.empty() && ReadFileLimited(persistentCache, result.encodedPreview)) {
+        result.result = S_OK;
+        result.usedShellFallback = !(result.encodedPreview.size() >= 2 &&
+            result.encodedPreview[0] == 0xFF && result.encodedPreview[1] == 0xD8);
+        // Refresh LRU time without rewriting the preview bytes.
+        HANDLE cacheFile = CreateFileW(persistentCache.c_str(), FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (cacheFile != INVALID_HANDLE_VALUE) {
+            FILETIME now{};
+            GetSystemTimeAsFileTime(&now);
+            SetFileTime(cacheFile, nullptr, nullptr, &now);
+            CloseHandle(cacheFile);
+        }
+        DeleteFileW(persistentFailure.c_str());
+        return result;
+    }
+    HRESULT cachedFailure = E_FAIL;
+    if (!persistentFailure.empty() && ReadPersistentFailure(persistentFailure, cachedFailure)) {
+        result.result = cachedFailure;
+        return result;
+    }
+    if (shouldCancel && shouldCancel()) {
+        result.cancelled = true;
+        result.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        return result;
+    }
+
+    // Do not keep a RAW worker process resident. Vendor codecs can retain
+    // hundreds of megabytes and a blocked provider previously survived behind
+    // the closed UI. Cache misses use a kill-on-close one-shot worker below.
+    const std::wstring executable = ExecutablePath();
+    const std::wstring output = TemporaryPreviewPath();
+    if (executable.empty() || output.empty()) {
+        result.result = E_FAIL;
+        return result;
+    }
+
+    std::wstring command = QuoteArgument(executable) + L" --raw-worker " +
+        QuoteArgument(sourcePath) + L" " + QuoteArgument(output) + L" " +
+        (allowShellFallback ? L"1" : L"0") + L" " + std::to_wstring(requestedEdge) +
+        L" " + std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+    mutableCommand.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(
+        executable.c_str(),
+        mutableCommand.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+        nullptr,
+        nullptr,
+        &startup,
+        &process);
+    if (!created) {
+        result.result = HRESULT_FROM_WIN32(GetLastError());
+        return result;
+    }
+
+    // A kill-on-close job guarantees that a vendor thumbnail provider cannot
+    // outlive the viewer if the parent closes while the child is blocked.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1u;
+        // A thumbnail provider that needs half a gigabyte for one viewport proxy
+        // is pathological for a viewer. Fail the fallback instead of letting two
+        // vendor helpers push the whole desktop into memory pressure.
+        limits.ProcessMemoryLimit = static_cast<SIZE_T>(512ull * 1024ull * 1024ull);
+        if (!SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits,
+                sizeof(limits)) ||
+            !AssignProcessToJobObject(job, process.hProcess)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    ResumeThread(process.hThread);
+
+    const ULONGLONG started = GetTickCount64();
+    DWORD wait = WAIT_TIMEOUT;
+    for (;;) {
+        wait = WaitForSingleObject(process.hProcess, 50u);
+        if (wait == WAIT_OBJECT_0) break;
+        if (wait != WAIT_TIMEOUT) break;
+        if (shouldCancel && shouldCancel()) {
+            result.cancelled = true;
+            result.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            if (job) TerminateJobObject(job, ERROR_CANCELLED);
+            else TerminateProcess(process.hProcess, ERROR_CANCELLED);
+            WaitForSingleObject(process.hProcess, 1000);
+            break;
+        }
+        if (GetTickCount64() - started >= static_cast<ULONGLONG>(std::max(100, timeoutMs))) {
+            result.timedOut = true;
+            result.result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (job) TerminateJobObject(job, ERROR_TIMEOUT);
+            else TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+            WaitForSingleObject(process.hProcess, 1000);
+            break;
+        }
+    }
+    if (result.cancelled || result.timedOut) {
+        // Result is already set above; cancelled jobs are intentionally not
+        // persisted as failures because navigation may return to this file.
+    } else if (wait == WAIT_OBJECT_0) {
+        DWORD exitCode = 3;
+        GetExitCodeProcess(process.hProcess, &exitCode);
+        if (exitCode == 0 && ReadFileLimited(output, result.encodedPreview)) {
+            result.result = S_OK;
+            result.usedShellFallback = allowShellFallback &&
+                !(result.encodedPreview.size() >= 2 && result.encodedPreview[0] == 0xFF && result.encodedPreview[1] == 0xD8);
+            if (!persistentCache.empty()) {
+                WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
+                DeleteFileW(persistentFailure.c_str());
+                static std::atomic<unsigned int> trimCounter{0};
+                if ((trimCounter.fetch_add(1) & 31u) == 0u) {
+                    TrimPersistentRawCache(std::max<std::uintmax_t>(64ull * 1024ull * 1024ull, maximumCacheBytes));
+                }
+            }
+        } else {
+            result.result = E_FAIL;
+        }
+    } else {
+        const DWORD error = GetLastError();
+        if (job) {
+            TerminateJobObject(job, error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+        } else {
+            TerminateProcess(process.hProcess, error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+        }
+        WaitForSingleObject(process.hProcess, 1000);
+        result.result = HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+    }
+
+    if (job) CloseHandle(job);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    DeleteFileW(output.c_str());
+    if (FAILED(result.result) && !result.cancelled && !result.timedOut && !persistentFailure.empty()) {
+        // A timeout can be caused by temporary disk or shell-provider pressure.
+        // Keep it in the in-memory session cache, but do not permanently poison
+        // this unchanged RAW file across future application launches.
+        WritePersistentFailure(persistentFailure, result.result);
+    }
+    return result;
+}
+
+RawWorkerResult DecodeRawFullIsolated(
+    const std::wstring& sourcePath,
+    int timeoutMs,
+    const std::function<bool()>& shouldCancel) {
+    RawWorkerResult result;
+    if (shouldCancel && shouldCancel()) {
+        result.cancelled = true;
+        result.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        return result;
+    }
+    const std::wstring executable = ExecutablePath();
+    const std::wstring output = TemporaryPreviewPath();
+    if (executable.empty() || output.empty()) return result;
+
+    std::wstring command = QuoteArgument(executable) + L" --raw-worker-full " +
+        QuoteArgument(sourcePath) + L" " + QuoteArgument(output) + L" " +
+        std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+    mutableCommand.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    const BOOL created = CreateProcessW(
+        executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+        nullptr, nullptr, &startup, &process);
+    if (!created) {
+        result.result = HRESULT_FROM_WIN32(GetLastError());
+        return result;
+    }
+
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
+            JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limits.BasicLimitInformation.ActiveProcessLimit = 1u;
+        // Full RAW development is intentionally isolated and may need several
+        // hundred MiB for demosaic + a full rendered raster.
+        limits.ProcessMemoryLimit = static_cast<SIZE_T>(2048ull * 1024ull * 1024ull);
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                &limits, sizeof(limits)) ||
+            !AssignProcessToJobObject(job, process.hProcess)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    ResumeThread(process.hThread);
+
+    const ULONGLONG started = GetTickCount64();
+    DWORD wait = WAIT_TIMEOUT;
+    const int boundedTimeout = std::max(1000, timeoutMs);
+    for (;;) {
+        wait = WaitForSingleObject(process.hProcess, 50u);
+        if (wait == WAIT_OBJECT_0 || wait != WAIT_TIMEOUT) break;
+        if (shouldCancel && shouldCancel()) {
+            result.cancelled = true;
+            result.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            if (job) TerminateJobObject(job, ERROR_CANCELLED);
+            else TerminateProcess(process.hProcess, ERROR_CANCELLED);
+            WaitForSingleObject(process.hProcess, 1000u);
+            break;
+        }
+        if (GetTickCount64() - started >= static_cast<ULONGLONG>(boundedTimeout)) {
+            result.timedOut = true;
+            result.result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (job) TerminateJobObject(job, ERROR_TIMEOUT);
+            else TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+            WaitForSingleObject(process.hProcess, 1000u);
+            break;
+        }
+    }
+
+    if (!result.cancelled && !result.timedOut && wait == WAIT_OBJECT_0) {
+        DWORD exitCode = 3u;
+        GetExitCodeProcess(process.hProcess, &exitCode);
+        if (exitCode == 0u && ReadFileLimited(output, result.encodedPreview, kMaximumFullRawBytes)) {
+            result.result = S_OK;
+        } else if (exitCode == 10u) {
+            result.result = WINCODEC_ERR_COMPONENTNOTFOUND;
+        } else {
+            // Do not poison the per-file codec-unavailable cache for transient
+            // child failures, output-cap failures, codec crashes, or OOM.
+            result.result = E_FAIL;
+        }
+    } else if (!result.cancelled && !result.timedOut && wait != WAIT_OBJECT_0) {
+        const DWORD error = GetLastError();
+        result.result = HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+    }
+
+    if (job) CloseHandle(job);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    DeleteFileW(output.c_str());
+    return result;
+}
+
+bool ClearRawPreviewCache() {
+    const std::wstring localAppData = LocalAppDataFolder();
+    if (localAppData.empty()) return false;
+    bool ok = true;
+    for (const wchar_t* appFolder : {L"Qiewer", L"FastICCView"}) {
+        const std::filesystem::path folder =
+            std::filesystem::path(localAppData) / appFolder / L"RawCache";
+        std::error_code error;
+        if (!std::filesystem::exists(folder, error)) {
+            if (error) ok = false;
+            continue;
+        }
+        error.clear();
+        std::filesystem::remove_all(folder, error);
+        if (error) ok = false;
+    }
+    return ok;
+}
+
+}  // namespace fasticc

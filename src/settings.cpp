@@ -1,0 +1,2511 @@
+#include "settings.h"
+#include "file_associations.h"
+#include "settings_persistence.h"
+#include "win32_dialogs.h"
+#include "editor_integration.h"
+#include "tooltip_catalog.h"
+#include "diagnostics.h"
+#include "thumbnail_registration.h"
+#include "temporary_group.h"
+#include "thread_pool.h"
+#include "edit_control_centering.h"
+
+#include <commctrl.h>
+#include <richedit.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <dpapi.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cwchar>
+#include <cwctype>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <map>
+#include <string>
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+#ifndef QIEWER_VERSION_WIDE
+#define QIEWER_VERSION_WIDE L"unknown"
+#endif
+
+namespace fasticc {
+namespace {
+
+constexpr wchar_t kSettingsClassName[] = L"QiewerSettingsWindow";
+constexpr UINT kIdJpegQuality = 2003;
+constexpr UINT kIdQuickJpegQuality = 2004;
+constexpr UINT kIdQuickPngQuality = 2005;
+constexpr UINT kIdAutoLoop = 2010;
+constexpr UINT kIdPreferRaster = 2011;
+constexpr UINT kIdRegister = 2013;
+constexpr UINT kIdUnregister = 2014;
+constexpr UINT kIdDefaultApps = 2015;
+constexpr UINT kIdClearCache = 2016;
+constexpr UINT kIdSave = 2017;
+constexpr UINT kIdCancel = 2018;
+constexpr UINT kIdOverwriteOriginal = 2019;
+constexpr UINT kIdStaticEditorPath = 2040;
+constexpr UINT kIdBrowseStaticEditor = 2041;
+constexpr UINT kIdRawEditorPath = 2042;
+constexpr UINT kIdBrowseRawEditor = 2043;
+constexpr UINT kIdPsdEditorPath = 2044;
+constexpr UINT kIdBrowsePsdEditor = 2045;
+constexpr UINT kIdAiEditorPath = 2046;
+constexpr UINT kIdBrowseAiEditor = 2047;
+constexpr UINT kIdDetectEditors = 2048;
+constexpr UINT kIdAutoFit = 2031;
+constexpr UINT kIdToolbarAutoHideEnabled = 2069;
+constexpr UINT kIdToolbarAutoHideSeconds = 2035;
+constexpr UINT kIdRightMouseGestures = 2070;
+constexpr UINT kIdShowGestureResultHint = 2071;
+constexpr UINT kIdPreserveTemporaryGroup = 2072;
+constexpr UINT kIdCompareDefaultSync = 2073;
+constexpr UINT kIdRememberZoomMode = 2074;
+constexpr UINT kIdConfirmDelete = 2075;
+constexpr UINT kIdAutoRefreshExternalChanges = 2076;
+constexpr UINT kIdUiAnimations = 2077;
+constexpr UINT kIdClearTemporaryGroup = 2079;
+constexpr UINT kIdToolbarShowOnStartup = 2080;
+constexpr UINT kIdStartMaximized = 2081;
+constexpr UINT kIdOpenLastSessionOnStartup = 2082;
+constexpr UINT kIdAutoSaveEdits = 2032;
+constexpr UINT kIdReplaceSourceAfterFormatChange = 2033;
+constexpr UINT kIdRotateAutoSave = 2034;
+constexpr UINT kIdSettingsTabGeneral = 2036;
+constexpr UINT kIdSettingsTabEditing = 2037;
+constexpr UINT kIdSettingsTabFiles = 2038;
+constexpr UINT kIdSettingsTabHelp = 2039;
+constexpr UINT kIdSettingsTabShortcuts = 2083;
+constexpr UINT kIdShortcutBase = 2200;
+constexpr UINT kIdShortcutReset = 2215;
+constexpr int kSettingsShortcutTab = 3;
+constexpr int kSettingsHelpTab = 4;
+constexpr std::array<UINT, 5> kSettingsTabIds = {
+    kIdSettingsTabGeneral, kIdSettingsTabEditing, kIdSettingsTabFiles,
+    kIdSettingsTabShortcuts, kIdSettingsTabHelp
+};
+
+using ShortcutMember = std::uint16_t AppSettings::*;
+constexpr std::array<ShortcutMember, 12> kShortcutMembers = {
+    &AppSettings::shortcutOpen, &AppSettings::shortcutSave, &AppSettings::shortcutCopy,
+    &AppSettings::shortcutInvert, &AppSettings::shortcutUndo, &AppSettings::shortcutRedo,
+    &AppSettings::shortcutFit, &AppSettings::shortcutActual, &AppSettings::shortcutFullscreen,
+    &AppSettings::shortcutColorSampler, &AppSettings::shortcutPrevious, &AppSettings::shortcutNext
+};
+constexpr std::array<const wchar_t*, kShortcutMembers.size()> kShortcutLabels = {
+    L"打开", L"保存", L"复制图片", L"反相", L"撤销", L"重做",
+    L"适应窗口", L"实际大小", L"全屏", L"取色", L"上一张", L"下一张"
+};
+constexpr UINT kIdThumbnailStatus = 2053;
+constexpr UINT kIdThumbnailRepair = 2054;
+constexpr UINT kIdThumbnailRefresh = 2055;
+constexpr UINT kIdOcrSecretId = 2056;
+constexpr UINT kIdOcrSecretKey = 2057;
+constexpr UINT kIdHelpNavBase = 2060;
+constexpr UINT kHelpNavCount = 8;
+constexpr UINT kIdAssociationGroupBase = 2100;
+constexpr UINT kSettingsEditorsDetected = WM_APP + 0x71;
+constexpr UINT kSettingsThumbnailCheckCompleted = WM_APP + 0x72;
+constexpr DWORD kThumbnailSelfCheckTimeoutMs = 5000u;
+std::atomic<std::uint64_t> gSettingsWindowToken{1u};
+
+
+constexpr std::array<const wchar_t*, kHelpNavCount> kHelpSectionHeadings = {
+    L"浏览", L"编辑", L"裁剪缩放", L"对比", L"OCR", L"压缩", L"收藏夹", L"快捷键"
+};
+
+constexpr wchar_t kHelpText[] =
+    L"浏览\r\n"
+    L"• 方向键——上一张 / 下一张；0——适应窗口；1——实际大小；滚轮——缩放；拖动画面——漫游。\r\n"
+    L"• GIF 默认在普通浏览模式按原始帧时间自动播放，也可手动进入序列帧模式；WebP、APNG 保留序列帧浏览。\r\n"
+    L"• Ctrl+V 粘贴图片时按场景提供“取消 / 进入对比 / 替换”，避免直接覆盖当前浏览内容。\r\n"
+    L"• 启用右键手势时，单图浏览中按住右键向右拖动；达到视口宽度 32% 后松开——进入双图对比。当前主图默认位于左侧，新加入图片位于右侧；未达到阈值或中途取消时图片自动回弹。\r\n\r\n"
+
+    L"编辑\r\n"
+    L"怎么开始\r\n"
+    L"• 自动优化：拖动参数先快速预览，松手后完成处理；按住 Space 临时查看原图。\r\n"
+    L"• 批注打码：选框 / 套索 / 画笔均直接作用于图片；画笔大小可在工具栏调节；Enter——确认；Esc——退出。\r\n"
+    L"• 普通浏览时可按住右键围出区域并松开；首尾需接近，或轨迹自交形成真实闭合区域后才进入区域操作。\r\n"
+    L"• 快速打码——右键围出区域后选择“快速打码”，直接以套索马赛克填充圈内；打码模式下也可按住右键围出区域直接应用。\r\n"
+    L"• 取色操作：I——进入；移动鼠标查看颜色，单击复制 HEX；I 或 Esc——退出。\r\n"
+    L"• 抠像：范围分为“整图 / 区域”，操作分为“移除 / 恢复”；单击图片只产生本次预览，点“应用”提交，点“撤销”取消本次。Ctrl+Z——撤销上一条已应用操作；Enter——应用 / 完成；Esc——撤销本次 / 退出。\r\n\r\n"
+
+    L"裁剪缩放\r\n"
+    L"• 比例：16:9 → 3:2 → 4:3 → 1:1 → 3:4 → 2:3 → 9:16。\r\n"
+    L"• 缩放倍率默认 2×，可输入任意 1× 以上数值（支持小数）；1× 只裁剪。最终任一边超过 10000 px 时会先警告确认。\r\n"
+    L"• 拖动边框或四角——调整范围；四角外侧拖动——旋转裁剪框；按住 Shift——旋转吸附 15°。\r\n"
+    L"• Enter——确认；Esc——先清除当前裁剪框并留在裁切模式，再按一次退出裁剪缩放模式。水平 / 垂直翻转会显示短动画，但不会阻塞后续操作。\r\n\r\n"
+
+    L"对比\r\n"
+    L"怎么开始\r\n"
+    L"• 进入对比：保留当前图片，并按智能原图组匹配同源版本；优先识别 __00_original / __01_v72 这类编号版本，也兼容 a / a_1 / a_final。\r\n"
+    L"• 任务栏右键 Qiewer 可把资源管理器中的图片追加到当前对比的空分栏；对比最多显示 4 个分栏。\r\n"
+    L"• Ctrl + ← / →——直接切换上一张原图组 / 下一张原图组，例如从 a / a_1 / a_final 一次跳到 b 组，再自动匹配 b 的同组版本。\r\n"
+    L"• 普通单图浏览时，从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘——进入对应方向的双图对比。\r\n"
+    L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图；第一格“+”仍用于手动选文件，图片较多时在空分栏内滚轮浏览。\r\n"
+    L"版本展示区\r\n"
+    L"• 只有识别到同一原图的版本对比时才显示；底部工具栏上方列出当前原图组的全部图片版本，不保存临时会话素材。\r\n"
+    L"• 无版本后缀的文件显示为“原图”；其他项目显示识别到的版本后缀。\r\n"
+    L"• 把版本展示区缩略图拖到目标分栏并松开——替换该分栏；单击只选中，不更换分栏内容。\r\n"
+    L"• 拖当前分栏图片到另一分栏——交换；同步按钮——联动缩放与漫游。\r\n\r\n"
+
+    L"OCR\r\n"
+    L"• 在“编辑与 OCR”中填写腾讯云 SecretId / SecretKey 后使用；OCR 只读取图片，不修改原文件。\r\n"
+    L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
+
+    L"压缩\r\n"
+    L"• 快速压缩——直接减少体积；结果只显示“原体积 → 新体积”。\r\n"
+    L"• 自定义压缩——输入宽 / 高或体积上限；同步按钮按原图比例自动补另一边。体积上限必须小于原文件。\r\n"
+    L"• Qiewer 不会为了满足尺寸主动把小图放大。\r\n\r\n"
+
+    L"收藏夹\r\n"
+    L"• 在图片上按住鼠标右键向上拖动并松开——加入顶部收藏夹；最多 12 张。\r\n"
+    L"• 拖动过程中画面中心偏下会显示“松开：…”提示，真正动作只在松开右键时提交。\r\n"
+    L"• 右键临时图片——取消固定；右侧按钮——清空、导出或收起；收起后点击顶部中央的小展开按钮——重新展开。\r\n"
+    L"• 收藏夹与版本展示区职责独立；版本展示区只在版本对比时出现，不保存或累积收藏素材。\r\n\r\n"
+
+    L"快捷键\r\n"
+    L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
+    L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
+    L"• 对比：按住 H——黑红差异热力图，松开恢复；Ctrl+← / Ctrl+→——上一张原图组 / 下一张原图组；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+
+// Performance/storage tuning is a product runtime policy (runtime_tuning.h),
+// not a user preference. Legacy INI keys are simply ignored by this UI.
+
+constexpr wchar_t kSettingsSwitchStateProperty[] = L"Qiewer.SettingsSwitchState";
+constexpr UINT_PTR kSettingsSwitchOff = 1u;
+constexpr UINT_PTR kSettingsSwitchOn = 2u;
+
+bool SettingsSwitchChecked(HWND control, bool fallback = false) noexcept {
+    if (!control) return fallback;
+    const HANDLE value = GetPropW(control, kSettingsSwitchStateProperty);
+    if (!value) return fallback;
+    return reinterpret_cast<UINT_PTR>(value) == kSettingsSwitchOn;
+}
+
+void SetSettingsSwitchChecked(HWND control, bool checked, bool redraw = true) noexcept {
+    if (!control) return;
+    SetPropW(control, kSettingsSwitchStateProperty,
+        reinterpret_cast<HANDLE>(checked ? kSettingsSwitchOn : kSettingsSwitchOff));
+    if (redraw) InvalidateRect(control, nullptr, TRUE);
+}
+
+std::uint64_t AssociationMaskFromGroupChecks(
+    const std::array<HWND, static_cast<std::size_t>(AssociationGroup::Count)>& checks,
+    std::uint64_t fallbackMask) {
+    std::uint64_t mask = 0;
+    for (std::size_t index = 0; index < checks.size(); ++index) {
+        const HWND control = checks[index];
+        const bool checked = SettingsSwitchChecked(
+            control, (fallbackMask & AssociationGroupMask(static_cast<AssociationGroup>(index))) != 0);
+        if (checked) mask |= AssociationGroupMask(static_cast<AssociationGroup>(index));
+    }
+    return mask & AllAssociationExtensionMask();
+}
+
+std::wstring ExecutablePath() {
+    std::vector<wchar_t> buffer(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= buffer.size()) {
+        return {};
+    }
+    return std::wstring(buffer.data(), length);
+}
+
+int Scale(HWND hwnd, int value) {
+    const UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96u;
+    return MulDiv(value, static_cast<int>(dpi == 0 ? 96u : dpi), 96);
+}
+
+std::wstring ControlText(HWND control) {
+    if (!control) {
+        return {};
+    }
+    const int length = GetWindowTextLengthW(control);
+    std::wstring text(static_cast<std::size_t>(std::max(0, length)) + 1, L'\0');
+    GetWindowTextW(control, text.data(), static_cast<int>(text.size()));
+    text.resize(static_cast<std::size_t>(std::max(0, length)));
+    return text;
+}
+
+void SetControlText(HWND control, const std::wstring& text) {
+    if (control) {
+        SetWindowTextW(control, text.c_str());
+    }
+}
+
+WORD HotkeyControlWordFromBinding(std::uint16_t binding) noexcept {
+    BYTE modifiers = 0u;
+    const std::uint8_t stored = ShortcutModifiers(binding);
+    if ((stored & kShortcutModifierCtrl) != 0u) modifiers |= HOTKEYF_CONTROL;
+    if ((stored & kShortcutModifierShift) != 0u) modifiers |= HOTKEYF_SHIFT;
+    if ((stored & kShortcutModifierAlt) != 0u) modifiers |= HOTKEYF_ALT;
+    return MAKEWORD(ShortcutVirtualKey(binding), modifiers);
+}
+
+std::uint16_t BindingFromHotkeyControlWord(WORD hotkey) noexcept {
+    const BYTE virtualKey = LOBYTE(hotkey);
+    const BYTE hotkeyModifiers = HIBYTE(hotkey);
+    if (virtualKey == 0u) return 0u;
+    std::uint8_t modifiers = 0u;
+    if ((hotkeyModifiers & HOTKEYF_CONTROL) != 0u) modifiers |= kShortcutModifierCtrl;
+    if ((hotkeyModifiers & HOTKEYF_SHIFT) != 0u) modifiers |= kShortcutModifierShift;
+    if ((hotkeyModifiers & HOTKEYF_ALT) != 0u) modifiers |= kShortcutModifierAlt;
+    return MakeShortcutBinding(virtualKey, modifiers);
+}
+
+
+long ParseLong(HWND control, long fallback, long minimum, long maximum) {
+    const std::wstring text = ControlText(control);
+    wchar_t* end = nullptr;
+    const long value = wcstol(text.c_str(), &end, 10);
+    if (!end || end == text.c_str()) {
+        return fallback;
+    }
+    return std::clamp(value, minimum, maximum);
+}
+
+double ParseAutoHideSeconds(HWND control, double fallback, double minimum, double maximum) {
+    std::wstring text = ControlText(control);
+    std::replace(text.begin(), text.end(), L',', L'.');
+    wchar_t* end = nullptr;
+    const double value = wcstod(text.c_str(), &end);
+    if (!end || end == text.c_str() || !std::isfinite(value)) return fallback;
+    return std::clamp(value, minimum, maximum);
+}
+
+std::wstring FormatAutoHideSeconds(double value) {
+    wchar_t buffer[32]{};
+    swprintf_s(buffer, L"%.2f", value);
+    return buffer;
+}
+
+struct ControlPlacement {
+    HWND hwnd = nullptr;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int tab = 0;  // 0..3 content tabs, -1 footer, -2 header chrome, -4 backdrops
+};
+
+struct SectionCard {
+    std::wstring title;
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int tab = 0;
+};
+
+struct SettingsAsyncState {
+    std::atomic_bool editorDetectionCancel{false};
+    std::atomic<std::uint64_t> editorDetectionGeneration{0u};
+    std::mutex editorDetectionMutex;
+    std::optional<DetectedEditors> pendingDetectedEditors;
+
+    std::atomic_bool thumbnailCheckCancel{false};
+    std::atomic<std::uint64_t> thumbnailCheckGeneration{0u};
+    std::mutex thumbnailCheckMutex;
+    std::optional<ThumbnailProviderStatus> pendingThumbnailStatus;
+    bool pendingThumbnailCheckTimedOut = false;
+};
+
+struct SettingsWindowState {
+    HWND hwnd = nullptr;
+    HWND owner = nullptr;
+    HINSTANCE instance = nullptr;
+    AppSettings edited;
+    AppSettings* liveSettings = nullptr;
+    SettingsDialogResult result;
+    HFONT font = nullptr;
+    HFONT emphasisFont = nullptr;
+    HFONT tabFont = nullptr;
+    HBRUSH background = nullptr;
+    HBRUSH cardBackground = nullptr;
+    UINT dpi = 96;
+    std::uint64_t windowToken = 0u;
+    bool editorDetectionBusy = false;
+    bool editorDetectionShowResult = false;
+    bool thumbnailCheckBusy = false;
+    std::shared_ptr<SettingsAsyncState> async = std::make_shared<SettingsAsyncState>();
+    int scrollY = 0;
+    int activeTab = 0;
+    bool tabVisibilityInitialized = false;
+    int creationTab = 0;
+    OcrConfigFocus ocrFocus = OcrConfigFocus::None;
+    std::vector<ControlPlacement> controls;
+    std::vector<SectionCard> sectionCards;
+
+    HWND jpegQuality = nullptr;
+    HWND quickJpegQuality = nullptr;
+    HWND quickPngQuality = nullptr;
+    std::array<HWND, kSettingsTabIds.size()> tabs{};
+    HWND tabSeparator = nullptr;
+    HWND headerBackdrop = nullptr;
+    HWND footerBackdrop = nullptr;
+    HWND cancelButton = nullptr;
+    HWND saveButton = nullptr;
+    HWND tooltipWindow = nullptr;
+    std::map<HWND, std::wstring> tooltipTexts;
+    std::vector<HWND> switchControls;
+    std::array<HWND, kHelpNavCount> helpNavButtons{};
+    HWND helpText = nullptr;
+    int activeHelpSection = 0;
+    HWND autoLoop = nullptr;
+    HWND preferRaster = nullptr;
+    HWND overwriteOriginal = nullptr;
+    HWND staticEditorPath = nullptr;
+    HWND rawEditorPath = nullptr;
+    HWND psdEditorPath = nullptr;
+    HWND aiEditorPath = nullptr;
+    HWND ocrSecretId = nullptr;
+    HWND ocrSecretKey = nullptr;
+    HWND autoFit = nullptr;
+    HWND toolbarShowOnStartup = nullptr;
+    HWND toolbarAutoHideEnabled = nullptr;
+    HWND startMaximized = nullptr;
+    HWND openLastSessionOnStartup = nullptr;
+    HWND toolbarAutoHideSeconds = nullptr;
+    HWND rightMouseGestures = nullptr;
+    HWND showGestureResultHint = nullptr;
+    HWND preserveTemporaryGroup = nullptr;
+    HWND compareDefaultSync = nullptr;
+    HWND rememberZoomMode = nullptr;
+    HWND confirmDelete = nullptr;
+    HWND autoRefreshExternalChanges = nullptr;
+    HWND uiAnimations = nullptr;
+    HWND clearTemporaryGroup = nullptr;
+    HWND autoSaveEdits = nullptr;
+    HWND replaceSourceAfterFormatChange = nullptr;
+    HWND rotateAutoSave = nullptr;
+    HWND thumbnailStatus = nullptr;
+    HWND thumbnailDetail = nullptr;
+    std::array<HWND, static_cast<std::size_t>(AssociationGroup::Count)> associationGroupChecks{};
+    std::array<HWND, kShortcutMembers.size()> shortcutControls{};
+};
+
+void PopulateShortcutControls(SettingsWindowState& state) {
+    for (std::size_t index = 0; index < state.shortcutControls.size(); ++index) {
+        HWND control = state.shortcutControls[index];
+        if (!control) continue;
+        SendMessageW(control, HKM_SETHOTKEY,
+            HotkeyControlWordFromBinding(state.edited.*kShortcutMembers[index]), 0);
+    }
+}
+
+void ReadShortcutControls(SettingsWindowState& state) {
+    for (std::size_t index = 0; index < state.shortcutControls.size(); ++index) {
+        HWND control = state.shortcutControls[index];
+        if (!control) continue;
+        const WORD hotkey = LOWORD(SendMessageW(control, HKM_GETHOTKEY, 0, 0));
+        state.edited.*kShortcutMembers[index] = BindingFromHotkeyControlWord(hotkey);
+    }
+}
+
+bool ValidateShortcutControls(SettingsWindowState& state) {
+    for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
+        const std::uint16_t binding = state.edited.*kShortcutMembers[index];
+        if (ShortcutVirtualKey(binding) == 0u) {
+            const std::wstring message = std::wstring(L"“") + kShortcutLabels[index] + L"”快捷键不能为空。";
+            ShowCenteredMessageBox(state.hwnd, message.c_str(),
+                L"快捷键", MB_OK | MB_ICONWARNING);
+            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
+            return false;
+        }
+        if (ShortcutVirtualKey(binding) == VK_F4 &&
+            (ShortcutModifiers(binding) & kShortcutModifierAlt) != 0u) {
+            const std::wstring message = std::wstring(L"“") + kShortcutLabels[index] +
+                L"”不能使用 Alt+F4；该组合保留给 Windows 关闭窗口。";
+            ShowCenteredMessageBox(state.hwnd, message.c_str(),
+                L"快捷键冲突", MB_OK | MB_ICONWARNING);
+            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
+            return false;
+        }
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            if (binding != state.edited.*kShortcutMembers[previous]) continue;
+            const std::wstring message = std::wstring(L"“") + kShortcutLabels[previous] + L"”与“" +
+                kShortcutLabels[index] + L"”使用了相同快捷键，请修改其中一个。";
+            ShowCenteredMessageBox(state.hwnd, message.c_str(),
+                L"快捷键冲突", MB_OK | MB_ICONWARNING);
+            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
+            return false;
+        }
+    }
+    return true;
+}
+
+
+bool RunIsolatedThumbnailSelfCheck(std::atomic_bool& cancel, bool& timedOut) {
+    timedOut = false;
+    const std::wstring executable = ExecutablePath();
+    if (executable.empty()) return false;
+    std::wstring command = L"\"" + executable + L"\" --qiewer-thumbnail-self-check";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK",
+            L"CreateProcess failed error=" + std::to_wstring(GetLastError()));
+        return false;
+    }
+    CloseHandle(process.hThread);
+    const ULONGLONG started = GetTickCount64();
+    bool completed = false;
+    while (!cancel.load(std::memory_order_acquire)) {
+        const DWORD wait = WaitForSingleObject(process.hProcess, 50u);
+        if (wait == WAIT_OBJECT_0) {
+            completed = true;
+            break;
+        }
+        if (wait == WAIT_FAILED) {
+            AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK",
+                L"WaitForSingleObject failed error=" + std::to_wstring(GetLastError()));
+            break;
+        }
+        if (GetTickCount64() - started >= kThumbnailSelfCheckTimeoutMs) {
+            timedOut = true;
+            AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK", L"timed out after 5000 ms");
+            break;
+        }
+    }
+    if (!completed) {
+        // Cancellation is initiated from a background thread. Do not wait another
+        // full second for a helper we just terminated: Settings close must remain
+        // responsive even if the helper had pending I/O. Closing the process
+        // handle after TerminateProcess is sufficient here.
+        TerminateProcess(process.hProcess, timedOut ? ERROR_TIMEOUT : ERROR_CANCELLED);
+    }
+    DWORD exitCode = ERROR_GEN_FAILURE;
+    if (completed && !GetExitCodeProcess(process.hProcess, &exitCode)) {
+        AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK",
+            L"GetExitCodeProcess failed error=" + std::to_wstring(GetLastError()));
+        completed = false;
+    }
+    CloseHandle(process.hProcess);
+    return completed && exitCode == 0u;
+}
+
+int ScaleForSettings(const SettingsWindowState& state, int value) {
+    return MulDiv(value, static_cast<int>(state.dpi == 0 ? 96u : state.dpi), 96);
+}
+
+void RecreateSettingsFont(SettingsWindowState& state) {
+    if (state.font) {
+        DeleteObject(state.font);
+        state.font = nullptr;
+    }
+    if (state.emphasisFont) {
+        DeleteObject(state.emphasisFont);
+        state.emphasisFont = nullptr;
+    }
+    if (state.tabFont) {
+        DeleteObject(state.tabFont);
+        state.tabFont = nullptr;
+    }
+    state.font = CreateFontW(
+        -ScaleForSettings(state, 12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    state.emphasisFont = CreateFontW(
+        -ScaleForSettings(state, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+    state.tabFont = CreateFontW(
+        -ScaleForSettings(state, 12), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Variable Display");
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.hwnd && state.font) {
+            SendMessageW(placement.hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
+        }
+    }
+}
+
+
+bool IsHelpSectionHeading(const std::wstring& line) {
+    return std::any_of(kHelpSectionHeadings.begin(), kHelpSectionHeadings.end(), [&](const wchar_t* heading) {
+        return heading && line == heading;
+    });
+}
+
+std::wstring HelpTextBuffer(const SettingsWindowState& state) {
+    if (!state.helpText || !IsWindow(state.helpText)) return {};
+    GETTEXTLENGTHEX lengthEx{};
+    lengthEx.flags = GTL_PRECISE | GTL_NUMCHARS;
+    lengthEx.codepage = 1200;
+    LONG textLength = static_cast<LONG>(SendMessageW(state.helpText, EM_GETTEXTLENGTHEX,
+        reinterpret_cast<WPARAM>(&lengthEx), 0));
+    if (textLength <= 0) textLength = GetWindowTextLengthW(state.helpText);
+    std::wstring text(static_cast<std::size_t>(std::max<LONG>(0, textLength)) + 1u, L'\0');
+    GETTEXTEX gt{};
+    gt.cb = static_cast<DWORD>((textLength + 1) * sizeof(wchar_t));
+    gt.flags = GT_RAWTEXT;
+    gt.codepage = 1200;
+    const LRESULT copied = SendMessageW(state.helpText, EM_GETTEXTEX,
+        reinterpret_cast<WPARAM>(&gt), reinterpret_cast<LPARAM>(text.data()));
+    if (copied > 0) {
+        text.resize(static_cast<std::size_t>(copied));
+    } else {
+        GetWindowTextW(state.helpText, text.data(), textLength + 1);
+        text.resize(static_cast<std::size_t>(std::max<LONG>(0, textLength)));
+        text.erase(std::remove(text.begin(), text.end(), L'\r'), text.end());
+    }
+    return text;
+}
+
+void ApplyHelpTextFormatting(SettingsWindowState& state) {
+    if (!state.helpText || !IsWindow(state.helpText)) return;
+    SendMessageW(state.helpText, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(state.helpText, EM_SETBKGNDCOLOR, 0, RGB(255, 255, 255));
+    SendMessageW(state.helpText, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+        MAKELPARAM(ScaleForSettings(state, 18), ScaleForSettings(state, 20)));
+
+    auto applyRange = [&](LONG begin, LONG end, int pointSize, bool bold, COLORREF color,
+                          LONG spaceBefore, LONG spaceAfter, LONG indent, LONG offset,
+                          LONG lineSpacing) {
+        if (begin < 0 || end <= begin) return;
+        CHARRANGE range{begin, end};
+        SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&range));
+        CHARFORMAT2W format{};
+        format.cbSize = sizeof(format);
+        format.dwMask = CFM_FACE | CFM_SIZE | CFM_BOLD | CFM_COLOR;
+        format.dwEffects = bold ? CFE_BOLD : 0;
+        format.yHeight = pointSize * 20;
+        format.crTextColor = color;
+        wcsncpy_s(format.szFaceName, std::size(format.szFaceName), L"Microsoft YaHei UI", _TRUNCATE);
+        SendMessageW(state.helpText, EM_SETCHARFORMAT, SCF_SELECTION,
+            reinterpret_cast<LPARAM>(&format));
+
+        PARAFORMAT2 para{};
+        para.cbSize = sizeof(para);
+        para.dwMask = PFM_SPACEBEFORE | PFM_SPACEAFTER | PFM_STARTINDENT | PFM_OFFSET |
+            PFM_LINESPACING;
+        para.dySpaceBefore = spaceBefore;
+        para.dySpaceAfter = spaceAfter;
+        para.dxStartIndent = indent;
+        para.dxOffset = offset;
+        para.bLineSpacingRule = 4; // exact spacing in twips
+        para.dyLineSpacing = lineSpacing;
+        SendMessageW(state.helpText, EM_SETPARAFORMAT, 0, reinterpret_cast<LPARAM>(&para));
+    };
+
+    // Obtain RichEdit's exact internal text buffer matching cpMin/cpMax character indexing 1:1.
+    std::wstring richText = HelpTextBuffer(state);
+    const LONG textLength = static_cast<LONG>(richText.size());
+    applyRange(0, textLength, 10, false, RGB(78, 74, 70), 0, 40, 0, 0, 260);
+
+    std::wstring source = kHelpText;
+    std::size_t sourceBegin = 0u;
+    std::size_t searchFrom = 0u;
+    while (sourceBegin <= source.size()) {
+        const std::size_t newline = source.find(L'\n', sourceBegin);
+        const std::size_t sourceEnd = newline == std::wstring::npos ? source.size() : newline;
+        std::wstring line = source.substr(sourceBegin, sourceEnd - sourceBegin);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (!line.empty()) {
+            const std::size_t position = richText.find(line, searchFrom);
+            if (position != std::wstring::npos) {
+                const LONG begin = static_cast<LONG>(position);
+                const LONG end = static_cast<LONG>(position + line.size());
+                if (IsHelpSectionHeading(line)) {
+                    applyRange(begin, end, 16, true, RGB(145, 86, 38), 320, 100, 0, 0, 360);
+                } else if (line.rfind(L"• ", 0u) == 0u) {
+                    applyRange(begin, end, 10, false, RGB(62, 58, 54), 20, 50, 0, 0, 260);
+                } else {
+                    applyRange(begin, end, 12, true, RGB(46, 43, 40), 180, 40, 0, 0, 300);
+                }
+                searchFrom = position + line.size();
+            }
+        }
+        if (newline == std::wstring::npos) break;
+        sourceBegin = newline + 1u;
+    }
+
+    CHARRANGE reset{0, 0};
+    SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&reset));
+    SendMessageW(state.helpText, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(state.helpText, nullptr, TRUE);
+}
+
+int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
+    int bottom = 80;
+    for (const SectionCard& card : state.sectionCards) {
+        if (card.tab == state.activeTab) bottom = std::max(bottom, card.y + card.height);
+    }
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.tab == state.activeTab) bottom = std::max(bottom, placement.y + placement.height);
+    }
+    return bottom + 16;
+}
+
+void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout);
+
+void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = true) {
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int clientWidthPx = std::max<int>(1, static_cast<int>(client.right - client.left));
+    const int clientHeightPx = std::max<int>(1, static_cast<int>(client.bottom - client.top));
+    const int logicalClientWidth = MulDiv(clientWidthPx, 96, std::max<UINT>(96u, state.dpi));
+    const int logicalClientHeight = MulDiv(clientHeightPx, 96, std::max<UINT>(96u, state.dpi));
+    const int extraX = std::max(0, logicalClientWidth - 744);
+    const int extraY = std::max(0, logicalClientHeight - 650);
+    const int headerHeightPx = ScaleForSettings(state, 72);
+    const int footerHeightPx = ScaleForSettings(state, 58);
+    const int footerTopPx = std::max(headerHeightPx + ScaleForSettings(state, 80),
+        clientHeightPx - footerHeightPx);
+    const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
+        (redrawChildren ? 0u : SWP_NOREDRAW);
+
+    for (const ControlPlacement& placement : state.controls) {
+        if (!placement.hwnd) continue;
+        int logicalX = placement.x;
+        int logicalY = placement.y;
+        int logicalWidth = placement.width;
+        int logicalHeight = placement.height;
+        const int tab = placement.tab;
+
+        if (tab == -4) {
+            if (placement.hwnd == state.headerBackdrop) {
+                SetWindowPos(placement.hwnd, nullptr, 0, 0, clientWidthPx, headerHeightPx, moveFlags);
+            } else {
+                SetWindowPos(placement.hwnd, nullptr, 0, footerTopPx, clientWidthPx,
+                    std::max(1, clientHeightPx - footerTopPx), moveFlags);
+            }
+            continue;
+        }
+
+        if (tab == -2) {
+            logicalY = placement.hwnd == state.tabSeparator ? 62 : 16;
+            if (placement.hwnd == state.tabSeparator) {
+                logicalWidth += extraX;
+            } else {
+                const auto iterator = std::find(state.tabs.begin(), state.tabs.end(), placement.hwnd);
+                if (iterator != state.tabs.end()) {
+                    const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
+                    const int gap = 12;
+                    const int tabCount = static_cast<int>(state.tabs.size());
+                    const int usable = std::max(tabCount * 104,
+                        logicalClientWidth - 32 - gap * (tabCount - 1));
+                    logicalWidth = usable / tabCount;
+                    logicalX = 16 + index * (logicalWidth + gap);
+                }
+            }
+        } else if (tab == -1) {
+            const int buttonWidth = placement.width;
+            const int bottomMargin = 16;
+            const int gap = 10;
+            logicalY = std::max(72, logicalClientHeight - bottomMargin - placement.height);
+            if (placement.hwnd == state.saveButton) {
+                logicalX = std::max(16, logicalClientWidth - 24 - buttonWidth);
+            } else if (placement.hwnd == state.cancelButton) {
+                logicalX = std::max(16, logicalClientWidth - 24 - buttonWidth * 2 - gap);
+            }
+        } else if (tab >= 0) {
+            logicalY = 72 + placement.y;
+            if (placement.hwnd == state.helpText) {
+                logicalWidth += extraX;
+                logicalHeight += extraY;
+            }
+        }
+
+        const int xPx = ScaleForSettings(state, logicalX);
+        int yPx = ScaleForSettings(state, logicalY);
+        const int widthPx = ScaleForSettings(state, logicalWidth);
+        const int heightPx = ScaleForSettings(state, logicalHeight);
+        if (tab >= 0) yPx -= state.scrollY;
+
+        UINT flags = moveFlags;
+        if (tab >= 0) {
+            const bool inActiveTab = tab == state.activeTab;
+            const bool intersectsContent = yPx + heightPx > headerHeightPx && yPx < footerTopPx;
+            flags |= inActiveTab && intersectsContent ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        }
+        SetWindowPos(placement.hwnd, nullptr, xPx, yPx, widthPx, heightPx, flags);
+    }
+
+    if (redrawChildren) {
+        if (state.headerBackdrop) {
+            SetWindowPos(state.headerBackdrop, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (state.footerBackdrop) {
+            SetWindowPos(state.footerBackdrop, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (state.tabSeparator) {
+            SetWindowPos(state.tabSeparator, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        for (HWND tab : state.tabs) {
+            if (tab) SetWindowPos(tab, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (state.cancelButton) {
+            SetWindowPos(state.cancelButton, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (state.saveButton) {
+            SetWindowPos(state.saveButton, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+
+void UpdateHelpNavigationFromScroll(SettingsWindowState& state) {
+    if (!state.helpText || state.activeTab != kSettingsHelpTab) return;
+    const LONG firstVisualLine = static_cast<LONG>(
+        SendMessageW(state.helpText, EM_GETFIRSTVISIBLELINE, 0, 0));
+    const LONG firstCharacter = firstVisualLine >= 0
+        ? static_cast<LONG>(SendMessageW(state.helpText, EM_LINEINDEX,
+            static_cast<WPARAM>(firstVisualLine), 0))
+        : 0;
+    if (firstCharacter < 0) return;
+
+    const std::wstring text = HelpTextBuffer(state);
+    int active = 0;
+    for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
+        const wchar_t* heading = kHelpSectionHeadings[index];
+        if (!heading) continue;
+        const std::size_t position = text.find(heading);
+        if (position == std::wstring::npos) continue;
+        if (static_cast<LONG>(position) <= firstCharacter + 2) {
+            active = static_cast<int>(index);
+        } else {
+            break;
+        }
+    }
+    if (active == state.activeHelpSection) return;
+    state.activeHelpSection = active;
+    for (HWND button : state.helpNavButtons) {
+        if (button) InvalidateRect(button, nullptr, TRUE);
+    }
+}
+
+
+void JumpHelpSection(SettingsWindowState& state, int section) {
+    if (!state.helpText) return;
+    state.activeHelpSection = std::clamp(section, 0, static_cast<int>(kHelpNavCount) - 1);
+    const wchar_t* heading = kHelpSectionHeadings[static_cast<std::size_t>(state.activeHelpSection)];
+    if (!heading) return;
+
+    const std::wstring richText = HelpTextBuffer(state);
+    const std::size_t found = richText.find(heading);
+    if (found == std::wstring::npos) return;
+
+    const LONG character = static_cast<LONG>(found);
+    const LONG targetVisualLine = static_cast<LONG>(SendMessageW(
+        state.helpText, EM_LINEFROMCHAR, static_cast<WPARAM>(character), 0));
+    const LONG firstLine = static_cast<LONG>(SendMessageW(state.helpText, EM_GETFIRSTVISIBLELINE, 0, 0));
+    if (targetVisualLine >= 0) {
+        SendMessageW(state.helpText, EM_LINESCROLL, 0, targetVisualLine - firstLine);
+    }
+    CHARRANGE caret{character, character};
+    SendMessageW(state.helpText, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&caret));
+    for (HWND button : state.helpNavButtons) {
+        if (button) InvalidateRect(button, nullptr, TRUE);
+    }
+}
+
+
+void SetSettingsTab(SettingsWindowState& state, int tab) {
+    const int nextTab = std::clamp(tab, 0, static_cast<int>(kSettingsTabIds.size()) - 1);
+    if (nextTab == state.activeTab && state.tabVisibilityInitialized) return;
+
+    // Keep the fixed shell stable. The old RDW_ERASE | RDW_UPDATENOW path
+    // synchronously erased the entire dialog on every tab click, which caused
+    // the visible full-window flash. Batch visibility/layout, then repaint only
+    // the scrollable page and tab buttons without erasing the fixed chrome.
+    SendMessageW(state.hwnd, WM_SETREDRAW, FALSE, 0);
+    state.activeTab = nextTab;
+    state.tabVisibilityInitialized = true;
+    for (const ControlPlacement& placement : state.controls) {
+        if (!placement.hwnd) continue;
+        const int controlTab = placement.tab;
+        const bool visible = controlTab == -4 || controlTab == -2 ||
+            controlTab == -1 || controlTab == state.activeTab;
+        SetWindowPos(placement.hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW |
+            (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    }
+    state.scrollY = 0;
+    UpdateSettingsScrollInfo(state, false);
+    LayoutSettingsControls(state, false);
+    SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
+
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int contentTop = ScaleForSettings(state, 72);
+    const int footerTop = std::max(contentTop + ScaleForSettings(state, 80),
+        static_cast<int>(client.bottom) - ScaleForSettings(state, 58));
+    RECT dirty{client.left, contentTop, client.right, footerTop};
+    RedrawWindow(state.hwnd, &dirty, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    for (HWND tabButton : state.tabs) {
+        if (tabButton) InvalidateRect(tabButton, nullptr, FALSE);
+    }
+}
+
+void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) {
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int clientHeight = std::max<int>(1, static_cast<int>(client.bottom - client.top));
+    const int headerHeight = ScaleForSettings(state, 72);
+    const int footerHeight = ScaleForSettings(state, 58);
+    const int contentBottom = std::max(headerHeight + ScaleForSettings(state, 80),
+        clientHeight - footerHeight);
+    const int viewportHeight = std::max(1, contentBottom - headerHeight);
+    const int contentHeight = ScaleForSettings(state, ActiveSettingsContentHeightLogical(state));
+    const int maxScroll = std::max(0, contentHeight - viewportHeight);
+    state.scrollY = std::clamp(state.scrollY, 0, maxScroll);
+    SCROLLINFO info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    info.nMin = 0;
+    info.nMax = std::max(0, contentHeight - 1);
+    info.nPage = static_cast<UINT>(viewportHeight);
+    info.nPos = state.scrollY;
+    SetScrollInfo(state.hwnd, SB_VERT, &info, TRUE);
+    // Do not leave a dead native scrollbar on short tabs such as 常规.  Show it
+    // only when the active page actually exceeds the fixed content viewport.
+    ShowScrollBar(state.hwnd, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
+    if (relayout) LayoutSettingsControls(state);
+}
+
+
+void ScrollSettingsTo(SettingsWindowState& state, int position) {
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int clientHeight = std::max<int>(1, static_cast<int>(client.bottom - client.top));
+    const int headerHeight = ScaleForSettings(state, 72);
+    const int footerHeight = ScaleForSettings(state, 58);
+    const int contentBottom = std::max(headerHeight + ScaleForSettings(state, 80),
+        clientHeight - footerHeight);
+    const int viewportHeight = std::max(1, contentBottom - headerHeight);
+    const int contentHeight = ScaleForSettings(state, ActiveSettingsContentHeightLogical(state));
+    const int maxScroll = std::max(0, contentHeight - viewportHeight);
+    const int next = std::clamp(position, 0, maxScroll);
+    if (next == state.scrollY) return;
+    state.scrollY = next;
+    SendMessageW(state.hwnd, WM_SETREDRAW, FALSE, 0);
+    UpdateSettingsScrollInfo(state, false);
+    LayoutSettingsControls(state, false);
+    SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
+    RECT dirty{0, headerHeight, client.right, contentBottom};
+    RedrawWindow(state.hwnd, &dirty, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+HWND AddControl(
+    SettingsWindowState& state,
+    const wchar_t* className,
+    const wchar_t* text,
+    DWORD style,
+    DWORD exStyle,
+    int x,
+    int y,
+    int width,
+    int height,
+    UINT id) {
+    DWORD resolvedStyle = style;
+    DWORD resolvedExStyle = exStyle;
+    if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
+        // The old STATICEDGE/CLIENTEDGE creates a retained top/left bevel inside
+        // our white cards after scrolling/tab switches. Settings inputs are flat;
+        // the opaque edit background supplies the field surface without that ghost.
+        resolvedExStyle &= ~(WS_EX_STATICEDGE | WS_EX_CLIENTEDGE);
+    }
+    if (className && wcscmp(className, L"BUTTON") == 0) {
+        const DWORD type = style & BS_TYPEMASK;
+        if (type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON) {
+            resolvedStyle = (style & ~BS_TYPEMASK) | BS_OWNERDRAW;
+        }
+    }
+    HWND control = CreateWindowExW(
+        resolvedExStyle,
+        className,
+        text,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | resolvedStyle,
+        ScaleForSettings(state, x),
+        ScaleForSettings(state, state.creationTab >= 0 ? 72 + y : y),
+        ScaleForSettings(state, width),
+        ScaleForSettings(state, height),
+        state.hwnd,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
+        state.instance,
+        nullptr);
+    if (control) {
+        state.controls.push_back(ControlPlacement{control, x, y, width, height, state.creationTab});
+        if (state.font) {
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(state.font), TRUE);
+        }
+        if (className && wcscmp(className, L"EDIT") == 0 && (resolvedStyle & ES_MULTILINE) == 0) {
+            fasticc::MakeEditControlVerticallyCentered(control);
+        }
+    }
+    return control;
+}
+
+HWND AddSwitchControl(
+    SettingsWindowState& state,
+    const wchar_t* text,
+    int x,
+    int y,
+    int width,
+    UINT id) {
+    HWND control = AddControl(state, L"BUTTON", text,
+        WS_TABSTOP | BS_OWNERDRAW, 0, x, y, width, 30, id);
+    if (control) {
+        state.switchControls.push_back(control);
+        SetSettingsSwitchChecked(control, false, false);
+    }
+    return control;
+}
+
+bool IsSettingsSwitch(const SettingsWindowState& state, HWND control) {
+    return control && std::find(state.switchControls.begin(), state.switchControls.end(), control) !=
+        state.switchControls.end();
+}
+
+void AddSectionCard(
+    SettingsWindowState& state,
+    const wchar_t* title,
+    int x,
+    int y,
+    int width,
+    int height,
+    int tab) {
+    state.sectionCards.push_back(SectionCard{title, x, y, width, height, tab});
+}
+
+int SettingsCardY(const SectionCard& card) {
+    return 72 + card.y;
+}
+
+void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
+    RECT windowClient{};
+    GetClientRect(state.hwnd, &windowClient);
+    const int headerHeight = ScaleForSettings(state, 72);
+    const int footerTop = std::max(
+        headerHeight + ScaleForSettings(state, 80),
+        static_cast<int>(windowClient.bottom) - ScaleForSettings(state, 58));
+    const int savedDc = SaveDC(dc);
+    IntersectClipRect(dc, windowClient.left, headerHeight, windowClient.right, footerTop);
+    for (const SectionCard& section : state.sectionCards) {
+        if (section.tab != state.activeTab) continue;
+        RECT client{};
+        GetClientRect(state.hwnd, &client);
+        const int logicalClientWidth = MulDiv(std::max<LONG>(1L, client.right - client.left), 96,
+            std::max<UINT>(96u, state.dpi));
+        const int logicalClientHeight = MulDiv(std::max<LONG>(1L, client.bottom - client.top), 96,
+            std::max<UINT>(96u, state.dpi));
+        const int extraX = std::max(0, logicalClientWidth - 744);
+        const int extraY = std::max(0, logicalClientHeight - 650);
+        const int cardExtraX = section.width >= 700 ? extraX : 0;
+        const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
+        RECT card{
+            ScaleForSettings(state, section.x),
+            ScaleForSettings(state, SettingsCardY(section)) - state.scrollY,
+            ScaleForSettings(state, section.x + section.width + cardExtraX),
+            ScaleForSettings(state, SettingsCardY(section) + section.height + cardExtraY) - state.scrollY};
+        HPEN border = CreatePen(PS_SOLID, 1, RGB(226, 220, 214));
+        HGDIOBJ oldBrush = SelectObject(dc, state.cardBackground);
+        HGDIOBJ oldPen = SelectObject(dc, border);
+        const int radius = ScaleForSettings(state, 14);
+        RoundRect(dc, card.left, card.top, card.right, card.bottom, radius, radius);
+        SelectObject(dc, oldPen);
+        SelectObject(dc, oldBrush);
+        DeleteObject(border);
+
+        RECT accent{
+            card.left + ScaleForSettings(state, 16),
+            card.top + ScaleForSettings(state, 8),
+            card.left + ScaleForSettings(state, 20),
+            card.top + ScaleForSettings(state, 22)};
+        HBRUSH accentBrush = CreateSolidBrush(RGB(190, 125, 61));
+        FillRect(dc, &accent, accentBrush);
+        DeleteObject(accentBrush);
+        RECT title{
+            card.left + ScaleForSettings(state, 28),
+            card.top + ScaleForSettings(state, 3),
+            card.right - ScaleForSettings(state, 16),
+            card.top + ScaleForSettings(state, 25)};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(46, 43, 40));
+        HGDIOBJ oldFont = SelectObject(dc,
+            state.emphasisFont ? state.emphasisFont : state.font);
+        DrawTextW(dc, section.title.c_str(), -1, &title,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, oldFont);
+    }
+    if (savedDc != 0) RestoreDC(dc, savedDc);
+}
+
+
+void SetSettingsTooltip(SettingsWindowState& state, HWND control, const std::wstring& text) {
+    if (!state.tooltipWindow || !control) return;
+    auto [iterator, inserted] = state.tooltipTexts.insert_or_assign(control, text);
+    TOOLINFOW tool{};
+    tool.cbSize = sizeof(tool);
+    tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+    tool.hwnd = state.hwnd;
+    tool.uId = reinterpret_cast<UINT_PTR>(control);
+    tool.lpszText = const_cast<LPWSTR>(iterator->second.c_str());
+    SendMessageW(
+        state.tooltipWindow,
+        inserted ? TTM_ADDTOOLW : TTM_UPDATETIPTEXTW,
+        0,
+        reinterpret_cast<LPARAM>(&tool));
+}
+
+void FocusOcrControl(SettingsWindowState& state) {
+    HWND target = state.ocrFocus == OcrConfigFocus::SecretKey
+        ? state.ocrSecretKey : state.ocrSecretId;
+    if (!target) return;
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.hwnd != target) continue;
+        if (!state.tabs[0]) {
+            ScrollSettingsTo(state, ScaleForSettings(state, std::max(0, placement.y - 48)));
+        }
+        SetFocus(target);
+        SendMessageW(target, EM_SETSEL, 0, -1);
+        return;
+    }
+}
+
+void AddLabel(SettingsWindowState& state, const wchar_t* text, int x, int y, int width) {
+    AddControl(state, L"STATIC", text, SS_LEFT | SS_CENTERIMAGE, 0, x, y, width, 28, 0);
+}
+
+std::wstring LowerSettingsText(std::wstring value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(towlower(ch));
+    });
+    return value;
+}
+
+std::wstring EditorDisplayName(const std::wstring& executable) {
+    if (executable.empty()) return L"未设置";
+    std::filesystem::path path(executable);
+    const std::wstring filename = LowerSettingsText(path.filename().wstring());
+    if (filename == L"photoshop.exe") {
+        const std::wstring folder = path.parent_path().filename().wstring();
+        return folder.empty() ? L"Adobe Photoshop" : folder;
+    }
+    if (filename == L"lightroom.exe") {
+        const std::wstring folder = path.parent_path().filename().wstring();
+        return folder.empty() ? L"Adobe Lightroom Classic" : folder;
+    }
+    if (filename == L"illustrator.exe") {
+        std::filesystem::path cursor = path.parent_path();
+        for (int depth = 0; depth < 5 && !cursor.empty(); ++depth) {
+            const std::wstring folder = cursor.filename().wstring();
+            if (LowerSettingsText(folder).find(L"illustrator") != std::wstring::npos) {
+                return folder;
+            }
+            cursor = cursor.parent_path();
+        }
+        return L"Adobe Illustrator";
+    }
+    const std::wstring stem = path.stem().wstring();
+    return stem.empty() ? executable : stem;
+}
+
+void RefreshEditorDisplayControls(SettingsWindowState& state) {
+    SetControlText(state.staticEditorPath, EditorDisplayName(state.edited.staticImageEditorExecutable));
+    SetControlText(state.rawEditorPath, EditorDisplayName(state.edited.rawEditorExecutable));
+    SetControlText(state.psdEditorPath, EditorDisplayName(state.edited.psdEditorExecutable));
+    SetControlText(state.aiEditorPath, EditorDisplayName(state.edited.aiEditorExecutable));
+    SetSettingsTooltip(state, state.staticEditorPath,
+        state.edited.staticImageEditorExecutable.empty()
+            ? L"未设置静态图片编辑器" : state.edited.staticImageEditorExecutable);
+    SetSettingsTooltip(state, state.rawEditorPath,
+        state.edited.rawEditorExecutable.empty()
+            ? L"未设置 RAW 编辑器" : state.edited.rawEditorExecutable);
+    SetSettingsTooltip(state, state.psdEditorPath,
+        state.edited.psdEditorExecutable.empty()
+            ? L"未设置 PSD/PSB 编辑器" : state.edited.psdEditorExecutable);
+    SetSettingsTooltip(state, state.aiEditorPath,
+        state.edited.aiEditorExecutable.empty()
+            ? L"未设置 AI 编辑器" : state.edited.aiEditorExecutable);
+}
+
+bool ExistingExecutable(const std::wstring& path) {
+    if (path.empty()) return false;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+void ApplyDetectedEditors(SettingsWindowState& state, const DetectedEditors& detected, bool showResult) {
+    // Automatic detection repairs empty or stale paths only. A valid
+    // user-selected executable remains authoritative.
+    if (!detected.photoshop.empty()) {
+        if (!ExistingExecutable(state.edited.staticImageEditorExecutable)) {
+            state.edited.staticImageEditorExecutable = detected.photoshop;
+        }
+        if (!ExistingExecutable(state.edited.psdEditorExecutable)) {
+            state.edited.psdEditorExecutable = detected.photoshop;
+        }
+    }
+    if (!ExistingExecutable(state.edited.rawEditorExecutable)) {
+        if (!detected.lightroom.empty()) state.edited.rawEditorExecutable = detected.lightroom;
+        else if (!detected.photoshop.empty()) state.edited.rawEditorExecutable = detected.photoshop;
+    }
+    if (!detected.illustrator.empty() && !ExistingExecutable(state.edited.aiEditorExecutable)) {
+        state.edited.aiEditorExecutable = detected.illustrator;
+    }
+    state.edited.editorAutoDetectionCompleted = true;
+    if (state.hwnd && IsWindow(state.hwnd)) RefreshEditorDisplayControls(state);
+
+    // Discovery is a cache result, not a Settings edit. Persist it even if the
+    // dialog is immediately cancelled after the scan finishes.
+    if (state.liveSettings) {
+        AppSettings persisted = *state.liveSettings;
+        if (!detected.photoshop.empty()) {
+            if (!ExistingExecutable(persisted.staticImageEditorExecutable)) {
+                persisted.staticImageEditorExecutable = detected.photoshop;
+            }
+            if (!ExistingExecutable(persisted.psdEditorExecutable)) {
+                persisted.psdEditorExecutable = detected.photoshop;
+            }
+        }
+        if (!ExistingExecutable(persisted.rawEditorExecutable)) {
+            if (!detected.lightroom.empty()) persisted.rawEditorExecutable = detected.lightroom;
+            else if (!detected.photoshop.empty()) persisted.rawEditorExecutable = detected.photoshop;
+        }
+        if (!detected.illustrator.empty() && !ExistingExecutable(persisted.aiEditorExecutable)) {
+            persisted.aiEditorExecutable = detected.illustrator;
+        }
+        persisted.editorAutoDetectionCompleted = true;
+        *state.liveSettings = persisted;
+        SaveSettings(*state.liveSettings);
+    }
+
+    if (showResult && state.hwnd && IsWindow(state.hwnd)) {
+        std::wstring found;
+        if (!detected.photoshop.empty()) found += L"Photoshop";
+        if (!detected.lightroom.empty())
+            found += (found.empty() ? L"" : L"、") + std::wstring(L"Lightroom Classic");
+        if (!detected.illustrator.empty())
+            found += (found.empty() ? L"" : L"、") + std::wstring(L"Illustrator");
+        const std::wstring messageText = found.empty()
+            ? L"没有检测到常用 Adobe 编辑器，可手动选择。"
+            : L"已检测到：" + found;
+        ShowCenteredMessageBox(state.hwnd, messageText.c_str(), L"Qiewer", MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+bool ConsumePendingEditorDetection(SettingsWindowState& state, bool showResult) {
+    std::optional<DetectedEditors> detected;
+    const auto async = state.async;
+    if (!async) return false;
+    {
+        std::lock_guard<std::mutex> lock(async->editorDetectionMutex);
+        if (async->pendingDetectedEditors) {
+        detected = std::move(async->pendingDetectedEditors);
+            async->pendingDetectedEditors.reset();
+        }
+    }
+    if (!detected) return false;
+    ApplyDetectedEditors(state, *detected, showResult);
+    return true;
+}
+
+void StopSettingsEditorDetection(SettingsWindowState& state, bool cancel, bool applyCompleted) {
+    const auto async = state.async;
+    if (!async) return;
+    if (cancel) {
+        async->editorDetectionCancel.store(true, std::memory_order_release);
+        async->editorDetectionGeneration.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    if (applyCompleted && !cancel) ConsumePendingEditorDetection(state, false);
+    else if (cancel) {
+        std::lock_guard<std::mutex> lock(async->editorDetectionMutex);
+        async->pendingDetectedEditors.reset();
+    }
+    state.editorDetectionBusy = false;
+    state.editorDetectionShowResult = false;
+}
+
+void StartSettingsEditorDetection(SettingsWindowState& state, bool showResult) {
+    if (state.editorDetectionBusy || !state.hwnd || !state.async) return;
+    const auto async = state.async;
+    const std::uint64_t generation =
+        async->editorDetectionGeneration.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    async->editorDetectionCancel.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(async->editorDetectionMutex);
+        async->pendingDetectedEditors.reset();
+    }
+    state.editorDetectionBusy = true;
+    state.editorDetectionShowResult = showResult;
+    HWND button = GetDlgItem(state.hwnd, kIdDetectEditors);
+    if (button) {
+        EnableWindow(button, FALSE);
+        SetWindowTextW(button, L"检测中…");
+    }
+    const HWND targetWindow = state.hwnd;
+    const std::uint64_t token = state.windowToken;
+    try {
+        GlobalThreadPool().Submit([async, targetWindow, token, generation]() {
+            PrepareCurrentThreadCrashDiagnostics();
+            const auto shouldCancel = [async, generation]() {
+                return async->editorDetectionCancel.load(std::memory_order_acquire) ||
+                    async->editorDetectionGeneration.load(std::memory_order_acquire) != generation;
+            };
+            DetectedEditors detected = DetectInstalledEditors(shouldCancel);
+            if (shouldCancel()) return;
+            {
+                std::lock_guard<std::mutex> lock(async->editorDetectionMutex);
+                if (shouldCancel()) return;
+                async->pendingDetectedEditors = std::move(detected);
+            }
+            if (!shouldCancel() && IsWindow(targetWindow)) {
+                PostMessageW(targetWindow, kSettingsEditorsDetected,
+                    static_cast<WPARAM>(token), 0);
+            }
+        }, TaskPriority::Background);
+    } catch (...) {
+        state.editorDetectionBusy = false;
+        state.editorDetectionShowResult = false;
+        async->editorDetectionCancel.store(true, std::memory_order_release);
+        if (button) {
+            EnableWindow(button, TRUE);
+            SetWindowTextW(button, L"重新检测 Adobe 编辑器");
+        }
+    }
+}
+
+void ApplyThumbnailProviderStatus(SettingsWindowState& state,
+    const ThumbnailProviderStatus& status, bool timedOut) {
+    SetControlText(state.thumbnailStatus, ThumbnailProviderStatusText(status));
+    std::wstring detail = ThumbnailProviderDetailText(status);
+    if (timedOut && status.dllPresent && status.classRegistered) {
+        if (!detail.empty()) detail += L"    ";
+        detail += L"Provider 自检超时";
+    } else if (status.providerChecked && !status.providerHealthy) {
+        if (!detail.empty()) detail += L"    ";
+        detail += L"Provider 生成测试失败";
+    }
+    SetControlText(state.thumbnailDetail,
+        detail.empty() ? L"14 种格式的 Thumbnail Handler 均正常" : detail);
+}
+
+bool ConsumePendingThumbnailCheck(SettingsWindowState& state) {
+    std::optional<ThumbnailProviderStatus> status;
+    bool timedOut = false;
+    const auto async = state.async;
+    if (!async) return false;
+    {
+        std::lock_guard<std::mutex> lock(async->thumbnailCheckMutex);
+        if (async->pendingThumbnailStatus) {
+            status = std::move(async->pendingThumbnailStatus);
+            async->pendingThumbnailStatus.reset();
+            timedOut = async->pendingThumbnailCheckTimedOut;
+            async->pendingThumbnailCheckTimedOut = false;
+        }
+    }
+    if (!status) return false;
+    ApplyThumbnailProviderStatus(state, *status, timedOut);
+    return true;
+}
+
+void StopThumbnailProviderCheck(SettingsWindowState& state, bool cancel, bool applyCompleted) {
+    const auto async = state.async;
+    if (!async) return;
+    if (cancel) {
+        async->thumbnailCheckCancel.store(true, std::memory_order_release);
+        async->thumbnailCheckGeneration.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    if (applyCompleted && !cancel) ConsumePendingThumbnailCheck(state);
+    else if (cancel) {
+        std::lock_guard<std::mutex> lock(async->thumbnailCheckMutex);
+        async->pendingThumbnailStatus.reset();
+        async->pendingThumbnailCheckTimedOut = false;
+    }
+    state.thumbnailCheckBusy = false;
+}
+
+void StartThumbnailProviderCheck(SettingsWindowState& state) {
+    if (!state.hwnd || !state.async) return;
+    const auto async = state.async;
+    if (state.thumbnailCheckBusy) StopThumbnailProviderCheck(state, true, false);
+    const std::uint64_t generation =
+        async->thumbnailCheckGeneration.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    async->thumbnailCheckCancel.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(async->thumbnailCheckMutex);
+        async->pendingThumbnailStatus.reset();
+        async->pendingThumbnailCheckTimedOut = false;
+    }
+    state.thumbnailCheckBusy = true;
+    SetControlText(state.thumbnailStatus, L"缩略图：正在检查…");
+    SetControlText(state.thumbnailDetail, L"正在检查 Provider 与 14 种格式的接管状态…");
+    const HWND targetWindow = state.hwnd;
+    const std::uint64_t token = state.windowToken;
+    try {
+        GlobalThreadPool().Submit([async, targetWindow, token, generation]() {
+            PrepareCurrentThreadCrashDiagnostics();
+            const auto cancelled = [async, generation]() {
+                return async->thumbnailCheckCancel.load(std::memory_order_acquire) ||
+                    async->thumbnailCheckGeneration.load(std::memory_order_acquire) != generation;
+            };
+            ThumbnailProviderStatus status = QueryThumbnailProviderStatus(false);
+            bool timedOut = false;
+            if (status.dllPresent && status.classRegistered && status.versionMatches && !cancelled()) {
+                status.providerChecked = true;
+                status.providerHealthy = RunIsolatedThumbnailSelfCheck(
+                    async->thumbnailCheckCancel, timedOut);
+            }
+            if (cancelled()) return;
+            {
+                std::lock_guard<std::mutex> lock(async->thumbnailCheckMutex);
+                if (cancelled()) return;
+                async->pendingThumbnailStatus = status;
+                async->pendingThumbnailCheckTimedOut = timedOut;
+            }
+            if (!cancelled() && IsWindow(targetWindow)) {
+                PostMessageW(targetWindow, kSettingsThumbnailCheckCompleted,
+                    static_cast<WPARAM>(token), 0);
+            }
+        }, TaskPriority::Background);
+    } catch (...) {
+        state.thumbnailCheckBusy = false;
+        async->thumbnailCheckCancel.store(true, std::memory_order_release);
+        ApplyThumbnailProviderStatus(state, QueryThumbnailProviderStatus(false), false);
+        AppendDiagnosticLog(L"THUMBNAIL_SELF_CHECK", L"failed to start background thread");
+    }
+}
+
+void PopulateSettingsControls(SettingsWindowState& state) {
+    SetControlText(state.jpegQuality, std::to_wstring(state.edited.cropJpegQuality));
+    SetControlText(state.quickJpegQuality, std::to_wstring(state.edited.quickJpegQuality));
+    SetControlText(state.quickPngQuality, std::to_wstring(state.edited.quickPngQuality));
+    SetControlText(state.ocrSecretId, state.edited.ocrSecretId);
+    SetControlText(state.ocrSecretKey, state.edited.ocrSecretKey);
+    RefreshEditorDisplayControls(state);
+    PopulateShortcutControls(state);
+
+    const auto setCheck = [](HWND control, bool checked) {
+        SetSettingsSwitchChecked(control, checked);
+    };
+    setCheck(state.autoLoop, state.edited.sequenceAutoLoop);
+    setCheck(state.preferRaster, state.edited.preferRasterCompanion);
+    setCheck(state.overwriteOriginal, state.edited.overwriteOriginal);
+    setCheck(state.autoFit, state.edited.autoFit);
+    setCheck(state.startMaximized, state.edited.startMaximized);
+    setCheck(state.openLastSessionOnStartup, state.edited.openLastSessionOnStartup);
+    setCheck(state.toolbarShowOnStartup, state.edited.toolbarShowOnStartup);
+    setCheck(state.toolbarAutoHideEnabled, state.edited.toolbarAutoHideEnabled);
+    SetControlText(state.toolbarAutoHideSeconds, FormatAutoHideSeconds(state.edited.toolbarAutoHideSeconds));
+    setCheck(state.rightMouseGestures, state.edited.rightMouseGestures);
+    setCheck(state.showGestureResultHint, state.edited.showGestureResultHint);
+    setCheck(state.preserveTemporaryGroup, state.edited.preserveTemporaryGroup);
+    setCheck(state.compareDefaultSync, state.edited.compareDefaultSync);
+    setCheck(state.rememberZoomMode, state.edited.rememberZoomMode);
+    setCheck(state.confirmDelete, state.edited.confirmDelete);
+    setCheck(state.autoRefreshExternalChanges, state.edited.autoRefreshExternalChanges);
+    setCheck(state.uiAnimations, state.edited.uiAnimations);
+    EnableWindow(state.toolbarShowOnStartup, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
+    EnableWindow(state.toolbarAutoHideSeconds, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
+    EnableWindow(state.showGestureResultHint, state.edited.rightMouseGestures ? TRUE : FALSE);
+    if (state.toolbarShowOnStartup) InvalidateRect(state.toolbarShowOnStartup, nullptr, TRUE);
+    if (state.showGestureResultHint) InvalidateRect(state.showGestureResultHint, nullptr, TRUE);
+    setCheck(state.autoSaveEdits, state.edited.autoSaveEdits);
+    setCheck(state.replaceSourceAfterFormatChange, state.edited.replaceSourceAfterFormatChange);
+    setCheck(state.rotateAutoSave, state.edited.rotateAutoSave);
+    for (std::size_t index = 0; index < state.associationGroupChecks.size(); ++index) {
+        // 4.5.5 exposed every extension separately. When migrating an old
+        // partially-selected group, keep the group enabled if any of its formats
+        // were enabled; the simplified UI now deliberately manages the group as
+        // one unit.
+        setCheck(state.associationGroupChecks[index],
+            (state.edited.associationExtensionMask &
+                AssociationGroupMask(static_cast<AssociationGroup>(index))) != 0);
+    }
+    const ThumbnailProviderStatus thumbnailStatus = QueryThumbnailProviderStatus(false);
+    SetControlText(state.thumbnailStatus, ThumbnailProviderStatusText(thumbnailStatus));
+    const std::wstring thumbnailDetail = ThumbnailProviderDetailText(thumbnailStatus);
+    SetControlText(state.thumbnailDetail,
+        thumbnailDetail.empty() ? L"14 种格式的 Thumbnail Handler 均正常" : thumbnailDetail);
+}
+
+void ReadSettingsControls(SettingsWindowState& state) {
+    state.edited.cropJpegQuality = static_cast<int>(ParseLong(state.jpegQuality, 95, 60, 100));
+    state.edited.quickJpegQuality = static_cast<int>(ParseLong(state.quickJpegQuality, 90, 1, 100));
+    state.edited.quickPngQuality = static_cast<int>(ParseLong(state.quickPngQuality, 90, 1, 100));
+    state.edited.ocrSecretId = ControlText(state.ocrSecretId);
+    state.edited.ocrSecretKey = ControlText(state.ocrSecretKey);
+    ReadShortcutControls(state);
+    // Editor controls display friendly application names. The authoritative
+    // executable paths live in state.edited and are updated only by the picker or
+    // asynchronous detector.
+    const auto isChecked = [](HWND control, bool fallback) {
+        return SettingsSwitchChecked(control, fallback);
+    };
+    state.edited.sequenceAutoLoop = isChecked(state.autoLoop, true);
+    state.edited.preferRasterCompanion = isChecked(state.preferRaster, true);
+    state.edited.overwriteOriginal = isChecked(state.overwriteOriginal, true);
+    state.edited.autoFit = isChecked(state.autoFit, true);
+    state.edited.startMaximized = isChecked(state.startMaximized, true);
+    state.edited.openLastSessionOnStartup = isChecked(state.openLastSessionOnStartup, false);
+    state.edited.toolbarShowOnStartup = isChecked(state.toolbarShowOnStartup, false);
+    state.edited.toolbarAutoHideEnabled = isChecked(state.toolbarAutoHideEnabled, true);
+    state.edited.toolbarAutoHideSeconds = ParseAutoHideSeconds(state.toolbarAutoHideSeconds, 0.25, 0.1, 10.0);
+    // Persist/display hundredths so the 250 ms default remains exact and editable.
+    state.edited.toolbarAutoHideSeconds = std::round(state.edited.toolbarAutoHideSeconds * 100.0) / 100.0;
+    state.edited.rightMouseGestures = isChecked(state.rightMouseGestures, true);
+    state.edited.showGestureResultHint = isChecked(state.showGestureResultHint, true);
+    state.edited.preserveTemporaryGroup = isChecked(state.preserveTemporaryGroup, true);
+    state.edited.compareDefaultSync = isChecked(state.compareDefaultSync, true);
+    state.edited.rememberZoomMode = isChecked(state.rememberZoomMode, false);
+    state.edited.confirmDelete = isChecked(state.confirmDelete, false);
+    state.edited.autoRefreshExternalChanges = isChecked(state.autoRefreshExternalChanges, true);
+    state.edited.uiAnimations = isChecked(state.uiAnimations, true);
+    state.edited.autoSaveEdits = isChecked(state.autoSaveEdits, false);
+    state.edited.replaceSourceAfterFormatChange = isChecked(
+        state.replaceSourceAfterFormatChange, false);
+    state.edited.rotateAutoSave = isChecked(state.rotateAutoSave, false);
+    state.edited.associationExtensionMask = AssociationMaskFromGroupChecks(
+        state.associationGroupChecks, state.edited.associationExtensionMask);
+
+    // Stable advanced defaults. These are deliberately not exposed in the UI.
+    // Rotation is an edit by default. Immediate disk writes must be an explicit choice.
+    // The value is read from the visible checkbox above; do not override it here.
+}
+
+LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<SettingsWindowState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+        auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        state = static_cast<SettingsWindowState*>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        state->hwnd = hwnd;
+    }
+    if (!state) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    switch (message) {
+        case WM_CREATE: {
+            state->dpi = GetDpiForWindow(hwnd);
+            if (state->dpi == 0) state->dpi = 96;
+            state->windowToken = gSettingsWindowToken.fetch_add(1u);
+            RecreateSettingsFont(*state);
+            state->background = CreateSolidBrush(RGB(246, 244, 241));
+            state->cardBackground = CreateSolidBrush(RGB(255, 255, 255));
+
+            state->creationTab = -2;
+            const wchar_t* tabLabels[] = {L"常规", L"编辑与 OCR", L"文件与缩略图", L"快捷键", L"帮助"};
+            for (std::size_t index = 0; index < state->tabs.size(); ++index) {
+                state->tabs[index] = AddControl(*state, L"BUTTON", tabLabels[index],
+                    WS_TABSTOP | BS_OWNERDRAW, 0, 16 + static_cast<int>(index) * 140, 16, 128, 42,
+                    kSettingsTabIds[index]);
+            }
+            state->tabSeparator = AddControl(*state, L"STATIC", L"", SS_OWNERDRAW,
+                0, 16, 62, 728, 1, 0);
+
+            state->tooltipWindow = CreateWindowExW(
+                WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+                WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                hwnd, nullptr, state->instance, nullptr);
+            if (state->tooltipWindow) {
+                SendMessageW(state->tooltipWindow, TTM_SETMAXTIPWIDTH, 0, ScaleForSettings(*state, 420));
+                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+            }
+
+            // General: behavior first, then interaction.  Keep technical/performance
+            // switches out of save policy so the page reads like the actual workflow.
+            state->creationTab = 0;
+            AddSectionCard(*state, L"启动与浏览", 16, 12, 728, 170, 0);
+            state->autoFit = AddSwitchControl(*state, L"自动适应画布", 32, 40, 300, kIdAutoFit);
+            state->startMaximized = AddSwitchControl(*state, L"启动时最大化", 386, 40, 300, kIdStartMaximized);
+            state->openLastSessionOnStartup = AddSwitchControl(
+                *state, L"空启动时打开上次图片", 32, 74, 300, kIdOpenLastSessionOnStartup);
+            state->rememberZoomMode = AddSwitchControl(
+                *state, L"切图时记住缩放模式", 386, 74, 300, kIdRememberZoomMode);
+            state->toolbarShowOnStartup = AddSwitchControl(
+                *state, L"启动时显示工具栏", 32, 108, 300, kIdToolbarShowOnStartup);
+            state->toolbarAutoHideEnabled = AddSwitchControl(
+                *state, L"自动收回工具栏", 386, 108, 198, kIdToolbarAutoHideEnabled);
+            state->toolbarAutoHideSeconds = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
+                590, 112, 54, 22, kIdToolbarAutoHideSeconds);
+            AddControl(*state, L"STATIC", L"秒", SS_LEFT | SS_CENTERIMAGE, 0, 652, 108, 28, 30, 0);
+            state->autoLoop = AddSwitchControl(
+                *state, L"序列结束后自动循环", 32, 142, 300, kIdAutoLoop);
+
+            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 104, 0);
+            state->rightMouseGestures = AddSwitchControl(
+                *state, L"启用右键手势", 32, 222, 300, kIdRightMouseGestures);
+            state->showGestureResultHint = AddSwitchControl(
+                *state, L"显示手势结果提示", 386, 222, 300, kIdShowGestureResultHint);
+            state->compareDefaultSync = AddSwitchControl(
+                *state, L"对比默认同步缩放与移动", 32, 256, 300, kIdCompareDefaultSync);
+            state->uiAnimations = AddSwitchControl(
+                *state, L"界面动画", 386, 256, 300, kIdUiAnimations);
+
+            AddSectionCard(*state, L"收藏夹", 16, 312, 728, 64, 0);
+            state->preserveTemporaryGroup = AddSwitchControl(
+                *state, L"退出后保留收藏夹", 32, 338, 300, kIdPreserveTemporaryGroup);
+            state->clearTemporaryGroup = AddControl(*state, L"BUTTON", L"清空收藏夹",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 562, 338, 154, 28, kIdClearTemporaryGroup);
+
+            // Editing/OCR: write policy, quality and external-editor integration are
+            // kept together instead of mixing unrelated browsing controls into save policy.
+            state->creationTab = 1;
+            AddSectionCard(*state, L"编辑与保存", 16, 12, 728, 128, 1);
+            state->overwriteOriginal = AddSwitchControl(
+                *state, L"保存时默认覆盖，不再询问", 32, 40, 300, kIdOverwriteOriginal);
+            state->autoSaveEdits = AddSwitchControl(
+                *state, L"切换图片时自动保存未保存编辑", 386, 40, 300, kIdAutoSaveEdits);
+            state->confirmDelete = AddSwitchControl(
+                *state, L"删除前确认", 32, 74, 300, kIdConfirmDelete);
+            state->rotateAutoSave = AddSwitchControl(
+                *state, L"旋转后立即保存", 386, 74, 300, kIdRotateAutoSave);
+            state->replaceSourceAfterFormatChange = AddSwitchControl(
+                *state, L"格式转换后回收原文件", 32, 108, 300, kIdReplaceSourceAfterFormatChange);
+
+            AddSectionCard(*state, L"保存与压缩质量", 16, 154, 728, 78, 1);
+            AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
+                0, 32, 182, 100, 28, 0);
+            state->jpegQuality = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
+                132, 185, 54, 22, kIdJpegQuality);
+            AddControl(*state, L"STATIC", L"JPG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
+                0, 226, 182, 104, 28, 0);
+            state->quickJpegQuality = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
+                332, 185, 54, 22, kIdQuickJpegQuality);
+            AddControl(*state, L"STATIC", L"PNG 快速压缩", SS_LEFT | SS_CENTERIMAGE,
+                0, 426, 182, 104, 28, 0);
+            state->quickPngQuality = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
+                532, 185, 54, 22, kIdQuickPngQuality);
+
+            AddSectionCard(*state, L"外部编辑", 16, 246, 728, 218, 1);
+            state->autoRefreshExternalChanges = AddSwitchControl(
+                *state, L"外部修改后自动刷新", 32, 274, 300, kIdAutoRefreshExternalChanges);
+            AddLabel(*state, L"静态图片", 32, 310, 86);
+            state->staticEditorPath = AddControl(*state, L"STATIC", L"未设置",
+                SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
+                122, 308, 486, 27, kIdStaticEditorPath);
+            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 618, 308, 98, 27, kIdBrowseStaticEditor);
+            AddLabel(*state, L"RAW", 32, 342, 86);
+            state->rawEditorPath = AddControl(*state, L"STATIC", L"未设置",
+                SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
+                122, 340, 486, 27, kIdRawEditorPath);
+            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 618, 340, 98, 27, kIdBrowseRawEditor);
+            AddLabel(*state, L"PSD / PSB", 32, 374, 86);
+            state->psdEditorPath = AddControl(*state, L"STATIC", L"未设置",
+                SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
+                122, 372, 486, 27, kIdPsdEditorPath);
+            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 618, 372, 98, 27, kIdBrowsePsdEditor);
+            AddLabel(*state, L"AI", 32, 406, 86);
+            state->aiEditorPath = AddControl(*state, L"STATIC", L"未设置",
+                SS_LEFT | SS_CENTERIMAGE, WS_EX_STATICEDGE,
+                122, 404, 486, 27, kIdAiEditorPath);
+            AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 618, 404, 98, 27, kIdBrowseAiEditor);
+            HWND detectEditors = AddControl(*state, L"BUTTON", L"重新检测 Adobe 编辑器",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 500, 436, 216, 25, kIdDetectEditors);
+
+            AddSectionCard(*state, L"腾讯云 OCR", 16, 478, 728, 126, 1);
+            AddControl(*state, L"STATIC", L"SecretId", SS_LEFT | SS_CENTERIMAGE,
+                0, 36, 508, 90, 28, 0);
+            state->ocrSecretId = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
+                136, 506, 580, 29, kIdOcrSecretId);
+            AddControl(*state, L"STATIC", L"SecretKey", SS_LEFT | SS_CENTERIMAGE,
+                0, 36, 550, 90, 28, 0);
+            state->ocrSecretKey = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, WS_EX_STATICEDGE,
+                136, 548, 580, 29, kIdOcrSecretKey);
+
+            // Files: opening/RAW behavior belongs beside file association and Explorer
+            // integration rather than in the general interaction card.
+            state->creationTab = 2;
+            AddSectionCard(*state, L"打开与 RAW", 16, 12, 728, 64, 2);
+            state->preferRaster = AddSwitchControl(
+                *state, L"RAW 有同名成片时优先显示成片", 32, 38, 330, kIdPreferRaster);
+
+            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 16, 90, 728, 96, 2);
+            constexpr int kAssociationGroupY = 118;
+            constexpr int kAssociationGroupGap = 6;
+            // Keep enough room after every label for its switch. The previous AI
+            // slot was too narrow and could render as an unexplained bare toggle.
+            constexpr std::array<int, 5> kAssociationGroupWidths{128, 128, 92, 136, 108};
+            int associationX = 32;
+            for (std::size_t index = 0; index < state->associationGroupChecks.size(); ++index) {
+                const int groupWidth = kAssociationGroupWidths[index];
+                state->associationGroupChecks[index] = AddSwitchControl(
+                    *state, AssociationGroupLabel(static_cast<AssociationGroup>(index)).data(), associationX,
+                    kAssociationGroupY, groupWidth,
+                    kIdAssociationGroupBase + static_cast<UINT>(index));
+                associationX += groupWidth + kAssociationGroupGap;
+            }
+            HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 570, 150, 146, 26, kIdRegister);
+
+            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 16, 200, 728, 150, 2);
+            AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
+                32, 224, 680);
+            state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
+                SS_LEFT | SS_CENTERIMAGE, 0, 32, 249, 680, 24, kIdThumbnailStatus);
+            state->thumbnailDetail = AddControl(*state, L"STATIC", L"",
+                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 32, 274, 680, 24, 0);
+            AddControl(*state, L"BUTTON", L"重新接管全部缩略图", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 32, 307, 184, 28, kIdThumbnailRepair);
+            AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 228, 307, 126, 28, kIdThumbnailRefresh);
+
+            AddSectionCard(*state, L"系统", 16, 364, 728, 84, 2);
+            AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 32, 392, 126, 28, kIdUnregister);
+            AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 170, 392, 142, 28, kIdDefaultApps);
+            HWND clearCache = AddControl(*state, L"BUTTON", L"清空浏览缓存",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 328, 392, 138, 28, kIdClearCache);
+
+            state->creationTab = kSettingsShortcutTab;
+            AddSectionCard(*state, L"普通浏览快捷键 — 点击输入新的组合", 16, 12, 728, 274, kSettingsShortcutTab);
+            constexpr std::array<int, 3> shortcutColumns{32, 266, 500};
+            constexpr std::array<int, 4> shortcutRows{42, 98, 154, 210};
+            for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
+                const int column = static_cast<int>(index % 3u);
+                const int row = static_cast<int>(index / 3u);
+                AddControl(*state, L"STATIC", kShortcutLabels[index],
+                    SS_LEFT | SS_CENTERIMAGE, 0, shortcutColumns[column], shortcutRows[row], 76, 28, 0);
+                state->shortcutControls[index] = AddControl(*state, HOTKEY_CLASSW, L"",
+                    WS_TABSTOP, 0, shortcutColumns[column] + 80, shortcutRows[row], 116, 28,
+                    kIdShortcutBase + static_cast<UINT>(index));
+            }
+
+            AddSectionCard(*state, L"模式内安全键", 16, 300, 728, 148, kSettingsShortcutTab);
+            AddLabel(*state, L"编辑 / 裁剪 / 打码：Enter 确认，Esc 退出；这些会改变模式状态的键保持固定，避免改键后无法退出。",
+                32, 326, 676);
+            AddLabel(*state, L"对比：H 按住差异热力图；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+                32, 358, 676);
+            AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 32, 398, 146, 30, kIdShortcutReset);
+
+            state->creationTab = kSettingsHelpTab;
+            AddSectionCard(*state, L"使用帮助 · Qiewer " QIEWER_VERSION_WIDE, 16, 12, 728, 520, kSettingsHelpTab);
+            for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
+                HWND button = AddControl(*state, L"BUTTON", kHelpSectionHeadings[index],
+                    WS_TABSTOP | BS_PUSHBUTTON, 0,
+                    28, 40 + static_cast<int>(index) * 43, 184, 35,
+                    kIdHelpNavBase + static_cast<UINT>(index));
+                state->helpNavButtons[index] = button;
+            }
+            static HMODULE richEditModule = LoadLibraryW(L"Msftedit.dll");
+            const wchar_t* helpClass = richEditModule ? L"RICHEDIT50W" : L"EDIT";
+            state->helpText = AddControl(*state, helpClass, kHelpText,
+                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | WS_VSCROLL,
+                WS_EX_STATICEDGE, 226, 40, 502, 474, 0);
+            if (state->helpText && richEditModule) {
+                ApplyHelpTextFormatting(*state);
+                const LRESULT eventMask = SendMessageW(state->helpText, EM_GETEVENTMASK, 0, 0);
+                SendMessageW(state->helpText, EM_SETEVENTMASK, 0,
+                    static_cast<LPARAM>(eventMask | ENM_SCROLL));
+            }
+
+            // Opaque fixed chrome masks scrolling content on short displays.
+            state->creationTab = -4;
+            state->headerBackdrop = AddControl(*state, L"STATIC", L"",
+                SS_LEFT, 0, 0, 0, 744, 72, 0);
+            state->footerBackdrop = AddControl(*state, L"STATIC", L"",
+                SS_LEFT, 0, 0, 756, 744, 58, 0);
+            for (HWND backdrop : {state->headerBackdrop, state->footerBackdrop}) {
+                if (!backdrop) continue;
+                const LONG_PTR style = GetWindowLongPtrW(backdrop, GWL_STYLE);
+                // These opaque masks sit above scrolling content but below the
+                // fixed tab/action buttons. Clip sibling windows while painting;
+                // otherwise STATIC may repaint across higher-z-order buttons and
+                // make the entire header/footer appear blank intermittently.
+                SetWindowLongPtrW(backdrop, GWL_STYLE, style | WS_CLIPSIBLINGS);
+            }
+
+            state->creationTab = -1;
+            state->cancelButton = AddControl(*state, L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON,
+                0, 566, 756, 72, 34, kIdCancel);
+            state->saveButton = AddControl(*state, L"BUTTON", L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON,
+                0, 648, 756, 72, 34, kIdSave);
+
+            SetSettingsTooltip(*state, state->preferRaster,
+                TooltipText(TooltipId::SettingsPreferRaster));
+            SetSettingsTooltip(*state, state->overwriteOriginal,
+                TooltipText(TooltipId::SettingsOverwriteOriginal));
+            SetSettingsTooltip(*state, state->autoSaveEdits,
+                TooltipText(TooltipId::SettingsAutoSave));
+            SetSettingsTooltip(*state, state->jpegQuality,
+                TooltipText(TooltipId::SettingsJpegQuality));
+            SetSettingsTooltip(*state, state->replaceSourceAfterFormatChange,
+                TooltipText(TooltipId::SettingsRecycleAfterConvert));
+            SetSettingsTooltip(*state, state->rotateAutoSave,
+                TooltipText(TooltipId::SettingsRotateAutoSave));
+            SetSettingsTooltip(*state, detectEditors,
+                TooltipText(TooltipId::SettingsDetectEditors));
+            SetSettingsTooltip(*state, registerButton,
+                TooltipText(TooltipId::SettingsAssociations));
+            SetSettingsTooltip(*state,
+                state->associationGroupChecks[static_cast<std::size_t>(AssociationGroup::Photoshop)],
+                TooltipText(TooltipId::SettingsPsdAssociation));
+            SetSettingsTooltip(*state,
+                state->associationGroupChecks[static_cast<std::size_t>(AssociationGroup::Illustrator)],
+                TooltipText(TooltipId::SettingsAiAssociation));
+            SetSettingsTooltip(*state, clearCache,
+                TooltipText(TooltipId::SettingsClearCache));
+            SetSettingsTooltip(*state, state->startMaximized,
+                L"开启时以最大化窗口启动；关闭后使用上次保存的普通窗口位置和大小。");
+            SetSettingsTooltip(*state, state->openLastSessionOnStartup,
+                L"仅在没有通过资源管理器或命令行指定图片时，自动打开上次查看的图片。");
+            SetSettingsTooltip(*state, state->toolbarShowOnStartup,
+                L"打开第一张图片时先显示工具栏；若启用自动收回，随后按设定等待时间收起。");
+            SetSettingsTooltip(*state, state->toolbarAutoHideEnabled,
+                L"普通浏览和对比模式下自动收回工具栏；编辑类工作区的操作栏始终常驻。");
+
+            PopulateSettingsControls(*state);
+            SetSettingsTab(*state, state->ocrFocus != OcrConfigFocus::None ? 1 : 0);
+            if (state->ocrFocus != OcrConfigFocus::None) {
+                FocusOcrControl(*state);
+            }
+            StartThumbnailProviderCheck(*state);
+            UpdateSettingsScrollInfo(*state, false);
+            if (!state->edited.editorAutoDetectionCompleted) {
+                StartSettingsEditorDetection(*state, false);
+            }
+            return 0;
+        }
+
+        case kSettingsEditorsDetected: {
+            if (static_cast<std::uint64_t>(wParam) != state->windowToken) return 0;
+            state->editorDetectionBusy = false;
+            HWND button = GetDlgItem(hwnd, kIdDetectEditors);
+            if (button) {
+                EnableWindow(button, TRUE);
+                SetWindowTextW(button, L"重新检测 Adobe 编辑器");
+            }
+            const bool showResult = state->editorDetectionShowResult;
+            state->editorDetectionShowResult = false;
+            ConsumePendingEditorDetection(*state, showResult);
+            return 0;
+        }
+
+        case kSettingsThumbnailCheckCompleted: {
+            if (static_cast<std::uint64_t>(wParam) != state->windowToken) return 0;
+            state->thumbnailCheckBusy = false;
+            ConsumePendingThumbnailCheck(*state);
+            return 0;
+        }
+
+        case kSettingsCacheClearCompleted:
+            if (state) {
+                HWND button = GetDlgItem(hwnd, kIdClearCache);
+                if (button) {
+                    EnableWindow(button, TRUE);
+                    SetWindowTextW(button, wParam ? L"已清空" : L"部分未清理");
+                }
+            }
+            return 0;
+
+        case WM_DRAWITEM: {
+            const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+            if (!draw || !draw->hDC) break;
+
+            const auto tabIt = std::find(state->tabs.begin(), state->tabs.end(), draw->hwndItem);
+            if (tabIt != state->tabs.end()) {
+                const int index = static_cast<int>(std::distance(state->tabs.begin(), tabIt));
+                RECT item = draw->rcItem;
+                InflateRect(&item, -ScaleForSettings(*state, 2), -ScaleForSettings(*state, 2));
+                const bool selected = index == state->activeTab;
+                const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+                HBRUSH fill = CreateSolidBrush(selected
+                    ? RGB(255, 251, 247)
+                    : (pressed ? RGB(232, 227, 221) : RGB(239, 236, 232)));
+                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
+                HGDIOBJ oldPen = SelectObject(draw->hDC, GetStockObject(NULL_PEN));
+                const int radius = ScaleForSettings(*state, 12);
+                RoundRect(draw->hDC, item.left, item.top, item.right, item.bottom, radius, radius);
+                SelectObject(draw->hDC, oldPen);
+                SelectObject(draw->hDC, oldBrush);
+                DeleteObject(fill);
+
+                wchar_t label[64]{};
+                GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
+                SetBkMode(draw->hDC, TRANSPARENT);
+                SetTextColor(draw->hDC, selected ? RGB(145, 86, 38) : RGB(104, 100, 96));
+                HGDIOBJ oldFont = SelectObject(draw->hDC,
+                    state->tabFont ? state->tabFont : state->emphasisFont);
+                DrawTextW(draw->hDC, label, -1, &item,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(draw->hDC, oldFont);
+                if (selected) {
+                    RECT indicator{
+                        item.left + ScaleForSettings(*state, 66),
+                        item.bottom - ScaleForSettings(*state, 4),
+                        item.right - ScaleForSettings(*state, 66),
+                        item.bottom - ScaleForSettings(*state, 1)};
+                    HBRUSH blue = CreateSolidBrush(RGB(190, 125, 61));
+                    FillRect(draw->hDC, &indicator, blue);
+                    DeleteObject(blue);
+                }
+                return TRUE;
+            }
+
+            if (draw->hwndItem == state->tabSeparator) {
+                HBRUSH line = CreateSolidBrush(RGB(226, 220, 214));
+                FillRect(draw->hDC, &draw->rcItem, line);
+                DeleteObject(line);
+                return TRUE;
+            }
+
+            if (draw->CtlID >= kIdHelpNavBase && draw->CtlID < kIdHelpNavBase + kHelpNavCount) {
+                RECT button = draw->rcItem;
+                InflateRect(&button, -ScaleForSettings(*state, 1), -ScaleForSettings(*state, 1));
+                const int index = static_cast<int>(draw->CtlID - kIdHelpNavBase);
+                const bool selected = state->activeTab == kSettingsHelpTab && index == state->activeHelpSection;
+                const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+                HBRUSH fill = CreateSolidBrush(selected ? RGB(248, 239, 228) :
+                    (pressed ? RGB(242, 238, 233) : RGB(255, 255, 255)));
+                HPEN border = CreatePen(PS_SOLID, 1,
+                    selected ? RGB(224, 188, 151) : RGB(230, 225, 220));
+                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
+                HGDIOBJ oldPen = SelectObject(draw->hDC, border);
+                const int radius = ScaleForSettings(*state, 8);
+                RoundRect(draw->hDC, button.left, button.top, button.right, button.bottom, radius, radius);
+                SelectObject(draw->hDC, oldPen);
+                SelectObject(draw->hDC, oldBrush);
+                DeleteObject(border);
+                DeleteObject(fill);
+
+                if (selected) {
+                    RECT indicator{
+                        button.left + ScaleForSettings(*state, 4),
+                        button.top + ScaleForSettings(*state, 7),
+                        button.left + ScaleForSettings(*state, 7),
+                        button.bottom - ScaleForSettings(*state, 7)};
+                    HBRUSH indBrush = CreateSolidBrush(RGB(190, 125, 61));
+                    FillRect(draw->hDC, &indicator, indBrush);
+                    DeleteObject(indBrush);
+                }
+
+                wchar_t label[64]{};
+                GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
+                SetBkMode(draw->hDC, TRANSPARENT);
+                SetTextColor(draw->hDC, selected ? RGB(145, 86, 38) : RGB(78, 74, 70));
+                HGDIOBJ oldFont = SelectObject(draw->hDC,
+                    selected && state->emphasisFont ? state->emphasisFont : state->font);
+                RECT textRect = button;
+                textRect.left += ScaleForSettings(*state, selected ? 15 : 12);
+                DrawTextW(draw->hDC, label, -1, &textRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(draw->hDC, oldFont);
+                return TRUE;
+            }
+
+            if (IsSettingsSwitch(*state, draw->hwndItem)) {
+                RECT item = draw->rcItem;
+                const bool checked = SettingsSwitchChecked(draw->hwndItem, false);
+                const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
+                const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+                wchar_t label[160]{};
+                GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
+
+                // Owner-draw controls must clear their complete item rectangle.
+                // Otherwise switching tabs/enabled states can leave stale pixels behind.
+                HBRUSH itemBackground = CreateSolidBrush(RGB(255, 255, 255));
+                FillRect(draw->hDC, &item, itemBackground);
+                DeleteObject(itemBackground);
+                SetBkMode(draw->hDC, TRANSPARENT);
+                SetTextColor(draw->hDC, disabled ? RGB(184, 180, 175) : RGB(62, 58, 54));
+                HGDIOBJ oldFont = SelectObject(draw->hDC, state->font);
+                RECT textRect = item;
+                textRect.right -= ScaleForSettings(*state, 58);
+                DrawTextW(draw->hDC, label, -1, &textRect,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(draw->hDC, oldFont);
+
+                const int switchWidth = ScaleForSettings(*state, 42);
+                const int switchHeight = ScaleForSettings(*state, 22);
+                const int knob = ScaleForSettings(*state, 18);
+                RECT track{
+                    item.right - switchWidth,
+                    item.top + (item.bottom - item.top - switchHeight) / 2,
+                    item.right,
+                    item.top + (item.bottom - item.top - switchHeight) / 2 + switchHeight};
+                COLORREF trackColor = checked ? RGB(190, 125, 61) : RGB(218, 213, 207);
+                if (disabled) trackColor = checked ? RGB(223, 190, 157) : RGB(232, 228, 223);
+                if (pressed && !disabled) trackColor = checked ? RGB(169, 106, 49) : RGB(204, 198, 191);
+                HBRUSH trackBrush = CreateSolidBrush(trackColor);
+                HPEN trackPen = CreatePen(PS_SOLID, 1, trackColor);
+                HGDIOBJ oldBrush = SelectObject(draw->hDC, trackBrush);
+                HGDIOBJ oldPen = SelectObject(draw->hDC, trackPen);
+                const int radius = switchHeight;
+                RoundRect(draw->hDC, track.left, track.top, track.right, track.bottom, radius, radius);
+                SelectObject(draw->hDC, oldPen);
+                SelectObject(draw->hDC, oldBrush);
+                DeleteObject(trackPen);
+                DeleteObject(trackBrush);
+
+                const int inset = ScaleForSettings(*state, 2);
+                const int knobLeft = checked ? track.right - inset - knob : track.left + inset;
+                RECT knobRect{knobLeft, track.top + inset, knobLeft + knob, track.top + inset + knob};
+                HBRUSH knobBrush = CreateSolidBrush(disabled ? RGB(248, 246, 243) : RGB(255, 255, 255));
+                HPEN knobPen = CreatePen(PS_SOLID, 1, disabled ? RGB(221, 216, 210) : RGB(232, 226, 219));
+                oldBrush = SelectObject(draw->hDC, knobBrush);
+                oldPen = SelectObject(draw->hDC, knobPen);
+                Ellipse(draw->hDC, knobRect.left, knobRect.top, knobRect.right, knobRect.bottom);
+                SelectObject(draw->hDC, oldPen);
+                SelectObject(draw->hDC, oldBrush);
+                DeleteObject(knobPen);
+                DeleteObject(knobBrush);
+
+                if (draw->itemState & ODS_FOCUS) {
+                    RECT focus = item;
+                    InflateRect(&focus, -ScaleForSettings(*state, 1), -ScaleForSettings(*state, 1));
+                    HPEN focusPen = CreatePen(PS_DOT, 1, RGB(190, 125, 61));
+                    HGDIOBJ oldFocusPen = SelectObject(draw->hDC, focusPen);
+                    HGDIOBJ oldFocusBrush = SelectObject(draw->hDC, GetStockObject(NULL_BRUSH));
+                    Rectangle(draw->hDC, focus.left, focus.top, focus.right, focus.bottom);
+                    SelectObject(draw->hDC, oldFocusBrush);
+                    SelectObject(draw->hDC, oldFocusPen);
+                    DeleteObject(focusPen);
+                }
+                return TRUE;
+            }
+
+            if (draw->CtlType == ODT_BUTTON) {
+                RECT button = draw->rcItem;
+                InflateRect(&button, -ScaleForSettings(*state, 1), -ScaleForSettings(*state, 1));
+                const bool primary = draw->CtlID == kIdSave;
+                const bool disabled = (draw->itemState & ODS_DISABLED) != 0;
+                const bool pressed = (draw->itemState & ODS_SELECTED) != 0;
+                COLORREF fillColor = primary ? RGB(190, 125, 61) : RGB(255, 255, 255);
+                if (pressed) fillColor = primary ? RGB(164, 101, 45) : RGB(242, 238, 233);
+                if (disabled) fillColor = primary ? RGB(224, 188, 151) : RGB(245, 242, 238);
+                const COLORREF borderColor = primary ? fillColor :
+                    ((draw->itemState & ODS_FOCUS) ? RGB(216, 176, 136) : RGB(210, 203, 196));
+                HBRUSH fill = CreateSolidBrush(fillColor);
+                HPEN border = CreatePen(PS_SOLID, 1, borderColor);
+                HGDIOBJ oldBrush = SelectObject(draw->hDC, fill);
+                HGDIOBJ oldPen = SelectObject(draw->hDC, border);
+                const int radius = ScaleForSettings(*state, 9);
+                RoundRect(draw->hDC, button.left, button.top, button.right, button.bottom, radius, radius);
+                SelectObject(draw->hDC, oldPen);
+                SelectObject(draw->hDC, oldBrush);
+                DeleteObject(border);
+                DeleteObject(fill);
+
+                wchar_t label[128]{};
+                GetWindowTextW(draw->hwndItem, label, static_cast<int>(std::size(label)));
+                SetBkMode(draw->hDC, TRANSPARENT);
+                SetTextColor(draw->hDC, disabled ? RGB(184, 180, 175) :
+                    (primary ? RGB(255, 255, 255) : RGB(62, 58, 54)));
+                HGDIOBJ oldFont = SelectObject(draw->hDC, state->font);
+                DrawTextW(draw->hDC, label, -1, &button,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                SelectObject(draw->hDC, oldFont);
+                return TRUE;
+            }
+
+            break;
+        }
+
+        case WM_COMMAND: {
+            const UINT id = LOWORD(wParam);
+            HWND sourceControl = reinterpret_cast<HWND>(lParam);
+            if (HIWORD(wParam) == BN_CLICKED && IsSettingsSwitch(*state, sourceControl)) {
+                const bool checked = SettingsSwitchChecked(sourceControl, false);
+                SetSettingsSwitchChecked(sourceControl, !checked);
+            }
+            if (reinterpret_cast<HWND>(lParam) == state->helpText &&
+                HIWORD(wParam) == EN_VSCROLL) {
+                UpdateHelpNavigationFromScroll(*state);
+                return 0;
+            }
+            if (HIWORD(wParam) == BN_CLICKED) {
+                const auto tab = std::find(kSettingsTabIds.begin(), kSettingsTabIds.end(), id);
+                if (tab != kSettingsTabIds.end()) {
+                    SetSettingsTab(*state, static_cast<int>(std::distance(kSettingsTabIds.begin(), tab)));
+                    if (state->activeTab == kSettingsHelpTab) {
+                        JumpHelpSection(*state, state->activeHelpSection);
+                    }
+                    return 0;
+                }
+            }
+            if (id >= kIdHelpNavBase && id < kIdHelpNavBase + kHelpNavCount &&
+                HIWORD(wParam) == BN_CLICKED) {
+                JumpHelpSection(*state, static_cast<int>(id - kIdHelpNavBase));
+                return 0;
+            }
+            if (id == kIdBrowseStaticEditor || id == kIdBrowseRawEditor ||
+                id == kIdBrowsePsdEditor || id == kIdBrowseAiEditor) {
+                std::wstring* slot = id == kIdBrowseStaticEditor ? &state->edited.staticImageEditorExecutable :
+                    id == kIdBrowseRawEditor ? &state->edited.rawEditorExecutable :
+                    id == kIdBrowsePsdEditor ? &state->edited.psdEditorExecutable :
+                    &state->edited.aiEditorExecutable;
+                std::wstring selected = slot ? *slot : std::wstring{};
+                if (BrowseForExecutable(hwnd, selected) && slot) {
+                    *slot = selected;
+                    RefreshEditorDisplayControls(*state);
+                }
+                return 0;
+            }
+            if (id == kIdDetectEditors) {
+                StartSettingsEditorDetection(*state, true);
+                return 0;
+            }
+            if (id == kIdThumbnailRepair) {
+                if (!RetakeAllThumbnailFormats(hwnd)) {
+                    ShowCenteredMessageBox(hwnd,
+                        L"无法重新接管全部缩略图。请确认两个 Qiewer 缩略图组件均存在。",
+                        L"资源管理器缩略图", MB_ICONERROR | MB_OK);
+                }
+                PopulateSettingsControls(*state);
+                StartThumbnailProviderCheck(*state);
+                return 0;
+            }
+            if (id == kIdThumbnailRefresh) {
+                RefreshThumbnailCache();
+                SetWindowTextW(GetDlgItem(hwnd, kIdThumbnailRefresh), L"已刷新");
+                return 0;
+            }
+            if (id == kIdRegister) {
+                // Apply the grid immediately; the user does not have to close
+                // Settings before updating Windows “Open with”.
+                const std::uint64_t mask = AssociationMaskFromGroupChecks(
+                    state->associationGroupChecks, state->edited.associationExtensionMask);
+                if (RegisterOpenWithCurrentExecutable(hwnd, mask)) {
+                    state->edited.associationExtensionMask = mask;
+                    if (state->liveSettings) {
+                        state->liveSettings->associationExtensionMask = mask;
+                        SaveSettings(*state->liveSettings);
+                    }
+                    SetWindowTextW(GetDlgItem(hwnd, kIdRegister), L"已注册");
+                }
+                return 0;
+            }
+            if (id == kIdUnregister) {
+                if (UnregisterOpenWithCurrentExecutable(hwnd)) {
+                    SetWindowTextW(GetDlgItem(hwnd, kIdUnregister), L"已移除");
+                }
+                return 0;
+            }
+            if (id == kIdDefaultApps) {
+                OpenWindowsDefaultAppsSettings(hwnd);
+                return 0;
+            }
+            if (id == kIdClearCache) {
+                // Disk RAW caches can contain thousands of files. Never delete
+                // them synchronously from this dialog's UI thread.
+                PostMessageW(state->owner, kSettingsRequestClearCaches, 0,
+                    reinterpret_cast<LPARAM>(hwnd));
+                EnableWindow(GetDlgItem(hwnd, kIdClearCache), FALSE);
+                SetWindowTextW(GetDlgItem(hwnd, kIdClearCache), L"清理中…");
+                return 0;
+            }
+            if (id == kIdToolbarAutoHideEnabled && HIWORD(wParam) == BN_CLICKED) {
+                const bool enabled = SettingsSwitchChecked(state->toolbarAutoHideEnabled, true);
+                EnableWindow(state->toolbarShowOnStartup, enabled ? TRUE : FALSE);
+                EnableWindow(state->toolbarAutoHideSeconds, enabled ? TRUE : FALSE);
+                if (state->toolbarShowOnStartup) InvalidateRect(state->toolbarShowOnStartup, nullptr, TRUE);
+                return 0;
+            }
+            if (id == kIdRightMouseGestures && HIWORD(wParam) == BN_CLICKED) {
+                const bool enabled = SettingsSwitchChecked(state->rightMouseGestures, true);
+                EnableWindow(state->showGestureResultHint, enabled ? TRUE : FALSE);
+                if (state->showGestureResultHint) InvalidateRect(state->showGestureResultHint, nullptr, TRUE);
+                return 0;
+            }
+            if (id == kIdClearTemporaryGroup && HIWORD(wParam) == BN_CLICKED) {
+                fasticc::TemporaryGroupState updated;
+                const bool ok = fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& group) {
+                    group.paths.clear();
+                    group.open = false;
+                    group.collapsed = false;
+                }, updated);
+                SetWindowTextW(state->clearTemporaryGroup, ok ? L"已清空" : L"清空失败");
+                if (ok) {
+                    const UINT changedMessage = RegisterWindowMessageW(L"Qiewer.TemporaryGroupChanged.v1");
+                    if (changedMessage != 0u) PostMessageW(HWND_BROADCAST, changedMessage, 0, 0);
+                }
+                return 0;
+            }
+            if (id == kIdShortcutReset && HIWORD(wParam) == BN_CLICKED) {
+                const AppSettings defaults{};
+                for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
+                    state->edited.*kShortcutMembers[index] = defaults.*kShortcutMembers[index];
+                }
+                PopulateShortcutControls(*state);
+                return 0;
+            }
+            if (id == kIdSave) {
+                // Saving the currently visible controls must not block on a
+                // background Adobe installation scan. Cancel it and persist the
+                // choices the user can actually see.
+                StopSettingsEditorDetection(*state, true, false);
+                ReadSettingsControls(*state);
+                if (!ValidateShortcutControls(*state)) return 0;
+                state->result.accepted = true;
+                state->result.settingsChanged = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == kIdCancel) {
+                StopSettingsEditorDetection(*state, true, false);
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_SIZE:
+            UpdateSettingsScrollInfo(*state, true);
+            return 0;
+
+        case WM_VSCROLL: {
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_ALL;
+            GetScrollInfo(hwnd, SB_VERT, &info);
+            int next = state->scrollY;
+            switch (LOWORD(wParam)) {
+                case SB_LINEUP: next -= ScaleForSettings(*state, 32); break;
+                case SB_LINEDOWN: next += ScaleForSettings(*state, 32); break;
+                case SB_PAGEUP: next -= static_cast<int>(info.nPage); break;
+                case SB_PAGEDOWN: next += static_cast<int>(info.nPage); break;
+                case SB_THUMBPOSITION:
+                case SB_THUMBTRACK: next = info.nTrackPos; break;
+                case SB_TOP: next = 0; break;
+                case SB_BOTTOM: next = info.nMax; break;
+                default: return 0;
+            }
+            ScrollSettingsTo(*state, next);
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            const int delta = static_cast<short>(HIWORD(wParam));
+            const int step = ScaleForSettings(*state, 48);
+            ScrollSettingsTo(*state, state->scrollY - (delta * step) / WHEEL_DELTA);
+            return 0;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT paint{};
+            HDC dc = BeginPaint(hwnd, &paint);
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            FillRect(dc, &client, state->background);
+            PaintSettingsCards(*state, dc);
+            EndPaint(hwnd, &paint);
+            return 0;
+        }
+
+        case WM_ERASEBKGND: {
+            if (state->background) {
+                RECT rect{};
+                GetClientRect(hwnd, &rect);
+                FillRect(reinterpret_cast<HDC>(wParam), &rect, state->background);
+                return 1;
+            }
+            break;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, OPAQUE);
+            SetBkColor(dc, RGB(255, 255, 255));
+            SetTextColor(dc, RGB(62, 58, 54));
+            return reinterpret_cast<LRESULT>(
+                state->cardBackground ? state->cardBackground : state->background);
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(62, 58, 54));
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            if (control == state->headerBackdrop || control == state->footerBackdrop) {
+                return reinterpret_cast<LRESULT>(state->background);
+            }
+            return reinterpret_cast<LRESULT>(
+                state->cardBackground ? state->cardBackground : state->background);
+        }
+
+        case WM_DPICHANGED: {
+            state->dpi = HIWORD(wParam);
+            if (state->dpi == 0) state->dpi = 96;
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                RECT target = *suggested;
+                MONITORINFO monitor{};
+                monitor.cbSize = sizeof(monitor);
+                const HMONITOR nearest = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
+                if (GetMonitorInfoW(nearest, &monitor)) {
+                    const int margin = ScaleForSettings(*state, 12);
+                    const LONG maximumWidth = std::max<LONG>(240L,
+                        (monitor.rcWork.right - monitor.rcWork.left) - static_cast<LONG>(margin * 2));
+                    const LONG maximumHeight = std::max<LONG>(240L,
+                        (monitor.rcWork.bottom - monitor.rcWork.top) - static_cast<LONG>(margin * 2));
+                    const LONG width = std::min<LONG>(target.right - target.left, maximumWidth);
+                    const LONG height = std::min<LONG>(target.bottom - target.top, maximumHeight);
+                    target.left = std::clamp<LONG>(target.left, monitor.rcWork.left,
+                        std::max<LONG>(monitor.rcWork.left, monitor.rcWork.right - width));
+                    target.top = std::clamp<LONG>(target.top, monitor.rcWork.top,
+                        std::max<LONG>(monitor.rcWork.top, monitor.rcWork.bottom - height));
+                    target.right = target.left + width;
+                    target.bottom = target.top + height;
+                }
+                SetWindowPos(
+                    hwnd,
+                    nullptr,
+                    target.left,
+                    target.top,
+                    target.right - target.left,
+                    target.bottom - target.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RecreateSettingsFont(*state);
+            ApplyHelpTextFormatting(*state);
+            UpdateSettingsScrollInfo(*state, true);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+
+        case WM_CLOSE:
+            StopThumbnailProviderCheck(*state, true, false);
+            StopSettingsEditorDetection(*state, true, false);
+            DestroyWindow(hwnd);
+            return 0;
+
+        case WM_DESTROY:
+            StopThumbnailProviderCheck(*state, true, false);
+            StopSettingsEditorDetection(*state, true, false);
+            if (state->tooltipWindow) {
+                DestroyWindow(state->tooltipWindow);
+                state->tooltipWindow = nullptr;
+            }
+            if (state->font) {
+                DeleteObject(state->font);
+                state->font = nullptr;
+            }
+            if (state->emphasisFont) {
+                DeleteObject(state->emphasisFont);
+                state->emphasisFont = nullptr;
+            }
+            if (state->tabFont) {
+                DeleteObject(state->tabFont);
+                state->tabFont = nullptr;
+            }
+            if (state->background) {
+                DeleteObject(state->background);
+                state->background = nullptr;
+            }
+            if (state->cardBackground) {
+                DeleteObject(state->cardBackground);
+                state->cardBackground = nullptr;
+            }
+            if (state->owner && IsWindow(state->owner)) {
+                EnableWindow(state->owner, TRUE);
+                SetForegroundWindow(state->owner);
+            }
+            return 0;
+
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+}  // namespace
+
+namespace {
+
+SettingsPersistenceStore& ApplicationSettingsStore() {
+    static SettingsPersistenceStore store;
+    return store;
+}
+
+}  // namespace
+
+std::wstring SettingsFilePath() {
+    return ApplicationSettingsStore().options().settingsPath;
+}
+
+AppSettings LoadSettings() {
+    return ApplicationSettingsStore().Load();
+}
+
+bool SaveSettings(AppSettings& settings) {
+    return ApplicationSettingsStore().Save(settings);
+}
+
+bool SaveSettings(const AppSettings& settings) {
+    AppSettings mutableSettings = settings;
+    return SaveSettings(mutableSettings);
+}
+
+bool SaveWindowPlacementState(const AppSettings& settings) {
+    return ApplicationSettingsStore().SaveWindowPlacement(settings);
+}
+
+SettingsDialogResult ShowSettingsDialog(
+    HWND owner, HINSTANCE instance, AppSettings& settings, OcrConfigFocus focus) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = SettingsWndProc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.lpszClassName = kSettingsClassName;
+    RegisterClassExW(&wc);
+
+    SettingsWindowState state;
+    state.owner = owner;
+    state.instance = instance;
+    state.edited = settings;
+    state.liveSettings = &settings;
+    state.ocrFocus = focus;
+
+    const int desiredWidth = Scale(owner, 912);
+    const int desiredHeight = Scale(owner, 700);
+    RECT ownerRect{};
+    GetWindowRect(owner, &ownerRect);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    const HMONITOR nearest = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    if (!GetMonitorInfoW(nearest, &monitor)) monitor.rcWork = ownerRect;
+    const int margin = Scale(owner, 12);
+    const int workLeft = static_cast<int>(monitor.rcWork.left);
+    const int workTop = static_cast<int>(monitor.rcWork.top);
+    const int workRight = static_cast<int>(monitor.rcWork.right);
+    const int workBottom = static_cast<int>(monitor.rcWork.bottom);
+    const int workWidth = std::max(320, (workRight - workLeft) - margin * 2);
+    const int workHeight = std::max(320, (workBottom - workTop) - margin * 2);
+    const int width = std::min(desiredWidth, workWidth);
+    const int height = std::min(desiredHeight, workHeight);
+    const int ownerLeft = static_cast<int>(ownerRect.left);
+    const int ownerTop = static_cast<int>(ownerRect.top);
+    const int ownerWidth = static_cast<int>(ownerRect.right - ownerRect.left);
+    const int ownerHeight = static_cast<int>(ownerRect.bottom - ownerRect.top);
+    const int preferredX = ownerLeft + (ownerWidth - width) / 2;
+    const int preferredY = ownerTop + (ownerHeight - height) / 2;
+    const int x = std::clamp(preferredX, workLeft, std::max(workLeft, workRight - width));
+    const int y = std::clamp(preferredY, workTop, std::max(workTop, workBottom - height));
+
+    EnableWindow(owner, FALSE);
+    HWND hwnd = CreateWindowExW(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        kSettingsClassName,
+        L"Qiewer 设置",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
+        x,
+        y,
+        width,
+        height,
+        owner,
+        nullptr,
+        instance,
+        &state);
+    if (!hwnd) {
+        EnableWindow(owner, TRUE);
+        return {};
+    }
+
+    MSG message{};
+    BOOL messageResult = 1;
+    while (IsWindow(hwnd) && (messageResult = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+        if (!IsDialogMessageW(hwnd, &message)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (messageResult == 0) {
+        // Do not leave a modeless HWND pointing at this stack state, and do not
+        // consume the application's WM_QUIT inside the modal settings loop.
+        if (IsWindow(hwnd)) {
+            StopThumbnailProviderCheck(state, true, false);
+            StopSettingsEditorDetection(state, true, false);
+            DestroyWindow(hwnd);
+        }
+        PostQuitMessage(static_cast<int>(message.wParam));
+    }
+
+    if (state.result.accepted) {
+        if (SaveSettings(state.edited)) {
+            settings = state.edited;
+        } else {
+            state.result.accepted = false;
+            state.result.settingsChanged = false;
+            ShowCenteredMessageBox(
+                owner,
+                L"OCR 配置和其他设置保存失败，请检查设置目录权限后重试。",
+                L"配置保存失败",
+                MB_OK | MB_ICONWARNING);
+        }
+    }
+    return state.result;
+}
+
+bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExtensionMask) {
+    const std::wstring executable = ExecutablePath();
+    if (executable.empty()) {
+        ShowCenteredMessageBox(owner, L"无法确定程序路径。", L"Qiewer", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    const AssociationApplyResult result =
+        ApplyCurrentUserRegistration(executable, associationExtensionMask);
+    // Shell refresh remains limited to explicit user actions in Settings.
+    if (result.requestsShellAssociationRefresh) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    }
+    if (!result.success) {
+        ShowCenteredMessageBox(owner, L"部分文件关联注册失败。", L"Qiewer", MB_OK | MB_ICONWARNING);
+    }
+    return result.success;
+}
+
+void RepairDevelopmentAssociationBinding() {
+    // This startup repair stays silent and never broadcasts an association change.
+    RepairCurrentUserDevelopmentAssociationBinding(ExecutablePath());
+}
+
+bool UnregisterOpenWithCurrentExecutable(HWND owner) {
+    const AssociationApplyResult result = ApplyCurrentUserUnregistration();
+    if (result.requestsShellAssociationRefresh) {
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    }
+    if (!result.success) {
+        ShowCenteredMessageBox(owner, L"部分文件关联移除失败，请检查当前用户注册表权限。",
+            L"Qiewer", MB_OK | MB_ICONWARNING);
+    }
+    return result.success;
+}
+
+void OpenWindowsDefaultAppsSettings(HWND owner) {
+    const HINSTANCE result = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        ShowCenteredMessageBox(owner, L"无法打开 Windows 默认应用设置。", L"Qiewer", MB_OK | MB_ICONWARNING);
+    }
+}
+
+}  // namespace fasticc

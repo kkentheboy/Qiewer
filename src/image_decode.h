@@ -1,0 +1,42 @@
+#pragma once
+
+#include <windows.h>
+#include <wincodec.h>
+
+#include "image_types.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace fasticc {
+
+enum class ImageDecodeStatus { Ok, Cancelled, Unsupported, Failed };
+
+struct ImageDecodeRequest {
+    std::wstring path;
+    std::wstring monitorProfilePath;
+    UINT maximumEdge = 0u;
+    bool sequenceProxy = false;
+    bool backgroundPrefetch = false;
+    std::function<bool()> shouldCancel;
+};
+
+struct ImageDecodeResult {
+    ImageDecodeStatus status = ImageDecodeStatus::Failed;
+    HRESULT hr = E_FAIL;
+    std::shared_ptr<DecodedImage> image;
+    bool usedWic = false;
+    bool usedFastJpeg = false;
+    bool usedEmbeddedPreview = false;
+};
+
+using RasterDecodeBackend = std::function<HRESULT(
+    IWICImagingFactory*, const ImageDecodeRequest&, std::shared_ptr<DecodedImage>&)>;
+
+ImageDecodeResult DecodeRasterImage(
+    IWICImagingFactory* factory,
+    const ImageDecodeRequest& request,
+    const RasterDecodeBackend& backend);
+
+}  // namespace fasticc

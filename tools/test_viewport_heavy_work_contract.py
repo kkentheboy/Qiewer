@@ -1,0 +1,108 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+
+def section(begin: str, end: str) -> str:
+    i = MAIN.find(begin); assert i >= 0, begin
+    j = MAIN.find(end, i + len(begin)); assert j >= 0, end
+    return MAIN[i:j]
+
+# Automatic viewport-detail promotion has no state machine at all. An empty
+# evaluator/timer would be dead code and a future hidden-decode regression point.
+assert 'EvaluateCurrentViewportUpgrade' not in MAIN
+assert 'kViewportUpgradeTimerId' not in MAIN
+
+# Wheel gesture must cancel detail, suspend speculative decode and demote Full.
+zoom = section('void StartSmoothZoom(', 'void FinishSmoothZoomImmediately(')
+for token in ('CancelPendingFullUpgrade();', 'PauseSpeculativePrefetchForViewportInteraction();',
+              'DemoteCurrentDetailToInteractiveProxyForGesture();'):
+    assert token in zoom, token
+assert 'ArmCurrentFullUpgrade' not in zoom
+
+# Full source images must not evict the bounded normal browsing GPU proxy.
+gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
+assert 'kMaximumInteractivePreviewEdge' in gpu_cache
+assert '!image->displayProxy' in gpu_cache
+
+# No speculative queue may restart during a live viewport interaction.
+for begin, end in (
+    ('void QueueTemporaryGroupPrefetch()', 'bool TemporaryGroupContainsPath('),
+    ('void QueueCompareVersionStripPrefetch()', 'void ClearCompareVersionStrip()'),
+    ('void QueueNormalThumbnailBrowserPrefetch()', 'void DrawThumbnailBrowserModelFallback'),
+    ('void QueueCompareEmptyPickerPrefetch(int pane)', 'void DrawCompareEmptyPicker'),
+    ('void QueueProactiveFolderPrefetch()', 'void QueueAdjacentPrefetch()'),
+):
+    body = section(begin, end)
+    assert 'imageCache_.ViewportPrefetchPaused()' in body, begin
+
+prefetch_ready = section('void HandlePrefetchReady()', 'void HandlePrefetchFailed()')
+assert 'imageCache_.ViewportPrefetchPaused()' in prefetch_ready
+for dead in ('UploadNormalAdjacentGpuBitmaps', 'kMessagePromoteAdjacentGpu',
+             'kStartupGpuPreloadDelayTimerId'):
+    assert dead not in MAIN, dead
+
+# Recipe detail decode and compare detail decode have dedicated cancellable lanes.
+assert 'std::vector<std::thread> recipePreviewThreads_' in MAIN
+assert 'InterruptRecipePreviewIo();' in section('void CancelPendingFullUpgrade()', 'void ArmCurrentFullUpgrade(')
+recipe = section('void QueueRecipePreviewUpgrade(', 'void DispatchPendingFullUpgrade()')
+assert 'recipePreviewThreads_.emplace_back' in recipe
+assert 'auxiliaryThreads_.emplace_back' not in recipe
+assert 'std::vector<CompareUpgradeThreadEntry> compareUpgradeThreads_' in MAIN
+assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN
+
+# Compare Full detail must retain and restore an interactive proxy on wheel.
+compare_zoom = section('void ZoomCompare(', 'void ClearComparePanes()')
+assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_zoom
+assert 'comparePaneInteractiveProxyImage_' in MAIN
+assert 'comparePaneInteractiveProxyBitmap_' in MAIN
+
+# An explicit compare 100% request is one-shot. Once dispatched, layout/timer paths
+# must not queue the same huge decode again, and layout changes discard Full state.
+compare_queue = section('void QueueComparePaneUpgrade(', 'void MaybeUpgradeComparePane(')
+assert 'compareActualSizePending_[index] = false;' in compare_queue
+compare_layout = section('void SetCompareLayout(', 'void SwitchHiddenComparePaneRole(')
+assert 'CancelCompareDetailUpgradesForInteraction();' in compare_layout
+assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_layout
+assert 'PauseSpeculativePrefetchForViewportInteraction();' in compare_layout
+assert 'ArmViewportInteractionSettle(140u);' in compare_layout
+compare_switch = section('void SwitchHiddenComparePaneRole(', '#include "split_ui.inc"')
+assert 'CancelCompareDetailUpgradesForInteraction();' in compare_switch
+assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_switch
+assert 'PauseSpeculativePrefetchForViewportInteraction();' in compare_switch
+assert 'ArmViewportInteractionSettle(120u);' in compare_switch
+
+# Async color-management completion must not rebuild all D2D textures mid-gesture.
+monitor_ready = section('void HandleMonitorColorRefreshReady(', 'void QueueMonitorColorRefresh(')
+assert 'imageCache_.ViewportPrefetchPaused()' in monitor_ready
+assert 'monitorColorRefreshDeferred_' in monitor_ready
+
+# Swapping proxy/detail for the same visible source must reuse cached file identity
+# instead of synchronously stat-ing the file again on the UI thread.
+file_info = section('void RefreshCurrentImageFileInfo(', 'void DrawNavigationMetadataBand(')
+assert 'displayedSourceIdentity_' in file_info
+assert 'CachedFolderIdentity(path)' in file_info
+assert 'QueryFileIdentity(path)' not in file_info
+
+# Resize/DPI/display changes must shed explicit Full detail before rebuilding the viewport.
+for begin, end in (
+    ('case WM_DPICHANGED:', 'case WM_SIZE:'),
+    ('case WM_SIZE:', 'case WM_MOVE:'),
+    ('case WM_DISPLAYCHANGE:', 'case WM_EXITSIZEMOVE:'),
+):
+    body = section(begin, end)
+    for token in (
+        'CancelPendingFullUpgrade();',
+        'CancelCompareDetailUpgradesForInteraction();',
+        'PauseSpeculativePrefetchForViewportInteraction();',
+        'DemoteCurrentDetailToInteractiveProxyForGesture();',
+        'DemoteCompareDetailToInteractiveProxiesForGesture();',
+    ):
+        assert token in body, f'{begin}: {token}'
+
+# Lost mouse capture cannot leave speculative work permanently paused.
+capture = section('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')
+assert 'lostViewportPan' in capture
+assert 'ArmViewportInteractionSettle(80u);' in capture
+
+print('PASS: viewport interaction has no hidden heavy decode/upload path')

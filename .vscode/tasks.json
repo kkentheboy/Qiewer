@@ -1,0 +1,163 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Qiewer: Build + Installer",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "build-package"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": "$msCompile",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "detail": "Ctrl+Shift+B 默认：清理后只编译运行时目标并生成安装包，不运行测试；输出 dist\\Qiewer.exe + dist\\Qiewer_Setup_*.exe。"
+    },
+    {
+      "label": "Qiewer: Build Only",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "build"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": "$msCompile",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "detail": "全量清理后重新编译 Qiewer.exe，不打包。"
+    },
+    {
+      "label": "Qiewer: Fast Build",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "dist"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": "$msCompile",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "detail": "增量编译，只输出 dist\\Qiewer.exe，不生成安装包，速度最快。"
+    },
+    {
+      "label": "Qiewer: Run",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "run"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      }
+    },
+    {
+      "label": "Qiewer: Tests",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "tests"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": "$msCompile",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      }
+    },
+    {
+      "label": "Qiewer: Full Release",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": [
+        "release"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "shell": {
+          "executable": "cmd.exe",
+          "args": [
+            "/d",
+            "/s",
+            "/c"
+          ]
+        }
+      },
+      "problemMatcher": "$msCompile",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "detail": "完整发布：清理重编 + 全套Python测试 + 打包（等同于 build_release.bat）。"
+    }
+  ]
+}

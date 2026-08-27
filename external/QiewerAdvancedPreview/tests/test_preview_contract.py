@@ -1,0 +1,93 @@
+from pathlib import Path
+import re, sys
+ROOT=Path(__file__).resolve().parents[1]
+errors=[]
+def check(cond,msg):
+    if not cond: errors.append(msg)
+def text(rel): return (ROOT/rel).read_text(encoding='utf-8',errors='replace')
+check(text('VERSION.txt').strip()=='0.3.1','VERSION.txt != 0.3.1')
+cm=text('CMakeLists.txt')
+for token in ['QiewerPreviewCore','QiewerPreviewBridge','ModelPeekHarness','OpenEXR::OpenEXR']:
+    check(token in cm,f'CMake missing {token}')
+api=text('preview/include/qiewer_preview/preview_api.h')
+for token in ['PreviewCapability','AdvancedPreviewMode','BrowseLoadPolicy','PreviewToolbarProfile','PreviewCommand']:
+    check(token in api,f'API missing {token}')
+session=text('preview/include/qiewer_preview/preview_session.h')
+for token in ['PrepareBrowse2D','PrepareAdvanced','PrepareEnvironment','Commit(','currentGeneration','CurrentPath']:
+    if token=='CurrentPath': continue
+    check(token in session,f'Session contract missing {token}')
+# Core and integration own no scheduler/window creation. D3D renderer may call Win32 surface APIs, but not CreateWindow/message scheduling.
+forbidden=['CreateWindowW','CreateWindowExW','GetOpenFileNameW','PostMessageW(','WM_APP +','std::thread','std::jthread']
+for folder in ['preview','integration/qiewer']:
+    for p in (ROOT/folder).rglob('*'):
+        if p.suffix.lower() not in {'.h','.hpp','.cpp','.c'}: continue
+        s=p.read_text(encoding='utf-8',errors='replace')
+        for tok in forbidden:
+            check(tok not in s,f'Forbidden host/scheduler token {tok!r} in {p.relative_to(ROOT)}')
+renderer_h=text('preview/include/qiewer_preview/preview_renderer.h')
+check('NativeSurfaceHandle hostSurface' in renderer_h,'Renderer is not bound through host-owned NativeSurfaceHandle')
+check('HWND host' not in renderer_h and '#include <windows.h>' not in renderer_h,'Public renderer header leaks HWND instead of host handle')
+renderer=text('preview/src/preview_renderer.cpp')
+check('if(!img.equirectangular&&!img.suggestedEquirectangular)return;' in renderer,'Suggested 2:1 HDR cannot be committed as environment')
+check('DXGI_FORMAT_R16G16B16A16_FLOAT' in renderer,'RGBA16F HDR path missing')
+check('image360_=false;' in renderer,'Normal HDR browse must not auto-enter 360 before button click')
+check('imageZoom_' in renderer and 'imagePanX_' in renderer,'Preview-owned 2D zoom/pan missing')
+check('DXGI_FORMAT_D32_FLOAT' in renderer and 'D3D11_COMPARISON_LESS' in renderer,'Depth precision regression')
+# HLSL sampler identifiers passed to Sample/SampleLevel must be declared.
+for shader in re.findall(r'R"\((.*?)\)";',renderer,re.S):
+    decl=set(re.findall(r'SamplerState\s+(\w+)\s*:',shader))
+    used=set(re.findall(r'\.Sample(?:Level)?\s*\(\s*(\w+)',shader))
+    missing=used-decl
+    check(not missing,f'HLSL uses undeclared samplers: {sorted(missing)}')
+probe=text('preview/src/preview_probe.cpp')
+check('std::array<const wchar_t*, 51>' not in probe,'Brittle fixed HostRaster extension count remains')
+check('envmap' in probe and 'suggestedEnvironment' in probe,'EXR environment header probe missing')
+probe_exr=probe[probe.index('bool ProbeExr'):probe.index('bool ProbeRadiance')]
+probe_radiance=probe[probe.index('bool ProbeRadiance'):probe.index('void ProbeSimpleTextureHeader')]
+check('out.capabilities |= PreviewCapability::Hdr360;' in probe_exr,
+      'Valid EXR must expose explicit Advanced HDR entry')
+check('out.capabilities |= PreviewCapability::Hdr360;' in probe_radiance,
+      'Valid HDR/PIC must expose explicit Advanced HDR entry')
+check('PrimePbrDirectoryIndex' in probe and 'gPbrDirectoryIndexes' in probe,'PBR directory index cache missing')
+pbr_probe=probe[probe.index('bool ProbePbrNames'):probe.index('bool ProbeExr')]
+check('directory_iterator' not in pbr_probe,'PBR lightweight probe still rescans the folder')
+check('LookupPbrKindMask' in pbr_probe,'PBR lightweight probe does not use the cached index')
+check('ToggleImageFitAndActual' in renderer and 'SetImageActualSize' in renderer,'Preview-owned 2D fit/actual controls missing')
+check('if(w==width_&&h==height_&&rtv_)return;' in renderer,'Redundant D3D ResizeBuffers guard missing')
+route=text('integration/qiewer/qiewer_preview_route.cpp')
+check('PlaceholderOnly' in route and 'DeferredPreview2D' in route,'Lazy browse routes missing')
+check('ShouldRunSequenceDetection' in route,'Sequence filter missing')
+session_cpp=text('preview/src/preview_session.cpp')
+check('image.suggestedEquirectangular = true;' in session_cpp,'Explicit Advanced HDR entry must opt valid HDR images into 360 inspection')
+check('bool PreviewSession::PromoteBrowse2DToHdr360()' in session_cpp and
+      'presentation_ != SessionPresentation::BrowsePreview2D || !renderer_.Can360()' in session_cpp and
+      'activeMode_ = AdvancedPreviewMode::Hdr360;' in session_cpp,
+      'Browse2D -> HDR360 promotion state transition missing')
+bridge_h=text('integration/qiewer/qiewer_preview_bridge.h')
+check('PromoteBrowse2DToHdr360() { return session_.PromoteBrowse2DToHdr360(); }' in bridge_h,
+      'Bridge is missing Browse2D -> HDR360 promotion adapter')
+bridge=text('integration/qiewer/qiewer_preview_bridge.cpp')
+check('currentGeneration != generation_' in bridge,'Bridge stale generation rejection missing')
+check('BuildPreviewButtonState' in bridge,'Bridge button state not capability-driven')
+# Historical reference patches are optional in source-only handoff packages.
+# When the module lives inside Qiewer, verify the current host integration instead.
+patch_path=ROOT/'QIEWER_4.5.91_REFERENCE.patch'
+mainline=ROOT.parent.parent/'src'/'main.cpp'
+integration_text=''
+if mainline.is_file(): integration_text=mainline.read_text(encoding='utf-8',errors='replace')
+elif patch_path.is_file(): integration_text=patch_path.read_text(encoding='utf-8',errors='replace')
+if integration_text:
+    check('advancedPreviewButton_' in integration_text,'Qiewer integration missing advanced preview button')
+prep=text('tools/prepare_deps.ps1')
+for token in ["$OpenExrVersion = '3.3.12'","$ImathVersion = '3.1.12'","$UfbxRevision = 'fcc5d6ba444cfd3eb80677dba5e37e493941abe5'","$CgltfRevision = '85cd62382dfea638278962690cf515023f33ed00'"]:
+    check(token in prep,f'Dependency pin missing: {token}')
+# No legacy EXR-only public nomenclature after refactor.
+for p in list((ROOT/'preview/include').rglob('*.h'))+list((ROOT/'integration').rglob('*.h')):
+    s=p.read_text(encoding='utf-8',errors='replace')
+    for tok in ['ExrImageData','PreparedHdr','CommitExr','ToggleExr']:
+        check(tok not in s,f'Legacy public name {tok} in {p.relative_to(ROOT)}')
+if errors:
+    print('PreviewCore 0.3.1 contract: FAILED')
+    for e in errors: print(' -',e)
+    sys.exit(1)
+print('PreviewCore 0.3.1 contract: OK')

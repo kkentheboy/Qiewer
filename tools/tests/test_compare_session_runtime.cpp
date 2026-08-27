@@ -1,0 +1,107 @@
+#include "compare_session_runtime.h"
+#include <array>
+#include <cassert>
+
+int main(){
+    fasticc::CompareSessionRuntime s;
+    assert(s.PanePath().size()==4u && s.LoadThreads().size()==4u);
+    assert(s.Layout()==fasticc::CompareLayout::TwoVertical);
+
+    s.ConfigureLayout(
+        fasticc::CompareLayout::FourGrid,
+        {fasticc::CompareRole::Compare3,fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare1},
+        {fasticc::CompareRole::Original,fasticc::CompareRole::Compare3,fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare1});
+    assert(s.Layout()==fasticc::CompareLayout::FourGrid);
+    assert(s.RoleMru()[0]==fasticc::CompareRole::Compare3);
+    s.PromoteRoleMru(fasticc::CompareRole::Compare1);
+    assert(s.RoleMru()[0]==fasticc::CompareRole::Compare1);
+    assert(s.SwapRoleOrderSlots(1u,3u));
+    assert(s.RoleOrder()[1]==fasticc::CompareRole::Compare1);
+    assert(s.ApplyLayout(
+        fasticc::CompareLayout::TwoVertical,
+        {fasticc::CompareRole::Original,fasticc::CompareRole::Compare1,fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare3}));
+
+    fasticc::ImageLoadSource file;
+    file.kind=fasticc::ImageLoadSourceKind::File;
+    file.path=L"a.jpg";
+    file.displayName=L"A";
+    fasticc::FileIdentityRecord identity{};
+    identity.valid=true;
+    identity.fileSize=1234u;
+    s.CommitPaneSource(0u,{},file,identity);
+    assert(s.PanePath()[0]==L"a.jpg");
+    assert(s.PaneDisplayName()[0]==L"A");
+    assert(s.PaneFileBytesKnown()[0] && s.PaneFileBytes()[0]==1234u);
+
+    auto start=s.BeginLoadRequest(1u,file,fasticc::CompareLoadReason::ManualOpen,L"a.jpg");
+    assert(start.generation==1u);
+    assert(s.IsLoadGenerationCurrent(1u,start.generation));
+    assert(s.CanCommitLoad(1u,start.generation,start.ticket));
+    auto pending=s.TakePendingLoad(1u);
+    assert(pending && pending->reason==fasticc::CompareLoadReason::ManualOpen);
+    assert(!s.PendingSourceByRole()[1]);
+
+    s.SetPaneView(0u,2.0f,0.25f,0.75f);
+    s.SetPaneView(1u,1.5f,0.2f,0.8f);
+    s.CommitPaneImage(1u,std::make_shared<fasticc::DecodedImage>());
+    std::array<std::size_t,4> visible{0u,1u,2u,3u};
+    s.SetSyncOperations(true);
+    s.ApplyPan(0u,0.4f,0.6f,visible,2u);
+    assert(s.CenterU()[0]==0.4f && s.CenterV()[0]==0.6f);
+    assert(s.CenterU()[1]==0.4f && s.CenterV()[1]==0.6f);
+    s.ApplyZoom(0u,3.0f,0.45f,0.55f,2.0f,visible,2u);
+    assert(s.ZoomFactor()[0]==3.0f);
+    assert(s.ZoomFactor()[1]==3.0f);
+    assert(s.CenterU()[1]==0.45f && s.CenterV()[1]==0.55f);
+
+    auto upgrade=s.BeginUpgradeRequest(0u,L"a.jpg");
+    assert(upgrade.generation==1u);
+    assert(s.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
+    s.InvalidateUpgrade(0u);
+    assert(!s.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
+
+    const auto snapshot=s.SnapshotPane(0u);
+    assert(snapshot.path==L"a.jpg" && snapshot.fileBytes==1234u);
+
+    std::vector<fasticc::CompareVersionItem> versions(2u);
+    versions[0].path=L"a.jpg"; versions[1].path=L"a_v2.jpg";
+    s.CommitVersionItems(std::move(versions));
+    assert(s.VersionStripActive() && s.VersionItems().size()==2u);
+    s.ClearVersionItems();
+    assert(!s.VersionStripActive() && s.VersionItems().empty());
+
+    s.SetPrefixRule(L"family");
+    assert(s.PrefixRuleActive() && s.PrefixRuleBase()==L"family");
+    s.MarkPendingPrefixAfterFolderScan();
+    assert(s.PendingPrefixAfterFolderScan());
+    s.ClearPendingPrefixAfterFolderScan();
+    assert(!s.PendingPrefixAfterFolderScan());
+    s.ClearPrefixRule();
+    assert(!s.PrefixRuleActive() && s.PrefixRuleBase().empty());
+
+    auto owner=std::make_shared<fasticc::DecodedImage>();
+    std::array<std::wstring,3> recallPaths{L"b.jpg",L"c.jpg",L"d.jpg"};
+    std::array<fasticc::FileIdentityRecord,3> recallIds{};
+    s.CommitDirectRecall(owner,L"a.jpg",identity,recallPaths,recallIds,
+        fasticc::CompareLayout::ThreeColumns,
+        {fasticc::CompareRole::Compare2,fasticc::CompareRole::Compare1,fasticc::CompareRole::Compare3});
+    const auto recall=s.SnapshotDirectRecall();
+    assert(recall.valid && recall.ownerImage==owner && recall.ownerPath==L"a.jpg");
+    assert(recall.paths[1]==L"c.jpg" && recall.layout==fasticc::CompareLayout::ThreeColumns);
+    s.ClearDirectRecall();
+    assert(!s.SnapshotDirectRecall().valid);
+
+    auto proxy=std::make_shared<fasticc::DecodedImage>();
+    proxy->displayProxy=true;
+    s.CommitPaneImage(2u,proxy);
+    assert(s.CaptureInteractiveProxyFromPane(2u));
+    assert(s.InteractiveProxyImage()[2u]==proxy);
+    s.SwapInteractiveProxyImages(2u,3u);
+    assert(s.InteractiveProxyImage()[3u]==proxy);
+    s.ClearInteractiveProxyImage(3u);
+    assert(!s.InteractiveProxyImage()[3u]);
+
+    s.ClearPaneBusinessState(0u);
+    assert(s.PanePath()[0].empty());
+    return 0;
+}

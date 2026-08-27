@@ -1,0 +1,1332 @@
+cmake_minimum_required(VERSION 3.20)
+project(Qiewer LANGUAGES C CXX)
+
+enable_testing()
+
+set(QIEWER_VERSION "4.5.167")
+
+# Normal configure/build is intentionally offline. The clean build + installer
+# action may bootstrap missing pinned dependencies before deleting its build tree.
+option(FASTICC_FETCH_LIBJPEG_TURBO "Deprecated: use tools/bootstrap_deps.ps1" OFF)
+option(QIEWER_FETCH_TINYEXR "Deprecated: use tools/bootstrap_deps.ps1" OFF)
+option(QIEWER_FETCH_LIBRAW "Deprecated: use tools/bootstrap_deps.ps1" OFF)
+if(FASTICC_FETCH_LIBJPEG_TURBO OR QIEWER_FETCH_TINYEXR OR QIEWER_FETCH_LIBRAW)
+    message(WARNING
+        "Qiewer dependency fetch options are deprecated and ignored. "
+        "Use tools/bootstrap_deps.ps1 for explicit recovery.")
+    set(FASTICC_FETCH_LIBJPEG_TURBO OFF CACHE BOOL "Deprecated" FORCE)
+    set(QIEWER_FETCH_TINYEXR OFF CACHE BOOL "Deprecated" FORCE)
+    set(QIEWER_FETCH_LIBRAW OFF CACHE BOOL "Deprecated" FORCE)
+endif()
+option(QIEWER_THUMBNAIL_ASAN "Enable MSVC AddressSanitizer for the thumbnail DLL and isolated probe" OFF)
+option(QIEWER_THUMBNAIL_DEBUG_HEAP "Use the shared MSVC debug CRT for thumbnail heap validation" OFF)
+
+set(QIEWER_TINYEXR_VERSION "1.0.13")
+set(QIEWER_TINYEXR_DEPS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps/tinyexr-v${QIEWER_TINYEXR_VERSION}")
+set(QIEWER_TINYEXR_ROOT "${QIEWER_TINYEXR_DEPS_ROOT}/tinyexr-${QIEWER_TINYEXR_VERSION}")
+if(WIN32 AND (NOT EXISTS "${QIEWER_TINYEXR_ROOT}/tinyexr.h" OR
+              NOT EXISTS "${QIEWER_TINYEXR_ROOT}/deps/miniz/miniz.c" OR
+              NOT EXISTS "${QIEWER_TINYEXR_ROOT}/deps/miniz/miniz.h"))
+    message(FATAL_ERROR
+        "Qiewer: incomplete TinyEXR dependency. Run powershell -NoProfile "
+        "-ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1")
+endif()
+
+set(QIEWER_LIBRAW_VERSION "0.22.2")
+set(QIEWER_LIBRAW_DEPS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps/libraw-${QIEWER_LIBRAW_VERSION}-win64")
+set(QIEWER_LIBRAW_DLL "")
+
+if(WIN32)
+    file(GLOB_RECURSE QIEWER_LIBRAW_DLL_CANDIDATES
+        "${QIEWER_LIBRAW_DEPS_ROOT}/*libraw.dll")
+    if(QIEWER_LIBRAW_DLL_CANDIDATES)
+        list(GET QIEWER_LIBRAW_DLL_CANDIDATES 0 QIEWER_LIBRAW_DLL)
+        message(STATUS "Qiewer: bundled LibRaw runtime: ${QIEWER_LIBRAW_DLL}")
+    else()
+        message(FATAL_ERROR
+            "Qiewer: LibRaw runtime is missing. Run powershell -NoProfile "
+            "-ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1")
+    endif()
+
+    set(QIEWER_ZSTD_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/_deps/zstd-1.5.7-win64/libzstd.dll")
+
+    # Qiewer Auto Optimize / image acceleration uses the pinned official OpenCV 4.13.0 Windows package.
+    # Normal configure remains offline: tools/bootstrap_deps.ps1 is the only dependency recovery path.
+    set(QIEWER_OPENCV_VERSION "4.13.0")
+    set(QIEWER_OPENCV_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps/opencv-${QIEWER_OPENCV_VERSION}/opencv")
+    set(QIEWER_OPENCV_CONFIG_DIR "${QIEWER_OPENCV_ROOT}/build/x64/vc16/lib")
+    set(QIEWER_OPENCV_RUNTIME "${QIEWER_OPENCV_ROOT}/build/x64/vc16/bin/opencv_world4130.dll")
+    set(QIEWER_OPENCV_CASCADE_DIR "${QIEWER_OPENCV_ROOT}/sources/data/haarcascades")
+    if(NOT EXISTS "${QIEWER_OPENCV_ROOT}/build/include/opencv2/core.hpp" OR
+       NOT EXISTS "${QIEWER_OPENCV_CONFIG_DIR}/OpenCVConfig.cmake" OR
+       NOT EXISTS "${QIEWER_OPENCV_RUNTIME}" OR
+       NOT EXISTS "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml" OR
+       NOT EXISTS "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml")
+        message(FATAL_ERROR
+            "Qiewer: OpenCV 4.13.0 dependency is missing/incomplete. Run powershell -NoProfile "
+            "-ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1")
+    endif()
+    find_package(OpenCV 4.13 REQUIRED COMPONENTS core imgproc imgcodecs photo objdetect
+        PATHS "${QIEWER_OPENCV_CONFIG_DIR}" NO_DEFAULT_PATH)
+    set(QIEWER_OPENCV_ENABLED ON)
+endif()
+
+if(NOT WIN32)
+    # Portable source/tests can still configure without the Windows dependency bundle.
+    find_package(OpenCV 4.13 QUIET COMPONENTS core imgproc imgcodecs photo objdetect)
+    if(OpenCV_FOUND)
+        set(QIEWER_OPENCV_ENABLED ON)
+    else()
+        set(QIEWER_OPENCV_ENABLED OFF)
+    endif()
+endif()
+
+if(QIEWER_OPENCV_ENABLED)
+    set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp src/auto_optimize_restore_adapter.cpp)
+    set(QIEWER_RESTORE_ENGINE_SOURCE src/restore_engine.cpp src/restore_skin_v13.cpp)
+else()
+    set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp)
+    set(QIEWER_RESTORE_ENGINE_SOURCE)
+endif()
+
+set(FASTICC_JPEG_TARGET "")
+set(FASTICC_JPEG_VERSION "libjpeg-turbo-3.2.0")
+set(FASTICC_BUNDLED_DEPS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps")
+set(FASTICC_BUNDLED_JPEG_ROOT "${FASTICC_BUNDLED_DEPS_ROOT}/libjpeg-turbo-install")
+set(FASTICC_BUNDLED_JPEG_INCLUDE "${FASTICC_BUNDLED_JPEG_ROOT}/include")
+set(FASTICC_BUNDLED_JPEG_LIBRARY "${FASTICC_BUNDLED_JPEG_ROOT}/lib/jpeg-static.lib")
+set(FASTICC_BUNDLED_NASM "${FASTICC_BUNDLED_DEPS_ROOT}/nasm/src/fasticc_nasm_external/nasm.exe")
+
+if(WIN32 AND EXISTS "${FASTICC_BUNDLED_JPEG_INCLUDE}/jpeglib.h" AND EXISTS "${FASTICC_BUNDLED_JPEG_LIBRARY}")
+    add_library(fasticc_jpeg_bundled INTERFACE)
+    target_include_directories(fasticc_jpeg_bundled INTERFACE "${FASTICC_BUNDLED_JPEG_INCLUDE}")
+    target_link_libraries(fasticc_jpeg_bundled INTERFACE "${FASTICC_BUNDLED_JPEG_LIBRARY}")
+    set(FASTICC_JPEG_TARGET fasticc_jpeg_bundled)
+    message(STATUS "Qiewer: using extracted project/_deps libjpeg-turbo (offline, prebuilt SIMD)")
+    if(EXISTS "${FASTICC_BUNDLED_NASM}")
+        message(STATUS "Qiewer: bundled NASM available at project/_deps (no download required)")
+    endif()
+else()
+    message(FATAL_ERROR
+        "Qiewer: bundled libjpeg-turbo is missing. Run powershell -NoProfile "
+        "-ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1")
+endif()
+
+# Deterministic source fingerprint for crash logs. This distinguishes two local
+# builds that share the same product version without relying on Git metadata.
+file(GLOB_RECURSE QIEWER_FINGERPRINT_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thumbnail/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thumbnail/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thumbnail/*.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/*.rc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources/*.manifest")
+list(APPEND QIEWER_FINGERPRINT_FILES "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
+list(SORT QIEWER_FINGERPRINT_FILES)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${QIEWER_FINGERPRINT_FILES})
+set(QIEWER_FINGERPRINT_INPUT "")
+foreach(QIEWER_FINGERPRINT_FILE IN LISTS QIEWER_FINGERPRINT_FILES)
+    file(SHA256 "${QIEWER_FINGERPRINT_FILE}" QIEWER_FILE_HASH)
+    file(RELATIVE_PATH QIEWER_RELATIVE_FILE "${CMAKE_CURRENT_SOURCE_DIR}" "${QIEWER_FINGERPRINT_FILE}")
+    string(APPEND QIEWER_FINGERPRINT_INPUT "${QIEWER_RELATIVE_FILE}:${QIEWER_FILE_HASH};")
+endforeach()
+string(SHA256 QIEWER_SOURCE_FINGERPRINT "${QIEWER_FINGERPRINT_INPUT}")
+
+if(WIN32)
+    enable_language(RC)
+
+    add_library(QiewerThumbnail SHARED
+        thumbnail/QiewerThumbnail.cpp
+        thumbnail/QiewerThumbnail.def
+    )
+    target_compile_features(QiewerThumbnail PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerThumbnail PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+    )
+    target_link_libraries(QiewerThumbnail PRIVATE
+        advapi32
+        gdi32
+        ole32
+        shell32
+        shcore
+        shlwapi
+        user32
+        windowscodecs
+        windowsapp
+        runtimeobject
+    )
+    set_target_properties(QiewerThumbnail PROPERTIES
+        OUTPUT_NAME "QiewerThumbnail"
+        VERSION "${QIEWER_VERSION}")
+    if(MSVC)
+        set_property(TARGET QiewerThumbnail PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerThumbnail PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/GL>)
+        target_link_options(QiewerThumbnail PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+
+    if(FASTICC_JPEG_TARGET)
+        add_library(qiewer_tinyexr_miniz STATIC
+            "${QIEWER_TINYEXR_ROOT}/deps/miniz/miniz.c"
+        )
+        target_include_directories(qiewer_tinyexr_miniz PRIVATE
+            "${QIEWER_TINYEXR_ROOT}/deps/miniz"
+        )
+        if(MSVC)
+            set_property(TARGET qiewer_tinyexr_miniz PROPERTY
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            target_compile_options(qiewer_tinyexr_miniz PRIVATE /W0 /WX-)
+        endif()
+
+        add_library(QiewerCmykThumbnail SHARED
+            tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp
+            tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.def
+            src/jpeg_fast_decoder.cpp
+            src/performance_metrics.cpp
+        )
+        target_compile_features(QiewerCmykThumbnail PRIVATE cxx_std_17)
+        target_include_directories(QiewerCmykThumbnail PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${QIEWER_TINYEXR_ROOT}"
+            "${QIEWER_TINYEXR_ROOT}/deps/miniz"
+        )
+        target_compile_definitions(QiewerCmykThumbnail PRIVATE
+            WIN32_LEAN_AND_MEAN
+            NOMINMAX
+            _WIN32_WINNT=0x0A00
+            FASTICC_HAVE_LIBJPEG=1
+        )
+        target_link_libraries(QiewerCmykThumbnail PRIVATE
+            ${FASTICC_JPEG_TARGET}
+            qiewer_tinyexr_miniz
+            gdi32
+            ole32
+            shell32
+            shlwapi
+            windowscodecs
+            d2d1
+            d3d11
+            dxgi
+        )
+        set_target_properties(QiewerCmykThumbnail PROPERTIES
+            OUTPUT_NAME "QiewerCmykThumbnail"
+            VERSION "1.19.0"
+        )
+        if(MSVC)
+            # TinyEXR 1.0.13 contains one intentional/unavoidable unreachable-code
+            # diagnostic under MSVC 19.44. With /GL that C4702 is reported during
+            # LTCG link and /WX turns the third-party warning into LNK1257. Keep
+            # Qiewer's /W4 /WX policy intact and suppress only C4702 for the one
+            # translation unit that embeds the TinyEXR implementation.
+            set_source_files_properties(
+                tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp
+                PROPERTIES COMPILE_OPTIONS "/wd4702")
+            set_property(TARGET QiewerCmykThumbnail PROPERTY
+                MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+            target_compile_options(QiewerCmykThumbnail PRIVATE
+                /W4 /WX /permissive- /utf-8
+                $<$<CONFIG:Release>:/O2>
+                $<$<CONFIG:Release>:/GL>)
+            target_link_options(QiewerCmykThumbnail PRIVATE
+                $<$<CONFIG:Release>:/LTCG>
+                $<$<CONFIG:Release>:/OPT:REF>
+                $<$<CONFIG:Release>:/OPT:ICF>)
+        endif()
+    endif()
+
+    set(QIEWER_PREVIEW_BUILD_HARNESS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(external/QiewerAdvancedPreview)
+    add_subdirectory(external/PsdQuickEdit)
+    add_subdirectory(external/AiElementEdit)
+
+    # Explorer/Qiewer model thumbnails are actual model renders, but the heavy
+    # parser must never execute inside explorer.exe. This helper is short-lived,
+    # bounded by the thumbnail provider job object and writes only a small BMP.
+    add_executable(QiewerModelPreviewHost
+        tools/model_preview_host.cpp
+    )
+    target_compile_features(QiewerModelPreviewHost PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerModelPreviewHost PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerModelPreviewHost PRIVATE Qiewer::PreviewCore)
+    set_target_properties(QiewerModelPreviewHost PROPERTIES
+        OUTPUT_NAME "QiewerModelPreviewHost"
+        VERSION "${QIEWER_VERSION}")
+    if(MSVC)
+        set_property(TARGET QiewerModelPreviewHost PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerModelPreviewHost PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL>)
+        target_link_options(QiewerModelPreviewHost PRIVATE
+            $<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+
+    add_executable(Qiewer WIN32
+        src/main.cpp
+        src/path_utils.cpp
+        src/image_format_policy.cpp
+        src/win32_dialogs.cpp
+        src/settings_persistence.cpp
+        src/file_associations.cpp
+        src/image_decode.cpp
+        src/wic_image_decode.cpp
+        src/icc_color.cpp
+        src/animated_image_decode.cpp
+        src/embedded_preview_decode.cpp
+        src/ui_async_gate.cpp
+        src/viewer_pipeline_runtime.cpp
+        src/ui_motion_runtime.cpp
+        src/file_identity.cpp
+        src/atomic_file_writer.cpp
+        src/context_popup_layout.cpp
+        src/toolbar_layout.cpp
+        src/viewport_geometry.cpp
+        src/viewport_interaction_route.cpp
+        src/split_geometry.cpp
+        src/advanced_preview_host.cpp
+        src/settings.cpp
+        src/file_scan.cpp
+        src/raw_worker.cpp
+        src/jpeg_transform.cpp
+        src/jpeg_fast_decoder.cpp
+        src/sequence_runtime.cpp
+        src/animation_runtime.cpp
+        src/apng_runtime.cpp
+        src/playback_ticker.cpp
+        src/save_policy.cpp
+        ${QIEWER_AUTO_OPTIMIZE_SOURCE}
+        ${QIEWER_RESTORE_ENGINE_SOURCE}
+        src/editor_integration.cpp
+        src/edit_workspace_runtime.cpp
+        src/pdf_document.cpp
+        src/pdf_text_search.cpp
+        src/pdf_async_runtime.cpp
+        src/image_scale.cpp
+        src/chroma_key.cpp
+        src/thread_pool.cpp
+        src/preview_proxy.cpp
+        src/edit_recipe.cpp
+        src/edit_session.cpp
+        src/diagnostics.cpp
+        src/thumbnail_registration.cpp
+        src/thumbnail_handler_state.cpp
+        src/browse_runtime.cpp
+        src/compare_family.cpp
+        src/compare_async_runtime.cpp
+        src/split_detector.cpp
+        src/split_session.cpp
+        src/oklch_preview.cpp
+        src/split_ui.inc
+        src/custom_compression.cpp
+        src/compression_runtime.cpp
+        src/custom_compression_ui.cpp
+        src/tooltip_catalog.cpp
+        src/png_structure.cpp
+        src/png_quantizer.cpp
+        src/png_perceptual.cpp
+        src/performance_metrics.cpp
+        src/temporary_group.cpp
+        src/ocr/tencent_ocr_auth.cpp
+        src/ocr/tencent_ocr_client.cpp
+        src/ocr/ocr_controller.cpp
+        src/ocr/ocr_overlay.cpp
+        resources/app.rc
+    )
+
+    target_compile_features(Qiewer PRIVATE cxx_std_17)
+    target_include_directories(Qiewer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(Qiewer PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+        QIEWER_SOURCE_FINGERPRINT="${QIEWER_SOURCE_FINGERPRINT}"
+        QIEWER_VERSION_DEFINE="${QIEWER_VERSION}"
+        QIEWER_VERSION_WIDE=L\"${QIEWER_VERSION}\"
+    )
+
+    if(FASTICC_JPEG_TARGET)
+        target_compile_definitions(Qiewer PRIVATE FASTICC_HAVE_LIBJPEG=1)
+        target_link_libraries(Qiewer PRIVATE ${FASTICC_JPEG_TARGET})
+    endif()
+
+    if(QIEWER_OPENCV_ENABLED)
+        target_compile_definitions(Qiewer PRIVATE FASTICC_HAVE_OPENCV=1)
+        target_include_directories(Qiewer PRIVATE ${OpenCV_INCLUDE_DIRS})
+        target_link_libraries(Qiewer PRIVATE ${OpenCV_LIBS})
+    endif()
+
+    target_link_libraries(Qiewer PRIVATE
+        Qiewer::PreviewBridge
+        QiewerPsdQuickEdit
+        QiewerAiElementEdit
+        d2d1
+        dwrite
+        windowscodecs
+        gdiplus
+        shlwapi
+        comdlg32
+        ole32
+        oleaut32
+        advapi32
+        shell32
+        gdi32
+        user32
+        winmm
+        comctl32
+        dbghelp
+        winhttp
+        bcrypt
+        crypt32
+        shcore
+        windowsapp
+        runtimeobject
+    )
+
+    if(MSVC)
+        target_link_libraries(Qiewer PRIVATE delayimp)
+        set_property(TARGET Qiewer PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(Qiewer PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/GL>
+        )
+        target_link_options(Qiewer PRIVATE
+            /MANIFEST:EMBED
+            "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest"
+            /DELAYLOAD:winhttp.dll
+            /DELAYLOAD:bcrypt.dll
+            /DELAYLOAD:crypt32.dll
+            $<$<BOOL:${QIEWER_OPENCV_ENABLED}>:/DELAYLOAD:opencv_world4130.dll>
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+        )
+    endif()
+
+    set_target_properties(Qiewer PROPERTIES
+        OUTPUT_NAME "Qiewer"
+        VERSION "${QIEWER_VERSION}")
+
+    # AI element editing loads PDFium dynamically. Normal Qiewer/PDF/PSD paths
+    # do not link it and remain functional when the runtime is absent.
+    set(QIEWER_PDFIUM_RUNTIME "${CMAKE_CURRENT_SOURCE_DIR}/_deps/pdfium/bin/pdfium.dll" CACHE FILEPATH
+        "Optional PDFium runtime used only by AI element editing")
+    if(EXISTS "${QIEWER_PDFIUM_RUNTIME}")
+        add_custom_command(TARGET Qiewer POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_PDFIUM_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/pdfium.dll"
+            COMMENT "Qiewer: staging PDFium runtime for AI element editing")
+        add_custom_target(QiewerStagePdfium
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_PDFIUM_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/pdfium.dll"
+            DEPENDS "${QIEWER_PDFIUM_RUNTIME}"
+            COMMENT "Qiewer: ensuring PDFium runtime is staged")
+    else()
+        message(STATUS "PDFium runtime not found; AI preview works, AI element editing is disabled until tools/setup_pdfium_runtime.ps1 is run")
+        add_custom_target(QiewerStagePdfium
+            COMMAND "${CMAKE_COMMAND}" -E echo
+                "PDFium runtime not installed; run tools/setup_pdfium_runtime.ps1 to enable AI element editing")
+    endif()
+
+    if(EXISTS "${QIEWER_ZSTD_RUNTIME}")
+        add_custom_command(TARGET Qiewer POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_ZSTD_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/libzstd.dll"
+            COMMENT "Qiewer: staging Zstandard runtime for Illustrator native vectors")
+        add_custom_target(QiewerStageZstd
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_ZSTD_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/libzstd.dll"
+            DEPENDS Qiewer "${QIEWER_ZSTD_RUNTIME}"
+            COMMENT "Qiewer: ensuring Zstandard runtime is staged")
+    else()
+        add_custom_target(QiewerStageZstd
+            COMMAND "${CMAKE_COMMAND}" -E echo
+                "Zstandard runtime not installed; run tools/bootstrap_deps.ps1 to enable Illustrator private-vector recovery")
+    endif()
+
+
+    if(QIEWER_OPENCV_ENABLED AND WIN32)
+        add_custom_command(TARGET Qiewer POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+            COMMENT "Qiewer: staging OpenCV runtime and skin-owner cascades")
+        add_custom_target(QiewerStageOpenCV
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_RUNTIME}" "$<TARGET_FILE_DIR:Qiewer>/opencv_world4130.dll"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:Qiewer>/haarcascades"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_frontalface_alt2.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_frontalface_alt2.xml"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_OPENCV_CASCADE_DIR}/haarcascade_eye.xml"
+                "$<TARGET_FILE_DIR:Qiewer>/haarcascades/haarcascade_eye.xml"
+            DEPENDS Qiewer "${QIEWER_OPENCV_RUNTIME}"
+            COMMENT "Qiewer: ensuring OpenCV runtime is staged")
+    endif()
+
+
+    if(QIEWER_LIBRAW_DLL)
+        add_custom_command(TARGET Qiewer POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_LIBRAW_DLL}" "$<TARGET_FILE_DIR:Qiewer>/libraw.dll"
+            COMMENT "Qiewer: staging bundled LibRaw runtime")
+        # Packaging may run when Qiewer.exe itself is already up to date. This
+        # explicit target always re-checks/stages the runtime so a deleted/stale
+        # build\libraw.dll cannot make an otherwise valid package silently omit RAW.
+        add_custom_target(QiewerStageLibRaw
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QIEWER_LIBRAW_DLL}" "$<TARGET_FILE_DIR:Qiewer>/libraw.dll"
+            DEPENDS Qiewer
+            COMMENT "Qiewer: ensuring bundled LibRaw runtime is staged")
+    endif()
+
+
+    # Isolated helper used by the thumbnail DLL to render native .ai preview handlers
+    # outside Explorer. Keep this target available because both packaging scripts and
+    # QiewerThumbnail.dll expect QiewerAiPreviewHost.exe next to the installed binaries.
+    add_executable(QiewerAiPreviewHost
+        tools/ai_preview_host.cpp
+    )
+    target_compile_features(QiewerAiPreviewHost PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerAiPreviewHost PRIVATE
+        UNICODE
+        _UNICODE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        _WIN32_WINNT=0x0A00
+    )
+    target_link_libraries(QiewerAiPreviewHost PRIVATE
+        advapi32
+        gdi32
+        ole32
+        shell32
+        shlwapi
+        user32
+    )
+    set_target_properties(QiewerAiPreviewHost PROPERTIES
+        OUTPUT_NAME "QiewerAiPreviewHost"
+        VERSION "${QIEWER_VERSION}")
+    if(MSVC)
+        set_property(TARGET QiewerAiPreviewHost PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerAiPreviewHost PRIVATE
+            /W4 /WX /permissive- /utf-8
+            $<$<CONFIG:Release>:/O2>
+            $<$<CONFIG:Release>:/GL>)
+        target_link_options(QiewerAiPreviewHost PRIVATE
+            $<$<CONFIG:Release>:/LTCG>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>)
+    endif()
+
+    add_executable(QiewerThumbnailRegistrationProbe
+        tools/thumbnail_registration_probe.cpp
+        src/thumbnail_registration.cpp
+        src/thumbnail_handler_state.cpp
+    )
+    target_compile_features(QiewerThumbnailRegistrationProbe PRIVATE cxx_std_17)
+    target_include_directories(QiewerThumbnailRegistrationProbe PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerThumbnailRegistrationProbe PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerThumbnailRegistrationProbe PRIVATE
+        advapi32 ole32 shell32 shlwapi windowscodecs)
+    if(MSVC)
+        set_property(TARGET QiewerThumbnailRegistrationProbe PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerThumbnailRegistrationProbe PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    # This executable exercises real Windows registration and shell refresh paths.
+    # Keep it buildable for an explicitly approved system-integration pass, but
+    # never expose it through CTest: automated tests must not touch the real
+    # registry or notify Explorer.
+
+    add_executable(QiewerThumbnailProviderProbe
+        tools/thumbnail_provider_probe.cpp
+        src/thumbnail_registration.cpp
+        src/thumbnail_handler_state.cpp
+    )
+    target_compile_features(QiewerThumbnailProviderProbe PRIVATE cxx_std_17)
+    target_include_directories(QiewerThumbnailProviderProbe PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerThumbnailProviderProbe PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerThumbnailProviderProbe PRIVATE
+        advapi32 gdi32 ole32 psapi shell32 shlwapi windowscodecs)
+    if(MSVC)
+        set_property(TARGET QiewerThumbnailProviderProbe PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerThumbnailProviderProbe PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    if(MSVC AND QIEWER_THUMBNAIL_ASAN)
+        foreach(QIEWER_ASAN_TARGET QiewerThumbnail QiewerThumbnailProviderProbe)
+            target_compile_options(${QIEWER_ASAN_TARGET} PRIVATE /fsanitize=address /Zi)
+            target_link_options(${QIEWER_ASAN_TARGET} PRIVATE /fsanitize=address /INCREMENTAL:NO /DEBUG)
+        endforeach()
+    endif()
+    if(MSVC AND QIEWER_THUMBNAIL_DEBUG_HEAP)
+        foreach(QIEWER_DEBUG_HEAP_TARGET QiewerThumbnail QiewerThumbnailProviderProbe)
+            set_property(TARGET ${QIEWER_DEBUG_HEAP_TARGET} PROPERTY
+                MSVC_RUNTIME_LIBRARY "MultiThreadedDebugDLL")
+        endforeach()
+        target_compile_definitions(QiewerThumbnailProviderProbe PRIVATE QIEWER_DEBUG_HEAP=1)
+    endif()
+    add_test(NAME QiewerThumbnailProviderProbe COMMAND QiewerThumbnailProviderProbe --isolated-stress)
+    set_tests_properties(QiewerThumbnailProviderProbe PROPERTIES
+        LABELS "isolated;thumbnail-provider"
+        ENVIRONMENT "QIEWER_ALLOW_SYSTEM_INTEGRATION=")
+    add_test(NAME QiewerModelRenderedThumbnail COMMAND QiewerThumbnailProviderProbe --model-thumbnails)
+    set_tests_properties(QiewerModelRenderedThumbnail PROPERTIES
+        LABELS "isolated;thumbnail-provider;model"
+        ENVIRONMENT "QIEWER_ALLOW_SYSTEM_INTEGRATION=")
+    add_test(NAME QiewerModelStreamThumbnail COMMAND QiewerThumbnailProviderProbe
+        --model-stream-thumbnail "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_assets/model_stream_fixture.fbx")
+    set_tests_properties(QiewerModelStreamThumbnail PROPERTIES
+        LABELS "isolated;thumbnail-provider;model;stream"
+        ENVIRONMENT "QIEWER_ALLOW_SYSTEM_INTEGRATION=")
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME QiewerExrBehaviorContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_exr_behavior_contract.py")
+    add_test(NAME QiewerV499ExrModelPbrValidationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_exr_model_pbr_validation_contract.py")
+    add_test(NAME QiewerV499RetiredThumbnailCompileContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_retired_thumbnail_compile_contract.py")
+    add_test(NAME QiewerV499PackageLockStagingContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_package_lock_staging_contract.py")
+    add_test(NAME QiewerStandaloneViewerNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_standalone_viewer_navigation_contract.py")
+    add_test(NAME QiewerPdfOcrSplitModalContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pdf_ocr_split_modal_contract.py")
+    add_test(NAME QiewerAllSupportedThumbnailTakeoverContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_all_supported_thumbnail_takeover_contract.py")
+    add_test(NAME QiewerInstallerSelectedDefaultAssociationsContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_installer_selected_default_associations_contract.py")
+    add_test(NAME QiewerPdfZoomSyncContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pdf_zoom_sync_contract.py")
+    add_test(NAME QiewerPbrFixtureContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pbr_fixture_contract.py")
+    add_test(NAME QiewerAdvancedPreviewSourceValidate
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/tools/validate_source.py")
+    add_test(NAME QiewerUiInteractionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ui_interaction_contract.py")
+    add_test(NAME QiewerUiStateCleanupRegressionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ui_state_cleanup_regression_contract.py")
+    add_test(NAME QiewerBrowseOcrUiContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_browse_ocr_ui_regressions.py")
+    add_test(NAME QiewerCompareReplaceSyncContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_replace_sync_contract.py")
+    add_test(NAME QiewerThumbnailToolbarModelIsolationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_toolbar_model_isolation_contract.py")
+    add_test(NAME QiewerThumbnailTakeoverPreviewContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_takeover_preview_contract.py")
+    add_test(NAME QiewerOpenExplorerThumbnailRefreshContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_open_explorer_thumbnail_refresh_contract.py")
+    add_test(NAME QiewerThumbnailClsidGenerationUpgradeContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_clsid_generation_upgrade_contract.py")
+    add_test(NAME QiewerThumbnailTypeOverlaySuppressionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_type_overlay_suppression_contract.py")
+    add_test(NAME QiewerThumbnailBadgeAspectRatioContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_badge_aspect_ratio_contract.py")
+    add_test(NAME QiewerCompareShellRegistrationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_shell_registration_contract.py")
+    add_test(NAME QiewerSplitModeContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_split_mode_contract.py")
+    add_test(NAME QiewerAsyncNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_navigation_contract.py")
+    add_test(NAME QiewerFixAllCacheAnimationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_fixall_cache_animation_contract.py")
+    add_test(NAME QiewerAnimatedSequenceContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_animated_sequence_contract.py")
+    add_test(NAME QiewerCompareVersionStripContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_version_strip_contract.py")
+    add_test(NAME QiewerFullRoundAuditContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_full_round_audit_contract.py")
+    add_test(NAME QiewerStateTimingRaceContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_state_timing_race_contract.py")
+    add_test(NAME QiewerV475AuditFixesContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v475_audit_fixes_contract.py")
+    add_test(NAME QiewerViewportHeavyWorkContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_viewport_heavy_work_contract.py")
+    add_test(NAME QiewerCacheThreadDeepAuditContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_cache_thread_deep_audit_contract.py")
+    add_test(NAME QiewerR7UiWorkflowContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r7_ui_workflow_contract.py")
+    add_test(NAME QiewerR71CompletionAuditContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r7_1_completion_audit_contract.py")
+    add_test(NAME QiewerCmykThumbnailInstallerContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_cmyk_thumbnail_fix_contract.py")
+    add_test(NAME QiewerV484YcckThumbnailDispatchContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v484_ycck_thumbnail_dispatch_contract.py")
+    add_test(NAME QiewerV494CmykTiffInternalThumbnailContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v494_cmyk_tiff_internal_thumbnail_contract.py")
+    add_test(NAME QiewerV485ToolbarBuildPackageContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v485_toolbar_build_package_contract.py")
+    add_test(NAME QiewerV488RestoreRectToolbarResizeSuppressionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v488_restore_rect_toolbar_resize_suppression_contract.py")
+    add_test(NAME QiewerV489RestoreToolbarInstallerContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v489_restore_toolbar_installer_contract.py")
+    add_test(NAME QiewerCompareFamilyNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_family_navigation_contract.py")
+    add_test(NAME QiewerCompareGestureEmptyPickerContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_gesture_empty_picker_contract.py")
+    add_test(NAME QiewerCompressionCompareInspectionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compression_compare_inspection_contract.py")
+    add_test(NAME QiewerEditWorkspaceContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_edit_workspace_contract.py")
+    add_test(NAME QiewerPsdUnifiedEditWorkspaceContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_psd_unified_edit_workspace_contract.py")
+    add_test(NAME QiewerV45122AiEditRenderTransformContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45122_ai_edit_render_transform_contract.py")
+    add_test(NAME QiewerAiP0ViewportExportFlickerContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ai_p0_viewport_export_flicker_contract.py")
+    add_test(NAME QiewerEditorShellSharedContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_editor_shell_shared_contract.py")
+    add_test(NAME QiewerV45125ThumbCompareShellFastEditContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45125_thumb_compare_shell_fast_edit_contract.py")
+    add_test(NAME QiewerV45126AuditFixContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45126_audit_fix_contract.py")
+    add_test(NAME QiewerTimerIdUniquenessContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_timer_id_uniqueness_contract.py")
+    add_test(NAME QiewerCommonAsyncAuthorityContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_common_async_authority_contract.py")
+    add_test(NAME QiewerAsyncLifecycleContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_lifecycle_contract.py")
+    add_test(NAME QiewerArchitectureOwnershipContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_architecture_ownership_contract.py")
+    add_test(NAME QiewerP0StaticContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_p0_static_contract.py")
+    add_test(NAME QiewerAiElementEditStaticP0Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/AiElementEdit/tests/test_static_contract.py")
+    add_test(NAME QiewerAiVectorBadgeRefreshContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ai_vector_badge_refresh_contract.py")
+    add_test(NAME QiewerPsdQuickEditStaticP0Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/PsdQuickEdit/tests/test_static_contract.py")
+    add_test(NAME QiewerOpenCvRestoreV13Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_opencv_restore_v13_contract.py")
+endif()
+
+add_executable(QiewerCoreTests
+    tools/tests/test_core.cpp
+    src/sequence_runtime.cpp
+    src/animation_runtime.cpp
+    src/apng_runtime.cpp
+    ${QIEWER_AUTO_OPTIMIZE_SOURCE}
+    ${QIEWER_RESTORE_ENGINE_SOURCE}
+    src/save_policy.cpp
+    src/image_scale.cpp
+    src/chroma_key.cpp
+    src/thread_pool.cpp
+    src/preview_proxy.cpp
+    src/edit_recipe.cpp
+    src/edit_session.cpp
+    src/browse_runtime.cpp
+    src/compare_family.cpp
+    src/split_detector.cpp
+    src/split_session.cpp
+    src/oklch_preview.cpp
+    src/custom_compression.cpp
+    src/jpeg_fast_decoder.cpp
+    src/png_structure.cpp
+    src/png_quantizer.cpp
+    src/png_perceptual.cpp
+    src/performance_metrics.cpp
+    src/thumbnail_handler_state.cpp
+)
+target_compile_features(QiewerCoreTests PRIVATE cxx_std_17)
+target_include_directories(QiewerCoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(QIEWER_OPENCV_ENABLED)
+    target_compile_definitions(QiewerCoreTests PRIVATE FASTICC_HAVE_OPENCV=1)
+    target_include_directories(QiewerCoreTests PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(QiewerCoreTests PRIVATE ${OpenCV_LIBS})
+endif()
+target_compile_definitions(QiewerCoreTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(FASTICC_JPEG_TARGET)
+    target_compile_definitions(QiewerCoreTests PRIVATE FASTICC_HAVE_LIBJPEG=1)
+    target_link_libraries(QiewerCoreTests PRIVATE ${FASTICC_JPEG_TARGET})
+endif()
+if(MSVC)
+    set_property(TARGET QiewerCoreTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerCoreTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerCoreTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerCoreTests COMMAND QiewerCoreTests)
+
+add_executable(QiewerPathUtilsTests
+    tools/tests/test_path_utils.cpp
+    src/path_utils.cpp
+    src/image_format_policy.cpp
+)
+target_compile_features(QiewerPathUtilsTests PRIVATE cxx_std_17)
+target_include_directories(QiewerPathUtilsTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerPathUtilsTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerPathUtilsTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPathUtilsTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerPathUtilsTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerPathUtilsTests COMMAND QiewerPathUtilsTests)
+
+add_executable(QiewerSettingsPersistenceTests
+    tools/tests/test_settings_persistence.cpp
+    src/settings_persistence.cpp
+    src/atomic_file_writer.cpp
+)
+target_compile_features(QiewerSettingsPersistenceTests PRIVATE cxx_std_17)
+target_include_directories(QiewerSettingsPersistenceTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerSettingsPersistenceTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(QiewerSettingsPersistenceTests PRIVATE crypt32 shell32 ole32)
+if(MSVC)
+    set_property(TARGET QiewerSettingsPersistenceTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerSettingsPersistenceTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerSettingsPersistenceTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerSettingsPersistenceTests COMMAND QiewerSettingsPersistenceTests)
+
+add_executable(QiewerFileAssociationTests
+    tools/tests/test_file_associations.cpp
+    src/file_associations.cpp
+)
+target_compile_features(QiewerFileAssociationTests PRIVATE cxx_std_17)
+target_include_directories(QiewerFileAssociationTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerFileAssociationTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerFileAssociationTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerFileAssociationTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerFileAssociationTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerFileAssociationTests COMMAND QiewerFileAssociationTests)
+
+add_executable(QiewerImageDecodeTests
+    tools/tests/test_image_decode.cpp
+    src/image_decode.cpp
+    src/wic_image_decode.cpp
+    src/performance_metrics.cpp
+)
+target_compile_features(QiewerImageDecodeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerImageDecodeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerImageDecodeTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(QiewerImageDecodeTests PRIVATE windowscodecs ole32)
+if(MSVC)
+    set_property(TARGET QiewerImageDecodeTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerImageDecodeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerImageDecodeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerImageDecodeTests COMMAND QiewerImageDecodeTests)
+
+add_executable(QiewerIccColorTests
+    tools/tests/test_icc_color.cpp
+    src/icc_color.cpp
+)
+target_compile_features(QiewerIccColorTests PRIVATE cxx_std_17)
+target_include_directories(QiewerIccColorTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerIccColorTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerIccColorTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerIccColorTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerIccColorTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerIccColorTests COMMAND QiewerIccColorTests)
+
+add_executable(QiewerAnimatedImageDecodeTests
+    tools/tests/test_animated_image_decode.cpp
+    src/animated_image_decode.cpp
+    src/animation_runtime.cpp
+)
+target_compile_features(QiewerAnimatedImageDecodeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerAnimatedImageDecodeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerAnimatedImageDecodeTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerAnimatedImageDecodeTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerAnimatedImageDecodeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerAnimatedImageDecodeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerAnimatedImageDecodeTests COMMAND QiewerAnimatedImageDecodeTests)
+
+add_executable(QiewerEmbeddedPreviewDecodeTests
+    tools/tests/test_embedded_preview_decode.cpp
+    src/embedded_preview_decode.cpp
+)
+target_compile_features(QiewerEmbeddedPreviewDecodeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerEmbeddedPreviewDecodeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerEmbeddedPreviewDecodeTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerEmbeddedPreviewDecodeTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerEmbeddedPreviewDecodeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerEmbeddedPreviewDecodeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerEmbeddedPreviewDecodeTests COMMAND QiewerEmbeddedPreviewDecodeTests)
+
+add_executable(QiewerUiAsyncGateTests
+    tools/tests/test_ui_async_gate.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerUiAsyncGateTests PRIVATE cxx_std_17)
+target_include_directories(QiewerUiAsyncGateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerUiAsyncGateTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerUiAsyncGateTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerUiAsyncGateTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerUiAsyncGateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerUiAsyncGateTests COMMAND QiewerUiAsyncGateTests)
+
+add_executable(QiewerViewerPipelineRuntimeTests
+    tools/tests/test_viewer_pipeline_runtime.cpp
+    src/viewer_pipeline_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerViewerPipelineRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerViewerPipelineRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerViewerPipelineRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerViewerPipelineRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerViewerPipelineRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerViewerPipelineRuntimeTests COMMAND QiewerViewerPipelineRuntimeTests)
+
+add_executable(QiewerImageLoadRuntimeTests
+    tools/tests/test_image_load_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerImageLoadRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerImageLoadRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerImageLoadRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerImageLoadRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerImageLoadRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerImageLoadRuntimeTests COMMAND QiewerImageLoadRuntimeTests)
+
+add_executable(QiewerImageCacheRuntimeTests
+    tools/tests/test_image_cache_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerImageCacheRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerImageCacheRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerImageCacheRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerImageCacheRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerImageCacheRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerImageCacheRuntimeTests COMMAND QiewerImageCacheRuntimeTests)
+
+add_executable(QiewerFolderBrowseRuntimeTests
+    tools/tests/test_folder_browse_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerFolderBrowseRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerFolderBrowseRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerFolderBrowseRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerFolderBrowseRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerFolderBrowseRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerFolderBrowseRuntimeTests COMMAND QiewerFolderBrowseRuntimeTests)
+
+add_executable(QiewerTemporaryGroupRuntimeTests
+    tools/tests/test_temporary_group_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerTemporaryGroupRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerTemporaryGroupRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerTemporaryGroupRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerTemporaryGroupRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerTemporaryGroupRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerTemporaryGroupRuntimeTests COMMAND QiewerTemporaryGroupRuntimeTests)
+
+if(WIN32)
+    add_executable(QiewerRecipeSaveRuntimeTests
+        tools/tests/test_recipe_save_runtime.cpp
+    )
+    target_compile_features(QiewerRecipeSaveRuntimeTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerRecipeSaveRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(MSVC)
+        set_property(TARGET QiewerRecipeSaveRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerRecipeSaveRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerRecipeSaveRuntimeTests COMMAND QiewerRecipeSaveRuntimeTests)
+endif()
+
+add_executable(QiewerCompareAsyncRuntimeTests
+    tools/tests/test_compare_async_runtime.cpp
+    src/compare_async_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerCompareAsyncRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerCompareAsyncRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerCompareAsyncRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerCompareAsyncRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerCompareAsyncRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerCompareAsyncRuntimeTests COMMAND QiewerCompareAsyncRuntimeTests)
+
+add_executable(QiewerPdfAsyncRuntimeTests
+    tools/tests/test_pdf_async_runtime.cpp
+    src/pdf_async_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerPdfAsyncRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerPdfAsyncRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerPdfAsyncRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPdfAsyncRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerPdfAsyncRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerPdfAsyncRuntimeTests COMMAND QiewerPdfAsyncRuntimeTests)
+
+add_executable(QiewerSequenceRuntimeStateTests
+    tools/tests/test_sequence_runtime_state.cpp
+    src/sequence_runtime.cpp
+)
+target_compile_features(QiewerSequenceRuntimeStateTests PRIVATE cxx_std_17)
+target_include_directories(QiewerSequenceRuntimeStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerSequenceRuntimeStateTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerSequenceRuntimeStateTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerSequenceRuntimeStateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerSequenceRuntimeStateTests COMMAND QiewerSequenceRuntimeStateTests)
+
+add_executable(QiewerEditWorkspaceRuntimeTests
+    tools/tests/test_edit_workspace_runtime.cpp
+    src/edit_workspace_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerEditWorkspaceRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerEditWorkspaceRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerEditWorkspaceRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerEditWorkspaceRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerEditWorkspaceRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerEditWorkspaceRuntimeTests COMMAND QiewerEditWorkspaceRuntimeTests)
+
+add_executable(QiewerAsyncLifecycleTests
+    tools/tests/test_async_lifecycle.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerAsyncLifecycleTests PRIVATE cxx_std_17)
+target_include_directories(QiewerAsyncLifecycleTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerAsyncLifecycleTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerAsyncLifecycleTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerAsyncLifecycleTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerAsyncLifecycleTests COMMAND QiewerAsyncLifecycleTests)
+
+add_executable(QiewerBrowseNavigationStateTests
+    tools/tests/test_browse_navigation_state.cpp
+    src/browse_runtime.cpp
+)
+target_compile_features(QiewerBrowseNavigationStateTests PRIVATE cxx_std_17)
+target_include_directories(QiewerBrowseNavigationStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerBrowseNavigationStateTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerBrowseNavigationStateTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerBrowseNavigationStateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerBrowseNavigationStateTests COMMAND QiewerBrowseNavigationStateTests)
+
+add_executable(QiewerContextPopupLayoutTests
+    tools/tests/test_context_popup_layout.cpp
+    src/context_popup_layout.cpp
+)
+target_compile_features(QiewerContextPopupLayoutTests PRIVATE cxx_std_17)
+target_include_directories(QiewerContextPopupLayoutTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerContextPopupLayoutTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerContextPopupLayoutTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerContextPopupLayoutTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerContextPopupLayoutTests COMMAND QiewerContextPopupLayoutTests)
+
+add_executable(QiewerToolbarLayoutTests
+    tools/tests/test_toolbar_layout.cpp
+    src/toolbar_layout.cpp
+)
+target_compile_features(QiewerToolbarLayoutTests PRIVATE cxx_std_17)
+target_include_directories(QiewerToolbarLayoutTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerToolbarLayoutTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerToolbarLayoutTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerToolbarLayoutTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerToolbarLayoutTests COMMAND QiewerToolbarLayoutTests)
+
+add_executable(QiewerViewportGeometryTests
+    tools/tests/test_viewport_geometry.cpp
+    src/viewport_geometry.cpp
+)
+target_compile_features(QiewerViewportGeometryTests PRIVATE cxx_std_17)
+target_include_directories(QiewerViewportGeometryTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerViewportGeometryTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerViewportGeometryTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerViewportGeometryTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerViewportGeometryTests COMMAND QiewerViewportGeometryTests)
+
+add_executable(QiewerViewportInteractionRouteTests
+    tools/tests/test_viewport_interaction_route.cpp
+    src/viewport_interaction_route.cpp
+)
+target_compile_features(QiewerViewportInteractionRouteTests PRIVATE cxx_std_17)
+target_include_directories(QiewerViewportInteractionRouteTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerViewportInteractionRouteTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerViewportInteractionRouteTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerViewportInteractionRouteTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerViewportInteractionRouteTests COMMAND QiewerViewportInteractionRouteTests)
+
+add_executable(QiewerSplitGeometryTests
+    tools/tests/test_split_geometry.cpp
+    src/split_geometry.cpp
+)
+target_compile_features(QiewerSplitGeometryTests PRIVATE cxx_std_17)
+target_include_directories(QiewerSplitGeometryTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerSplitGeometryTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerSplitGeometryTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerSplitGeometryTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerSplitGeometryTests COMMAND QiewerSplitGeometryTests)
+
+add_executable(QiewerSplitDetectorTests
+    tools/tests/test_split_detector.cpp
+    src/split_detector.cpp
+    src/split_session.cpp
+    src/split_geometry.cpp
+)
+target_compile_features(QiewerSplitDetectorTests PRIVATE cxx_std_17)
+target_include_directories(QiewerSplitDetectorTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(QIEWER_OPENCV_ENABLED)
+    target_compile_definitions(QiewerSplitDetectorTests PRIVATE FASTICC_HAVE_OPENCV=1)
+    target_include_directories(QiewerSplitDetectorTests PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(QiewerSplitDetectorTests PRIVATE ${OpenCV_LIBS})
+endif()
+if(MSVC)
+    set_property(TARGET QiewerSplitDetectorTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerSplitDetectorTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerSplitDetectorTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerSplitDetectorTests COMMAND QiewerSplitDetectorTests)
+
+add_executable(QiewerEditHistoryTests
+    tools/tests/test_edit_history.cpp
+    src/edit_session.cpp
+    ${QIEWER_AUTO_OPTIMIZE_SOURCE}
+    ${QIEWER_RESTORE_ENGINE_SOURCE}
+    src/edit_recipe.cpp
+    src/thread_pool.cpp
+    src/image_scale.cpp
+    src/chroma_key.cpp
+    src/preview_proxy.cpp
+    src/performance_metrics.cpp
+)
+target_compile_features(QiewerEditHistoryTests PRIVATE cxx_std_17)
+target_include_directories(QiewerEditHistoryTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(QIEWER_OPENCV_ENABLED)
+    target_compile_definitions(QiewerEditHistoryTests PRIVATE FASTICC_HAVE_OPENCV=1)
+    target_include_directories(QiewerEditHistoryTests PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(QiewerEditHistoryTests PRIVATE ${OpenCV_LIBS})
+endif()
+if(MSVC)
+    set_property(TARGET QiewerEditHistoryTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerEditHistoryTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerEditHistoryTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerEditHistoryTests COMMAND QiewerEditHistoryTests)
+
+if(WIN32)
+    add_executable(QiewerOcrTests
+        tools/tests/test_ocr.cpp
+        src/ocr/tencent_ocr_auth.cpp
+        src/ocr/tencent_ocr_client.cpp
+        src/ocr/ocr_controller.cpp
+    )
+    target_compile_features(QiewerOcrTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerOcrTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerOcrTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerOcrTests PRIVATE winhttp bcrypt)
+    if(MSVC)
+        set_property(TARGET QiewerOcrTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerOcrTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerOcrTests COMMAND QiewerOcrTests)
+endif()
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerImageLoadOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py)
+    add_test(NAME QiewerImageCacheOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_cache_ownership_contract.py)
+endif()
+
+add_executable(QiewerCompareSessionRuntimeTests
+    tools/tests/test_compare_session_runtime.cpp
+    src/compare_async_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerCompareSessionRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerCompareSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerCompareSessionRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerCompareSessionRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerCompareSessionRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerCompareSessionRuntimeTests COMMAND QiewerCompareSessionRuntimeTests)
+
+add_executable(QiewerPdfSessionRuntimeTests
+    tools/tests/test_pdf_session_runtime.cpp
+    src/pdf_async_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerPdfSessionRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerPdfSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerPdfSessionRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPdfSessionRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerPdfSessionRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerPdfSessionRuntimeTests COMMAND QiewerPdfSessionRuntimeTests)
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerComparePdfSessionOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_pdf_session_ownership_contract.py)
+endif()
+
+add_executable(QiewerSequenceSessionRuntimeTests
+    tools/tests/test_sequence_session_runtime.cpp
+    src/sequence_runtime.cpp
+)
+target_compile_features(QiewerSequenceSessionRuntimeTests PRIVATE cxx_std_17)
+target_include_directories(QiewerSequenceSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerSequenceSessionRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerSequenceSessionRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerSequenceSessionRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerSequenceSessionRuntimeTests COMMAND QiewerSequenceSessionRuntimeTests)
+
+add_executable(QiewerEditWorkspaceSessionStateTests
+    tools/tests/test_edit_workspace_session_state.cpp
+    src/edit_workspace_runtime.cpp
+    src/ui_async_gate.cpp
+)
+target_compile_features(QiewerEditWorkspaceSessionStateTests PRIVATE cxx_std_17)
+target_include_directories(QiewerEditWorkspaceSessionStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerEditWorkspaceSessionStateTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerEditWorkspaceSessionStateTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerEditWorkspaceSessionStateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerEditWorkspaceSessionStateTests COMMAND QiewerEditWorkspaceSessionStateTests)
+
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerSequenceEditSessionOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)
+    add_test(NAME QiewerModularizationV2Phase5OwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v2_phase5_ownership_contract.py)
+    add_test(NAME QiewerModularizationV3Phase6BehaviorApiContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase6_behavior_api_contract.py)
+    add_test(NAME QiewerModularizationV3Phase7PrefetchSchedulerContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py)
+    add_test(NAME QiewerModularizationV3Phase8GpuCacheBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase8_gpu_cache_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase9CpuCacheBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase9_cpu_cache_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase10SequenceBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase10_sequence_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase11EditBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase11_edit_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase12PdfBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase12_pdf_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase13CompareBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase13_compare_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase14SequenceSessionOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase14_sequence_session_ownership_contract.py)
+    add_test(NAME QiewerModularizationV3Phase15CompareAuxOwnershipContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase15_compare_aux_ownership_contract.py)
+    add_test(NAME QiewerModularizationV3Phase16FolderBrowseBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase16_folder_browse_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase17TemporaryGroupBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase17_temporary_group_behavior_contract.py)
+    add_test(NAME QiewerModularizationV3Phase18RecipeSaveBehaviorContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase18_recipe_save_behavior_contract.py)
+endif()

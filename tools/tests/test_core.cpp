@@ -1,0 +1,2296 @@
+#include "chroma_key.h"
+#include "../../src/animation_runtime.h"
+#include "../../src/apng_runtime.h"
+#include "../../src/browse_runtime.h"
+#include "../../src/compare_family.h"
+#include "../../src/auto_optimize.h"
+#include "../../src/save_policy.h"
+#include "../../src/image_scale.h"
+#include "../../src/jpeg_fast_decoder.h"
+#include "../../src/preview_proxy.h"
+#include "../../src/edit_recipe.h"
+#include "../../src/edit_session.h"
+#include "../../src/thread_pool.h"
+#include "../../src/sequence_runtime.h"
+#include "../../src/split_detector.h"
+#include "../../src/split_session.h"
+#include "../../src/oklch_preview.h"
+#include "../../src/custom_compression.h"
+#include "../../src/png_structure.h"
+#include "../../src/png_quantizer.h"
+#include "../../src/png_perceptual.h"
+#include "../../src/thumbnail_handler_state.h"
+
+#include <array>
+#include <atomic>
+#include <future>
+#include <algorithm>
+#include <cstdlib>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <random>
+#include <set>
+#include <vector>
+
+#if defined(FASTICC_HAVE_LIBJPEG)
+extern "C" {
+#include <jpeglib.h>
+}
+#endif
+
+namespace {
+
+[[noreturn]] void FailCheck(const char* expression, const char* file, int line) {
+    std::cerr << "CHECK failed: " << expression << " at " << file << ':' << line << '\n';
+    std::exit(EXIT_FAILURE);
+}
+
+void Check(bool condition, const char* expression, const char* file, int line) {
+    if (!condition) {
+        FailCheck(expression, file, line);
+    }
+}
+
+#define CHECK(expression) Check(static_cast<bool>(expression), #expression, __FILE__, __LINE__)
+
+class FakeThumbnailHandlerBackend final : public fasticc::ThumbnailHandlerRegistryBackend {
+public:
+    bool currentPresent = false;
+    std::wstring current;
+    bool machinePresent = false;
+    std::wstring machine;
+    bool backupPresent = false;
+    bool backupHadPrevious = false;
+    std::wstring backupPrevious;
+    bool failReadCurrent = false;
+    bool failReadEffective = false;
+    bool failWriteCurrent = false;
+    bool failDeleteCurrent = false;
+    bool failReadBackup = false;
+    bool failWriteBackup = false;
+    bool failDeleteBackup = false;
+    int writeCurrentCount = 0;
+    int writeBackupCount = 0;
+
+    fasticc::ThumbnailRegistryReadResult ReadCurrentHandler(
+        const std::wstring&, std::wstring& value) override {
+        if (failReadCurrent) return fasticc::ThumbnailRegistryReadResult::Error;
+        if (!currentPresent) {
+            value.clear();
+            return fasticc::ThumbnailRegistryReadResult::Missing;
+        }
+        value = current;
+        return fasticc::ThumbnailRegistryReadResult::Present;
+    }
+
+    fasticc::ThumbnailRegistryReadResult ReadEffectiveHandler(
+        const std::wstring&, std::wstring& value) override {
+        if (failReadEffective) return fasticc::ThumbnailRegistryReadResult::Error;
+        if (currentPresent) {
+            value = current;
+            return fasticc::ThumbnailRegistryReadResult::Present;
+        }
+        if (machinePresent) {
+            value = machine;
+            return fasticc::ThumbnailRegistryReadResult::Present;
+        }
+        value.clear();
+        return fasticc::ThumbnailRegistryReadResult::Missing;
+    }
+
+    bool WriteCurrentHandler(const std::wstring&, const std::wstring& value) override {
+        if (failWriteCurrent) return false;
+        ++writeCurrentCount;
+        currentPresent = true;
+        current = value;
+        return true;
+    }
+
+    bool DeleteCurrentHandler(const std::wstring&) override {
+        if (failDeleteCurrent) return false;
+        currentPresent = false;
+        current.clear();
+        return true;
+    }
+
+    fasticc::ThumbnailRegistryReadResult ReadBackup(
+        const std::wstring&, bool& hadPrevious, std::wstring& previousHandler) override {
+        if (failReadBackup) return fasticc::ThumbnailRegistryReadResult::Error;
+        if (!backupPresent) {
+            hadPrevious = false;
+            previousHandler.clear();
+            return fasticc::ThumbnailRegistryReadResult::Missing;
+        }
+        hadPrevious = backupHadPrevious;
+        previousHandler = backupPrevious;
+        return fasticc::ThumbnailRegistryReadResult::Present;
+    }
+
+    bool WriteBackup(const std::wstring&, bool hadPrevious,
+        const std::wstring& previousHandler) override {
+        if (failWriteBackup) return false;
+        ++writeBackupCount;
+        backupPresent = true;
+        backupHadPrevious = hadPrevious;
+        backupPrevious = previousHandler;
+        return true;
+    }
+
+    bool DeleteBackup(const std::wstring&) override {
+        if (failDeleteBackup) return false;
+        backupPresent = false;
+        backupHadPrevious = false;
+        backupPrevious.clear();
+        return true;
+    }
+};
+
+void TestThumbnailHandlerState() {
+    constexpr wchar_t kQiewer[] = L"{ACC2EEBE-219F-4BD4-871C-B2F57AEB2B61}";
+    constexpr wchar_t kAdobe[] = L"{11111111-2222-3333-4444-555555555555}";
+    constexpr wchar_t kSageThumbs[] = L"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+    const std::wstring extension = L".psd";
+
+    FakeThumbnailHandlerBackend missing;
+    CHECK(fasticc::EnableThumbnailHandler(missing, extension, kQiewer));
+    CHECK(missing.currentPresent && missing.current == kQiewer);
+    CHECK(missing.backupPresent && !missing.backupHadPrevious);
+    CHECK(fasticc::RestoreThumbnailHandler(missing, extension, kQiewer));
+    CHECK(!missing.currentPresent && !missing.backupPresent);
+
+    FakeThumbnailHandlerBackend adobe;
+    adobe.currentPresent = true;
+    adobe.current = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(adobe, extension, kQiewer));
+    CHECK(adobe.current == kQiewer && adobe.backupHadPrevious &&
+        adobe.backupPrevious == kAdobe);
+    CHECK(fasticc::RestoreThumbnailHandler(adobe, extension, kQiewer));
+    CHECK(adobe.currentPresent && adobe.current == kAdobe && !adobe.backupPresent);
+
+    FakeThumbnailHandlerBackend takeover;
+    takeover.currentPresent = true;
+    takeover.current = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(takeover, extension, kQiewer));
+    takeover.current = kSageThumbs;
+    CHECK(fasticc::RestoreThumbnailHandler(takeover, extension, kQiewer));
+    CHECK(takeover.currentPresent && takeover.current == kSageThumbs);
+    CHECK(takeover.backupPresent && takeover.backupPrevious == kAdobe);
+
+    FakeThumbnailHandlerBackend repeated;
+    repeated.currentPresent = true;
+    repeated.current = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(repeated, extension, kQiewer));
+    CHECK(fasticc::EnableThumbnailHandler(repeated, extension, kQiewer));
+    CHECK(repeated.backupPresent && repeated.backupPrevious == kAdobe);
+
+    FakeThumbnailHandlerBackend restoreFailure;
+    restoreFailure.currentPresent = true;
+    restoreFailure.current = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(restoreFailure, extension, kQiewer));
+    restoreFailure.failWriteCurrent = true;
+    CHECK(!fasticc::RestoreThumbnailHandler(restoreFailure, extension, kQiewer));
+    CHECK(restoreFailure.backupPresent && restoreFailure.backupPrevious == kAdobe);
+
+    FakeThumbnailHandlerBackend writeFailure;
+    writeFailure.currentPresent = true;
+    writeFailure.current = kAdobe;
+    writeFailure.failWriteCurrent = true;
+    CHECK(!fasticc::EnableThumbnailHandler(writeFailure, extension, kQiewer));
+    CHECK(writeFailure.current == kAdobe && !writeFailure.backupPresent);
+
+    // HKCR may inherit the real handler from HKLM even when HKCU has no value.
+    // PSD/PSB retain their existing replacement policy, but disabling must reveal
+    // the inherited handler instead of copying or deleting it.
+    FakeThumbnailHandlerBackend inheritedPsd;
+    inheritedPsd.machinePresent = true;
+    inheritedPsd.machine = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(inheritedPsd, extension, kQiewer));
+    CHECK(inheritedPsd.currentPresent && inheritedPsd.current == kQiewer);
+    CHECK(inheritedPsd.backupPresent && !inheritedPsd.backupHadPrevious);
+    CHECK(fasticc::RestoreThumbnailHandler(inheritedPsd, extension, kQiewer));
+    std::wstring effective;
+    CHECK(inheritedPsd.ReadEffectiveHandler(extension, effective) ==
+        fasticc::ThumbnailRegistryReadResult::Present);
+    CHECK(effective == kAdobe && !inheritedPsd.currentPresent && !inheritedPsd.backupPresent);
+
+    // AI is non-invasive: an effective native/third-party CLSID from HKLM/HKCR
+    // wins, no HKCU override or backup is created, and close/uninstall are no-ops.
+    FakeThumbnailHandlerBackend nativeAi;
+    nativeAi.machinePresent = true;
+    nativeAi.machine = kAdobe;
+    CHECK(fasticc::EnableThumbnailHandler(nativeAi, L".ai", kQiewer, true));
+    CHECK(!nativeAi.currentPresent && !nativeAi.backupPresent);
+    CHECK(nativeAi.writeCurrentCount == 0 && nativeAi.writeBackupCount == 0);
+    CHECK(fasticc::RestoreThumbnailHandler(nativeAi, L".ai", kQiewer));
+    CHECK(fasticc::RestoreThumbnailHandler(nativeAi, L".ai", kQiewer));
+    CHECK(nativeAi.ReadEffectiveHandler(L".ai", effective) ==
+        fasticc::ThumbnailRegistryReadResult::Present);
+    CHECK(effective == kAdobe);
+
+    FakeThumbnailHandlerBackend invalidAi;
+    invalidAi.machinePresent = true;
+    invalidAi.machine = L"not-a-clsid";
+    CHECK(fasticc::EnableThumbnailHandler(invalidAi, L".ai", kQiewer, true));
+    CHECK(invalidAi.currentPresent && invalidAi.current == kQiewer);
+}
+
+fasticc::DecodedImage MakeGradientImage(std::uint32_t width, std::uint32_t height) {
+    fasticc::DecodedImage image;
+    image.width = width;
+    image.height = height;
+    image.srgbPixels.resize(static_cast<std::size_t>(width) * height * 4u);
+    for (std::size_t y = 0; y < height; ++y) {
+        for (std::size_t x = 0; x < width; ++x) {
+            const std::size_t offset = (y * width + x) * 4u;
+            const float t = static_cast<float>(x + y) /
+                static_cast<float>(std::max<std::size_t>(1u, width + height - 2u));
+            image.srgbPixels[offset + 0] = static_cast<BYTE>(20 + std::lround(150.0f * t));
+            image.srgbPixels[offset + 1] = static_cast<BYTE>(28 + std::lround(160.0f * t));
+            image.srgbPixels[offset + 2] = static_cast<BYTE>(38 + std::lround(170.0f * t));
+            image.srgbPixels[offset + 3] = 255;
+        }
+    }
+    image.displayPixels = image.srgbPixels;
+    return image;
+}
+
+
+fasticc::DecodedImage MakeGrayDistribution(
+    const std::vector<std::pair<float, std::size_t>>& groups,
+    std::uint32_t seed) {
+    std::mt19937 generator(seed);
+    std::vector<BYTE> values;
+    for (const auto& group : groups) {
+        const float center = group.first;
+        const float sigma = center < 15.0f || center > 85.0f ? 4.0f : 8.0f;
+        std::normal_distribution<float> distribution(center, sigma);
+        for (std::size_t index = 0; index < group.second; ++index) {
+            const float l = std::clamp(distribution(generator), 0.0f, 100.0f);
+            values.push_back(static_cast<BYTE>(std::lround(l * 2.55f)));
+        }
+    }
+    const std::uint32_t width = 320u;
+    const std::uint32_t height = static_cast<std::uint32_t>((values.size() + width - 1u) / width);
+    fasticc::DecodedImage image;
+    image.width = width;
+    image.height = height;
+    image.srgbPixels.assign(static_cast<std::size_t>(width) * height * 4u, 0u);
+    for (std::size_t index = 0; index < static_cast<std::size_t>(width) * height; ++index) {
+        const BYTE value = values[std::min(index, values.size() - 1u)];
+        const std::size_t offset = index * 4u;
+        image.srgbPixels[offset + 0] = value;
+        image.srgbPixels[offset + 1] = value;
+        image.srgbPixels[offset + 2] = value;
+        image.srgbPixels[offset + 3] = 255u;
+    }
+    image.displayPixels = image.srgbPixels;
+    return image;
+}
+
+
+void TestBrowseRuntime() {
+    using fasticc::AdvanceBrowseNavigation;
+    using fasticc::BrowseNavigationState;
+    using fasticc::BuildDirectionalPrefetchOffsets;
+    using fasticc::WrapBrowseIndex;
+
+    BrowseNavigationState state{};
+    state = AdvanceBrowseNavigation(state, 1, 1000u, 180u);
+    CHECK(state.burstCount == 1 && !state.fast && state.lastDirection == 1);
+    state = AdvanceBrowseNavigation(state, 1, 1100u, 180u);
+    CHECK(state.burstCount == 2 && state.fast);
+    state = AdvanceBrowseNavigation(state, -1, 1150u, 180u);
+    CHECK(state.burstCount == 1 && !state.fast && state.lastDirection == -1);
+    state = AdvanceBrowseNavigation(state, -1, 1400u, 180u);
+    CHECK(state.burstCount == 1 && !state.fast);
+
+    BrowseNavigationState humanBurst{};
+    humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2000u, 300u);
+    humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2250u, 300u);
+    CHECK(humanBurst.burstCount == 2 && humanBurst.fast);
+
+    CHECK(BuildDirectionalPrefetchOffsets(1, false, 4u, 1u, 2u) ==
+        std::vector<int>({1, 2, 3, 4, -1}));
+    CHECK(BuildDirectionalPrefetchOffsets(-1, false, 4u, 1u, 2u) ==
+        std::vector<int>({-1, -2, -3, -4, 1}));
+    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u) ==
+        std::vector<int>({1, 2, -1}));
+    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u, 0u) ==
+        std::vector<int>({1, 2}));
+
+    CHECK(WrapBrowseIndex(0u, 5u, -1) == 4u);
+    CHECK(WrapBrowseIndex(4u, 5u, 1) == 0u);
+    CHECK(WrapBrowseIndex(2u, 5u, -1) == 1u);
+    CHECK(WrapBrowseIndex(2u, 5u, 1) == 3u);
+    CHECK(WrapBrowseIndex(0u, 1u, -1) == 0u);
+    CHECK(WrapBrowseIndex(0u, 0u, 1) == 0u);
+}
+
+void TestSequenceRuntime() {
+    using namespace fasticc;
+    const std::size_t largeFrameBytes = 4096u * 2160u * 4u;
+    const auto zeroBudget = BuildSequenceBufferPlan(
+        2, 240, 10.0, 0u, largeFrameBytes);
+    CHECK(zeroBudget.desiredFrames == 0u);
+    CHECK(zeroBudget.initialFrames == 0u && zeroBudget.resumeFrames == 0u);
+
+    const auto currentOnly = BuildSequenceBufferPlan(
+        2, 240, 10.0, largeFrameBytes, largeFrameBytes);
+    CHECK(currentOnly.desiredFrames == 0u);
+
+    const auto oneAhead = BuildSequenceBufferPlan(
+        2, 240, 10.0, largeFrameBytes * 2u, largeFrameBytes);
+    CHECK(oneAhead.desiredFrames == 1u);
+    CHECK(oneAhead.initialFrames == 1u && oneAhead.resumeFrames == 1u);
+
+    const auto plan = BuildSequenceBufferPlan(
+        300, 30, 2.0, 512u * 1024u * 1024u, 1920u * 1080u * 4u);
+    CHECK(plan.desiredFrames >= 2 && plan.desiredFrames <= 240);
+    CHECK(plan.initialFrames == 6u);
+    CHECK(plan.initialFrames >= plan.resumeFrames);
+    CHECK(plan.resumeFrames > plan.fallbackFrames);
+
+    const auto fullyResidentPlan = BuildSequenceBufferPlan(
+        20, 30, 2.0, 256u * 1024u * 1024u, 1920u * 1080u * 4u);
+    CHECK(fullyResidentPlan.desiredFrames == 19u);
+    CHECK(fullyResidentPlan.initialFrames == 6u);
+
+    const auto hugeTinySequence = BuildSequenceBufferPlan(
+        10000, 30, 2.0, 512u * 1024u * 1024u, 64u * 64u * 4u);
+    CHECK(hugeTinySequence.desiredFrames == 9999u);
+    CHECK(hugeTinySequence.initialFrames == 6u);
+
+    SequenceBufferUiState ui{};
+    ui = ResolveSequenceBufferUiState(ui, 0u, 0u, false, false);
+    CHECK(!ui.latched && ui.targetFrames == 0u);
+    ui = ResolveSequenceBufferUiState(ui, 100u, 60u, false, false);
+    CHECK(!ui.latched && ui.targetFrames == 100u);
+    ui = ResolveSequenceBufferUiState(ui, 100u, 100u, false, false);
+    CHECK(ui.latched);
+    ui = ResolveSequenceBufferUiState(ui, 100u, 72u, false, false);
+    CHECK(ui.latched);
+    // Live available-memory estimates may drift while playback is healthy; a
+    // completed UI buffer must remain stable until an explicit reset/underrun.
+    ui = ResolveSequenceBufferUiState(ui, 96u, 72u, false, false);
+    CHECK(ui.latched && ui.targetFrames == 100u);
+    ui = ResolveSequenceBufferUiState(ui, 100u, 72u, false, true);
+    CHECK(!ui.latched);
+    // Explicit settings/sequence changes reset the UI state before resolving a
+    // new target, so a real configured target change still starts a new fill.
+    ui = ResolveSequenceBufferUiState(SequenceBufferUiState{}, 80u, 79u, false, false);
+    CHECK(!ui.latched && ui.targetFrames == 80u);
+
+    // FPS retargeting changes only the required forward-frame target. Existing
+    // resident frames remain valid and can immediately satisfy a lower target.
+    const std::size_t tinyFrameBytes = 256u * 256u * 4u;
+    const std::size_t retargetBudget = tinyFrameBytes * 128u;
+    const auto plan24 = BuildSequenceBufferPlan(300u, 24, 3.0,
+        retargetBudget, tinyFrameBytes);
+    const auto plan30 = BuildSequenceBufferPlan(300u, 30, 3.0,
+        retargetBudget, tinyFrameBytes);
+    CHECK(plan24.desiredFrames == 72u);
+    CHECK(plan30.desiredFrames == 90u);
+    auto retarget = ResolveSequenceFpsRetarget(plan24, 300u, 72u, false);
+    CHECK(retarget.ready && retarget.requiredAheadFrames == 72u);
+    retarget = ResolveSequenceFpsRetarget(plan30, 300u, 72u, false);
+    CHECK(!retarget.ready && retarget.requiredAheadFrames == 90u);
+    retarget = ResolveSequenceFpsRetarget(plan30, 300u, 90u, false);
+    CHECK(retarget.ready);
+    retarget = ResolveSequenceFpsRetarget(plan30, 300u, 0u, true);
+    CHECK(retarget.ready);
+
+    const auto target = ResolveSequenceClockTarget(0, 1000000, 1000000, 30, 300, true);
+    CHECK(target.frameIndex == 30);
+    const auto wrapped = ResolveSequenceClockTarget(290, 1000000, 1000000, 30, 300, true);
+    CHECK(wrapped.frameIndex == 20);
+    const auto ended = ResolveSequenceClockTarget(299, 1000000, 1000000, 30, 300, false);
+    CHECK(ended.frameIndex == 299 && ended.reachedEnd);
+
+    auto mode = ResolveSequencePlaybackMode(
+        SequencePlaybackMode::Stopped, 0, plan, true, false);
+    CHECK(mode.mode == SequencePlaybackMode::DropFrameWarmup);
+    mode = ResolveSequencePlaybackMode(
+        mode.mode, plan.resumeFrames, plan, true, false);
+    CHECK(mode.mode == SequencePlaybackMode::BufferedPlayback);
+    mode = ResolveSequencePlaybackMode(
+        mode.mode, plan.fallbackFrames + 1u, plan, true, false);
+    CHECK(mode.mode == SequencePlaybackMode::BufferedPlayback);
+    mode = ResolveSequencePlaybackMode(
+        mode.mode, plan.fallbackFrames, plan, true, false);
+    CHECK(mode.mode == SequencePlaybackMode::DropFrameWarmup);
+    mode = ResolveSequencePlaybackMode(mode.mode, 0, plan, true, true);
+    CHECK(mode.mode == SequencePlaybackMode::Seeking);
+    mode = ResolveSequencePlaybackMode(mode.mode, 0, plan, false, false);
+    CHECK(mode.mode == SequencePlaybackMode::Stopped);
+
+    std::vector<bool> ready{true, false, false, true, false, true};
+    CHECK(FindBestReadyFrame(ready, 5, 5, false) == 5);
+    CHECK(FindBestReadyFrame(ready, 4, 4, false) == 3);
+    CHECK(FindBestReadyFrame(ready, 1, 3, false) == 0);
+    std::vector<bool> wrapReady{false, false, false, true, false, true};
+    CHECK(FindBestReadyFrame(wrapReady, 0, 2, true) == 5);
+    CHECK(FindBestReadyFrame(ready, 2, 1, false) == ready.size());
+}
+
+void TestSequenceRuntimeInvariants() {
+    using namespace fasticc;
+    std::mt19937_64 generator(0xFA57C0DEu);
+    std::uniform_int_distribution<std::size_t> frameCountDistribution(0u, 20000u);
+    std::uniform_int_distribution<int> fpsDistribution(-100, 400);
+    std::uniform_real_distribution<double> secondsDistribution(-5.0, 20.0);
+    std::uniform_int_distribution<std::size_t> frameBytesDistribution(0u, 64u * 1024u * 1024u);
+    std::uniform_int_distribution<std::size_t> capacityDistribution(0u, 1000u);
+
+    for (int iteration = 0; iteration < 10000; ++iteration) {
+        const std::size_t frameCount = frameCountDistribution(generator);
+        const std::size_t frameBytes = frameBytesDistribution(generator);
+        const std::size_t effectiveFrameBytes = std::max<std::size_t>(1u, frameBytes);
+        const std::size_t requestedCapacity = capacityDistribution(generator);
+        const std::size_t maximumCacheBytes = requestedCapacity >
+                std::numeric_limits<std::size_t>::max() / effectiveFrameBytes
+            ? std::numeric_limits<std::size_t>::max()
+            : requestedCapacity * effectiveFrameBytes;
+        const SequenceBufferPlan plan = BuildSequenceBufferPlan(
+            frameCount,
+            fpsDistribution(generator),
+            secondsDistribution(generator),
+            maximumCacheBytes,
+            frameBytes);
+
+        const std::size_t aheadLimit = frameCount > 0u ? frameCount - 1u : 0u;
+        CHECK(plan.desiredFrames <= aheadLimit);
+        CHECK(plan.initialFrames <= plan.desiredFrames);
+        CHECK(plan.resumeFrames <= plan.desiredFrames);
+        CHECK(plan.fallbackFrames <= plan.resumeFrames);
+        if (frameCount < 2u || maximumCacheBytes < effectiveFrameBytes) {
+            CHECK(plan.desiredFrames == 0u);
+        } else {
+            const std::size_t totalCapacity = maximumCacheBytes / effectiveFrameBytes;
+            CHECK(plan.desiredFrames + 1u <= totalCapacity || plan.desiredFrames == 0u);
+        }
+    }
+}
+
+void TestAnimationRuntime() {
+    using namespace fasticc;
+    const AnimationTimeline timeline = BuildAnimationTimeline({0u, 40u, 60u});
+    CHECK(timeline.frameEndMs.size() == 3u);
+    CHECK(timeline.frameEndMs[0] == 100u);
+    CHECK(timeline.cycleMs == 200u);
+    CHECK(ResolveAnimationClockTarget(0, timeline, true).frameIndex == 0u);
+    CHECK(ResolveAnimationClockTarget(99, timeline, true).frameIndex == 0u);
+    CHECK(ResolveAnimationClockTarget(100, timeline, true).frameIndex == 1u);
+    CHECK(ResolveAnimationClockTarget(140, timeline, true).frameIndex == 2u);
+    CHECK(ResolveAnimationClockTarget(200, timeline, true).frameIndex == 0u);
+    const auto final = ResolveAnimationClockTarget(200, timeline, false);
+    CHECK(final.reachedEnd && final.frameIndex == 2u);
+
+    const auto native = BuildAnimationProxyPlan(800u, 600u, 10u, 64u * 1024u * 1024u);
+    CHECK(native.playable && native.width == 800u && native.height == 600u);
+    const auto proxy = BuildAnimationProxyPlan(3840u, 2160u, 240u, 192u * 1024u * 1024u);
+    CHECK(proxy.playable && proxy.scale >= 0.10 && proxy.scale < 1.0);
+    CHECK(proxy.estimatedBytes <= 192u * 1024u * 1024u);
+    const auto viewportBounded = BuildAnimationProxyPlan(
+        4000u, 3000u, 2u, 192u * 1024u * 1024u, 1600u);
+    CHECK(viewportBounded.playable);
+    CHECK(std::max(viewportBounded.width, viewportBounded.height) <= 1600u);
+    CHECK(viewportBounded.estimatedBytes <= 192u * 1024u * 1024u);
+    const auto rejected = BuildAnimationProxyPlan(12000u, 12000u, 1000u, 16u * 1024u * 1024u);
+    CHECK(!rejected.playable);
+}
+
+
+void TestApngRuntime() {
+    using namespace fasticc;
+    std::vector<std::uint8_t> png = {137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    auto appendBe32 = [&](std::uint32_t value) {
+        png.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xffu));
+        png.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xffu));
+        png.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xffu));
+        png.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    };
+    auto appendChunk = [&](const char type[5], const std::vector<std::uint8_t>& data) {
+        appendBe32(static_cast<std::uint32_t>(data.size()));
+        png.insert(png.end(), type, type + 4u);
+        png.insert(png.end(), data.begin(), data.end());
+        png.insert(png.end(), 4u, 0u); // parser is structural; CRC is rebuilt for standalone frames.
+    };
+    auto be32 = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
+        out.push_back(static_cast<std::uint8_t>((value >> 24u) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((value >> 16u) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xffu));
+        out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+    };
+    std::vector<std::uint8_t> ihdr;
+    be32(ihdr, 2u); be32(ihdr, 2u);
+    ihdr.insert(ihdr.end(), {8u, 6u, 0u, 0u, 0u});
+    appendChunk("IHDR", ihdr);
+    std::vector<std::uint8_t> actl;
+    be32(actl, 2u); be32(actl, 0u);
+    appendChunk("acTL", actl);
+    auto makeFctl = [&](std::uint32_t sequence) {
+        std::vector<std::uint8_t> data;
+        be32(data, sequence);
+        be32(data, 2u); be32(data, 2u); be32(data, 0u); be32(data, 0u);
+        data.push_back(0u); data.push_back(1u); // delay numerator = 1
+        data.push_back(0u); data.push_back(10u); // delay denominator = 10
+        data.push_back(0u); data.push_back(0u); // dispose/blend
+        return data;
+    };
+    appendChunk("fcTL", makeFctl(0u));
+    appendChunk("IDAT", {0x01u});
+    appendChunk("fcTL", makeFctl(1u));
+    std::vector<std::uint8_t> fdat;
+    be32(fdat, 2u);
+    fdat.push_back(0x02u);
+    appendChunk("fdAT", fdat);
+    appendChunk("IEND", {});
+
+    CHECK(BufferHasAnimatedPngControlChunk(png.data(), png.size()));
+    ApngParseResult parsed;
+    CHECK(ParseApngPayloads(png, parsed));
+    CHECK(parsed.canvasWidth == 2u && parsed.canvasHeight == 2u);
+    CHECK(parsed.frames.size() == 2u);
+    CHECK(parsed.frames[0].idatSlices.size() == 1u);
+    CHECK(parsed.frames[1].idatSlices.size() == 1u);
+    CHECK(parsed.frames[0].delayNumerator == 1u && parsed.frames[0].delayDenominator == 10u);
+    const auto standalone = BuildStandaloneApngFramePng(png, parsed, parsed.frames[1]);
+    CHECK(standalone.size() > 40u);
+    CHECK(standalone[0] == 137u && standalone[1] == 80u && standalone[2] == 78u && standalone[3] == 71u);
+    CHECK(standalone.size() >= 12u);
+    CHECK(standalone[standalone.size() - 4u] == 0xaeu);
+    CHECK(standalone[standalone.size() - 3u] == 0x42u);
+    CHECK(standalone[standalone.size() - 2u] == 0x60u);
+    CHECK(standalone[standalone.size() - 1u] == 0x82u);
+
+    std::vector<std::uint8_t> staticPng = png;
+    const auto actlMarker = std::search(staticPng.begin(), staticPng.end(),
+        reinterpret_cast<const std::uint8_t*>("acTL"),
+        reinterpret_cast<const std::uint8_t*>("acTL") + 4u);
+    CHECK(actlMarker != staticPng.end());
+    if (actlMarker != staticPng.end()) *actlMarker = static_cast<std::uint8_t>('x');
+    CHECK(!BufferHasAnimatedPngControlChunk(staticPng.data(), staticPng.size()));
+}
+
+void TestSavePolicy() {
+    using namespace fasticc;
+    CHECK(CanUseLosslessSourceTransform(true, false, 100));
+    CHECK(CanUseLosslessSourceTransform(true, true, 0));
+    CHECK(!CanUseLosslessSourceTransform(true, true, 1));
+    CHECK(!CanUseLosslessSourceTransform(false, false, 0));
+
+    auto decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, true, true, false, false, true});
+    CHECK(decision.overwriteSource);
+    CHECK(decision.format == SaveFormat::PreserveSource);
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, false, true, false, false, true});
+    CHECK(!decision.overwriteSource && decision.besideSource);
+    CHECK(decision.format == SaveFormat::Jpeg && decision.suffix == L"_edited");
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, true, true, false, true, true});
+    CHECK(!decision.overwriteSource && decision.besideSource);
+    CHECK(decision.format == SaveFormat::Png && decision.suffix.empty());
+    CHECK(decision.formatConversion);
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::StaticRaster, true, true, true, true, true});
+    CHECK(decision.overwriteSource);
+    CHECK(decision.format == SaveFormat::PreserveSource);
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::RawPreview, true, false, false, false, true});
+    CHECK(!decision.overwriteSource && decision.besideSource);
+    CHECK(decision.format == SaveFormat::Jpeg && decision.suffix == L"_preview");
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::RawPreview, true, false, false, true, true});
+    CHECK(!decision.overwriteSource && decision.besideSource);
+    CHECK(decision.format == SaveFormat::Png && decision.suffix == L"_preview");
+    CHECK(!decision.formatConversion);
+
+    decision = ResolveSavePolicy({
+        SaveSourceKind::AnimatedImage, false, false, false, true, true});
+    CHECK(decision.format == SaveFormat::Png && decision.suffix == L"_frame");
+}
+
+void TestChromaKey() {
+    using namespace fasticc;
+    DecodedImage image;
+    image.width = 9;
+    image.height = 9;
+    image.srgbPixels.assign(9u * 9u * 4u, 255u);
+    auto set = [&](unsigned x, unsigned y, BYTE r, BYTE g, BYTE b, BYTE a = 255) {
+        const size_t o = (static_cast<size_t>(y) * image.width + x) * 4u;
+        image.srgbPixels[o + 0] = static_cast<BYTE>((static_cast<unsigned>(b) * a + 127u) / 255u);
+        image.srgbPixels[o + 1] = static_cast<BYTE>((static_cast<unsigned>(g) * a + 127u) / 255u);
+        image.srgbPixels[o + 2] = static_cast<BYTE>((static_cast<unsigned>(r) * a + 127u) / 255u);
+        image.srgbPixels[o + 3] = a;
+    };
+    for (unsigned y = 0; y < 9; ++y) {
+        for (unsigned x = 0; x < 9; ++x) set(x, y, 0, 0, 0);
+    }
+    for (unsigned y = 2; y <= 6; ++y) {
+        for (unsigned x = 2; x <= 6; ++x) set(x, y, 0, 220, 40);
+    }
+    const ChromaKeySample black = SampleChromaColor(image, 0, 0);
+    CHECK(black.valid && black.red == 0 && black.green == 0 && black.blue == 0);
+    ChromaKeyOptions options;
+    options.tolerance = 20;
+    options.edgeRadius = 2;
+    auto keyed = ApplyChromaKey(image, black, ChromaKeySelectionMode::Global, options);
+    CHECK(keyed != nullptr);
+    CHECK(keyed->srgbPixels[3] <= 16u);
+    const size_t center = (4u * 9u + 4u) * 4u;
+    CHECK(keyed->srgbPixels[center + 3u] >= 250u);
+    for (size_t o = 0; o < keyed->srgbPixels.size(); o += 4u) {
+        CHECK(keyed->srgbPixels[o] <= keyed->srgbPixels[o + 3u]);
+        CHECK(keyed->srgbPixels[o + 1u] <= keyed->srgbPixels[o + 3u]);
+        CHECK(keyed->srgbPixels[o + 2u] <= keyed->srgbPixels[o + 3u]);
+    }
+
+    // +/- chroma regression: subtracting the exact same soft selection from an
+    // accumulated key must restore the immutable baseline, including feathered
+    // alpha and premultiplied RGB.
+    auto restored = RestoreChromaKeySelection(
+        *keyed, image, black, ChromaKeySelectionMode::Global, options);
+    CHECK(restored != nullptr);
+    CHECK(restored->srgbPixels == image.srgbPixels);
+
+    // Black-key/red-foreground halo regression. JPEG/resampling noise in the
+    // transition pixel must be recoloured from nearby retained red and expressed
+    // mainly through alpha, rather than surviving as an opaque grey/pink fringe.
+    DecodedImage halo;
+    halo.width = 13;
+    halo.height = 7;
+    halo.srgbPixels.assign(static_cast<size_t>(halo.width) * halo.height * 4u, 0u);
+    auto setHalo = [&](unsigned x, unsigned y, BYTE r, BYTE g, BYTE b) {
+        const size_t o = (static_cast<size_t>(y) * halo.width + x) * 4u;
+        halo.srgbPixels[o + 0u] = b;
+        halo.srgbPixels[o + 1u] = g;
+        halo.srgbPixels[o + 2u] = r;
+        halo.srgbPixels[o + 3u] = 255u;
+    };
+    for (unsigned y = 0; y < halo.height; ++y)
+        for (unsigned x = 0; x < halo.width; ++x) setHalo(x, y, 0, 0, 0);
+    for (unsigned y = 1; y + 1 < halo.height; ++y) {
+        setHalo(4, y, 92, 24, 24);       // contaminated anti-aliased transition
+        setHalo(5, y, 205, 20, 20);
+        for (unsigned x = 6; x <= 10; ++x) setHalo(x, y, 238, 12, 12);
+    }
+    ChromaKeyOptions haloOptions;
+    haloOptions.tolerance = 42;
+    haloOptions.edgeRadius = 2;
+    auto haloKeyed = ApplyChromaKey(
+        halo, SampleChromaColor(halo, 0, 0), ChromaKeySelectionMode::Global, haloOptions);
+    CHECK(haloKeyed != nullptr);
+    const size_t haloEdge = (3u * halo.width + 4u) * 4u;
+    const unsigned haloAlpha = haloKeyed->srgbPixels[haloEdge + 3u];
+    CHECK(haloAlpha > 0u && haloAlpha < 250u);
+    if (haloAlpha > 0u) {
+        const unsigned straightR = haloKeyed->srgbPixels[haloEdge + 2u] * 255u / haloAlpha;
+        const unsigned straightG = haloKeyed->srgbPixels[haloEdge + 1u] * 255u / haloAlpha;
+        const unsigned straightB = haloKeyed->srgbPixels[haloEdge + 0u] * 255u / haloAlpha;
+        CHECK(straightR > 150u);
+        CHECK(straightG < 45u);
+        CHECK(straightB < 45u);
+    }
+    ChromaKeyOptions haloFastOptions = haloOptions;
+    haloFastOptions.fastPreview = true;
+    auto haloFast = ApplyChromaKey(
+        halo, SampleChromaColor(halo, 0, 0), ChromaKeySelectionMode::Global, haloFastOptions);
+    CHECK(haloFast != nullptr);
+    const unsigned fastAlpha = haloFast->srgbPixels[haloEdge + 3u];
+    CHECK(fastAlpha > 0u && fastAlpha < 250u);
+    if (fastAlpha > 0u) {
+        const unsigned straightR = haloFast->srgbPixels[haloEdge + 2u] * 255u / fastAlpha;
+        const unsigned straightG = haloFast->srgbPixels[haloEdge + 1u] * 255u / fastAlpha;
+        const unsigned straightB = haloFast->srgbPixels[haloEdge + 0u] * 255u / fastAlpha;
+        CHECK(straightR > 145u);
+        CHECK(straightG < 52u);
+        CHECK(straightB < 52u);
+    }
+
+    // Adaptive edge regression: a genuinely sharp key boundary should remain
+    // narrow, while a gradual/defocused source boundary is allowed to spread
+    // farther than the old fixed 1px feather.
+    DecodedImage adaptive;
+    adaptive.width = 22;
+    adaptive.height = 5;
+    adaptive.srgbPixels.assign(static_cast<size_t>(adaptive.width) * adaptive.height * 4u, 0u);
+    auto setAdaptive = [&](unsigned x, unsigned y, BYTE r) {
+        const size_t o = (static_cast<size_t>(y) * adaptive.width + x) * 4u;
+        adaptive.srgbPixels[o + 0u] = 0u;
+        adaptive.srgbPixels[o + 1u] = 0u;
+        adaptive.srgbPixels[o + 2u] = r;
+        adaptive.srgbPixels[o + 3u] = 255u;
+    };
+    const std::array<BYTE, 22> ramp = {
+        0, 0, 0, 0, 0, 8, 18, 35, 58, 90, 128,
+        170, 205, 228, 240, 240, 240, 240, 240, 240, 240, 240};
+    for (unsigned y = 0; y < adaptive.height; ++y)
+        for (unsigned x = 0; x < adaptive.width; ++x) setAdaptive(x, y, ramp[x]);
+    const ChromaKeySample adaptiveBlack = SampleChromaColor(adaptive, 0u, 0u);
+    ChromaKeyOptions fixedAdaptive;
+    fixedAdaptive.tolerance = 42;
+    fixedAdaptive.edgeRadius = 1;
+    fixedAdaptive.adaptiveEdge = false;
+    auto fixedEdge = ApplyChromaKey(
+        adaptive, adaptiveBlack, ChromaKeySelectionMode::Global, fixedAdaptive);
+    ChromaKeyOptions softAdaptive = fixedAdaptive;
+    softAdaptive.adaptiveEdge = true;
+    softAdaptive.maximumAdaptiveEdgeRadius = 6;
+    auto adaptiveEdge = ApplyChromaKey(
+        adaptive, adaptiveBlack, ChromaKeySelectionMode::Global, softAdaptive);
+    CHECK(fixedEdge != nullptr && adaptiveEdge != nullptr);
+    int fixedPartial = 0;
+    int adaptivePartial = 0;
+    for (unsigned x = 0; x < adaptive.width; ++x) {
+        const size_t o = (2u * adaptive.width + x) * 4u;
+        const BYTE fixedAlpha = fixedEdge->srgbPixels[o + 3u];
+        const BYTE adaptiveAlpha = adaptiveEdge->srgbPixels[o + 3u];
+        if (fixedAlpha > 8u && fixedAlpha < 247u) ++fixedPartial;
+        if (adaptiveAlpha > 8u && adaptiveAlpha < 247u) ++adaptivePartial;
+    }
+    const size_t softOuter = (2u * adaptive.width + 5u) * 4u;
+    CHECK(adaptiveEdge->srgbPixels[softOuter + 3u] >
+          fixedEdge->srgbPixels[softOuter + 3u]);
+    CHECK(adaptivePartial >= fixedPartial);
+
+    DecodedImage local;
+    local.width = 11;
+    local.height = 11;
+    local.srgbPixels.assign(11u * 11u * 4u, 255u);
+    auto setLocal = [&](unsigned x, unsigned y, BYTE v) {
+        const size_t o = (static_cast<size_t>(y) * local.width + x) * 4u;
+        local.srgbPixels[o + 0] = v;
+        local.srgbPixels[o + 1] = v;
+        local.srgbPixels[o + 2] = v;
+        local.srgbPixels[o + 3] = 255u;
+    };
+    for (unsigned y = 0; y < 11; ++y) for (unsigned x = 0; x < 11; ++x) setLocal(x, y, 255);
+    for (unsigned i = 2; i <= 8; ++i) {
+        setLocal(i, 2, 0); setLocal(i, 8, 0); setLocal(2, i, 0); setLocal(8, i, 0);
+    }
+    ChromaKeyOptions localOptions;
+    localOptions.tolerance = 8;
+    localOptions.edgeRadius = 1;
+    localOptions.hasSeed = true;
+    localOptions.seedX = 0;
+    localOptions.seedY = 0;
+    auto localKeyed = ApplyChromaKey(
+        local, SampleChromaColor(local, 0, 0), ChromaKeySelectionMode::Local, localOptions);
+    CHECK(localKeyed != nullptr);
+    CHECK(localKeyed->srgbPixels[3] <= 16u);
+    const size_t inner = (5u * 11u + 5u) * 4u;
+    const size_t innerNearBarrier = (5u * 11u + 3u) * 4u;
+    CHECK(localKeyed->srgbPixels[inner + 3u] == 255u);
+    CHECK(localKeyed->srgbPixels[innerNearBarrier + 3u] == 255u);
+
+    // Local connectivity strictness must be able to reject a weak colour bridge
+    // without changing the actual tolerance/soft-edge calculation.
+    DecodedImage bridge;
+    bridge.width = 9;
+    bridge.height = 3;
+    bridge.srgbPixels.assign(9u * 3u * 4u, 255u);
+    auto setBridge = [&](unsigned x, unsigned y, BYTE v) {
+        const size_t o = (static_cast<size_t>(y) * bridge.width + x) * 4u;
+        bridge.srgbPixels[o + 0] = v;
+        bridge.srgbPixels[o + 1] = v;
+        bridge.srgbPixels[o + 2] = v;
+        bridge.srgbPixels[o + 3] = 255u;
+    };
+    for (unsigned y = 0; y < 3; ++y) for (unsigned x = 0; x < 9; ++x) setBridge(x, y, 0);
+    for (unsigned x = 0; x <= 2; ++x) setBridge(x, 1, 255);
+    for (unsigned x = 3; x <= 5; ++x) setBridge(x, 1, 215);
+    for (unsigned x = 6; x <= 8; ++x) setBridge(x, 1, 255);
+    ChromaKeyOptions looseBridge;
+    looseBridge.tolerance = 30;
+    looseBridge.edgeRadius = 1;
+    looseBridge.hasSeed = true;
+    looseBridge.seedX = 1;
+    looseBridge.seedY = 1;
+    looseBridge.connectivityStrictness = 0;
+    ChromaKeyOptions strictBridge = looseBridge;
+    strictBridge.connectivityStrictness = 100;
+    const ChromaKeySample whiteBridge = SampleChromaColor(bridge, 1, 1);
+    auto looseKeyed = ApplyChromaKey(
+        bridge, whiteBridge, ChromaKeySelectionMode::Local, looseBridge);
+    auto strictKeyed = ApplyChromaKey(
+        bridge, whiteBridge, ChromaKeySelectionMode::Local, strictBridge);
+    CHECK(looseKeyed != nullptr && strictKeyed != nullptr);
+    const size_t farIsland = (1u * 9u + 7u) * 4u;
+    CHECK(looseKeyed->srgbPixels[farIsland + 3u] < 64u);
+    CHECK(strictKeyed->srgbPixels[farIsland + 3u] > 240u);
+
+    std::wstring cacheError;
+    auto distanceCache = BuildChromaKeyDistanceCache(image, black, &cacheError);
+    CHECK(distanceCache != nullptr && cacheError.empty());
+    CHECK(ChromaKeyDistanceCacheMatches(*distanceCache, image, black));
+    ChromaKeySample white{255, 255, 255, true};
+    CHECK(!ChromaKeyDistanceCacheMatches(*distanceCache, image, white));
+    ChromaKeyOptions cachedOptions = options;
+    cachedOptions.tolerance = 33;
+    auto cached = ApplyChromaKey(
+        image, black, ChromaKeySelectionMode::Global, cachedOptions, nullptr, {}, distanceCache.get());
+    auto rebuilt = ApplyChromaKey(image, black, ChromaKeySelectionMode::Global, cachedOptions);
+    CHECK(cached != nullptr && rebuilt != nullptr);
+    CHECK(cached->srgbPixels == rebuilt->srgbPixels);
+    auto cancelledCache = BuildChromaKeyDistanceCache(
+        image, black, &cacheError, []() { return true; });
+    CHECK(cancelledCache == nullptr);
+
+    DecodedImage proxySource = MakeGradientImage(100u, 50u);
+    auto proxy = BuildChromaKeyPreviewProxy(proxySource, 40u);
+    CHECK(proxy != nullptr);
+    CHECK(proxy->width == 40u && proxy->height == 20u);
+    CHECK(proxy->srgbPixels.size() == 40u * 20u * 4u);
+    CHECK(proxy->displayPixels.empty());
+    CHECK(BuildChromaKeyPreviewProxy(
+        proxySource, 40u, []() { return true; }) == nullptr);
+}
+
+void TestAutoOptimize() {
+    using namespace fasticc;
+    DecodedImage image = MakeGradientImage(96, 64);
+    image.fromRawPreview = true;
+    image.fromPsdPreview = true;
+    image.sequenceProxy = true;
+    image.displayProxy = true;
+    image.animationSrgbFrames = {{1u, 2u, 3u, 4u}, {5u, 6u, 7u, 8u}};
+    image.animationDisplayFrames = image.animationSrgbFrames;
+    image.animationDelaysMs = {40u, 40u};
+    AutoOptimizePlan cancelledPlan;
+    CHECK(!BuildAutoOptimizePlan(
+        image, cancelledPlan, []() { return true; }));
+
+    AutoOptimizePlan optimize;
+    CHECK(BuildAutoOptimizePlan(image, optimize));
+    CHECK(optimize.blackPoint >= 0.0f && optimize.blackPoint <= 1.0f);
+    CHECK(optimize.whitePoint >= optimize.blackPoint && optimize.whitePoint <= 1.0f);
+    CHECK(std::abs(optimize.shadowStrength) <= 35.0f);
+    CHECK(std::abs(optimize.highlightStrength) <= 35.0f);
+
+    CHECK(!ApplyAutoOptimize(
+        image, optimize, 1.0f, []() { return true; }));
+    const auto output = ApplyAutoOptimize(image, optimize, 1.0f);
+    CHECK(output && output->srgbPixels.size() == image.srgbPixels.size());
+    const auto halfIntegrated = ApplyAutoOptimize(image, optimize, 0.5f, {}, false);
+    const auto halfReference = BlendImages(image, *output, 0.5f, false);
+    CHECK(halfIntegrated && halfReference);
+    CHECK(halfIntegrated->srgbPixels == halfReference->srgbPixels);
+    CHECK(output->fromRawPreview && output->fromPsdPreview);
+    CHECK(output->sequenceProxy && output->displayProxy);
+    CHECK(output->animationSrgbFrames.empty());
+    CHECK(output->animationDisplayFrames.empty());
+    CHECK(output->animationDelaysMs.empty());
+    const auto zero = BlendImages(image, *output, 0.0f);
+    CHECK(zero && zero->srgbPixels == image.srgbPixels);
+    CHECK(zero->fromRawPreview && zero->fromPsdPreview);
+    CHECK(zero->sequenceProxy && zero->displayProxy);
+    CHECK(zero->animationSrgbFrames.empty());
+    CHECK(zero->animationDisplayFrames.empty());
+    CHECK(zero->animationDelaysMs.empty());
+    const auto full = BlendImages(image, *output, 1.0f);
+    CHECK(full && full->srgbPixels == output->srgbPixels);
+    const auto middle = BlendImages(image, *output, 0.5f);
+    CHECK(middle && middle->srgbPixels.size() == image.srgbPixels.size());
+    for (std::size_t offset = 3; offset < middle->srgbPixels.size(); offset += 4u) {
+        CHECK(middle->srgbPixels[offset] == 255u);
+    }
+
+    DecodedImage translucent = MakeGradientImage(48, 48);
+    for (std::size_t offset = 0; offset < translucent.srgbPixels.size(); offset += 4u) {
+        constexpr BYTE alpha = 128u;
+        translucent.srgbPixels[offset + 0] = static_cast<BYTE>((translucent.srgbPixels[offset + 0] * alpha + 127u) / 255u);
+        translucent.srgbPixels[offset + 1] = static_cast<BYTE>((translucent.srgbPixels[offset + 1] * alpha + 127u) / 255u);
+        translucent.srgbPixels[offset + 2] = static_cast<BYTE>((translucent.srgbPixels[offset + 2] * alpha + 127u) / 255u);
+        translucent.srgbPixels[offset + 3] = alpha;
+    }
+    translucent.displayPixels = translucent.srgbPixels;
+    AutoOptimizePlan translucentPlan;
+    CHECK(BuildAutoOptimizePlan(translucent, translucentPlan));
+    const auto translucentOutput = ApplyAutoOptimize(translucent, translucentPlan, 1.0f);
+    CHECK(translucentOutput);
+    for (std::size_t offset = 0; offset < translucentOutput->srgbPixels.size(); offset += 4u) {
+        const BYTE alpha = translucentOutput->srgbPixels[offset + 3];
+        CHECK(alpha == 128u);
+        CHECK(translucentOutput->srgbPixels[offset + 0] <= alpha);
+        CHECK(translucentOutput->srgbPixels[offset + 1] <= alpha);
+        CHECK(translucentOutput->srgbPixels[offset + 2] <= alpha);
+    }
+
+    DecodedImage red;
+    red.width = red.height = 1u;
+    red.srgbPixels = {0u, 0u, 128u, 128u};
+    red.displayPixels = red.srgbPixels;
+    DecodedImage blue = red;
+    blue.srgbPixels = {128u, 0u, 0u, 128u};
+    blue.displayPixels = blue.srgbPixels;
+    const auto halfAlphaBlend = BlendImages(red, blue, 0.5f);
+    CHECK(halfAlphaBlend && halfAlphaBlend->srgbPixels[3] == 128u);
+    for (int channel = 0; channel < 3; ++channel) {
+        CHECK(halfAlphaBlend->srgbPixels[static_cast<std::size_t>(channel)] <= 128u);
+    }
+
+    DecodedImage crowdedEnds = MakeGrayDistribution({{7.0f, 40000u}, {93.0f, 40000u}, {50.0f, 20000u}}, 11u);
+    AutoOptimizePlan crowdedPlan;
+    CHECK(BuildAutoOptimizePlan(crowdedEnds, crowdedPlan));
+    CHECK(crowdedPlan.shadowStrength < 0.0f && crowdedPlan.highlightStrength < 0.0f);
+
+    DecodedImage crowdedMiddle = MakeGrayDistribution({{50.0f, 100000u}}, 12u);
+    AutoOptimizePlan middlePlan;
+    CHECK(BuildAutoOptimizePlan(crowdedMiddle, middlePlan));
+    CHECK(middlePlan.shadowStrength > 0.0f && middlePlan.highlightStrength > 0.0f);
+
+    DecodedImage visibleGray;
+    visibleGray.width = 32u;
+    visibleGray.height = 32u;
+    visibleGray.srgbPixels.assign(32u * 32u * 4u, 0u);
+    for (std::size_t index = 0; index < 32u * 32u; ++index) {
+        const std::size_t offset = index * 4u;
+        const bool visible = index < 512u;
+        const BYTE gray = static_cast<BYTE>(40u + (index % 160u));
+        visibleGray.srgbPixels[offset + 0] = visible ? gray : 0u;
+        visibleGray.srgbPixels[offset + 1] = visible ? gray : 255u;
+        visibleGray.srgbPixels[offset + 2] = visible ? gray : 0u;
+        visibleGray.srgbPixels[offset + 3] = visible ? 255u : 0u;
+    }
+    visibleGray.displayPixels = visibleGray.srgbPixels;
+    DecodedImage hiddenColorChanged = visibleGray;
+    for (std::size_t index = 512u; index < 32u * 32u; ++index) {
+        const std::size_t offset = index * 4u;
+        hiddenColorChanged.srgbPixels[offset + 0] = 255u;
+        hiddenColorChanged.srgbPixels[offset + 1] = 0u;
+        hiddenColorChanged.srgbPixels[offset + 2] = 255u;
+    }
+    hiddenColorChanged.displayPixels = hiddenColorChanged.srgbPixels;
+    AutoOptimizePlan visiblePlan;
+    AutoOptimizePlan hiddenPlan;
+    CHECK(BuildAutoOptimizePlan(visibleGray, visiblePlan));
+    CHECK(BuildAutoOptimizePlan(hiddenColorChanged, hiddenPlan));
+    CHECK(std::abs(visiblePlan.blackPoint - hiddenPlan.blackPoint) < 1e-6f);
+    CHECK(std::abs(visiblePlan.whitePoint - hiddenPlan.whitePoint) < 1e-6f);
+    CHECK(visiblePlan.shadowStrength == hiddenPlan.shadowStrength);
+    CHECK(visiblePlan.highlightStrength == hiddenPlan.highlightStrength);
+
+    DecodedImage transparent = image;
+    for (std::size_t offset = 3; offset < transparent.srgbPixels.size(); offset += 4u) {
+        transparent.srgbPixels[offset] = 0u;
+    }
+    AutoOptimizePlan emptyPlan;
+    CHECK(!BuildAutoOptimizePlan(transparent, emptyPlan));
+
+    // Restore v0.1.11 Engine Contract Verifications
+    CHECK(optimize.restoreEngineActive);
+    CHECK(optimize.abLutsDa.size() == 96u);
+    CHECK(optimize.abLutsDb.size() == 96u);
+    for (std::size_t i = 1; i < optimize.toneLut.size(); ++i) {
+        CHECK(optimize.toneLut[i] >= optimize.toneLut[i - 1u]);
+    }
+
+    // Color Cast Restoration Verification
+    DecodedImage castImage = MakeGradientImage(64u, 64u);
+    for (std::size_t offset = 0; offset < castImage.srgbPixels.size(); offset += 4u) {
+        // Inject an amber/warm cast
+        castImage.srgbPixels[offset + 0] = static_cast<BYTE>(std::min(255, castImage.srgbPixels[offset + 0] * 7 / 10)); // Blue down
+        castImage.srgbPixels[offset + 2] = static_cast<BYTE>(std::min(255, castImage.srgbPixels[offset + 2] * 12 / 10 + 20)); // Red up
+    }
+    castImage.displayPixels = castImage.srgbPixels;
+    AutoOptimizePlan castPlan;
+    CHECK(BuildAutoOptimizePlan(castImage, castPlan));
+    CHECK(castPlan.restoreEngineActive);
+    const auto castRestored = ApplyAutoOptimize(castImage, castPlan, 1.0f);
+    CHECK(castRestored != nullptr);
+}
+
+
+void TestImageScale() {
+    using namespace fasticc;
+    DecodedImage source = MakeGradientImage(13u, 9u);
+    CHECK(CanScaleImage(source, 2.0));
+    CHECK(CanScaleImage(source.width, source.height, 1.5));
+    CHECK(CanScaleImage(source.width, source.height, 10.0));
+    // The UI warns rather than blocks when a crop-scale result just exceeds
+    // 10k on a side; backend safety therefore must allow that range.
+    CHECK(CanScaleImage(5001u, 5001u, 2.0));
+    CHECK(!CanScaleImage(source.width, source.height, 0.0));
+    std::wstring error = L"stale error";
+    const auto enlarged = ScaleImage(source, 2.0, {}, &error);
+    CHECK(enlarged);
+    CHECK(error.empty());
+    CHECK(enlarged->width == 26u && enlarged->height == 18u);
+    CHECK(enlarged->srgbPixels.size() == 26u * 18u * 4u);
+    CHECK(enlarged->displayPixels.size() == enlarged->srgbPixels.size());
+    for (std::size_t offset = 3; offset < enlarged->srgbPixels.size(); offset += 4u) {
+        CHECK(enlarged->srgbPixels[offset] == 255u);
+    }
+
+    const auto scaled15 = ScaleImage(source, 1.5);
+    CHECK(scaled15);
+    CHECK(scaled15->width == 20u && scaled15->height == 14u);
+
+    DecodedImage alpha = MakeGradientImage(8u, 8u);
+    for (std::size_t offset = 0; offset < alpha.srgbPixels.size(); offset += 4u) {
+        const BYTE a = static_cast<BYTE>(32u + ((offset / 4u) % 224u));
+        alpha.srgbPixels[offset + 0u] = static_cast<BYTE>(
+            (static_cast<unsigned int>(alpha.srgbPixels[offset + 0u]) * a + 127u) / 255u);
+        alpha.srgbPixels[offset + 1u] = static_cast<BYTE>(
+            (static_cast<unsigned int>(alpha.srgbPixels[offset + 1u]) * a + 127u) / 255u);
+        alpha.srgbPixels[offset + 2u] = static_cast<BYTE>(
+            (static_cast<unsigned int>(alpha.srgbPixels[offset + 2u]) * a + 127u) / 255u);
+        alpha.srgbPixels[offset + 3u] = a;
+    }
+    alpha.displayPixels = alpha.srgbPixels;
+    const auto alphaOutput = ScaleImage(alpha, 2.0);
+    CHECK(alphaOutput);
+    for (std::size_t offset = 0; offset < alphaOutput->srgbPixels.size(); offset += 4u) {
+        const BYTE a = alphaOutput->srgbPixels[offset + 3u];
+        CHECK(alphaOutput->srgbPixels[offset + 0u] <= a);
+        CHECK(alphaOutput->srgbPixels[offset + 1u] <= a);
+        CHECK(alphaOutput->srgbPixels[offset + 2u] <= a);
+    }
+
+    std::wstring cancelError;
+    const auto cancelled = ScaleImage(source, 2.0, {}, &cancelError, []() { return true; });
+    CHECK(!cancelled);
+    CHECK(!cancelError.empty());
+
+    ImageScaleOptions tight;
+    tight.maximumDimension = 20u;
+    CHECK(!CanScaleImage(source, 2.0, tight));
+
+    DecodedImage overflowDimensions;
+    overflowDimensions.width = std::numeric_limits<std::uint32_t>::max();
+    overflowDimensions.height = std::numeric_limits<std::uint32_t>::max();
+    CHECK(!CanScaleImage(overflowDimensions, 2.0));
+}
+
+void TestThreadPoolPriority() {
+    using namespace fasticc;
+    ThreadPool pool(1u);
+    std::promise<void> blockerStarted;
+    std::promise<void> releaseBlocker;
+    std::shared_future<void> release = releaseBlocker.get_future().share();
+    auto blocker = pool.Submit([&]() {
+        blockerStarted.set_value();
+        release.wait();
+    }, TaskPriority::Normal);
+    blockerStarted.get_future().wait();
+
+    std::atomic<int> sequence{0};
+    std::atomic<int> interactiveOrder{0};
+    std::atomic<int> backgroundOrder{0};
+    auto background = pool.Submit([&]() {
+        backgroundOrder.store(++sequence, std::memory_order_release);
+    }, TaskPriority::Background);
+    auto interactive = pool.Submit([&]() {
+        interactiveOrder.store(++sequence, std::memory_order_release);
+    }, TaskPriority::Interactive);
+    releaseBlocker.set_value();
+    blocker.get();
+    interactive.get();
+    background.get();
+    CHECK(interactiveOrder.load(std::memory_order_acquire) == 1);
+    CHECK(backgroundOrder.load(std::memory_order_acquire) == 2);
+
+    CHECK(CurrentTaskPriority() == TaskPriority::Normal);
+    {
+        ScopedTaskPriority priority(TaskPriority::Interactive);
+        CHECK(CurrentTaskPriority() == TaskPriority::Interactive);
+    }
+    CHECK(CurrentTaskPriority() == TaskPriority::Normal);
+}
+
+
+void TestFastJpegDecoder() {
+#if defined(FASTICC_HAVE_LIBJPEG)
+    CHECK(fasticc::FastJpegDecoderAvailable());
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / "fasticc_fast_jpeg_test.jpg";
+#ifdef _WIN32
+    FILE* file = nullptr;
+    CHECK(_wfopen_s(&file, path.c_str(), L"wb") == 0);
+#else
+    FILE* file = std::fopen(path.string().c_str(), "wb");
+#endif
+    CHECK(file != nullptr);
+    jpeg_compress_struct compressor{};
+    jpeg_error_mgr error{};
+    compressor.err = jpeg_std_error(&error);
+    jpeg_create_compress(&compressor);
+    jpeg_stdio_dest(&compressor, file);
+    compressor.image_width = 64u;
+    compressor.image_height = 32u;
+    compressor.input_components = 3;
+    compressor.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&compressor);
+    jpeg_set_quality(&compressor, 90, TRUE);
+    jpeg_start_compress(&compressor, TRUE);
+    std::vector<JSAMPLE> row(64u * 3u);
+    while (compressor.next_scanline < compressor.image_height) {
+        for (std::size_t x = 0; x < 64u; ++x) {
+            row[x * 3u + 0u] = static_cast<JSAMPLE>(x * 3u);
+            row[x * 3u + 1u] = static_cast<JSAMPLE>(compressor.next_scanline * 7u);
+            row[x * 3u + 2u] = static_cast<JSAMPLE>(128u);
+        }
+        JSAMPROW rowPointer = row.data();
+        CHECK(jpeg_write_scanlines(&compressor, &rowPointer, 1u) == 1u);
+    }
+    jpeg_finish_compress(&compressor);
+    jpeg_destroy_compress(&compressor);
+    std::fclose(file);
+
+    fasticc::FastJpegDecodeResult decoded;
+    std::wstring message;
+    CHECK(fasticc::DecodeJpegFast(path.wstring(), 16u, {}, decoded, &message));
+    CHECK(message.empty());
+    CHECK(decoded.usedLibjpeg);
+    CHECK(decoded.sourceWidth == 64u && decoded.sourceHeight == 32u);
+    CHECK(decoded.width == 16u && decoded.height == 8u);
+    CHECK(decoded.bgraPixels.size() == static_cast<std::size_t>(decoded.width) * decoded.height * 4u);
+
+    // A non-power-of-two viewport request must not be undersampled. The scaled
+    // IDCT should choose 3/8 here (24px) rather than dropping to a 1/4 16px
+    // decode and then magnifying it on screen.
+    fasticc::FastJpegDecodeResult fractional;
+    CHECK(fasticc::DecodeJpegFast(path.wstring(), 20u, {}, fractional, &message));
+    CHECK(fractional.width == 24u && fractional.height == 12u);
+
+    std::ifstream encodedStream(path, std::ios::binary);
+    std::vector<BYTE> encoded((std::istreambuf_iterator<char>(encodedStream)),
+        std::istreambuf_iterator<char>());
+    CHECK(!encoded.empty());
+    fasticc::FastJpegDecodeResult memoryDecoded;
+    CHECK(fasticc::DecodeJpegFastMemory(encoded, 16u, {}, memoryDecoded, &message));
+    CHECK(memoryDecoded.width == 16u && memoryDecoded.height == 8u);
+    CHECK(memoryDecoded.bgraPixels.size() == decoded.bgraPixels.size());
+
+    fasticc::FastJpegDecodeResult cancelled;
+    CHECK(!fasticc::DecodeJpegFast(path.wstring(), 16u, []() { return true; }, cancelled, &message));
+    CHECK(cancelled.cancelled);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+#else
+    CHECK(!fasticc::FastJpegDecoderAvailable());
+#endif
+}
+
+void TestRequestedSplitImage() {
+#if defined(_WIN32) && defined(FASTICC_HAVE_LIBJPEG)
+    wchar_t* requestedPathBuffer = nullptr;
+    std::size_t requestedPathLength = 0u;
+    if (_wdupenv_s(&requestedPathBuffer, &requestedPathLength, L"QIEWER_SPLIT_TEST_IMAGE") != 0 ||
+        requestedPathBuffer == nullptr || requestedPathLength <= 1u) {
+        std::free(requestedPathBuffer);
+        return;
+    }
+    const std::wstring requestedPath(requestedPathBuffer);
+    std::free(requestedPathBuffer);
+    fasticc::FastJpegDecodeResult decoded;
+    std::wstring error;
+    CHECK(fasticc::DecodeJpegFast(requestedPath, 16384u, {}, decoded, &error));
+    CHECK(error.empty());
+    fasticc::SplitImageView view{decoded.width, decoded.height, decoded.width * 4u,
+        decoded.bgraPixels.data()};
+    const fasticc::SplitDetectionResult result = fasticc::DetectSplitLayout(view);
+    std::cout << "requested split image: " << decoded.width << 'x' << decoded.height
+              << ", kind=" << static_cast<int>(result.kind)
+              << ", boundaries=" << result.boundaries.size() << '\n';
+    for (const auto& boundary : result.boundaries) {
+        std::cout << "  horizontal="
+                  << (boundary.orientation == fasticc::SplitOrientation::Horizontal)
+                  << " start=" << boundary.start << " end=" << boundary.end << '\n';
+    }
+    CHECK(result.kind == fasticc::SplitLayoutKind::LongImage);
+    CHECK(result.boundaries.size() == 4u);
+    constexpr std::array<int, 4> expectedCuts{810, 1620, 2430, 3870};
+    for (std::size_t i = 0; i < expectedCuts.size(); ++i) {
+        const int center = (result.boundaries[i].start + result.boundaries[i].end) / 2;
+        CHECK(std::abs(center - expectedCuts[i]) <= 3);
+    }
+#endif
+}
+
+
+void TestPreviewProxyAndRecipe() {
+    using namespace fasticc;
+    CHECK(ResolvePreviewProxyEdge(8000u, 6000u, 1800u, 1200u) == 1800u);
+    CHECK(ResolvePreviewProxyEdge(8000u, 6000u, 5000u, 3000u) == 2560u);
+    CHECK(ResolvePreviewProxyEdge(1200u, 800u, 3000u, 2000u) == 1200u);
+
+    const auto fitPlan = ResolvePreviewUpgradePlan(2000u, 1500u, 8000u, 6000u, 0.75f);
+    CHECK(!fitPlan.request);
+    const auto detailPlan = ResolvePreviewUpgradePlan(2000u, 1500u, 8000u, 6000u, 2.0f);
+    CHECK(detailPlan.request && !detailPlan.fullResolution);
+    CHECK(detailPlan.maximumEdge == 4608u);
+    const auto nearActualPlan = ResolvePreviewUpgradePlan(2000u, 1500u, 8000u, 6000u, 3.7f);
+    CHECK(nearActualPlan.request && nearActualPlan.fullResolution);
+    CHECK(nearActualPlan.maximumEdge == 0u);
+    const auto fullAlreadyPlan = ResolvePreviewUpgradePlan(8000u, 6000u, 8000u, 6000u, 4.0f);
+    CHECK(!fullAlreadyPlan.request);
+
+    DecodedImage source = MakeGradientImage(400u, 200u);
+    source.sourceWidth = source.width;
+    source.sourceHeight = source.height;
+    source.displayProxy = false;
+    auto proxy = BuildPreviewProxy(source, 100u);
+    CHECK(proxy != nullptr);
+    CHECK(proxy->width == 100u && proxy->height == 50u);
+    CHECK(proxy->displayProxy);
+    CHECK(proxy->displayPixels.empty());
+    CHECK(proxy->sourceWidth == 400u && proxy->sourceHeight == 200u);
+    CHECK(proxy->maximumDecodedEdge == 100u);
+    auto proxyWithDisplay = BuildPreviewProxy(source, 100u, {}, true);
+    CHECK(proxyWithDisplay != nullptr);
+    CHECK(proxyWithDisplay->displayPixels == proxyWithDisplay->srgbPixels);
+    CHECK(BuildPreviewProxy(source, 100u, []() { return true; }) == nullptr);
+
+    DecodedImage small = MakeGradientImage(32u, 24u);
+    small.animationSrgbFrames = {small.srgbPixels, small.srgbPixels};
+    small.animationDisplayFrames = small.animationSrgbFrames;
+    small.animationDelaysMs = {50u, 50u};
+    auto smallProxy = BuildPreviewProxy(small, 100u);
+    CHECK(smallProxy != nullptr);
+    CHECK(smallProxy->width == 32u && smallProxy->height == 24u);
+    CHECK(smallProxy->animationSrgbFrames.empty());
+    CHECK(smallProxy->animationDisplayFrames.empty());
+    CHECK(smallProxy->animationDelaysMs.empty());
+
+    EditRecipe geometry;
+    EditOperation crop;
+    crop.kind = EditOperationKind::Crop;
+    crop.left = 0.25f; crop.top = 0.25f; crop.right = 0.75f; crop.bottom = 0.75f;
+    geometry.Append(crop);
+    EditOperation rotate;
+    rotate.kind = EditOperationKind::Rotate90;
+    rotate.quarterTurns = 1;
+    geometry.Append(rotate);
+    EditOperation scale;
+    scale.kind = EditOperationKind::Scale;
+    scale.scaleFactor = 2.0;
+    geometry.Append(scale);
+    const RecipeDimensions dimensions = ResolveEditRecipeDimensions(400u, 200u, geometry);
+    CHECK(dimensions.width == 200u && dimensions.height == 400u);
+    std::wstring error;
+    auto rendered = ApplyEditRecipe(source, geometry, {}, &error);
+    CHECK(rendered != nullptr && error.empty());
+    CHECK(rendered->width == dimensions.width && rendered->height == dimensions.height);
+    CHECK(!rendered->displayProxy && rendered->editPreview);
+    CHECK(rendered->sourceWidth == 400u && rendered->sourceHeight == 200u);
+    CHECK(rendered->outputWidth == dimensions.width && rendered->outputHeight == dimensions.height);
+    CHECK(rendered->recipeRevision == geometry.revision && rendered->maximumDecodedEdge == 0u);
+
+    EditRecipe proxyCrop;
+    EditOperation proxyCropOperation;
+    proxyCropOperation.kind = EditOperationKind::Crop;
+    proxyCropOperation.left = 0.0f; proxyCropOperation.top = 0.0f;
+    proxyCropOperation.right = 0.5f; proxyCropOperation.bottom = 0.5f;
+    proxyCrop.Append(proxyCropOperation);
+    auto proxyEdited = ApplyEditRecipe(*proxy, proxyCrop, {}, &error);
+    CHECK(proxyEdited != nullptr && error.empty());
+    CHECK(proxyEdited->displayProxy && proxyEdited->editPreview);
+    CHECK(proxyEdited->sourceWidth == 400u && proxyEdited->sourceHeight == 200u);
+    CHECK(proxyEdited->outputWidth == 200u && proxyEdited->outputHeight == 100u);
+    CHECK(proxyEdited->maximumDecodedEdge == 100u);
+
+    for (const auto& [width, height] : {std::pair<std::uint32_t, std::uint32_t>{1u, 100u},
+        {100u, 1u}, {1u, 1u}}) {
+        EditRecipe tooSmallCrop;
+        EditOperation fullCrop;
+        fullCrop.kind = EditOperationKind::Crop;
+        fullCrop.left = 0.0f; fullCrop.top = 0.0f;
+        fullCrop.right = 1.0f; fullCrop.bottom = 1.0f;
+        tooSmallCrop.Append(fullCrop);
+        CHECK(ResolveEditRecipeDimensions(width, height, tooSmallCrop).width == 0u);
+        CHECK(ResolveEditRecipeDimensions(width, height, tooSmallCrop).height == 0u);
+        DecodedImage tiny = MakeGradientImage(width, height);
+        CHECK(ApplyEditRecipe(tiny, tooSmallCrop, {}, &error) == nullptr);
+    }
+    CHECK(ResolveEditRecipeDimensions(2u, 2u, EditRecipe{}).width == 2u);
+    DecodedImage damaged;
+    damaged.width = 2u;
+    damaged.height = 2u;
+    damaged.srgbPixels.resize(15u);
+    EditRecipe rotateDamaged;
+    EditOperation rotateDamagedOperation;
+    rotateDamagedOperation.kind = EditOperationKind::Rotate90;
+    rotateDamaged.Append(rotateDamagedOperation);
+    CHECK(ApplyEditRecipe(damaged, rotateDamaged, {}, &error) == nullptr);
+    damaged.width = std::numeric_limits<std::uint32_t>::max();
+    damaged.height = 2u;
+    damaged.srgbPixels.clear();
+    CHECK(ApplyEditRecipe(damaged, rotateDamaged, {}, &error) == nullptr);
+
+    EditOperation flipHorizontal;
+    flipHorizontal.kind = EditOperationKind::FlipHorizontal;
+    EditRecipe horizontalRecipe;
+    horizontalRecipe.Append(flipHorizontal);
+    auto horizontal = ApplyEditRecipe(source, horizontalRecipe, {}, &error);
+    CHECK(horizontal != nullptr && error.empty());
+    CHECK(horizontal->width == source.width && horizontal->height == source.height);
+    for (std::uint32_t y = 0u; y < source.height; ++y) {
+        for (std::uint32_t x = 0u; x < source.width; ++x) {
+            const std::size_t actual = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+            const std::size_t expected = (static_cast<std::size_t>(y) * source.width +
+                source.width - 1u - x) * 4u;
+            CHECK(horizontal->srgbPixels[actual] == source.srgbPixels[expected]);
+        }
+    }
+
+    EditOperation flipVertical;
+    flipVertical.kind = EditOperationKind::FlipVertical;
+    EditRecipe verticalRecipe;
+    verticalRecipe.Append(flipVertical);
+    auto vertical = ApplyEditRecipe(source, verticalRecipe, {}, &error);
+    CHECK(vertical != nullptr && error.empty());
+    for (std::uint32_t y = 0u; y < source.height; ++y) {
+        for (std::uint32_t x = 0u; x < source.width; ++x) {
+            const std::size_t actual = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+            const std::size_t expected = (static_cast<std::size_t>(source.height - 1u - y) *
+                source.width + x) * 4u;
+            CHECK(vertical->srgbPixels[actual] == source.srgbPixels[expected]);
+        }
+    }
+
+    EditRecipe keyedRecipe;
+    EditOperation key;
+    key.kind = EditOperationKind::ChromaKey;
+    key.chromaSample = SampleChromaColor(source, 0u, 0u);
+    key.chromaMode = ChromaKeySelectionMode::Global;
+    key.tolerance = 100;
+    key.edgeRadius = 1;
+    keyedRecipe.Append(key);
+    auto keyed = ApplyEditRecipe(source, keyedRecipe, {}, &error);
+    CHECK(keyed != nullptr);
+    bool hasTransparency = false;
+    for (std::size_t offset = 3u; offset < keyed->srgbPixels.size(); offset += 4u) {
+        if (keyed->srgbPixels[offset] < 255u) { hasTransparency = true; break; }
+    }
+    CHECK(hasTransparency);
+
+    EditOperation subtractKey = key;
+    subtractKey.chromaCombineMode = ChromaKeyCombineMode::Subtract;
+    keyedRecipe.Append(subtractKey);
+    auto restoredRecipe = ApplyEditRecipe(source, keyedRecipe, {}, &error);
+    CHECK(restoredRecipe != nullptr && error.empty());
+    CHECK(restoredRecipe->srgbPixels == source.srgbPixels);
+
+    // Test EditRecipe simplification / cancellation of rotations and flips.
+    EditRecipe cancelRotateRecipe;
+    EditOperation rotCW;
+    rotCW.kind = EditOperationKind::Rotate90;
+    rotCW.quarterTurns = 1;
+    cancelRotateRecipe.Append(rotCW);
+    CHECK(!cancelRotateRecipe.Empty() && cancelRotateRecipe.operations.size() == 1u);
+    cancelRotateRecipe.Append(rotCW);
+    CHECK(cancelRotateRecipe.operations.size() == 1u && cancelRotateRecipe.operations.back().quarterTurns == 2);
+    cancelRotateRecipe.Append(rotCW);
+    CHECK(cancelRotateRecipe.operations.size() == 1u && cancelRotateRecipe.operations.back().quarterTurns == -1);
+    cancelRotateRecipe.Append(rotCW);
+    CHECK(cancelRotateRecipe.Empty());
+
+    EditRecipe cwCcwRecipe;
+    EditOperation rotCCW;
+    rotCCW.kind = EditOperationKind::Rotate90;
+    rotCCW.quarterTurns = -1;
+    cwCcwRecipe.Append(rotCW);
+    CHECK(!cwCcwRecipe.Empty());
+    cwCcwRecipe.Append(rotCCW);
+    CHECK(cwCcwRecipe.Empty());
+
+    EditRecipe flipTwiceRecipe;
+    flipTwiceRecipe.Append(flipHorizontal);
+    CHECK(!flipTwiceRecipe.Empty());
+    flipTwiceRecipe.Append(flipHorizontal);
+    CHECK(flipTwiceRecipe.Empty());
+
+    flipTwiceRecipe.Append(flipVertical);
+    CHECK(!flipTwiceRecipe.Empty());
+    flipTwiceRecipe.Append(flipVertical);
+    CHECK(flipTwiceRecipe.Empty());
+
+    CHECK(GlobalThreadPool().WorkerCount() >= 1u);
+}
+
+
+void TestCustomCompressionPlanning() {
+    using namespace fasticc;
+    CHECK(std::abs(RecommendedPrintPpi(20.0) - 300.0) < 0.001);
+    CHECK(RecommendedPrintPpi(50.0) < 300.0);
+    CHECK(RecommendedPrintPpi(100.0) < RecommendedPrintPpi(50.0));
+
+    CustomCompressionSpec px;
+    px.width = 1080.0;
+    px.height = 1350.0;
+    px.unit = CustomCompressionUnit::Pixels;
+    px.maximumBytes = 500000u;
+    const auto pxPlan = BuildCustomCompressionPlan(px, 2400u, 3000u);
+    CHECK(pxPlan.valid);
+    CHECK(pxPlan.width == 1080u);
+    CHECK(pxPlan.height == 1350u);
+    CHECK(!pxPlan.requiresUpscale);
+
+    const auto pxOversized = BuildCustomCompressionPlan(px, 800u, 1000u);
+    CHECK(pxOversized.valid);
+    CHECK(pxOversized.width == 800u && pxOversized.height == 1000u);
+    CHECK(!pxOversized.requiresUpscale);
+
+    CustomCompressionSpec muchLargerPx;
+    muchLargerPx.width = 4000.0;
+    muchLargerPx.height = 6000.0;
+    muchLargerPx.unit = CustomCompressionUnit::Pixels;
+    const auto muchLargerPlan = BuildCustomCompressionPlan(muchLargerPx, 2000u, 3000u);
+    CHECK(muchLargerPlan.valid);
+    CHECK(muchLargerPlan.width == 2000u && muchLargerPlan.height == 3000u);
+    CHECK(!muchLargerPlan.requiresUpscale);
+
+    CustomCompressionSpec sizeOnly;
+    sizeOnly.maximumBytes = 250000u;
+    const auto sizeOnlyPlan = BuildCustomCompressionPlan(sizeOnly, 2400u, 3000u);
+    CHECK(sizeOnlyPlan.valid);
+    CHECK(sizeOnlyPlan.width == 2400u && sizeOnlyPlan.height == 3000u);
+    CHECK(!sizeOnlyPlan.requiresUpscale);
+    CHECK(sizeOnlyPlan.physicalDpi == 0.0);
+
+    CustomCompressionSpec emptySpec;
+    CHECK(!BuildCustomCompressionPlan(emptySpec, 2400u, 3000u).valid);
+    CustomCompressionSpec oneSide;
+    oneSide.width = 1080.0;
+    oneSide.maximumBytes = 250000u;
+    CHECK(!BuildCustomCompressionPlan(oneSide, 2400u, 3000u).valid);
+
+    CustomCompressionSpec cm;
+    cm.width = 100.0;
+    cm.height = 150.0;
+    cm.unit = CustomCompressionUnit::Centimeters;
+    const auto cmPlan = BuildCustomCompressionPlan(cm, 3000u, 4500u);
+    CHECK(cmPlan.valid);
+    CHECK(cmPlan.width <= 3000u && cmPlan.height <= 4500u);
+    CHECK(!cmPlan.requiresUpscale);
+    CHECK(cmPlan.physicalDpi > 0.0 && cmPlan.physicalDpi < 300.0);
+
+    std::uint32_t nextW = 0u, nextH = 0u;
+    CHECK(ReduceDimensionsKeepingAspect(4000u, 5000u, 0.8, 0.92, nextW, nextH));
+    CHECK(nextW < 4000u && nextH < 5000u);
+    CHECK(std::abs(static_cast<double>(nextW) / nextH - 0.8) < 0.002);
+
+    CHECK(JpegDamageLevel(80) == CompressionDamageLevel::None);
+    CHECK(JpegDamageLevel(40) == CompressionDamageLevel::Noticeable);
+    CHECK(JpegDamageLevel(20) == CompressionDamageLevel::Severe);
+    CHECK(PngPaletteDamageLevel(192u) == CompressionDamageLevel::None);
+    CHECK(PngPaletteDamageLevel(64u) == CompressionDamageLevel::Noticeable);
+    CHECK(PngPaletteDamageLevel(16u) == CompressionDamageLevel::Severe);
+
+    std::uint32_t tinyW = 2u;
+    std::uint32_t tinyH = 3u;
+    CHECK(!ReduceDimensionsKeepingAspect(2u, 3u, 2.0 / 3.0, 0.5, tinyW, tinyH));
+    CHECK(tinyW == 2u && tinyH == 3u);
+    CHECK(AspectRatioRelativeError(1u, 1u, 2.0 / 3.0) > 0.01);
+
+    std::uint32_t ratioW = 2400u;
+    std::uint32_t ratioH = 3000u;
+    for (int step = 0; step < 64; ++step) {
+        std::uint32_t reducedW = ratioW;
+        std::uint32_t reducedH = ratioH;
+        if (!ReduceDimensionsKeepingAspect(
+                ratioW, ratioH, 4.0 / 5.0, step < 6 ? 0.92 : 0.85,
+                reducedW, reducedH)) {
+            break;
+        }
+        CHECK(reducedW < ratioW || reducedH < ratioH);
+        CHECK(AspectRatioRelativeError(reducedW, reducedH, 4.0 / 5.0) <= 0.001);
+        ratioW = reducedW;
+        ratioH = reducedH;
+    }
+
+    const std::array<std::uint8_t, 16> identical = {
+        10, 20, 30, 255, 40, 50, 60, 255,
+        70, 80, 90, 255, 100, 110, 120, 255};
+    auto damaged = identical;
+    damaged[0] = 80;
+    damaged[7] = 128;
+    CHECK(VisualDamageScorePbgra(
+        identical.data(), identical.data(), 2u, 2u) == 0.0);
+    CHECK(VisualDamageScorePbgra(
+        identical.data(), damaged.data(), 2u, 2u) > 0.0);
+}
+
+
+std::uint32_t TestPngCrc(const unsigned char* data, std::size_t size) {
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t index = 0; index < size; ++index) {
+        crc ^= data[index];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1u) != 0u ? 0xEDB88320u ^ (crc >> 1u) : crc >> 1u;
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+void AppendBigEndian32(std::vector<unsigned char>& bytes, std::uint32_t value) {
+    bytes.push_back(static_cast<unsigned char>((value >> 24u) & 0xFFu));
+    bytes.push_back(static_cast<unsigned char>((value >> 16u) & 0xFFu));
+    bytes.push_back(static_cast<unsigned char>((value >> 8u) & 0xFFu));
+    bytes.push_back(static_cast<unsigned char>(value & 0xFFu));
+}
+
+struct TestPngChunk {
+    std::array<char, 4> type{};
+    std::vector<unsigned char> data;
+};
+
+void AppendTestPngChunk(std::vector<unsigned char>& bytes, const TestPngChunk& chunk, bool corruptCrc = false) {
+    AppendBigEndian32(bytes, static_cast<std::uint32_t>(chunk.data.size()));
+    const std::size_t crcStart = bytes.size();
+    for (char c : chunk.type) bytes.push_back(static_cast<unsigned char>(c));
+    bytes.insert(bytes.end(), chunk.data.begin(), chunk.data.end());
+    std::uint32_t crc = TestPngCrc(bytes.data() + crcStart, 4u + chunk.data.size());
+    if (corruptCrc) crc ^= 1u;
+    AppendBigEndian32(bytes, crc);
+}
+
+std::filesystem::path WriteStructureTestPng(
+    const std::string& stem,
+    std::vector<TestPngChunk> chunks,
+    int corruptChunk = -1,
+    bool trailingByte = false) {
+    std::vector<unsigned char> bytes{137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u};
+    for (std::size_t index = 0; index < chunks.size(); ++index) {
+        AppendTestPngChunk(bytes, chunks[index], static_cast<int>(index) == corruptChunk);
+    }
+    if (trailingByte) bytes.push_back(0x42u);
+    const auto path = std::filesystem::temp_directory_path() / ("qiewer_" + stem + ".png");
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    stream.close();
+    return path;
+}
+
+std::vector<TestPngChunk> BasicStructureChunks(bool interlaced = false) {
+    std::vector<unsigned char> ihdr;
+    AppendBigEndian32(ihdr, 2u);
+    AppendBigEndian32(ihdr, 2u);
+    ihdr.push_back(8u); // bit depth
+    ihdr.push_back(6u); // RGBA
+    ihdr.push_back(0u); // compression
+    ihdr.push_back(0u); // filter
+    ihdr.push_back(interlaced ? 1u : 0u);
+    return {
+        TestPngChunk{{'I','H','D','R'}, ihdr},
+        TestPngChunk{{'I','D','A','T'}, {0x78u, 0x9Cu, 0x00u}},
+        TestPngChunk{{'I','E','N','D'}, {}},
+    };
+}
+
+void TestPngStructureValidation() {
+    using namespace fasticc;
+    PngStructureInfo info;
+
+    auto validPath = WriteStructureTestPng("png_structure_valid", BasicStructureChunks());
+    CHECK(ReadValidatedPngStructure(validPath, info) == PngStructureStatus::Ok);
+    CHECK(!info.interlaced());
+    CHECK(info.chunks.size() == 3u);
+    std::filesystem::remove(validPath);
+
+    auto adam7Path = WriteStructureTestPng("png_structure_adam7", BasicStructureChunks(true));
+    CHECK(ReadValidatedPngStructure(adam7Path, info) == PngStructureStatus::Ok);
+    CHECK(info.interlaced());
+    std::filesystem::remove(adam7Path);
+
+    auto badCrcPath = WriteStructureTestPng("png_structure_crc", BasicStructureChunks(), 1);
+    CHECK(ReadValidatedPngStructure(badCrcPath, info) == PngStructureStatus::CrcMismatch);
+    std::filesystem::remove(badCrcPath);
+
+    auto unknownCritical = BasicStructureChunks();
+    unknownCritical.insert(unknownCritical.begin() + 1,
+        TestPngChunk{{'A','B','C','D'}, {1u}});
+    auto unknownCriticalPath = WriteStructureTestPng("png_structure_unknown_critical", unknownCritical);
+    CHECK(ReadValidatedPngStructure(unknownCriticalPath, info) == PngStructureStatus::UnknownCriticalChunk);
+    std::filesystem::remove(unknownCriticalPath);
+
+    auto unsafeUnknown = BasicStructureChunks();
+    unsafeUnknown.insert(unsafeUnknown.begin() + 1,
+        TestPngChunk{{'v','p','A','T'}, {1u}});
+    auto unsafeUnknownPath = WriteStructureTestPng("png_structure_unknown_unsafe", unsafeUnknown);
+    CHECK(ReadValidatedPngStructure(unsafeUnknownPath, info) == PngStructureStatus::UnsafeUnknownAncillaryChunk);
+    std::filesystem::remove(unsafeUnknownPath);
+
+    auto safeUnknown = BasicStructureChunks();
+    safeUnknown.insert(safeUnknown.begin() + 1,
+        TestPngChunk{{'v','p','A','g'}, {1u}});
+    auto safeUnknownPath = WriteStructureTestPng("png_structure_unknown_safe", safeUnknown);
+    CHECK(ReadValidatedPngStructure(safeUnknownPath, info) == PngStructureStatus::Ok);
+    std::filesystem::remove(safeUnknownPath);
+
+    auto signedPng = BasicStructureChunks();
+    signedPng.insert(signedPng.begin() + 1,
+        TestPngChunk{{'d','S','I','G'}, {1u}});
+    auto signedPath = WriteStructureTestPng("png_structure_dsig", signedPng);
+    CHECK(ReadValidatedPngStructure(signedPath, info) == PngStructureStatus::UnsafeUnknownAncillaryChunk);
+    std::filesystem::remove(signedPath);
+
+    auto splitIdat = BasicStructureChunks();
+    splitIdat.insert(splitIdat.begin() + 2, TestPngChunk{{'t','E','X','t'}, {'x'}});
+    splitIdat.insert(splitIdat.begin() + 3, TestPngChunk{{'I','D','A','T'}, {0u}});
+    auto splitIdatPath = WriteStructureTestPng("png_structure_split_idat", splitIdat);
+    CHECK(ReadValidatedPngStructure(splitIdatPath, info) == PngStructureStatus::InvalidOrdering);
+    std::filesystem::remove(splitIdatPath);
+
+    auto trailingPath = WriteStructureTestPng("png_structure_trailing", BasicStructureChunks(), -1, true);
+    CHECK(ReadValidatedPngStructure(trailingPath, info) == PngStructureStatus::InvalidOrdering);
+    std::filesystem::remove(trailingPath);
+}
+
+
+void TestPngRgbaQuantizer() {
+    constexpr unsigned int width = 64u;
+    constexpr unsigned int height = 16u;
+    std::vector<std::uint8_t> pbgra(static_cast<std::size_t>(width) * height * 4u);
+    for (unsigned int y = 0u; y < height; ++y) {
+        for (unsigned int x = 0u; x < width; ++x) {
+            const std::uint8_t alpha = static_cast<std::uint8_t>((x * 255u) / (width - 1u));
+            const auto premultiply = [alpha](unsigned int value) -> std::uint8_t {
+                return static_cast<std::uint8_t>((value * alpha + 127u) / 255u);
+            };
+            const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4u;
+            pbgra[offset + 0u] = premultiply(40u);
+            pbgra[offset + 1u] = premultiply(80u);
+            pbgra[offset + 2u] = premultiply(200u);
+            pbgra[offset + 3u] = alpha;
+        }
+    }
+
+    fasticc::PngIndexedImage indexed;
+    CHECK(fasticc::QuantizePbgraToIndexed(
+        pbgra.data(), width, height, 16u, indexed));
+    CHECK(indexed.indices.size() == static_cast<std::size_t>(width) * height);
+    CHECK(indexed.paletteArgb.size() >= 2u && indexed.paletteArgb.size() <= 16u);
+    std::set<unsigned int> alphaLevels;
+    for (std::uint32_t color : indexed.paletteArgb) {
+        alphaLevels.insert(static_cast<unsigned int>((color >> 24u) & 0xFFu));
+    }
+    CHECK(alphaLevels.size() >= 4u);
+    for (std::uint8_t index : indexed.indices) {
+        CHECK(static_cast<std::size_t>(index) < indexed.paletteArgb.size());
+    }
+
+    fasticc::PngQuantizationPlan plan;
+    CHECK(fasticc::BuildPbgraQuantizationPlan(
+        pbgra.data(), width, height, {16u, 8u, 4u, 2u}, plan));
+    CHECK(plan.baseIndices.size() == static_cast<std::size_t>(width) * height);
+    CHECK(plan.levels.size() == 4u);
+    for (unsigned int colors : {16u, 8u, 4u, 2u}) {
+        fasticc::PngIndexedImage level;
+        CHECK(fasticc::MaterializePbgraQuantizationLevel(plan, colors, level));
+        CHECK(level.indices.size() == plan.baseIndices.size());
+        CHECK(level.paletteArgb.size() >= 2u && level.paletteArgb.size() <= colors);
+        for (std::uint8_t index : level.indices) {
+            CHECK(static_cast<std::size_t>(index) < level.paletteArgb.size());
+        }
+    }
+}
+
+void TestPngPerceptualQuality() {
+    using namespace fasticc;
+    DecodedImage source;
+    source.width = 128u;
+    source.height = 48u;
+    source.sourceWidth = source.width;
+    source.sourceHeight = source.height;
+    source.srgbPixels.resize(static_cast<std::size_t>(source.width) * source.height * 4u);
+    for (UINT y = 0u; y < source.height; ++y) {
+        for (UINT x = 0u; x < source.width; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * source.width + x) * 4u;
+            const BYTE alpha = x < 16u ? 0u :
+                (x < 48u ? static_cast<BYTE>((x - 16u) * 255u / 31u) : 255u);
+            const int r = static_cast<int>((x * 255u) / (source.width - 1u));
+            const int g = static_cast<int>((y * 255u) / (source.height - 1u));
+            const int b = static_cast<int>(((x + y * 3u) * 255u) /
+                (source.width - 1u + (source.height - 1u) * 3u));
+            const auto premultiply = [alpha](int value) -> BYTE {
+                return static_cast<BYTE>((value * static_cast<int>(alpha) + 127) / 255);
+            };
+            source.srgbPixels[offset + 0u] = premultiply(b);
+            source.srgbPixels[offset + 1u] = premultiply(g);
+            source.srgbPixels[offset + 2u] = premultiply(r);
+            source.srgbPixels[offset + 3u] = alpha;
+        }
+    }
+
+    DecodedImage q100;
+    PngPerceptualStats stats100;
+    CHECK(ApplyPngPerceptualQuantization(source, 100, q100, &stats100));
+    CHECK(q100.width == source.width && q100.height == source.height);
+    CHECK(q100.srgbPixels == source.srgbPixels);
+    CHECK(!stats100.changed);
+
+    DecodedImage q90;
+    PngPerceptualStats stats90;
+    CHECK(ApplyPngPerceptualQuantization(source, 90, q90, &stats90));
+    CHECK(q90.width == source.width && q90.height == source.height);
+    CHECK(q90.srgbPixels.size() == source.srgbPixels.size());
+    CHECK(stats90.quality == 90);
+    CHECK(stats90.baseLumaStep >= 2 && stats90.baseLumaStep <= 6);
+    CHECK(stats90.baseChromaStep == stats90.baseLumaStep);
+    CHECK(stats90.alphaKind == PngAlphaKind::ExtensiveSemiTransparent);
+    bool rgbChanged = false;
+    for (std::size_t offset = 0u; offset + 3u < q90.srgbPixels.size(); offset += 4u) {
+        CHECK(q90.srgbPixels[offset + 3u] == source.srgbPixels[offset + 3u]);
+        const BYTE alpha = q90.srgbPixels[offset + 3u];
+        CHECK(q90.srgbPixels[offset + 0u] <= alpha);
+        CHECK(q90.srgbPixels[offset + 1u] <= alpha);
+        CHECK(q90.srgbPixels[offset + 2u] <= alpha);
+        if (q90.srgbPixels[offset + 0u] != source.srgbPixels[offset + 0u] ||
+            q90.srgbPixels[offset + 1u] != source.srgbPixels[offset + 1u] ||
+            q90.srgbPixels[offset + 2u] != source.srgbPixels[offset + 2u]) {
+            rgbChanged = true;
+        }
+        if (alpha == 0u) {
+            CHECK(q90.srgbPixels[offset + 0u] == 0u);
+            CHECK(q90.srgbPixels[offset + 1u] == 0u);
+            CHECK(q90.srgbPixels[offset + 2u] == 0u);
+        }
+    }
+    CHECK(rgbChanged);
+
+    // Lower qualities may increase RGB error, but alpha and premultiplied-edge
+    // invariants remain exact at every quality. This covers the custom size
+    // search, which can legitimately descend below Q90 before resizing.
+    for (const int quality : {70, 50, 1}) {
+        DecodedImage candidate;
+        PngPerceptualStats stats;
+        CHECK(ApplyPngPerceptualQuantization(source, quality, candidate, &stats));
+        CHECK(candidate.width == source.width && candidate.height == source.height);
+        CHECK(candidate.srgbPixels.size() == source.srgbPixels.size());
+        for (std::size_t offset = 0u; offset + 3u < candidate.srgbPixels.size(); offset += 4u) {
+            const BYTE alpha = source.srgbPixels[offset + 3u];
+            CHECK(candidate.srgbPixels[offset + 3u] == alpha);
+            CHECK(candidate.srgbPixels[offset + 0u] <= alpha);
+            CHECK(candidate.srgbPixels[offset + 1u] <= alpha);
+            CHECK(candidate.srgbPixels[offset + 2u] <= alpha);
+        }
+    }
+}
+
+void TestSplitRuntime() {
+    using namespace fasticc;
+
+    SplitDetectionResult initial;
+    initial.kind = SplitLayoutKind::LongImage;
+    initial.sourceWidth = 100u;
+    initial.sourceHeight = 100u;
+    initial.boundaries.push_back({SplitOrientation::Horizontal, SplitBoundaryType::SeparatorBand, 40, 50});
+    SplitSession session;
+    session.Reset(initial);
+    const auto preview = session.PreviewRects();
+    CHECK(preview.size() == 2u);
+    CHECK(preview[0].top == 0 && preview[0].bottom == 40);
+    CHECK(preview[1].top == 50 && preview[1].bottom == 100);
+    const auto exported = session.ExportRects(1);
+    CHECK(exported.size() == 2u);
+    CHECK(exported[0].left == 1 && exported[0].top == 1 && exported[0].right == 99 && exported[0].bottom == 39);
+    CHECK(exported[1].left == 1 && exported[1].top == 51 && exported[1].right == 99 && exported[1].bottom == 99);
+
+    const SplitBoundary beforeDrag = session.Detection().boundaries[0];
+    const SplitBoundary afterDrag{SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 70, 70};
+    CHECK(session.CommitDraggedBoundary(0u, beforeDrag, afterDrag));
+    const auto draggedPreview = session.PreviewRects();
+    CHECK(draggedPreview.size() == 2u);
+    CHECK(draggedPreview[0].bottom == 70 && draggedPreview[1].top == 70);
+    CHECK(session.Undo());
+    CHECK(session.Detection().boundaries[0].start == 40 && session.Detection().boundaries[0].end == 50);
+
+    CHECK(session.AddBoundary({SplitOrientation::Vertical, SplitBoundaryType::DirectCut, 50, 50}));
+    CHECK(session.Detection().kind == SplitLayoutKind::Grid);
+    CHECK(session.Detection().rows == 2 && session.Detection().cols == 2);
+    CHECK(session.CanUndo());
+    CHECK(session.Undo());
+    CHECK(session.Detection().kind == SplitLayoutKind::LongImage);
+
+    constexpr std::uint32_t width = 300u;
+    constexpr std::uint32_t height = 200u;
+    std::vector<BYTE> pixels(static_cast<std::size_t>(width) * height * 4u, 255u);
+    for (std::uint32_t y = 0u; y < height; ++y) {
+        for (std::uint32_t x = 0u; x < width; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4u;
+            const bool separator = (x >= 98u && x <= 102u) || (x >= 198u && x <= 202u) ||
+                (y >= 98u && y <= 102u);
+            const BYTE value = separator ? 245u : static_cast<BYTE>(40u + ((x / 100u) + (y / 100u) * 3u) * 28u);
+            pixels[offset + 0u] = value;
+            pixels[offset + 1u] = value;
+            pixels[offset + 2u] = value;
+            pixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView view{width, height, width * 4u, pixels.data()};
+    const SplitDetectionResult forced = DetectForcedGridSplit(view, 2, 3);
+    CHECK(forced.kind == SplitLayoutKind::Grid);
+    CHECK(forced.rows == 2 && forced.cols == 3);
+    CHECK(std::count_if(forced.boundaries.begin(), forced.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Horizontal;
+    }) == 1);
+    CHECK(std::count_if(forced.boundaries.begin(), forced.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Vertical;
+    }) == 2);
+    CHECK(std::any_of(forced.boundaries.begin(), forced.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Horizontal && boundary.Center() == 100;
+    }));
+    CHECK(std::any_of(forced.boundaries.begin(), forced.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Vertical && boundary.Center() == 100;
+    }));
+    CHECK(std::any_of(forced.boundaries.begin(), forced.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Vertical && boundary.Center() == 200;
+    }));
+
+    // SuperSpliter auto detection only accepts square 4x4/3x3/2x2 layouts.
+    // A rectangular 2x3 frame remains available through forced manual grid mode,
+    // but must not win automatic detection merely because its border is uniform.
+    constexpr std::uint32_t framedWidth = 300u;
+    constexpr std::uint32_t framedHeight = 200u;
+    std::vector<BYTE> framedPixels(static_cast<std::size_t>(framedWidth) * framedHeight * 4u, 255u);
+    for (std::uint32_t y = 0u; y < framedHeight; ++y) {
+        for (std::uint32_t x = 0u; x < framedWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * framedWidth + x) * 4u;
+            const bool separator = x < 8u || x >= 292u || y < 8u || y >= 192u ||
+                (x >= 98u && x < 106u) || (x >= 198u && x < 206u) ||
+                (y >= 96u && y < 104u);
+            const BYTE value = separator ? 245u :
+                static_cast<BYTE>(40u + ((x / 100u) + (y / 100u) * 3u) * 28u);
+            framedPixels[offset + 0u] = value;
+            framedPixels[offset + 1u] = value;
+            framedPixels[offset + 2u] = value;
+            framedPixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView framedView{framedWidth, framedHeight, framedWidth * 4u, framedPixels.data()};
+    const SplitDetectionResult framed = DetectSplitLayout(framedView);
+    CHECK(framed.kind == SplitLayoutKind::LongImage);
+
+    constexpr std::uint32_t squareSize = 240u;
+    std::vector<BYTE> squarePixels(static_cast<std::size_t>(squareSize) * squareSize * 4u, 255u);
+    for (std::uint32_t y = 0u; y < squareSize; ++y) {
+        for (std::uint32_t x = 0u; x < squareSize; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * squareSize + x) * 4u;
+            const bool right = x >= squareSize / 2u;
+            const bool bottom = y >= squareSize / 2u;
+            const BYTE red = right ? 220u : 35u;
+            const BYTE green = bottom ? 210u : 45u;
+            const BYTE blue = static_cast<BYTE>((right == bottom) ? 55u : 185u);
+            squarePixels[offset + 0u] = blue;
+            squarePixels[offset + 1u] = green;
+            squarePixels[offset + 2u] = red;
+            squarePixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView squareView{squareSize, squareSize, squareSize * 4u, squarePixels.data()};
+    const SplitDetectionResult square = DetectSplitLayout(squareView);
+    CHECK(square.kind == SplitLayoutKind::Grid);
+    CHECK(square.rows == 2 && square.cols == 2);
+    CHECK(square.boundaries.size() == 2u);
+
+    constexpr std::uint32_t longWidth = 220u;
+    constexpr std::uint32_t longHeight = 600u;
+    std::vector<BYTE> longPixels(static_cast<std::size_t>(longWidth) * longHeight * 4u, 255u);
+    for (std::uint32_t y = 0u; y < longHeight; ++y) {
+        for (std::uint32_t x = 0u; x < longWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * longWidth + x) * 4u;
+            const bool separator = x < 7u || x >= 213u || y < 7u || y >= 593u ||
+                (y >= 195u && y < 207u) || (y >= 390u && y < 408u);
+            const BYTE value = separator ? 242u : static_cast<BYTE>(60u + (y / 200u) * 45u + (x % 17u));
+            longPixels[offset + 0u] = value;
+            longPixels[offset + 1u] = value;
+            longPixels[offset + 2u] = value;
+            longPixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView longView{longWidth, longHeight, longWidth * 4u, longPixels.data()};
+    const SplitDetectionResult longResult = DetectSplitLayout(longView);
+    CHECK(longResult.kind == SplitLayoutKind::LongImage);
+    CHECK(longResult.rows == 3 && longResult.cols == 1);
+    CHECK(longResult.boundaries.size() == 2u);
+    CHECK(std::all_of(longResult.boundaries.begin(), longResult.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Horizontal &&
+            boundary.type == SplitBoundaryType::SeparatorBand;
+    }));
+    CHECK(longResult.boundaries[0].start <= 195 && longResult.boundaries[0].end >= 207);
+    CHECK(longResult.boundaries[1].start <= 390 && longResult.boundaries[1].end >= 408);
+    const auto exportBoundaries = ResolveLongExportBoundaries(longView, longResult.boundaries);
+    CHECK(exportBoundaries[0].start <= 195 && exportBoundaries[0].end >= 207);
+    CHECK(exportBoundaries[1].start <= 390 && exportBoundaries[1].end >= 408);
+    const auto locallyRefined = RefineSplitBoundary(
+        longView, SplitOrientation::Horizontal, 300);
+    CHECK(std::abs(locallyRefined.Center() - 300) <= 12);
+
+    // A user may drop a guide beside a separator instead of exactly on it.  At
+    // export the local refine must prefer the quiet bright separator over a
+    // nearby, high-contrast textured subject edge; the on-canvas guide itself
+    // remains at the user position until this export-only step.
+    std::vector<BYTE> anchoredPixels = longPixels;
+    for (std::uint32_t y = 211u; y < 215u; ++y) {
+        for (std::uint32_t x = 0u; x < longWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * longWidth + x) * 4u;
+            const BYTE value = (x & 1u) != 0u ? 255u : 0u;
+            anchoredPixels[offset + 0u] = value;
+            anchoredPixels[offset + 1u] = value;
+            anchoredPixels[offset + 2u] = value;
+        }
+    }
+    const SplitImageView anchoredView{longWidth, longHeight, longWidth * 4u, anchoredPixels.data()};
+    const std::vector<SplitBoundary> manualAnchor{
+        SplitBoundary{SplitOrientation::Horizontal, SplitBoundaryType::DirectCut, 214, 214},
+    };
+    const auto anchoredExport = ResolveLongExportBoundaries(anchoredView, manualAnchor);
+    auto itAnchor = std::find_if(anchoredExport.begin(), anchoredExport.end(), [](const SplitBoundary& b) {
+        return b.orientation == SplitOrientation::Horizontal && b.start > 0 && b.end < static_cast<int>(longHeight);
+    });
+    CHECK(itAnchor != anchoredExport.end());
+    CHECK(itAnchor->type == SplitBoundaryType::SeparatorBand);
+    CHECK(itAnchor->start <= 195 && itAnchor->end >= 207);
+    const auto anchoredRects = BuildSplitRects(longWidth, longHeight, anchoredExport, 1);
+    CHECK(anchoredRects.size() == 2u);
+    CHECK(anchoredRects.front().top >= 1u && anchoredRects.back().bottom <= longHeight - 1u);
+
+    constexpr std::uint32_t wideWidth = 600u;
+    constexpr std::uint32_t wideHeight = 220u;
+    std::vector<BYTE> widePixels(static_cast<std::size_t>(wideWidth) * wideHeight * 4u, 255u);
+    for (std::uint32_t y = 0u; y < wideHeight; ++y) {
+        for (std::uint32_t x = 0u; x < wideWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * wideWidth + x) * 4u;
+            const bool separator = (x >= 195u && x < 207u) || (x >= 390u && x < 408u);
+            const BYTE value = separator ? 242u : static_cast<BYTE>(60u + (x / 200u) * 45u + (y % 17u));
+            widePixels[offset + 0u] = value;
+            widePixels[offset + 1u] = value;
+            widePixels[offset + 2u] = value;
+            widePixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView wideView{wideWidth, wideHeight, wideWidth * 4u, widePixels.data()};
+    const SplitDetectionResult wideResult = DetectSplitLayout(wideView);
+    CHECK(wideResult.kind == SplitLayoutKind::WideImage);
+    CHECK(wideResult.rows == 1 && wideResult.cols == 3);
+    CHECK(wideResult.boundaries.size() == 2u);
+    CHECK(std::all_of(wideResult.boundaries.begin(), wideResult.boundaries.end(), [](const SplitBoundary& boundary) {
+        return boundary.orientation == SplitOrientation::Vertical;
+    }));
+    const auto wideExportBoundaries = ResolveLongExportBoundaries(wideView, wideResult.boundaries);
+    CHECK(wideExportBoundaries[0].start <= 195 && wideExportBoundaries[0].end >= 207);
+    CHECK(wideExportBoundaries[1].start <= 390 && wideExportBoundaries[1].end >= 408);
+
+    // Regression: adding panels must not make the minimum peak distance grow with
+    // the entire strip height. All six seams in this 5:1 image must survive NMS,
+    // including the first and last seams rather than only the central pair.
+    constexpr std::uint32_t manyWidth = 220u;
+    constexpr std::uint32_t manyHeight = 1100u;
+    constexpr std::array<std::uint32_t, 6> seamStarts{145u, 300u, 455u, 610u, 765u, 920u};
+    std::vector<BYTE> manyPixels(static_cast<std::size_t>(manyWidth) * manyHeight * 4u, 255u);
+    for (std::uint32_t y = 0u; y < manyHeight; ++y) {
+        bool separator = false;
+        for (const std::uint32_t seam : seamStarts) {
+            if (y >= seam && y < seam + 10u) {
+                separator = true;
+                break;
+            }
+        }
+        for (std::uint32_t x = 0u; x < manyWidth; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * manyWidth + x) * 4u;
+            const BYTE value = separator ? 244u :
+                static_cast<BYTE>(45u + ((y / 155u) % 7u) * 19u + (x % 13u));
+            manyPixels[offset + 0u] = value;
+            manyPixels[offset + 1u] = value;
+            manyPixels[offset + 2u] = value;
+            manyPixels[offset + 3u] = 255u;
+        }
+    }
+    SplitImageView manyView{manyWidth, manyHeight, manyWidth * 4u, manyPixels.data()};
+    const SplitDetectionResult manyResult = DetectSplitLayout(manyView);
+    CHECK(manyResult.kind == SplitLayoutKind::LongImage);
+    CHECK(manyResult.rows == 7 && manyResult.cols == 1);
+    CHECK(manyResult.boundaries.size() == seamStarts.size());
+    for (std::size_t i = 0; i < seamStarts.size(); ++i) {
+        CHECK(manyResult.boundaries[i].start >= static_cast<int>(seamStarts[i]) - 8);
+        CHECK(manyResult.boundaries[i].end <= static_cast<int>(seamStarts[i] + 10u) + 8);
+    }
+}
+
+
+
+void TestEditSessionStateEngine() {
+    using namespace fasticc;
+    DecodedImage source = MakeGradientImage(80u, 60u);
+
+    EditSession session;
+    session.Begin(source.width, source.height);
+    CHECK(session.Active());
+    CHECK(!session.HasUnsavedChanges());
+    CHECK(!session.CanUndo());
+
+    session.State().color.exposureEv = 0.75f;
+    session.State().color.contrast = 18.0f;
+    session.State().color.hslHueDegrees = 14.0f;
+    CHECK(session.Checkpoint(L"颜色调整"));
+    CHECK(session.HasUnsavedChanges());
+    CHECK(session.CanUndo());
+    {
+        const auto history = session.History();
+        CHECK(history.size() == 2u);
+        CHECK(history[0].label == L"原始状态");
+        CHECK(history[1].label == L"颜色调整");
+        CHECK(session.CurrentHistoryIndex() == 1u);
+    }
+
+    auto adjusted = RenderEditSession(source, session.State(), {}, {}, nullptr);
+    CHECK(adjusted != nullptr);
+    CHECK(adjusted->width == source.width && adjusted->height == source.height);
+    CHECK(adjusted->srgbPixels != source.srgbPixels);
+
+    session.State().crop.enabled = true;
+    session.State().crop.left = 0.10f;
+    session.State().crop.top = 0.20f;
+    session.State().crop.right = 0.90f;
+    session.State().crop.bottom = 0.80f;
+    session.State().crop.rotationDegrees = 8.0f;
+    session.State().crop.scale = 1.0;
+    CHECK(session.Checkpoint(L"裁剪缩放"));
+    auto cropped = RenderEditSession(source, session.State(), {}, {}, nullptr);
+    CHECK(cropped != nullptr);
+    CHECK(cropped->width < source.width && cropped->height < source.height);
+
+    const auto originalPoint = MapRenderedPointToOriginal(0.5f, 0.5f, session.State().crop);
+    CHECK(std::fabs(originalPoint.u - 0.5f) < 0.001f);
+    CHECK(std::fabs(originalPoint.v - 0.5f) < 0.001f);
+    const auto roundTrip = MapOriginalPointToRendered(originalPoint.u, originalPoint.v, session.State().crop);
+    CHECK(std::fabs(roundTrip.u - 0.5f) < 0.001f);
+    CHECK(std::fabs(roundTrip.v - 0.5f) < 0.001f);
+
+    auto& mask = session.State().mask.MutableAlpha(source.width, source.height);
+    mask[0] = 0u;
+    CHECK(session.Checkpoint(L"抠像 Mask"));
+    auto maskedNoCrop = RenderEditSession(source, session.State(), EditSessionRenderOptions{false, false, false}, {}, nullptr);
+    CHECK(maskedNoCrop != nullptr);
+    CHECK(maskedNoCrop->srgbPixels[3] == 0u);
+
+    AnnotationObject annotation;
+    annotation.tool = RedactToolKind::Rectangle;
+    annotation.effect = RedactEffectKind::SolidBlack;
+    annotation.points = {{0.2f, 0.2f}, {0.35f, 0.35f}};
+    const auto annotationId = session.State().annotation.Add(annotation);
+    CHECK(annotationId != 0u);
+    CHECK(session.Checkpoint(L"批注打码"));
+
+    CHECK(session.Undo());
+    CHECK(session.State().annotation.Empty());
+    CHECK(session.Redo());
+    CHECK(!session.State().annotation.Empty());
+
+    session.MarkSaved();
+    CHECK(!session.HasUnsavedChanges());
+    session.State().color.invert = true;
+    CHECK(session.Checkpoint(L"反相"));
+    CHECK(session.HasUnsavedChanges());
+    CHECK(session.Undo());
+    CHECK(!session.HasUnsavedChanges());
+
+    // The history panel is only a projection of the Undo/Redo stacks: jumping
+    // through it must preserve the same current state and discard redo on branch.
+    CHECK(session.JumpToHistory(0u));
+    CHECK(session.CurrentHistoryIndex() == 0u);
+    CHECK(!session.State().color.invert);
+    CHECK(session.JumpToHistory(session.History().size() - 1u));
+    CHECK(session.State().color.invert);
+    CHECK(session.JumpToHistory(1u));
+    session.State().color.saturation = 0.25f;
+    CHECK(session.Checkpoint(L"新的颜色调整"));
+    CHECK(session.CurrentHistoryIndex() == session.History().size() - 1u);
+    CHECK(!session.CanRedo());
+}
+
+void TestCompareFamilyParsing() {
+    using namespace fasticc;
+
+    const auto a0 = DescribeCompareFamilyPath(
+        L"C:/images/6b708b81jw1efd7blfrf8j20hs0npjv0-gigapixel-standard-scale-2_00x__00_original.jpg");
+    const auto a1 = DescribeCompareFamilyPath(
+        L"C:/images/6b708b81jw1efd7blfrf8j20hs0npjv0-gigapixel-standard-scale-2_00x__01_v72.jpg");
+    CHECK(a0.valid() && a1.valid());
+    CHECK(SameCompareFamily(a0, a1));
+    CHECK(a0.familyKey == L"6b708b81jw1efd7blfrf8j20hs0npjv0-gigapixel-standard-scale-2_00x");
+    CHECK(a0.variantKey == L"original" && a0.variantLabel == L"original" && a0.ordinal == 0);
+    CHECK(a1.variantKey == L"v72" && a1.variantLabel == L"v72" && a1.ordinal == 1);
+
+    const auto dsc0 = DescribeCompareFamilyPath(L"C:/images/_DSC5674__00_original.jpg");
+    const auto dsc5 = DescribeCompareFamilyPath(L"C:/images/_DSC5674__05_crossrepair.jpg");
+    CHECK(SameCompareFamily(dsc0, dsc5));
+    CHECK(dsc0.familyKey == L"_dsc5674");
+    CHECK(dsc5.variantKey == L"crossrepair" && dsc5.ordinal == 5);
+
+    const auto long0 = DescribeCompareFamilyPath(
+        L"C:/images/chatgpt-image-2x-20260809-230834_No.33-lanczos__00_original.jpg");
+    const auto long4 = DescribeCompareFamilyPath(
+        L"C:/images/chatgpt-image-2x-20260809-230834_No.33-lanczos__04_polyrect.jpg");
+    CHECK(SameCompareFamily(long0, long4));
+    CHECK(long0.familyKey == L"chatgpt-image-2x-20260809-230834_no.33-lanczos");
+
+    const auto genericBase = DescribeCompareFamilyPath(L"C:/images/a.jpg");
+    const auto generic1 = DescribeCompareFamilyPath(L"C:/images/a_1.jpg");
+    const auto genericFinal = DescribeCompareFamilyPath(L"C:/images/a_final.jpg");
+    const auto genericB = DescribeCompareFamilyPath(L"C:/images/b.jpg");
+    CHECK(SameCompareFamily(genericBase, generic1));
+    CHECK(SameCompareFamily(genericBase, genericFinal));
+    CHECK(!SameCompareFamily(genericBase, genericB));
+    CHECK(generic1.variantKey == L"1" && generic1.variantLabel == L"1" && generic1.ordinal == 1);
+    CHECK(genericFinal.variantKey == L"final" && genericFinal.variantLabel == L"final");
+
+    const auto numericTail = DescribeCompareFamilyPath(L"C:/images/render_v72_01.jpg");
+    CHECK(numericTail.explicitVariant);
+    CHECK(numericTail.variantKey == L"01" && numericTail.variantLabel == L"v72");
+
+    // Ordinary separators inside a real base filename are not version boundaries.
+    const auto ordinary = DescribeCompareFamilyPath(L"C:/images/holiday-trip_20260818.jpg");
+    CHECK(ordinary.familyKey == L"holiday-trip_20260818");
+    CHECK(ordinary.variantKey == L"original");
+    CHECK(!ordinary.explicitVariant && ordinary.variantLabel.empty());
+
+    CHECK(CompareFamilyVariantMatchScore(a1, a1) > CompareFamilyVariantMatchScore(a1, a0));
+    CHECK(CompareFamilyVariantMatchScore(a0, dsc0) > CompareFamilyVariantMatchScore(a0, dsc5));
+}
+
+void TestOklchBlackWhitePreview() {
+    using namespace fasticc;
+    // BGRA pixels: red, green, blue, neutral gray, transparent colored pixel.
+    std::vector<BYTE> source = {
+        0u,   0u, 255u, 255u,
+        0u, 255u,   0u, 255u,
+      255u,   0u,   0u, 255u,
+      128u, 128u, 128u, 255u,
+       20u,  40u,  80u,   0u,
+    };
+    std::vector<BYTE> gray;
+    CHECK(ConvertPremultipliedBgraToOklchGray(source, 5u, 1u, gray));
+    CHECK(gray.size() == source.size());
+    for (std::size_t offset = 0; offset < gray.size(); offset += 4u) {
+        CHECK(gray[offset + 0u] == gray[offset + 1u]);
+        CHECK(gray[offset + 1u] == gray[offset + 2u]);
+        CHECK(gray[offset + 3u] == source[offset + 3u]);
+    }
+    // OKLCH L with C=0 produces these perceptual neutral values (±1 for
+    // platform pow/cbrt rounding differences).
+    CHECK(std::abs(static_cast<int>(gray[2]) - 136) <= 1);   // red
+    CHECK(std::abs(static_cast<int>(gray[6]) - 211) <= 1);   // green
+    CHECK(std::abs(static_cast<int>(gray[10]) - 86) <= 1);   // blue
+    CHECK(std::abs(static_cast<int>(gray[14]) - 128) <= 1);  // neutral remains neutral
+    CHECK(gray[16] == 0u && gray[17] == 0u && gray[18] == 0u && gray[19] == 0u);
+
+    // Premultiplied alpha must remain premultiplied and preserve alpha exactly.
+    std::vector<BYTE> translucent = {25u, 50u, 100u, 128u};
+    CHECK(ConvertPremultipliedBgraToOklchGray(translucent, 1u, 1u, gray));
+    CHECK(gray[0] == gray[1] && gray[1] == gray[2]);
+    CHECK(gray[3] == 128u);
+    CHECK(gray[0] <= gray[3]);
+}
+
+void TestSplitAutoOptimizeAndInvert() {
+    using namespace fasticc;
+    DecodedImage source = MakeGradientImage(64u, 48u);
+    AutoOptimizePlan plan;
+    plan.whiteBalanceApplied = true;
+    plan.levelsApplied = true;
+    plan.shadowAb = {3.0f, -2.0f};
+    plan.midtoneAb = {5.0f, -3.0f};
+    plan.highlightAb = {2.0f, -1.0f};
+    plan.blackPoint = 0.04f;
+    plan.whitePoint = 0.94f;
+    plan.shadowStrength = 10.0f;
+    plan.highlightStrength = 8.0f;
+
+    auto lum = ApplyAutoOptimizeSplit(source, plan, 1.0f, 0.0f, {}, false);
+    auto color = ApplyAutoOptimizeSplit(source, plan, 0.0f, 1.0f, {}, false);
+    CHECK(lum != nullptr && color != nullptr);
+    CHECK(lum->srgbPixels != source.srgbPixels);
+    CHECK(color->srgbPixels != source.srgbPixels);
+    CHECK(lum->srgbPixels != color->srgbPixels);
+
+    std::shared_ptr<DecodedImage> combinedLum;
+    std::shared_ptr<DecodedImage> combinedColor;
+    CHECK(BuildAutoOptimizeComponents(source, plan, combinedLum, combinedColor, {}, false));
+    CHECK(combinedLum != nullptr && combinedColor != nullptr);
+    CHECK(combinedLum->displayPixels.empty());
+    CHECK(combinedColor->displayPixels.empty());
+    CHECK(combinedLum->srgbPixels == lum->srgbPixels);
+    CHECK(combinedColor->srgbPixels == color->srgbPixels);
+
+    auto onlyLum = ComposeAutoOptimizeComponents(source, *lum, *color, 1.0f, 0.0f, false);
+    auto onlyColor = ComposeAutoOptimizeComponents(source, *lum, *color, 0.0f, 1.0f, false);
+    CHECK(onlyLum != nullptr && onlyColor != nullptr);
+    CHECK(onlyLum->srgbPixels != onlyColor->srgbPixels);
+
+    EditRecipe invertOnce;
+    EditOperation invert;
+    invert.kind = EditOperationKind::Invert;
+    invertOnce.Append(invert);
+    std::wstring error;
+    auto inverted = ApplyEditRecipe(source, invertOnce, {}, &error);
+    CHECK(inverted != nullptr && error.empty());
+    CHECK(inverted->srgbPixels[0] == static_cast<BYTE>(255u - source.srgbPixels[0]));
+    CHECK(inverted->srgbPixels[1] == static_cast<BYTE>(255u - source.srgbPixels[1]));
+    CHECK(inverted->srgbPixels[2] == static_cast<BYTE>(255u - source.srgbPixels[2]));
+    CHECK(inverted->srgbPixels[3] == source.srgbPixels[3]);
+    CHECK(inverted->displayPixels.empty());
+
+    EditRecipe invertTwice = invertOnce;
+    invertTwice.Append(invert);
+    auto restored = ApplyEditRecipe(source, invertTwice, {}, &error);
+    CHECK(restored != nullptr && error.empty());
+    CHECK(restored->srgbPixels == source.srgbPixels);
+
+    DecodedImage alpha = source;
+    alpha.srgbPixels[0] = 10u;
+    alpha.srgbPixels[1] = 20u;
+    alpha.srgbPixels[2] = 30u;
+    alpha.srgbPixels[3] = 64u;
+    alpha.displayPixels = alpha.srgbPixels;
+    auto alphaInverted = ApplyEditRecipe(alpha, invertOnce, {}, &error);
+    CHECK(alphaInverted != nullptr);
+    CHECK(alphaInverted->srgbPixels[3] == 64u);
+}
+
+
+}  // namespace
+
+int main() {
+    TestThumbnailHandlerState();
+    TestBrowseRuntime();
+    TestCompareFamilyParsing();
+    TestSequenceRuntime();
+    TestSequenceRuntimeInvariants();
+    TestAnimationRuntime();
+    TestApngRuntime();
+    TestSavePolicy();
+    TestChromaKey();
+    TestAutoOptimize();
+    TestImageScale();
+    TestFastJpegDecoder();
+    TestRequestedSplitImage();
+    TestThreadPoolPriority();
+    TestPreviewProxyAndRecipe();
+    TestSplitRuntime();
+    TestOklchBlackWhitePreview();
+    TestSplitAutoOptimizeAndInvert();
+    TestEditSessionStateEngine();
+    TestCustomCompressionPlanning();
+    TestPngStructureValidation();
+    TestPngRgbaQuantizer();
+    TestPngPerceptualQuality();
+    std::cout << "core tests passed\n";
+    return 0;
+}

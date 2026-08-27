@@ -1,0 +1,62 @@
+from pathlib import Path
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
+FILE_IDENTITY = (ROOT / 'src/file_identity.h').read_text(encoding='utf-8')
+TEMP = (ROOT / 'src/temporary_group.cpp').read_text(encoding='utf-8')
+OCR_OVERLAY = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
+OCR_CONTROLLER = (ROOT / 'src/ocr/ocr_controller.h').read_text(encoding='utf-8')
+POOL_H = (ROOT / 'src/thread_pool.h').read_text(encoding='utf-8')
+
+# AsyncLoadResult stores FileIdentityRecord by value. The complete type now lives in the
+# shared file_identity module and main imports it before declaring AsyncLoadResult.
+assert 'struct FileIdentityRecord {' in FILE_IDENTITY
+assert '#include "file_identity.h"' in MAIN
+assert MAIN.index('using fasticc::FileIdentityRecord;') < MAIN.index('struct AsyncLoadResult {')
+
+# Cache budget / cleanup invariants.
+assert 'totalBudget / 25u' in MAIN
+assert 'MaximumCacheBytes() / 16u' in MAIN
+assert 'MaximumGpuCacheBytes()' in MAIN
+assert 'constexpr std::size_t kMaximumTemporaryGroupThumbnailWriters = 2u;' in MAIN
+for token in ['temporaryGroupFallbackImages_.clear()',
+              'animationDisplayFrameCache_.clear()', 'blackWhiteFrameScratch_.clear()']:
+    assert token in MAIN, token
+
+# UI cache hits must not synchronously stat the filesystem.
+get_cache = MAIN[MAIN.index('std::shared_ptr<DecodedImage> GetCachedImage('):MAIN.index('FileIdentityRecord StoreCachedImage(', MAIN.index('std::shared_ptr<DecodedImage> GetCachedImage('))]
+assert 'QueryFileIdentity' not in get_cache
+assert 'CachedFolderIdentity(path)' in get_cache
+for name in ['void StoreAutoOptimizeCacheEntry()', 'bool RestoreAutoOptimizeFromCache()']:
+    start = MAIN.index(name)
+    end = MAIN.find('\n    }', start) + 6
+    body = MAIN[start:end]
+    assert 'QueryFileIdentity' not in body, name
+
+# Latest-only / cancellable lanes for repeated operations.
+for token in ['StartTemporaryGroupAvailabilityWorker', 'StartInitialPathResolveWorker',
+              'StartCompareLoadWorker', 'StartMonitorColorRefreshWorker', 'StartChromaPreviewWorker']:
+    assert token in MAIN, token
+assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN
+assert 'struct CompareUpgradeThreadEntry' in MAIN
+assert 'clipboardCopyBusy_' in MAIN
+
+# Worker liveness and shutdown must not treat joinable as alive forever.
+assert 'ThreadHasExited(std::thread& worker)' in MAIN
+assert 'ReapFinishedThread(recipeSaveWorker_)' in MAIN
+assert 'GlobalThreadPool().Shutdown(true)' in MAIN
+assert 'void Shutdown(bool discardPending = true) noexcept;' in POOL_H
+
+# Animation ICC is bounded/background, not a full duplicate cache.
+assert 'ManagedAnimationFrameCacheLimit' in MAIN
+assert 'QueueAnimationColorWindow' in MAIN
+
+# File fingerprint snapshot access is synchronized.
+assert 'folderFingerprintMutex_' in MAIN
+assert 'std::lock_guard<std::mutex> lock(folderFingerprintMutex_)' in MAIN
+
+# Known zombies removed.
+for dead in ['temporaryGroupResolvedFallbackPaths_', 'TemporaryGroupSourceFingerprint',
+             'textFontPointSize_', 'IsResultVisible() const noexcept', 'IsRunning() const noexcept']:
+    assert dead not in MAIN + TEMP + OCR_OVERLAY + OCR_CONTROLLER, dead
+
+print('CACHE/THREAD/DEAD-CODE DEEP AUDIT CONTRACT PASSED')

@@ -1,0 +1,16 @@
+Qiewer 4.5.147 Restore/OpenCV provenance
+
+src(10).zip sha256=b50651a8d8ffa668830bc796c53df5ae885bd5a722fa3ce980582fa9c6a11063
+src10 restore_engine.cpp sha256=e1053acdc9561465ed6c05b8adef5934904c3c879b3ce54fc6f02a01a4ed2eec
+src10 restore_engine.h sha256=7ed57c8a1775deedf925047b4b0ccb81cad33cbdcb3f0c77062c508775d435cd
+src10 tone_model_data.h sha256=224e4203d90f80163927035ff462f8bad928e87662590e852327eaa6f3efc53b
+restore_alpha_v1_perf_final_v13.py sha256=213d821f93c5669effaf0e51a03a68645b30b3b880a43aeb045ef6a03450677e
+
+Integration rule:
+- src(10) C++ remains the Restore trunk for tone/base colour/density/WB/gamut/chroma contracts.
+- Python V13 current post-WB Skin v4/v5 final colour owner is ported in restore_skin_v13.cpp: proxy face/eye evidence is scalar only; full-resolution tile ownership, strong-coloured-light 0.72 context compensation, normalized-convolution correction fields, material re-ownership, accepted-neighbour edge fade and transactional gamut validation are retained.
+- V93 residual code is retained but is strictly gated by ColorAnalysis::quality10_exact_skin_fallback. Qiewer does not manufacture that state from a severe warm cast. The retired legacy exactSkin/Safe-V6 product route is intentionally not reintroduced.
+- Safe-V6 and warm-blotch product paths are retired by user requirement and by the supplied V13 current-owner architecture; they are not enabled by image size, GPU state or fallback.
+- Scene routing is rebuilt from the Python V13 source-image contract: top colour-family Hue histogram, continuous Lab Color Range, largest-area/global-family/texture guards, Night/Blue-hour route thresholds, full-resolution guided a/b x luminance masks, full-resolution skin/bottom-low-saturation protection, and top-connected Night ROI. No proxy spatial mask is resized into final output.
+- The retained Python V65 recursive proxy teacher is not imported as a hidden second renderer. Qiewer reconstructs its current V13 scene-style target from the documented colour/tone equations, then learns the same L-conditioned a/b pair and robust L owner for application to the full-resolution masks. This avoids the old C++ error of using the raw source as a teacher and undoing mainline restoration.
+- OpenCV 4.13.0 is pinned for the Windows product build. Preview scaling, final scaling, selection features, split detection and chroma key use OpenCV acceleration with in-process legacy fallbacks on OpenCV exceptions or allocation failure.

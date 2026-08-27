@@ -1,0 +1,116 @@
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+errors = []
+
+def read(rel):
+    return (ROOT / rel).read_text(encoding='utf-8', errors='replace')
+
+def check(cond, msg):
+    if not cond:
+        errors.append(msg)
+
+main = read('src/main.cpp')
+settings = read('src/settings.cpp')
+edit = read('src/edit_session.cpp')
+split_ui = read('src/split_ui.inc')
+theme = read('src/editor_shell_theme.h')
+ai_ui = read('external/AiElementEdit/src/ai_element_edit_window.cpp')
+psd_ui = read('external/PsdQuickEdit/src/psd_quick_edit_window.cpp')
+probe = read('external/QiewerAdvancedPreview/preview/src/preview_probe.cpp')
+session = read('external/QiewerAdvancedPreview/preview/src/preview_session.cpp')
+
+# Selection/similar-photo product was explicitly removed, not hidden.
+selection_forbidden = [
+    'selectionWorkspaceActive_', 'selectionGeneration_', 'TooltipId::Selection',
+    '选图模式', '相似照片扫描', '两两择优'
+]
+joined = '\n'.join([main, settings])
+for token in selection_forbidden:
+    check(token not in joined, f'removed selection workspace residue remains: {token}')
+
+# User-facing terminology is Favorites; internal persistence names may remain TemporaryGroup.
+for token in ['临时分组', '临时组', 'Temporary Group']:
+    check(token not in joined, f'old user-facing favorites name remains: {token}')
+check('L"收藏夹"' in settings and 'L"清空收藏夹"' in settings and 'L"松开：加入收藏夹"' in main,
+      'Favorites UI naming is incomplete')
+
+# Ordinary edit history uses the single history source requested by the product.
+check('HistoryEntry{state_, L"原始状态", revision_}' in edit,
+      'edit history first node is not 原始状态')
+for token in ['JumpToHistory', 'Undo()', 'Redo()']:
+    check(token in edit, f'edit history source missing {token}')
+
+# Compare right-swipe + default main image on left.
+right_fn = main[main.index('bool RightCompareGestureDirectionMatches'):main.index('bool RightCompareGestureCommitReady')]
+check('if (dx <= deadZone) return false;' in right_fn,
+      'compare gesture no longer requires a rightward drag')
+check('继续右拖：进入对比' in main and '松开：进入对比' in main,
+      'compare gesture HUD text is not aligned with right-swipe behavior')
+roles = main[main.index('std::array<CompareRole, 4> BuildCompareLayoutRoles'):main.index('CompareRole CompareRoleAtPane')]
+check('return {CompareRole::Original, compareSession_.RoleMru()[0]' in roles,
+      'default Compare layout does not keep current/original image in the left/first pane')
+check('左右平分，原图在左' in main,
+      'Compare layout tooltip does not state original/main image is on the left')
+
+# Compare exit is a dedicated current helper. The removed legacy Selection workspace
+# used to own a generic ExitWorkspaceMode(); stale call sites caused an MSVC C3861
+# build break after Selection was deleted. Keep all compare exit paths on the same helper.
+check('ExitWorkspaceMode' not in main,
+      'stale removed ExitWorkspaceMode call remains and will break the Windows build')
+check('void ExitCompareWorkspace()' in main and main.count('ExitCompareWorkspace();') >= 4,
+      'Compare button/close/Esc/toggle exits are not routed through ExitCompareWorkspace')
+
+# Split manual anchors are refined at export and preserve 1px safety inset.
+check('ResolveLongExportBoundaries' in split_ui,
+      'Split export does not refine approximate manual boundaries')
+check('BuildSplitRects(' in split_ui and ', 1)' in split_ui,
+      'Split export no longer applies the required 1px safe inset')
+
+# Model3D is a standalone single-file viewer, like PDF. Ordinary Next/Previous
+# and the F thumbnail wall are 2D-image-only; explicit model opens use a new Qiewer window.
+navigate = main[main.index('void Navigate(int direction)'):main.index('void NavigateToFromThumbnail')]
+check('if (CurrentFileUsesStandaloneViewer()) return;' in navigate and
+      'const BrowseContentKind targetKind = BrowseContentKind::Image2D;' in navigate,
+      'PDF/3D standalone viewers still participate in ordinary folder Next/Previous navigation')
+thumb_start = main.index('const std::vector<std::size_t>& NormalThumbnailBrowserCandidateIndices() const')
+thumb_candidates = main[thumb_start:thumb_start + 6000]
+check('BrowseContentKindForPath(files_[i]) != BrowseContentKind::Image2D' in thumb_candidates and
+      'thumbnailContentTypeChangeAuthorized_' not in main,
+      'normal F-thumbnail browser still exposes PDF/3D standalone content')
+navigate_to_start = main.index('void NavigateTo(size_t index)')
+navigate_to = main[navigate_to_start:navigate_to_start + 7000]
+check('CurrentFileUsesStandaloneViewer()' in navigate_to and
+      'BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D' in navigate_to,
+      'direct NavigateTo lacks standalone-viewer/content-family guard')
+check('ShouldOpenPathInNewWindow' in main and 'IsStandaloneFileViewerPath(requestedPath)' in main,
+      'explicit standalone PDF/3D opens are not routed to a new Qiewer window')
+
+# HDR/EXR/PIC stay image-side but expose explicit Advanced HDR360 capability.
+check('out.capabilities |= PreviewCapability::Hdr360;' in probe,
+      'valid EXR/HDR/PIC do not expose Advanced HDR360 capability')
+check('s.preferredMode=AdvancedPreviewMode::Hdr360' in probe,
+      'advanced button state cannot route HDR/EXR/PIC to HDR360')
+check('image.suggestedEquirectangular = true;' in session,
+      'explicit HDR360 entry does not opt a valid HDR image into panorama inspection')
+check('SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && previewButtonState.enabled);' in main,
+      'main toolbar does not enable Advanced button from capability state')
+
+# AI/PSD share shell grammar for common controls and avoid ordinary whole-workspace erase.
+check('AiActionStrip(bool compact)' in theme and 'PsdActionStrip(bool compact)' in theme,
+      'shared Editor Shell action strips are missing')
+check('editorshell::AiActionStrip(compactBottom)' in ai_ui,
+      'AI bottom strip is not using the shared shell')
+check('qiewer::editorshell::PsdActionStrip(compactBottom)' in psd_ui,
+      'PSD bottom strip is not using the shared shell')
+check('RDW_INVALIDATE | RDW_NOERASE' in ai_ui and 'RDW_INVALIDATE | RDW_NOERASE' in psd_ui,
+      'AI/PSD routine redraws do not both use no-erase invalidation')
+
+if errors:
+    print('Qiewer P0 static contract: FAILED')
+    for error in errors:
+        print(' -', error)
+    sys.exit(1)
+print('Qiewer P0 static contract: OK')

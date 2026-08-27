@@ -1,0 +1,12 @@
+/build/
+/dist/
+/tmp/
+/test_artifacts/
+/test_runtime/
+/installer/_package_stage/
+/resources/src/
+**/__pycache__/
+*.pyc
+/tools/inno-install.log
+/validate_after_capture.log
+/.codex/

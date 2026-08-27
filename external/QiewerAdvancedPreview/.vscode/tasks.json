@@ -1,0 +1,53 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "PreviewCore: Build",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": ["build"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "group": { "kind": "build", "isDefault": true },
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true },
+      "detail": "Full clean MSVC x64 Release rebuild. Ctrl+Shift+B uses this task."
+    },
+    {
+      "label": "PreviewCore: Fast Build",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": ["fast"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true },
+      "detail": "Incremental MSVC x64 Release build."
+    },
+    {
+      "label": "PreviewCore: Run",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": ["run"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "shared", "clear": false }
+    },
+    {
+      "label": "PreviewCore: Configure",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": ["configure"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": "$msCompile",
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true }
+    },
+    {
+      "label": "PreviewCore: Clean",
+      "type": "shell",
+      "command": "${workspaceFolder}\\tools\\vscode_build.bat",
+      "args": ["clean"],
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": [],
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true }
+    }
+  ]
+}

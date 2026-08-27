@@ -1,0 +1,63 @@
+#pragma once
+
+#include "image_types.h"
+
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace fasticc {
+
+struct FastJpegDecodeResult {
+    UINT width = 0;
+    UINT height = 0;
+    UINT sourceWidth = 0;
+    UINT sourceHeight = 0;
+    UINT orientation = 1;
+    // RGB-family JPEGs may carry only DCF/EXIF color-space metadata rather than
+    // an ICC APP2 block. 1 = sRGB, 2 = Adobe RGB, 0 = no reliable hint.
+    UINT exifRgbColorSpace = 0;
+    bool cancelled = false;
+    bool usedLibjpeg = false;
+    // CMYK/YCCK JPEGs are decoded into conventional CMYK (0 = no ink,
+    // 255 = full ink) so the caller can apply the embedded CMYK ICC profile.
+    // RGB-family JPEGs continue to use bgraPixels.
+    bool cmyk = false;
+    std::vector<BYTE> bgraPixels;
+    std::vector<BYTE> cmykPixels;
+    std::vector<BYTE> iccProfile;
+};
+
+bool FastJpegDecoderAvailable() noexcept;
+
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage = nullptr);
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage = nullptr);
+
+struct FastJpegEncodeOptions {
+    int quality = 92;
+    bool progressive = true;
+    bool optimizeHuffman = true;
+    bool chroma444 = false;
+    unsigned int densityDpi = 0u;
+    std::wstring metadataSource;
+};
+
+bool EncodeJpegFast(
+    const std::wstring& path,
+    const DecodedImage& image,
+    const FastJpegEncodeOptions& options,
+    const std::function<bool()>& shouldCancel = {},
+    std::wstring* errorMessage = nullptr);
+
+}  // namespace fasticc

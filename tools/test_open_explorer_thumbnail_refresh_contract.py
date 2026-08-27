@@ -1,0 +1,23 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REG = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8")
+MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8")
+
+required = (
+    "CLSID_LocalThumbnailCache",
+    "CLSID_ShellWindows",
+    "WTS_FORCEEXTRACTION | WTS_SCALETOREQUESTEDSIZE",
+    "kManagedExtensions",
+    "SHCNE_UPDATEITEM",
+    "visited < 4096u",
+)
+for token in required:
+    assert token in REG, token
+assert "--thumbnail-cache-refresh-open-folders" in MAIN
+assert "--thumbnail-cache-refresh-open-folders" not in ISS
+assert "RunQiewerThumbnailCommand('--thumbnail-takeover-all --no-shell-refresh'," in ISS
+assert "Stop-Process" not in REG
+assert "thumbcache_*.db" not in REG
+print("PASS: open Explorer managed-thumbnail refresh stays explicit and does not block Setup")

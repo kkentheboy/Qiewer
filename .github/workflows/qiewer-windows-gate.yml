@@ -1,0 +1,63 @@
+name: Qiewer Windows Gate
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-msvc-gate:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Bootstrap pinned dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1
+
+      - name: Configure Release
+        shell: pwsh
+        run: cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+
+      - name: Build all targets
+        shell: pwsh
+        run: cmake --build build --verbose
+
+      - name: Source validation
+        id: source_validation
+        continue-on-error: true
+        shell: pwsh
+        run: python tools/validate_source.py
+
+      - name: CTest
+        id: ctest
+        continue-on-error: true
+        shell: pwsh
+        run: ctest --test-dir build --output-on-failure -C Release
+
+      - name: Fail on validation errors
+        if: steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        shell: pwsh
+        run: exit 1
+
+      - name: Upload test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiewer-windows-gate-logs
+          path: |
+            build/Testing/**
+            build/**/*.log
+          if-no-files-found: ignore
