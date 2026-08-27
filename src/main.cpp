@@ -41318,7 +41318,7 @@ private:
         // Snapshot the visible roles only when layout changes. Re-clicking the active
         // layout must preserve directional edge-drop ordering instead of flipping
         // Original/Compare1 back to the default left/top arrangement.
-        const bool layoutChanged = compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));
+        compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));
         // Hidden roles keep image, pending load, generation and pane-local transform.
         int activePane = ComparePaneForRole(activeRole);
         if (activePane < 0) activePane = ComparePaneForRole(compareSession_.RoleMru()[0]);
@@ -47509,7 +47509,7 @@ void StartCustomCompression() {
         const std::wstring identity =
             L"prefetch:" + std::to_wstring(epoch) + L":" + ToLower(monitorProfilePath_);
         return imageCache_.EnsurePrefetchBatchTicket(
-            epoch, identity, [this](std::wstring ticketIdentity) {
+            identity, [this](std::wstring ticketIdentity) {
                 return viewerPipeline_.Begin(
                     fasticc::ViewerPipelineLane::Prefetch, std::move(ticketIdentity));
             });

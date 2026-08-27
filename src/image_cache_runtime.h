@@ -713,7 +713,7 @@ public:
     }
 
     template <typename BeginTicket>
-    UiAsyncTicket EnsurePrefetchBatchTicket(std::uint64_t epoch, std::wstring identity, BeginTicket&& beginTicket) {
+    UiAsyncTicket EnsurePrefetchBatchTicket(std::wstring identity, BeginTicket&& beginTicket) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         if (prefetchBatchTicket_.generation == 0u || prefetchBatchTicket_.sourceIdentity != identity ||
             prefetchBatchTicket_.cancellation.IsCancelled()) {
