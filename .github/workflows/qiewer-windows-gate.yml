@@ -43,7 +43,10 @@ jobs:
 
       - name: Build all targets
         shell: pwsh
-        run: cmake --build build --verbose
+        run: |
+          & cmake --build build --verbose *>&1 | Tee-Object -FilePath build/build-output.log
+          $buildExit = $LASTEXITCODE
+          if ($buildExit -ne 0) { exit $buildExit }
 
       - name: Source validation
         id: source_validation
