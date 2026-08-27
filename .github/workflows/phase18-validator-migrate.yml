@@ -1,0 +1,66 @@
+name: Phase 18 Validator Migration
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/phase18-validator-migrate.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  migrate-validator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Migrate stale RecipeSave validator checks
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path('tools/validate_source.py')
+          text = path.read_text(encoding='utf-8')
+          replacements = [
+              (
+                  '''    for token in ("QueueRecipeSave", "recipeSave_.LatestGenerationBySource()", "recipeSave_.GenerationTokens()"):\n        if token not in main_cpp:\n            failures.append(f"background recipe save regression: missing {token}")\n''',
+                  '''    for token in ("QueueRecipeSave", "recipeSave_.BeginSubmission(", "recipeSave_.EnqueueLatest("):\n        if token not in main_cpp:\n            failures.append(f"background recipe save regression: missing {token}")\n    recipe_worker = extract_function(main_cpp, "void StartRecipeSaveWorker()")\n    for token in ("recipeSave_.WaitTakeNext()", "latestGenerationToken",\n                  "token->load(std::memory_order_acquire) != generation"):\n        if token not in recipe_worker:\n            failures.append(f"background recipe save latest-only cancellation regression: missing {token}")\n'''
+              ),
+              (
+                  '''    if "recipeSave_.Worker()" not in main_cpp or "recipeSave_.Queue()" not in main_cpp:\n        failures.append("background recipe saves are not using the dedicated latest-only worker")\n''',
+                  '''    recipe_worker = extract_function(main_cpp, "void StartRecipeSaveWorker()")\n    if ("recipeSave_.StartWorker(" not in recipe_worker or\n            "recipeSave_.WaitTakeNext()" not in recipe_worker):\n        failures.append("background recipe saves are not using the dedicated latest-only worker")\n'''
+              ),
+              (
+                  '''    for token in (\n        "QueueRecipeSaveSnapshot", "recipeSave_.Worker()", "recipeSave_.Queue()",\n        "recipeSave_.LatestGenerationBySource()", "recipeSave_.FailedSaves()",\n        "RetryFailedRecipeSaves", "正在后台生成完整质量保存结果"):\n        if token not in main_cpp:\n            failures.append(f"4.5 background-save regression: missing {token}")\n''',
+                  '''    for token in (\n        "QueueRecipeSaveSnapshot", "recipeSave_.StartWorker(", "recipeSave_.WaitTakeNext()",\n        "recipeSave_.BeginSubmission(", "recipeSave_.EnqueueLatest(",\n        "recipeSave_.FailedSaveSnapshots()", "recipeSave_.StoreFailedSave(",\n        "RetryFailedRecipeSaves", "正在后台生成完整质量保存结果"):\n        if token not in main_cpp:\n            failures.append(f"4.5 background-save regression: missing {token}")\n'''
+              ),
+              (
+                  '''    for token in ("CancelAllDecoderSynchronousIo()", "folderBrowse_.ScanWorkerNativeHandle()", "recipeSave_.Worker()",\n                  "auxiliaryThreads_"):\n        if token not in shutdown_4522:\n            failures.append(f"4.5.22 shutdown cancellation missing: {token}")\n''',
+                  '''    for token in ("CancelAllDecoderSynchronousIo()", "folderBrowse_.ScanWorkerNativeHandle()",\n                  "recipeSave_.WorkerJoinable()", "recipeSave_.WorkerNativeHandle()",\n                  "auxiliaryThreads_"):\n        if token not in shutdown_4522:\n            failures.append(f"4.5.22 shutdown cancellation missing: {token}")\n'''
+              ),
+          ]
+
+          for old, new in replacements:
+              if old not in text:
+                  raise SystemExit('Expected stale validator block was not found; refusing partial migration.')
+              text = text.replace(old, new, 1)
+
+          path.write_text(text, encoding='utf-8')
+          PY
+
+      - name: Verify migrated validator
+        run: python tools/validate_source.py
+
+      - name: Commit validator migration
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add tools/validate_source.py
+          git diff --cached --check
+          git commit -m 'Migrate Phase 18 RecipeSave validator checks'
+          git push
