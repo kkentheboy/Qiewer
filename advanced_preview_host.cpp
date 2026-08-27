@@ -1,0 +1,701 @@
+#include "advanced_preview_host.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <exception>
+#include <new>
+#include <filesystem>
+#include <fstream>
+#include <utility>
+
+namespace fasticc {
+namespace {
+constexpr wchar_t kPreviewSurfaceClass[] = L"QiewerAdvancedPreviewSurface";
+
+std::wstring NormalizePath(const std::wstring& path) {
+    std::error_code ec;
+    std::filesystem::path p(path);
+    auto absolute = std::filesystem::absolute(p, ec);
+    std::wstring value = (ec ? p : absolute).lexically_normal().wstring();
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return value;
+}
+
+bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
+    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    if (!out) { error = "无法创建输出文件。"; return false; }
+    if (!bytes.empty()) out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!out) { error = "写入输出文件失败。"; return false; }
+    return true;
+}
+
+std::wstring Utf8ErrorToWide(const std::string& text) {
+    if (text.empty()) return {};
+    const int count = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (count <= 0) return std::wstring(text.begin(), text.end());
+    std::wstring out(static_cast<std::size_t>(count), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), count);
+    return out;
+}
+} // namespace
+
+AdvancedPreviewHost::~AdvancedPreviewHost() {
+    Shutdown();
+}
+
+void AdvancedPreviewHost::Initialize(HWND owner, HINSTANCE instance, UINT completionMessage) {
+    owner_ = owner;
+    instance_ = instance;
+    completionMessage_ = completionMessage;
+    initialized_ = owner_ != nullptr && instance_ != nullptr && completionMessage_ != 0u;
+}
+
+void AdvancedPreviewHost::RequestStop() noexcept {
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    stop_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pending_.reset();
+    }
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    workCv_.notify_all();
+}
+
+void AdvancedPreviewHost::Shutdown() noexcept {
+    RequestStop();
+    if (worker_.joinable()) worker_.join();
+    {
+        std::lock_guard<std::mutex> lock(exportThreadMutex_);
+        if (exportThread_.joinable()) {
+            CancelSynchronousIo(exportThread_.native_handle());
+            exportThread_.join();
+        }
+        exportBusy_.store(false, std::memory_order_release);
+    }
+    if (owner_ && completionMessage_ != 0u) {
+        MSG message{};
+        while (PeekMessageW(&message, owner_, completionMessage_, completionMessage_, PM_REMOVE)) {
+            delete reinterpret_cast<Completion*>(message.lParam);
+        }
+    }
+    if (surface_ && IsWindow(surface_)) DestroyWindow(surface_);
+    surface_ = nullptr;
+    surfaceReady_ = false;
+    parentOverlayRequestedRect_ = RECT{};
+    parentOverlayRequestedRadiusPx_ = 0;
+    parentOverlayRequested_ = false;
+    parentOverlayOcclusion_ = RECT{};
+    parentOverlayOcclusionRadiusPx_ = 0;
+    parentOverlaySurfaceWidth_ = 0;
+    parentOverlaySurfaceHeight_ = 0;
+    parentOverlayOcclusionActive_ = false;
+    initialized_ = false;
+}
+
+void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pending_.reset();
+    }
+    currentPath_ = path;
+    currentGeneration_ = generation;
+    pbrForceSelectedAsBaseColor_ = false;
+    stagedAdvanced_.reset();
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    bridge_.OnCurrentFileChanged(path, generation);
+    HideSurface();
+}
+
+bool AdvancedPreviewHost::EnsureWorker() {
+    if (stop_.load(std::memory_order_acquire)) return false;
+    if (worker_.joinable()) return true;
+    try {
+        worker_ = std::thread([this]() { WorkerMain(); });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void AdvancedPreviewHost::Queue(WorkRequest request) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) || request.path.empty()) return;
+    if (!EnsureWorker()) return;
+    request.serial = workSerial_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        // Latest wins: one pending slot, never an unbounded navigation queue.
+        pending_ = std::move(request);
+    }
+    workCv_.notify_one();
+}
+
+void AdvancedPreviewHost::RequestProbe(const std::wstring& path, std::uint64_t generation) {
+    Queue(WorkRequest{WorkKind::Probe, path, generation, qiewer::preview::AdvancedPreviewMode::None});
+}
+
+bool AdvancedPreviewHost::EnsureSurface(const RECT& viewport, std::wstring& error) {
+    if (surfaceReady_) {
+        Resize(viewport, true);
+        return true;
+    }
+    if (!initialized_) {
+        error = L"高级预览 Host 尚未初始化。";
+        return false;
+    }
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &AdvancedPreviewHost::SurfaceWndProc;
+    wc.hInstance = instance_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    wc.lpszClassName = kPreviewSurfaceClass;
+    if (!GetClassInfoExW(instance_, kPreviewSurfaceClass, &wc)) {
+        WNDCLASSEXW registration = wc;
+        if (!RegisterClassExW(&registration) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+            error = L"无法注册高级预览渲染表面。";
+            return false;
+        }
+    }
+
+    const int width = std::max<LONG>(1, viewport.right - viewport.left);
+    const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
+    // This is a real D3D swap-chain child, not a translucent overlay.  WS_EX_TRANSPARENT
+    // makes child paint ordering dependent on the parent/sibling paint pass and can leave
+    // the preview logically active while the parent background remains on screen.  Input
+    // already falls through via HTTRANSPARENT in SurfaceWndProc, so do not use the style.
+    surface_ = CreateWindowExW(
+        WS_EX_NOPARENTNOTIFY,
+        kPreviewSurfaceClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+        viewport.left, viewport.top, width, height,
+        owner_, nullptr, instance_, nullptr);
+    if (!surface_) {
+        error = L"无法创建高级预览子窗口。";
+        return false;
+    }
+    if (!bridge_.AttachSurface(reinterpret_cast<qiewer::preview::NativeSurfaceHandle>(surface_), error)) {
+        DestroyWindow(surface_);
+        surface_ = nullptr;
+        return false;
+    }
+    surfaceReady_ = true;
+    ApplyParentOverlayOcclusion();
+    ShowWindow(surface_, SW_HIDE);
+    return true;
+}
+
+void AdvancedPreviewHost::RequestBrowse2D(const std::wstring& path, std::uint64_t generation) {
+    if (!surfaceReady_) return;
+    Queue(WorkRequest{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None});
+}
+
+void AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_t generation,
+                                           qiewer::preview::AdvancedPreviewMode mode,
+                                           bool forceSelectedAsBaseColor,
+                                           qiewer::preview::PreviewShape pbrShape,
+                                           bool stageOnly) {
+    if (mode == qiewer::preview::AdvancedPreviewMode::None) return;
+    if (stageOnly && mode != qiewer::preview::AdvancedPreviewMode::Model3D) return;
+    if (!stageOnly && !surfaceReady_) return;
+    if (mode == qiewer::preview::AdvancedPreviewMode::PbrMaterial) {
+        pbrForceSelectedAsBaseColor_ = forceSelectedAsBaseColor;
+    }
+    WorkRequest request{WorkKind::Advanced, path, generation, mode};
+    request.forceSelectedAsBaseColor = forceSelectedAsBaseColor;
+    request.pbrShape = pbrShape;
+    request.stageOnly = stageOnly;
+    if (!stageOnly && mode == qiewer::preview::AdvancedPreviewMode::Model3D &&
+        stagedAdvanced_ && stagedAdvanced_->success &&
+        stagedAdvanced_->generation == generation &&
+        NormalizePath(stagedAdvanced_->path) == NormalizePath(path) &&
+        stagedAdvanced_->prepared.deferredModel) {
+        request.stagedPrepared.emplace(std::move(stagedAdvanced_->prepared));
+        stagedAdvanced_.reset();
+    }
+    Queue(std::move(request));
+}
+
+void AdvancedPreviewHost::RequestEnvironment(const std::wstring& path, std::uint64_t generation) {
+    if (!surfaceReady_ || !bridge_.AdvancedActive()) return;
+    Queue(WorkRequest{WorkKind::Environment, path, generation, bridge_.ActiveMode()});
+}
+
+void AdvancedPreviewHost::RequestEnvironmentFile(const std::wstring& sourcePath,
+                                                  const std::wstring& environmentPath,
+                                                  std::uint64_t generation) {
+    if (!surfaceReady_ || !bridge_.AdvancedActive() || environmentPath.empty()) return;
+    WorkRequest request{WorkKind::Environment, sourcePath, generation, bridge_.ActiveMode()};
+    request.auxiliaryPath = environmentPath;
+    Queue(std::move(request));
+}
+
+void AdvancedPreviewHost::WorkerMain() {
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    for (;;) {
+        WorkRequest request;
+        {
+            std::unique_lock<std::mutex> lock(workMutex_);
+            workCv_.wait(lock, [this]() {
+                return stop_.load(std::memory_order_acquire) || pending_.has_value();
+            });
+            if (stop_.load(std::memory_order_acquire)) break;
+            request = std::move(*pending_);
+            pending_.reset();
+        }
+
+        std::unique_ptr<Completion> completion;
+        try {
+            completion = std::make_unique<Completion>();
+        } catch (...) {
+            // Do not allow allocation failure to escape the worker thread and terminate Qiewer.
+            continue;
+        }
+        completion->path = request.path;
+        completion->generation = request.generation;
+        completion->serial = request.serial;
+        completion->requestedMode = request.mode;
+        completion->stageOnly = request.stageOnly;
+        try {
+            completion->probe = bridge_.ProbeLightweight(request.path);
+            completion->hasProbe = true;
+
+            const qiewer::preview::pbr::CancelFn cancelled = [this, serial = request.serial]() {
+                return stop_.load(std::memory_order_acquire) ||
+                       workSerial_.load(std::memory_order_acquire) != serial;
+            };
+            switch (request.kind) {
+                case WorkKind::Probe:
+                    completion->kind = CompletionKind::Probe;
+                    completion->success = completion->probe.valid;
+                    break;
+                case WorkKind::Browse2D:
+                    completion->kind = CompletionKind::Browse2D;
+                    completion->success = bridge_.PrepareBrowse2DFor(
+                        request.path, request.generation, completion->prepared, completion->error, cancelled);
+                    break;
+                case WorkKind::Advanced:
+                    completion->kind = CompletionKind::Advanced;
+                    if (request.stagedPrepared) {
+                        completion->prepared = std::move(*request.stagedPrepared);
+                        completion->success = bridge_.RealizePreparedForCommit(
+                            completion->prepared, completion->error, cancelled);
+                    } else {
+                        completion->success = bridge_.PrepareAdvancedFor(
+                            request.path, request.generation, request.mode, completion->prepared, completion->error,
+                            cancelled, request.forceSelectedAsBaseColor, request.pbrShape, request.stageOnly);
+                    }
+                    break;
+                case WorkKind::Environment:
+                    completion->kind = CompletionKind::Environment;
+                    completion->success = request.auxiliaryPath.empty()
+                        ? bridge_.PrepareEnvironmentFor(
+                            request.path, request.generation, completion->prepared, completion->error, cancelled)
+                        : bridge_.PrepareEnvironmentFileFor(
+                            request.path, request.auxiliaryPath, request.generation,
+                            completion->prepared, completion->error, cancelled);
+                    break;
+            }
+        } catch (const std::bad_alloc&) {
+            completion->success = false;
+            completion->error = L"高级预览内存不足，已取消本次加载。";
+        } catch (const std::exception& ex) {
+            completion->success = false;
+            completion->error = L"高级预览异常：" + Utf8ErrorToWide(ex.what());
+        } catch (...) {
+            completion->success = false;
+            completion->error = L"高级预览发生未知异常，已取消本次加载。";
+        }
+
+        if (stop_.load(std::memory_order_acquire)) break;
+        Completion* raw = completion.release();
+        if (!owner_ || !PostMessageW(owner_, completionMessage_, 0, reinterpret_cast<LPARAM>(raw))) {
+            delete raw;
+        }
+    }
+    if (SUCCEEDED(comResult)) CoUninitialize();
+}
+
+bool AdvancedPreviewHost::SameCurrent(const std::wstring& path, std::uint64_t generation) const {
+    return generation == currentGeneration_ && NormalizePath(path) == NormalizePath(currentPath_);
+}
+
+bool AdvancedPreviewHost::CompletionStillCurrent(
+    const Completion& completion,
+    std::uint64_t currentGeneration,
+    const std::wstring& currentPath) const {
+    if (!SameCurrent(currentPath, currentGeneration) ||
+        completion.generation != currentGeneration ||
+        NormalizePath(completion.path) != NormalizePath(currentPath)) {
+        return false;
+    }
+    if (completion.kind == CompletionKind::Export) return true;
+    return completion.serial != 0u &&
+        completion.serial == workSerial_.load(std::memory_order_acquire);
+}
+
+bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
+                                           const std::wstring& currentPath) {
+    if (!CompletionStillCurrent(completion, currentGeneration, currentPath)) return false;
+    if (completion.kind == CompletionKind::Export) return completion.success;
+    if (completion.hasProbe) {
+        bridge_.ApplyProbe(std::move(completion.probe), currentGeneration, currentPath);
+    }
+    if (completion.kind == CompletionKind::Probe) return true;
+    if (!completion.success) return false;
+    if (completion.kind == CompletionKind::Advanced && completion.stageOnly) {
+        stagedAdvanced_.emplace(std::move(completion));
+        return true;
+    }
+    if (completion.kind == CompletionKind::Advanced) stagedAdvanced_.reset();
+    if (!bridge_.Commit(std::move(completion.prepared), currentGeneration, currentPath)) return false;
+    RefreshSurfaceVisibility();
+    bridge_.Render();
+    return true;
+}
+
+bool AdvancedPreviewHost::HasStagedAdvanced(std::uint64_t currentGeneration,
+                                             const std::wstring& currentPath) const {
+    return stagedAdvanced_.has_value() && SameCurrent(currentPath, currentGeneration) &&
+        stagedAdvanced_->generation == currentGeneration &&
+        NormalizePath(stagedAdvanced_->path) == NormalizePath(currentPath) &&
+        stagedAdvanced_->success;
+}
+
+void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
+    if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
+    const int width = std::max<LONG>(1, viewport.right - viewport.left);
+    const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
+    SetWindowPos(surface_, HWND_BOTTOM, viewport.left, viewport.top, width, height,
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+
+    // A window region is expressed in the child window's local coordinates and
+    // is not automatically rebuilt when SetWindowPos changes the surface size.
+    // Reapply the requested parent-overlay hole after every move/resize before
+    // presenting another D3D frame. This closes the stale-hole/old-size bug seen
+    // after live resize, DPI changes, restore, and first advanced-preview layout.
+    ApplyParentOverlayOcclusion();
+
+    if (allowGpuResize) bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+    RefreshSurfaceVisibility();
+    // ResizeBuffers discards the presented back buffer.  Re-present immediately instead of
+    // waiting for the next mouse/key event, otherwise a successfully loaded model can appear
+    // as the Qiewer parent background after a resize/first layout.
+    if (allowGpuResize && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
+}
+
+void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
+    if (!parentOverlayOcclusionActive_) return;
+    if (surface_ && IsWindow(surface_)) SetWindowRgn(surface_, nullptr, TRUE);
+    parentOverlayOcclusionActive_ = false;
+    parentOverlayOcclusion_ = RECT{};
+    parentOverlayOcclusionRadiusPx_ = 0;
+    parentOverlaySurfaceWidth_ = 0;
+    parentOverlaySurfaceHeight_ = 0;
+}
+
+void AdvancedPreviewHost::ApplyParentOverlayOcclusion() {
+    if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
+    if (!parentOverlayRequested_) {
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+
+    RECT surfaceScreen{};
+    if (!GetWindowRect(surface_, &surfaceScreen)) {
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+    POINT surfaceOrigin{surfaceScreen.left, surfaceScreen.top};
+    if (!ScreenToClient(owner_, &surfaceOrigin)) {
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+
+    RECT client{};
+    if (!GetClientRect(surface_, &client)) {
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+    RECT cut{
+        parentOverlayRequestedRect_.left - surfaceOrigin.x,
+        parentOverlayRequestedRect_.top - surfaceOrigin.y,
+        parentOverlayRequestedRect_.right - surfaceOrigin.x,
+        parentOverlayRequestedRect_.bottom - surfaceOrigin.y};
+    RECT clipped{};
+    if (!IntersectRect(&clipped, &client, &cut) ||
+        clipped.right <= clipped.left || clipped.bottom <= clipped.top) {
+        // Keep the owner-coordinate request. A later resize/move can make it
+        // intersect again, at which point Resize() will rebuild the region.
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+
+    const LONG surfaceWidth = client.right - client.left;
+    const LONG surfaceHeight = client.bottom - client.top;
+    const int cornerRadiusPx = std::max(0, parentOverlayRequestedRadiusPx_);
+    if (parentOverlayOcclusionActive_ && EqualRect(&parentOverlayOcclusion_, &clipped) &&
+        parentOverlayOcclusionRadiusPx_ == cornerRadiusPx &&
+        parentOverlaySurfaceWidth_ == surfaceWidth && parentOverlaySurfaceHeight_ == surfaceHeight) return;
+
+    HRGN visible = CreateRectRgn(client.left, client.top, client.right, client.bottom);
+    // Build the hole from the original (unclipped) toolbar rectangle. During
+    // hide/show animation the rounded panel can move partially outside the child;
+    // clipping the rectangle first would move its corner arcs and expose wedges.
+    HRGN hole = cornerRadiusPx > 0
+        ? CreateRoundRectRgn(cut.left, cut.top, cut.right, cut.bottom,
+                             cornerRadiusPx * 2, cornerRadiusPx * 2)
+        : CreateRectRgn(cut.left, cut.top, cut.right, cut.bottom);
+    if (!visible || !hole) {
+        if (visible) DeleteObject(visible);
+        if (hole) DeleteObject(hole);
+        return;
+    }
+    CombineRgn(visible, visible, hole, RGN_DIFF);
+    DeleteObject(hole);
+    // On success Windows owns `visible`; on failure we still own it.
+    if (SetWindowRgn(surface_, visible, TRUE) == 0) {
+        DeleteObject(visible);
+        return;
+    }
+    parentOverlayOcclusion_ = clipped;
+    parentOverlayOcclusionRadiusPx_ = cornerRadiusPx;
+    parentOverlaySurfaceWidth_ = surfaceWidth;
+    parentOverlaySurfaceHeight_ = surfaceHeight;
+    parentOverlayOcclusionActive_ = true;
+}
+
+void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx) {
+    if (!parentRect || parentRect->right <= parentRect->left || parentRect->bottom <= parentRect->top) {
+        parentOverlayRequestedRect_ = RECT{};
+        parentOverlayRequestedRadiusPx_ = 0;
+        parentOverlayRequested_ = false;
+        ResetAppliedParentOverlayOcclusion();
+        return;
+    }
+
+    parentOverlayRequestedRect_ = *parentRect;
+    parentOverlayRequestedRadiusPx_ = std::max(0, cornerRadiusPx);
+    parentOverlayRequested_ = true;
+    ApplyParentOverlayOcclusion();
+}
+
+void AdvancedPreviewHost::RefreshSurfaceVisibility() {
+    if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
+    if (!bridge_.SurfaceShouldBeVisible()) {
+        ShowWindow(surface_, SW_HIDE);
+        return;
+    }
+
+    // Keep surface at the bottom of child z-order (SetWindowPos(surface_, HWND_TOP superseded by HWND_BOTTOM) so floating toolbar buttons stay above it.
+    // SWP_SHOWWINDOW closes that state without changing focus or stealing activation.
+    SetWindowPos(surface_, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+    // Ensure the child has completed its show/paint transition before DXGI presents.
+    // WM_PAINT only validates the region; it never paints over the swap-chain.
+    UpdateWindow(surface_);
+}
+
+void AdvancedPreviewHost::HideSurface() {
+    if (surface_ && IsWindow(surface_)) ShowWindow(surface_, SW_HIDE);
+}
+
+void AdvancedPreviewHost::LeaveAdvanced() {
+    // Exit is a hard presentation boundary. Invalidate any environment/preview
+    // preparation still running for the same file so a late completion cannot
+    // resurrect the D3D child after the user has already left realtime mode.
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        pending_.reset();
+    }
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    stagedAdvanced_.reset();
+    bridge_.LeaveAdvanced();
+    SetParentOverlayOcclusion(nullptr);
+    HideSurface();
+}
+
+bool AdvancedPreviewHost::SurfaceVisible() const noexcept {
+    return surface_ && IsWindow(surface_) && IsWindowVisible(surface_);
+}
+
+void AdvancedPreviewHost::ApplyPbrPreviewState(const qiewer::preview::pbr::PreviewState& state) {
+    bridge_.ApplyPbrPreviewState(state);
+    Render();
+}
+
+void AdvancedPreviewHost::SetPbrGeneratorParams(const qiewer::preview::pbr::Params& params) {
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    bridge_.SetPbrGeneratorParams(params);
+    RequestPbrRegenerate();
+}
+
+void AdvancedPreviewHost::RequestPbrRegenerate() {
+    if (!surfaceReady_ || bridge_.ActiveMode() != qiewer::preview::AdvancedPreviewMode::PbrMaterial ||
+        currentPath_.empty()) return;
+    RequestAdvanced(currentPath_, currentGeneration_, qiewer::preview::AdvancedPreviewMode::PbrMaterial,
+                    pbrForceSelectedAsBaseColor_, bridge_.Shape());
+}
+
+bool AdvancedPreviewHost::RequestPbrExportZip(const std::wstring& outputPath,
+                                               qiewer::preview::pbr::ExportOptions options) {
+    auto mapSet = bridge_.ResolvedPbrMapSet();
+    if (!mapSet || outputPath.empty() || !owner_ || completionMessage_ == 0u) return false;
+    std::lock_guard<std::mutex> lock(exportThreadMutex_);
+    if (exportBusy_.load(std::memory_order_acquire)) return false;
+    if (exportThread_.joinable()) exportThread_.join();
+    const HWND owner = owner_;
+    const UINT message = completionMessage_;
+    const std::wstring sourcePath = currentPath_;
+    const std::uint64_t generation = currentGeneration_;
+    exportBusy_.store(true, std::memory_order_release);
+    try {
+        exportThread_ = std::thread([this, mapSet, outputPath, options = std::move(options), owner, message, sourcePath, generation]() mutable {
+            const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            std::unique_ptr<Completion> completion;
+            try { completion = std::make_unique<Completion>(); }
+            catch (...) {
+                if (SUCCEEDED(comResult)) CoUninitialize();
+                exportBusy_.store(false, std::memory_order_release);
+                return;
+            }
+            completion->kind = CompletionKind::Export;
+            completion->path = sourcePath;
+            completion->generation = generation;
+            try {
+                std::vector<qiewer::preview::pbr::EncodedFile> files;
+                std::vector<std::uint8_t> zip;
+                std::string error;
+                completion->success = qiewer::preview::pbr::EncodeMapSet(*mapSet, options, files, &error) &&
+                                      qiewer::preview::pbr::BuildZipBundle(files, options.projectName, zip, &error) &&
+                                      WriteBytes(outputPath, zip, error);
+                if (!completion->success) completion->error = Utf8ErrorToWide(error);
+            } catch (const std::bad_alloc&) {
+                completion->success = false;
+                completion->error = L"PBR 导出内存不足。";
+            } catch (const std::exception& ex) {
+                completion->success = false;
+                completion->error = L"PBR 导出异常：" + Utf8ErrorToWide(ex.what());
+            } catch (...) {
+                completion->success = false;
+                completion->error = L"PBR 导出发生未知异常。";
+            }
+            Completion* raw = completion.release();
+            if (!PostMessageW(owner, message, 0, reinterpret_cast<LPARAM>(raw))) delete raw;
+            if (SUCCEEDED(comResult)) CoUninitialize();
+            exportBusy_.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        exportBusy_.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+bool AdvancedPreviewHost::RequestPbrExportSingle(const std::wstring& outputPath,
+                                                  qiewer::preview::pbr::Map map,
+                                                  qiewer::preview::pbr::ExportFormat format,
+                                                  int jpegQuality) {
+    auto mapSet = bridge_.ResolvedPbrMapSet();
+    if (!mapSet || outputPath.empty() || !owner_ || completionMessage_ == 0u) return false;
+    std::lock_guard<std::mutex> lock(exportThreadMutex_);
+    if (exportBusy_.load(std::memory_order_acquire)) return false;
+    if (exportThread_.joinable()) exportThread_.join();
+    const HWND owner = owner_;
+    const UINT message = completionMessage_;
+    const std::wstring sourcePath = currentPath_;
+    const std::uint64_t generation = currentGeneration_;
+    exportBusy_.store(true, std::memory_order_release);
+    try {
+        exportThread_ = std::thread([this, mapSet, outputPath, map, format, jpegQuality, owner, message, sourcePath, generation]() {
+            const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            std::unique_ptr<Completion> completion;
+            try { completion = std::make_unique<Completion>(); }
+            catch (...) {
+                if (SUCCEEDED(comResult)) CoUninitialize();
+                exportBusy_.store(false, std::memory_order_release);
+                return;
+            }
+            completion->kind = CompletionKind::Export;
+            completion->path = sourcePath;
+            completion->generation = generation;
+            try {
+                qiewer::preview::pbr::EncodedFile encoded;
+                std::string error;
+                completion->success = qiewer::preview::pbr::EncodeSingle(map, *mapSet, format, jpegQuality, encoded, &error) &&
+                                      WriteBytes(outputPath, encoded.bytes, error);
+                if (!completion->success) completion->error = Utf8ErrorToWide(error);
+            } catch (const std::bad_alloc&) {
+                completion->success = false;
+                completion->error = L"PBR 导出内存不足。";
+            } catch (const std::exception& ex) {
+                completion->success = false;
+                completion->error = L"PBR 导出异常：" + Utf8ErrorToWide(ex.what());
+            } catch (...) {
+                completion->success = false;
+                completion->error = L"PBR 导出发生未知异常。";
+            }
+            Completion* raw = completion.release();
+            if (!PostMessageW(owner, message, 0, reinterpret_cast<LPARAM>(raw))) delete raw;
+            if (SUCCEEDED(comResult)) CoUninitialize();
+            exportBusy_.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        exportBusy_.store(false, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
+qiewer::preview::PreviewCommandEffect AdvancedPreviewHost::Execute(qiewer::preview::PreviewCommand command) {
+    const auto effect = bridge_.Execute(command);
+    if (effect.redraw) Render();
+    if (effect.exitRequested) HideSurface();
+    return effect;
+}
+
+void AdvancedPreviewHost::Orbit(float dx, float dy) { bridge_.Orbit(dx, dy); Render(); }
+void AdvancedPreviewHost::OrbitLight(float dx, float dy) { bridge_.OrbitLight(dx, dy); Render(); }
+void AdvancedPreviewHost::Pan(float dx, float dy) { bridge_.Pan(dx, dy); Render(); }
+void AdvancedPreviewHost::Zoom(float delta) { bridge_.Zoom(delta); Render(); }
+void AdvancedPreviewHost::FitBrowse2D() { bridge_.FitBrowse2D(); Render(); }
+void AdvancedPreviewHost::ActualBrowse2D() { bridge_.ActualBrowse2D(); Render(); }
+bool AdvancedPreviewHost::ToggleBrowse2DFitAndActual(int x, int y) { const bool ok = bridge_.ToggleBrowse2DFitAndActual(x, y); if (ok) Render(); return ok; }
+bool AdvancedPreviewHost::PromoteBrowse2DToHdr360() {
+    if (!bridge_.PromoteBrowse2DToHdr360()) return false;
+    RefreshSurfaceVisibility();
+    bridge_.Render();
+    return true;
+}
+bool AdvancedPreviewHost::FocusAtScreen(int x, int y) { const bool ok = bridge_.FocusAtScreen(x, y); if (ok) Render(); return ok; }
+void AdvancedPreviewHost::Render() {
+    RefreshSurfaceVisibility();
+    bridge_.Render();
+}
+
+LRESULT CALLBACK AdvancedPreviewHost::SurfaceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_NCHITTEST:
+            // Keep all viewer gestures in Qiewer's existing top-level input path.
+            return HTTRANSPARENT;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            // DXGI owns the pixels. Validate the paint region but never let GDI/ClassBrush
+            // repaint over a successfully presented swap-chain frame.
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
+
+} // namespace fasticc
