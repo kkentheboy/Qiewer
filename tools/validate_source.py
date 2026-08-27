@@ -1640,7 +1640,7 @@ def main() -> int:
         failures.append("4.5.19 immediate file-association action missing")
     core_tests_4519 = (ROOT / "tools" / "tests" / "test_core.cpp").read_text(encoding="utf-8")
     for token in ("BuildAutoOptimizeComponents(source, plan", "combinedLum->displayPixels.empty()",
-                  "combinedLum->srgbPixels == lum->srgbPixels"):
+                  "onlyLum->srgbPixels == lum->srgbPixels"):
         if token not in core_tests_4519:
             failures.append(f"4.5.19 auto-optimize regression test missing: {token}")
 
