@@ -1,0 +1,75 @@
+name: Phase 18 MSVC Fix 2
+
+on:
+  push:
+    paths:
+      - '.github/workflows/phase18-msvc-fix2.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply exact warning fixes
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          main = Path('src/main.cpp')
+          text = main.read_text(encoding='utf-8')
+          old = '        const bool layoutChanged = compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));'
+          new = '        compareSession_.ApplyLayout(layout, BuildCompareLayoutRoles(layout));'
+          assert text.count(old) == 1, f'unexpected layoutChanged count: {text.count(old)}'
+          text = text.replace(old, new, 1)
+
+          old = '''        return imageCache_.EnsurePrefetchBatchTicket(\n            epoch, identity, [this](std::wstring ticketIdentity) {'''
+          new = '''        return imageCache_.EnsurePrefetchBatchTicket(\n            identity, [this](std::wstring ticketIdentity) {'''
+          assert text.count(old) == 1, f'unexpected EnsurePrefetchBatchTicket call count: {text.count(old)}'
+          text = text.replace(old, new, 1)
+          main.write_text(text, encoding='utf-8')
+
+          header = Path('src/image_cache_runtime.h')
+          text = header.read_text(encoding='utf-8')
+          old = '    UiAsyncTicket EnsurePrefetchBatchTicket(std::uint64_t epoch, std::wstring identity, BeginTicket&& beginTicket) {'
+          new = '    UiAsyncTicket EnsurePrefetchBatchTicket(std::wstring identity, BeginTicket&& beginTicket) {'
+          assert text.count(old) == 1, f'unexpected EnsurePrefetchBatchTicket declaration count: {text.count(old)}'
+          text = text.replace(old, new, 1)
+          header.write_text(text, encoding='utf-8')
+          PY
+          echo 'Remaining references:'
+          grep -R -n --include='*.cpp' --include='*.h' 'EnsurePrefetchBatchTicket' src tools || true
+          grep -R -n --include='*.cpp' --include='*.h' 'const bool layoutChanged = compareSession_\.ApplyLayout' src tools && exit 1 || true
+      - name: Run focused source gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/test_modularization_v3_phase8_gpu_cache_behavior_contract.py
+          python tools/test_modularization_v3_phase9_cpu_cache_behavior_contract.py
+          python tools/test_image_cache_ownership_contract.py
+          python tools/test_cache_thread_deep_audit_contract.py
+          python tools/test_modularization_v3_phase13_compare_behavior_contract.py
+          python tools/test_compare_replace_sync_contract.py
+          python tools/validate_source.py
+      - name: Strict portable image-cache compile
+        shell: bash
+        run: |
+          set -euo pipefail
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Isrc tools/tests/test_image_cache_runtime.cpp src/ui_async_gate.cpp -pthread -o /tmp/qiewer_image_cache_test
+          /tmp/qiewer_image_cache_test
+      - name: Commit clean fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rm -f .github/workflows/phase18-msvc-inspect2.yml .github/workflows/phase18-msvc-fix2.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add src/main.cpp src/image_cache_runtime.h
+          git diff --cached --check
+          git commit -m 'Fix Phase 18 MSVC warnings batch 2'
+          git push origin HEAD:main
