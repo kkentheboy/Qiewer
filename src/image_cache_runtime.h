@@ -144,7 +144,7 @@ public:
         while (cpuCache_.size() > itemLimit || cacheBytes_ > byteLimit) {
             auto choose = [&](bool allowProtected) {
                 auto selected = cpuCache_.end();
-                std::uint64_t selectedUse = std::numeric_limits<std::uint64_t>::max();
+                std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (samePath(iterator->first, currentCachePath_)) continue;
                     const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();

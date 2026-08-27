@@ -64,7 +64,7 @@ function Import-VsDeveloperEnvironment {
     $vsRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     if (-not $vsRoot) { throw "Visual Studio 2022 C++ Build Tools were not found" }
     $devCmd = Join-Path $vsRoot "Common7\Tools\VsDevCmd.bat"
-    $environment = & cmd.exe /d /s /c "`"call `"$devCmd`" -no_logo -arch=x64 -host_arch=x64 && set`""
+    $environment = & cmd.exe /d /c "call `"$devCmd`" -no_logo -arch=x64 -host_arch=x64 && set"
     if ($LASTEXITCODE -ne 0) { throw "VsDevCmd.bat failed" }
     foreach ($line in $environment) {
         $separator = $line.IndexOf('=')
@@ -81,6 +81,9 @@ function Install-LibJpegTurbo {
         (Test-Path (Join-Path $install "lib\jpeg-static.lib"))) { return }
 
     Import-VsDeveloperEnvironment
+    if (-not $env:PROCESSOR_ARCHITECTURE) {
+        $env:PROCESSOR_ARCHITECTURE = "AMD64"
+    }
     $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
     $nasmTarget = Join-Path $DepsRoot "nasm\src\fasticc_nasm_external"
     if (-not (Test-Path (Join-Path $nasmTarget "nasm.exe"))) {

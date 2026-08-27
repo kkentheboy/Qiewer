@@ -1298,6 +1298,53 @@ else()
 endif()
 add_test(NAME QiewerEditWorkspaceSessionStateTests COMMAND QiewerEditWorkspaceSessionStateTests)
 
+# The C++ test executables are built by the Release gate, but several of them
+# use standard assert() checks. Keep those checks active and isolate the test
+# targets from the Windows min/max macros without changing the Release app.
+set(QIEWER_CPP_TEST_TARGETS
+    QiewerCoreTests
+    QiewerPathUtilsTests
+    QiewerSettingsPersistenceTests
+    QiewerFileAssociationTests
+    QiewerImageDecodeTests
+    QiewerIccColorTests
+    QiewerAnimatedImageDecodeTests
+    QiewerEmbeddedPreviewDecodeTests
+    QiewerUiAsyncGateTests
+    QiewerViewerPipelineRuntimeTests
+    QiewerImageLoadRuntimeTests
+    QiewerImageCacheRuntimeTests
+    QiewerFolderBrowseRuntimeTests
+    QiewerTemporaryGroupRuntimeTests
+    QiewerCompareAsyncRuntimeTests
+    QiewerPdfAsyncRuntimeTests
+    QiewerSequenceRuntimeStateTests
+    QiewerEditWorkspaceRuntimeTests
+    QiewerAsyncLifecycleTests
+    QiewerBrowseNavigationStateTests
+    QiewerContextPopupLayoutTests
+    QiewerToolbarLayoutTests
+    QiewerViewportGeometryTests
+    QiewerViewportInteractionRouteTests
+    QiewerSplitGeometryTests
+    QiewerSplitDetectorTests
+    QiewerEditHistoryTests
+    QiewerCompareSessionRuntimeTests
+    QiewerPdfSessionRuntimeTests
+    QiewerSequenceSessionRuntimeTests
+    QiewerEditWorkspaceSessionStateTests
+)
+foreach(qiewer_test_target IN LISTS QIEWER_CPP_TEST_TARGETS)
+    if(MSVC)
+        target_compile_options(${qiewer_test_target} PRIVATE /UNDEBUG)
+    else()
+        target_compile_options(${qiewer_test_target} PRIVATE -UNDEBUG)
+    endif()
+    if(WIN32)
+        target_compile_definitions(${qiewer_test_target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+endforeach()
+
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME QiewerSequenceEditSessionOwnershipContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)

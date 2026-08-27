@@ -1,4 +1,5 @@
 /build/
+/_deps/
 /dist/
 /tmp/
 /test_artifacts/
