@@ -41,13 +41,16 @@ assert 'x - temporaryGroupRightStart_.x >= threshold;' in gesture
 # 3. Right-gesture Compare uses same-family direct population first; an empty
 # pane remains the implicit thumbnail-browser fallback only when there is no match.
 entry = body('bool EnterEmptyCompareFromGesture(', 'void CommitEdgeCompareDrop(')
-assert 'FindPrefixCompareCandidateForPath(originalPath)' in entry
-assert 'ActivatePrefixCompareRule(originalPath);' in entry
-assert 'StartCompareLoadForRole(' in entry
-assert 'CompareRole::Compare1' in entry
-assert 'pendingPrefixCompareAfterFolderScan_ = true;' in entry
+prepared = body('void ApplyPreparedRightCompareCandidateIfPossible(', 'void HandleRightCompareCandidateReady(')
+assert 'PrepareRightCompareCandidateAsync(originalPath)' in entry
+assert 'ApplyPreparedRightCompareCandidateIfPossible(originalPath)' in entry
+assert 'ActivatePrefixCompareRule(originalPath);' in prepared
+assert 'StartCompareLoadForRole(' in prepared
+assert 'CompareRole::Compare1' in prepared
+assert 'rightCompareCandidatePending_' in MAIN
 assert 'QueryFileIdentity(' not in entry
-assert 'compareLayoutRoleOrder_ = BuildCompareLayoutRoles(compareLayout_);' in entry
+assert 'compareSession_.ConfigureLayout(' in entry
+assert 'BuildCompareLayoutRoles(CompareLayout::TwoVertical)' in entry
 
 # 4. Every extension already advertised through OpenWith has the explicit verb,
 # plus PDF/TGA/DDS which are currently browse/open formats outside that set.
@@ -66,7 +69,7 @@ assert '""{app}\\{#MyAppExeName}"" ""%1"""' in ISS
 # restores the retained frame and must not call LoadCurrent or wait on toolbar.
 edit = body('void ClearEditBrowseFrameSnapshot()', 'void UndoEditSessionState()')
 assert 'CaptureEditBrowseFrameSnapshot(currentImageMatchesSource_);' in edit
-assert 'editWorkspaceActive_ = true;' in edit
+assert 'editWorkspaceRuntime_.BeginWorkspace(' in edit
 assert 'SetToolbarAutoHideStateImmediate(true, false);' in edit
 assert 'if (maxEdge <= 2048u) return true;' in edit
 assert 'BuildPreviewProxy(' in edit

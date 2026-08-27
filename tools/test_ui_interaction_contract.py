@@ -114,7 +114,7 @@ require('id == kButtonOpen' in block(main, 'bool IsCommandAllowedDuringSequenceB
 
 delete_hotkey = block(main, 'case VK_DELETE:', 'case VK_F11:')
 require('!compression_.busy && !autoOptimizeBusy_' in delete_hotkey and
-        'pendingRecipeSaves_.load() == 0u' in delete_hotkey and
+        'recipeSave_.PendingCount() == 0u' in delete_hotkey and
         'activeFileCommitCount_.load(std::memory_order_acquire) == 0u' in delete_hotkey,
         'destructive Delete hotkey is not protected from async source owners')
 
@@ -153,9 +153,9 @@ require('const bool canUseTwoColumns = false' in ocr,
 
 # OCR result remains a bounded reading card inside the right-hand split pane.
 require('RECT cardRect_' in ocr_h and 'overlay->resultTitle_.c_str()' in ocr and
-        'const int cardLeft = (width - cardWidth) / 2;' in ocr and
-        'const int cardTop = (height - cardHeight) / 2;' in ocr and
-        'const int maximumCardWidth = availableWidth;' in ocr,
+        'cardRect_ = RECT{pad, pad' in ocr and
+        'const int contentWidth' in ocr and
+        'const int contentBottom' in ocr,
         'OCR result is not laid out as the right-hand reading pane')
 require('availableWidth' in ocr and 'availableHeight' in ocr,
         'OCR card lacks small-window bounds protection')
@@ -167,7 +167,7 @@ for function_name, end_marker in ((
     segment = block(main, function_name, end_marker)
     require('workspaceMode_ != WorkspaceMode::Normal && workspaceMode_ != WorkspaceMode::Sequence' in segment,
             f'navigation direct-call mode guard is missing: {function_name}')
-require('if (workspaceMode_ == WorkspaceMode::Compare) ExitWorkspaceMode();' in main,
+require('if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();' in main,
         'compare-exit command can still exit an unrelated workspace')
 require('workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence' in
         block(main, 'case kButtonSettings:', 'case kContextEdit:'),
@@ -314,8 +314,8 @@ require('D2D1::ColorF(0.15f, 0.45f, 0.88f' not in main and
 compression_summary = block(main, 'void DrawCompressionSummary', 'void DrawModeGuidanceOverlay')
 require('L" → "' in compression_summary and 'FormatFileSize(' in compression_summary and 'sizeChange' not in compression_summary,
         'compression summary is not the concise old-size to new-size presentation')
-require('const int maximumCardWidth = availableWidth;' in ocr and
-        'const int maximumCardHeight = availableHeight;' in ocr and
+require('cardRect_ = RECT{pad, pad' in ocr and
+        'WS_VSCROLL | ES_AUTOVSCROLL' in ocr and
         'contentOverflow_' in ocr,
         'OCR reading pane does not fill its bounded column or preserve scrolling')
 for token in ('scale(18)', 'scale(28)', 'scale(12)'):
@@ -356,10 +356,10 @@ require('std::array<std::atomic<std::uint64_t>,4> upgradeGeneration_{}, loadGene
 compare_load = block(main, 'void StartCompareLoadForRole(', 'void StartCompareLoad(')
 compare_worker = block(main, 'void StartCompareLoadWorker(', 'bool EnsureCompareLoadWorkerStarted(')
 require('const std::size_t roleIndex = CompareRoleIndex(role);' in compare_load and
-        '++compareSession_.LoadGeneration()[roleIndex]' in compare_load and
-        'compareSession_.PendingSourceByRole()[roleIndex] = source;' in compare_load and
+        'compareSession_.BeginLoadRequest(roleIndex, source, reason, sourceIdentity)' in compare_load and
+        'compareSession_.PublishLoadRequest(roleIndex' in compare_load and
         'CancelCompareLoadIo(roleIndex);' in compare_load and
-        'compareSession_.LoadGeneration()[roleIndex].load(std::memory_order_acquire) != generation' in compare_worker,
+        'request.generation' in compare_worker,
         'compare load cancellation is not role-local')
 auto_merge_result = block(main, 'void ApplyAutoCompareIpcResult(', 'void BeginAutoCompareFromOtherWindows()')
 require('for (CompareRole role : {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3})' in auto_merge_result and
@@ -372,8 +372,8 @@ require('Hidden roles keep image, pending load, generation and pane-local transf
         'compareSession_.PendingPathByPane()' not in compare_layout,
         'shrinking compare layout mutates hidden-role content or pending work')
 compare_ready = block(main, 'void HandleCompareImageReady(', 'void QueueComparePaneUpgrade(')
-require('result->generation != compareSession_.LoadGeneration()[roleIndex].load()' in compare_ready and
-        'compareSession_.PendingSourceByRole()[roleIndex].reset();' in compare_ready,
+require('compareSession_.CanCommitLoad(roleIndex, result->generation, result->ticket)' in compare_ready and
+        'compareSession_.ClearPendingLoad(roleIndex);' in compare_ready,
         'compare completion generation guard is not role-local')
 require('FileIdentityRecord displayedSourceIdentity_' in main and
         'DisplayedSourceStillMatchesDisk' in main and
@@ -466,7 +466,7 @@ require('GetClientRect(hwnd_, &viewport);' in
         block(main, '    void DrawCurrentImageInfo(', '    void Paint()'),
         'single-image file info is not anchored to the window client bottom-right')
 require('ocrOverlay_.BeginWorkspace(' in main and
-        'ocrOverlay_.UpdatePosition(OcrWorkspacePanelRect());' in main and
+        'ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect()' in main and
         'OcrWorkspaceImageRect()' in main,
         'OCR image-left/content-right workspace is missing')
 for fn in ('void InvalidateImageViewport()', 'void InvalidateMouseDrivenViewport()',

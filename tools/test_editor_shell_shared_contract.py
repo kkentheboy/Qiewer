@@ -28,8 +28,8 @@ checks = {
         "editorshell::ResolveButtonVisual" in AI and "editorshell::DrawButtonFrame" in AI and
         "editorshell::ResolveButtonVisual" in PSD and "editorshell::DrawButtonFrame" in PSD,
     "both editors track owner-button hover":
-        "OwnerButtonSubclassProc" in AI and "TME_LEAVE" in AI and "hoveredButton" in AI and
-        "OwnerButtonSubclassProc" in PSD and "TME_LEAVE" in PSD and "g_hoveredOwnerButton" in PSD,
+        "ODS_HOTLIGHT" in AI and "GetCapture() == dis->hwndItem" in AI and
+        "ODS_HOTLIGHT" in PSD and "GetCapture() == dis->hwndItem" in PSD,
     "embedded editors are created hidden for atomic host handoff":
         'WS_CHILD | WS_CLIPCHILDREN | WS_TABSTOP' in AI and
         'WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS' in PSD and
@@ -37,7 +37,7 @@ checks = {
         'SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW' not in ai_resize,
     "psd d2d surface keeps device-pixel layout at high dpi":
         "g_previewD2dTarget->SetDpi(96.0f, 96.0f);" in PSD,
-    "ai exposes standard view actions": all(token in AI for token in ('L"适应画板"', 'L"适应内容"', 'L"100%"', "ActionSlot::FitArtboard", "ActionSlot::FitArtwork", "ActionSlot::Zoom100")),
+    "ai exposes standard view actions": all(token in AI for token in ('L"内容居中"', 'L"适应内容"', 'L"100%"', "ActionSlot::FitArtboard", "ActionSlot::FitArtwork", "ActionSlot::Zoom100")),
     "both editors name common actions through shared slots": all(token in AI for token in ("ActionSlot::Exit", "ActionSlot::Undo", "ActionSlot::Redo", "ActionSlot::Export")) and all(token in PSD for token in ("ActionSlot::Exit", "ActionSlot::Undo", "ActionSlot::Redo", "ActionSlot::Export")),
     "ai layout stays compact and keeps common actions reachable": all(token in AI for token in (
         "const bool compactBottom = availableBottomW < 620",

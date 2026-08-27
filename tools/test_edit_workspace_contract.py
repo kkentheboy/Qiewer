@@ -62,18 +62,18 @@ assert 'result->editSessionSave' in worker
 assert 'fasticc::RenderEditSession(' in worker
 assert 'result->renderSourcePath' in worker
 queue = body('bool QueueEditSessionSave(', 'bool QueueRecipeSave(')
-assert 'editSession_.State()' in queue and 'editSession_.Revision()' in queue
+assert 'editWorkspaceRuntime_.Session().State()' in queue and 'editWorkspaceRuntime_.Session().Revision()' in queue
 assert 'result->editSessionState = state;' in queue
-assert 'result->renderSourcePath = editSessionOriginalDiskPath_;' in queue
+assert 'result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();' in queue
 ready = body('void HandleRecipeSaveReady(', 'bool CurrentSaveCanOverwrite(')
-assert 'editSession_.MarkSavedState' in ready
-assert 'editSessionOriginalDiskPath_ = result->backupPath;' in ready
+assert 'editWorkspaceRuntime_.Session().MarkSavedState' in ready
+assert 'editWorkspaceRuntime_.AdoptOriginalDiskPath(result->backupPath)' in ready
 assert 'BeginEditWorkspaceExitAnimation();' in ready
 
 # Mask/annotation use original-image coordinates and remain editable objects.
 mouse = body('void HandleLeftButtonDown(', 'void HandleMouseMove(')
 assert 'MapRenderedPointToOriginal' in mouse
-assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceActive_)' in mouse
+assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceRuntime_.Active())' in mouse
 assert 'BeginEditorAnnotationMove' in mouse
 annotation_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
 assert 'AnnotationObject' in annotation_apply and 'MapRenderedPointToOriginal' in annotation_apply
@@ -81,7 +81,7 @@ assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
-keys = body('if (editWorkspaceActive_) {', '// H is a true hold preview in Compare')
+keys = body('if (editWorkspaceRuntime_.Active()) {', '// H is a true hold preview in Compare')
 assert 'QueueEditSessionSave' in keys and 'RequestExitEditWorkspace' in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 

@@ -41,17 +41,18 @@ for label in ("GIF", "EXR", "HDR"):
     need(f'L"{label}"' in BADGE, f"shared badge palette has no {label} label")
 for token in ("const int size = std::max(bitmapWidth, bitmapHeight)",
               "scaledFont",
-              "const int padX = std::max(3, size / 40)",
-              "const int padY = std::max(2, size / 69)",
-              "const int margin = std::max(2, size / 26)",
-              "ReduceSaturationByQuarter",
-              "FillRect(dc, &badge, fill)"):
+              "const int padX = std::max(2, size / 56)",
+              "const int padY = std::max(1, size / 96)",
+              "const int margin = std::max(2, size / 24)",
+              "ColorForLabel(label)",
+              "CreateRoundRectRgn",
+              "FillRgn(dc, fillRegion, fill)"):
     need(token in BADGE, f"shared badge geometry changed or is duplicated: {token}")
 need("CreatePen" not in BADGE and "Rectangle(dc" not in BADGE,
      "shared badge unexpectedly draws a border")
 need('#include "../src/thumbnail_badge.h"' in SHELL,
      "model/PDF shell provider does not consume the shared badge helper")
-need("return fasticc::thumbnail_badge::Draw(bitmap, formatLabel);" in SHELL,
+need("return bitmap && *bitmap && fasticc::thumbnail_badge::Draw(*bitmap, formatLabel);" in SHELL,
      "legacy model badge wrapper no longer delegates to the shared helper")
 
 # GIF/EXR/Radiance HDR are handled locally before the Windows Photo delegation,

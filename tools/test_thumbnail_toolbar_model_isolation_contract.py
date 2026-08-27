@@ -10,7 +10,7 @@ def need(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-need("SetToolbarAutoHideStateImmediate(true, false);\n        toolbarHoldHiddenAfterContentTypeChange_ = true;" in MAIN,
+need("SetToolbarAutoHideStateImmediate(startToolbarHidden, false);\n        toolbarHoldHiddenAfterContentTypeChange_ = startToolbarHidden;" in MAIN,
      "startup does not pre-hide the toolbar")
 need("toolbarHoldHiddenAfterContentTypeChange_ = true;" in MAIN,
      "startup toolbar can reveal before pointer intent")
@@ -38,7 +38,7 @@ need("SyncComparisonRolesForReplacementOriginal" in MAIN and
 
 need("if (CurrentFileUsesStandaloneViewer()) return;" in MAIN,
      "standalone PDF/model view still permits sequential navigation")
-need("BrowseContentKindForPath(files_[target]) == BrowseContentKind::Image2D" in MAIN,
+need("BrowseContentKindForPath(files_[targetIndex]) == BrowseContentKind::Image2D" in MAIN,
      "image navigation does not skip model files")
 need("void NavigateToFromThumbnail(size_t index)" in MAIN and
      "thumbnailContentTypeChangeAuthorized_" not in MAIN and

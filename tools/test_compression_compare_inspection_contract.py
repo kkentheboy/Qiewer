@@ -26,7 +26,7 @@ assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRig
 
 compare_side = section('D2D1_RECT_F CurrentCompareVisualSide', 'float CompareEnterVisualOpacity')
 result_side = section('D2D1_RECT_F CompressionResultVisualSide', 'float CompressionResultVisualOpacity')
-assert 'return finalSide;' in compare_side and 'LerpRect(' not in compare_side, \
+assert 'return finalSide;' in compare_side and 'LerpRect(' not in compare_side.split('CompareEnterOriginalDestination', 1)[0], \
     'compare entry must use final pane geometry from its first frame'
 assert 'return finalSide;' in result_side and 'LerpRect(' not in result_side, \
     'compression result reveal must not move the result between semantic positions'

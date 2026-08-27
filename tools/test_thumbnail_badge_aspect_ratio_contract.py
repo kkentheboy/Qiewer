@@ -19,8 +19,8 @@ assert '#include "../../src/thumbnail_badge.h"' in RASTER
 assert '#include "../src/thumbnail_badge.h"' in SHELL
 for label in ('L"GIF"', 'L"HDR"'):
     assert label in RASTER
-assert 'kRasterProvider[] = L"1.22.0"' in VERSIONS
-assert '#define CmykThumbnailProviderVersion "1.22.0"' in INSTALLER
-assert '#define CmykThumbnailCacheRevision "22"' in INSTALLER
+assert 'kRasterProvider[] = L"1.23.0"' in VERSIONS
+assert '#define CmykThumbnailProviderVersion "1.23.0"' in INSTALLER
+assert '#define CmykThumbnailCacheRevision "23"' in INSTALLER
 
 print("PASS: all format badges use longest-edge sizing, compact rounded shared styling, and category colors")

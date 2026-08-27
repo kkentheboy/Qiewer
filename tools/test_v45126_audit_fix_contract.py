@@ -44,30 +44,25 @@ assert "if (editBrowseReloadAfterExit_)" in begin_exit
 assert "LeaveEditWorkspaceNow();" in begin_exit
 
 ready = block("void HandleRecipeSaveReady(", "bool CurrentSaveCanOverwrite(")
-assert "displayedSourceIdentity_ = editSessionSourceIdentity_;" in ready
+assert "displayedSourceIdentity_ = editWorkspaceRuntime_.SourceIdentity();" in ready
 assert "displayedSourceIdentityPath_ = result->sourcePath;" in ready
 assert "if (result->cropOutput)" in ready
 assert "editBrowseReloadAfterExit_ = true;" in ready
 assert "CaptureEditBrowseFrameSnapshot(true);" in ready
 assert "CaptureEditBrowseFrameSnapshot(false);" not in ready
-assert "SamePath(result->path, editSessionSourcePath_)" in prepared
+assert "SamePath(result->path, editWorkspaceRuntime_.SourcePath())" in prepared
 
 toolbar_layout = block("void LayoutToolbarButtons()", "void AdvanceEdgeCompareAnimations()")
 assert "if (AiElementEditActive() || PsdQuickEditActive())" in toolbar_layout
 assert "finishLayout();" in toolbar_layout
 
-embedded_preview = block("bool CaptureEmbeddedEditorPreview", "bool AiElementEditActive()")
-assert "currentImage_->displayPixels" in embedded_preview
-assert "StretchDIBits" in embedded_preview
-assert "BitBlt(" not in embedded_preview
-
 ai_entry = block("void EnterAiElementEdit()", "void HandleAiPhotoshopSend")
-assert "CaptureEmbeddedEditorPreview" not in ai_entry
+assert "CaptureEmbeddedEditorPreview" not in MAIN
 assert "hostPreviewBgra" not in ai_entry
 assert "RDW_ALLCHILDREN" in ai_entry
 assert "RDW_UPDATENOW" in ai_entry
-assert "s->hostPreviewFallbackActive = false" in AI_WINDOW
-assert "AI 元素已读取 · 正在渲染 PDF 画板" in AI_WINDOW
+assert "hostPreviewFallbackActive" not in AI_WINDOW
+assert "AI 矢量源已打开 · 正在渲染画板" in AI_WINDOW
 
 parameter_scrub = block("void UpdateEditorParameterScrub(int x)", "void EndEditorParameterScrub")
 parameter_end = block("void EndEditorParameterScrub", "void StepEditorParameter")

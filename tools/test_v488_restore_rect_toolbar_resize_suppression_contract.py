@@ -19,7 +19,7 @@ assert 'advancedPreviewHost_.SurfaceWindow()' in enter
 paint=main[main.index('void Paint()'):main.index('void DrawSharedPanelChrome(', main.index('void Paint()'))]
 assert 'DrawToolbarLiveResizeSnapshot();' not in paint
 live=main[main.index('if (liveWindowGesture) {', main.index('case WM_SIZE:')):main.index('CancelPendingFullUpgrade();', main.index('if (liveWindowGesture) {', main.index('case WM_SIZE:')))]
-assert 'advancedPreviewHost_.Resize(ImageViewportRect(), false);' in live
+assert 'advancedPreviewHost_.Resize(ImageCanvasRect(), false);' in live
 posted=main[main.index('case kMessageFinishWindowMoveSize:'):main.index('case kMessageQueryStartupInitialImage:', main.index('case kMessageFinishWindowMoveSize:'))]
 assert 'ReleaseToolbarLiveResizeSnapshot();' in posted
 assert 'UpdateWindow(hwnd_);' in posted

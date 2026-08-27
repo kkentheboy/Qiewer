@@ -65,7 +65,7 @@ for heading in ('浏览','编辑','裁剪缩放','对比','OCR','压缩','快捷
     need(f'L"{heading}"' in SETTINGS, f'help mode heading missing: {heading}')
 scroll=body('void ScrollSettingsTo', 'void EnsureSettingsControlVisible', SETTINGS)
 need('WM_SETREDRAW' in scroll and 'LayoutSettingsControls(state, false)' in scroll and
-     'RedrawWindow' in scroll and 'RDW_ERASE' not in scroll,
+     'RedrawWindow' in scroll and 'RDW_NOERASE' in scroll and 'RDW_ERASE' not in scroll,
      'settings scrolling still repaints/rebuilds children on every wheel tick')
 need('NULL_PEN' in SETTINGS, 'settings top tabs still paint an outer outline')
 
@@ -82,7 +82,7 @@ need('workspaceMode_ == WorkspaceMode::Compare && control' in MAIN and 'Navigate
 need('RECT OcrWorkspaceImageRect() const' in MAIN and
      'RECT OcrWorkspacePanelRect() const' in MAIN and
      'ocrOverlay_.BeginWorkspace(' in MAIN and
-     'ocrOverlay_.UpdatePosition(OcrWorkspacePanelRect())' in MAIN,
+     'ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect()' in MAIN,
      'OCR split workspace geometry or resize integration is missing')
 
 # Split completion workflow.

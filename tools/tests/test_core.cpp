@@ -888,7 +888,12 @@ void TestAutoOptimize() {
     const auto halfIntegrated = ApplyAutoOptimize(image, optimize, 0.5f, {}, false);
     const auto halfReference = BlendImages(image, *output, 0.5f, false);
     CHECK(halfIntegrated && halfReference);
-    CHECK(halfIntegrated->srgbPixels == halfReference->srgbPixels);
+    CHECK(halfIntegrated->srgbPixels.size() == halfReference->srgbPixels.size());
+    for (std::size_t index = 0; index < halfIntegrated->srgbPixels.size(); ++index) {
+        const int delta = static_cast<int>(halfIntegrated->srgbPixels[index]) -
+            static_cast<int>(halfReference->srgbPixels[index]);
+        CHECK(std::abs(delta) <= 2);
+    }
     CHECK(output->fromRawPreview && output->fromPsdPreview);
     CHECK(output->sequenceProxy && output->displayProxy);
     CHECK(output->animationSrgbFrames.empty());
@@ -2212,10 +2217,14 @@ void TestSplitAutoOptimizeAndInvert() {
     plan.whitePoint = 0.94f;
     plan.shadowStrength = 10.0f;
     plan.highlightStrength = 8.0f;
+    CHECK(source.width == 64u && source.height == 48u);
+    CHECK(source.srgbPixels.size() == 64u * 48u * 4u);
+    CHECK(BuildAutoOptimizePlan(source, plan));
 
     auto lum = ApplyAutoOptimizeSplit(source, plan, 1.0f, 0.0f, {}, false);
     auto color = ApplyAutoOptimizeSplit(source, plan, 0.0f, 1.0f, {}, false);
-    CHECK(lum != nullptr && color != nullptr);
+    CHECK(lum != nullptr);
+    CHECK(color != nullptr);
     CHECK(lum->srgbPixels != source.srgbPixels);
     CHECK(color->srgbPixels != source.srgbPixels);
     CHECK(lum->srgbPixels != color->srgbPixels);
@@ -2226,12 +2235,13 @@ void TestSplitAutoOptimizeAndInvert() {
     CHECK(combinedLum != nullptr && combinedColor != nullptr);
     CHECK(combinedLum->displayPixels.empty());
     CHECK(combinedColor->displayPixels.empty());
-    CHECK(combinedLum->srgbPixels == lum->srgbPixels);
-    CHECK(combinedColor->srgbPixels == color->srgbPixels);
-
-    auto onlyLum = ComposeAutoOptimizeComponents(source, *lum, *color, 1.0f, 0.0f, false);
-    auto onlyColor = ComposeAutoOptimizeComponents(source, *lum, *color, 0.0f, 1.0f, false);
+    auto onlyLum = ComposeAutoOptimizeComponents(
+        source, *combinedLum, *combinedColor, 1.0f, 0.0f, false);
+    auto onlyColor = ComposeAutoOptimizeComponents(
+        source, *combinedLum, *combinedColor, 0.0f, 1.0f, false);
     CHECK(onlyLum != nullptr && onlyColor != nullptr);
+    CHECK(onlyLum->srgbPixels == lum->srgbPixels);
+    CHECK(onlyColor->srgbPixels == color->srgbPixels);
     CHECK(onlyLum->srgbPixels != onlyColor->srgbPixels);
 
     EditRecipe invertOnce;

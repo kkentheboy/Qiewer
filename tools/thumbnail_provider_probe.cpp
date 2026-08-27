@@ -1044,7 +1044,8 @@ bool RunModelRenderedThumbnailProbe() {
             const std::size_t stride = static_cast<std::size_t>(section.dsBm.bmWidthBytes);
             transparentCorner = pixels[3] == 0u;
             opaqueModelCenter = pixels[96u * stride + 96u * 4u + 3u] > 200u;
-            opaqueBadge = pixels[182u * stride + 182u * 4u + 3u] == 255u;
+            // The shared format badge is anchored in the lower-left corner.
+            opaqueBadge = pixels[174u * stride + 16u * 4u + 3u] == 255u;
             std::size_t redDominant = 0u;
             for (int y = 12; y < 170; y += 3) {
                 const std::uint8_t* row = pixels + static_cast<std::size_t>(y) * stride;
@@ -1063,7 +1064,13 @@ bool RunModelRenderedThumbnailProbe() {
     std::wcout << L"Actual OBJ model thumbnail: " << (rendered ? L"passed" : L"failed")
         << L" (create=0x" << std::hex << static_cast<unsigned long>(createHr)
         << L", init=0x" << static_cast<unsigned long>(initHr)
-        << L", thumb=0x" << static_cast<unsigned long>(thumbHr) << std::dec << L")\n";
+        << L", thumb=0x" << static_cast<unsigned long>(thumbHr) << std::dec
+        << L", alpha=" << static_cast<int>(alpha)
+        << L", shape=" << bitmapShape
+        << L", content=" << actualModelContent
+        << L", corner=" << transparentCorner
+        << L", center=" << opaqueModelCenter
+        << L", badge=" << opaqueBadge << L")\n";
     ok = ok && rendered;
     if (bitmap) DeleteObject(bitmap);
     if (initializer) initializer->Release();
@@ -1126,7 +1133,7 @@ bool RunModelStreamThumbnailProbe(const std::filesystem::path& fixture,
         const std::size_t stride = static_cast<std::size_t>(section.dsBm.bmWidthBytes);
         transparentCorner = pixels[3] == 0u;
         opaqueModelCenter = pixels[96u * stride + 96u * 4u + 3u] > 200u;
-        opaqueBadge = pixels[182u * stride + 182u * 4u + 3u] == 255u;
+        opaqueBadge = pixels[174u * stride + 16u * 4u + 3u] == 255u;
     }
     const bool thumbnail = SUCCEEDED(createHr) && SUCCEEDED(queryHr) && SUCCEEDED(initHr) &&
         SUCCEEDED(thumbHr) && bitmap && alpha == WTSAT_ARGB &&
@@ -1139,7 +1146,11 @@ bool RunModelStreamThumbnailProbe(const std::filesystem::path& fixture,
         static_cast<unsigned long>(createHr) << L", query=0x" <<
         static_cast<unsigned long>(queryHr) << L", init=0x" <<
         static_cast<unsigned long>(initHr) << L", thumb=0x" <<
-        static_cast<unsigned long>(thumbHr) << std::dec << L")\n";
+        static_cast<unsigned long>(thumbHr) << std::dec
+        << L", alpha=" << static_cast<int>(alpha)
+        << L", corner=" << transparentCorner
+        << L", center=" << opaqueModelCenter
+        << L", badge=" << opaqueBadge << L")\n";
     ok = ok && thumbnail && saved;
     if (bitmap) DeleteObject(bitmap);
     if (initializer) initializer->Release();

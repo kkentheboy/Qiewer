@@ -4405,6 +4405,9 @@ bool EnsurePreviewD2DTarget(HWND hwnd) {
             g_previewD2dHardware = false;
         }
         if (FAILED(hr) || !g_previewD2dTarget) return false;
+        // Layout and bitmap destinations are expressed in device pixels. Keep
+        // Direct2D on the same coordinate system at every monitor DPI.
+        g_previewD2dTarget->SetDpi(96.0f, 96.0f);
 
         hr = g_previewD2dTarget->CreateSolidColorBrush(
             D2D1::ColorF(1.0f, 186.0f / 255.0f, 0.0f),

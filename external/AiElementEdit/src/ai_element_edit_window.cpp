@@ -2960,7 +2960,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 case kIdRedo: Redo(*s); return 0;
                 case kIdPrevPage: ChangePage(*s, -1); return 0;
                 case kIdNextPage: ChangePage(*s, 1); return 0;
-                case kIdFitView: FitArtwork(*s); return 0;
+                case kIdFitView: FitArtboard(*s); return 0;
                 case kIdFitArtwork: FitArtwork(*s); return 0;
                 case kIdZoom100: Zoom100(*s); return 0;
                 case kIdSelectTool:
@@ -3231,14 +3231,12 @@ HWND Open(const OpenOptions& options) {
         state->hostImageRect.right > state->hostImageRect.left &&
         state->hostImageRect.bottom > state->hostImageRect.top;
     RECT rc{}; GetClientRect(options.parent, &rc);
-    HWND hwnd = CreateWindowExW(0, kClassName, L"AI Element Workspace", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_TABSTOP,
+    HWND hwnd = CreateWindowExW(0, kClassName, L"AI Element Workspace", WS_CHILD | WS_CLIPCHILDREN | WS_TABSTOP,
         static_cast<int>(rc.left), static_cast<int>(rc.top), static_cast<int>(rc.right - rc.left),
         static_cast<int>(rc.bottom - rc.top), options.parent, nullptr, instance, state.get());
     if (!hwnd) return nullptr;
     state->windowOwnsState = true;
     state.release();
-    SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SetFocus(hwnd);
     return hwnd;
 }
 
@@ -3247,8 +3245,6 @@ void Resize(HWND workspace, const RECT& parentClientRect) {
     MoveWindow(workspace, static_cast<int>(parentClientRect.left), static_cast<int>(parentClientRect.top),
         static_cast<int>(parentClientRect.right - parentClientRect.left),
         static_cast<int>(parentClientRect.bottom - parentClientRect.top), TRUE);
-    SetWindowPos(workspace, HWND_TOP, 0, 0, 0, 0,
-        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void SetHostImageRect(HWND workspace, const RECT& imageRect) {

@@ -64,8 +64,8 @@ need("Compose(pageToContainer," in AI_DOC and
 
 # PDF/HDR small-mark repair: badge geometry must scale with the bitmap cache
 # bucket itself, and installer refresh must use Explorer's real current view size.
-need("static_cast<std::int64_t>(size) * 29ll" in BADGE and
-     "scaledFont, 13ll" in BADGE and "29)" not in BADGE[BADGE.index("scaledFont"):BADGE.index("HFONT font")],
+need("static_cast<std::int64_t>(size) * 20ll" in BADGE and
+     "scaledFont, 10ll" in BADGE and "29)" not in BADGE[BADGE.index("scaledFont"):BADGE.index("HFONT font")],
      "baked badge still has a fixed 29px ceiling across cache buckets")
 need("ExplorerIconSize" in THUMB_CPP and "GetViewModeAndIconSize" in THUMB_CPP,
      "thumbnail refresh does not query Explorer's actual current icon size")
@@ -89,11 +89,12 @@ need("PendingCacheRefresh" not in CMYK_SCRIPT,
      "dead PendingCacheRefresh state was reintroduced without a consumer")
 
 # Windows default-app program badges are independent from Qiewer's baked format
-# badges and Thumbnail Handler ownership. Old empty TypeOverlay writes are only
-# migrated/restored; active takeover paths must not suppress the Shell badge.
-need("ForceTakeoverTypeOverlay" not in THUMB_CPP and
-     'L"TypeOverlay", L""' not in THUMB_CPP,
-     "thumbnail takeover still suppresses the Windows associated-app overlay")
+# badges and Thumbnail Handler ownership. Empty TypeOverlay is allowed only as
+# an owned fallback while no real UserChoice/extension default exists.
+need("ActualDefaultProgIdForExtension(extension).empty()" in THUMB_CPP and
+     "SuppressShellTypeOverlay" in THUMB_CPP and "RestoreManagedTypeOverlay" in THUMB_CPP and
+     'L"TypeOverlay", L""' in THUMB_CPP,
+     "thumbnail takeover does not scope TypeOverlay suppression to no-default fallback")
 need("RestoreLegacyTakeoverTypeOverlay" in THUMB_CPP and
      "MigrateLegacyTakeoverTypeOverlay" in THUMB_CPP and
      "DirectTypeOverlay" in THUMB_CPP and "SystemTypeOverlay" in THUMB_CPP,
@@ -151,9 +152,9 @@ for test_point in ((10.0, 100.0), (20.0, 120.0), (-3.0, 7.0)):
 # Preserve the established 256px visual size while keeping 512px cache entries
 # exactly scale-equivalent when Explorer downsamples them to 256px.
 def badge_font(size):
-    return max(13, (size * 29 + 128) // 256)
+    return max(10, (size * 20 + 128) // 256)
 
-need(badge_font(256) == 29 and badge_font(512) == 58,
+need(badge_font(256) == 20 and badge_font(512) == 40,
      "badge scale no longer preserves the 256/512 ratio")
 need(abs(badge_font(512) / 2 - badge_font(256)) < 1e-9,
      "512px cached badge would shrink after 2x downscale")

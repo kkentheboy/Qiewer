@@ -42,12 +42,12 @@ checks['crop toolbar compresses inside panel'] = all(token in crop for token in 
 pdf_layout = block(MAIN, 'std::vector<PdfGalleryItemLayout> PdfGalleryLayout', 'void ClearPdfThumbnailCache()')
 checks['pdf scroll re-clamps after geometry change'] = (
     'const int maxFirstRow = std::max(0, totalRows - m.visibleRows);' in pdf_layout and
-    'std::clamp(pdfGalleryScrollRow_, 0, maxFirstRow)' in pdf_layout
+    'std::clamp(pdfRuntime_.GalleryScrollRow(), 0, maxFirstRow)' in pdf_layout
 )
 checks['pdf scroll state persists clamped geometry'] = (
     'void ClampPdfGalleryScrollRowToCurrentMetrics()' in MAIN and
-    MAIN.count('if (pdfPageSelectionActive_) ClampPdfGalleryScrollRowToCurrentMetrics();') >= 2 and
-    'ClampPdfGalleryScrollRowToCurrentMetrics();\n        pdfPageSelectionActive_ = true;' in MAIN
+    MAIN.count('if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();') >= 2 and
+    'ClampPdfGalleryScrollRowToCurrentMetrics();\n        BeginToolbarContentTransition();\n        pdfRuntime_.PageSelectionActive() = true;' in MAIN
 )
 
 # Paint path may draw cached resources only; it must not launch page work or upload bitmaps.
@@ -90,7 +90,7 @@ checks['workspace boundary clears guidance popup'] = (
 capture = block(MAIN, 'case WM_CAPTURECHANGED: {', 'case WM_CLOSE:')
 checks['capture loss finalizes strength drag'] = 'EndStrengthSliderDrag();' in capture
 checks['capture loss finalizes sequence seek'] = (
-    'SeekSequenceFromTimeline(lastSequenceScrubX_, true);' in capture and
+    'SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);' in capture and
     'RefreshSequencePlaybackMode();' in capture
 )
 checks['capture loss closes annotation move'] = 'EndEditorAnnotationMove();' in capture
@@ -108,7 +108,7 @@ load_current = block(MAIN, 'void LoadCurrent(bool deferRawNavigation = false)', 
 checks['edit prep assigns async ticket'] = 'result->ticket = ticket;' in enter_edit
 checks['edit prep latest-wins commit'] = (
     'editWorkspaceRuntime_.CanCommitPrepare(result->ticket)' in handle_edit and
-    'SamePath(result->path, editSessionSourcePath_)' in handle_edit
+    'SamePath(result->path, editWorkspaceRuntime_.SourcePath())' in handle_edit
 )
 checks['navigation cancels edit prep'] = (
     'CancelEditWorkspacePreparation();' in open_path and

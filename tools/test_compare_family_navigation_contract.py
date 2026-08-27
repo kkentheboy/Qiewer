@@ -16,7 +16,8 @@ need('return fasticc::DescribeCompareFamilyPath(path).familyKey;' in MAIN,
      'legacy compare-prefix parser still owns family grouping')
 need('rfind(L"__")' in FAMILY and 'ParseStrongIndexed' in FAMILY,
      'strong __00_original/__01_variant family rule missing')
-need('find_first_of(L"_-")' in FAMILY and 'ordinalText' in FAMILY,
+need('ordinalEnd' in FAMILY and 'ParseOrdinal(tail.substr(0u, ordinalEnd))' in FAMILY and
+     'variantOffset' in FAMILY,
      'indexed variant ordinal/role extraction missing')
 need('find_last_of(L"_-")' in FAMILY and 'IsKnownVariantToken' in FAMILY,
      'generic a_1/a_final fallback missing')
@@ -42,7 +43,8 @@ need('workspaceMode_ != WorkspaceMode::Compare' in single_navigation and
      'single-pane navigation must not promote ordinary arrows to a family transition')
 need('variantLabel' in FAMILY and 'VariantDisplayLabel' in FAMILY and 'PreviousMeaningfulField' in FAMILY,
      'compare version display-label extraction is missing')
-need('familyDescriptor.explicitVariant' in MAIN and 'familyDescriptor.variantLabel' in MAIN,
+need('CompareVersionDisplayLabel(' in MAIN and 'familyDescriptor' in MAIN and
+     'paneLetter + L"_" + version' in MAIN,
      'compare top-left role badge does not switch to detected version suffix')
 need('上一张原图组 / 下一张原图组' in MAIN and '上一张原图组 / 下一张原图组' in SETTINGS,
      'compare-mode guidance does not describe source-family navigation')

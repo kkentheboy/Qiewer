@@ -14,10 +14,14 @@ checks = {
     'workspace is hidden child overlay until host commit':
         'WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS' in ui and
         'WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS' not in ui,
-    'full Qiewer canvas retained without erase repaint': 'MoveWindow(g_imagePreview, 0, 0, clientW, clientH, FALSE);' in ui,
+    'full Qiewer canvas retained without erase repaint':
+        'SetWindowPos(g_imagePreview, nullptr, 0, 0, clientW, clientH' in ui and
+        'SWP_NOREDRAW' in ui,
     'Qiewer canvas background': 'D2D1::ColorF(0.84f, 0.84f, 0.84f)' in ui and 'editorshell::kCanvasColor' in ui,
     'floating panel chrome': all(x in ui for x in ('g_leftPanelRect','g_topPanelRect','g_rightPanelRect','g_bottomPanelRect','g_batchPanelRect','DrawPsdWorkspaceChromeD2D')),
-    'floating panel chrome has no sibling z-order race': 'ShowWindow(panel, SW_HIDE)' in ui and 'DrawPsdWorkspaceChromeGdi' in ui,
+    'floating panel chrome has no sibling z-order race':
+        'setVisible(panel, false)' in ui and 'g_imagePreviewZOrderInitialized' in ui and
+        'DrawPsdWorkspaceChromeGdi' in ui,
     'five PSD tools': all(x in ui for x in ('选择/移动','文字','图片替换','变换','批量修改')),
     'right layer search/tree': 'g_layerSearchEdit' in ui and 'g_layerList' in ui and 'g_collapsedGroupStackIndices' in ui,
     'unsupported layers stay visible read-only': '[只读]' in ui and 'UnifiedLayerKind::Other' in ui,

@@ -46,7 +46,7 @@ int main() {
     const AppSettings parsed = DecodeSettingsIni(document);
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
-    CHECK(parsed.autoOptimizeStrength == 80 && parsed.toolbarAutoHideSeconds == 0.25);
+    CHECK(parsed.autoOptimizeStrength == 100 && parsed.toolbarAutoHideSeconds == 0.25);
 
     AppSettings roundTrip;
     roundTrip.lastSequenceFps = 144;

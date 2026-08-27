@@ -793,11 +793,22 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
 
     bool ok = true;
     if (UsesQiewerBadgeAsProgramOverlayReplacement(extension)) {
-        const bool direct = SuppressShellTypeOverlay(
-            extension, L"ActualDefaultDirect", directPath, &directChanged);
-        const bool system = SuppressShellTypeOverlay(
-            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-        ok = direct && system;
+        // Qiewer's baked format badge may replace the Shell program overlay only
+        // while Windows has no actual default application for the extension.
+        // OpenWithProgids is intentionally ignored by ActualDefaultProgIdForExtension.
+        if (ActualDefaultProgIdForExtension(extension).empty()) {
+            const bool direct = SuppressShellTypeOverlay(
+                extension, L"ActualDefaultDirect", directPath, &directChanged);
+            const bool system = SuppressShellTypeOverlay(
+                extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+            ok = direct && system;
+        } else {
+            const bool direct = RestoreManagedTypeOverlay(
+                extension, L"ActualDefaultDirect", directPath, &directChanged);
+            const bool system = RestoreManagedTypeOverlay(
+                extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+            ok = direct && system;
+        }
     } else {
         // Older badge builds suppressed every Qiewer-managed format. Formats
         // without an explicit Qiewer badge must go back to Windows' normal

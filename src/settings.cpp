@@ -904,7 +904,7 @@ void ScrollSettingsTo(SettingsWindowState& state, int position) {
     SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
     RECT dirty{0, headerHeight, client.right, contentBottom};
     RedrawWindow(state.hwnd, &dirty, nullptr,
-        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
 
 HWND AddControl(

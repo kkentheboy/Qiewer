@@ -12,11 +12,11 @@ MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
 checks = {
     "visible artwork excludes hidden ancestor": ("VisibleArtworkTreeBounds" in WINDOW and
         "if (!ancestor->visible) { effectivelyVisible = false; break; }" in WINDOW),
-    "initial view chooses artboard or outside artwork": ("ChooseInitialView" in WINDOW and
-        "BoundsIntersectionArea(artwork, artboard)" in WINDOW and
-        "overlapRatio < kMinimumUsefulArtworkOverlap" in WINDOW),
+    "initial view chooses visible artwork with artboard fallback": ("ChooseInitialView" in WINDOW and
+        "VisibleArtworkBounds(s)" in WINDOW and "FitBounds(s, artwork)" in WINDOW and
+        "FitArtboard(s)" in WINDOW),
     "fit artboard and artwork are explicit actions": all(token in WINDOW for token in (
-        'L"适应画板"', 'L"适应内容"', "FitArtboard(*s)", "FitArtwork(*s)")),
+        'L"内容居中"', 'L"适应内容"', "FitArtboard(*s)", "FitArtwork(*s)")),
     "page switch reselects initial view": "BuildTree(s); SyncAdjustmentControls(s); ChooseInitialView(s);" in WINDOW,
     "selection is located only when outside canvas": "EnsureSelectionVisible" in WINDOW and "selectedRect.left >= canvas.left" in WINDOW,
     "group child export is explicit and visible-only": "BeginExportGroupChildren" in WINDOW and "VisibleDirectChildren" in WINDOW and 'L"导出子项"' in WINDOW,

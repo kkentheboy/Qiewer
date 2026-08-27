@@ -2,6 +2,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+EDIT_RUNTIME = (ROOT / 'src' / 'edit_workspace_runtime.h').read_text(encoding='utf-8')
+COMPARE_RUNTIME = (ROOT / 'src' / 'compare_session_runtime.h').read_text(encoding='utf-8')
 
 def section(begin: str, end: str) -> str:
     i = MAIN.find(begin); assert i >= 0, begin
@@ -29,38 +31,39 @@ assert '!image->displayProxy' in gpu_cache
 for begin, end in (
     ('void QueueTemporaryGroupPrefetch()', 'bool TemporaryGroupContainsPath('),
     ('void QueueCompareVersionStripPrefetch()', 'void ClearCompareVersionStrip()'),
-    ('void QueueNormalThumbnailBrowserPrefetch()', 'void DrawThumbnailBrowserModelFallback'),
+    ('void QueueNormalThumbnailBrowserPrefetch()', 'D2D1_RECT_F ComparePaneTargetDestinationRect'),
     ('void QueueCompareEmptyPickerPrefetch(int pane)', 'void DrawCompareEmptyPicker'),
     ('void QueueProactiveFolderPrefetch()', 'void QueueAdjacentPrefetch()'),
 ):
     body = section(begin, end)
-    assert 'imageCache_.ViewportPrefetchPaused()' in body, begin
+    assert 'imageCache_.IsViewportPrefetchPaused()' in body, begin
 
 prefetch_ready = section('void HandlePrefetchReady()', 'void HandlePrefetchFailed()')
-assert 'imageCache_.ViewportPrefetchPaused()' in prefetch_ready
+assert 'imageCache_.IsViewportPrefetchPaused()' in prefetch_ready
 for dead in ('UploadNormalAdjacentGpuBitmaps', 'kMessagePromoteAdjacentGpu',
              'kStartupGpuPreloadDelayTimerId'):
     assert dead not in MAIN, dead
 
 # Recipe detail decode and compare detail decode have dedicated cancellable lanes.
-assert 'std::vector<std::thread> recipePreviewThreads_' in MAIN
+assert 'std::vector<std::thread> recipePreviewThreads_' in EDIT_RUNTIME
 assert 'InterruptRecipePreviewIo();' in section('void CancelPendingFullUpgrade()', 'void ArmCurrentFullUpgrade(')
 recipe = section('void QueueRecipePreviewUpgrade(', 'void DispatchPendingFullUpgrade()')
-assert 'recipePreviewThreads_.emplace_back' in recipe
+assert 'editWorkspaceRuntime_.RecipePreviewThreads().emplace_back' in recipe
 assert 'auxiliaryThreads_.emplace_back' not in recipe
-assert 'std::vector<CompareUpgradeThreadEntry> compareUpgradeThreads_' in MAIN
+assert 'std::vector<CompareUpgradeThreadEntry> upgradeThreads_' in COMPARE_RUNTIME
 assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN
 
 # Compare Full detail must retain and restore an interactive proxy on wheel.
 compare_zoom = section('void ZoomCompare(', 'void ClearComparePanes()')
 assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_zoom
-assert 'comparePaneInteractiveProxyImage_' in MAIN
-assert 'comparePaneInteractiveProxyBitmap_' in MAIN
+assert 'compareSession_.InteractiveProxyImage()' in MAIN
+assert 'compareSession_.InteractiveProxyBitmap()' in MAIN
 
 # An explicit compare 100% request is one-shot. Once dispatched, layout/timer paths
 # must not queue the same huge decode again, and layout changes discard Full state.
 compare_queue = section('void QueueComparePaneUpgrade(', 'void MaybeUpgradeComparePane(')
-assert 'compareActualSizePending_[index] = false;' in compare_queue
+assert 'compareSession_.BeginUpgradeRequest(index, sourceIdentity)' in compare_queue
+assert 'actualSizePending_[index]=false;' in COMPARE_RUNTIME
 compare_layout = section('void SetCompareLayout(', 'void SwitchHiddenComparePaneRole(')
 assert 'CancelCompareDetailUpgradesForInteraction();' in compare_layout
 assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_layout
@@ -74,7 +77,7 @@ assert 'ArmViewportInteractionSettle(120u);' in compare_switch
 
 # Async color-management completion must not rebuild all D2D textures mid-gesture.
 monitor_ready = section('void HandleMonitorColorRefreshReady(', 'void QueueMonitorColorRefresh(')
-assert 'imageCache_.ViewportPrefetchPaused()' in monitor_ready
+assert 'imageCache_.IsViewportPrefetchPaused()' in monitor_ready
 assert 'monitorColorRefreshDeferred_' in monitor_ready
 
 # Swapping proxy/detail for the same visible source must reuse cached file identity

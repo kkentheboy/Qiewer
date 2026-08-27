@@ -6,6 +6,9 @@ TEMP = (ROOT / 'src/temporary_group.cpp').read_text(encoding='utf-8')
 OCR_OVERLAY = (ROOT / 'src/ocr/ocr_overlay.h').read_text(encoding='utf-8')
 OCR_CONTROLLER = (ROOT / 'src/ocr/ocr_controller.h').read_text(encoding='utf-8')
 POOL_H = (ROOT / 'src/thread_pool.h').read_text(encoding='utf-8')
+TEMP_RUNTIME = (ROOT / 'src/temporary_group_runtime.h').read_text(encoding='utf-8')
+COMPARE_RUNTIME = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
+FOLDER_RUNTIME = (ROOT / 'src/folder_browse_runtime.h').read_text(encoding='utf-8')
 
 # AsyncLoadResult stores FileIdentityRecord by value. The complete type now lives in the
 # shared file_identity module and main imports it before declaring AsyncLoadResult.
@@ -17,9 +20,9 @@ assert MAIN.index('using fasticc::FileIdentityRecord;') < MAIN.index('struct Asy
 assert 'totalBudget / 25u' in MAIN
 assert 'MaximumCacheBytes() / 16u' in MAIN
 assert 'MaximumGpuCacheBytes()' in MAIN
-assert 'constexpr std::size_t kMaximumTemporaryGroupThumbnailWriters = 2u;' in MAIN
-for token in ['temporaryGroupFallbackImages_.clear()',
-              'animationDisplayFrameCache_.clear()', 'blackWhiteFrameScratch_.clear()']:
+assert 'constexpr std::size_t kMaximumTemporaryGroupThumbnailWriters = 2u;' in TEMP_RUNTIME
+assert 'void ClearFallbackImages() { fallbackImages_.clear(); }' in TEMP_RUNTIME
+for token in ['animationDisplayFrameCache_.clear()', 'blackWhiteFrameScratch_.clear()']:
     assert token in MAIN, token
 
 # UI cache hits must not synchronously stat the filesystem.
@@ -37,12 +40,12 @@ for token in ['StartTemporaryGroupAvailabilityWorker', 'StartInitialPathResolveW
               'StartCompareLoadWorker', 'StartMonitorColorRefreshWorker', 'StartChromaPreviewWorker']:
     assert token in MAIN, token
 assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN
-assert 'struct CompareUpgradeThreadEntry' in MAIN
+assert 'struct CompareUpgradeThreadEntry' in COMPARE_RUNTIME
 assert 'clipboardCopyBusy_' in MAIN
 
 # Worker liveness and shutdown must not treat joinable as alive forever.
 assert 'ThreadHasExited(std::thread& worker)' in MAIN
-assert 'ReapFinishedThread(recipeSaveWorker_)' in MAIN
+assert 'StopRecipeSaveWorker()' in MAIN
 assert 'GlobalThreadPool().Shutdown(true)' in MAIN
 assert 'void Shutdown(bool discardPending = true) noexcept;' in POOL_H
 
@@ -51,8 +54,8 @@ assert 'ManagedAnimationFrameCacheLimit' in MAIN
 assert 'QueueAnimationColorWindow' in MAIN
 
 # File fingerprint snapshot access is synchronized.
-assert 'folderFingerprintMutex_' in MAIN
-assert 'std::lock_guard<std::mutex> lock(folderFingerprintMutex_)' in MAIN
+assert 'folderFingerprintMutex_' in FOLDER_RUNTIME
+assert 'std::lock_guard<std::mutex> lock(folderFingerprintMutex_)' in FOLDER_RUNTIME
 
 # Known zombies removed.
 for dead in ['temporaryGroupResolvedFallbackPaths_', 'TemporaryGroupSourceFingerprint',
