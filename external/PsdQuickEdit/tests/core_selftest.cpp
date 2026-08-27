@@ -1,0 +1,515 @@
+#include "psd_text_core.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+void a16(std::vector<uint8_t>& o, uint16_t v){
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    o.push_back(static_cast<uint8_t>(v & 0xffu));
+}
+void a32(std::vector<uint8_t>& o, uint32_t v){
+    o.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+    o.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    o.push_back(static_cast<uint8_t>(v & 0xffu));
+}
+void str(std::vector<uint8_t>& o, const char* s){ while(*s) o.push_back(static_cast<uint8_t>(*s++)); }
+void u16be(std::vector<uint8_t>& o, const std::u16string& s){ for(char16_t c:s){ o.push_back(static_cast<uint8_t>((c>>8)&255)); o.push_back(static_cast<uint8_t>(c&255)); } }
+std::vector<uint8_t> engineLiteral(const std::u16string& s){
+    std::vector<uint8_t> raw{0xfe,0xff}; u16be(raw,s); std::vector<uint8_t> out;
+    for(auto c:raw){ if(c=='('||c==')'||c=='\\') out.push_back('\\'); out.push_back(c); }
+    return out;
+}
+void block(std::vector<uint8_t>& o, const char* key, const std::vector<uint8_t>& d, std::size_t alignment=2){
+    str(o,"8BIM"); str(o,key); a32(o,static_cast<uint32_t>(d.size())); o.insert(o.end(),d.begin(),d.end());
+    const std::size_t pad = alignment <= 1 ? 0 : (alignment - (d.size() % alignment)) % alignment;
+    for(std::size_t i=0;i<pad;++i) o.push_back(0);
+}
+std::vector<uint8_t> makeTySh(const std::u16string& text, const std::u16string& primaryFont, uint32_t textIndex){
+    std::vector<uint8_t> t(56,0);
+    str(t,"Txt TEXT"); a32(t,static_cast<uint32_t>(text.size()+1)); u16be(t,text); a16(t,0);
+    std::vector<uint8_t> e;
+    str(e,"/EngineDict << /Editor << /Text ("); auto et=engineLiteral(text + u"\r"); e.insert(e.end(),et.begin(),et.end());
+    str(e,") >> /ParagraphRun << /RunLengthArray [ "); str(e,std::to_string(text.size()+1).c_str());
+    str(e," ] /RunArray [ << /ParagraphSheet << /Properties << /Justification 0 >> >> >> ] >> >> ");
+    str(e,"/StyleRun << /RunLengthArray [ "); str(e,std::to_string(text.size()+1).c_str());
+    str(e," ] /RunArray [ << /StyleSheet << /StyleSheetData << /Font 0 /FontSize 24.0 /AutoLeading false /Leading 30.0 /FillColor << /Type 1 /Values [ 1 1 1 1 ] >> >> >> >> ] >> >> ");
+    str(e,"/Rendered << /Shapes << /Children [ << /ShapeType 1 /Cookie << /Photoshop << /BoxBounds [ 0.0 0.0 200.0 100.0 ] >> >> >> ] >> >> ");
+    str(e,"/ResourceDict << /FontSet [ << /Name (");
+    auto fn=engineLiteral(primaryFont); e.insert(e.end(),fn.begin(),fn.end());
+    str(e,") /Script 0 /FontType 2 /Synthetic 0 >> << /Name (");
+    auto unused=engineLiteral(u"AdobeHeitiStd-Regular"); e.insert(e.end(),unused.begin(),unused.end());
+    str(e,") /Script 0 /FontType 2 /Synthetic 0 >> ] /TheNormalStyleSheet 0 /StyleSheetSet [ << /StyleSheetData << /Font 0 >> >> ] >> ");
+    str(e,"/DocumentResources << /FontSet [ << /Name (");
+    e.insert(e.end(),fn.begin(),fn.end());
+    str(e,") /Script 0 /FontType 2 /Synthetic 0 >> << /Name (");
+    e.insert(e.end(),unused.begin(),unused.end());
+    str(e,") /Script 0 /FontType 2 /Synthetic 0 >> ] >> >>");
+    str(t,"TextIndexlong"); a32(t,textIndex);
+    str(t,"EngineDatatdta"); a32(t,static_cast<uint32_t>(e.size())); t.insert(t.end(),e.begin(),e.end());
+    return t;
+}
+
+std::vector<uint8_t> makeLayerRecord(const char* name, const std::vector<uint8_t>& tysh){
+    std::vector<uint8_t> rec;
+    for(int i=0;i<4;++i)a32(rec,0);
+    a16(rec,0);
+    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+    std::vector<uint8_t> extra; a32(extra,0); a32(extra,0);
+    const std::size_t nameLen=std::char_traits<char>::length(name);
+    extra.push_back(static_cast<uint8_t>(nameLen)); for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
+    while(extra.size()%4) extra.push_back(0);
+    block(extra,"TySh",tysh,2);
+    a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
+    return rec;
+}
+
+std::vector<uint8_t> txt2FontResource(const std::u16string& name){
+    std::vector<uint8_t> o;
+    str(o,"<< /0 << /99 /CoolTypeFont /0 << /0 (");
+    auto n=engineLiteral(name); o.insert(o.end(),n.begin(),n.end());
+    str(o,") /2 1 >> >> >>");
+    return o;
+}
+std::vector<uint8_t> txt2TextObject(const std::u16string& text, int fontIndex){
+    const auto full=text+u"\r";
+    std::vector<uint8_t> o;
+    str(o,"<< /0 << /0 ("); auto t=engineLiteral(full); o.insert(o.end(),t.begin(),t.end());
+    str(o,") /5 << /0 [ << /0 << /0 << >> >> /1 "); str(o,std::to_string(full.size()).c_str());
+    str(o," >> ] >> /6 << /0 [ << /0 << /0 << /6 << /0 "); str(o,std::to_string(fontIndex).c_str());
+    str(o," /1 24.0 >> >> >> /1 "); str(o,std::to_string(full.size()).c_str());
+    str(o," >> ] >> /10 << >> >> /1 << /0 [ << /0 0 >> ] /2 [ << /99 /PC /5 0 >> ] >> >>");
+    return o;
+}
+std::vector<uint8_t> makeTxt2(){
+    std::vector<uint8_t> o;
+    str(o," /98 << /0 7 >> /0 << /1 << /0 [ ");
+    for(const auto& name:{std::u16string(u"ArialMT"),std::u16string(u"AdobeHeitiStd-Regular"),std::u16string(u"TimesNewRomanPSMT")}){
+        auto f=txt2FontResource(name); o.insert(o.end(),f.begin(),f.end()); o.push_back(' ');
+    }
+    str(o,"] >> >> /1 << /0 << >> /1 [ ");
+    auto a=txt2TextObject(u"Hello",0); o.insert(o.end(),a.begin(),a.end()); o.push_back(' ');
+    auto b=txt2TextObject(u"Other",2); o.insert(o.end(),b.begin(),b.end());
+    str(o," ] >>");
+    return o;
+}
+std::vector<uint8_t> makePsd(){
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,3); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
+    a32(b,0);
+    a32(b,0);
+
+    auto recA=makeLayerRecord("TextA", makeTySh(u"Hello", u"ArialMT", 0));
+    auto recB=makeLayerRecord("TextB", makeTySh(u"Other", u"TimesNewRomanPSMT", 1));
+    std::vector<uint8_t> li; a16(li,2); li.insert(li.end(),recA.begin(),recA.end()); li.insert(li.end(),recB.begin(),recB.end()); if(li.size()&1)li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    block(lm,"Patt",{},4);
+    auto txt2=makeTxt2(); block(lm,"Txt2",txt2,4);
+    std::vector<uint8_t> lnk2{9,8,7,6}; block(lm,"lnk2",lnk2,4);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    a16(b,0);
+    return b;
+}
+
+std::vector<uint8_t> makeRasterLayerRecord(const char* name, const std::vector<uint8_t>& tysh, int w, int h){
+    std::vector<uint8_t> rec;
+    a32(rec,10); a32(rec,20); a32(rec,static_cast<uint32_t>(10+h)); a32(rec,static_cast<uint32_t>(20+w));
+    a16(rec,4);
+    const uint32_t rawLen = static_cast<uint32_t>(2 + w*h);
+    for(int16_t id : {int16_t(-1),int16_t(0),int16_t(1),int16_t(2)}){
+        a16(rec,static_cast<uint16_t>(id));
+        a32(rec,rawLen);
+    }
+    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+    std::vector<uint8_t> extra; a32(extra,0); a32(extra,0);
+    const std::size_t nameLen=std::char_traits<char>::length(name);
+    extra.push_back(static_cast<uint8_t>(nameLen)); for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
+    while(extra.size()%4) extra.push_back(0);
+    block(extra,"TySh",tysh,2);
+    a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
+    return rec;
+}
+std::vector<uint8_t> makeRasterPsd(){
+    constexpr int w=8,h=4;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,8); a16(b,3);
+    a32(b,0); a32(b,0);
+    auto rec=makeRasterLayerRecord("RasterText",makeTySh(u"Hello",u"ArialMT",0),w,h);
+    std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
+    for(int c=0;c<4;++c){
+        a16(li,0);
+        for(int y=0;y<h;++y){
+            for(int x=0;x<w;++x){
+                uint8_t v=0;
+                if(c==0 && x>=1 && x<=6 && y>=1 && y<=2) v=255;
+                li.push_back(v);
+            }
+        }
+    }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    auto txt2=makeTxt2(); block(lm,"Txt2",txt2,4);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    // Merged composite: raw 8-bit RGBA, 100x100. The thumbnail refresh path
+    // starts from this Photoshop-style composite instead of rebuilding the
+    // entire layer stack.
+    a16(b,0);
+    for(int c=0;c<4;++c){
+        for(int y=0;y<100;++y){
+            for(int x=0;x<100;++x){
+                uint8_t v = c==0 ? 40 : (c==1 ? 80 : (c==2 ? 120 : 255));
+                b.push_back(v);
+            }
+        }
+    }
+    return b;
+}
+
+std::vector<uint8_t> makeRasterLayerRecord16(const char* name, const std::vector<uint8_t>& tysh, int w, int h){
+    std::vector<uint8_t> rec;
+    a32(rec,10); a32(rec,20); a32(rec,static_cast<uint32_t>(10+h)); a32(rec,static_cast<uint32_t>(20+w));
+    a16(rec,4);
+    const uint32_t rawLen = static_cast<uint32_t>(2 + w*h*2);
+    for(int16_t id : {int16_t(-1),int16_t(0),int16_t(1),int16_t(2)}){
+        a16(rec,static_cast<uint16_t>(id));
+        a32(rec,rawLen);
+    }
+    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+    std::vector<uint8_t> extra; a32(extra,0); a32(extra,0);
+    const std::size_t nameLen=std::char_traits<char>::length(name);
+    extra.push_back(static_cast<uint8_t>(nameLen)); for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
+    while(extra.size()%4) extra.push_back(0);
+    block(extra,"TySh",tysh,2);
+    a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
+    return rec;
+}
+
+std::vector<uint8_t> makeRasterPsd16(){
+    constexpr int w=8,h=4;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,100); a32(b,100); a16(b,16); a16(b,3);
+    a32(b,0); a32(b,0);
+    auto rec=makeRasterLayerRecord16("RasterText16",makeTySh(u"Hello",u"ArialMT",0),w,h);
+    std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
+    for(int c=0;c<4;++c){
+        a16(li,0);
+        for(int y=0;y<h;++y){
+            for(int x=0;x<w;++x){
+                uint8_t v=0;
+                if(c==0 && x>=1 && x<=6 && y>=1 && y<=2) v=255;
+                // 16-bit big-endian v*257 => [v,v].
+                li.push_back(v); li.push_back(v);
+            }
+        }
+    }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    auto txt2=makeTxt2(); block(lm,"Txt2",txt2,4);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    // Composite bytes are not needed by the 16-bit text-raster test because
+    // embedded-thumbnail refresh intentionally remains 8-bit-only.
+    a16(b,0);
+    return b;
+}
+
+std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false){
+    std::vector<uint8_t> rec;
+    a32(rec,5); a32(rec,6); a32(rec,static_cast<uint32_t>(5+h)); a32(rec,static_cast<uint32_t>(6+w));
+    a16(rec,4);
+    const uint32_t rawLen = static_cast<uint32_t>(2 + w*h);
+    for(int16_t id : {int16_t(-1),int16_t(0),int16_t(1),int16_t(2)}){
+        a16(rec,static_cast<uint16_t>(id)); a32(rec,rawLen);
+    }
+    str(rec,"8BIMnorm"); rec.push_back(255); rec.push_back(0); rec.push_back(0); rec.push_back(0);
+    std::vector<uint8_t> extra; a32(extra,0); a32(extra,0);
+    const std::size_t nameLen=std::char_traits<char>::length(name);
+    extra.push_back(static_cast<uint8_t>(nameLen));
+    for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
+    while(extra.size()%4) extra.push_back(0);
+    if(smart) block(extra,"SoLd",std::vector<uint8_t>{1,2,3,4},2);
+    a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
+    return rec;
+}
+std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false){
+    constexpr int w=4,h=3;
+    std::vector<uint8_t> b;
+    str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,20); a32(b,20); a16(b,8); a16(b,3);
+    a32(b,0); a32(b,0);
+    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart);
+    std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
+    for(int c=0;c<4;++c){
+        a16(li,0);
+        for(int y=0;y<h;++y) for(int x=0;x<w;++x) li.push_back(c==0?255:static_cast<uint8_t>(30+c*40));
+    }
+    if(li.size()&1) li.push_back(0);
+    std::vector<uint8_t> lm; a32(lm,static_cast<uint32_t>(li.size())); lm.insert(lm.end(),li.begin(),li.end()); a32(lm,0);
+    a32(b,static_cast<uint32_t>(lm.size())); b.insert(b.end(),lm.begin(),lm.end());
+    if (!mergedRle) {
+        a16(b,0);
+        for(int c=0;c<4;++c) for(int y=0;y<20;++y) for(int x=0;x<20;++x) b.push_back(c==3?255:100);
+    } else {
+        a16(b,1);
+        // PSD v1 merged-image RLE has one 16-bit PackBits byte count per
+        // channel/row. A constant 20-byte row is encoded as {-19, value}.
+        for(int c=0;c<4;++c) for(int y=0;y<20;++y) a16(b,2);
+        for(int c=0;c<4;++c) for(int y=0;y<20;++y) {
+            b.push_back(static_cast<uint8_t>(static_cast<int8_t>(-19)));
+            b.push_back(c==3?255:100);
+        }
+    }
+    return b;
+}
+
+void write(const std::filesystem::path&p,const std::vector<uint8_t>&d){std::ofstream f(p,std::ios::binary);f.write(reinterpret_cast<const char*>(d.data()),d.size());}
+std::vector<uint8_t> read(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
+bool contains(const std::vector<uint8_t>&d,const std::string&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
+bool containsBytes(const std::vector<uint8_t>&d,const std::vector<uint8_t>&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
+}
+
+int main(){
+    auto in=std::filesystem::temp_directory_path()/"psd_text_core_in.psd";
+    auto out=std::filesystem::temp_directory_path()/"psd_text_core_out.psd";
+    write(in,makePsd());
+    auto d=psdtext::Document::load(in);
+    assert(d.version()==1 && d.depth()==8 && d.textLayerCount()==2);
+    assert(d.layerRecordCount()==2);
+    assert(d.layerRecordInfo(0).text_index.has_value());
+    assert(d.textLayer(0).name_utf8=="TextA");
+    assert(d.textLayer(1).name_utf8=="TextB");
+    assert(d.textLayer(0).text_utf8=="Hello");
+    assert(d.textLayer(0).font_postscript_names.size()==1 && d.textLayer(0).font_postscript_names[0]=="ArialMT");
+    assert(d.textLayer(1).font_postscript_names.size()==1 && d.textLayer(1).font_postscript_names[0]=="TimesNewRomanPSMT");
+    auto paraSpec=d.renderSpec(0);
+    assert(paraSpec.paragraph_text && paraSpec.has_text_box);
+    assert(paraSpec.text_box_right==200.0 && paraSpec.text_box_bottom==100.0);
+    assert(paraSpec.justification==0);
+    assert(!paraSpec.auto_leading && paraSpec.leading==30.0);
+    assert(d.textLayer(0).paragraph_text);
+
+    // P0 state-isolation regression: preview/save must be able to work from a
+    // Document copy without mutating the loaded baseline. This models the UI
+    // sequence A -> preview B -> revert A -> save, where B must never leak.
+    auto previewOut=std::filesystem::temp_directory_path()/"psd_text_core_preview_copy.psd";
+    auto transactionOut=std::filesystem::temp_directory_path()/"psd_text_core_transaction.psd";
+    {
+        auto preview=d;
+        preview.setText(0,"PreviewLeakSentinel");
+        preview.saveAs(previewOut);
+        auto savedPreview=psdtext::Document::load(previewOut);
+        assert(savedPreview.textLayer(0).text_utf8=="PreviewLeakSentinel");
+
+        auto working=d;
+        working.saveAs(transactionOut);
+        auto savedBaseline=psdtext::Document::load(transactionOut);
+        assert(savedBaseline.textLayer(0).text_utf8=="Hello");
+    }
+
+    d.setText(0,"Longer text");
+    d.setFont(0,"Arial-BoldMT");
+    d.setFontSize(0,30.5);
+    d.setTextColor(0,0.25,0.5,0.75);
+    d.setTextJustification(0,2);
+    d.setLayerName(0,"新标题");
+    d.saveAs(out);
+
+    auto d2=psdtext::Document::load(out);
+    assert(d2.textLayerCount()==2);
+    assert(d2.textLayer(0).text_utf8=="Longer text");
+    assert(d2.textLayer(0).name_utf8=="新标题");
+    assert(d2.textLayer(0).font_postscript_names.size()==1 && d2.textLayer(0).font_postscript_names[0]=="Arial-BoldMT");
+    assert(std::fabs(d2.renderSpec(0).font_size-30.5)<1e-6);
+    assert(std::fabs(d2.renderSpec(0).fill_r-0.25)<1e-6);
+    assert(std::fabs(d2.renderSpec(0).fill_g-0.5)<1e-6);
+    assert(std::fabs(d2.renderSpec(0).fill_b-0.75)<1e-6);
+    assert(d2.renderSpec(0).justification==2);
+    assert(d2.textLayer(1).text_utf8=="Other");
+    assert(d2.textLayer(1).font_postscript_names.size()==1 && d2.textLayer(1).font_postscript_names[0]=="TimesNewRomanPSMT");
+    auto bytes=read(out);
+    // Font mutation must append/select a resource instead of renaming existing
+    // FontSet entries. Existing resources and the untouched second layer stay intact.
+    assert(containsBytes(bytes,engineLiteral(u"ArialMT")));
+    assert(containsBytes(bytes,engineLiteral(u"AdobeHeitiStd-Regular")));
+    assert(containsBytes(bytes,engineLiteral(u"TimesNewRomanPSMT")));
+    assert(containsBytes(bytes,engineLiteral(u"Arial-BoldMT")));
+    assert(contains(bytes,"Txt2"));
+    assert(contains(bytes,"/RunLengthArray [ 12 ]"));
+    // View cache state must be complete when Strikes are cleared.
+    assert(contains(bytes,"/2 [ ]"));
+    assert(contains(bytes,"/RenderedData << /RunArray [ << /RunData << /LineCount 1 >> /Length 11 >> ] >>"));
+    // Txt2 remains synchronized, so Photoshop should not need the old
+    // interactive cache-invalidation recovery path.
+    assert(containsBytes(bytes,engineLiteral(u"Longer text\r")));
+    assert(containsBytes(bytes,engineLiteral(u"Other\r")));
+    assert(contains(bytes,"lnk2"));
+
+    assert(contains(bytes,"8BIMTxt2"));
+    assert(contains(bytes,"8BIMluni"));
+    assert(contains(bytes,"8BIMlnk2"));
+
+    // Reopen and save again. The second generation must be byte-stable; this is
+    // the exact _textedit_textedit path that exposed the old compatibility bug.
+    auto out2=std::filesystem::temp_directory_path()/"psd_text_core_out2.psd";
+    auto d3=psdtext::Document::load(out);
+    d3.saveAs(out2);
+    auto bytes2=read(out2);
+    assert(bytes2==bytes);
+
+    // v21: the editable text model is not enough. The already-rendered text
+    // layer R/G/B/A channels must be regenerated too, otherwise Photoshop shows
+    // the old pixels until the user enters text-edit mode.
+    auto rin=std::filesystem::temp_directory_path()/"psd_text_raster_in.psd";
+    auto rout=std::filesystem::temp_directory_path()/"psd_text_raster_out.psd";
+    write(rin,makeRasterPsd());
+    auto rd=psdtext::Document::load(rin);
+    assert(rd.textLayerCount()==1);
+    auto originalSpec=rd.renderSpec(0);
+    assert(originalSpec.has_reference_raster_ink);
+    assert(originalSpec.reference_ink_left==21.0);
+    assert(originalSpec.reference_ink_top==11.0);
+    assert(originalSpec.reference_ink_right==27.0);
+    assert(originalSpec.reference_ink_bottom==13.0);
+    rd.setText(0,"Raster");
+    auto spec=rd.renderSpec(0);
+    assert(spec.text_utf8=="Raster");
+    assert(spec.has_reference_raster_ink);
+    psdtext::RasterizedText rr;
+    rr.left=30; rr.top=40; rr.right=36; rr.bottom=43;
+    rr.local_ink_left=1; rr.local_ink_top=0; rr.local_ink_right=5; rr.local_ink_bottom=3;
+    rr.red=12; rr.green=34; rr.blue=56; rr.line_count=2;
+    rr.alpha={
+        0,0,255,255,0,0,
+        0,255,255,255,255,0,
+        0,0,255,255,0,0
+    };
+    rd.setRasterizedText(0,std::move(rr));
+    auto rasterReport = rd.saveAs(rout, [](const std::vector<uint8_t>& rgb, uint32_t w, uint32_t h) {
+        assert(!rgb.empty() && w > 0 && h > 0);
+        return std::vector<uint8_t>{0xff,0xd8,0xff,0xd9};
+    });
+    assert(rasterReport.thumbnail_refreshed);
+    auto rd2=psdtext::Document::load(rout);
+    assert(rd2.textLayerCount()==1 && rd2.textLayer(0).text_utf8=="Raster");
+    auto savedSpec=rd2.renderSpec(0);
+    assert(savedSpec.has_reference_raster_ink);
+    assert(savedSpec.reference_ink_left==31.0);
+    assert(savedSpec.reference_ink_top==40.0);
+    assert(savedSpec.reference_ink_right==35.0);
+    assert(savedSpec.reference_ink_bottom==43.0);
+    auto rasterBytes=read(rout);
+    // RLE compression marker must exist for all four regenerated channels.
+    const std::vector<uint8_t> rleMarker{0,1};
+    assert(std::search(rasterBytes.begin(),rasterBytes.end(),rleMarker.begin(),rleMarker.end())!=rasterBytes.end());
+    const std::vector<uint8_t> thumbId{'8','B','I','M',0x04,0x0c};
+    assert(containsBytes(rasterBytes,thumbId));
+    assert(contains(rasterBytes,"/LineCount 2"));
+
+    // v21: 16-bit RGB text layers use the same DirectWrite alpha/color cache,
+    // expanded to 16-bit channel samples (v*257) and serialized with PackBits.
+    auto r16in=std::filesystem::temp_directory_path()/"psd_text_raster16_in.psd";
+    auto r16out=std::filesystem::temp_directory_path()/"psd_text_raster16_out.psd";
+    write(r16in,makeRasterPsd16());
+    auto rd16=psdtext::Document::load(r16in);
+    assert(rd16.depth()==16 && rd16.colorMode()==3 && rd16.textLayerCount()==1);
+    auto original16=rd16.renderSpec(0);
+    assert(original16.has_reference_raster_ink);
+    assert(original16.reference_ink_left==21.0 && original16.reference_ink_right==27.0);
+    rd16.setText(0,"Sixteen");
+    psdtext::RasterizedText rr16;
+    rr16.left=30; rr16.top=40; rr16.right=36; rr16.bottom=43;
+    rr16.local_ink_left=1; rr16.local_ink_top=0; rr16.local_ink_right=5; rr16.local_ink_bottom=3;
+    rr16.red=12; rr16.green=34; rr16.blue=56; rr16.line_count=1;
+    rr16.alpha={
+        0,0,255,255,0,0,
+        0,255,255,255,255,0,
+        0,0,255,255,0,0
+    };
+    rd16.setRasterizedText(0,std::move(rr16));
+    auto report16=rd16.saveAs(r16out);
+    assert(!report16.thumbnail_refreshed);
+    auto rd16b=psdtext::Document::load(r16out);
+    assert(rd16b.depth()==16 && rd16b.textLayer(0).text_utf8=="Sixteen");
+    auto saved16=rd16b.renderSpec(0);
+    assert(saved16.has_reference_raster_ink);
+    assert(saved16.reference_ink_left==31.0 && saved16.reference_ink_right==35.0);
+
+    // v21 image module: enumerate ordinary pixel layers separately and replace
+    // their RGB/A channels without flattening effects/masks/other metadata.
+    auto imageIn=std::filesystem::temp_directory_path()/"psd_image_core_in.psd";
+    auto imageOut=std::filesystem::temp_directory_path()/"psd_image_core_out.psd";
+    write(imageIn,makePlainRasterPsd());
+    auto imgDoc=psdtext::Document::load(imageIn);
+    assert(imgDoc.textLayerCount()==0);
+    assert(imgDoc.imageLayerCount()==1);
+    assert(imgDoc.imageLayer(0).replace_supported);
+    assert(imgDoc.imageLayer(0).name_utf8=="Photo");
+    assert(imgDoc.imageLayer(0).right-imgDoc.imageLayer(0).left==4);
+    assert(imgDoc.imageLayer(0).bottom-imgDoc.imageLayer(0).top==3);
+    std::string mergedNote;
+    auto mergedPreview=imgDoc.mergedCompositePreview(64,mergedNote);
+    assert(mergedPreview.has_value());
+    assert(mergedPreview->width==20 && mergedPreview->height==20);
+    assert(mergedPreview->rgb.size()==20*20*3);
+    assert(mergedPreview->rgb[0]==100 && mergedPreview->rgb[1]==100 && mergedPreview->rgb[2]==100);
+    // v37: editor-sized previews sample/decode only contributing pixels/rows
+    // instead of hydrating full document RGB planes before downscaling.
+    std::string boundedRawNote;
+    auto boundedRaw=imgDoc.mergedCompositePreview(8,boundedRawNote);
+    assert(boundedRaw.has_value() && boundedRaw->width==8 && boundedRaw->height==8);
+    assert(boundedRaw->rgb[0]==100 && boundedRaw->rgb[1]==100 && boundedRaw->rgb[2]==100);
+    assert(boundedRawNote.find("bounded direct sampling")!=std::string::npos);
+
+    auto imageRleIn=std::filesystem::temp_directory_path()/"psd_image_core_rle_in.psd";
+    write(imageRleIn,makePlainRasterPsd(false,true));
+    auto imgRleDoc=psdtext::Document::load(imageRleIn);
+    std::string boundedRleNote;
+    auto boundedRle=imgRleDoc.mergedCompositePreview(8,boundedRleNote);
+    assert(boundedRle.has_value() && boundedRle->width==8 && boundedRle->height==8);
+    assert(boundedRle->rgb[0]==100 && boundedRle->rgb[1]==100 && boundedRle->rgb[2]==100);
+    assert(boundedRleNote.find("bounded RLE row sampling")!=std::string::npos);
+    psdtext::ImageRaster replacement;
+    replacement.width=4; replacement.height=3; replacement.rgba.resize(4*3*4);
+    // Deliberately use non-uniform rows so PackBits output lengths differ from
+    // the original raw-channel lengths. v21's test accidentally used constant
+    // rows whose new RLE byte count matched the old record and missed the bug.
+    for(size_t i=0;i<12;++i){
+        replacement.rgba[i*4+0]=static_cast<uint8_t>((i*37+11)&255);
+        replacement.rgba[i*4+1]=static_cast<uint8_t>((i*71+23)&255);
+        replacement.rgba[i*4+2]=static_cast<uint8_t>((i*19+181)&255);
+        replacement.rgba[i*4+3]=255;
+    }
+    imgDoc.setImageLayerName(0,"Replaced Photo");
+    imgDoc.setImageRaster(0,std::move(replacement));
+    auto imageReport=imgDoc.saveAs(imageOut);
+    assert(!imageReport.thumbnail_refreshed);
+    auto imgDoc2=psdtext::Document::load(imageOut);
+    assert(imgDoc2.imageLayerCount()==1);
+    assert(imgDoc2.imageLayer(0).name_utf8=="Replaced Photo");
+
+    auto smartIn=std::filesystem::temp_directory_path()/"psd_image_smart_in.psd";
+    write(smartIn,makePlainRasterPsd(true));
+    auto smartDoc=psdtext::Document::load(smartIn);
+    assert(smartDoc.imageLayerCount()==1);
+    assert(smartDoc.imageLayer(0).smart_object);
+    // A layer merely carrying a Smart Object tag is no longer treated as a
+    // replaceable cache. True Smart Object replacement requires a matching
+    // embedded linked-layer payload + source dimensions.
+    assert(!smartDoc.imageLayer(0).replace_supported);
+    assert(!smartDoc.imageLayer(0).unsupported_reason.empty());
+    auto smartRaster=smartDoc.imageLayerRaster(0);
+    assert(smartRaster && smartRaster->width==4 && smartRaster->height==3);
+
+    std::filesystem::remove(in); std::filesystem::remove(out); std::filesystem::remove(out2); std::filesystem::remove(previewOut); std::filesystem::remove(transactionOut);
+    std::filesystem::remove(rin); std::filesystem::remove(rout);
+    std::filesystem::remove(r16in); std::filesystem::remove(r16out);
+    std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn);
+    std::cout << "psd_text_core v37 text + image-preview-module regression self-test OK\n";
+    return 0;
+}

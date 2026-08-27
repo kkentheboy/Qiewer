@@ -1,0 +1,145 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 71fd25d..cc365d1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -644,3 +644,13 @@ if(WIN32)
+     endif()
+     add_test(NAME QiewerOcrTests COMMAND QiewerOcrTests)
+ endif()
++
++
++# QIEWER_PREVIEW_REFERENCE: vendor Qiewer_AdvancedPreview_PR under external/QiewerAdvancedPreview.
++# Rebase note: keep this as a separate target; do not copy PreviewCore sources into src/main.cpp.
++if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/CMakeLists.txt")
++    set(QIEWER_PREVIEW_BUILD_HARNESS OFF CACHE BOOL "" FORCE)
++    add_subdirectory(external/QiewerAdvancedPreview EXCLUDE_FROM_ALL)
++    target_link_libraries(Qiewer PRIVATE Qiewer::PreviewBridge)
++    target_compile_definitions(Qiewer PRIVATE QIEWER_ADVANCED_PREVIEW=1)
++endif()
+diff --git a/src/file_scan.cpp b/src/file_scan.cpp
+index cf93e53..0fa9201 100644
+--- a/src/file_scan.cpp
++++ b/src/file_scan.cpp
+@@ -1,4 +1,7 @@
+ #include "file_scan.h"
++#ifdef QIEWER_ADVANCED_PREVIEW
++#include "qiewer_preview_route.h"
++#endif
+ 
+ #include <windows.h>
+ #include <shlobj_core.h>
+@@ -425,7 +428,11 @@ FolderScanSnapshot ScanImageFolder(
+             continue;
+         }
+         const std::wstring candidate = (directory / data.cFileName).wstring();
+-        if (IsImage(candidate)) {
++        bool browseable = IsImage(candidate);
++#ifdef QIEWER_ADVANCED_PREVIEW
++        browseable = browseable || qiewer::integration::ShouldIncludeInBrowse(candidate);
++#endif
++        if (browseable) {
+             all.push_back(candidate);
+             FolderFileFingerprint fingerprint;
+             fingerprint.path = candidate;
+@@ -547,6 +554,9 @@ FolderScanSnapshot ScanImageFolder(
+             result.sequenceCandidates.clear();
+             return result;
+         }
++#ifdef QIEWER_ADVANCED_PREVIEW
++        if (!qiewer::integration::ShouldRunSequenceDetection(result.files[index])) continue;
++#endif
+         const std::filesystem::path candidate(result.files[index]);
+         const std::wstring extension = Lower(candidate.extension().wstring());
+         if (extension == L".ai") continue;
+diff --git a/src/main.cpp b/src/main.cpp
+index 9dc779d..0232203 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -237,6 +237,7 @@ constexpr UINT kButtonCropAspectTwoThree = 1067;
+ constexpr UINT kButtonCropAspectNineSixteen = 1068;
+ constexpr UINT kButtonCropScaleLabel = 1069;
+ constexpr UINT kEditCropScale = 1070;
++constexpr UINT kButtonAdvancedPreview = 1071; // QIEWER_PREVIEW_REFERENCE
+ constexpr UINT kButtonChromaParameters = 1049;
+ constexpr UINT kButtonSplitUndo = 1050;
+ constexpr UINT kButtonSplitRedetect = 1051;
+@@ -8062,6 +8063,7 @@ private:
+         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
+         AddToolbarTooltip(settingsButton_, L"设置：显示、缩放、自动保存与外部编辑器选项");
+         AddToolbarTooltip(sequenceButton_, sequenceTooltipText_.c_str());
++        AddToolbarTooltip(advancedPreviewButton_, L"当前文件没有可用的 3D / 360 / PBR 预览");
+         AddToolbarTooltip(openButton_, L"打开图片或图片文件夹");
+         AddToolbarTooltip(thumbnailListButton_, thumbnailTooltipText_.c_str());
+         AddToolbarTooltip(saveButton_, saveTooltipText_.c_str());
+@@ -8357,6 +8359,7 @@ private:
+ 
+         settingsButton_ = CreateOwnerButton(L"", kButtonSettings);
+         sequenceButton_ = CreateOwnerButton(L"", kButtonSequence);
++        advancedPreviewButton_ = CreateOwnerButton(L"3D", kButtonAdvancedPreview);
+         openButton_ = CreateOwnerButton(L"", kButtonOpen);
+         thumbnailListButton_ = CreateOwnerButton(L"", kButtonThumbnailList);
+         saveButton_ = CreateOwnerButton(L"", kButtonSave);
+@@ -14634,7 +14637,7 @@ private:
+         const bool redact = effectiveMode == WorkspaceMode::Redact;
+         const bool normal = effectiveMode == WorkspaceMode::Normal || effectiveMode == WorkspaceMode::Crop;
+ 
+-        for (HWND control : {settingsButton_, sequenceButton_, openButton_, thumbnailListButton_, saveButton_,
++        for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
+                 operationsButton_, autoOptimizeButton_, strengthToggleButton_,
+                 compareExitButton_, compareSyncButton_,
+                 compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
+@@ -14922,7 +14925,7 @@ private:
+ 
+         if (normal) {
+             const bool showStrength = autoOptimizeEnabled_ && autoOptimizeLuminanceFull_ && autoOptimizeColorFull_;
+-            for (HWND control : {settingsButton_, sequenceButton_, openButton_, thumbnailListButton_, saveButton_,
++            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
+                     buttons_[0], buttons_[1], buttons_[2], buttons_[3], operationsButton_, autoOptimizeButton_}) {
+                 show(control, true);
+             }
+@@ -14932,11 +14935,12 @@ private:
+             const int optimizeStrengthGap = Ui(2);
+             // Always reserve the Strength slot. Visibility may change after
+             // Auto Optimize finishes, but the rest of the toolbar must never recenter.
+-            const int rowWidth = buttonSize * 10 + optimizeWidth + operationWidth +
+-                gap * 7 + optimizeStrengthGap + groupGap * 4;
++            const int rowWidth = buttonSize * 11 + optimizeWidth + operationWidth +
++                gap * 8 + optimizeStrengthGap + groupGap * 4;
+             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
+             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+-            place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
++            place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
++            place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
+             place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+             place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
+@@ -15159,6 +15163,11 @@ private:
+             SetControlEnabledIfChanged(strengthToggleButton_, normalWorkspace && !sequenceBufferLock &&
+                 autoOptimizeEnabled_ && autoOptimizeFull_ && !autoOptimizeBusy_ && !sequenceActive);
+         }
++        if (advancedPreviewButton_) {
++            // QIEWER_PREVIEW_HOOK: replace false with Bridge::ButtonState().enabled after
++            // the current file's lightweight probe has committed on the UI thread.
++            SetControlEnabledIfChanged(advancedPreviewButton_, false);
++        }
+         if (sequenceButton_) {
+             // Once sequence mode is active this button is the only direct exit,
+             // so workspace gating must never disable it.
+@@ -16075,6 +16084,9 @@ private:
+                     SetSequencePreviewEnabled(!IsSequenceWorkspace());
+                 }
+                 break;
++            case kButtonAdvancedPreview:
++                // QIEWER_PREVIEW_HOOK: enter Bridge::ButtonState().preferredMode here.
++                break;
+             case kButtonSequencePlay:
+                 if (notification == BN_CLICKED) {
+                     ToggleSequencePlayback();
+@@ -38728,6 +38740,7 @@ private:
+     HWND autoOptimizeButton_ = nullptr;
+     HWND strengthToggleButton_ = nullptr;
+     HWND sequenceButton_ = nullptr;
++    HWND advancedPreviewButton_ = nullptr;
+     HWND sequencePlayButton_ = nullptr;
+     HWND sequenceLoopButton_ = nullptr;
+     HWND settingsButton_ = nullptr;
