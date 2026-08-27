@@ -719,9 +719,14 @@ def main() -> int:
             failures.append(f"4.5 architecture module missing: {module}")
     if "kMaximumInteractivePreviewEdge = 2560u" not in (SRC / "preview_proxy.h").read_text(encoding="utf-8"):
         failures.append("2560 interactive proxy cap regression")
-    for token in ("QueueRecipeSave", "recipeSave_.LatestGenerationBySource()", "recipeSave_.GenerationTokens()"):
+    for token in ("QueueRecipeSave", "recipeSave_.BeginSubmission(", "recipeSave_.EnqueueLatest("):
         if token not in main_cpp:
             failures.append(f"background recipe save regression: missing {token}")
+    recipe_worker = extract_function(main_cpp, "void StartRecipeSaveWorker()")
+    for token in ("recipeSave_.WaitTakeNext()", "latestGenerationToken",
+                  "token->load(std::memory_order_acquire) != generation"):
+        if token not in recipe_worker:
+            failures.append(f"background recipe save latest-only cancellation regression: missing {token}")
     raw_cpp = (SRC / "raw_worker.cpp").read_text(encoding="utf-8")
     # 4.5.9 deliberately removes the old resident RAW server. Embedded JPEGs
     # stay in-process; the rare Shell/vendor fallback is a bounded one-shot job.
@@ -908,7 +913,9 @@ def main() -> int:
         failures.append("small preview proxy still deep-copies the entire DecodedImage")
     if "bool produceDisplayPixels" not in preview_h or "if (produceDisplayPixels)" not in preview_cpp:
         failures.append("preview display plane is not opt-in")
-    if "recipeSave_.Worker()" not in main_cpp or "recipeSave_.Queue()" not in main_cpp:
+    recipe_worker = extract_function(main_cpp, "void StartRecipeSaveWorker()")
+    if ("recipeSave_.StartWorker(" not in recipe_worker or
+            "recipeSave_.WaitTakeNext()" not in recipe_worker):
         failures.append("background recipe saves are not using the dedicated latest-only worker")
     if "recipeSaveComputeMutex_" in main_cpp:
         failures.append("old per-save thread serialization mutex remains")
@@ -1342,8 +1349,9 @@ def main() -> int:
         "EditOperationKind::Scale"), failures)
 
     for token in (
-        "QueueRecipeSaveSnapshot", "recipeSave_.Worker()", "recipeSave_.Queue()",
-        "recipeSave_.LatestGenerationBySource()", "recipeSave_.FailedSaves()",
+        "QueueRecipeSaveSnapshot", "recipeSave_.StartWorker(", "recipeSave_.WaitTakeNext()",
+        "recipeSave_.BeginSubmission(", "recipeSave_.EnqueueLatest(",
+        "recipeSave_.FailedSaveSnapshots()", "recipeSave_.StoreFailedSave(",
         "RetryFailedRecipeSaves", "正在后台生成完整质量保存结果"):
         if token not in main_cpp:
             failures.append(f"4.5 background-save regression: missing {token}")
@@ -1802,7 +1810,8 @@ def main() -> int:
     if "kSynchronousBackupCopyLimit" in backup_4522:
         failures.append("delete Undo silently drops large non-hardlink files again")
     shutdown_4522 = extract_function(main_cpp, "void CancelShutdownSynchronousIo()")
-    for token in ("CancelAllDecoderSynchronousIo()", "folderBrowse_.ScanWorkerNativeHandle()", "recipeSave_.Worker()",
+    for token in ("CancelAllDecoderSynchronousIo()", "folderBrowse_.ScanWorkerNativeHandle()",
+                  "recipeSave_.WorkerJoinable()", "recipeSave_.WorkerNativeHandle()",
                   "auxiliaryThreads_"):
         if token not in shutdown_4522:
             failures.append(f"4.5.22 shutdown cancellation missing: {token}")
