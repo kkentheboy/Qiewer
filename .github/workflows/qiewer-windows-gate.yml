@@ -23,6 +23,16 @@ jobs:
         with:
           arch: x64
 
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            _deps
+            external/QiewerAdvancedPreview/_deps
+            external/QiewerAdvancedPreview/third_party/ufbx
+            external/QiewerAdvancedPreview/third_party/cgltf
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
       - name: Bootstrap pinned dependencies
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1
