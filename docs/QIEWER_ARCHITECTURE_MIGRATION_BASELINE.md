@@ -10,19 +10,23 @@
 - Source revision: `V45167_PHASE0_10_FINAL_AUDIT`
 - Baseline date: `2026-08-28`
 - Required runner labels: `[self-hosted, Windows, X64]`
-- Runner name/actual labels: `AUTO BASELINE PENDING — fill from first PR00A self-hosted Gate`
-- CPU/GPU/RAM: `AUTO BASELINE PENDING — fill from first PR00A self-hosted Gate`
-- Windows build: `AUTO BASELINE PENDING — fill from first PR00A self-hosted Gate`
-- VS/MSVC/CMake/Python: `AUTO BASELINE PENDING — fill from first PR00A self-hosted Gate`
+- Evidence run: GitHub Actions run `33147163633`, job `98770626337`
+- PR00A branch head at evidence run: `89fca01f5be28189f0acae772c03ceaff8987c5d`
+- Tested pull-request merge SHA: `3007b8913405c6141123c05e13bb83c99fe12c1c`
+- Runner: `QIEWER-WIN-BUILDER`; actual labels `[self-hosted, Windows, X64]`; machine `DESKTOP-4NE0I35`; runner `2.337.0`; group `Default`
+- CPU/GPU/RAM: `13th Gen Intel(R) Core(TM) i5-13600KF` / `NVIDIA GeForce RTX 4070 Ti` / `63.9 GiB`
+- Windows build: `Microsoft Windows 11 专业版 10.0.26200 build 26200`
+- VS/MSVC/CMake/Python: `Visual Studio Build Tools 17.14.37`; `VCTools 14.44.35207`; `MSVC 19.44.35228 x64`; `CMake 3.31.6-msvc6`; `Python 3.11.9`
 
 ## Build / Tests
-The historical frozen source record is not accepted as the Batch 01 Gate. The rows below must be replaced with results from the self-hosted PR00A run before merge.
+The historical frozen source record is not accepted as the Batch 01 Gate. The results below are from the real PR00A self-hosted run identified above.
 
-- Clean checkout SHA verification: `AUTO BASELINE PENDING`
-- Clean configure: `AUTO BASELINE PENDING`
-- MSVC Release build: `AUTO BASELINE PENDING`
-- Source validation: `AUTO BASELINE PENDING`
-- Full CTest: `AUTO BASELINE PENDING`
+- Clean checkout SHA verification: `PASS` — `GITHUB_SHA` and checked-out HEAD both `3007b8913405c6141123c05e13bb83c99fe12c1c`; hard reset, `git clean -ffdx`, and clean status verification passed.
+- Pinned dependency preparation: `PASS` — verified persistent OpenCV `4.13.0` seed, core pinned dependencies, PDFium runtime, and AdvancedPreview dependencies all passed.
+- Clean configure: `PASS` — clean `NMake Makefiles` Release configure with CMake `3.31.6-msvc6`.
+- MSVC Release build: `PASS` — full `cmake --build build --verbose` completed with MSVC `19.44.35228 x64`.
+- Source validation: `PASS` — `python tools/validate_source.py`.
+- Full CTest: `PASS` — `ctest --test-dir build --output-on-failure -C Release`.
 - Thumbnail provider isolated result: `MANUAL BASELINE PENDING — no standalone fixture command has yet been identified in this batch`
 - Hosted CI: `NOT USED for Batch 01 Gate`
 - Real Windows acceptance baseline: `MANUAL BASELINE PENDING`
@@ -68,6 +72,7 @@ No reproducible fixture/benchmark set is committed for these user-visible timing
 
 ## Traceability / update rule
 - This document records the source baseline that later PRs modify, not the PR00A documentation commit itself.
-- PR00A must not merge while any `AUTO BASELINE PENDING` item remains.
+- Run `33147163633` removed all `AUTO BASELINE PENDING` items by recording real self-hosted evidence; only explicitly allowed `MANUAL BASELINE PENDING` items remain.
 - `MANUAL BASELINE PENDING` is permitted only where the fixture or repeatable measurement path is genuinely unavailable; it must not be replaced by estimated values.
+- PR00A final branch head must pass the same full Windows Gate before merge.
 - All later Batch 01 PRs must cite this baseline and run their Windows Gate on `[self-hosted, Windows, X64]`.
