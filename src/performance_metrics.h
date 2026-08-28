@@ -26,6 +26,15 @@ enum class PerformanceStage : std::uint8_t {
     GestureTrailPaint,
     NavigationDisplayLatency,
     CompareNavigationDisplayLatency,
+    RawPreviewDecode,
+    RawFullDecode,
+    PsdPreviewDecode,
+    AiPreviewDecode,
+    RegionDecode,
+    IpcRoundTrip,
+    LargeRasterFirstVisible,
+    LargeRasterViewportReady,
+    LargeRasterFullUpgrade,
     Count
 };
 

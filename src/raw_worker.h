@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include "region_request.h"
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -15,6 +16,12 @@ struct RawWorkerResult {
     bool usedShellFallback = false;
     std::vector<BYTE> encodedPreview;
 };
+
+// RAW has explicit preview and full worker paths today, but no true source
+// region contract. Region stays false until a backend can honor RegionRequest.
+inline constexpr ImageSourceCapabilities RawDecodeCapabilities() noexcept {
+    return LegacyFullFrameCapabilities(true);
+}
 
 bool IsRawWorkerInvocation(int argc, wchar_t** argv);
 int RunRawWorkerInvocation(int argc, wchar_t** argv);

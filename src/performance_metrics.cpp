@@ -36,6 +36,15 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::GestureTrailPaint: return L"gesture_trail_paint";
         case PerformanceStage::NavigationDisplayLatency: return L"navigation_display_latency";
         case PerformanceStage::CompareNavigationDisplayLatency: return L"compare_navigation_display_latency";
+        case PerformanceStage::RawPreviewDecode: return L"raw_preview_decode";
+        case PerformanceStage::RawFullDecode: return L"raw_full_decode";
+        case PerformanceStage::PsdPreviewDecode: return L"psd_preview_decode";
+        case PerformanceStage::AiPreviewDecode: return L"ai_preview_decode";
+        case PerformanceStage::RegionDecode: return L"region_decode";
+        case PerformanceStage::IpcRoundTrip: return L"ipc_round_trip";
+        case PerformanceStage::LargeRasterFirstVisible: return L"large_raster_first_visible";
+        case PerformanceStage::LargeRasterViewportReady: return L"large_raster_viewport_ready";
+        case PerformanceStage::LargeRasterFullUpgrade: return L"large_raster_full_upgrade";
         case PerformanceStage::Count: break;
     }
     return L"unknown";

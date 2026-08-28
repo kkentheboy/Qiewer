@@ -1,5 +1,8 @@
 #pragma once
 
+#include "region_request.h"
+#include "resource_budget.h"
+
 #include <cstddef>
 
 namespace fasticc::runtime {

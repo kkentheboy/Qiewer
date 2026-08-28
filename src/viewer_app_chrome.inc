@@ -142,3 +142,19 @@
             CurrentBrowseContentIsModel() ||
             (startupToolbarPreferencePending_ && startupHasInitialPath_));
     }
+
+// PR04: app-owned resource-budget observation only. The coordinator stores no
+// cache objects and has no eviction/scheduling authority. The existing GPU cache
+// remains the sole owner; this registration is statistics + soft quota only.
+    std::vector<fasticc::ResourceBudgetSnapshot> RefreshResourceBudgetMetrics() {
+        return resourceBudgetCoordinator_.RefreshUsage();
+    }
+
+    fasticc::ResourceBudgetCoordinator resourceBudgetCoordinator_;
+    fasticc::ResourceBudgetOwnerId gpuResourceBudgetOwner_ =
+        resourceBudgetCoordinator_.RegisterOwner({
+            "viewer.gpu-frame-cache",
+            static_cast<std::size_t>(
+                fasticc::runtime::kMaximumCacheMegabytes * 1024ull * 1024ull * 28ull / 100ull),
+            [this]() { return imageCache_.GpuCacheBytesSnapshot(); },
+            {}});
