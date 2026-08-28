@@ -272,8 +272,21 @@ if(WIN32)
             $<$<CONFIG:Release>:/LTCG> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
     endif()
 
+    # PR01: ViewerApp remains one composition-root class. These files are private
+    # implementation fragments included inside the class, not independent owners/TUs.
+    set_source_files_properties(
+        src/viewer_app_chrome.inc
+        src/viewer_app_edit.inc
+        src/viewer_app_pdf.inc
+        src/viewer_app_sequence.inc
+        PROPERTIES HEADER_FILE_ONLY TRUE)
+
     add_executable(Qiewer WIN32
         src/main.cpp
+        src/viewer_app_chrome.inc
+        src/viewer_app_edit.inc
+        src/viewer_app_pdf.inc
+        src/viewer_app_sequence.inc
         src/path_utils.cpp
         src/image_format_policy.cpp
         src/win32_dialogs.cpp
@@ -717,6 +730,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_lifecycle_contract.py")
     add_test(NAME QiewerArchitectureOwnershipContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_architecture_ownership_contract.py")
+    add_test(NAME QiewerViewerAppPhysicalSplitContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_viewer_app_physical_split_contract.py")
     add_test(NAME QiewerP0StaticContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_p0_static_contract.py")
     add_test(NAME QiewerAiElementEditStaticP0Contract
