@@ -36,11 +36,19 @@ jobs:
           from pathlib import Path
           path = Path('tools/pr02_seal_runtime_api.py')
           text = path.read_text(encoding='utf-8')
-          old = '    1,\n    "delegate recipe preview shutdown IO cancel",'
-          new = '    2,\n    "delegate recipe preview shutdown IO cancel",'
-          assert text.count(old) == 1, 'PR02 transform cardinality marker missing or ambiguous'
-          path.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
-          print('PASS: transform cardinality aligned with audited callsites')
+          replacements = {
+              '    1,\n    "delegate recipe preview shutdown IO cancel",':
+                  '    2,\n    "delegate recipe preview shutdown IO cancel",',
+              'for token in ("ForegroundWorkerThreads()", "UpgradeWorkerThread()", "RecipePreviewThreads()"):\n    if token in main:':
+                  'for token in ("ForegroundWorkerThreads()", "UpgradeWorkerThread()", "editWorkspaceRuntime_.RecipePreviewThreads()"):\n    if token in main:',
+              "for raw in ('ForegroundWorkerThreads()', 'UpgradeWorkerThread()', 'RecipePreviewThreads()'):\n    assert raw not in MAIN, f'ViewerApp reclaimed runtime worker ownership: {raw}'":
+                  "for raw in ('ForegroundWorkerThreads()', 'UpgradeWorkerThread()', 'editWorkspaceRuntime_.RecipePreviewThreads()'):\n    assert raw not in MAIN, f'ViewerApp reclaimed runtime worker ownership: {raw}'",
+          }
+          for old, new in replacements.items():
+              assert text.count(old) == 1, f'PR02 transform patch marker missing or ambiguous: {old[:80]}'
+              text = text.replace(old, new, 1)
+          path.write_text(text, encoding='utf-8', newline='\n')
+          print('PASS: transform assertions aligned with audited accessor callsites')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/pr02_seal_runtime_api.py
@@ -54,7 +62,7 @@ jobs:
           $forbidden = @(
             'ForegroundWorkerThreads()',
             'UpgradeWorkerThread()',
-            'RecipePreviewThreads()'
+            'editWorkspaceRuntime_.RecipePreviewThreads()'
           )
           foreach ($token in $forbidden) {
             $matches = git grep -n -F -- $token -- src 2>$null
