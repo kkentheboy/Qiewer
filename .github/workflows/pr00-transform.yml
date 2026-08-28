@@ -53,9 +53,11 @@ jobs:
           from pathlib import Path
           p=Path('src/main.cpp')
           lines=p.read_text(encoding='utf-8').splitlines()
-          for start,end in ((14840,14980),(15140,15220)):
+          for start,end in ((14840,14990),(15140,15230)):
               print(f'--- MAIN LINES {start}-{end} ---')
               for i in range(start-1,min(end,len(lines))):
                   print(f'{i+1:06d}: {lines[i]}')
           '@ | python -
           exit 1
+
+# diagnostic revision 6
