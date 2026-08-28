@@ -9,6 +9,10 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -138,6 +142,79 @@ jobs:
           & cmake --build build --verbose *>&1 | Tee-Object -FilePath build/build-output.log
           $buildExit = $LASTEXITCODE
           if ($buildExit -ne 0) { exit $buildExit }
+
+      - name: Publish build diagnostic to PR checkpoint
+        if: github.event_name == 'pull_request' && steps.build.outcome == 'failure'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const start = '<!-- QIEWER_BUILD_DIAGNOSTIC_START -->';
+            const end = '<!-- QIEWER_BUILD_DIAGNOSTIC_END -->';
+            const path = 'build/build-output.log';
+            const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : 'build-output.log missing';
+            const lines = text.split(/\r?\n/);
+            const selected = new Set();
+            const patterns = [
+              /fatal error/i,
+              /\berror\s+(?:C\d+|LNK\d+|MSB\d+)/i,
+              /:\s*error\s+[A-Z]+\d+:/i,
+              /NMAKE.*(?:fatal|stop)/i,
+              /\bLNK\d+\b/i,
+              /FAILED:/i,
+            ];
+            for (let i = 0; i < lines.length; ++i) {
+              if (!patterns.some((pattern) => pattern.test(lines[i]))) continue;
+              for (let j = Math.max(0, i - 4); j <= Math.min(lines.length - 1, i + 4); ++j) selected.add(j);
+            }
+            const tailStart = Math.max(0, lines.length - 160);
+            for (let i = tailStart; i < lines.length; ++i) selected.add(i);
+            const indices = [...selected].sort((a, b) => a - b);
+            let diagnostic = indices.map((i) => `${i + 1}: ${lines[i]}`).join('\n');
+            if (diagnostic.length > 24000) diagnostic = diagnostic.slice(-24000);
+            const block = `${start}\n### CI build diagnostic\nRun ${context.runId} / ${context.sha}\n\n\`\`\`text\n${diagnostic}\n\`\`\`\n${end}`;
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            const oldBody = pr.data.body || '';
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
+            const cleaned = oldBody.replace(marker, '').trimEnd();
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              body: `${cleaned}\n\n${block}`,
+            });
+
+      - name: Clear stale build diagnostic after successful build
+        if: github.event_name == 'pull_request' && steps.build.outcome == 'success'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const start = '<!-- QIEWER_BUILD_DIAGNOSTIC_START -->';
+            const end = '<!-- QIEWER_BUILD_DIAGNOSTIC_END -->';
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            const oldBody = pr.data.body || '';
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
+            const cleaned = oldBody.replace(marker, '').trimEnd();
+            if (cleaned !== oldBody.trimEnd()) {
+              await github.rest.pulls.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: context.issue.number,
+                body: cleaned,
+              });
+            }
 
       - name: Source validation
         id: source_validation
