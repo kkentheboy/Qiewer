@@ -131,6 +131,8 @@ jobs:
           cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 
       - name: Build all targets
+        id: build
+        continue-on-error: true
         shell: pwsh
         run: |
           & cmake --build build --verbose *>&1 | Tee-Object -FilePath build/build-output.log
@@ -150,7 +152,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Fail on validation errors
-        if: steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure'
         shell: pwsh
         run: exit 1
 
