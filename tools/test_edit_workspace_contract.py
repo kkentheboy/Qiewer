@@ -3,6 +3,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig')
+VIEWER_APP_IMPL = MAIN + '\n' + '\n'.join(
+    path.read_text(encoding='utf-8-sig')
+    for path in sorted((ROOT / 'src').glob('viewer_app_*.inc'))
+)
 SESSION_H = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 SESSION_CPP = (ROOT / 'src/edit_session.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
@@ -36,7 +40,7 @@ for token in ('L"退出"', 'L"保存"', 'L"保存副本"', 'L"撤回"', 'L"重�
 for token in ('L"曝光 0.0"', 'L"对比 0"', 'L"高光 0"', 'L"阴影 0"', 'L"色温 0"',
               'L"色调 0"', 'L"饱和 0"', 'L"H 0"', 'L"S 0"', 'L"L 0"', 'L"反相"'):
     assert token in MAIN, token
-assert 'const float top = static_cast<float>(client.top) + UiF(14.0f);' in MAIN
+assert 'const float top = static_cast<float>(client.top) + UiF(14.0f);' in VIEWER_APP_IMPL
 assert 'const WorkspaceSurface surface = ActiveWorkspaceSurface();' in MAIN
 assert 'surface == WorkspaceSurface::AdvancedPreview' in MAIN
 assert 'case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN

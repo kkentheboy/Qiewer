@@ -217,6 +217,12 @@ jobs:
             }
           }
 
+      - name: QiewerEditWorkspaceContract regression
+        shell: pwsh
+        run: |
+          python tools/test_edit_workspace_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Targeted PR01 architecture contracts
         shell: pwsh
         run: |
