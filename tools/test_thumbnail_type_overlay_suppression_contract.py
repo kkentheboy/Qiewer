@@ -66,7 +66,10 @@ assert 'if (changed && refreshShell) RefreshExplorerAssociationOverlays();' in C
 assert '(void)fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(true);' in MAIN
 assert "--thumbnail-takeover-all --no-shell-refresh" in ISS
 
-assert '缩略图 Provider 与程序小标必须逻辑解耦' in AGENTS
-assert '右下角程序小标只服从 Windows 当前实际默认启动程序' in AGENTS
+# Keep the contract tied to the current repository-level ownership rules without
+# depending on legacy prose that expressed the same separation differently.
+assert 'Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证' in AGENTS
+assert '`DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立' in AGENTS
+assert '程序小标只服从 Windows 当前真实默认启动程序' in AGENTS
 
 print('PASS: PSD/PSB/AI restore Qiewer-owned TypeOverlay suppression; other formats stay isolated')

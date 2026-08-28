@@ -47,7 +47,7 @@ checks['pdf scroll re-clamps after geometry change'] = (
 checks['pdf scroll state persists clamped geometry'] = (
     'void ClampPdfGalleryScrollRowToCurrentMetrics()' in MAIN and
     MAIN.count('if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();') >= 2 and
-    'ClampPdfGalleryScrollRowToCurrentMetrics();\n        BeginToolbarContentTransition();\n        pdfRuntime_.PageSelectionActive() = true;' in MAIN
+    'ClampPdfGalleryScrollRowToCurrentMetrics();\n        BeginToolbarContentTransition();\n        pdfRuntime_.SetPageSelectionActive(true);' in MAIN
 )
 
 # Paint path may draw cached resources only; it must not launch page work or upload bitmaps.
