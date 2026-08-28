@@ -4,10 +4,23 @@
 
 本文件适用于整个 Qiewer 仓库。子目录存在更具体的 `AGENTS.md` 时，同时遵守子目录规则。
 
-## ChatGPT 接管前必读
+## ChatGPT 接管与续跑
 
-- ChatGPT 接手任何 Qiewer 源码修改、编译、CI、架构迁移或 Gate 排错前，必须先阅读根目录 `CHATGPT_BUILD_LESSONS.md`，再阅读当前 TASK 与实际 workflow。
-- `CHATGPT_BUILD_LESSONS.md` 用于累计已经发生过、以后可以避免的编译/流程错误；遇到新的可复用失败模式并确认根因后，应继续补充，避免重复踩坑。
+- 本批任务首次接管时，读取根目录 `CHATGPT_BUILD_LESSONS.md`、当前 TASK、相关 workflow 和必要项目文件。
+- 已读取内容视为当前任务状态；内容未变化时，后续 turn、超时恢复或用户说“继续”不得重新读取、重扫仓库或重跑已 PASS 项目。
+- 续跑直接复用已确认的 Branch/HEAD、Commit、PR/Run、已 PASS Gate、失败日志和下一执行点；只有外部状态可能变化时才检查对应 PR/Run。
+- `CHATGPT_BUILD_LESSONS.md` 用于记录已确认、可复用的失败模式；发现新的通用根因后再补充，避免重复踩坑。
+
+## GitHub 任务执行规则
+
+- GitHub 为唯一代码源；当前工作单元开始后，以其工作分支 HEAD 为基线，不直接修改 `main`。
+- 按当前 TASK 顺序执行；当前工作单元完成并合并后才进入下一项，禁止提前展开后续工作。
+- 采用批量闭环：一次读取完整错误/日志，按根因统一做最小修复；接口变化后全仓搜索旧引用。
+- 开发期间只跑必要的定向 contract/test；定向全 PASS 后再执行 TASK/workflow 规定的完整 Gate。失败则批量修复形成新候选后重新验证。
+- 本地全部 PASS 后才 commit、push 和运行远端 CI；禁止一条错误一次 push/完整 CI。
+- Windows Actions 固定使用 self-hosted `[self-hosted, Windows, X64]`；复用 Runner 环境和缓存，只跟踪当前 Run，禁止短轮询和重复查询未变化状态。
+- 普通编译、contract、测试和代码问题自行处理；只有范围扩大、产品语义不明确、未授权高风险操作或真实外部阻塞时询问用户。
+- 保持最小 GitHub 留痕：关键结论、当前 Commit/Run 和下一执行点写入现有 PR 或已有进度记录，方便后续续跑，不建立第二套状态系统。
 
 ## 缩略图视觉契约
 
