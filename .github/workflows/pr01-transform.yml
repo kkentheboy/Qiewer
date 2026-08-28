@@ -199,10 +199,6 @@ jobs:
           print(f"PASS: ViewerApp physical split contract ({len(moved)} methods / {len(texts)} responsibility fragments)")
           '''
           contract_source = contract_template.replace('__FRAGMENTS__', repr(fragments))
-          contract_source = '\n'.join(
-              line[10:] if line.startswith('          ') else line
-              for line in contract_source.splitlines()
-          ) + '\n'
           Path('tools/test_viewer_app_physical_split_contract.py').write_text(
               contract_source, encoding='utf-8')
           '@ | python -
