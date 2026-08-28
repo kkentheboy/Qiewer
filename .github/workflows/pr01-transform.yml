@@ -48,7 +48,77 @@ jobs:
 
       - name: Apply deterministic PR01 physical split
         shell: pwsh
-        run: python tools/pr01_split_viewer_app.py
+        run: |
+          @'
+          from functools import lru_cache
+          import importlib.util
+          from pathlib import Path
+          import re
+
+          script = Path('tools/pr01_split_viewer_app.py').resolve()
+          spec = importlib.util.spec_from_file_location('pr01_split', script)
+          module = importlib.util.module_from_spec(spec)
+          assert spec.loader is not None
+          spec.loader.exec_module(module)
+          raw_pattern = re.compile(r'(?:u8|u|U|L)?R"([^\s()\\]{0,16})\(')
+
+          @lru_cache(maxsize=8)
+          def fast_mask_cpp(text: str) -> str:
+              out = list(text)
+              n = len(text)
+              i = 0
+
+              def blank(a: int, b: int) -> None:
+                  for j in range(a, b):
+                      if out[j] != '\n':
+                          out[j] = ' '
+
+              while i < n:
+                  if text.startswith('//', i):
+                      end = text.find('\n', i + 2)
+                      if end < 0:
+                          end = n
+                      blank(i, end)
+                      i = end
+                      continue
+                  if text.startswith('/*', i):
+                      end = text.find('*/', i + 2)
+                      end = n if end < 0 else end + 2
+                      blank(i, end)
+                      i = end
+                      continue
+                  raw = raw_pattern.match(text, i)
+                  if raw:
+                      delim = raw.group(1)
+                      terminator = ')' + delim + '"'
+                      end = text.find(terminator, raw.end())
+                      end = n if end < 0 else end + len(terminator)
+                      blank(i, end)
+                      i = end
+                      continue
+                  if text[i] in ('"', "'"):
+                      quote = text[i]
+                      start = i
+                      i += 1
+                      escaped = False
+                      while i < n:
+                          ch = text[i]
+                          if escaped:
+                              escaped = False
+                          elif ch == '\\':
+                              escaped = True
+                          elif ch == quote:
+                              i += 1
+                              break
+                          i += 1
+                      blank(start, i)
+                      continue
+                  i += 1
+              return ''.join(out)
+
+          module.mask_cpp = fast_mask_cpp
+          module.main()
+          '@ | python -
 
       - name: Remove temporary PR01 tooling
         shell: pwsh
