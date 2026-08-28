@@ -1,0 +1,106 @@
+# Qiewer — ChatGPT Build / CI Lessons
+
+> 这是给 ChatGPT 后续继续维护 Qiewer 时优先阅读的项目级踩坑记录。目标不是记录流水账，而是把已经发生过、可复用的错误类型固化下来，避免再次重复。
+
+## 使用规则
+
+- 接手任何源码修改、编译、CI、架构迁移或 Gate 排错前，先读本文件，再读当前 TASK 和实际 workflow。
+- 这里记录的是“已经踩过且以后可避免”的错误类型；一次性的业务 bug 不必加入。
+- 如果以后再次出现新的可复用失败模式，确认根因后继续追加，并写清“错误模式 / 根因 / 以后怎么防”。
+
+## 已踩坑 01：删除或改名接口后遗漏旧引用
+
+**实际发生：PR00**
+
+- PR00 已移除 `CompareVersionItem` 和版本条 API，但编译单测、静态 contract、audit 仍保留旧接口引用。
+- 首个真实编译错误：`tools/tests/test_compare_session_runtime.cpp(66): error C2039: CompareVersionItem`。
+
+**以后必须这样做：**
+
+1. 删除、重命名或改变任何 C++ 类型、函数、字段、接口后，立即全仓搜索旧符号。
+2. 搜索范围不能只看 `src/`，必须同时检查：
+   - `tools/tests/`
+   - 静态 contract
+   - audit / validation
+   - CMake / build scripts
+   - workflow / transform / generator（如涉及）
+3. 在完整 Release build 前，先做一次旧符号零残留检查和相关定向 contract/test。
+4. 生产代码、编译单测和静态契约必须在同一轮修改里同步更新。
+
+## 已踩坑 02：文本/正则 transform 把普通调用误判成函数定义
+
+**实际发生：PR00**
+
+- 大型 `src/main.cpp` 的 transform 规则过宽，曾把普通 `if (Foo())`、多行条件/调用续行误认为函数定义边界。
+- 结果误删了正常 CompareFill 逻辑并留下残缺结构，最终表现为 MSVC 语法错误。
+
+**以后必须这样做：**
+
+- 不使用“看起来像函数名 + 括号”这种宽泛规则删除大型 C++ 函数。
+- 函数边界识别必须排除表达式/调用上下文，例如 `if`、`.`、`->`、`=`、`!`、`&&`、`||`、`?` 等。
+- transform 后先检查被修改区域的结构完整性，再进入耗时完整编译。
+- 对关键普通行为块（尤其 Compare / Viewer 主路径）增加保留性 contract，防止 transform 顺手删掉正常逻辑。
+
+## 已踩坑 03：finalizer 假设“必须存在旧残留”
+
+**实际发生：PR00**
+
+- transform 已经正确做到零残留，但 finalizer 仍硬性要求找到一个历史残体，导致正确候选源码被判 FAIL。
+
+**以后必须这样做：**
+
+- finalizer / cleanup 应以“最终状态满足 contract”为准，而不是依赖某个旧错误一定存在。
+- `0` 个旧残留应当是正常成功状态；只有出现未知或多余残留时才失败。
+- 清理脚本尽量做到幂等：对已清理状态再次运行，不应制造新错误。
+
+## 已踩坑 04：验证了错误的源码阶段
+
+**实际发生：PR00**
+
+- 普通 `qiewer-windows-gate.yml` 对原始 checkout 可以全绿，但 PR00 真正需要验证的是 `pr00-transform.yml` 生成的候选源码。
+- 原始源码 Build PASS 不能代替 transform 后候选源码 PASS。
+
+**以后必须这样做：**
+
+- 每个阶段先确认实际 workflow 是否包含 transform / generator / patch / preprocess。
+- 如果有，验证顺序必须是：原始 checkout → 执行阶段转换 → 对最终候选源码做 contract/build/test。
+- 不允许用另一个“看起来相近”的 workflow 的成功结果替代当前阶段 Gate。
+
+## 已踩坑 05：把 MSVC 环境问题误认为源码问题
+
+**实际发生：PR00 本地复现**
+
+- 普通 PowerShell 中 `nmake` 不在 PATH；真正 workflow 会先进入 VS2022 x64 Developer Environment。
+
+**以后必须这样做：**
+
+- Windows/MSVC 构建前先确认与 workflow 一致的 VS2022 x64 Developer Environment。
+- `cl` / `nmake` / SDK 不可用时先判断环境初始化，不要立刻修改源码。
+- 环境错误和源码错误必须分开记录。
+
+## 已踩坑 06：被连锁错误和 warning 带偏
+
+**以后统一规则：**
+
+- 编译失败先找第一处真实 `Cxxxx` / `LNKxxxx` / CMake fatal / script exception / test assertion。
+- 后面的连锁错误只作为结果，不先修。
+- `D9025`、`LNK4104` 等 warning 不能当根因，除非 Gate 明确将其升级为 error。
+
+## 后续排错顺序（固定）
+
+遇到新的源码/编译 Gate 问题时优先按这个顺序：
+
+1. 确认目标分支、最新 HEAD、实际 workflow。
+2. 确认是否存在 transform/generator/patch。
+3. 对接口变化做全仓旧符号搜索。
+4. 跑定向 contract / syntax / 相关 target，先消灭低成本错误。
+5. 找第一处真实编译/链接/测试错误并做最小根因修复。
+6. 候选源码稳定后再执行 Clean Release + Source Validation + Full CTest。
+7. 最终才把 GitHub self-hosted Gate 当作验收，不把它当作逐个语法错误的调试器。
+
+## PR00 已确认结果（2026-08-28）
+
+- 根因修复后：Release Build `PASS`
+- Source Validation `PASS`
+- Full CTest `98/98 PASS`
+- 该结果来自 PR00 最终候选源码，不是未转换原始源码。

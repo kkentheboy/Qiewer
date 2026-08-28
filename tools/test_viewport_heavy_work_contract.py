@@ -30,7 +30,6 @@ assert '!image->displayProxy' in gpu_cache
 # No speculative queue may restart during a live viewport interaction.
 for begin, end in (
     ('void QueueTemporaryGroupPrefetch()', 'bool TemporaryGroupContainsPath('),
-    ('void QueueCompareVersionStripPrefetch()', 'void ClearCompareVersionStrip()'),
     ('void QueueNormalThumbnailBrowserPrefetch()', 'D2D1_RECT_F ComparePaneTargetDestinationRect'),
     ('void QueueCompareEmptyPickerPrefetch(int pane)', 'void DrawCompareEmptyPicker'),
     ('void QueueProactiveFolderPrefetch()', 'void QueueAdjacentPrefetch()'),

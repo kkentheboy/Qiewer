@@ -485,7 +485,6 @@ constexpr UINT kEditSplitRows = 1054;
 constexpr UINT kEditSplitCols = 1055;
 constexpr UINT kThumbnailPreviewEdge = 192;
 constexpr UINT kThumbnailCellSize = 82;
-constexpr UINT kCompareVersionStripStripHeight = 126;
 constexpr UINT_PTR kThumbnailFilenameTooltipId = 0x51574945u;
 constexpr UINT kContextEdit = 1101;
 constexpr UINT kContextReveal = 1103;
@@ -739,7 +738,6 @@ using fasticc::CompareRole;
 using fasticc::CompareLayout;
 using fasticc::CompareLoadReason;
 using fasticc::CompareFamilyNavigationPlan;
-using fasticc::CompareVersionItem;
 using fasticc::PdfPageRequestState;
 using fasticc::FileIdentityRecord;
 using fasticc::QueryFileIdentity;
@@ -6521,7 +6519,7 @@ private:
         CancelAutoCompareTransfer();
         SetStrengthPopupVisible(false);
         const D2D1_RECT_F compareEntrySourceRect = DestinationRect();
-        ClearCompareVersionStrip();
+        (void)0;
         ClearComparePanes();
         SetWorkspaceMode(WorkspaceMode::Compare);
         compareSession_.SetSyncOperations(settings_.compareDefaultSync);
@@ -6569,7 +6567,7 @@ private:
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
     }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -7141,7 +7139,7 @@ private:
                 thumbnailBitmapPromotionPending_ = false;
                 thumbnailGpuPromotionRetryNeeded_ = false;
                 if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-                if (CompareVersionStripVisible()) InvalidateCompareVersionStripVisuals();
+                if (false) (void)0;
                 if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     for (int pane = 0; pane < ComparePaneCount(); ++pane) {
@@ -7324,11 +7322,11 @@ private:
                     suppressNextContextMenu_ = false;
                     return 0;
                 }
-                if (workspaceMode_ == WorkspaceMode::Compare && CompareVersionStripVisible() &&
+                if (workspaceMode_ == WorkspaceMode::Compare && false &&
                     GET_X_LPARAM(lParam) != -1 && GET_Y_LPARAM(lParam) != -1) {
                     POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                     ScreenToClient(hwnd_, &point);
-                    const D2D1_RECT_F panel = CompareVersionStripRect();
+                    const D2D1_RECT_F panel = D2D1::RectF();
                     if (IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) return 0;
                 }
                 if (workspaceMode_ == WorkspaceMode::Split) {
@@ -7378,11 +7376,11 @@ private:
                         return TRUE;
                     }
                 }
-                if (LOWORD(lParam) == HTCLIENT && CompareVersionStripVisible()) {
+                if (LOWORD(lParam) == HTCLIENT && false) {
                     POINT point{};
                     GetCursorPos(&point);
                     ScreenToClient(hwnd_, &point);
-                    const D2D1_RECT_F panel = CompareVersionStripRect();
+                    const D2D1_RECT_F panel = D2D1::RectF();
                     if (IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
@@ -8283,7 +8281,7 @@ private:
                 if (HandleTemporaryGroupWheel(
                         point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleEditHistoryWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (HandleCompareVersionStripWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
+                if (false) return 0;
                 if (HandleCompareEmptyPickerWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleStrengthSliderWheel(
                         point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
@@ -8419,8 +8417,8 @@ private:
                         return 0;
                     }
                 }
-                if (CompareVersionStripVisible()) {
-                    const D2D1_RECT_F panel = CompareVersionStripRect();
+                if (false) {
+                    const D2D1_RECT_F panel = D2D1::RectF();
                     if (IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return 0;
                 }
                 if (TemporaryGroupPanelContainsPoint(x, y)) {
@@ -8541,7 +8539,7 @@ private:
                     CopyColorSamplerHex();
                     return 0;
                 }
-                if (BeginCompareVersionStripInteraction(x, y)) return 0;
+                if (false) return 0;
                 if (BeginStrengthSliderDrag(x, y)) return 0;
                 if (strengthPopupVisible_) {
                     const D2D1_RECT_F popup = StrengthPopupRect();
@@ -8578,7 +8576,7 @@ private:
                     InvalidateImageViewport();
                     return 0;
                 }
-                if (workspaceMode_ == WorkspaceMode::Compare && UpdateCompareVersionStripMouseMove(x, y)) {
+                if (workspaceMode_ == WorkspaceMode::Compare && false) {
                     for (int p = 0; p < ComparePaneCount(); ++p) {
                         const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(p));
                         if (compareThumbnailBrowserStates_[roleIndex].hoverItem) {
@@ -8714,7 +8712,7 @@ private:
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
-                if (EndCompareVersionStripInteraction(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
+                if (false) return 0;
                 if (strengthSliderDragging_ >= 0) {
                     EndStrengthSliderDrag();
                     return 0;
@@ -9994,31 +9992,7 @@ private:
         return contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
     }
 
-    bool CompareVersionStripRevealZoneContainsPoint(int x, int y) const {
-        if (toolbarSuppressedForLiveWindowResize_ || !CompareVersionStripVisible()) return false;
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const D2D1_RECT_F base = CompareVersionStripBaseRect();
-        if (base.right <= base.left || base.bottom <= base.top) return false;
-        const float width = (base.right - base.left) * 1.08f;
-        const float centerX = (base.left + base.right) * 0.5f;
-        const D2D1_RECT_F zone = D2D1::RectF(
-            std::max(static_cast<float>(client.left), centerX - width * 0.5f),
-            std::max(static_cast<float>(client.top), base.top - UiF(26.0f)),
-            std::min(static_cast<float>(client.right), centerX + width * 0.5f),
-            std::min(static_cast<float>(client.bottom), base.bottom + UiF(18.0f)));
-        return IsPointInsideRect(zone, static_cast<float>(x), static_cast<float>(y));
-    }
 
-    bool CompareVersionStripStationaryHoldZoneContainsPoint(int x, int y) const {
-        if (toolbarSuppressedForLiveWindowResize_ || !CompareVersionStripVisible()) return false;
-        const D2D1_RECT_F base = CompareVersionStripBaseRect();
-        if (base.right <= base.left || base.bottom <= base.top) return false;
-        const float pad = UiF(8.0f);
-        return IsPointInsideRect(
-            D2D1::RectF(base.left - pad, base.top - pad, base.right + pad, base.bottom + pad),
-            static_cast<float>(x), static_cast<float>(y));
-    }
 
     bool ToolbarRevealZoneContainsPoint(int x, int y) const {
         if (toolbarSuppressedForLiveWindowResize_) return false;
@@ -10042,14 +10016,14 @@ private:
             std::min(static_cast<float>(client.right), revealCenterX + revealWidth * 0.5f),
             static_cast<float>(client.bottom));
         if (IsPointInsideRect(expanded, fx, fy)) return true;
-        if (CompareVersionStripRevealZoneContainsPoint(x, y)) return true;
+        if (false) return true;
         if (OptimizeControlsExpanded() && IsPointInsideRect(StrengthPopupRect(), fx, fy)) return true;
         return false;
     }
 
     bool ToolbarStationaryHoldZoneContainsPoint(int x, int y) const {
         if (toolbarSuppressedForLiveWindowResize_) return false;
-        if (CompareVersionStripStationaryHoldZoneContainsPoint(x, y)) return true;
+        if (false) return true;
         RECT client{};
         GetClientRect(hwnd_, &client);
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
@@ -10679,7 +10653,7 @@ private:
         // The metadata lane belongs in the bottom-right, but persistent UI owns
         // its pixels first. Lift only as much as needed instead of changing the
         // requested anchor or turning metadata into another floating status HUD.
-        if (CompareVersionStripVisible()) moveAbove(CompareVersionStripRect());
+        if (false) moveAbove(D2D1::RectF());
         rect = KeepHudClearOfToolbar(rect, bounds);
         // The temporary group is intentionally a true overlay. It may cover the
         // file-information HUD; metadata must never chase or resize around it.
@@ -12121,7 +12095,7 @@ private:
             // on a white cell until the next mouse event.
             if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
             if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-            if (CompareVersionStripVisible()) InvalidateCompareVersionStripVisuals();
+            if (false) (void)0;
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 for (int pane = 0; pane < ComparePaneCount(); ++pane) {
                     if (ComparePaneShowsThumbnailBrowser(pane) || ComparePaneIsEmptyReplaceable(pane)) {
@@ -12133,7 +12107,7 @@ private:
         if (thumbnailGpuPromotionRetryNeeded_) {
             thumbnailGpuPromotionRetryNeeded_ = false;
             if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-            if (CompareVersionStripVisible()) InvalidateCompareVersionStripVisuals();
+            if (false) (void)0;
             if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 for (int pane = 0; pane < ComparePaneCount(); ++pane) {
@@ -14205,7 +14179,7 @@ private:
             // Single-image right-drag to the right previews the exact same split
             // motion used by edge file-drop. Commit remains release-gated at 32%.
             candidate = RightMouseGestureCandidate::EnterCompare;
-        } else if (workspaceMode_ == WorkspaceMode::Compare && !CompareVersionStripVisible()) {
+        } else if (workspaceMode_ == WorkspaceMode::Compare && !false) {
             const int startPane = ComparePaneAtPoint(temporaryGroupRightStart_.x, temporaryGroupRightStart_.y);
             const int hoverPane = ComparePaneAtPoint(x, y);
             bool emptyTarget = false;
@@ -14933,7 +14907,7 @@ private:
         }
 
         if (candidate == RightMouseGestureCandidate::CompareFill &&
-            workspaceMode_ == WorkspaceMode::Compare && !CompareVersionStripVisible()) {
+            workspaceMode_ == WorkspaceMode::Compare && !false) {
             const int startPane = ComparePaneAtPoint(
                 temporaryGroupRightStart_.x, temporaryGroupRightStart_.y);
             int endPane = ComparePaneAtPoint(x, y);
@@ -15270,132 +15244,18 @@ private:
         return created;
     }
 
-    bool CompareVersionStripVisible() const noexcept {
-        return compareSession_.PrefixRuleActive() && compareSession_.VersionStripActive() &&
-            workspaceMode_ == WorkspaceMode::Compare && compareSession_.VersionItems().size() >= 2u;
-    }
-
-    D2D1_RECT_F CompareVersionStripBaseRect() const {
-        if (!CompareVersionStripVisible()) return D2D1::RectF();
-        const RECT viewport = OverlaySafeViewportRect();
-        const float availableWidth = static_cast<float>(std::max<LONG>(1, viewport.right - viewport.left));
-        const float centerX = static_cast<float>(viewport.left + viewport.right) * 0.5f;
-        const float cell = UiF(static_cast<float>(kThumbnailCellSize));
-        const float gap = UiF(8.0f);
-        const float cellsWidth = cell * static_cast<float>(compareSession_.VersionItems().size()) +
-            gap * static_cast<float>(compareSession_.VersionItems().size() - 1u);
-        const float desiredWidth = UiF(20.0f) + cellsWidth;
-        const float maximumWidth = std::max(UiF(1.0f), availableWidth - UiF(28.0f));
-        const float minimumWidth = std::min(UiF(196.0f), maximumWidth);
-        const float width = std::min(std::max(minimumWidth, desiredWidth), maximumWidth);
-        const float height = UiF(static_cast<float>(kCompareVersionStripStripHeight));
-        const D2D1_RECT_F toolbar = ToolbarPanelBaseRect();
-        const float bottom = std::max(
-            static_cast<float>(viewport.top) + height + UiF(8.0f),
-            toolbar.top - UiF(8.0f));
-        return D2D1::RectF(
-            centerX - width * 0.5f, bottom - height,
-            centerX + width * 0.5f, bottom);
-    }
-
-    D2D1_RECT_F CompareVersionStripRect() const {
-        D2D1_RECT_F panel = CompareVersionStripBaseRect();
-        if (panel.right <= panel.left || panel.bottom <= panel.top) return panel;
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        // Share the toolbar's hide state/timing, but travel far enough that this
-        // taller strip fully leaves the viewport instead of stopping halfway.
-        const float hiddenTop = static_cast<float>(client.bottom) + UiF(8.0f);
-        const float offset = std::max(0.0f, hiddenTop - panel.top) * ToolbarAutoHideEasedProgress();
-        panel.top += offset;
-        panel.bottom += offset;
-        return panel;
-    }
-
-    float CompareVersionStripCellSize() const {
-        // Keep cards at a stable width so the 3:4 card always leaves enough room
-        // for two filename/version-label lines. Overflow is handled by the existing
-        // wheel/windowing logic instead of squeezing cards until text is clipped.
-        return UiF(static_cast<float>(kThumbnailCellSize));
-    }
 
 
-    void InvalidateCompareVersionStripRect(const D2D1_RECT_F& panel) {
-        if (!hwnd_ || panel.right <= panel.left || panel.bottom <= panel.top) return;
-        RECT dirty{
-            static_cast<LONG>(std::floor(panel.left - UiF(5.0f))),
-            static_cast<LONG>(std::floor(panel.top - UiF(42.0f))),
-            static_cast<LONG>(std::ceil(panel.right + UiF(5.0f))),
-            static_cast<LONG>(std::ceil(panel.bottom + UiF(5.0f)))};
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        RECT clipped{};
-        if (IntersectRect(&clipped, &dirty, &client) && !IsRectEmpty(&clipped)) {
-            InvalidateRect(hwnd_, &clipped, FALSE);
-        }
-    }
 
-    void InvalidateCompareVersionStripVisuals() {
-        InvalidateCompareVersionStripRect(CompareVersionStripRect());
-    }
 
-    int CompareVersionStripSlotCount() const {
-        const D2D1_RECT_F rect = CompareVersionStripRect();
-        if (rect.right <= rect.left) return 0;
-        const float cell = CompareVersionStripCellSize();
-        const float gap = UiF(8.0f);
-        const float inner = std::max(1.0f, rect.right - rect.left - UiF(20.0f));
-        return std::max(1, static_cast<int>(std::floor((inner + gap) / (cell + gap))));
-    }
 
-    std::size_t CompareVersionStripWindowStart(int slots) const noexcept {
-        if (compareSession_.VersionItems().empty() || slots <= 0) return 0u;
-        const std::size_t visible = std::min(compareSession_.VersionItems().size(), static_cast<std::size_t>(slots));
-        const std::size_t half = visible / 2u;
-        const std::size_t desired = compareVersionStripCenterIndex_ > half ? compareVersionStripCenterIndex_ - half : 0u;
-        const std::size_t maximumStart = compareSession_.VersionItems().size() > visible
-            ? compareSession_.VersionItems().size() - visible : 0u;
-        return std::min(desired, maximumStart);
-    }
 
-    std::optional<std::size_t> CompareVersionStripIndexFromPoint(int x, int y) const {
-        if (!CompareVersionStripVisible()) return std::nullopt;
-        const D2D1_RECT_F panel = CompareVersionStripRect();
-        if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return std::nullopt;
-        const int slots = CompareVersionStripSlotCount();
-        if (slots <= 0) return std::nullopt;
-        const int visibleSlots = std::min<int>(slots, static_cast<int>(compareSession_.VersionItems().size()));
-        const std::size_t start = CompareVersionStripWindowStart(slots);
-        const float cell = CompareVersionStripCellSize();
-        const float gap = UiF(8.0f);
-        const float firstX = panel.left + UiF(10.0f);
-        const float top = panel.top + UiF(8.0f);
-        for (int slot = 0; slot < visibleSlots; ++slot) {
-            const float left = firstX + slot * (cell + gap);
-            const D2D1_RECT_F cellRect = D2D1::RectF(left, top, left + cell, top + cell * (4.0f / 3.0f));
-            if (IsPointInsideRect(cellRect, static_cast<float>(x), static_cast<float>(y)))
-                return start + static_cast<std::size_t>(slot);
-        }
-        return std::nullopt;
-    }
 
-    std::optional<D2D1_RECT_F> CompareVersionStripCellRect(std::size_t index) const {
-        if (!CompareVersionStripVisible() || index >= compareSession_.VersionItems().size()) return std::nullopt;
-        const D2D1_RECT_F panel = CompareVersionStripRect();
-        const int slots = CompareVersionStripSlotCount();
-        if (slots <= 0) return std::nullopt;
-        const std::size_t start = CompareVersionStripWindowStart(slots);
-        const int visibleSlots = std::min<int>(slots, static_cast<int>(compareSession_.VersionItems().size()));
-        if (index < start || index >= start + static_cast<std::size_t>(visibleSlots)) return std::nullopt;
-        const float cell = CompareVersionStripCellSize();
-        const float gap = UiF(8.0f);
-        const std::size_t slot = index - start;
-        const float left = panel.left + UiF(10.0f) + static_cast<float>(slot) * (cell + gap);
-        const float top = panel.top + UiF(8.0f);
-        return D2D1::RectF(left, top, left + cell, top + cell * (4.0f / 3.0f));
-    }
 
-    std::optional<CompareRole> CompareVersionStripAnyRoleForPath(const std::wstring& path) const {
+
+
+
+    std::optional<CompareRole> CompareAnyRoleForPath(const std::wstring& path) const {
         if (path.empty()) return std::nullopt;
         for (CompareRole role : {CompareRole::Original, CompareRole::Compare1,
                 CompareRole::Compare2, CompareRole::Compare3}) {
@@ -15405,13 +15265,8 @@ private:
         return std::nullopt;
     }
 
-    std::optional<CompareRole> CompareVersionStripVisibleRoleForPath(const std::wstring& path) const {
-        const auto role = CompareVersionStripAnyRoleForPath(path);
-        if (!role || ComparePaneForRole(*role) < 0) return std::nullopt;
-        return role;
-    }
 
-    std::optional<CompareRole> CompareVersionStripPendingRoleForPath(const std::wstring& path) const {
+    std::optional<CompareRole> ComparePendingRoleForPath(const std::wstring& path) const {
         if (path.empty()) return std::nullopt;
         for (CompareRole role : {CompareRole::Original, CompareRole::Compare1,
                 CompareRole::Compare2, CompareRole::Compare3}) {
@@ -15422,12 +15277,8 @@ private:
         return std::nullopt;
     }
 
-    bool CompareVersionStripContainsPoint(int x, int y) const {
-        if (!CompareVersionStripVisible()) return false;
-        return IsPointInsideRect(CompareVersionStripRect(), static_cast<float>(x), static_cast<float>(y));
-    }
 
-    const wchar_t* CompareVersionStripRoleBadge(CompareRole role) const noexcept {
+    const wchar_t* ComparePaneRoleBadge(CompareRole role) const noexcept {
         switch (role) {
             case CompareRole::Original: return L"A";
             case CompareRole::Compare1: return L"B";
@@ -15437,48 +15288,8 @@ private:
         return L"";
     }
 
-    void QueueCompareVersionStripPrefetch() {
-        if (imageCache_.IsViewportPrefetchPaused() || !CompareVersionStripVisible() || compareSession_.VersionItems().empty()) return;
-        const int slots = std::max(1, CompareVersionStripSlotCount());
-        const std::size_t start = CompareVersionStripWindowStart(slots);
-        const std::size_t count = std::min(compareSession_.VersionItems().size() - start,
-            static_cast<std::size_t>(slots));
-        std::vector<std::wstring> candidates;
-        candidates.reserve(std::min<std::size_t>(compareSession_.VersionItems().size(), count + 8u));
-        const auto append = [&](std::size_t index) {
-            if (index >= compareSession_.VersionItems().size()) return;
-            const std::wstring& path = compareSession_.VersionItems()[index].path;
-            if (path.empty() || BrowseContentKindForPath(path) != BrowseContentKind::Image2D) return;
-            if (std::none_of(candidates.begin(), candidates.end(), [&](const std::wstring& existing) {
-                    return SamePath(existing, path);
-                })) candidates.push_back(path);
-        };
-        for (std::size_t index = start; index < start + count; ++index) append(index);
-        for (std::size_t delta = 1u; delta <= 4u; ++delta) {
-            if (start >= delta) append(start - delta);
-            append(start + count + delta - 1u);
-        }
-        SetThumbnailCacheTarget(std::max<std::size_t>(96u, candidates.size() + 32u));
-        EnqueuePrefetchCandidates(candidates, false, kThumbnailPreviewEdge, false);
-    }
 
-    void CancelCompareVersionStripPointerInteraction(bool releaseCapture) {
-        const bool ownedCapture = compareVersionStripPressedIndex_.has_value() || compareVersionStripDragging_;
-        compareVersionStripPressedIndex_.reset();
-        compareVersionStripDragging_ = false;
-        compareVersionStripHoverIndex_.reset();
-        ClearThumbnailFilenameTooltip();
-        if (releaseCapture && ownedCapture && GetCapture() == hwnd_) ReleaseCapture();
-    }
 
-    void ClearCompareVersionStrip() {
-        const D2D1_RECT_F oldRect = CompareVersionStripRect();
-        CancelCompareVersionStripPointerInteraction(true);
-        compareSession_.ClearVersionItems();
-        compareVersionStripCenterIndex_ = 0u;
-        compareVersionStripSelectedIndex_.reset();
-        if (oldRect.right > oldRect.left && hwnd_) InvalidateCompareVersionStripRect(oldRect);
-    }
 
 
 
@@ -15488,19 +15299,6 @@ private:
     }
 
 
-    void RefreshCompareVersionStripAfterPaneLoad(const ImageLoadSource& source) {
-        if (!compareSession_.PrefixRuleActive() || source.kind != ImageLoadSourceKind::File || source.path.empty()) return;
-        const std::wstring original = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
-        if (original.empty()) return;
-        // Followers are already represented by the family/files snapshot. Rebuilding
-        // the strip for every late B/C/D completion caused a second whole-view paint
-        // after Original was visible. Only Original/family changes rebuild it.
-        if (SamePath(source.path, original) || !CompareVersionStripVisible()) {
-            RebuildCompareVersionStrip(original);
-        } else {
-            InvalidateCompareVersionStripVisuals();
-        }
-    }
 
     bool AppendExternalPathToCompareSession(const std::wstring& rawPath) {
         if (shuttingDown_.load()) return false;
@@ -15524,7 +15322,7 @@ private:
             ShowToast(L"当前对比会话正在处理图片，请稍候再加入");
             return false;
         }
-        if (CompareVersionStripAnyRoleForPath(path) || CompareVersionStripPendingRoleForPath(path)) return true;
+        if (CompareAnyRoleForPath(path) || ComparePendingRoleForPath(path)) return true;
 
         std::optional<CompareRole> targetRole;
         for (CompareRole role : {CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3}) {
@@ -15561,30 +15359,10 @@ private:
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
         return true;
     }
 
-    void RemovePathFromCompareVersionStrip(const std::wstring& path) {
-        if (path.empty() || compareSession_.VersionItems().empty()) return;
-        const D2D1_RECT_F oldRect = CompareVersionStripRect();
-        CancelCompareVersionStripPointerInteraction(true);
-        std::vector<CompareVersionItem> remaining(compareSession_.VersionItems().begin(), compareSession_.VersionItems().end());
-        remaining.erase(
-            std::remove_if(remaining.begin(), remaining.end(),
-                [&](const CompareVersionItem& item) { return !item.path.empty() && SamePath(item.path, path); }),
-            remaining.end());
-        compareSession_.CommitVersionItems(std::move(remaining));
-        compareVersionStripSelectedIndex_.reset();
-        compareVersionStripHoverIndex_.reset();
-        if (!compareSession_.VersionItems().empty()) {
-            compareVersionStripCenterIndex_ = std::min(compareVersionStripCenterIndex_, compareSession_.VersionItems().size() - 1u);
-        } else {
-            compareVersionStripCenterIndex_ = 0u;
-        }
-        InvalidateCompareVersionStripRect(oldRect);
-        InvalidateCompareVersionStripVisuals();
-    }
 
     void ClearCompareRoleContent(CompareRole role) {
         if (role == CompareRole::Original) return;
@@ -15634,242 +15412,15 @@ private:
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
-        InvalidateCompareVersionStripVisuals();
-    }
-
-    void ActivateCompareVersionItemInPane(std::size_t versionIndex, int pane) {
-        if (!CompareVersionStripVisible() || versionIndex >= compareSession_.VersionItems().size() ||
-            pane < 0 || pane >= ComparePaneCount() || autoCompareTransferActive_) return;
-        const CompareVersionItem& item = compareSession_.VersionItems()[versionIndex];
-        if (item.path.empty()) return;
-        const CompareRole targetRole = CompareRoleAtPane(pane);
-        const std::size_t targetIndex = CompareRoleIndex(targetRole);
-        if (!compareSession_.PanePath()[targetIndex].empty() && SamePath(compareSession_.PanePath()[targetIndex], item.path)) {
-            compareSession_.SetActivePane(pane);
-            return;
-        }
-        const auto existing = CompareVersionStripAnyRoleForPath(item.path);
-        if (targetRole == CompareRole::Original || (existing && *existing == CompareRole::Original)) {
-            if (dirty_) {
-                ShowCenteredMessageBox(hwnd_,
-                    L"当前原图有未保存的修改。请先退出对比，保存或放弃当前修改后，再替换原图。",
-                    L"Qiewer", MB_OK | MB_ICONWARNING);
-                return;
-            }
-        }
-        if (const auto pending = CompareVersionStripPendingRoleForPath(item.path)) {
-            if (*pending == targetRole) {
-                compareSession_.SetActivePane(pane);
-                ShowToast(L"该图片正在加载");
-                return;
-            }
-            ShowToast(L"该图片正在载入其他分栏，请稍候");
-            return;
-        }
-        if (existing) {
-            SwapCompareRoleContent(targetRole, *existing);
-        } else {
-            StartCompareLoadForRole(FileImageLoadSource(item.path), targetRole,
-                CompareLoadReason::Thumbnail);
-        }
-        compareSession_.SetActivePane(pane);
-        compareVersionStripCenterIndex_ = versionIndex;
-        QueueCompareVersionStripPrefetch();
-        InvalidateCompareVersionStripVisuals();
-    }
-
-    bool HandleCompareVersionStripWheel(int x, int y, short delta) {
-        if (!CompareVersionStripVisible()) return false;
-        const D2D1_RECT_F panel = CompareVersionStripRect();
-        if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return false;
-        if (compareSession_.VersionItems().size() <= 1u) return true;
-        const int steps = delta / WHEEL_DELTA;
-        if (steps == 0) return true;
-        const long long next = std::clamp<long long>(
-            static_cast<long long>(compareVersionStripCenterIndex_) - static_cast<long long>(steps) * 2ll,
-            0ll, static_cast<long long>(compareSession_.VersionItems().size() - 1u));
-        compareVersionStripCenterIndex_ = static_cast<std::size_t>(next);
-        QueueCompareVersionStripPrefetch();
-        InvalidateCompareVersionStripVisuals();
-        return true;
-    }
-
-    bool BeginCompareVersionStripInteraction(int x, int y) {
-        if (!CompareVersionStripVisible()) return false;
-        const D2D1_RECT_F panel = CompareVersionStripRect();
-        if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return false;
-        const auto index = CompareVersionStripIndexFromPoint(x, y);
-        if (!index) return true;
-        compareVersionStripPressedIndex_ = index;
-        compareVersionStripDragging_ = false;
-        compareVersionStripPressPoint_ = POINT{x, y};
-        compareVersionStripDragPoint_ = compareVersionStripPressPoint_;
-        SetCapture(hwnd_);
-        InvalidateCompareVersionStripVisuals();
-        return true;
-    }
-
-    bool UpdateCompareVersionStripMouseMove(int x, int y) {
-        if (!CompareVersionStripVisible()) return false;
-        if (compareVersionStripPressedIndex_) {
-            compareVersionStripDragPoint_ = POINT{x, y};
-            if (!compareVersionStripDragging_) {
-                const int dx = std::abs(x - compareVersionStripPressPoint_.x);
-                const int dy = std::abs(y - compareVersionStripPressPoint_.y);
-                if (dx >= Ui(5) || dy >= Ui(5)) compareVersionStripDragging_ = true;
-            }
-            InvalidateMouseDrivenViewport();
-            return true;
-        }
-        const auto hover = CompareVersionStripIndexFromPoint(x, y);
-        if (hover != compareVersionStripHoverIndex_) {
-            compareVersionStripHoverIndex_ = hover;
-            ClearThumbnailFilenameTooltip();
-            if (hover && *hover < compareSession_.VersionItems().size()) {
-                if (const auto cell = CompareVersionStripCellRect(*hover)) {
-                    SetThumbnailFilenameTooltip(compareSession_.VersionItems()[*hover].path, *cell);
-                }
-            }
-            InvalidateCompareVersionStripVisuals();
-        }
-        const D2D1_RECT_F panel = CompareVersionStripRect();
-        return IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y));
-    }
-
-    bool EndCompareVersionStripInteraction(int x, int y) {
-        if (!compareVersionStripPressedIndex_) return false;
-        const std::size_t index = *compareVersionStripPressedIndex_;
-        const bool dragged = compareVersionStripDragging_;
-        compareVersionStripPressedIndex_.reset();
-        compareVersionStripDragging_ = false;
-        if (GetCapture() == hwnd_) ReleaseCapture();
-        if (index >= compareSession_.VersionItems().size()) return true;
-
-        // A plain click only selects/highlights the candidate. Replacing a compare
-        // pane is intentionally drag-and-drop only so an accidental click cannot
-        // change the visible comparison set.
-        compareVersionStripSelectedIndex_ = index;
-        compareVersionStripCenterIndex_ = index;
-        if (!dragged) {
-            QueueCompareVersionStripPrefetch();
-            InvalidateCompareVersionStripVisuals();
-            return true;
-        }
-
-        const int dropped = ComparePaneAtPoint(x, y);
-        if (dropped < 0) {
-            InvalidateCompareVersionStripVisuals();
-            return true;
-        }
-        ActivateCompareVersionItemInPane(index, dropped);
-        return true;
+        (void)0;
     }
 
 
-    void DrawCompareVersionStrip() {
-        if (!CompareVersionStripVisible() || !renderTarget_ || !timelineTextFormat_) return;
-        const D2D1_RECT_F panelRect = CompareVersionStripRect();
-        if (panelRect.right <= panelRect.left || panelRect.bottom <= panelRect.top) return;
-        ID2D1SolidColorBrush* panel = GetCachedSolidColorBrush(D2D1::ColorF(0.94f, 0.94f, 0.94f, 1.0f));
-        ID2D1SolidColorBrush* panelBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.72f, 0.72f, 0.72f, 0.82f));
-        ID2D1SolidColorBrush* cellBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.985f, 0.985f, 0.985f, 1.0f));
-        ID2D1SolidColorBrush* borderBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.48f, 0.48f, 0.48f, 0.82f));
-        ID2D1SolidColorBrush* textBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.20f, 0.20f, 0.20f, 0.96f));
-        ID2D1SolidColorBrush* activeBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.88f, 0.52f, 0.16f, 1.0f));
-        ID2D1SolidColorBrush* white = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.98f));
-        ID2D1SolidColorBrush* displayedMaskBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.72f, 0.72f, 0.72f, 0.38f));
-        if (panel) renderTarget_->FillRoundedRectangle(
-            D2D1::RoundedRect(panelRect, UiF(9.0f), UiF(9.0f)), panel);
-        if (panelBorder) renderTarget_->DrawRoundedRectangle(
-            D2D1::RoundedRect(panelRect, UiF(9.0f), UiF(9.0f)), panelBorder, UiF(1.0f));
 
-        const int slots = CompareVersionStripSlotCount();
-        const int visibleSlots = std::min<int>(slots, static_cast<int>(compareSession_.VersionItems().size()));
-        const std::size_t start = CompareVersionStripWindowStart(slots);
-        const float cell = CompareVersionStripCellSize();
-        const float gap = UiF(8.0f);
-        const float firstX = panelRect.left + UiF(10.0f);
-        const float top = panelRect.top + UiF(8.0f);
-        ID2D1Layer* cellClipLayer = nullptr;
-        if (renderTarget_) renderTarget_->CreateLayer(nullptr, &cellClipLayer);
-        for (int slot = 0; slot < visibleSlots; ++slot) {
-            const std::size_t index = start + static_cast<std::size_t>(slot);
-            const CompareVersionItem& item = compareSession_.VersionItems()[index];
-            const float left = firstX + slot * (cell + gap);
-            const D2D1_RECT_F cellRect = D2D1::RectF(left, top, left + cell, top + cell * (4.0f / 3.0f));
-            const auto displayedRole = CompareVersionStripVisibleRoleForPath(item.path);
-            const bool displayed = displayedRole.has_value();
-            const D2D1_ROUNDED_RECT roundedCell = D2D1::RoundedRect(cellRect, UiF(6.0f), UiF(6.0f));
-            if (cellBrush) renderTarget_->FillRoundedRectangle(roundedCell, cellBrush);
 
-            ID2D1RoundedRectangleGeometry* cellClipGeometry = nullptr;
-            bool roundedCellClip = false;
-            if (d2dFactory_ && cellClipLayer &&
-                SUCCEEDED(d2dFactory_->CreateRoundedRectangleGeometry(roundedCell, &cellClipGeometry)) && cellClipGeometry) {
-                renderTarget_->PushLayer(
-                    D2D1::LayerParameters(cellRect, cellClipGeometry, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
-                    cellClipLayer);
-                roundedCellClip = true;
-            } else {
-                renderTarget_->PushAxisAlignedClip(cellRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
 
-            const D2D1_RECT_F imageRect = ThumbnailCardImageRect(cellRect);
-            ID2D1Bitmap* thumb = ThumbnailBitmapForPath(item.path);
-            if (thumb) {
-                const D2D1_SIZE_F size = thumb->GetSize();
-                const float scale = std::min(
-                    (imageRect.right - imageRect.left) / std::max(1.0f, size.width),
-                    (imageRect.bottom - imageRect.top) / std::max(1.0f, size.height));
-                const float drawW = size.width * scale;
-                const float drawH = size.height * scale;
-                const float cx = (imageRect.left + imageRect.right) * 0.5f;
-                const float cy = (imageRect.top + imageRect.bottom) * 0.5f;
-                renderTarget_->DrawBitmap(thumb, D2D1::RectF(cx - drawW * 0.5f, cy - drawH * 0.5f,
-                    cx + drawW * 0.5f, cy + drawH * 0.5f), displayed ? 0.56f : 1.0f,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            }
-            if (displayed && displayedMaskBrush) {
-                renderTarget_->FillRoundedRectangle(
-                    D2D1::RoundedRect(imageRect, UiF(4.0f), UiF(4.0f)), displayedMaskBrush);
-            }
-            DrawThumbnailCardLabel(cellRect, item.versionLabel, textBrush);
 
-            if (displayedRole) {
-                const D2D1_RECT_F badge = D2D1::RectF(imageRect.right - UiF(19.0f), imageRect.top + UiF(3.0f),
-                    imageRect.right - UiF(2.0f), imageRect.top + UiF(20.0f));
-                if (activeBrush) renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badge, UiF(5.0f), UiF(5.0f)), activeBrush);
-                if (white) renderTarget_->DrawTextW(CompareVersionStripRoleBadge(*displayedRole), 1u, timelineTextFormat_, badge, white,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
 
-            if (roundedCellClip) renderTarget_->PopLayer();
-            else renderTarget_->PopAxisAlignedClip();
-            SafeRelease(cellClipGeometry);
-
-            if (borderBrush) renderTarget_->DrawRoundedRectangle(roundedCell, borderBrush, UiF(1.0f));
-            if (compareVersionStripSelectedIndex_ && *compareVersionStripSelectedIndex_ == index && activeBrush) {
-                renderTarget_->DrawRoundedRectangle(roundedCell, activeBrush, UiF(2.2f));
-            } else if (compareVersionStripHoverIndex_ && *compareVersionStripHoverIndex_ == index && activeBrush) {
-                renderTarget_->DrawRoundedRectangle(roundedCell, activeBrush, UiF(1.7f));
-            }
-        }
-        SafeRelease(cellClipLayer);
-
-        if (compareVersionStripPressedIndex_ && compareVersionStripDragging_ &&
-            *compareVersionStripPressedIndex_ < compareSession_.VersionItems().size()) {
-            ID2D1Bitmap* drag = ThumbnailBitmapForPath(compareSession_.VersionItems()[*compareVersionStripPressedIndex_].path);
-            if (drag) {
-                const float size = UiF(64.0f);
-                const D2D1_RECT_F target = D2D1::RectF(compareVersionStripDragPoint_.x - size * 0.5f,
-                    compareVersionStripDragPoint_.y - size * 0.5f, compareVersionStripDragPoint_.x + size * 0.5f,
-                    compareVersionStripDragPoint_.y + size * 0.5f);
-                renderTarget_->DrawBitmap(drag, target, 0.82f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            }
-        }
-        SafeRelease(displayedMaskBrush); SafeRelease(white); SafeRelease(activeBrush);
-        SafeRelease(textBrush); SafeRelease(borderBrush); SafeRelease(cellBrush); SafeRelease(panelBorder); SafeRelease(panel);
-    }
 
     bool IsCropMode() const noexcept {
         return workspaceMode_ == WorkspaceMode::Crop ||
@@ -15892,7 +15443,7 @@ private:
     }
 
     bool IsSingleImageCompareSession() const noexcept {
-        return workspaceMode_ == WorkspaceMode::Compare && !CompareVersionStripVisible();
+        return workspaceMode_ == WorkspaceMode::Compare && !false;
     }
 
     bool IsSequenceWorkspace() const noexcept {
@@ -16034,9 +15585,9 @@ private:
         RECT client{};
         GetClientRect(hwnd_, &client);
         LONG top = std::max<LONG>(client.top, client.bottom - Ui(104));
-        if (CompareVersionStripVisible()) {
-            const D2D1_RECT_F base = CompareVersionStripBaseRect();
-            const D2D1_RECT_F animated = CompareVersionStripRect();
+        if (false) {
+            const D2D1_RECT_F base = D2D1::RectF();
+            const D2D1_RECT_F animated = D2D1::RectF();
             if (base.bottom > base.top) {
                 top = std::min<LONG>(top, static_cast<LONG>(std::floor(base.top - UiF(6.0f))));
             }
@@ -19450,7 +19001,7 @@ private:
                 ShowToast(L"对比仅支持 2D 图片");
                 return;
             }
-            if (hasClientPoint && CompareVersionStripContainsPoint(point.x, point.y)) {
+            if (hasClientPoint && false) {
                 ShowToast(L"请把图片拖到要替换的对比窗格上");
                 return;
             }
@@ -19508,7 +19059,7 @@ private:
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
-            if (CompareVersionStripContainsPoint(clientPoint.x, clientPoint.y)) return S_OK;
+            if (false) return S_OK;
             const int pane = ComparePaneAtPoint(clientPoint.x, clientPoint.y);
             if (pane >= 0 &&
                 BrowseContentKindForPath(edgeOleDropPath_) == BrowseContentKind::Image2D) {
@@ -19555,7 +19106,7 @@ private:
         if (accepted && !openInNewWindow) {
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 accepted = BrowseContentKindForPath(selected) == BrowseContentKind::Image2D &&
-                    !CompareVersionStripContainsPoint(clientPoint.x, clientPoint.y) &&
+                    !false &&
                     ComparePaneAtPoint(clientPoint.x, clientPoint.y) >= 0 &&
                     !autoCompareTransferActive_;
             } else if (workspaceMode_ == WorkspaceMode::Normal) {
@@ -21013,7 +20564,7 @@ private:
     int ComparePaneAtPoint(int x, int y) const {
         // The toolbar floats above full-canvas compare panes. Its visual gaps are
         // still UI surface and must not pass drag/pan/drop events through to a pane.
-        if (ToolbarPanelContainsPoint(x, y) || CompareVersionStripContainsPoint(x, y)) return -1;
+        if (ToolbarPanelContainsPoint(x, y) || false) return -1;
         const auto rects = ComparePaneRects();
         for (int i = 0; i < ComparePaneCount(); ++i) {
             if (IsPointInsideRect(rects[static_cast<std::size_t>(i)], static_cast<float>(x), static_cast<float>(y))) return i;
@@ -21057,122 +20608,20 @@ private:
         return fasticc::DescribeCompareFamilyPath(path).familyKey;
     }
 
-    static std::wstring CompareVersionDisplayLabel(const fasticc::CompareFamilyDescriptor& descriptor,
-                                                    const std::wstring& path) {
-        if (!descriptor.explicitVariant) return L"原图";
-        if (!descriptor.variantLabel.empty()) return descriptor.variantLabel;
-        const std::wstring stem = std::filesystem::path(path).stem().wstring();
-        return stem.empty() ? L"版本" : stem;
-    }
 
-    void RebuildCompareVersionStrip(const std::wstring& sourcePath) {
-        const D2D1_RECT_F oldRect = CompareVersionStripRect();
-        CancelCompareVersionStripPointerInteraction(true);
-        compareSession_.ClearVersionItems();
-        compareVersionStripCenterIndex_ = 0u;
-        compareVersionStripSelectedIndex_.reset();
-        if (sourcePath.empty()) {
-            if (oldRect.right > oldRect.left && hwnd_) InvalidateCompareVersionStripRect(oldRect);
-            return;
-        }
-
-        const std::wstring fullSource = FullPath(sourcePath);
-        const std::filesystem::path sourceFs(fullSource);
-        const auto sourceDescriptor = fasticc::DescribeCompareFamilyPath(fullSource);
-        if (!sourceDescriptor.valid()) {
-            if (oldRect.right > oldRect.left && hwnd_) InvalidateCompareVersionStripRect(oldRect);
-            return;
-        }
-        const std::filesystem::path parent = sourceFs.parent_path();
-
-        std::vector<std::wstring> candidates;
-        candidates.reserve(files_.size() + 8u);
-        std::unordered_set<std::wstring> candidateKeys;
-        candidateKeys.reserve(files_.size() + 8u);
-        const auto append = [&](const std::wstring& rawPath) {
-            if (rawPath.empty()) return;
-            const std::wstring path = FullPath(rawPath);
-            if (path.empty()) return;
-            const std::filesystem::path fs(path);
-            if (!SamePath(fs.parent_path().wstring(), parent.wstring())) return;
-            if (fasticc::IsPdfDocumentPath(path)) return;
-            if (qiewer::integration::DecideBrowseRoute(path, false).route ==
-                qiewer::integration::BrowseRoute::ModelPlaceholder) return;
-            const auto descriptor = fasticc::DescribeCompareFamilyPath(path);
-            if (!fasticc::SameCompareFamily(sourceDescriptor, descriptor)) return;
-            if (candidateKeys.insert(NormalizedCachePathKey(path)).second) {
-                candidates.push_back(path);
-            }
-        };
-        append(fullSource);
-        for (const std::wstring& path : files_) append(path);
-        for (CompareRole role : {CompareRole::Original, CompareRole::Compare1, CompareRole::Compare2, CompareRole::Compare3}) {
-            const std::size_t index = CompareRoleIndex(role);
-            append(compareSession_.PanePath()[index]);
-            const auto& pending = compareSession_.PendingSourceByRole()[index];
-            if (pending && pending->kind == ImageLoadSourceKind::File) append(pending->path);
-        }
-
-        std::vector<CompareVersionItem> versionItems;
-        versionItems.reserve(candidates.size());
-        for (const std::wstring& path : candidates) {
-            CompareVersionItem item{};
-            item.path = path;
-            item.displayName = std::filesystem::path(path).filename().wstring();
-            item.descriptor = fasticc::DescribeCompareFamilyPath(path);
-            item.versionLabel = CompareVersionDisplayLabel(item.descriptor, path);
-            // UI rebuild must never block on filesystem identity probes. The folder
-            // scanner/prefetch worker populates this cache asynchronously.
-            item.identity = CachedFolderIdentity(path);
-            versionItems.push_back(std::move(item));
-        }
-        std::stable_sort(versionItems.begin(), versionItems.end(),
-            [](const CompareVersionItem& left, const CompareVersionItem& right) {
-                const bool leftOriginal = !left.descriptor.explicitVariant;
-                const bool rightOriginal = !right.descriptor.explicitVariant;
-                if (leftOriginal != rightOriginal) return leftOriginal;
-                const bool leftOrdinal = left.descriptor.ordinal >= 0;
-                const bool rightOrdinal = right.descriptor.ordinal >= 0;
-                if (leftOrdinal != rightOrdinal) return leftOrdinal;
-                if (leftOrdinal && left.descriptor.ordinal != right.descriptor.ordinal)
-                    return left.descriptor.ordinal < right.descriptor.ordinal;
-                const int labelCompare = _wcsicmp(left.versionLabel.c_str(), right.versionLabel.c_str());
-                if (labelCompare != 0) return labelCompare < 0;
-                return _wcsicmp(left.displayName.c_str(), right.displayName.c_str()) < 0;
-            });
-        compareSession_.CommitVersionItems(std::move(versionItems));
-        for (std::size_t i = 0; i < compareSession_.VersionItems().size(); ++i) {
-            if (SamePath(compareSession_.VersionItems()[i].path, fullSource)) {
-                compareVersionStripCenterIndex_ = i;
-                break;
-            }
-        }
-        if (compareSession_.VersionStripActive()) QueueCompareVersionStripPrefetch();
-        if (hwnd_) {
-            if (oldRect.right > oldRect.left) InvalidateCompareVersionStripRect(oldRect);
-            InvalidateCompareVersionStripVisuals();
-        }
-    }
 
     void ActivatePrefixCompareRule(const std::wstring& sourcePath) {
         compareSession_.SetPrefixRule(ComparePrefixBaseForPath(sourcePath));
-        if (compareSession_.PrefixRuleActive()) RebuildCompareVersionStrip(sourcePath);
-        else ClearCompareVersionStrip();
+        if (compareSession_.PrefixRuleActive()) (void)0;
+        else (void)0;
     }
 
     std::wstring CompareRuleSuffixForFilename(const std::wstring& filename) const {
-        if (!compareSession_.PrefixRuleActive() || compareSession_.PrefixRuleBase().empty() || filename.empty()) return {};
-        const std::filesystem::path filePath(filename);
-        const std::wstring stem = filePath.stem().wstring();
-        std::wstring lowerStem = stem;
-        std::transform(lowerStem.begin(), lowerStem.end(), lowerStem.begin(), [](wchar_t ch) {
-            return static_cast<wchar_t>(towlower(ch));
-        });
-        if (lowerStem.size() <= compareSession_.PrefixRuleBase().size() ||
-            lowerStem.rfind(compareSession_.PrefixRuleBase(), 0u) != 0u) return {};
-        const wchar_t separator = lowerStem[compareSession_.PrefixRuleBase().size()];
-        if (separator != L'_' && separator != L'-') return {};
-        return stem.substr(compareSession_.PrefixRuleBase().size());
+        if (filename.empty()) return {};
+        const auto descriptor = fasticc::DescribeCompareFamilyPath(filename);
+        if (!descriptor.explicitVariant) return {};
+        if (!descriptor.variantLabel.empty()) return descriptor.variantLabel;
+        return descriptor.variantKey;
     }
 
     std::wstring CompactCompareFilenameToWidth(
@@ -23153,7 +22602,7 @@ private:
 
     void UpdateCompareThumbnailBrowserHover(int x, int y) {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
-        if (CompareVersionStripContainsPoint(x, y)) {
+        if (false) {
             for (int p = 0; p < ComparePaneCount(); ++p) {
                 const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(p));
                 if (compareThumbnailBrowserStates_[roleIndex].hoverItem) {
@@ -23482,19 +22931,9 @@ private:
             if (timelineTextFormat_ && !suppressCompressionRightChrome) {
                 std::wstring role;
                 if (workspaceMode_ == WorkspaceMode::Compare) {
-                    const auto familyDescriptor =
-                        fasticc::DescribeCompareFamilyPath(compareSession_.PanePath()[index]);
-                    const std::wstring paneLetter = CompareVersionStripRoleBadge(visualRole);
-                    if (CompareVersionStripVisible()) {
-                        std::wstring version = CompareVersionDisplayLabel(
-                            familyDescriptor, compareSession_.PanePath()[index]);
-                        if (version.empty()) version = L"版本";
-                        role = paneLetter + L"_" + version;
-                    } else {
-                        // Ordinary compare is positional, not a version family:
-                        // never call every suffix-free file "原图".
-                        role = paneLetter;
-                    }
+                    const std::wstring paneLetter = ComparePaneRoleBadge(visualRole);
+                    const std::wstring suffix = CompareRuleSuffixForFilename(compareSession_.PanePath()[index]);
+                    role = suffix.empty() ? paneLetter : paneLetter + L"_" + suffix;
                 } else {
                     role = pane == 0 ? L"原图" : L"压缩结果";
                 }
@@ -24249,7 +23688,7 @@ private:
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) DrawOcrSelectionOverlay();
 
                 if (workspaceMode_ != WorkspaceMode::CompressionCompare) {
-                    if (CompareVersionStripVisible()) DrawCompareVersionStrip();
+                    if (false) (void)0;
                     // The legacy bottom thumbnail strip is retired. The toolbar list
                     // button and F now switch the actual image/pane area into the
                     // full thumbnail browser instead of adding another bottom panel.
@@ -26795,8 +26234,8 @@ private:
             InvalidateImageViewport();
         } else if (normalThumbnailBrowserState_.visible) {
             InvalidateImageViewport();
-        } else if (CompareVersionStripVisible()) {
-            InvalidateCompareVersionStripVisuals();
+        } else if (false) {
+            (void)0;
         }
         ShowToast(refresh ? L"文件夹刷新中断，已保留当前列表" : L"文件夹扫描中断，可继续浏览当前图片");
     }
@@ -26959,7 +26398,7 @@ private:
         CompletePendingPrefixCompareAfterFolderScan();
         if (workspaceMode_ == WorkspaceMode::Compare && compareSession_.PrefixRuleActive()) {
             const std::wstring original = CompareRoleNewestFilePath(CompareRole::Original);
-            if (!original.empty()) RebuildCompareVersionStrip(original);
+            if (!original.empty()) (void)0;
         }
         UpdateToolbarState();
         UpdateTitle();
@@ -26971,8 +26410,8 @@ private:
             // HWND here produced the delayed "second flash" even though no image
             // changed. Only an open thumbnail wall needs the newly discovered cells.
             InvalidateImageViewport();
-        } else if (CompareVersionStripVisible()) {
-            InvalidateCompareVersionStripVisuals();
+        } else if (false) {
+            (void)0;
         }
     }
 
@@ -30640,7 +30079,7 @@ private:
         // Loading feedback belongs to the pane being replaced. Repainting every
         // pane here makes unrelated, already-stable panes flash on each key press.
         InvalidateComparePane(targetPane);
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
     }
 
     bool DetectSequenceForCurrent() {
@@ -31211,12 +30650,12 @@ private:
             QueueDirtyTemporaryGroupThumbnailCacheWrites();
             InvalidateTemporaryGroupVisuals();
         }
-        if (CompareVersionStripVisible()) {
+        if (false) {
             // Version-display thumbnails share the normal prefetch cache. A
             // completed worker must repaint the light-gray version display instead of waiting
             // for the next pointer movement.
-            QueueCompareVersionStripPrefetch();
-            InvalidateCompareVersionStripVisuals();
+            (void)0;
+            (void)0;
         }
         if (workspaceMode_ == WorkspaceMode::Compare) {
             // Empty compare panes are also thumbnail consumers. Previously their
@@ -32708,7 +32147,7 @@ private:
         for (auto& reading : compareColorSamplerReadings_) reading = {};
         colorSamplerReading_ = {};
 
-        if (TemporaryGroupPanelContainsPoint(x, y) || CompareVersionStripContainsPoint(x, y)) {
+        if (TemporaryGroupPanelContainsPoint(x, y) || false) {
             if (invalidate) {
                 for (const auto& reading : previous) InvalidateColorSamplerRect(reading.overlayRect);
             }
@@ -32771,7 +32210,7 @@ private:
 
     bool ReadColorSamplerAtPoint(int x, int y, ColorSamplerReading& reading) const {
         reading = {};
-        if (TemporaryGroupPanelContainsPoint(x, y) || CompareVersionStripContainsPoint(x, y)) return false;
+        if (TemporaryGroupPanelContainsPoint(x, y) || false) return false;
         std::shared_ptr<DecodedImage> image;
         D2D1_RECT_F destination{};
         const std::vector<BYTE>* pixels = nullptr;
@@ -38453,7 +37892,7 @@ private:
                 compareSession_.ClearAllPendingLoadsAndInvalidate();
                 SetWorkspaceMode(WorkspaceMode::Normal);
                 ClearComparePanes();
-                ClearCompareVersionStrip();
+                (void)0;
                 currentImage_.reset();
                 currentImageMatchesSource_ = false;
                 SafeRelease(bitmap_);
@@ -38470,7 +37909,7 @@ private:
                 InvalidateImageViewport();
                 return;
             }
-            RemovePathFromCompareVersionStrip(result->displayPath);
+            (void)0;
             ClearCompareRoleContent(result->compareRole);
             InvalidateVisibleComparePanes();
             UpdateToolbarState();
@@ -40463,7 +39902,7 @@ private:
                 ++result->skipped;
                 continue;
             }
-            if (CompareVersionStripAnyRoleForPath(snapshot.path) || CompareVersionStripPendingRoleForPath(snapshot.path)) continue;
+            if (CompareAnyRoleForPath(snapshot.path) || ComparePendingRoleForPath(snapshot.path)) continue;
             committedPaths.push_back(snapshot.path);
         }
 
@@ -40503,7 +39942,7 @@ private:
         LayoutToolbarButtons();
         UpdateToolbarState();
         InvalidateVisibleComparePanes();
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
 
         const bool empty = fillCount == 0u;
         const bool reportEmpty = autoCompareReportEmpty_;
@@ -40662,7 +40101,7 @@ private:
         compareSession_.ClearAllPendingLoadsAndInvalidate();
         SetWorkspaceMode(WorkspaceMode::Normal);
         ClearComparePanes();
-        ClearCompareVersionStrip();
+        (void)0;
         if (currentImage_ && currentImage_->IsAnimated()) StartGifAnimation(true);
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -40741,7 +40180,7 @@ private:
     }
 
     void RememberDirectCompareRecallBeforeExit() {
-        if (!compareSession_.DirectRecallSession() || CompareVersionStripVisible()) {
+        if (!compareSession_.DirectRecallSession() || false) {
             ClearDirectCompareRecall();
             return;
         }
@@ -41190,7 +40629,7 @@ private:
         compareSession_.SetDirectRecallSession(false);
         SetWorkspaceMode(WorkspaceMode::Normal);
         ClearComparePanes();
-        ClearCompareVersionStrip();
+        (void)0;
 
         if (sameUnderlyingNormal) {
             SafeRelease(adoptedBitmap);
@@ -41242,7 +40681,7 @@ private:
         const std::wstring originalDisplayName = originalPath.empty()
             ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
             : std::filesystem::path(originalPath).filename().wstring();
-        ClearCompareVersionStrip();
+        (void)0;
         ClearComparePanes();
         compareSession_.SetDirectRecallSession(true);
         SetWorkspaceMode(WorkspaceMode::Compare);
@@ -41642,7 +41081,7 @@ private:
             RollbackInitialCompareSession();
         }
         if (pane >= 0) InvalidateComparePane(pane);
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
         UpdateToolbarState();
         ShowToast(L"对比图片加载任务中断，请重试");
     }
@@ -41672,7 +41111,7 @@ private:
                 roleIndex == CompareRoleIndex(CompareRole::Compare1);
             if (edgeInitialDrop) edgeCompareInitialDropPending_ = false;
             if (initialPopulateFailure) RollbackInitialCompareSession();
-            InvalidateCompareVersionStripVisuals();
+            (void)0;
             if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
                 ShowToast(L"对应版本加载失败，已保留当前窗格");
             } else {
@@ -41699,7 +41138,7 @@ private:
             if (initialPopulateFailure) RollbackInitialCompareSession();
             const int failedPane = ComparePaneForRole(static_cast<CompareRole>(roleIndex));
             if (failedPane >= 0) FinalizeCompareThumbnailBrowserCloseIfReady(failedPane, true);
-            InvalidateCompareVersionStripVisuals();
+            (void)0;
             if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
                 ShowToast(L"对应版本无法显示，已保留当前窗格");
             } else {
@@ -41776,10 +41215,10 @@ private:
                 // consistent with startup/shell-created version comparisons.
                 ActivatePrefixCompareRule(originalPath);
             } else {
-                RefreshCompareVersionStripAfterPaneLoad(result->source);
+                (void)0;
             }
         } else {
-            RefreshCompareVersionStripAfterPaneLoad(result->source);
+            (void)0;
         }
         RefreshCompareInspectionStateAfterMutation();
         if (pane >= 0) FinalizeCompareThumbnailBrowserCloseIfReady(pane, false);
@@ -41787,7 +41226,7 @@ private:
         if (role == CompareRole::Original) UpdateTitle();
         if (colorSamplerActive_ || compareDifferencePreviewActive_) InvalidateVisibleComparePanes();
         else if (pane >= 0) InvalidateComparePane(pane);
-        InvalidateCompareVersionStripVisuals();
+        (void)0;
     }
 
     void QueueComparePaneUpgrade(int pane, UINT maximumEdge) {
@@ -45667,7 +45106,7 @@ void StartCustomCompression() {
         ReloadBitmapsAfterDeviceLoss();
         QueueAdjacentPrefetch();
         QueueTemporaryGroupPrefetch();
-        if (CompareVersionStripVisible()) QueueCompareVersionStripPrefetch();
+        if (false) (void)0;
     }
 
     void StartMonitorColorRefreshWorker() {

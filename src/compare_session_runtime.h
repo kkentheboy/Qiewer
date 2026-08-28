@@ -72,13 +72,6 @@ struct CompareDirectRecallSnapshot {
     CompareLayout layout=CompareLayout::TwoVertical;
     std::array<CompareRole,3> roleMru{CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
 };
-struct CompareVersionItem {
-    std::wstring path;
-    std::wstring displayName;
-    std::wstring versionLabel;
-    CompareFamilyDescriptor descriptor{};
-    FileIdentityRecord identity{};
-};
 class CompareSessionRuntime {
 public:
     static constexpr std::size_t kPaneCount=4u;
@@ -427,12 +420,6 @@ public:
         familyNavigationPlan_.inFlightFollower.reset();
         return true;
     }
-    const std::vector<CompareVersionItem>& VersionItems() const noexcept { return versionItems_; }
-    bool VersionStripActive() const noexcept { return versionStripActive_; }
-    void ClearVersionItems() noexcept { versionItems_.clear(); versionStripActive_=false; }
-    void CommitVersionItems(std::vector<CompareVersionItem> items) {
-        versionItems_=std::move(items); versionStripActive_=versionItems_.size()>=2u;
-    }
 
     bool DirectRecallSession() const noexcept { return directRecallSession_; }
     void SetDirectRecallSession(bool value) noexcept { directRecallSession_=value; }
@@ -492,8 +479,7 @@ private:
     std::array<std::optional<ImageLoadSource>,4> pendingSourceByRole_{};
     std::array<CompareLoadReason,4> pendingReasonByRole_{CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen};
     CompareFamilyNavigationPlan familyNavigationPlan_{};
-    std::vector<CompareVersionItem> versionItems_;
-    bool versionStripActive_=false, directRecallSession_=false, recallValid_=false;
+    bool directRecallSession_=false, recallValid_=false;
     std::weak_ptr<DecodedImage> recallOwnerImage_; std::wstring recallOwnerPath_; FileIdentityRecord recallOwnerIdentity_{};
     std::array<std::wstring,3> recallPaths_{}; std::array<FileIdentityRecord,3> recallIdentities_{};
     CompareLayout recallLayout_=CompareLayout::TwoVertical;
