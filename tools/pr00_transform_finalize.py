@@ -7,10 +7,9 @@ root = Path(__file__).resolve().parents[1]
 main_path = root / "src" / "main.cpp"
 text = main_path.read_text(encoding="utf-8")
 
-# The transform deliberately rewrites residual call sites after removing retired
-# helpers. If the definition locator misses the zero-argument visibility helper,
-# that rewrite can leave `bool false const noexcept { ... }`. Remove only the
-# exact retired body; any other malformed residue is left for contract/build to catch.
+# Compatibility cleanup only: an older transform parser could leave this exact
+# malformed retired helper behind. A clean transform leaves zero residues; one is
+# safe to remove here. Multiple residues mean the transform is not trustworthy.
 pattern = re.compile(
     r'(?ms)^[ \t]*bool\s+false\s+const\s+noexcept\s*\{\s*'
     r'return\s+compareSession_\.PrefixRuleActive\(\)\s*&&\s*'
@@ -18,10 +17,15 @@ pattern = re.compile(
     r'workspaceMode_\s*==\s*WorkspaceMode::Compare\s*&&\s*'
     r'compareSession_\.VersionItems\(\)\.size\(\)\s*>=\s*2u;\s*\}\s*'
 )
-text, count = pattern.subn('', text, count=1)
-if count != 1:
-    print(f"PR00 finalize expected exactly one retired visibility residue, found {count}")
+all_matches = list(pattern.finditer(text))
+if len(all_matches) > 1:
+    print(f"PR00 finalize found multiple retired visibility residues: {len(all_matches)}")
     sys.exit(2)
+if all_matches:
+    text = pattern.sub('', text, count=1)
+    print("PR00 finalize removed legacy visibility residue")
+else:
+    print("PR00 finalize: clean transform required no residue fallback")
 
 main_path.write_text(text, encoding="utf-8")
 
