@@ -6621,21 +6621,6 @@ private:
         return fasticc::HitTestContextPopupItem(layout, fasticc::PointI{x, y});
     }
 
-    RECT ContextPopupItemRect(int wantedIndex) const {
-        RECT empty{};
-        if (!contextPopupWindow_ || wantedIndex < 0 ||
-            static_cast<std::size_t>(wantedIndex) >= contextPopupItems_.size()) return empty;
-        RECT client{};
-        GetClientRect(contextPopupWindow_, &client);
-        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(contextPopupWindow_));
-        std::vector<bool> separators;
-        separators.reserve(contextPopupItems_.size());
-        for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
-        const auto layout = fasticc::BuildContextPopupLayout(
-            client.right - client.left, dpi, contextPopupSpacious_, separators);
-        const auto& rect = layout.itemRects[static_cast<std::size_t>(wantedIndex)];
-        return RECT{rect.left, rect.top, rect.right, rect.bottom};
-    }
 
     void InvalidateContextPopupItem(int index) {
         if (!contextPopupWindow_ || index < 0) return;
@@ -6643,47 +6628,7 @@ private:
         if (!IsRectEmpty(&dirty)) InvalidateRect(contextPopupWindow_, &dirty, FALSE);
     }
 
-    int ContextPopupContentHeight(UINT dpi) const {
-        std::vector<bool> separators;
-        separators.reserve(contextPopupItems_.size());
-        for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
-        return fasticc::BuildContextPopupLayout(
-            1, dpi, contextPopupSpacious_, separators).contentHeight;
-    }
 
-    void CloseContextPopup(bool preserveGestureSelection = false) {
-        HWND popup = contextPopupWindow_;
-        const bool wasGestureLoopPopup = contextPopupGestureLoopMode_;
-        if (contextPopupOperationMode_) {
-            HideOperationReasonTooltip();
-            if (tooltipWindow_ && operationReasonToolAdded_ && operationReasonToolControl_) {
-                TOOLINFOW tool{};
-                tool.cbSize = sizeof(tool);
-                tool.uFlags = TTF_SUBCLASS;
-                tool.hwnd = operationReasonToolControl_;
-                tool.uId = 1u;
-                GetClientRect(operationReasonToolControl_, &tool.rect);
-                SendMessageW(tooltipWindow_, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
-                operationReasonToolAdded_ = false;
-                operationReasonToolControl_ = nullptr;
-            }
-        }
-        contextPopupWindow_ = nullptr;
-        if (popup && GetCapture() == popup) {
-            ReleaseCapture();
-        }
-        if (popup && IsWindow(popup)) {
-            DestroyWindow(popup);
-        }
-        contextPopupHover_ = -1;
-        contextPopupOperationMode_ = false;
-        contextPopupSpacious_ = false;
-        contextPopupGestureLoopMode_ = false;
-        if (wasGestureLoopPopup) {
-            if (!preserveGestureSelection) pendingRightLoopPoints_.clear();
-            FadeOutRightLoopSelectionVeil();
-        }
-    }
 
     LRESULT ContextPopupWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         switch (message) {
@@ -8875,40 +8820,6 @@ private:
         return DefWindowProcW(hwnd_, message, wParam, lParam);
     }
 
-    void RecreateTimelineTextFormat() {
-        if (!dwriteFactory_) {
-            return;
-        }
-        SafeRelease(imageInfoTextFormat_);
-        SafeRelease(timelineTextFormat_);
-        const FLOAT dpiScale = static_cast<FLOAT>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
-        const FLOAT size = 13.0f * dpiScale;
-        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-                L"Microsoft YaHei UI",
-                nullptr,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                L"zh-CN",
-                &timelineTextFormat_)) && timelineTextFormat_) {
-            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-                L"Microsoft YaHei UI",
-                nullptr,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0f * dpiScale,
-                L"zh-CN",
-                &imageInfoTextFormat_)) && imageInfoTextFormat_) {
-            imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        }
-    }
 
     int Ui(int value) const noexcept {
         return MulDiv(value, static_cast<int>(currentDpi_ == 0 ? 96u : currentDpi_), 96);
@@ -9216,19 +9127,6 @@ private:
         AddToolbarTooltip(chromaBackgroundButton_, L"预览背景：透明、黑、白、绿或红；只影响查看");
     }
 
-    void UpdateTooltipText(HWND control, std::wstring& storage, const std::wstring& text) {
-        if (storage == text) return;
-        storage = text;
-        if (!tooltipWindow_ || !control) return;
-        TOOLINFOW tool{};
-        tool.cbSize = sizeof(tool);
-        tool.uFlags = TTF_SUBCLASS;
-        tool.hwnd = control;
-        tool.uId = 1u;
-        GetClientRect(control, &tool.rect);
-        tool.lpszText = const_cast<LPWSTR>(storage.c_str());
-        SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
-    }
 
     void RefreshContextTooltips() {
         std::wstring saveText = L"当前没有未保存编辑";
@@ -9315,151 +9213,19 @@ private:
 
     }
 
-    void UpdateRedactControlText() {
-        // Fill and brush size are visual controls: a swatch and a real slider.
-        // Keep captions empty so owner-draw never fights those compact visuals.
-        if (redactFillButton_) SetControlTextIfChanged(redactFillButton_, L"");
-        if (redactBrushSizeButton_) SetControlTextIfChanged(redactBrushSizeButton_, L"");
-        if (redactFillButton_) InvalidateRect(redactFillButton_, nullptr, FALSE);
-        if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_, nullptr, FALSE);
-    }
 
-    void ShowRedactFillMenu() {
-        if (!IsRedactMode() || !redactFillButton_) return;
-
-        // Redact fill is a compact choice control, not a canvas-covering command
-        // palette. Use the native popup-menu layout so DPI scaling stays compact
-        // and Windows automatically keeps the list inside the current monitor.
-        HMENU menu = CreatePopupMenu();
-        if (!menu) return;
-        const auto append = [this, menu](UINT command, fasticc::RedactEffectKind kind, const wchar_t* label) {
-            UINT flags = MF_STRING;
-            if (redactEffect_ == kind) flags |= MF_CHECKED;
-            AppendMenuW(menu, flags, command, label);
-        };
-        append(kRedactFillRed, fasticc::RedactEffectKind::SolidRed, L"红色");
-        append(kRedactFillGreen, fasticc::RedactEffectKind::SolidGreen, L"绿色");
-        append(kRedactFillBlack, fasticc::RedactEffectKind::SolidBlack, L"黑色");
-        append(kRedactFillWhite, fasticc::RedactEffectKind::SolidWhite, L"白色");
-        append(kRedactFillMosaic, fasticc::RedactEffectKind::Mosaic, L"马赛克");
-        append(kRedactFillBlur, fasticc::RedactEffectKind::Blur, L"模糊");
-
-        RECT button{};
-        GetWindowRect(redactFillButton_, &button);
-        SetForegroundWindow(hwnd_);
-        const UINT selected = TrackPopupMenuEx(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            button.left, button.top, hwnd_, nullptr);
-        DestroyMenu(menu);
-        if (selected != 0u) {
-            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(selected, 0), 0);
-        }
-    }
 
     static constexpr int kRedactBrushSliderMinimum = 0;
     static constexpr int kRedactBrushSliderMaximum = 199;
 
-    float RedactBrushRadiusFromSlider(int value) const noexcept {
-        const float t = static_cast<float>(std::clamp(value, kRedactBrushSliderMinimum, kRedactBrushSliderMaximum)) /
-            static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum);
-        // Exponential radius mapping gives the small-size end much finer control.
-        // Radius is expressed as a fraction of the shorter displayed image edge.
-        constexpr float kMinimumRadius = 0.0025f;
-        constexpr float kMaximumRadius = 0.1200f;
-        return kMinimumRadius * std::pow(kMaximumRadius / kMinimumRadius, t);
-    }
 
-    void SetRedactBrushDiameterPercent(int value) {
-        const int clamped = std::clamp(value, kRedactBrushSliderMinimum, kRedactBrushSliderMaximum);
-        if (redactBrushDiameterPercent_ == clamped && redactBrushRadius_ > 0.0f) return;
-        redactBrushDiameterPercent_ = clamped;
-        redactBrushRadius_ = RedactBrushRadiusFromSlider(clamped);
-        EnsureRedactBrushPreviewPoint();
-        if (redactBrushSizeButton_) InvalidateRect(redactBrushSizeButton_, nullptr, FALSE);
-        if (IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush) InvalidateImageViewport();
-    }
 
-    int RedactBrushPercentFromSliderX(int x) const {
-        if (!redactBrushSizeButton_) return redactBrushDiameterPercent_;
-        RECT client{};
-        GetClientRect(redactBrushSizeButton_, &client);
-        const int left = Ui(10);
-        const int right = std::max(left + 1, static_cast<int>(client.right) - Ui(10));
-        const float t = std::clamp(
-            static_cast<float>(x - left) / static_cast<float>(right - left), 0.0f, 1.0f);
-        return kRedactBrushSliderMinimum + static_cast<int>(std::lround(
-            t * static_cast<float>(kRedactBrushSliderMaximum - kRedactBrushSliderMinimum)));
-    }
 
-    void SetRedactTool(fasticc::RedactToolKind tool) {
-        if (!IsRedactMode() || redactTool_ == tool) return;
-        redactTool_ = tool;
-        EndRedactBrushSizeScrub();
-        if (tool == fasticc::RedactToolKind::Brush) EnsureRedactBrushPreviewPoint();
-        for (HWND control : {redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_}) {
-            if (!control) continue;
-            SendMessageW(control, BM_SETSTATE, FALSE, 0);
-            RedrawWindow(control, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
-        }
-        LayoutToolbarButtons();
-        UpdateToolbarState();
-        InvalidateToolbarPanel();
-        InvalidateImageViewport();
-    }
 
-    void EnsureRedactBrushPreviewPoint() {
-        const D2D1_RECT_F destination = DestinationRect();
-        if (destination.right <= destination.left || destination.bottom <= destination.top) return;
-        redactBrushPreviewPoint_ = D2D1::Point2F(
-            (destination.left + destination.right) * 0.5f,
-            (destination.top + destination.bottom) * 0.5f);
-        redactBrushPreviewValid_ = true;
-    }
 
-    void BeginRedactBrushSizeScrub(int x) {
-        if (!IsRedactMode() || redactTool_ != fasticc::RedactToolKind::Brush) return;
-        redactBrushSizeScrubbing_ = true;
-        EnsureRedactBrushPreviewPoint();
-        SetRedactBrushDiameterPercent(RedactBrushPercentFromSliderX(x));
-        SetCapture(redactBrushSizeButton_);
-        SetCursor(LoadCursorW(nullptr, IDC_HAND));
-        InvalidateImageViewport();
-    }
 
-    void UpdateRedactBrushSizeScrub(int x) {
-        if (!redactBrushSizeScrubbing_) return;
-        SetRedactBrushDiameterPercent(RedactBrushPercentFromSliderX(x));
-    }
 
-    void EndRedactBrushSizeScrub(bool releaseCapture = true) {
-        if (!redactBrushSizeScrubbing_) return;
-        redactBrushSizeScrubbing_ = false;
-        if (releaseCapture && GetCapture() == redactBrushSizeButton_) ReleaseCapture();
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-        InvalidateImageViewport();
-    }
 
-    void EnsureRedactControls() {
-        if (redactExitButton_) return;
-        redactExitButton_ = CreateOwnerButton(L"退出", kButtonRedactExit, 50);
-        redactConfirmButton_ = CreateOwnerButton(L"确认", kButtonRedactConfirm, 54);
-        redactFillButton_ = CreateOwnerButton(L"", kButtonRedactFill, 48);
-        redactRectButton_ = CreateOwnerButton(L"选框", kButtonRedactRect, 52);
-        redactLassoButton_ = CreateOwnerButton(L"套索", kButtonRedactLasso, 52);
-        redactBrushButton_ = CreateOwnerButton(L"画笔", kButtonRedactBrush, 52);
-        redactBrushSizeButton_ = CreateOwnerButton(L"", kButtonRedactBrushSize, 118);
-        ApplyToolbarFonts();
-        AddToolbarTooltip(redactExitButton_, L"退出批注打码；有本次修改时会先确认，并丢弃本次修改");
-        AddToolbarTooltip(redactConfirmButton_, L"确认本次批注打码并返回浏览");
-        AddToolbarTooltip(redactFillButton_, L"颜色/填充类型：红、绿、黑、白、马赛克或模糊");
-        AddToolbarTooltip(redactRectButton_, L"选框：拖出矩形批注区域");
-        AddToolbarTooltip(redactLassoButton_, L"套索：拖动圈出任意批注区域");
-        AddToolbarTooltip(redactBrushButton_, L"画笔：拖动涂抹批注区域");
-        AddToolbarTooltip(redactBrushSizeButton_, L"画笔大小：拖动滑块或滚轮细调；虚影圆固定显示在画面中心");
-        UpdateRedactControlText();
-    }
 
     void EnsureEditorWorkspaceControls() {
         if (editorToolAutoButton_) return;
@@ -9514,112 +9280,11 @@ private:
         }
     }
 
-    void CommitPdfPageEdit() {
-        if (!pdfPageEdit_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u) return;
-        wchar_t buffer[32]{};
-        GetWindowTextW(pdfPageEdit_, buffer, static_cast<int>(std::size(buffer)));
-        wchar_t* end = nullptr;
-        const unsigned long long parsed = wcstoull(buffer, &end, 10);
-        if (end != buffer && parsed > 0) {
-            const std::uint32_t targetPage = static_cast<std::uint32_t>(
-                std::clamp<unsigned long long>(parsed, 1ull, static_cast<unsigned long long>(pdfRuntime_.Document().PageCount()))) - 1u;
-            if (targetPage != pdfRuntime_.PageIndex()) {
-                RequestPdfPage(targetPage);
-            }
-        }
-        SetControlTextIfChanged(pdfPageEdit_, std::to_wstring(pdfRuntime_.PageIndex() + 1u));
-        if (GetFocus() == pdfPageEdit_) {
-            SetFocus(hwnd_);
-        }
-    }
 
-    void RevertPdfPageEdit() {
-        if (pdfPageEdit_ && pdfRuntime_.DocumentActive()) {
-            SetControlTextIfChanged(pdfPageEdit_, std::to_wstring(pdfRuntime_.PageIndex() + 1u));
-            if (GetFocus() == pdfPageEdit_) {
-                SetFocus(hwnd_);
-            }
-        }
-    }
 
-    void EnsurePdfControls() {
-        if (pdfPreviousButton_) return;
-        pdfPreviousButton_ = CreateOwnerButton(L"上一页", kPdfPreviousPage, 58);
-        pdfPageEdit_ = CreateWindowExW(
-            0, L"EDIT", L"1",
-            WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_CENTER | ES_AUTOHSCROLL,
-            0, 0, Ui(36), Ui(24), hwnd_,
-            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kPdfEditPage)), instance_, nullptr);
-        if (pdfPageEdit_) {
-            SetPropW(pdfPageEdit_, L"QiewerOwner", reinterpret_cast<HANDLE>(this));
-            SendMessageW(pdfPageEdit_, EM_SETLIMITTEXT, 6, 0);
-            oldPdfPageEditWndProc_ = reinterpret_cast<WNDPROC>(
-                SetWindowLongPtrW(pdfPageEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfPageEditSubclassProc)));
-            fasticc::MakeEditControlVerticallyCentered(pdfPageEdit_);
-        }
-        pdfPageTotalLabel_ = CreateWindowExW(
-            0, L"STATIC", L"/ 1",
-            WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
-            0, 0, Ui(34), Ui(24), hwnd_, nullptr, instance_, nullptr);
-        pdfNextButton_ = CreateOwnerButton(L"下一页", kPdfNextPage, 58);
-        pdfZoomRatioButton_ = CreateOwnerButton(L"100%", kPdfZoomRatio, 58);
-        pdfSearchButton_ = CreateOwnerButton(L"文本处理", kPdfSearch, 76);
-        pdfOcrButton_ = CreateOwnerButton(L"内容识别", kPdfOcr, 76);
-        pdfExportButton_ = CreateOwnerButton(L"导出", kPdfExport, 52);
-        pdfSendPhotoshopButton_ = CreateOwnerButton(L"发送到 PS", kPdfSendPhotoshop, 86);
-        pdfSelectAllButton_ = CreateOwnerButton(L"全选", kPdfSelectAll, 50);
-        pdfSelectNoneButton_ = CreateOwnerButton(L"全不选", kPdfSelectNone, 58);
-        pdfSelectInvertButton_ = CreateOwnerButton(L"反选", kPdfSelectInvert, 50);
-        pdfSelectionStatusButton_ = CreateOwnerButton(L"已选 1 / 1", kPdfSelectionStatus, 90);
-        pdfSelectionCancelButton_ = CreateOwnerButton(L"取消", kPdfSelectionCancel, 54);
-        pdfSelectionExportAllButton_ = CreateOwnerButton(L"导出全部", kPdfExportAll, 72);
-        pdfSelectionExportSelectedButton_ = CreateOwnerButton(L"导出当前选中", kPdfExportCustom, 104);
-        pdfSelectionSendButton_ = CreateOwnerButton(L"当前选中发送到 PS", kPdfSelectionSend, 132);
-        pdfSearchEdit_ = CreateWindowExW(
-            0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
-            0, 0, Ui(240), Ui(28), hwnd_,
-            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kPdfSearchEdit)), instance_, nullptr);
-        if (pdfSearchEdit_) {
-            SendMessageW(pdfSearchEdit_, EM_SETLIMITTEXT, 160, 0);
-            SendMessageW(pdfSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索 PDF 文字"));
-            fasticc::MakeEditControlVerticallyCentered(pdfSearchEdit_);
-        }
-        pdfSearchGoButton_ = CreateOwnerButton(L"查找", kPdfSearchGo, 54);
-        pdfSearchCloseButton_ = CreateOwnerButton(L"关闭", kPdfSearchClose, 54);
-        ApplyToolbarFonts();
-        AddToolbarTooltip(pdfZoomRatioButton_, L"缩放比例：左右拖动可平滑缩放，双击适应窗口");
-        AddToolbarTooltip(pdfSearchButton_, L"正在检查文档文字内容…");
-        AddToolbarTooltip(pdfOcrButton_, L"内容识别：可选择整个文档识别、单页内容识别或框选范围识别");
-        AddToolbarTooltip(pdfExportButton_, L"进入 PDF 缩略图导出视图，可导出或发送全部/当前选中页面");
-        AddToolbarTooltip(pdfSelectionExportAllButton_, L"高质量导出 PDF 全部页面为图片");
-        AddToolbarTooltip(pdfSelectionExportSelectedButton_, L"只导出当前勾选的 PDF 页面");
-        AddToolbarTooltip(pdfSendPhotoshopButton_, L"高质量渲染全部 PDF 页面并发送到 Photoshop");
-        AddToolbarTooltip(pdfSelectionSendButton_, L"高质量渲染当前勾选的 PDF 页面并发送到 Photoshop");
-    }
 
-    D2D1_RECT_F PdfSelectionOptionPanelRect() const {
-        RECT client{}; GetClientRect(hwnd_, &client);
-        const float clientWidth = static_cast<float>(std::max<LONG>(1, client.right-client.left));
-        const float available = std::max(1.0f, clientWidth-UiF(16.0f));
-        const float width = std::min(UiF(310.0f), available);
-        const float left = std::max(0.0f,(clientWidth-width)*0.5f);
-        return D2D1::RectF(left,UiF(14.0f),left+width,UiF(58.0f));
-    }
 
-    D2D1_RECT_F PdfSearchPanelRect() const {
-        RECT client{}; GetClientRect(hwnd_, &client);
-        const float clientWidth=static_cast<float>(std::max<LONG>(1,client.right-client.left));
-        const float available=std::max(1.0f,clientWidth-UiF(16.0f));
-        const float width=std::min(UiF(430.0f),available);
-        const float left=std::max(0.0f,(clientWidth-width)*0.5f);
-        return D2D1::RectF(left,UiF(14.0f),left+width,UiF(58.0f));
-    }
 
-    void DrawPdfWorkspaceChrome() {
-        if (!renderTarget_ || !pdfRuntime_.DocumentActive() || (!pdfRuntime_.PageSelectionActive() && !pdfRuntime_.SearchPanelActive())) return;
-        const auto panelRect = pdfRuntime_.PageSelectionActive() ? PdfSelectionOptionPanelRect() : PdfSearchPanelRect();
-        DrawSharedPanelChrome(panelRect, fasticc::UiPanelChromeVariant::Workspace);
-    }
 
     void CreateToolbarButtons() {
         panelControlBrush_ = CreateSolidBrush(RGB(246, 246, 246));
@@ -9671,9 +9336,6 @@ private:
         return IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1;
     }
 
-    bool SequencePlaying() const noexcept {
-        return SequenceActive() && sequenceSession_.Playing();
-    }
 
     bool CurrentSourceIsGif() const {
         const std::wstring path = CurrentSourcePath();
@@ -9687,26 +9349,11 @@ private:
             sequenceSession_.Frames().size() == sequenceSession_.AnimatedSource()->animationSrgbFrames.size();
     }
 
-    std::uint64_t EmbeddedAnimationFrameStartMs(size_t index) const noexcept {
-        if (!SequenceUsesEmbeddedAnimation() || sequenceSession_.AnimationTimelineState().frameEndMs.empty()) return 0u;
-        if (index == 0u) return 0u;
-        const size_t previous = std::min(index - 1u, sequenceSession_.AnimationTimelineState().frameEndMs.size() - 1u);
-        return sequenceSession_.AnimationTimelineState().frameEndMs[previous];
-    }
 
     void ResetEmbeddedAnimationSequenceState() {
         sequenceSession_.ResetEmbeddedAnimationState();
     }
 
-    bool SameSequenceFrames(
-        const std::vector<std::wstring>& left,
-        const std::vector<std::wstring>& right) const {
-        if (left.size() != right.size()) return false;
-        for (size_t index = 0; index < left.size(); ++index) {
-            if (!SamePath(left[index], right[index])) return false;
-        }
-        return true;
-    }
 
     bool PathBelongsToRetainedSequence(const std::wstring& path) const {
         return !path.empty() && std::any_of(
@@ -9744,13 +9391,6 @@ private:
             !IsCompareVisualMode() && !autoOptimizeBusy_;
     }
 
-    bool PdfToolbarUsesTwoRows() const noexcept {
-        if (!hwnd_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive()) return false;
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        // Use client pixels here because Ui() already converts the DIP threshold.
-        return (client.right - client.left) < Ui(640);
-    }
 
     UINT CurrentToolbarHeight() const noexcept {
         const bool expanded = SequenceActive() || (IsChromaMode() && chromaParametersVisible_) ||
@@ -9800,161 +9440,19 @@ private:
             layout.basePanel.right, layout.basePanel.bottom);
     }
 
-    float ToolbarAutoHideEasedProgress() const noexcept {
-        return std::clamp(toolbarAutoHideProgress_, 0.0f, 1.0f);
-    }
-
-    bool ToolbarVisuallyRevealed() const noexcept {
-        return ToolbarAutoHideEasedProgress() < 0.95f;
-    }
-
-    D2D1_RECT_F ToolbarPanelRect() const {
-        D2D1_RECT_F panel = ToolbarPanelBaseRect();
-        const float distance = (panel.bottom - panel.top) + UiF(static_cast<float>(kToolbarPanelMargin)) + UiF(6.0f);
-        const float offset = distance * ToolbarAutoHideEasedProgress();
-        panel.top += offset;
-        panel.bottom += offset;
-        return panel;
-    }
 
 
-    D2D1_RECT_F EditorToolRailRect() const {
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float width = UiF(94.0f);
-        const float height = UiF(5.0f + 5.0f * static_cast<float>(kButtonSize) + 4.0f * static_cast<float>(kButtonGap) + 5.0f);
-        const float left = static_cast<float>(client.left) + UiF(14.0f);
-        const float viewportTop = static_cast<float>(client.top) + UiF(70.0f);
-        const float viewportBottom = std::max(viewportTop + height,
-            ToolbarPanelBaseRect().top - UiF(12.0f));
-        const float top = std::max(viewportTop, (viewportTop + viewportBottom - height) * 0.5f);
-        return D2D1::RectF(left, top, left + width, top + height);
-    }
 
-    D2D1_RECT_F EditorToolRailAnimatedRect() const noexcept {
-        const D2D1_RECT_F finalRect = EditorToolRailRect();
-        const float travel = finalRect.right - finalRect.left + UiF(18.0f);
-        if (editWorkspaceExitVisualActive_ && editWorkspaceExitVisualStartedAt_ != 0u) {
-            const ULONGLONG elapsed = GetTickCount64() - editWorkspaceExitVisualStartedAt_;
-            const float p = EaseInOutCubic(static_cast<float>(elapsed) /
-                static_cast<float>(std::max<UINT>(1u, kEditWorkspaceExitVisualDurationMs)));
-            const float offset = travel * p;
-            return D2D1::RectF(
-                finalRect.left - offset, finalRect.top,
-                finalRect.right - offset, finalRect.bottom);
-        }
-        if (!editWorkspaceEnterVisualActive_ || editWorkspaceEnterVisualStartedAt_ == 0u) return finalRect;
-        const ULONGLONG elapsed = GetTickCount64() - editWorkspaceEnterVisualStartedAt_;
-        const float p = EaseOutCubic(static_cast<float>(elapsed) /
-            static_cast<float>(std::max<UINT>(1u, kEditWorkspaceEnterVisualDurationMs)));
-        const float offset = travel * (1.0f - p);
-        return D2D1::RectF(
-            finalRect.left - offset, finalRect.top,
-            finalRect.right - offset, finalRect.bottom);
-    }
 
-    float EditorOptionDesiredWidthDip() const noexcept {
-        switch (editActiveTool_) {
-            case fasticc::EditTool::AutoOptimize: return 330.0f;
-            case fasticc::EditTool::ColorAdjustment: return 760.0f;
-            case fasticc::EditTool::CropTransform: return 700.0f;
-            case fasticc::EditTool::Mask: return 660.0f;
-            case fasticc::EditTool::Annotation: return 520.0f;
-            case fasticc::EditTool::None:
-            default: return 0.0f;
-        }
-    }
 
-    D2D1_RECT_F EditorOptionPanelRect() const {
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ == fasticc::EditTool::None) return D2D1::RectF();
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float available = std::max(UiF(120.0f), static_cast<float>(client.right - client.left) - UiF(28.0f));
-        const float width = std::min(UiF(EditorOptionDesiredWidthDip()), available);
-        const float left = std::floor((static_cast<float>(client.left + client.right) - width) * 0.5f);
-        const float top = static_cast<float>(client.top) + UiF(14.0f);
-        return D2D1::RectF(left, top, left + width, top + UiF(44.0f));
-    }
 
-    D2D1_RECT_F EditorHistoryPanelRect() const {
-        // Do not reserve a second, empty rail when the editor has not changed
-        // anything yet.  Once a real checkpoint exists the first item is always
-        // the original state, followed by the operations that produced it.
-        if (!editWorkspaceRuntime_.Active() || (!editWorkspaceRuntime_.Session().CanUndo() && !editWorkspaceRuntime_.Session().CanRedo())) {
-            return D2D1::RectF();
-        }
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float right = static_cast<float>(client.right) - UiF(14.0f);
-        const float width = std::min(UiF(220.0f), std::max(UiF(156.0f),
-            static_cast<float>(client.right - client.left) * 0.28f));
-        const auto history = editWorkspaceRuntime_.Session().History();
-        constexpr std::size_t kVisibleRows = 5u;
-        const float height = UiF(12.0f + 30.0f * static_cast<float>(
-            std::min(kVisibleRows, std::max<std::size_t>(1u, history.size()))));
-        const float viewportTop = static_cast<float>(client.top) + UiF(70.0f);
-        const float viewportBottom = std::max(viewportTop + height,
-            ToolbarPanelBaseRect().top - UiF(12.0f));
-        const float top = std::max(viewportTop, (viewportTop + viewportBottom - height) * 0.5f);
-        const float bottom = top + height;
-        return D2D1::RectF(std::max(static_cast<float>(client.left) + UiF(8.0f), right - width), top, right, bottom);
-    }
 
-    float EditHistoryMaximumScroll(const D2D1_RECT_F& panel, std::size_t count) const noexcept {
-        const float contentHeight = UiF(12.0f) + static_cast<float>(count) * UiF(30.0f);
-        return std::max(0.0f, contentHeight - (panel.bottom - panel.top));
-    }
 
-    bool HandleEditHistoryClick(int x, int y) {
-        const D2D1_RECT_F panel = EditorHistoryPanelRect();
-        if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return false;
-        const auto history = editWorkspaceRuntime_.Session().History();
-        const float localY = static_cast<float>(y) - panel.top - UiF(6.0f) + editHistoryScrollOffset_;
-        const int index = static_cast<int>(std::floor(localY / UiF(30.0f)));
-        if (index >= 0 && static_cast<std::size_t>(index) < history.size() && editWorkspaceRuntime_.Session().JumpToHistory(static_cast<std::size_t>(index))) {
-            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-            RefreshEditSessionPreview();
-            UpdateEditorControlTexts();
-            UpdateToolbarState();
-            UpdateTitle();
-        }
-        const RECT dirty{static_cast<LONG>(std::floor(panel.left)), static_cast<LONG>(std::floor(panel.top)),
-            static_cast<LONG>(std::ceil(panel.right)), static_cast<LONG>(std::ceil(panel.bottom))};
-        InvalidateRect(hwnd_, &dirty, FALSE);
-        return true;
-    }
 
-    bool HandleEditHistoryWheel(int x, int y, short delta) {
-        const D2D1_RECT_F panel = EditorHistoryPanelRect();
-        if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y)) || delta == 0) return false;
-        const auto history = editWorkspaceRuntime_.Session().History();
-        const float step = UiF(60.0f);
-        editHistoryScrollOffset_ = std::clamp(editHistoryScrollOffset_ - (delta > 0 ? step : -step),
-            0.0f, EditHistoryMaximumScroll(panel, history.size()));
-        const RECT dirty{static_cast<LONG>(std::floor(panel.left)), static_cast<LONG>(std::floor(panel.top)),
-            static_cast<LONG>(std::ceil(panel.right)), static_cast<LONG>(std::ceil(panel.bottom))};
-        InvalidateRect(hwnd_, &dirty, FALSE);
-        return true;
-    }
 
-    bool EditorChromeContainsPoint(int x, int y) const noexcept {
-        if (!editWorkspaceRuntime_.Active()) return false;
-        const float fx = static_cast<float>(x);
-        const float fy = static_cast<float>(y);
-        const auto in = [fx, fy](const D2D1_RECT_F& r) {
-            return r.right > r.left && r.bottom > r.top && fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
-        };
-        return in(EditorToolRailAnimatedRect()) || in(EditorOptionPanelRect()) || in(EditorHistoryPanelRect()) || in(ToolbarPanelRect());
-    }
 
-    bool ToolbarAutoHideEligible() const noexcept {
-        return startupControlsVisible_ && (currentImage_ || IsCompareVisualMode() ||
-            pdfRuntime_.DocumentActive() ||
-            advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-            advancedPreviewHdrAutoPending_ || modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
-            CurrentBrowseContentIsModel() ||
-            (startupToolbarPreferencePending_ && startupHasInitialPath_));
-    }
+
+
 
     bool ToolbarCursorAutoHideEligible() const noexcept {
         // Operation workspaces depend on persistent confirm/cancel, mode, undo,
@@ -47938,6 +47436,15 @@ private:
     std::mutex rawFailureMutex_;
 
     bool comInitialized_ = false;
+
+    // PR01 physical split: implementation-only responsibility fragments.
+    // ViewerApp remains the same Win32 composition root and owns no new authority.
+private:
+#include "viewer_app_chrome.inc"
+#include "viewer_app_edit.inc"
+#include "viewer_app_pdf.inc"
+#include "viewer_app_sequence.inc"
+
 };
 
 int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {

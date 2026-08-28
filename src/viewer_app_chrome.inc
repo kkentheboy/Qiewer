@@ -1,0 +1,144 @@
+// PR01 ViewerApp physical split: private implementation fragment.
+// Included inside class ViewerApp; this file is not an independent translation unit.
+
+// PR01_MOVED: ContextPopupItemRect
+    RECT ContextPopupItemRect(int wantedIndex) const {
+        RECT empty{};
+        if (!contextPopupWindow_ || wantedIndex < 0 ||
+            static_cast<std::size_t>(wantedIndex) >= contextPopupItems_.size()) return empty;
+        RECT client{};
+        GetClientRect(contextPopupWindow_, &client);
+        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(contextPopupWindow_));
+        std::vector<bool> separators;
+        separators.reserve(contextPopupItems_.size());
+        for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
+        const auto layout = fasticc::BuildContextPopupLayout(
+            client.right - client.left, dpi, contextPopupSpacious_, separators);
+        const auto& rect = layout.itemRects[static_cast<std::size_t>(wantedIndex)];
+        return RECT{rect.left, rect.top, rect.right, rect.bottom};
+    }
+
+// PR01_MOVED: ContextPopupContentHeight
+    int ContextPopupContentHeight(UINT dpi) const {
+        std::vector<bool> separators;
+        separators.reserve(contextPopupItems_.size());
+        for (const auto& item : contextPopupItems_) separators.push_back(item.separator);
+        return fasticc::BuildContextPopupLayout(
+            1, dpi, contextPopupSpacious_, separators).contentHeight;
+    }
+
+// PR01_MOVED: CloseContextPopup
+    void CloseContextPopup(bool preserveGestureSelection = false) {
+        HWND popup = contextPopupWindow_;
+        const bool wasGestureLoopPopup = contextPopupGestureLoopMode_;
+        if (contextPopupOperationMode_) {
+            HideOperationReasonTooltip();
+            if (tooltipWindow_ && operationReasonToolAdded_ && operationReasonToolControl_) {
+                TOOLINFOW tool{};
+                tool.cbSize = sizeof(tool);
+                tool.uFlags = TTF_SUBCLASS;
+                tool.hwnd = operationReasonToolControl_;
+                tool.uId = 1u;
+                GetClientRect(operationReasonToolControl_, &tool.rect);
+                SendMessageW(tooltipWindow_, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+                operationReasonToolAdded_ = false;
+                operationReasonToolControl_ = nullptr;
+            }
+        }
+        contextPopupWindow_ = nullptr;
+        if (popup && GetCapture() == popup) {
+            ReleaseCapture();
+        }
+        if (popup && IsWindow(popup)) {
+            DestroyWindow(popup);
+        }
+        contextPopupHover_ = -1;
+        contextPopupOperationMode_ = false;
+        contextPopupSpacious_ = false;
+        contextPopupGestureLoopMode_ = false;
+        if (wasGestureLoopPopup) {
+            if (!preserveGestureSelection) pendingRightLoopPoints_.clear();
+            FadeOutRightLoopSelectionVeil();
+        }
+    }
+
+// PR01_MOVED: RecreateTimelineTextFormat
+    void RecreateTimelineTextFormat() {
+        if (!dwriteFactory_) {
+            return;
+        }
+        SafeRelease(imageInfoTextFormat_);
+        SafeRelease(timelineTextFormat_);
+        const FLOAT dpiScale = static_cast<FLOAT>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
+        const FLOAT size = 13.0f * dpiScale;
+        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Microsoft YaHei UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                L"zh-CN",
+                &timelineTextFormat_)) && timelineTextFormat_) {
+            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Microsoft YaHei UI",
+                nullptr,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0f * dpiScale,
+                L"zh-CN",
+                &imageInfoTextFormat_)) && imageInfoTextFormat_) {
+            imageInfoTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            imageInfoTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            imageInfoTextFormat_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+
+// PR01_MOVED: UpdateTooltipText
+    void UpdateTooltipText(HWND control, std::wstring& storage, const std::wstring& text) {
+        if (storage == text) return;
+        storage = text;
+        if (!tooltipWindow_ || !control) return;
+        TOOLINFOW tool{};
+        tool.cbSize = sizeof(tool);
+        tool.uFlags = TTF_SUBCLASS;
+        tool.hwnd = control;
+        tool.uId = 1u;
+        GetClientRect(control, &tool.rect);
+        tool.lpszText = const_cast<LPWSTR>(storage.c_str());
+        SendMessageW(tooltipWindow_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+    }
+
+// PR01_MOVED: ToolbarAutoHideEasedProgress
+    float ToolbarAutoHideEasedProgress() const noexcept {
+        return std::clamp(toolbarAutoHideProgress_, 0.0f, 1.0f);
+    }
+
+// PR01_MOVED: ToolbarVisuallyRevealed
+    bool ToolbarVisuallyRevealed() const noexcept {
+        return ToolbarAutoHideEasedProgress() < 0.95f;
+    }
+
+// PR01_MOVED: ToolbarPanelRect
+    D2D1_RECT_F ToolbarPanelRect() const {
+        D2D1_RECT_F panel = ToolbarPanelBaseRect();
+        const float distance = (panel.bottom - panel.top) + UiF(static_cast<float>(kToolbarPanelMargin)) + UiF(6.0f);
+        const float offset = distance * ToolbarAutoHideEasedProgress();
+        panel.top += offset;
+        panel.bottom += offset;
+        return panel;
+    }
+
+// PR01_MOVED: ToolbarAutoHideEligible
+    bool ToolbarAutoHideEligible() const noexcept {
+        return startupControlsVisible_ && (currentImage_ || IsCompareVisualMode() ||
+            pdfRuntime_.DocumentActive() ||
+            advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
+            advancedPreviewHdrAutoPending_ || modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
+            CurrentBrowseContentIsModel() ||
+            (startupToolbarPreferencePending_ && startupHasInitialPath_));
+    }
