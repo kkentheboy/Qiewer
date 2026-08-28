@@ -1,0 +1,93 @@
+name: PR02 Runtime API Sealing
+
+on:
+  push:
+    branches:
+      - arch/runtime-api-sealing
+    paths:
+      - .github/workflows/pr02-transform.yml
+      - tools/pr02_seal_runtime_api.py
+      - tools/pr02_fixup_recipe_preview_join.py
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  transform-and-targeted-gate:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 0
+
+      - name: Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Apply PR02 runtime API sealing
+        shell: pwsh
+        run: |
+          python tools/pr02_seal_runtime_api.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/pr02_fixup_recipe_preview_join.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Full old-reference scan after interface change
+        shell: pwsh
+        run: |
+          $forbidden = @(
+            'ForegroundWorkerThreads()',
+            'UpgradeWorkerThread()',
+            'RecipePreviewThreads()'
+          )
+          foreach ($token in $forbidden) {
+            $matches = git grep -n -F -- $token -- src 2>$null
+            if ($LASTEXITCODE -eq 0 -and $matches) {
+              Write-Host "Forbidden old runtime API remains: $token"
+              $matches | Write-Host
+              exit 1
+            }
+          }
+          @'
+          import re
+          from pathlib import Path
+          text = Path('src/pdf_session_runtime.h').read_text(encoding='utf-8')
+          names = set(re.findall(r'^\s*(?!const\s).*&\s+([A-Za-z_]\w*)\(\)\s+noexcept', text, flags=re.MULTILINE))
+          allowed = {'Async', 'TextTooltipText'}
+          leaked = sorted(names - allowed)
+          assert not leaked, f'PdfSessionRuntime mutable-ref API remains: {leaked}'
+          print('PASS: no forbidden old runtime ownership API remains')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Targeted architecture ownership contract
+        shell: pwsh
+        run: python tools/test_architecture_ownership_contract.py
+
+      - name: Targeted async lifecycle contract
+        shell: pwsh
+        run: python tools/test_async_lifecycle_contract.py
+
+      - name: Commit verified PR02 product tree
+        shell: pwsh
+        run: |
+          git rm -f .github/workflows/pr02-audit.yml
+          git rm -f .github/workflows/pr02-transform.yml
+          git rm -f tools/pr02_seal_runtime_api.py
+          git rm -f tools/pr02_fixup_recipe_preview_join.py
+          git add -A
+          git diff --cached --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --cached --stat
+          git config user.name "kkentheboy"
+          git config user.email "oldfancyken@gmail.com"
+          git commit -m "PR02: seal runtime ownership APIs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin HEAD:arch/runtime-api-sealing
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "PR02_PRODUCT_SHA=$(git rev-parse HEAD)"
