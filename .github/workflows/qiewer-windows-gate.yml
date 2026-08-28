@@ -15,11 +15,31 @@ concurrency:
 
 jobs:
   windows-msvc-gate:
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Clean and verify checkout
+        shell: pwsh
+        run: |
+          git reset --hard
+          git clean -ffdx
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "QIEWER_TARGET_SHA=$env:GITHUB_SHA"
+          Write-Host "QIEWER_CHECKOUT_SHA=$actual"
+          if ($actual -ne $env:GITHUB_SHA) {
+            throw "Checkout SHA mismatch: expected $env:GITHUB_SHA, got $actual"
+          }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($dirty) {
+            Write-Host $dirty
+            throw "Repository workspace is not clean after reset/clean"
+          }
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -30,6 +50,26 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Record self-hosted baseline environment
+        shell: pwsh
+        run: |
+          Write-Host "QIEWER_RUNNER_NAME=$env:RUNNER_NAME"
+          Write-Host "QIEWER_RUNNER_OS=$env:RUNNER_OS"
+          Write-Host "QIEWER_RUNNER_ARCH=$env:RUNNER_ARCH"
+          Write-Host "QIEWER_GITHUB_SHA=$env:GITHUB_SHA"
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name
+          $ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $ramGiB = [math]::Round($ramBytes / 1GB, 1)
+          $gpus = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '; '
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "QIEWER_CPU=$cpu"
+          Write-Host "QIEWER_RAM_GIB=$ramGiB"
+          Write-Host "QIEWER_GPU=$gpus"
+          Write-Host "QIEWER_WINDOWS=$($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          cmake --version
+          cl 2>&1 | Select-Object -First 3
+          python --version
 
       - name: Cache pinned dependencies
         uses: actions/cache@v4
@@ -47,7 +87,9 @@ jobs:
 
       - name: Configure Release
         shell: pwsh
-        run: cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 
       - name: Build all targets
         shell: pwsh
