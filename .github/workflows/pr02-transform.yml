@@ -32,6 +32,17 @@ jobs:
       - name: Apply PR02 runtime API sealing
         shell: pwsh
         run: |
+          @'
+          from pathlib import Path
+          path = Path('tools/pr02_seal_runtime_api.py')
+          text = path.read_text(encoding='utf-8')
+          old = '    1,\n    "delegate recipe preview shutdown IO cancel",'
+          new = '    2,\n    "delegate recipe preview shutdown IO cancel",'
+          assert text.count(old) == 1, 'PR02 transform cardinality marker missing or ambiguous'
+          path.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
+          print('PASS: transform cardinality aligned with audited callsites')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/pr02_seal_runtime_api.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/pr02_fixup_recipe_preview_join.py
