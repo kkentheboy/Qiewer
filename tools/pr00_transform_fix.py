@@ -7,8 +7,9 @@ s = path.read_text(encoding="utf-8")
 start = s.index("def locate_function(text: str, name: str):")
 end = s.index("\ndef remove_function", start)
 new_locator = '''def locate_function(text: str, name: str):
-    # Only consider lines where the requested name appears after a return type/qualifier.
-    # Calls such as `if (Foo())` or `object.Foo()` cannot match this anchored definition form.
+    # Only consider lines where the requested name appears after a plausible C++
+    # return type/qualifier. Continuation lines from multiline expressions are
+    # explicitly rejected so ordinary Compare control flow cannot be removed.
     pattern = re.compile(
         r"(?m)^[ \\t]*[^\\n;{}]*\\b" + re.escape(name) + r"[ \\t]*\\("
     )
@@ -17,7 +18,9 @@ new_locator = '''def locate_function(text: str, name: str):
         prefix = line[:line.rfind(name)].strip()
         if not prefix or prefix.startswith(("if ", "for ", "while ", "switch ", "return ", "else ")):
             continue
-        if "." in prefix or "->" in prefix:
+        # Function definitions may contain namespaces/templates/pointer or reference
+        # declarators, but not expression operators/member access from a call site.
+        if "." in prefix or "->" in prefix or any(token in prefix for token in ("=", "!", "&&", "||", "?", "+", "/", "%")):
             continue
         name_pos = text.find(name, m.start(), m.end())
         paren = text.find("(", name_pos)
