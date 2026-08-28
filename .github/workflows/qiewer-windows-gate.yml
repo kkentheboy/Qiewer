@@ -41,10 +41,13 @@ jobs:
             throw "Repository workspace is not clean after reset/clean"
           }
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - name: Verify runner Python 3.11
+        shell: pwsh
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          python --version
+          if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
+          if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
