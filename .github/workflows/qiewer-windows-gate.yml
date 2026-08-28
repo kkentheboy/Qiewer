@@ -15,21 +15,64 @@ concurrency:
 
 jobs:
   windows-msvc-gate:
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          clean: true
+          fetch-depth: 1
+
+      - name: Clean and verify checkout
+        shell: pwsh
+        run: |
+          git reset --hard
+          git clean -ffdx
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "QIEWER_TARGET_SHA=$env:GITHUB_SHA"
+          Write-Host "QIEWER_CHECKOUT_SHA=$actual"
+          if ($actual -ne $env:GITHUB_SHA) {
+            throw "Checkout SHA mismatch: expected $env:GITHUB_SHA, got $actual"
+          }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($dirty) {
+            Write-Host $dirty
+            throw "Repository workspace is not clean after reset/clean"
+          }
+
+      - name: Verify runner Python 3.11
+        shell: pwsh
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          python --version
+          if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
+          if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Record self-hosted baseline environment
+        shell: pwsh
+        run: |
+          Write-Host "QIEWER_RUNNER_NAME=$env:RUNNER_NAME"
+          Write-Host "QIEWER_RUNNER_OS=$env:RUNNER_OS"
+          Write-Host "QIEWER_RUNNER_ARCH=$env:RUNNER_ARCH"
+          Write-Host "QIEWER_GITHUB_SHA=$env:GITHUB_SHA"
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name
+          $ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $ramGiB = [math]::Round($ramBytes / 1GB, 1)
+          $gpus = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join '; '
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "QIEWER_CPU=$cpu"
+          Write-Host "QIEWER_RAM_GIB=$ramGiB"
+          Write-Host "QIEWER_GPU=$gpus"
+          Write-Host "QIEWER_WINDOWS=$($os.Caption) $($os.Version) build $($os.BuildNumber)"
+          cmake --version
+          cl 2>&1 | Select-Object -First 3
+          python --version
 
       - name: Cache pinned dependencies
         uses: actions/cache@v4
@@ -41,13 +84,51 @@ jobs:
             external/QiewerAdvancedPreview/third_party/cgltf
           key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
 
-      - name: Bootstrap pinned dependencies
+      - name: Seed OpenCV 4.13.0 from verified persistent cache
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1
+        run: |
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $required = @(
+            (Join-Path $source 'build\include\opencv2\core.hpp'),
+            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
+            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Verified OpenCV 4.13.0 persistent cache is incomplete: $path"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          $copyExit = $LASTEXITCODE
+          if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
+          if (-not (Test-Path -LiteralPath (Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'))) {
+            throw 'Qiewer OpenCV seed verification failed'
+          }
+          Write-Host 'QIEWER_OPENCV_SEED=verified-persistent-4.13.0'
+          exit 0
+
+      - name: Bootstrap core pinned dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Bootstrap PDFium runtime
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+
+      - name: Bootstrap AdvancedPreview dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
 
       - name: Configure Release
         shell: pwsh
-        run: cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 
       - name: Build all targets
         shell: pwsh
