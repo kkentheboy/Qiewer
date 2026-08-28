@@ -118,6 +118,14 @@ jobs:
 
           module.mask_cpp = fast_mask_cpp
           module.main()
+
+          contract_path = Path('tools/test_viewer_app_physical_split_contract.py')
+          contract_text = contract_path.read_text(encoding='utf-8')
+          broken = r'[^\n{};]*'
+          fixed = r'[^\n{{}};]*'
+          if broken not in contract_text:
+              raise RuntimeError('generated PR01 contract brace pattern not found')
+          contract_path.write_text(contract_text.replace(broken, fixed, 1), encoding='utf-8')
           '@ | python -
 
       - name: Remove temporary PR01 tooling
