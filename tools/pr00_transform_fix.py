@@ -6,19 +6,23 @@ s = path.read_text(encoding="utf-8")
 
 start = s.index("def locate_function(text: str, name: str):")
 end = s.index("\ndef remove_function", start)
-new_locator = r'''def locate_function(text: str, name: str):
-    # Definitions must start a source line with a return type/qualifier followed by the
-    # requested name. This deliberately cannot match calls such as `if (Foo())`.
+new_locator = '''def locate_function(text: str, name: str):
+    # Only consider lines where the requested name appears after a return type/qualifier.
+    # Calls such as `if (Foo())` or `object.Foo()` cannot match this anchored definition form.
     pattern = re.compile(
-        r"(?m)^[ \\t]*(?:static[ \\t]+)?(?:[A-Za-z_][A-Za-z0-9_:<>]*[&*]?[ \\t]+)+"
-        + re.escape(name) + r"[ \\t]*\\("
+        r"(?m)^[ \\t]*[^\\n;{}]*\\b" + re.escape(name) + r"[ \\t]*\\("
     )
     for m in pattern.finditer(text):
+        line = m.group(0)
+        prefix = line[:line.rfind(name)].strip()
+        if not prefix or prefix.startswith(("if ", "for ", "while ", "switch ", "return ", "else ")):
+            continue
+        if "." in prefix or "->" in prefix:
+            continue
         name_pos = text.find(name, m.start(), m.end())
         paren = text.find("(", name_pos)
         pend = matching(text, paren, "(", ")")
         cursor = pend + 1
-        # trailing const/noexcept/override/final or a short return clause
         while cursor < len(text) and text[cursor].isspace(): cursor += 1
         brace = text.find("{", cursor, min(len(text), cursor + 500))
         semi = text.find(";", cursor, min(len(text), cursor + 500))
@@ -68,7 +72,7 @@ s = s.replace(
 )
 
 needle = 'for name in strip_functions:\n    main = remove_function(main, name, required=False)\n'
-insert = needle + r'''
+insert = needle + '''
 
 # Strip helpers that survive only as call sites are replaced by neutral expressions.
 for name in (
@@ -93,8 +97,6 @@ if needle not in s:
     raise SystemExit("strip function loop marker not found")
 s = s.replace(needle, insert, 1)
 
-# Remove the old broad line-deletion pass: after real function deletion it can corrupt
-# unrelated enclosing blocks. Residual state will be cleaned in a dedicated pass.
 start2 = s.index('main = remove_lines_containing(main, (\n    "ClearCompareVersionStrip();"')
 end2 = s.index('))\n\n# Help/product copy', start2) + 3
 s = s[:start2] + s[end2:]
