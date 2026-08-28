@@ -47,7 +47,7 @@ for dead in ('UploadNormalAdjacentGpuBitmaps', 'kMessagePromoteAdjacentGpu',
 assert 'std::vector<std::thread> recipePreviewThreads_' in EDIT_RUNTIME
 assert 'InterruptRecipePreviewIo();' in section('void CancelPendingFullUpgrade()', 'void ArmCurrentFullUpgrade(')
 recipe = section('void QueueRecipePreviewUpgrade(', 'void DispatchPendingFullUpgrade()')
-assert 'editWorkspaceRuntime_.RecipePreviewThreads().emplace_back' in recipe
+assert 'editWorkspaceRuntime_.StartRecipePreviewWorker(' in recipe
 assert 'auxiliaryThreads_.emplace_back' not in recipe
 assert 'std::vector<CompareUpgradeThreadEntry> upgradeThreads_' in COMPARE_RUNTIME
 assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN

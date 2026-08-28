@@ -1,7 +1,11 @@
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+IMAGE_LOAD = (ROOT / 'src' / 'image_load_runtime.h').read_text(encoding='utf-8')
+EDIT_RUNTIME = (ROOT / 'src' / 'edit_workspace_runtime.h').read_text(encoding='utf-8')
+PDF_RUNTIME = (ROOT / 'src' / 'pdf_session_runtime.h').read_text(encoding='utf-8')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
 ARCH = ROOT / 'docs' / 'QIEWER_ARCHITECTURE_STANDARD.md'
 LEDGER = ROOT / 'docs' / 'PHASE0_10_MIGRATION_LEDGER.md'
@@ -56,5 +60,33 @@ for stem in (
 ):
     for suffix in ('.h', '.cpp'):
         assert not (ROOT / 'src' / f'{stem}{suffix}').exists(), f'zombie source returned: {stem}{suffix}'
+
+# PR02: runtime owners must not leak mutable worker/container/state ownership.
+for raw in ('ForegroundWorkerThreads()', 'UpgradeWorkerThread()'):
+    assert raw not in IMAGE_LOAD, f'ImageLoadRuntime raw worker ownership leaked again: {raw}'
+assert 'RecipePreviewThreads()' not in EDIT_RUNTIME, 'EditWorkspaceRuntime raw preview thread ownership leaked again'
+for behavior in (
+    'StartForegroundWorker', 'JoinForegroundWorkers', 'StartUpgradeWorker', 'JoinUpgradeWorker',
+    'StartRecipePreviewWorker', 'ReapFinishedRecipePreviewWorkers', 'CancelRecipePreviewSynchronousIo',
+):
+    assert behavior in IMAGE_LOAD + EDIT_RUNTIME, f'sealed runtime behavior API missing: {behavior}'
+
+mutable_ref_accessor = re.compile(r'^\s*(?!const\s).*&\s+([A-Za-z_]\w*)\(\)\s+noexcept', re.MULTILINE)
+pdf_mutable_refs = set(mutable_ref_accessor.findall(PDF_RUNTIME))
+# Async is a nested behavior owner used by the shared lifecycle helper. TextTooltipText is
+# stable Win32 tooltip backing storage; neither grants mutable session/container ownership.
+assert pdf_mutable_refs <= {'Async', 'TextTooltipText'}, f'PdfSessionRuntime mutable refs leaked: {sorted(pdf_mutable_refs)}'
+for behavior in (
+    'SetPageSelectionActive', 'SetAllPagesSelected', 'SetPageSelected', 'SetSelectionAnchor',
+    'AdvanceGalleryGeneration', 'AdvancePhotoshopGeneration', 'AdvanceExportGeneration',
+    'SetZoom', 'SetFit', 'SetZoomScrubbing', 'SetGalleryScrollRow', 'SetWheelRemainder',
+    'ClearThumbnailImages', 'PruneThumbnailImages', 'TakeThumbnailBitmaps',
+    'ClearThumbnailGpuPromotionQueue', 'CancelGalleryOperation', 'CancelPhotoshopOperation',
+    'CancelExportOperation',
+):
+    assert behavior in PDF_RUNTIME, f'PdfSessionRuntime behavior API missing: {behavior}'
+
+for raw in ('ForegroundWorkerThreads()', 'UpgradeWorkerThread()', 'editWorkspaceRuntime_.RecipePreviewThreads()'):
+    assert raw not in MAIN, f'ViewerApp reclaimed runtime worker ownership: {raw}'
 
 print('PASS: Phase 0-10 architecture ownership and evidence contract')

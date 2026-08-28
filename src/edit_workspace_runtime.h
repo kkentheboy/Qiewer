@@ -12,6 +12,7 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 namespace fasticc {
 
@@ -73,7 +74,13 @@ public:
     std::uint64_t CurrentRecipePreviewGeneration() const noexcept {
         return recipePreviewGeneration_.load(std::memory_order_acquire);
     }
-    std::vector<std::thread>& RecipePreviewThreads() noexcept { return recipePreviewThreads_; }
+    template <typename Function>
+    void StartRecipePreviewWorker(Function&& function) {
+        recipePreviewThreads_.emplace_back(std::forward<Function>(function));
+    }
+    void ReapFinishedRecipePreviewWorkers();
+    void CancelRecipePreviewSynchronousIo();
+    void JoinRecipePreviewWorkers();
 
     void SetWindowAlive(bool alive);
     void SetClosing(bool closing);

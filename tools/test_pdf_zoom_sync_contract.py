@@ -38,7 +38,7 @@ assert "SafeRelease(bitmap_);\n        bitmap_ = replacementBitmap;" in DISPLAY
 for token in (
     "actualZoom_ = scaleRasterRelative(actualZoom_",
     "zoomTarget_ = scaleRasterRelative(zoomTarget_",
-    "pdfRuntime_.Zoom() = scaleRasterRelative(pdfRuntime_.Zoom()",
+    "pdfRuntime_.SetZoom(scaleRasterRelative(pdfRuntime_.Zoom()",
     "zoomAnimStartScale_ = scaleRasterRelative(zoomAnimStartScale_",
     "zoomAnimTargetScale_ = scaleRasterRelative(zoomAnimTargetScale_",
     "zoomAnchorImage_.x /= safeRatio",
@@ -68,7 +68,7 @@ assert "pdfRuntime_.ReservePagePrefetch(pageIndex, previewEdge)" in PREFETCH
 assert "const bool meets=" in PDF_RUNTIME
 assert "std::max(cached->second->width,cached->second->height)>=previewEdge" in PDF_RUNTIME
 assert "const float pageRasterRatio" in DISPLAY
-assert "pdfRuntime_.Zoom() = std::clamp(pdfRuntime_.Zoom() * pageRasterRatio, 0.01f, 64.0f);" in DISPLAY
-assert "pdfRuntime_.Zoom() = scaleRasterRelative(pdfRuntime_.Zoom(), 0.01f, 64.0f);" in DISPLAY
+assert "pdfRuntime_.SetZoom(std::clamp(pdfRuntime_.Zoom() * pageRasterRatio, 0.01f, 64.0f));" in DISPLAY
+assert "pdfRuntime_.SetZoom(scaleRasterRelative(pdfRuntime_.Zoom(), 0.01f, 64.0f));" in DISPLAY
 
 print("PASS: PDF zoom/page replacement keeps texture and transform state synchronized")

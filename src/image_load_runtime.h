@@ -114,8 +114,35 @@ public:
         std::lock_guard<std::mutex> lock(foregroundMutex_);
         return stopForegroundWorkers_;
     }
-    std::vector<std::thread>& ForegroundWorkerThreads() noexcept { return foregroundThreads_; }
-    const std::vector<std::thread>& ForegroundWorkerThreads() const noexcept { return foregroundThreads_; }
+    std::size_t ForegroundWorkerCount() const noexcept { return foregroundThreads_.size(); }
+    bool ForegroundWorkerJoinable(std::size_t index) const noexcept {
+        return index < foregroundThreads_.size() && foregroundThreads_[index].joinable();
+    }
+    std::thread::native_handle_type ForegroundWorkerNativeHandle(std::size_t index) {
+        return foregroundThreads_.at(index).native_handle();
+    }
+    bool ForegroundWorkersReady(std::size_t count) const noexcept {
+        if (foregroundThreads_.size() < count) return false;
+        for (std::size_t index = 0; index < count; ++index) {
+            if (!foregroundThreads_[index].joinable()) return false;
+        }
+        return true;
+    }
+    template <typename Function>
+    void StartForegroundWorker(std::size_t index, Function&& function) {
+        if (foregroundThreads_.size() <= index) foregroundThreads_.resize(index + 1u);
+        if (foregroundThreads_[index].joinable()) return;
+        foregroundThreads_[index] = std::thread(std::forward<Function>(function));
+    }
+    void JoinForegroundWorker(std::size_t index) {
+        if (index < foregroundThreads_.size() && foregroundThreads_[index].joinable()) {
+            foregroundThreads_[index].join();
+        }
+    }
+    void JoinForegroundWorkers() {
+        for (auto& worker : foregroundThreads_) if (worker.joinable()) worker.join();
+        foregroundThreads_.clear();
+    }
 
     std::uint64_t CurrentUpgradeEpoch() const noexcept {
         return upgradeEpoch_.load(std::memory_order_acquire);
@@ -158,8 +185,14 @@ public:
         }
         upgradeCondition_.notify_all();
     }
-    std::thread& UpgradeWorkerThread() noexcept { return upgradeThread_; }
-    const std::thread& UpgradeWorkerThread() const noexcept { return upgradeThread_; }
+    bool UpgradeWorkerJoinable() const noexcept { return upgradeThread_.joinable(); }
+    std::thread::native_handle_type UpgradeWorkerNativeHandle() { return upgradeThread_.native_handle(); }
+    template <typename Function>
+    void StartUpgradeWorker(Function&& function) {
+        if (upgradeThread_.joinable()) return;
+        upgradeThread_ = std::thread(std::forward<Function>(function));
+    }
+    void JoinUpgradeWorker() { if (upgradeThread_.joinable()) upgradeThread_.join(); }
 
     void SchedulePendingFullUpgrade(std::wstring path, std::uint64_t generation, std::uint32_t maximumEdge) {
         pendingFullUpgradePath_ = std::move(path);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <utility>
+#include <windows.h>
 
 namespace fasticc {
 
@@ -81,6 +82,32 @@ void EditWorkspaceRuntime::TruncateRecipe(std::size_t operationCount) {
     if (recipe_.operations.size() <= operationCount) return;
     recipe_.operations.resize(operationCount);
     ++recipe_.revision;
+}
+
+void EditWorkspaceRuntime::ReapFinishedRecipePreviewWorkers() {
+    auto iterator = recipePreviewThreads_.begin();
+    while (iterator != recipePreviewThreads_.end()) {
+        if (iterator->joinable() && WaitForSingleObject(iterator->native_handle(), 0) == WAIT_OBJECT_0) {
+            iterator->join();
+            iterator = recipePreviewThreads_.erase(iterator);
+        } else {
+            ++iterator;
+        }
+    }
+}
+
+void EditWorkspaceRuntime::CancelRecipePreviewSynchronousIo() {
+    for (std::thread& worker : recipePreviewThreads_) {
+        if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+    }
+    ReapFinishedRecipePreviewWorkers();
+}
+
+void EditWorkspaceRuntime::JoinRecipePreviewWorkers() {
+    for (std::thread& worker : recipePreviewThreads_) {
+        if (worker.joinable()) worker.join();
+    }
+    recipePreviewThreads_.clear();
 }
 
 void EditWorkspaceRuntime::SetWindowAlive(bool alive) {
