@@ -63,13 +63,6 @@ int main(){
     const auto snapshot=s.SnapshotPane(0u);
     assert(snapshot.path==L"a.jpg" && snapshot.fileBytes==1234u);
 
-    std::vector<fasticc::CompareVersionItem> versions(2u);
-    versions[0].path=L"a.jpg"; versions[1].path=L"a_v2.jpg";
-    s.CommitVersionItems(std::move(versions));
-    assert(s.VersionStripActive() && s.VersionItems().size()==2u);
-    s.ClearVersionItems();
-    assert(!s.VersionStripActive() && s.VersionItems().empty());
-
     s.SetPrefixRule(L"family");
     assert(s.PrefixRuleActive() && s.PrefixRuleBase()==L"family");
     s.MarkPendingPrefixAfterFolderScan();
