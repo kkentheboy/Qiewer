@@ -110,6 +110,7 @@ jobs:
             throw 'Qiewer OpenCV seed verification failed'
           }
           Write-Host 'QIEWER_OPENCV_SEED=verified-persistent-4.13.0'
+          exit 0
 
       - name: Bootstrap core pinned dependencies
         shell: pwsh
