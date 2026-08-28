@@ -4,6 +4,11 @@
 
 本文件适用于整个 Qiewer 仓库。子目录存在更具体的 `AGENTS.md` 时，同时遵守子目录规则。
 
+## ChatGPT 接管前必读
+
+- ChatGPT 接手任何 Qiewer 源码修改、编译、CI、架构迁移或 Gate 排错前，必须先阅读根目录 `CHATGPT_BUILD_LESSONS.md`，再阅读当前 TASK 与实际 workflow。
+- `CHATGPT_BUILD_LESSONS.md` 用于累计已经发生过、以后可以避免的编译/流程错误；遇到新的可复用失败模式并确认根因后，应继续补充，避免重复踩坑。
+
 ## 缩略图视觉契约
 
 - 以现有 3D 模型格式小标作为所有格式小标的唯一视觉基准。
