@@ -13,6 +13,9 @@ using UINT = std::uint32_t;
 
 namespace fasticc {
 
+// Legacy production payload for the current viewer decode/cache/display path.
+// PR03 intentionally keeps this authority intact; new consumers bridge through
+// decoded_image_surface_adapter.h instead of growing DecodedImage further.
 struct DecodedImage {
     UINT width = 0;
     UINT height = 0;
