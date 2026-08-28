@@ -34,7 +34,7 @@ for owner in (
     'fasticc::CompareSessionRuntime compareSession_;',
     'fasticc::PdfSessionRuntime pdfRuntime_;',
     'fasticc::EditWorkspaceRuntime editWorkspaceRuntime_;',
-    'fasticc::RecipeSaveRuntime recipeSaveRuntime_;',
+    'fasticc::RecipeSaveRuntime recipeSave_;',
 ):
     assert owner in MAIN, f'module owner missing: {owner}'
 
