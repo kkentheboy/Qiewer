@@ -69,13 +69,10 @@ check('PromoteBrowse2DToHdr360() { return session_.PromoteBrowse2DToHdr360(); }'
 bridge=text('integration/qiewer/qiewer_preview_bridge.cpp')
 check('currentGeneration != generation_' in bridge,'Bridge stale generation rejection missing')
 check('BuildPreviewButtonState' in bridge,'Bridge button state not capability-driven')
-# Historical reference patches are optional in source-only handoff packages.
-# When the module lives inside Qiewer, verify the current host integration instead.
-patch_path=ROOT/'QIEWER_4.5.91_REFERENCE.patch'
+# When the module lives inside Qiewer, verify the current host integration.
 mainline=ROOT.parent.parent/'src'/'main.cpp'
 integration_text=''
 if mainline.is_file(): integration_text=mainline.read_text(encoding='utf-8',errors='replace')
-elif patch_path.is_file(): integration_text=patch_path.read_text(encoding='utf-8',errors='replace')
 if integration_text:
     check('advancedPreviewButton_' in integration_text,'Qiewer integration missing advanced preview button')
 prep=text('tools/prepare_deps.ps1')

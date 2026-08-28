@@ -40,4 +40,4 @@ Route pointer/wheel/key events to Bridge only while Advanced mode is active. `Pr
 
 Before accepting the merge, test ordinary Qiewer behavior plus: model placeholder in rapid browse, model entry/exit, HDR 2D and 360, PBR entry, TGA/DDS, repeated fast switching, and immediate application close during a heavy prepare.
 
-`QIEWER_4.5.91_REFERENCE.patch` shows the 4.5.91 symbols/placement. It intentionally leaves the runtime bridge hook marked instead of pretending to be the final patch for a moving mainline.
+The module is integrated into the current Qiewer mainline. Use `QIEWER_HOOK_POINTS.md` and current symbols when rebasing; do not rely on historical line numbers.

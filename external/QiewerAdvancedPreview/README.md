@@ -12,7 +12,7 @@ It is deliberately **not** a second viewer embedded inside Qiewer: PreviewCore o
 - Model/PBR/HDR360 toolbar profiles.
 - Lazy-load contract: models are standalone single-file documents and only stage a placeholder for their own explicit open; heavy Preview2D files are deferred during fast 2D navigation.
 - Standalone `ModelPeekHarness` to keep PreviewCore testable while Qiewer mainline moves.
-- A 4.5.91 reference patch and exact hook map. The reference patch is a scaffold, not a patch to blindly cherry-pick into a later mainline.
+- A maintained hook map for rebasing the integrated module onto later Qiewer mainlines.
 
 ## Build the standalone harness
 
@@ -27,7 +27,7 @@ The package uses `/MT`, MSVC x64, D3D11, WIC and OpenEXR. The cached OpenEXR dir
 
 Read these in order:
 
-1. `docs/主干接入交接说明.md`
+1. `docs/MAINLINE_HANDOFF.md`
 2. `docs/CONFIRMED_DECISIONS.md`
 3. `docs/API_CONTRACT.md`
 4. `docs/FAST_NAVIGATION.md`

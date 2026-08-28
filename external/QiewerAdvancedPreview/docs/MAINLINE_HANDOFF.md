@@ -25,9 +25,9 @@
 9. 普通相邻预取/缩略条预取必须过滤 `ModelPlaceholder` 和 `DeferredPreview2D`，不能让原来的 raster worker 去解 FBX/EXR。
 10. 退出/快速切换/关闭程序时，由 Qiewer 先使 generation 失效并等待自己提交的 Preview worker，再销毁 preview surface / Bridge。
 
-## 4.5.91 reference patch 的定位
+## 当前主干集成状态
 
-`QIEWER_4.5.91_REFERENCE.patch` 只记录当时主干的 CMake、按钮位置、文件扫描和工具栏 Hook。它故意没有假装是未来版本的最终合并补丁。新主干到手后，应该重新核对 Hook，再改 Bridge/Host 层；不要重新从 ModelPeek 拆代码。
+AdvancedPreview 已接入当前 Qiewer 主干。后续主干更新应按 `QIEWER_HOOK_POINTS.md` 重新核对符号，并只调整 Bridge/Host 层；不要重新从 ModelPeek 拆代码，也不要依赖旧版本行号。
 
 ## 合并验收底线
 
