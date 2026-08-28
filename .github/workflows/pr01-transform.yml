@@ -119,13 +119,92 @@ jobs:
           module.mask_cpp = fast_mask_cpp
           module.main()
 
-          contract_path = Path('tools/test_viewer_app_physical_split_contract.py')
-          contract_text = contract_path.read_text(encoding='utf-8')
-          broken = r'[^\n{};]*'
-          fixed = r'[^\n{{}};]*'
-          if broken not in contract_text:
-              raise RuntimeError('generated PR01 contract brace pattern not found')
-          contract_path.write_text(contract_text.replace(broken, fixed, 1), encoding='utf-8')
+          fragments = [
+              str(path.as_posix())
+              for path in sorted(Path('src').glob('viewer_app_*.inc'))
+          ]
+          if len(fragments) < 3:
+              raise RuntimeError(f'PR01 split produced only {len(fragments)} fragments')
+
+          contract_template = r'''from pathlib import Path
+          import re
+
+          ROOT = Path(__file__).resolve().parents[1]
+          MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+          CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+          FRAGMENTS = __FRAGMENTS__
+
+          texts = {path: (ROOT / path).read_text(encoding="utf-8") for path in FRAGMENTS}
+          for path in FRAGMENTS:
+              assert path in CMAKE, f"ViewerApp fragment missing from CMake source list: {path}"
+              assert f'#include "{Path(path).name}"' in MAIN, f"ViewerApp fragment not included by main.cpp: {path}"
+          assert "HEADER_FILE_ONLY TRUE" in CMAKE, "ViewerApp fragments must remain private implementation fragments"
+
+          moved = []
+          signatures = {}
+          for path, text in texts.items():
+              lines = text.splitlines()
+              names = re.findall(r"^// PR01_MOVED: ([A-Za-z_][A-Za-z0-9_]*)$", text, re.MULTILINE)
+              assert names, f"ViewerApp fragment has no moved-symbol markers: {path}"
+              for name in names:
+                  marker = f"// PR01_MOVED: {name}"
+                  positions = [index for index, line in enumerate(lines) if line.strip() == marker]
+                  assert len(positions) == 1, f"moved marker count for {name} is {len(positions)}"
+                  index = positions[0] + 1
+                  while index < len(lines) and not lines[index].strip():
+                      index += 1
+                  assert index < len(lines), f"moved definition missing after marker: {name}"
+                  signature = lines[index].strip()
+                  assert re.search(rf"\b{re.escape(name)}\s*\(", signature), f"definition signature missing after marker: {name}"
+                  assert name not in signatures, f"duplicate moved method marker: {name}"
+                  signatures[name] = signature
+                  moved.append((name, path))
+
+          assert len(moved) >= 24, f"physical split too small: only {len(moved)} moved methods"
+          assert len({path for _, path in moved}) >= 3, "ViewerApp split must cover at least three responsibility groups"
+
+          main_lines = {line.strip() for line in MAIN.splitlines()}
+          for name, path in moved:
+              signature = signatures[name]
+              assert signature not in main_lines, f"moved ViewerApp definition still lives in main.cpp: {name}"
+              count = sum(
+                  1
+                  for text in texts.values()
+                  for line in text.splitlines()
+                  if line.strip() == signature
+              )
+              assert count == 1, f"moved ViewerApp definition signature count is {count}: {name}"
+
+          joined = "\n".join(texts.values())
+          for owner in (
+              "fasticc::ViewerPipelineRuntime viewerPipeline_;",
+              "fasticc::CompareSessionRuntime compareSession_;",
+              "fasticc::PdfSessionRuntime pdfRuntime_;",
+              "fasticc::EditWorkspaceRuntime editWorkspaceRuntime_;",
+              "fasticc::RecipeSaveRuntime recipeSave_;",
+          ):
+              assert owner in MAIN, f"runtime owner moved out of ViewerApp: {owner}"
+              assert owner not in joined, f"runtime owner duplicated into ViewerApp fragment: {owner}"
+
+          for forbidden in ("ViewerController", "ApplicationController"):
+              assert forbidden not in joined, f"forbidden replacement controller introduced: {forbidden}"
+
+          for temporary in (
+              ROOT / ".github" / "workflows" / "pr01-audit.yml",
+              ROOT / ".github" / "workflows" / "pr01-transform.yml",
+              ROOT / "tools" / "pr01_split_viewer_app.py",
+          ):
+              assert not temporary.exists(), f"temporary PR01 tooling leaked into product tree: {temporary.relative_to(ROOT)}"
+
+          print(f"PASS: ViewerApp physical split contract ({len(moved)} methods / {len(texts)} responsibility fragments)")
+          '''
+          contract_source = contract_template.replace('__FRAGMENTS__', repr(fragments))
+          contract_source = '\n'.join(
+              line[10:] if line.startswith('          ') else line
+              for line in contract_source.splitlines()
+          ) + '\n'
+          Path('tools/test_viewer_app_physical_split_contract.py').write_text(
+              contract_source, encoding='utf-8')
           '@ | python -
 
       - name: Remove temporary PR01 tooling
