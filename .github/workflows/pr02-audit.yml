@@ -1,0 +1,53 @@
+name: PR02 Runtime API Audit
+
+on:
+  push:
+    branches:
+      - arch/runtime-api-sealing
+    paths:
+      - .github/workflows/pr02-audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Locate grandfathered runtime API callsites
+        shell: pwsh
+        run: |
+          $tokens = @(
+            'ForegroundWorkerThreads',
+            'UpgradeWorkerThread',
+            'RecipePreviewThreads',
+            'PageCache(',
+            'Selection()',
+            'ZoomTarget()',
+            'ZoomAnimationStart()',
+            'PanTarget()',
+            'ReplaceRenderCancelHandle',
+            'NextRenderGeneration',
+            'NextPrefetchGeneration'
+          )
+          $files = Get-ChildItem src -Recurse -File | Where-Object { $_.Extension -in '.h', '.cpp', '.inc' }
+          foreach ($token in $tokens) {
+            Write-Host "=== PR02_SYMBOL: $token ==="
+            $matches = $files | Select-String -SimpleMatch -Pattern $token
+            if (-not $matches) {
+              Write-Host 'NO_MATCH'
+              continue
+            }
+            foreach ($match in $matches) {
+              $relative = [IO.Path]::GetRelativePath($PWD, $match.Path)
+              Write-Host ("{0}:{1}: {2}" -f $relative, $match.LineNumber, $match.Line.Trim())
+            }
+          }
