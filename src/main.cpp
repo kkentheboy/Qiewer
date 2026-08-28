@@ -6060,10 +6060,7 @@ public:
             if (entry.worker.joinable()) entry.worker.join();
         }
         compareSession_.UpgradeThreads().clear();
-        for (std::thread& worker : editWorkspaceRuntime_.RecipePreviewThreads()) {
-            if (worker.joinable()) worker.join();
-        }
-        editWorkspaceRuntime_.RecipePreviewThreads().clear();
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
         for (std::thread& worker : auxiliaryThreads_) {
             if (worker.joinable()) worker.join();
         }
@@ -7549,7 +7546,7 @@ private:
                     RefreshUiFeedbackTicker();
                 }
                 if (pdfRuntime_.PageSelectionActive()) {
-                    pdfRuntime_.GalleryPrefetchPending() = true;
+                    pdfRuntime_.SetGalleryPrefetchPending(true);
                     RefreshUiFeedbackTicker();
                 }
                 ocrOverlay_.UpdatePosition(ocrOverlay_.UsesSplitWorkspace() ? OcrWorkspacePanelRect() : OverlaySafeViewportRect());
@@ -8165,7 +8162,7 @@ private:
                 if (pdfRuntime_.DocumentActive()) {
                     const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if (pdfRuntime_.PageSelectionActive()) {
-                        pdfRuntime_.WheelRemainder() = 0;
+                        pdfRuntime_.SetWheelRemainder(0);
                         if (!PdfSelectionTopPanelContainsPoint(point.x, point.y) &&
                             !ToolbarPanelContainsPoint(point.x, point.y) && !pdfRuntime_.PhotoshopBusy()) {
                             ScrollPdfGalleryRows(wheelDelta);
@@ -8176,24 +8173,24 @@ private:
                         (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 ||
                         (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     if (ctrlDown) {
-                        pdfRuntime_.WheelRemainder() = 0;
+                        pdfRuntime_.SetWheelRemainder(0);
                         if (!ToolbarPanelContainsPoint(point.x, point.y) && currentImage_ && bitmap_) {
                             StartSmoothZoom(static_cast<short>(wheelDelta), point);
-                            pdfRuntime_.Fit() = false;
-                            pdfRuntime_.Zoom() = std::clamp(zoomTarget_, 0.01f, 64.0f);
+                            pdfRuntime_.SetFit(false);
+                            pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
                             UpdateToolbarState();
                         }
                         return 0;
                     }
                     if (!ToolbarPanelContainsPoint(point.x, point.y) && wheelDelta != 0) {
-                        pdfRuntime_.WheelRemainder() += wheelDelta;
+                        pdfRuntime_.SetWheelRemainder(pdfRuntime_.WheelRemainder() + wheelDelta);
                         while (std::abs(pdfRuntime_.WheelRemainder()) >= WHEEL_DELTA) {
                             const std::uint32_t page = PdfNavigationBasePage();
                             if (pdfRuntime_.WheelRemainder() > 0) {
-                                pdfRuntime_.WheelRemainder() -= WHEEL_DELTA;
+                                pdfRuntime_.SetWheelRemainder(pdfRuntime_.WheelRemainder() - WHEEL_DELTA);
                                 if (page > 0u) RequestPdfPage(page - 1u);
                             } else {
-                                pdfRuntime_.WheelRemainder() += WHEEL_DELTA;
+                                pdfRuntime_.SetWheelRemainder(pdfRuntime_.WheelRemainder() + WHEEL_DELTA);
                                 if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
                             }
                         }
@@ -8334,8 +8331,8 @@ private:
                     if (x >= viewport.left && x < viewport.right && y >= viewport.top && y < viewport.bottom) {
                         const bool wasFit = pdfRuntime_.Fit();
                         ToggleFitAndActual(x, y);
-                        pdfRuntime_.Fit() = !wasFit;
-                        pdfRuntime_.Zoom() = pdfRuntime_.Fit() ? 1.0f : std::clamp(actualZoom_, 0.01f, 64.0f);
+                        pdfRuntime_.SetFit(!wasFit);
+                        pdfRuntime_.SetZoom(pdfRuntime_.Fit() ? 1.0f : std::clamp(actualZoom_, 0.01f, 64.0f));
                         UpdateToolbarState();
                     }
                     return 0;
@@ -16825,8 +16822,8 @@ private:
                 if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
                     POINT center = ViewportCenterPoint();
                     StartSmoothZoom(-WHEEL_DELTA, center);
-                    pdfRuntime_.Fit() = false;
-                    pdfRuntime_.Zoom() = std::clamp(zoomTarget_, 0.01f, 64.0f);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
                     UpdateToolbarState();
                 }
                 break;
@@ -16834,8 +16831,8 @@ private:
                 if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
                     POINT center = ViewportCenterPoint();
                     StartSmoothZoom(WHEEL_DELTA, center);
-                    pdfRuntime_.Fit() = false;
-                    pdfRuntime_.Zoom() = std::clamp(zoomTarget_, 0.01f, 64.0f);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
                     UpdateToolbarState();
                 }
                 break;
@@ -16890,19 +16887,19 @@ private:
                 break;
             case kPdfSelectAll:
                 if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true);
+                    pdfRuntime_.SetAllPagesSelected(true);
                     UpdateToolbarState(); InvalidateImageViewport();
                 }
                 break;
             case kPdfSelectNone:
                 if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), false);
+                    pdfRuntime_.SetAllPagesSelected(false);
                     UpdateToolbarState(); InvalidateImageViewport();
                 }
                 break;
             case kPdfSelectInvert:
                 if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    for (std::size_t i = 0; i < pdfRuntime_.PageSelection().size(); ++i) pdfRuntime_.PageSelection()[i] = !pdfRuntime_.PageSelection()[i];
+                    pdfRuntime_.InvertPageSelection();
                     UpdateToolbarState(); InvalidateImageViewport();
                 }
                 break;
@@ -23250,8 +23247,7 @@ private:
                 SafeRelease(chromaCheckerBitmap_);
                 SafeRelease(processingLogoGradientBrush_);
                 ClearThumbnailBitmaps();
-                for (auto& entry : pdfRuntime_.ThumbnailBitmaps()) SafeRelease(entry.second);
-                pdfRuntime_.ThumbnailBitmaps().clear();
+                for (ID2D1Bitmap* thumbnailBitmap : pdfRuntime_.TakeThumbnailBitmaps()) SafeRelease(thumbnailBitmap);
                 ClearGpuFrameCache();
                 ClearCachedSolidBrushes();
                 SafeRelease(renderTarget_);
@@ -24486,8 +24482,8 @@ private:
                     if (currentImage_ && bitmap_) {
                         POINT center = ViewportCenterPoint();
                         StartSmoothZoom(WHEEL_DELTA, center);
-                        pdfRuntime_.Fit() = false;
-                        pdfRuntime_.Zoom() = std::clamp(zoomTarget_, 0.01f, 64.0f);
+                        pdfRuntime_.SetFit(false);
+                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
                         UpdateToolbarState();
                     }
                     return;
@@ -24496,8 +24492,8 @@ private:
                     if (currentImage_ && bitmap_) {
                         POINT center = ViewportCenterPoint();
                         StartSmoothZoom(-WHEEL_DELTA, center);
-                        pdfRuntime_.Fit() = false;
-                        pdfRuntime_.Zoom() = std::clamp(zoomTarget_, 0.01f, 64.0f);
+                        pdfRuntime_.SetFit(false);
+                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
                         UpdateToolbarState();
                     }
                     return;
@@ -24512,14 +24508,14 @@ private:
             if (pdfRuntime_.PageSelectionActive()) {
                 if (key == VK_ESCAPE) { CancelPdfPageSelection(); return; }
                 if (control && key == 'A') {
-                    std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true);
+                    pdfRuntime_.SetAllPagesSelected(true);
                     UpdateToolbarState(); InvalidateImageViewport(); return;
                 }
-                if (key == VK_HOME) { pdfRuntime_.GalleryScrollRow() = 0; InvalidateImageViewport(); return; }
+                if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
                 if (key == VK_END) {
                     const auto metrics = CurrentPdfGalleryMetrics();
                     const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
-                    pdfRuntime_.GalleryScrollRow()=std::max(0,rows-metrics.visibleRows); InvalidateImageViewport(); return;
+                    pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
                 }
                 return;
             }
@@ -24535,14 +24531,14 @@ private:
             if (key == VK_HOME) { RequestPdfPage(0u); return; }
             if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
             if (key == '0') {
-                pdfRuntime_.Fit()=true; pdfRuntime_.Zoom()=1.0f; SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
+                pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
             }
             if (key == VK_ADD || key == VK_OEM_PLUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.Fit()=false; pdfRuntime_.Zoom()=std::clamp(zoomTarget_,0.01f,64.0f); UpdateToolbarState(); }
+                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
                 return;
             }
             if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.Fit()=false; pdfRuntime_.Zoom()=std::clamp(zoomTarget_,0.01f,64.0f); UpdateToolbarState(); }
+                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
                 return;
             }
             if (control && key == 'F') { BeginPdfTextSearch(); return; }
@@ -25330,9 +25326,9 @@ private:
         }
         if (autoOptimizeEnabled_ && autoOptimizeFull_) RefreshAutoOptimizeBitmap();
         if (pdfRuntime_.PageSelectionActive()) {
-            pdfRuntime_.ThumbnailGpuPromotionQueue().clear();
+            pdfRuntime_.ClearThumbnailGpuPromotionQueue();
             for (const auto& entry : pdfRuntime_.ThumbnailImages()) QueuePdfThumbnailGpuPromotion(entry.first);
-            pdfRuntime_.GalleryPrefetchPending() = true;
+            pdfRuntime_.SetGalleryPrefetchPending(true);
             RefreshUiFeedbackTicker();
         }
         if (IsChromaMode() && chromaPendingPreview_) {
@@ -26481,10 +26477,11 @@ private:
     }
 
     void CancelAllDecoderSynchronousIo() {
-        for (std::thread& worker : imageLoad_.ForegroundWorkerThreads()) {
-            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+        for (std::size_t workerIndex = 0; workerIndex < imageLoad_.ForegroundWorkerCount(); ++workerIndex) {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex))
+                CancelSynchronousIo(imageLoad_.ForegroundWorkerNativeHandle(workerIndex));
         }
-        if (imageLoad_.UpgradeWorkerThread().joinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerThread().native_handle());
+        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
         CancelPrefetchSynchronousIo();
     }
 
@@ -26509,9 +26506,7 @@ private:
         for (auto& entry : compareSession_.UpgradeThreads()) {
             if (entry.worker.joinable()) CancelSynchronousIo(entry.worker.native_handle());
         }
-        for (std::thread& worker : editWorkspaceRuntime_.RecipePreviewThreads()) {
-            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
-        }
+        editWorkspaceRuntime_.CancelRecipePreviewSynchronousIo();
         for (std::thread& worker : auxiliaryThreads_) {
             if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
         }
@@ -26589,10 +26584,11 @@ private:
     }
 
     void CancelForegroundDecoderSynchronousIo() {
-        for (std::thread& worker : imageLoad_.ForegroundWorkerThreads()) {
-            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+        for (std::size_t workerIndex = 0; workerIndex < imageLoad_.ForegroundWorkerCount(); ++workerIndex) {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex))
+                CancelSynchronousIo(imageLoad_.ForegroundWorkerNativeHandle(workerIndex));
         }
-        if (imageLoad_.UpgradeWorkerThread().joinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerThread().native_handle());
+        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
     }
 
     void CancelDelayedLoadOverlay() {
@@ -27308,7 +27304,7 @@ private:
 
     void ClampPdfGalleryScrollRowToCurrentMetrics() {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().pages.empty()) {
-            pdfRuntime_.GalleryScrollRow() = 0;
+            pdfRuntime_.SetGalleryScrollRow(0);
             return;
         }
         const auto metrics = CurrentPdfGalleryMetrics();
@@ -27316,7 +27312,7 @@ private:
             static_cast<std::size_t>(std::max(1, metrics.columns)) - 1u) /
             static_cast<std::size_t>(std::max(1, metrics.columns)));
         const int maxFirstRow = std::max(0, totalRows - std::max(1, metrics.visibleRows));
-        pdfRuntime_.GalleryScrollRow() = std::clamp(pdfRuntime_.GalleryScrollRow(), 0, maxFirstRow);
+        pdfRuntime_.SetGalleryScrollRow(std::clamp(pdfRuntime_.GalleryScrollRow(), 0, maxFirstRow));
     }
 
     std::vector<PdfGalleryItemLayout> PdfGalleryLayout(bool visibleOnly = true) const {
@@ -27372,10 +27368,9 @@ private:
     }
 
     void ClearPdfThumbnailCache() {
-        for (auto& entry : pdfRuntime_.ThumbnailBitmaps()) SafeRelease(entry.second);
-        pdfRuntime_.ThumbnailBitmaps().clear();
-        pdfRuntime_.ThumbnailImages().clear();
-        pdfRuntime_.ThumbnailBatchBusy() = false;
+        for (ID2D1Bitmap* thumbnailBitmap : pdfRuntime_.TakeThumbnailBitmaps()) SafeRelease(thumbnailBitmap);
+        pdfRuntime_.ClearThumbnailImages();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
     }
 
     void PrunePdfThumbnailCache(const std::vector<std::uint32_t>& keepPages) {
@@ -27389,14 +27384,8 @@ private:
                 if (page + delta < pdfRuntime_.Document().PageCount()) keep.insert(page + delta);
             }
         }
-        for (auto it = pdfRuntime_.ThumbnailBitmaps().begin(); it != pdfRuntime_.ThumbnailBitmaps().end();) {
-            if (keep.find(it->first) == keep.end()) { SafeRelease(it->second); it = pdfRuntime_.ThumbnailBitmaps().erase(it); }
-            else ++it;
-        }
-        for (auto it = pdfRuntime_.ThumbnailImages().begin(); it != pdfRuntime_.ThumbnailImages().end();) {
-            if (keep.find(it->first) == keep.end()) it = pdfRuntime_.ThumbnailImages().erase(it);
-            else ++it;
-        }
+        for (ID2D1Bitmap* thumbnailBitmap : pdfRuntime_.TakeThumbnailBitmapsNotIn(keep)) SafeRelease(thumbnailBitmap);
+        pdfRuntime_.PruneThumbnailImages(keep);
     }
 
     ID2D1Bitmap* PdfThumbnailBitmap(std::uint32_t pageIndex) const {
@@ -27409,7 +27398,7 @@ private:
         if (pdfRuntime_.ThumbnailImages().find(pageIndex) == pdfRuntime_.ThumbnailImages().end()) return;
         if (std::find(pdfRuntime_.ThumbnailGpuPromotionQueue().begin(), pdfRuntime_.ThumbnailGpuPromotionQueue().end(), pageIndex) ==
             pdfRuntime_.ThumbnailGpuPromotionQueue().end()) {
-            pdfRuntime_.ThumbnailGpuPromotionQueue().push_back(pageIndex);
+            pdfRuntime_.QueueThumbnailGpuPromotion(pageIndex);
         }
     }
 
@@ -27417,13 +27406,13 @@ private:
         if (!renderTarget_ || budget == 0u) return;
         while (budget-- > 0u && !pdfRuntime_.ThumbnailGpuPromotionQueue().empty()) {
             const std::uint32_t pageIndex = pdfRuntime_.ThumbnailGpuPromotionQueue().front();
-            pdfRuntime_.ThumbnailGpuPromotionQueue().pop_front();
+            pdfRuntime_.PopThumbnailGpuPromotion();
             if (pdfRuntime_.ThumbnailBitmaps().find(pageIndex) != pdfRuntime_.ThumbnailBitmaps().end()) continue;
             const auto image = pdfRuntime_.ThumbnailImages().find(pageIndex);
             if (image == pdfRuntime_.ThumbnailImages().end() || !image->second) continue;
             ID2D1Bitmap* bitmap = nullptr;
             if (SUCCEEDED(CreateBitmapForImage(*image->second, &bitmap)) && bitmap) {
-                pdfRuntime_.ThumbnailBitmaps()[pageIndex] = bitmap;
+                pdfRuntime_.StoreThumbnailBitmap(pageIndex, bitmap);
             } else {
                 SafeRelease(bitmap);
             }
@@ -27446,11 +27435,11 @@ private:
             pdfSelectionTransitionClosing_ = false;
             if (closing) {
                 ResetPdfPageSelectionDrag();
-                pdfRuntime_.PageSelectionActive() = false;
-                pdfRuntime_.SelectionAnchor().reset();
-                pdfRuntime_.GalleryScrollRow() = 0;
-                pdfRuntime_.GalleryPrefetchPending() = false;
-                pdfRuntime_.ThumbnailGpuPromotionQueue().clear();
+                pdfRuntime_.SetPageSelectionActive(false);
+                pdfRuntime_.ClearSelectionAnchor();
+                pdfRuntime_.SetGalleryScrollRow(0);
+                pdfRuntime_.SetGalleryPrefetchPending(false);
+                pdfRuntime_.ClearThumbnailGpuPromotionQueue();
                 // The gallery cache is intentionally released once the array closes;
                 // document browsing itself needs only the current page proxy.
                 ClearPdfThumbnailCache();
@@ -27487,7 +27476,7 @@ private:
         }
         if (pages.empty()) return;
         if (pages.size() > 18u) pages.resize(18u);
-        pdfRuntime_.ThumbnailBatchBusy() = true;
+        pdfRuntime_.SetThumbnailBatchBusy(true);
         const std::uint64_t generation = pdfRuntime_.Generation();
         const std::uint64_t operationGeneration = pdfRuntime_.GalleryGeneration();
         const std::wstring path = pdfRuntime_.Document().path;
@@ -27516,13 +27505,13 @@ private:
                         })) result.release();
             });
         } catch (...) {
-            if (operationGeneration == pdfRuntime_.GalleryGeneration()) pdfRuntime_.ThumbnailBatchBusy() = false;
+            if (operationGeneration == pdfRuntime_.GalleryGeneration()) pdfRuntime_.SetThumbnailBatchBusy(false);
         }
     }
 
     void PreparePdfGalleryVisibleRange() {
         if (!pdfRuntime_.DocumentActive() || !pdfRuntime_.PageSelectionActive()) {
-            pdfRuntime_.GalleryPrefetchPending() = false;
+            pdfRuntime_.SetGalleryPrefetchPending(false);
             return;
         }
         const auto items = PdfGalleryLayout(true);
@@ -27548,7 +27537,7 @@ private:
         }
         PrunePdfThumbnailCache(keepPages);
         QueuePdfThumbnailBatch(need);
-        pdfRuntime_.GalleryPrefetchPending() = false;
+        pdfRuntime_.SetGalleryPrefetchPending(false);
     }
 
     void ServiceVisibleThumbnailBrowserWork() {
@@ -27796,8 +27785,8 @@ private:
         const int direction = wheelDelta > 0 ? -1 : 1;
         const int nextRow = std::clamp(pdfRuntime_.GalleryScrollRow() + direction * notches * 2, 0, maxFirstRow);
         if (nextRow != pdfRuntime_.GalleryScrollRow()) {
-            pdfRuntime_.GalleryScrollRow() = nextRow;
-            pdfRuntime_.GalleryPrefetchPending() = true;
+            pdfRuntime_.SetGalleryScrollRow(nextRow);
+            pdfRuntime_.SetGalleryPrefetchPending(true);
             RefreshUiFeedbackTicker();
             InvalidateImageViewport();
         }
@@ -27843,9 +27832,9 @@ private:
         }
         if (hits.empty()) return;
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (!control) std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), false);
-        for (const std::uint32_t page : hits) pdfRuntime_.PageSelection()[page] = true;
-        pdfRuntime_.SelectionAnchor() = hits.back();
+        if (!control) pdfRuntime_.SetAllPagesSelected(false);
+        for (const std::uint32_t page : hits) pdfRuntime_.SetPageSelected(page, true);
+        pdfRuntime_.SetSelectionAnchor(hits.back());
         UpdateToolbarState();
         InvalidateImageViewport();
     }
@@ -27856,8 +27845,8 @@ private:
         if (!page || *page >= pdfRuntime_.PageSelection().size()) {
             if ((GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
                 (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
-                std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), false);
-                pdfRuntime_.SelectionAnchor().reset();
+                pdfRuntime_.SetAllPagesSelected(false);
+                pdfRuntime_.ClearSelectionAnchor();
                 UpdateToolbarState();
                 InvalidateImageViewport();
             }
@@ -27866,21 +27855,21 @@ private:
         const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (shift && pdfRuntime_.SelectionAnchor()) {
-            if (!control) std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), false);
+            if (!control) pdfRuntime_.SetAllPagesSelected(false);
             const std::uint32_t first = std::min(*pdfRuntime_.SelectionAnchor(), *page);
             const std::uint32_t last = std::max(*pdfRuntime_.SelectionAnchor(), *page);
-            for (std::uint32_t i = first; i <= last && i < pdfRuntime_.PageSelection().size(); ++i) pdfRuntime_.PageSelection()[i] = true;
+            for (std::uint32_t i = first; i <= last && i < pdfRuntime_.PageSelection().size(); ++i) pdfRuntime_.SetPageSelected(i, true);
         } else if (control) {
-            pdfRuntime_.PageSelection()[*page] = !pdfRuntime_.PageSelection()[*page];
-            pdfRuntime_.SelectionAnchor() = *page;
+            pdfRuntime_.SetPageSelected(*page, !pdfRuntime_.PageSelection()[*page]);
+            pdfRuntime_.SetSelectionAnchor(*page);
         } else {
             const bool onlyThisPageSelected = pdfRuntime_.PageSelection()[*page] &&
                 std::count(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true) == 1;
-            std::fill(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), false);
+            pdfRuntime_.SetAllPagesSelected(false);
             // A second plain click on the sole selected page is the requested
             // select/cancel behavior; clicking another page becomes normal single select.
-            if (!onlyThisPageSelected) pdfRuntime_.PageSelection()[*page] = true;
-            pdfRuntime_.SelectionAnchor() = *page;
+            if (!onlyThisPageSelected) pdfRuntime_.SetPageSelected(*page, true);
+            pdfRuntime_.SetSelectionAnchor(*page);
         }
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -27890,22 +27879,22 @@ private:
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u || pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) return;
         ResetPdfPageSelectionDrag();
         if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) ClosePdfSearchPanel();
-        if (pdfRuntime_.GalleryCancel()) pdfRuntime_.GalleryCancel()->store(true, std::memory_order_relaxed);
-        pdfRuntime_.GalleryCancel() = std::make_shared<std::atomic<bool>>(false);
-        ++pdfRuntime_.GalleryGeneration();
-        pdfRuntime_.ThumbnailBatchBusy() = false;
-        pdfRuntime_.PageSelection().assign(pdfRuntime_.Document().PageCount(), false);
-        if (pdfRuntime_.PageIndex() < pdfRuntime_.PageSelection().size()) pdfRuntime_.PageSelection()[pdfRuntime_.PageIndex()] = true;
-        pdfRuntime_.SelectionAnchor() = pdfRuntime_.PageIndex();
+        pdfRuntime_.CancelGalleryOperation();
+        pdfRuntime_.ResetGalleryCancel();
+        pdfRuntime_.AdvanceGalleryGeneration();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
+        pdfRuntime_.ResetPageSelection(pdfRuntime_.Document().PageCount());
+        if (pdfRuntime_.PageIndex() < pdfRuntime_.PageSelection().size()) pdfRuntime_.SetPageSelected(pdfRuntime_.PageIndex(), true);
+        pdfRuntime_.SetSelectionAnchor(pdfRuntime_.PageIndex());
         const auto metrics = CurrentPdfGalleryMetrics();
-        pdfRuntime_.GalleryScrollRow() = static_cast<int>(pdfRuntime_.PageIndex()) / std::max(1, metrics.columns);
+        pdfRuntime_.SetGalleryScrollRow(static_cast<int>(pdfRuntime_.PageIndex()) / std::max(1, metrics.columns));
         ClampPdfGalleryScrollRowToCurrentMetrics();
         BeginToolbarContentTransition();
-        pdfRuntime_.PageSelectionActive() = true;
+        pdfRuntime_.SetPageSelectionActive(true);
         // Build the complete first-frame skeleton before starting motion. The current
         // page can use bitmap_ immediately; remaining thumbnails arrive into stable
         // placeholders without changing gallery geometry.
-        pdfRuntime_.GalleryPrefetchPending() = true;
+        pdfRuntime_.SetGalleryPrefetchPending(true);
         PreparePdfGalleryVisibleRange();
         PromotePdfThumbnailBitmaps(2u);
         pdfSelectionTransitionActive_ = settings_.uiAnimations;
@@ -27919,16 +27908,16 @@ private:
         if (!pdfRuntime_.PageSelectionActive()) return;
         BeginToolbarContentTransition();
         ResetPdfPageSelectionDrag();
-        if (pdfRuntime_.GalleryCancel()) pdfRuntime_.GalleryCancel()->store(true, std::memory_order_relaxed);
-        ++pdfRuntime_.GalleryGeneration();
-        pdfRuntime_.ThumbnailBatchBusy() = false;
+        pdfRuntime_.CancelGalleryOperation();
+        pdfRuntime_.AdvanceGalleryGeneration();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
         pdfSelectionTransitionActive_ = false;
         pdfSelectionTransitionClosing_ = false;
-        pdfRuntime_.PageSelectionActive() = false;
-        pdfRuntime_.SelectionAnchor().reset();
-        pdfRuntime_.GalleryScrollRow() = 0;
-        pdfRuntime_.GalleryPrefetchPending() = false;
-        pdfRuntime_.ThumbnailGpuPromotionQueue().clear();
+        pdfRuntime_.SetPageSelectionActive(false);
+        pdfRuntime_.ClearSelectionAnchor();
+        pdfRuntime_.SetGalleryScrollRow(0);
+        pdfRuntime_.SetGalleryPrefetchPending(false);
+        pdfRuntime_.ClearThumbnailGpuPromotionQueue();
         ClearPdfThumbnailCache();
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -27938,15 +27927,15 @@ private:
     void CancelPdfPageSelection() {
         if (!pdfRuntime_.PageSelectionActive()) return;
         if (pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) {
-            if (pdfRuntime_.PhotoshopCancel()) pdfRuntime_.PhotoshopCancel()->store(true, std::memory_order_relaxed);
-            if (pdfRuntime_.ExportCancel()) pdfRuntime_.ExportCancel()->store(true, std::memory_order_relaxed);
+            pdfRuntime_.CancelPhotoshopOperation();
+            pdfRuntime_.CancelExportOperation();
             loadStatusOverlayText_ = L"正在取消 PDF 渲染…";
             InvalidateImageViewport();
             return;
         }
-        if (pdfRuntime_.GalleryCancel()) pdfRuntime_.GalleryCancel()->store(true, std::memory_order_relaxed);
-        ++pdfRuntime_.GalleryGeneration();
-        pdfRuntime_.ThumbnailBatchBusy() = false;
+        pdfRuntime_.CancelGalleryOperation();
+        pdfRuntime_.AdvanceGalleryGeneration();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
         if (!settings_.uiAnimations) {
             ExitPdfPageSelectionImmediate();
             return;
@@ -28167,7 +28156,7 @@ private:
             // pdfRuntime_.Zoom() is the scale for the current decoded raster.  Keep its
             // full transform range here; clamping to the UI's nominal 0.25
             // minimum would make a high-resolution replacement jump in size.
-            pdfRuntime_.Zoom() = scaleRasterRelative(pdfRuntime_.Zoom(), 0.01f, 64.0f);
+            pdfRuntime_.SetZoom(scaleRasterRelative(pdfRuntime_.Zoom(), 0.01f, 64.0f));
             if (zoomAnimating_ || zoomEaseInOut_) {
                 zoomAnimStartScale_ = scaleRasterRelative(zoomAnimStartScale_, 0.01f, 64.0f);
                 zoomAnimTargetScale_ = scaleRasterRelative(zoomAnimTargetScale_, 0.01f, 64.0f);
@@ -28191,7 +28180,7 @@ private:
             // raster scale is converted above.
             ClampPan();
         } else if (pdfRuntime_.Fit()) {
-            fitMode_ = true; actualZoom_ = 1.0f; zoomTarget_ = 1.0f; pdfRuntime_.Zoom() = 1.0f;
+            fitMode_ = true; actualZoom_ = 1.0f; zoomTarget_ = 1.0f; pdfRuntime_.SetZoom(1.0f);
             panX_ = panY_ = 0.0f;
         } else {
             // Navigation may switch from a high-resolution current page to a
@@ -28200,7 +28189,7 @@ private:
             // size instead of visibly shrinking while its texture is replaced.
             const float pageRasterRatio = oldWidth > 0u && image->width > 0u
                 ? static_cast<float>(oldWidth) / static_cast<float>(image->width) : 1.0f;
-            pdfRuntime_.Zoom() = std::clamp(pdfRuntime_.Zoom() * pageRasterRatio, 0.01f, 64.0f);
+            pdfRuntime_.SetZoom(std::clamp(pdfRuntime_.Zoom() * pageRasterRatio, 0.01f, 64.0f));
             fitMode_ = false; actualZoom_ = pdfRuntime_.Zoom(); zoomTarget_ = actualZoom_;
             panX_ = panY_ = 0.0f;
             zoomAnchorImage_ = D2D1::Point2F();
@@ -28410,19 +28399,19 @@ private:
         if (!IsPhotoshopExecutable(photoshop) || GetFileAttributesW(photoshop.c_str()) == INVALID_FILE_ATTRIBUTES) photoshop.clear();
         const std::wstring path = pdfRuntime_.Document().path;
         const std::uint64_t generation = pdfRuntime_.Generation();
-        const std::uint64_t operationGeneration = ++pdfRuntime_.PhotoshopGeneration();
+        const std::uint64_t operationGeneration = pdfRuntime_.AdvancePhotoshopGeneration();
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::PhotoshopSend, path, operationGeneration);
         // Stop low-resolution gallery work before starting selected-page 300 DPI
         // exports. The visible cache remains on screen while export runs.
-        if (pdfRuntime_.GalleryCancel()) pdfRuntime_.GalleryCancel()->store(true, std::memory_order_relaxed);
-        ++pdfRuntime_.GalleryGeneration();
-        pdfRuntime_.ThumbnailBatchBusy() = false;
-        pdfRuntime_.PhotoshopCancel() = std::make_shared<std::atomic<bool>>(false);
+        pdfRuntime_.CancelGalleryOperation();
+        pdfRuntime_.AdvanceGalleryGeneration();
+        pdfRuntime_.SetThumbnailBatchBusy(false);
+        pdfRuntime_.ResetPhotoshopCancel();
         const auto cancel = pdfRuntime_.PhotoshopCancel();
         const auto session = pdfRuntime_.Session();
-        pdfRuntime_.PhotoshopBusy() = true;
-        pdfRuntime_.PhotoshopCompleted() = 0u; pdfRuntime_.PhotoshopTotal() = selected.size();
+        pdfRuntime_.SetPhotoshopBusy(true);
+        pdfRuntime_.SetPhotoshopCompleted(0u); pdfRuntime_.SetPhotoshopTotal(selected.size());
         loadStatusOverlayText_ = L"正在准备发送 0 / " + std::to_wstring(selected.size()) + L" 页…";
         ReapAuxiliaryThreads();
         try {
@@ -28501,7 +28490,7 @@ private:
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.PhotoshopBusy() = false; loadStatusOverlayText_.clear();
+            pdfRuntime_.SetPhotoshopBusy(false); loadStatusOverlayText_.clear();
         }
         UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -28570,15 +28559,15 @@ private:
         }
 
         const std::uint64_t generation = pdfRuntime_.Generation();
-        const std::uint64_t operationGeneration = ++pdfRuntime_.ExportGeneration();
+        const std::uint64_t operationGeneration = pdfRuntime_.AdvanceExportGeneration();
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::ExportPages, path, operationGeneration);
-        pdfRuntime_.ExportCancel() = std::make_shared<std::atomic<bool>>(false);
+        pdfRuntime_.ResetExportCancel();
         const auto cancel = pdfRuntime_.ExportCancel();
         const auto session = pdfRuntime_.Session();
-        pdfRuntime_.ExportBusy() = true;
-        pdfRuntime_.ExportCompleted() = 0u;
-        pdfRuntime_.ExportTotal() = pages.size();
+        pdfRuntime_.SetExportBusy(true);
+        pdfRuntime_.SetExportCompleted(0u);
+        pdfRuntime_.SetExportTotal(pages.size());
         loadStatusOverlayText_ = L"正在导出 PDF 图片 0 / " + std::to_wstring(pages.size()) + L" 页…";
 
         ReapAuxiliaryThreads();
@@ -28636,7 +28625,7 @@ private:
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.ExportBusy() = false; loadStatusOverlayText_.clear();
+            pdfRuntime_.SetExportBusy(false); loadStatusOverlayText_.clear();
         }
         UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -28862,12 +28851,12 @@ private:
         if (progressOnly && (result->kind == fasticc::PdfAsyncKind::PhotoshopSend || result->kind == fasticc::PdfAsyncKind::ExportPages)) {
             if (result->kind == fasticc::PdfAsyncKind::PhotoshopSend) {
                 if (result->operationGeneration != pdfRuntime_.PhotoshopGeneration()) return;
-                pdfRuntime_.PhotoshopCompleted() = result->completed; pdfRuntime_.PhotoshopTotal() = result->total;
+                pdfRuntime_.SetPhotoshopCompleted(result->completed); pdfRuntime_.SetPhotoshopTotal(result->total);
                 loadStatusOverlayText_ = L"正在准备发送 " + std::to_wstring(result->completed) + L" / " +
                     std::to_wstring(result->total) + L" 页…";
             } else if (result->kind == fasticc::PdfAsyncKind::ExportPages) {
                 if (result->operationGeneration != pdfRuntime_.ExportGeneration()) return;
-                pdfRuntime_.ExportCompleted() = result->completed; pdfRuntime_.ExportTotal() = result->total;
+                pdfRuntime_.SetExportCompleted(result->completed); pdfRuntime_.SetExportTotal(result->total);
                 loadStatusOverlayText_ = L"正在导出 PDF 图片 " + std::to_wstring(result->completed) + L" / " +
                     std::to_wstring(result->total) + L" 页…";
             }
@@ -28910,21 +28899,21 @@ private:
             }
             case fasticc::PdfAsyncKind::ThumbnailBatch:
                 if (result->operationGeneration != pdfRuntime_.GalleryGeneration()) return;
-                pdfRuntime_.ThumbnailBatchBusy() = false;
+                pdfRuntime_.SetThumbnailBatchBusy(false);
                 if (!pdfRuntime_.PageSelectionActive()) return;
                 applyDescriptors(result->pageDescriptors);
                 for (auto& entry : result->thumbnails) {
                     if (!entry.second) continue;
                     const std::uint32_t pageIndex = entry.first;
-                    pdfRuntime_.ThumbnailImages()[pageIndex] = std::move(entry.second);
+                    pdfRuntime_.StoreThumbnailImage(pageIndex, std::move(entry.second));
                     QueuePdfThumbnailGpuPromotion(pageIndex);
                 }
-                pdfRuntime_.GalleryPrefetchPending() = true;
+                pdfRuntime_.SetGalleryPrefetchPending(true);
                 RefreshUiFeedbackTicker();
                 InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::PhotoshopSend:
                 if (result->operationGeneration != pdfRuntime_.PhotoshopGeneration()) return;
-                pdfRuntime_.PhotoshopBusy() = false; loadStatusOverlayText_.clear();
+                pdfRuntime_.SetPhotoshopBusy(false); loadStatusOverlayText_.clear();
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
@@ -28934,7 +28923,7 @@ private:
                 UpdateToolbarState(); InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::ExportPages:
                 if (result->operationGeneration != pdfRuntime_.ExportGeneration()) return;
-                pdfRuntime_.ExportBusy() = false; loadStatusOverlayText_.clear();
+                pdfRuntime_.SetExportBusy(false); loadStatusOverlayText_.clear();
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
@@ -33162,9 +33151,9 @@ private:
 
     void BeginPdfZoomScrub(int x) {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive() || !currentImage_ || !bitmap_) return;
-        pdfRuntime_.ZoomScrubbing() = true;
-        pdfRuntime_.ZoomScrubStartX() = x;
-        pdfRuntime_.ZoomScrubStartScale() = CurrentScale();
+        pdfRuntime_.SetZoomScrubbing(true);
+        pdfRuntime_.SetZoomScrubStartX(x);
+        pdfRuntime_.SetZoomScrubStartScale(CurrentScale());
         SetCapture(pdfZoomRatioButton_);
         SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
     }
@@ -33179,9 +33168,9 @@ private:
 
         actualZoom_ = targetScale;
         zoomTarget_ = targetScale;
-        pdfRuntime_.Zoom() = targetScale;
+        pdfRuntime_.SetZoom(targetScale);
         fitMode_ = false;
-        pdfRuntime_.Fit() = false;
+        pdfRuntime_.SetFit(false);
         ClampPan();
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -33190,7 +33179,7 @@ private:
 
     void EndPdfZoomScrub(bool releaseCapture = true) {
         if (!pdfRuntime_.ZoomScrubbing()) return;
-        pdfRuntime_.ZoomScrubbing() = false;
+        pdfRuntime_.SetZoomScrubbing(false);
         if (releaseCapture && GetCapture() == pdfZoomRatioButton_) ReleaseCapture();
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         UpdateToolbarState();
@@ -33199,8 +33188,8 @@ private:
 
     void ResetPdfZoomToFit() {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.PageSelectionActive()) return;
-        pdfRuntime_.Fit() = true;
-        pdfRuntime_.Zoom() = 1.0f;
+        pdfRuntime_.SetFit(true);
+        pdfRuntime_.SetZoom(1.0f);
         SetFitMode();
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -38494,23 +38483,11 @@ private:
     }
 
     void ReapRecipePreviewThreads() {
-        auto iterator = editWorkspaceRuntime_.RecipePreviewThreads().begin();
-        while (iterator != editWorkspaceRuntime_.RecipePreviewThreads().end()) {
-            if (iterator->joinable() &&
-                WaitForSingleObject(iterator->native_handle(), 0) == WAIT_OBJECT_0) {
-                iterator->join();
-                iterator = editWorkspaceRuntime_.RecipePreviewThreads().erase(iterator);
-            } else {
-                ++iterator;
-            }
-        }
+        editWorkspaceRuntime_.ReapFinishedRecipePreviewWorkers();
     }
 
     void InterruptRecipePreviewIo() {
-        for (std::thread& worker : editWorkspaceRuntime_.RecipePreviewThreads()) {
-            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
-        }
-        ReapRecipePreviewThreads();
+        editWorkspaceRuntime_.CancelRecipePreviewSynchronousIo();
     }
 
     void ReapAuxiliaryThreads() {
@@ -45323,23 +45300,29 @@ void StartCustomCompression() {
     bool EnsureUpgradeWorkerStarted() {
         if (shuttingDown_.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> startLock(workerStartMutex_);
-        ReapFinishedThread(imageLoad_.UpgradeWorkerThread());
+        if (imageLoad_.UpgradeWorkerJoinable() &&
+            WaitForSingleObject(imageLoad_.UpgradeWorkerNativeHandle(), 0) == WAIT_OBJECT_0) {
+            imageLoad_.JoinUpgradeWorker();
+        }
         if (shuttingDown_.load(std::memory_order_acquire)) return false;
-        if (imageLoad_.UpgradeWorkerThread().joinable()) return true;
-        try { StartUpgradeWorker(); return imageLoad_.UpgradeWorkerThread().joinable(); }
+        if (imageLoad_.UpgradeWorkerJoinable()) return true;
+        try { StartUpgradeWorker(); return imageLoad_.UpgradeWorkerJoinable(); }
         catch (...) { return false; }
     }
 
     bool EnsureLoadWorkersStarted() {
         if (shuttingDown_.load(std::memory_order_acquire)) return false;
         std::lock_guard<std::mutex> startLock(workerStartMutex_);
-        for (std::thread& worker : imageLoad_.ForegroundWorkerThreads()) ReapFinishedThread(worker);
+        for (std::size_t workerIndex = 0; workerIndex < imageLoad_.ForegroundWorkerCount(); ++workerIndex) {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex) &&
+                WaitForSingleObject(imageLoad_.ForegroundWorkerNativeHandle(workerIndex), 0) == WAIT_OBJECT_0) {
+                imageLoad_.JoinForegroundWorker(workerIndex);
+            }
+        }
         if (shuttingDown_.load(std::memory_order_acquire)) return false;
         constexpr std::size_t kLoadWorkerCount = 2u;
         const auto allReady = [&]() {
-            return imageLoad_.ForegroundWorkerThreads().size() >= kLoadWorkerCount &&
-                std::all_of(imageLoad_.ForegroundWorkerThreads().begin(), imageLoad_.ForegroundWorkerThreads().begin() + kLoadWorkerCount,
-                    [](const std::thread& worker) { return worker.joinable(); });
+            return imageLoad_.ForegroundWorkersReady(kLoadWorkerCount);
         };
         if (allReady()) return true;
         try { StartLoadWorkers(); } catch (...) { return false; }
@@ -45632,7 +45615,7 @@ void StartCustomCompression() {
         imageLoad_.AdvanceUpgradeEpoch();
         viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);
         imageLoad_.CancelQueuedUpgrade();
-        if (imageLoad_.UpgradeWorkerThread().joinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerThread().native_handle());
+        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
         InterruptRecipePreviewIo();
     }
 
@@ -45673,7 +45656,7 @@ void StartCustomCompression() {
         imageLoad_.QueueLatestUpgrade(std::move(request));
         // Cancel an old synchronous read immediately; cooperative checks cover
         // JPEG scanlines/ICC/orientation and the epoch rejects any late result.
-        if (imageLoad_.UpgradeWorkerThread().joinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerThread().native_handle());
+        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
     }
 
     void QueueRecipePreviewUpgrade(
@@ -45690,7 +45673,7 @@ void StartCustomCompression() {
         ReapRecipePreviewThreads();
         try {
             auto pending = std::make_unique<RecipePreviewAsyncResult>();
-            editWorkspaceRuntime_.RecipePreviewThreads().emplace_back(
+            editWorkspaceRuntime_.StartRecipePreviewWorker(
                 [this, generation, loadGeneration, recipeRevision, recipe, path, profile, maximumEdge,
                  result = std::move(pending)]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
@@ -45859,7 +45842,7 @@ void StartCustomCompression() {
 
     void StartUpgradeWorker() {
         imageLoad_.PrepareUpgradeWorker();
-        imageLoad_.UpgradeWorkerThread() = std::thread([this]() {
+        imageLoad_.StartUpgradeWorker([this]() {
             fasticc::PrepareCurrentThreadCrashDiagnostics();
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -45918,12 +45901,12 @@ void StartCustomCompression() {
     void RequestUpgradeWorkerStop() {
         viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);
         imageLoad_.RequestUpgradeWorkerStop();
-        if (imageLoad_.UpgradeWorkerThread().joinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerThread().native_handle());
+        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
     }
 
     void StopUpgradeWorker() {
         RequestUpgradeWorkerStop();
-        if (imageLoad_.UpgradeWorkerThread().joinable()) imageLoad_.UpgradeWorkerThread().join();
+        imageLoad_.JoinUpgradeWorker();
     }
 
     void StartLoadWorkers() {
@@ -45932,8 +45915,8 @@ void StartCustomCompression() {
         constexpr size_t workerCount = 2;
         imageLoad_.PrepareForegroundWorkers(workerCount);
         for (size_t workerIndex = 0; workerIndex < workerCount; ++workerIndex) {
-            if (imageLoad_.ForegroundWorkerThreads()[workerIndex].joinable()) continue;
-            imageLoad_.ForegroundWorkerThreads()[workerIndex] = std::thread([this, workerIndex]() {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex)) continue;
+            imageLoad_.StartForegroundWorker(workerIndex, [this, workerIndex]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 // Shared-pool kernels spawned by current-image decode outrank speculative
                 // prefetch, while the Win32 thread itself remains at a conservative priority.
@@ -46101,17 +46084,15 @@ void StartCustomCompression() {
     void RequestLoadWorkersStop() {
         viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Foreground);
         imageLoad_.RequestForegroundWorkersStop();
-        for (std::thread& worker : imageLoad_.ForegroundWorkerThreads()) {
-            if (worker.joinable()) CancelSynchronousIo(worker.native_handle());
+        for (std::size_t workerIndex = 0; workerIndex < imageLoad_.ForegroundWorkerCount(); ++workerIndex) {
+            if (imageLoad_.ForegroundWorkerJoinable(workerIndex))
+                CancelSynchronousIo(imageLoad_.ForegroundWorkerNativeHandle(workerIndex));
         }
     }
 
     void StopLoadWorkers() {
         RequestLoadWorkersStop();
-        for (std::thread& worker : imageLoad_.ForegroundWorkerThreads()) {
-            if (worker.joinable()) worker.join();
-        }
-        imageLoad_.ForegroundWorkerThreads().clear();
+        imageLoad_.JoinForegroundWorkers();
     }
 
     void StartPrefetchWorker() {

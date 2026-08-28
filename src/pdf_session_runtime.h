@@ -188,43 +188,117 @@ public:
     }
 
     // ---- UI-oriented state kept exposed for this phase. ----
-    bool& PageSelectionActive() noexcept { return pageSelectionActive_; }
+    void SetPageSelectionActive(bool value) noexcept { pageSelectionActive_ = value; }
     bool PageSelectionActive() const noexcept { return pageSelectionActive_; }
-    bool& ThumbnailBatchBusy() noexcept { return thumbnailBatchBusy_; }
-    bool& PhotoshopBusy() noexcept { return photoshopBusy_; }
-    bool& SearchPanelActive() noexcept { return searchPanelActive_; }
+    bool ThumbnailBatchBusy() const noexcept { return thumbnailBatchBusy_; }
+    void SetThumbnailBatchBusy(bool value) noexcept { thumbnailBatchBusy_ = value; }
+    bool PhotoshopBusy() const noexcept { return photoshopBusy_; }
+    void SetPhotoshopBusy(bool value) noexcept { photoshopBusy_ = value; }
+    bool SearchPanelActive() const noexcept { return searchPanelActive_; }
+    void SetSearchPanelActive(bool value) noexcept { searchPanelActive_ = value; }
     std::wstring& TextTooltipText() noexcept { return textTooltipText_; }
     PdfAsyncRuntime& Async() noexcept { return async_; }
-    std::uint64_t& GalleryGeneration() noexcept { return galleryGeneration_; }
-    std::uint64_t& PhotoshopGeneration() noexcept { return photoshopGeneration_; }
-    std::uint64_t& ExportGeneration() noexcept { return exportGeneration_; }
-    bool& ExportBusy() noexcept { return exportBusy_; }
-    float& Zoom() noexcept { return zoom_; }
-    bool& Fit() noexcept { return fit_; }
-    bool& ZoomScrubbing() noexcept { return zoomScrubbing_; }
-    int& ZoomScrubStartX() noexcept { return zoomScrubStartX_; }
-    float& ZoomScrubStartScale() noexcept { return zoomScrubStartScale_; }
-    std::vector<bool>& PageSelection() noexcept { return pageSelection_; }
+    std::uint64_t GalleryGeneration() const noexcept { return galleryGeneration_; }
+    std::uint64_t AdvanceGalleryGeneration() noexcept { return ++galleryGeneration_; }
+    std::uint64_t PhotoshopGeneration() const noexcept { return photoshopGeneration_; }
+    std::uint64_t AdvancePhotoshopGeneration() noexcept { return ++photoshopGeneration_; }
+    std::uint64_t ExportGeneration() const noexcept { return exportGeneration_; }
+    std::uint64_t AdvanceExportGeneration() noexcept { return ++exportGeneration_; }
+    bool ExportBusy() const noexcept { return exportBusy_; }
+    void SetExportBusy(bool value) noexcept { exportBusy_ = value; }
+    float Zoom() const noexcept { return zoom_; }
+    void SetZoom(float value) noexcept { zoom_ = value; }
+    bool Fit() const noexcept { return fit_; }
+    void SetFit(bool value) noexcept { fit_ = value; }
+    bool ZoomScrubbing() const noexcept { return zoomScrubbing_; }
+    void SetZoomScrubbing(bool value) noexcept { zoomScrubbing_ = value; }
+    int ZoomScrubStartX() const noexcept { return zoomScrubStartX_; }
+    void SetZoomScrubStartX(int value) noexcept { zoomScrubStartX_ = value; }
+    float ZoomScrubStartScale() const noexcept { return zoomScrubStartScale_; }
+    void SetZoomScrubStartScale(float value) noexcept { zoomScrubStartScale_ = value; }
+    void ResetPageSelection(std::size_t count) { pageSelection_.assign(count, false); }
+    void SetAllPagesSelected(bool selected) { std::fill(pageSelection_.begin(), pageSelection_.end(), selected); }
+    void InvertPageSelection() { for (std::size_t i = 0; i < pageSelection_.size(); ++i) pageSelection_[i] = !pageSelection_[i]; }
+    void SetPageSelected(std::uint32_t pageIndex, bool selected) {
+        if (pageIndex < pageSelection_.size()) pageSelection_[pageIndex] = selected;
+    }
     const std::vector<bool>& PageSelection() const noexcept { return pageSelection_; }
-    std::optional<std::uint32_t>& SelectionAnchor() noexcept { return selectionAnchor_; }
-    int& GalleryScrollRow() noexcept { return galleryScrollRow_; }
+    const std::optional<std::uint32_t>& SelectionAnchor() const noexcept { return selectionAnchor_; }
+    void SetSelectionAnchor(std::uint32_t pageIndex) noexcept { selectionAnchor_ = pageIndex; }
+    void ClearSelectionAnchor() noexcept { selectionAnchor_.reset(); }
+    void SetGalleryScrollRow(int value) noexcept { galleryScrollRow_ = value; }
     int GalleryScrollRow() const noexcept { return galleryScrollRow_; }
-    int& WheelRemainder() noexcept { return wheelRemainder_; }
-    std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>>& ThumbnailImages() noexcept { return thumbnailImages_; }
+    int WheelRemainder() const noexcept { return wheelRemainder_; }
+    void SetWheelRemainder(int value) noexcept { wheelRemainder_ = value; }
+    void ClearThumbnailImages() { thumbnailImages_.clear(); }
+    void StoreThumbnailImage(std::uint32_t pageIndex, std::shared_ptr<DecodedImage> image) {
+        thumbnailImages_[pageIndex] = std::move(image);
+    }
+    template <typename KeepSet>
+    void PruneThumbnailImages(const KeepSet& keep) {
+        for (auto it = thumbnailImages_.begin(); it != thumbnailImages_.end();) {
+            if (keep.find(it->first) == keep.end()) it = thumbnailImages_.erase(it);
+            else ++it;
+        }
+    }
     const std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>>& ThumbnailImages() const noexcept { return thumbnailImages_; }
-    std::unordered_map<std::uint32_t,ID2D1Bitmap*>& ThumbnailBitmaps() noexcept { return thumbnailBitmaps_; }
+    std::vector<ID2D1Bitmap*> TakeThumbnailBitmaps() {
+        std::vector<ID2D1Bitmap*> bitmaps;
+        bitmaps.reserve(thumbnailBitmaps_.size());
+        for (auto& entry : thumbnailBitmaps_) if (entry.second) bitmaps.push_back(entry.second);
+        thumbnailBitmaps_.clear();
+        return bitmaps;
+    }
+    template <typename KeepSet>
+    std::vector<ID2D1Bitmap*> TakeThumbnailBitmapsNotIn(const KeepSet& keep) {
+        std::vector<ID2D1Bitmap*> bitmaps;
+        for (auto it = thumbnailBitmaps_.begin(); it != thumbnailBitmaps_.end();) {
+            if (keep.find(it->first) == keep.end()) {
+                if (it->second) bitmaps.push_back(it->second);
+                it = thumbnailBitmaps_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return bitmaps;
+    }
+    void StoreThumbnailBitmap(std::uint32_t pageIndex, ID2D1Bitmap* bitmap) { thumbnailBitmaps_[pageIndex] = bitmap; }
     const std::unordered_map<std::uint32_t,ID2D1Bitmap*>& ThumbnailBitmaps() const noexcept { return thumbnailBitmaps_; }
-    std::deque<std::uint32_t>& ThumbnailGpuPromotionQueue() noexcept { return thumbnailGpuPromotionQueue_; }
+    void ClearThumbnailGpuPromotionQueue() { thumbnailGpuPromotionQueue_.clear(); }
+    void QueueThumbnailGpuPromotion(std::uint32_t pageIndex) { thumbnailGpuPromotionQueue_.push_back(pageIndex); }
+    void PopThumbnailGpuPromotion() { if (!thumbnailGpuPromotionQueue_.empty()) thumbnailGpuPromotionQueue_.pop_front(); }
     const std::deque<std::uint32_t>& ThumbnailGpuPromotionQueue() const noexcept { return thumbnailGpuPromotionQueue_; }
-    bool& GalleryPrefetchPending() noexcept { return galleryPrefetchPending_; }
+    void SetGalleryPrefetchPending(bool value) noexcept { galleryPrefetchPending_ = value; }
     bool GalleryPrefetchPending() const noexcept { return galleryPrefetchPending_; }
-    std::shared_ptr<std::atomic<bool>>& GalleryCancel() noexcept { return galleryCancel_; }
-    std::shared_ptr<std::atomic<bool>>& PhotoshopCancel() noexcept { return photoshopCancel_; }
-    std::shared_ptr<std::atomic<bool>>& ExportCancel() noexcept { return exportCancel_; }
-    std::size_t& PhotoshopCompleted() noexcept { return photoshopCompleted_; }
-    std::size_t& PhotoshopTotal() noexcept { return photoshopTotal_; }
-    std::size_t& ExportCompleted() noexcept { return exportCompleted_; }
-    std::size_t& ExportTotal() noexcept { return exportTotal_; }
+    std::shared_ptr<std::atomic<bool>> GalleryCancel() const noexcept { return galleryCancel_; }
+    void CancelGalleryOperation() noexcept { if (galleryCancel_) galleryCancel_->store(true, std::memory_order_relaxed); }
+    std::shared_ptr<std::atomic<bool>> ResetGalleryCancel() {
+        CancelGalleryOperation();
+        galleryCancel_ = std::make_shared<std::atomic<bool>>(false);
+        return galleryCancel_;
+    }
+    std::shared_ptr<std::atomic<bool>> PhotoshopCancel() const noexcept { return photoshopCancel_; }
+    void CancelPhotoshopOperation() noexcept { if (photoshopCancel_) photoshopCancel_->store(true, std::memory_order_relaxed); }
+    std::shared_ptr<std::atomic<bool>> ResetPhotoshopCancel() {
+        CancelPhotoshopOperation();
+        photoshopCancel_ = std::make_shared<std::atomic<bool>>(false);
+        return photoshopCancel_;
+    }
+    std::shared_ptr<std::atomic<bool>> ExportCancel() const noexcept { return exportCancel_; }
+    void CancelExportOperation() noexcept { if (exportCancel_) exportCancel_->store(true, std::memory_order_relaxed); }
+    std::shared_ptr<std::atomic<bool>> ResetExportCancel() {
+        CancelExportOperation();
+        exportCancel_ = std::make_shared<std::atomic<bool>>(false);
+        return exportCancel_;
+    }
+    std::size_t PhotoshopCompleted() const noexcept { return photoshopCompleted_; }
+    void SetPhotoshopCompleted(std::size_t value) noexcept { photoshopCompleted_ = value; }
+    std::size_t PhotoshopTotal() const noexcept { return photoshopTotal_; }
+    void SetPhotoshopTotal(std::size_t value) noexcept { photoshopTotal_ = value; }
+    std::size_t ExportCompleted() const noexcept { return exportCompleted_; }
+    void SetExportCompleted(std::size_t value) noexcept { exportCompleted_ = value; }
+    std::size_t ExportTotal() const noexcept { return exportTotal_; }
+    void SetExportTotal(std::size_t value) noexcept { exportTotal_ = value; }
 
 private:
     static void CancelToken(const std::shared_ptr<std::atomic<bool>>& token) {
