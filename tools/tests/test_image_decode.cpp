@@ -89,16 +89,18 @@ int main() {
     CHECK(regionPlan.stages[2] == LargeRasterStage::FullHighQuality);
     CHECK(regionPlan.stages[3] == LargeRasterStage::ImmediateNeighbor);
 
-    CHECK(static_cast<unsigned>(PriorityClass::VisibleViewport) <
-        static_cast<unsigned>(PriorityClass::ForegroundFull));
-    CHECK(static_cast<unsigned>(PriorityClass::ForegroundFull) <
-        static_cast<unsigned>(PriorityClass::ImmediateNeighbor));
-    CHECK(static_cast<unsigned>(PriorityClass::ImmediateNeighbor) <
-        static_cast<unsigned>(PriorityClass::ShortRetention));
-    CHECK(static_cast<unsigned>(PriorityClass::ShortRetention) <
-        static_cast<unsigned>(PriorityClass::Thumbnail));
-    CHECK(static_cast<unsigned>(PriorityClass::Thumbnail) <
-        static_cast<unsigned>(PriorityClass::Background));
+    unsigned priorityOrder[] = {
+        static_cast<unsigned>(PriorityClass::VisibleViewport),
+        static_cast<unsigned>(PriorityClass::ForegroundFull),
+        static_cast<unsigned>(PriorityClass::ImmediateNeighbor),
+        static_cast<unsigned>(PriorityClass::ShortRetention),
+        static_cast<unsigned>(PriorityClass::Thumbnail),
+        static_cast<unsigned>(PriorityClass::Background)};
+    CHECK(priorityOrder[0] < priorityOrder[1]);
+    CHECK(priorityOrder[1] < priorityOrder[2]);
+    CHECK(priorityOrder[2] < priorityOrder[3]);
+    CHECK(priorityOrder[3] < priorityOrder[4]);
+    CHECK(priorityOrder[4] < priorityOrder[5]);
 
     RegionRequest regionRequest;
     regionRequest.sourceId.value = L"fixture-source";
