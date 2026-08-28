@@ -84,9 +84,17 @@ jobs:
             external/QiewerAdvancedPreview/third_party/cgltf
           key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
 
-      - name: Bootstrap pinned dependencies
+      - name: Bootstrap core pinned dependencies
         shell: pwsh
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Bootstrap PDFium runtime
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+
+      - name: Bootstrap AdvancedPreview dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
 
       - name: Configure Release
         shell: pwsh
