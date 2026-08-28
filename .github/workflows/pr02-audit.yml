@@ -22,32 +22,32 @@ jobs:
           clean: true
           fetch-depth: 1
 
-      - name: Locate grandfathered runtime API callsites
+      - name: Capture grandfathered runtime API context
         shell: pwsh
         run: |
-          $tokens = @(
-            'ForegroundWorkerThreads',
-            'UpgradeWorkerThread',
-            'RecipePreviewThreads',
-            'PageCache(',
-            'Selection()',
-            'ZoomTarget()',
-            'ZoomAnimationStart()',
-            'PanTarget()',
-            'ReplaceRenderCancelHandle',
-            'NextRenderGeneration',
-            'NextPrefetchGeneration'
-          )
-          $files = Get-ChildItem src -Recurse -File | Where-Object { $_.Extension -in '.h', '.cpp', '.inc' }
-          foreach ($token in $tokens) {
-            Write-Host "=== PR02_SYMBOL: $token ==="
-            $matches = $files | Select-String -SimpleMatch -Pattern $token
-            if (-not $matches) {
-              Write-Host 'NO_MATCH'
-              continue
-            }
-            foreach ($match in $matches) {
-              $relative = [IO.Path]::GetRelativePath($PWD, $match.Path)
-              Write-Host ("{0}:{1}: {2}" -f $relative, $match.LineNumber, $match.Line.Trim())
+          function Show-Range([string]$Path, [int]$Start, [int]$End) {
+            Write-Host ("=== PR02_CONTEXT: {0}:{1}-{2} ===" -f $Path, $Start, $End)
+            $lines = Get-Content -LiteralPath $Path
+            for ($line = $Start; $line -le $End; ++$line) {
+              if ($line -le $lines.Count) {
+                Write-Host ("{0}:{1}: {2}" -f $Path, $line, $lines[$line - 1])
+              }
             }
           }
+
+          Show-Range 'src/image_load_runtime.h' 100 175
+          Show-Range 'src/edit_workspace_runtime.h' 65 85
+          Show-Range 'src/pdf_session_runtime.h' 195 215
+          Show-Range 'src/main.cpp' 6048 6072
+          Show-Range 'src/main.cpp' 26470 26605
+          Show-Range 'src/main.cpp' 38488 38520
+          Show-Range 'src/main.cpp' 45318 45350
+          Show-Range 'src/main.cpp' 45625 45705
+          Show-Range 'src/main.cpp' 45852 45945
+          Show-Range 'src/main.cpp' 46096 46120
+          Show-Range 'src/main.cpp' 15950 15962
+          Show-Range 'src/main.cpp' 16886 16912
+          Show-Range 'src/main.cpp' 24508 24519
+          Show-Range 'src/main.cpp' 27738 27905
+          Show-Range 'src/main.cpp' 28514 28528
+          Show-Range 'src/main.cpp' 28649 28663
