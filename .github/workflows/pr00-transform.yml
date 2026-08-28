@@ -37,7 +37,12 @@ jobs:
 
       - name: Apply deterministic PR00 transform
         shell: pwsh
-        run: python tools/pr00_retire_compare_versions.py
+        run: |
+          python tools/pr00_retire_compare_versions.py
+          $transformExit = $LASTEXITCODE
+          if ($transformExit -ne 0 -and $transformExit -ne 2) { exit $transformExit }
+          python tools/pr00_transform_finalize.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run targeted static contracts
         shell: pwsh
@@ -52,6 +57,7 @@ jobs:
         run: |
           Remove-Item -LiteralPath tools/pr00_retire_compare_versions.py -Force
           Remove-Item -LiteralPath tools/pr00_transform_fix.py -Force
+          Remove-Item -LiteralPath tools/pr00_transform_finalize.py -Force
           Remove-Item -LiteralPath .github/workflows/pr00-transform.yml -Force
 
       - name: Seed OpenCV 4.13.0 from verified persistent cache
@@ -115,4 +121,4 @@ jobs:
           git commit -m 'Retire automatic Compare version grouping and strip'
           git push origin HEAD:product/retire-compare-version-strip
 
-# transform revision 3
+# transform revision 4
