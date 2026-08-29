@@ -286,12 +286,49 @@ jobs:
           }
           $exe = (Resolve-Path -LiteralPath 'build\Qiewer.exe').Path
           $required = @('.cr2', '.cr3', '.nef', '.arw', '.raf', '.rw2', '.dng')
+          $publicCorpusCommit = '4fdbdf17909594c1ea96bd879d1785ef507161d0'
+          $supplementRoot = Join-Path $corpus '_qiewer_pr05_public_cc0'
+          $supplementCatalog = @{
+            '.cr2' = @('canon_350d.cr2', 'raw-conformance/valid/bayer/canon_350d.cr2')
+            '.cr3' = @('canon_eosr_craw.cr3', 'raw-conformance/valid/proprietary/canon_eosr_craw.cr3')
+            '.nef' = @('nikon_d40.nef', 'raw-conformance/valid/bayer/nikon_d40.nef')
+            '.arw' = @('sony_nex3.arw', 'raw-conformance/valid/bayer/sony_nex3.arw')
+            '.raf' = @('fuji_xt1.raf', 'raw-conformance/valid/xtrans/fuji_xt1.raf')
+            '.rw2' = @('panasonic_gf1.rw2', 'raw-conformance/valid/proprietary/panasonic_gf1.rw2')
+            '.dng' = @('iphone12pro.dng', 'raw-conformance/valid/bayer/iphone12pro.dng')
+          }
+          $present = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
+            $required -contains $_.Extension.ToLowerInvariant()
+          })
+          $missing = @($required | Where-Object {
+            $ext = $_
+            -not ($present | Where-Object { $_.Extension.ToLowerInvariant() -eq $ext } | Select-Object -First 1)
+          })
+          if ($missing.Count -gt 0) {
+            New-Item -ItemType Directory -Force -Path $supplementRoot | Out-Null
+            foreach ($ext in $missing) {
+              $entry = $supplementCatalog[$ext]
+              $name = $entry[0]
+              $repoPath = $entry[1]
+              $destination = Join-Path $supplementRoot $name
+              $url = "https://media.githubusercontent.com/media/imazen/codec-corpus/$publicCorpusCommit/$repoPath"
+              Write-Host "QIEWER_RAW_CORPUS_SUPPLEMENT format=$ext file=$name source=imazen/codec-corpus@$publicCorpusCommit"
+              & curl.exe -L --fail --retry 3 --connect-timeout 20 --output $destination $url
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to download public CC0 RAW supplement format=$ext file=$name"
+              }
+              $downloaded = Get-Item -LiteralPath $destination
+              if ($downloaded.Length -lt 1MB) {
+                throw "Downloaded RAW supplement is unexpectedly small (possible LFS pointer) format=$ext bytes=$($downloaded.Length)"
+              }
+            }
+          }
           $files = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
             $required -contains $_.Extension.ToLowerInvariant()
           } | Sort-Object FullName)
           foreach ($ext in $required) {
             if (-not ($files | Where-Object { $_.Extension.ToLowerInvariant() -eq $ext } | Select-Object -First 1)) {
-              throw "PR05 RAW corpus is missing required format: $ext"
+              throw "PR05 RAW corpus is missing required format after CC0 supplement: $ext"
             }
           }
           Write-Host "QIEWER_RAW_CORPUS_FILES=$($files.Count)"
