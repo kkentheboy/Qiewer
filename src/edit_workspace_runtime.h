@@ -2,6 +2,7 @@
 
 #include "edit_session.h"
 #include "file_identity.h"
+#include "qiewer_document.h"
 #include "ui_async_gate.h"
 
 #include <atomic>
@@ -16,13 +17,11 @@
 
 namespace fasticc {
 
-// Owns the normal raster edit workspace's business/session state and the
-// request authority for its optional background prepared proxy. PSD/AI editor
-// internals remain separate and are not routed through this runtime.
+// Owns the normal raster edit workspace lifecycle. Persistent content lives in
+// QiewerDocument; editable action/history state has one authority,
+// DocumentSession. PSD/AI editor internals remain separate until their own PRs.
 class EditWorkspaceRuntime {
 public:
-    // Workspace lifecycle. The UI supplies platform-independent session inputs;
-    // this runtime owns the durable edit-session state transition.
     void BeginWorkspace(
         std::shared_ptr<DecodedImage> originalPreview,
         std::wstring sourcePath,
@@ -51,8 +50,11 @@ public:
     void CancelExitAfterSave() noexcept { exitAfterSave_ = false; }
     bool ConsumeExitAfterSave() noexcept;
 
-    EditSession& Session() noexcept { return session_; }
-    const EditSession& Session() const noexcept { return session_; }
+    DocumentSession& Session() noexcept { return session_; }
+    const DocumentSession& Session() const noexcept { return session_; }
+    QiewerDocument& Document() noexcept { return document_; }
+    const QiewerDocument& Document() const noexcept { return document_; }
+
     const std::shared_ptr<DecodedImage>& OriginalPreview() const noexcept { return originalPreview_; }
     const FileIdentityRecord& SourceIdentity() const noexcept { return sourceIdentity_; }
     const std::wstring& SourcePath() const noexcept { return sourcePath_; }
@@ -90,7 +92,9 @@ private:
     bool active_ = false;
     bool prepareBusy_ = false;
     std::uint64_t prepareGeneration_ = 0u;
-    EditSession session_{};
+    QiewerDocument document_{};
+    DocumentSession session_{};
+    std::uint64_t nextDocumentId_ = 1u;
     std::shared_ptr<DecodedImage> originalPreview_;
     FileIdentityRecord sourceIdentity_{};
     std::wstring sourcePath_;
