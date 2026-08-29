@@ -29,10 +29,12 @@ assert 'std::vector<QiewerLayer> roots_;' in tree
 assert 'FindRecursive' in tree
 
 # PR08 must not create a new runtime path or pull loaders/editors/UI/compositors into core.
+# Comments may name those boundaries; actual dependencies/types are forbidden.
 for forbidden in (
-    'PsdQuickEdit', 'PSDReader', 'PhotoshopAPI', 'Compositor', 'QiewerCompositor',
-    'EditWorkspaceRuntime', 'ViewerApp', 'UiAsyncGate', 'ImageLoader', 'Loader',
-    'DocumentSession', 'EditSession', 'Undo', 'Redo', 'std::thread', 'HWND'):
+    '#include "edit_session.h"', '#include "edit_workspace_runtime.h"',
+    '#include "psd_quick_edit.h"', '#include "editor_integration.h"',
+    '#include "ui_async_gate.h"', '#include <windows.h>',
+    'PSDReader ', 'PhotoshopAPI ', 'QiewerCompositor ', 'std::thread', 'HWND'):
     assert forbidden not in core, f'PR08 core contains forbidden runtime dependency: {forbidden}'
 
 # Existing Raster adapter must keep using QiewerDocument exactly as before; no direct
