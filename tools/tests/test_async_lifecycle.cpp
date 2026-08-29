@@ -276,6 +276,12 @@ DWORD WaitChild(ChildProcess& child) {
     return exitCode;
 }
 
+DWORD CurrentProcessHandleCount() {
+    DWORD count = 0u;
+    Check(GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE, "GetProcessHandleCount failed");
+    return count;
+}
+
 HANDLE ParseHandleArgument(const char* text) {
     if (text == nullptr || *text == '\0') {
         return nullptr;
@@ -337,45 +343,65 @@ int RunHostCrashWorker(int argc, char** argv) {
     return 34;
 }
 
+void RunCpuSharedSurfaceRound(std::uint64_t leaseId) {
+    auto surface = fasticc::ipc::CpuSharedSurface::Create(kProbeSurfaceBytes, true);
+    Check(surface.IsValid(), "CPU shared surface creation failed");
+    auto* payload = static_cast<SharedProbePayload*>(surface.Data());
+    *payload = SharedProbePayload{};
+
+    const auto descriptor = surface.Descriptor(
+        8u,
+        8u,
+        32u,
+        fasticc::ipc::WirePixelFormat::Bgra8Unorm);
+    Check(
+        fasticc::ipc::ValidateSurfaceDescriptor(descriptor) == fasticc::ipc::ErrorCode::None,
+        "CPU shared surface descriptor failed validation");
+    Check(
+        fasticc::ipc::ValidateLease(surface.Lease(1u, leaseId)) == fasticc::ipc::ErrorCode::None,
+        "CPU shared surface lease failed validation");
+
+    auto child = SpawnSelfWithInheritedHandle("--ipc-cpu-worker", surface.MappingHandle());
+    Check(WaitChild(child) == 0u, "CPU shared-surface worker failed");
+    Check(payload->ack == 0xa5a55a5au, "CPU shared-surface worker did not write through mapping");
+}
+
+void RunCpuCrashRound() {
+    auto surface = fasticc::ipc::CpuSharedSurface::Create(sizeof(SharedProbePayload), true);
+    Check(surface.IsValid(), "worker-crash surface creation failed");
+    *static_cast<SharedProbePayload*>(surface.Data()) = SharedProbePayload{};
+    auto child = SpawnSelfWithInheritedHandle("--ipc-cpu-worker-crash", surface.MappingHandle());
+    Check(WaitChild(child) == kWorkerCrashExitCode, "worker crash cleanup proof exit code mismatch");
+}
+
 void TestCpuCrossProcessAndCrashCleanup() {
-    DWORD handlesBefore = 0u;
-    Check(GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE, "handle count before failed");
-
-    for (int iteration = 0; iteration < 16; ++iteration) {
-        auto surface = fasticc::ipc::CpuSharedSurface::Create(kProbeSurfaceBytes, true);
-        Check(surface.IsValid(), "CPU shared surface creation failed");
-        auto* payload = static_cast<SharedProbePayload*>(surface.Data());
-        *payload = SharedProbePayload{};
-
-        const auto descriptor = surface.Descriptor(
-            8u,
-            8u,
-            32u,
-            fasticc::ipc::WirePixelFormat::Bgra8Unorm);
-        Check(
-            fasticc::ipc::ValidateSurfaceDescriptor(descriptor) == fasticc::ipc::ErrorCode::None,
-            "CPU shared surface descriptor failed validation");
-        Check(
-            fasticc::ipc::ValidateLease(surface.Lease(1u, static_cast<std::uint64_t>(iteration + 1))) ==
-                fasticc::ipc::ErrorCode::None,
-            "CPU shared surface lease failed validation");
-
-        auto child = SpawnSelfWithInheritedHandle("--ipc-cpu-worker", surface.MappingHandle());
-        Check(WaitChild(child) == 0u, "CPU shared-surface worker failed");
-        Check(payload->ack == 0xa5a55a5au, "CPU shared-surface worker did not write through mapping");
-    }
-
+    const DWORD surfaceHandlesBefore = CurrentProcessHandleCount();
     {
-        auto surface = fasticc::ipc::CpuSharedSurface::Create(sizeof(SharedProbePayload), true);
-        Check(surface.IsValid(), "worker-crash surface creation failed");
-        *static_cast<SharedProbePayload*>(surface.Data()) = SharedProbePayload{};
-        auto child = SpawnSelfWithInheritedHandle("--ipc-cpu-worker-crash", surface.MappingHandle());
-        Check(WaitChild(child) == kWorkerCrashExitCode, "worker crash cleanup proof exit code mismatch");
+        auto surface = fasticc::ipc::CpuSharedSurface::Create(kProbeSurfaceBytes, true);
+        Check(surface.IsValid(), "CPU shared surface lifecycle proof creation failed");
+    }
+    Check(
+        CurrentProcessHandleCount() == surfaceHandlesBefore,
+        "CPU shared surface create/destroy leaked host handles");
+
+    // CreateProcessW and the child-launch runtime can establish process-global Windows
+    // infrastructure on first use. Warm both normal and crash paths before taking the
+    // repeated-load baseline; all explicit mapping/process/thread handles are already RAII.
+    RunCpuSharedSurfaceRound(1u);
+    RunCpuCrashRound();
+
+    const DWORD handlesBefore = CurrentProcessHandleCount();
+    for (int iteration = 0; iteration < 16; ++iteration) {
+        RunCpuSharedSurfaceRound(static_cast<std::uint64_t>(iteration + 2));
+        Check(
+            CurrentProcessHandleCount() == handlesBefore,
+            "repeated cross-process shared-surface proof leaked host handles");
     }
 
-    DWORD handlesAfter = 0u;
-    Check(GetProcessHandleCount(GetCurrentProcess(), &handlesAfter) != FALSE, "handle count after failed");
-    Check(handlesAfter == handlesBefore, "cross-process shared-surface proof leaked host handles");
+    RunCpuCrashRound();
+    Check(
+        CurrentProcessHandleCount() == handlesBefore,
+        "worker crash cleanup proof leaked host handles");
 }
 
 void TestHostCrashCleanup() {
