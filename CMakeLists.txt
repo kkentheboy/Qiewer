@@ -37,6 +37,18 @@ set(QIEWER_LIBRAW_DEPS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/_deps/libraw-${QIEWER_L
 set(QIEWER_LIBRAW_DLL "")
 
 if(WIN32)
+    file(GLOB_RECURSE QIEWER_LIBRAW_HEADER_CANDIDATES
+        "${QIEWER_LIBRAW_DEPS_ROOT}/*/libraw/libraw.h")
+    if(QIEWER_LIBRAW_HEADER_CANDIDATES)
+        list(GET QIEWER_LIBRAW_HEADER_CANDIDATES 0 QIEWER_LIBRAW_HEADER)
+        get_filename_component(QIEWER_LIBRAW_INCLUDE_DIR "${QIEWER_LIBRAW_HEADER}" DIRECTORY)
+        get_filename_component(QIEWER_LIBRAW_INCLUDE_DIR "${QIEWER_LIBRAW_INCLUDE_DIR}" DIRECTORY)
+    else()
+        message(FATAL_ERROR
+            "Qiewer: LibRaw headers are missing. Run powershell -NoProfile "
+            "-ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1")
+    endif()
+
     file(GLOB_RECURSE QIEWER_LIBRAW_DLL_CANDIDATES
         "${QIEWER_LIBRAW_DEPS_ROOT}/*libraw.dll")
     if(QIEWER_LIBRAW_DLL_CANDIDATES)
@@ -311,7 +323,8 @@ if(WIN32)
         src/settings.cpp
         src/file_scan.cpp
         src/raw_worker.cpp
-        src/jpeg_transform.cpp
+        src/raw_core/raw_core.cpp
+        src/raw_core/raw_core_libraw_adapter.cpp        src/jpeg_transform.cpp
         src/jpeg_fast_decoder.cpp
         src/sequence_runtime.cpp
         src/animation_runtime.cpp
@@ -358,7 +371,10 @@ if(WIN32)
     )
 
     target_compile_features(Qiewer PRIVATE cxx_std_17)
-    target_include_directories(Qiewer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_include_directories(Qiewer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${QIEWER_LIBRAW_INCLUDE_DIR}")
     target_compile_definitions(Qiewer PRIVATE
         UNICODE
         _UNICODE
@@ -742,10 +758,27 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/PsdQuickEdit/tests/test_static_contract.py")
     add_test(NAME QiewerOpenCvRestoreV13Contract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_opencv_restore_v13_contract.py")
+    add_test(NAME QiewerRawCoreShadowContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_core_shadow_contract.py")
 endif()
 
-add_executable(QiewerCoreTests
-    tools/tests/test_core.cpp
+add_executable(QiewerRawCoreTests
+    tools/tests/test_raw_core.cpp
+    src/raw_core/raw_core.cpp
+)
+target_compile_features(QiewerRawCoreTests PRIVATE cxx_std_17)
+target_include_directories(QiewerRawCoreTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerRawCoreTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerRawCoreTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerRawCoreTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerRawCoreTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerRawCoreTests COMMAND QiewerRawCoreTests)
+
+add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/sequence_runtime.cpp
     src/animation_runtime.cpp
     src/apng_runtime.cpp

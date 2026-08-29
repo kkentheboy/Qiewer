@@ -1,0 +1,96 @@
+#include "raw_core/raw_core.h"
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int Fail(const char* message) {
+    std::cerr << "FAIL: " << message << '\n';
+    return 1;
+}
+
+qiewer::raw::RawFrame MakeRggb(std::uint32_t width, std::uint32_t height, std::uint16_t value) {
+    qiewer::raw::RawFrame frame;
+    frame.metadata.width = width;
+    frame.metadata.height = height;
+    frame.metadata.cfaFilters = 0x94949494U;
+    frame.metadata.whiteLevel = 4095.0f;
+    frame.metadata.blackLevel = {{64.0f, 64.0f, 64.0f, 64.0f}};
+    frame.metadata.cameraWhiteBalance = {{2.0f, 1.0f, 1.5f, 1.0f}};
+    frame.metadata.cameraToWorking = {{1.0f, 0.0f, 0.0f, 0.0f,
+                                       0.0f, 1.0f, 0.0f, 0.0f,
+                                       0.0f, 0.0f, 1.0f, 0.0f}};
+    frame.samples.assign(static_cast<std::size_t>(width) * height, value);
+    return frame;
+}
+
+}  // namespace
+
+int main() {
+    using namespace qiewer::raw;
+
+    RawFrame frame = MakeRggb(8, 8, 1024);
+    if (CfaChannelAt(frame.metadata, 0, 0) != 0 ||
+        CfaChannelAt(frame.metadata, 0, 1) != 1 ||
+        CfaChannelAt(frame.metadata, 1, 0) != 1 ||
+        CfaChannelAt(frame.metadata, 1, 1) != 2) {
+        return Fail("RGGB CFA mapping mismatch");
+    }
+
+    RawMetadata shifted = frame.metadata;
+    shifted.topMargin = 1;
+    shifted.leftMargin = 1;
+    if (CfaChannelAt(shifted, 0, 0) != 2) {
+        return Fail("CFA margin offset was ignored");
+    }
+
+    RawCoreResult first;
+    std::string error;
+    if (ProcessReference(frame, &first, &error) != RawCoreStatus::Ok) {
+        std::cerr << error << '\n';
+        return Fail("reference processing rejected valid Bayer frame");
+    }
+    RawCoreResult second;
+    if (ProcessReference(frame, &second, &error) != RawCoreStatus::Ok ||
+        first.linearWorkingRgb != second.linearWorkingRgb) {
+        return Fail("CPU reference is not deterministic");
+    }
+    if (first.linearWorkingRgb.size() != 8U * 8U * 3U || first.metrics.workingBytes == 0U) {
+        return Fail("output dimensions or working byte metrics invalid");
+    }
+
+    frame = MakeRggb(10, 10, 3000);
+    frame.samples[4U * 10U + 4U] = 4095;
+    RawCoreResult highlight;
+    if (ProcessReference(frame, &highlight, &error) != RawCoreStatus::Ok) {
+        return Fail("highlight fixture failed to process");
+    }
+    if (highlight.metrics.clippedSamples == 0 || highlight.metrics.recoveredSamples == 0) {
+        return Fail("raw-domain highlight recovery was not exercised");
+    }
+
+    std::vector<std::uint8_t> encoded;
+    EncodeLinearWorkingToSrgb8(highlight, &encoded);
+    if (encoded.size() != highlight.linearWorkingRgb.size()) {
+        return Fail("sRGB diagnostic encoding size mismatch");
+    }
+
+    frame.metadata.cfaFilters = 0;
+    RawCoreResult unsupported;
+    if (ProcessReference(frame, &unsupported, &error) != RawCoreStatus::Unsupported) {
+        return Fail("non-Bayer fixture did not fall back as unsupported");
+    }
+
+    RawFrame malformed = MakeRggb(8, 8, 512);
+    malformed.samples.pop_back();
+    if (ProcessReference(malformed, &unsupported, &error) != RawCoreStatus::InvalidInput) {
+        return Fail("malformed frame was not rejected");
+    }
+
+    std::cout << "PASS raw_core synthetic deterministic/highlight/fallback\n";
+    return 0;
+}

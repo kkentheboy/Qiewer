@@ -1,7 +1,7 @@
 #include "raw_worker.h"
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
-
+#include "raw_core/raw_core_libraw_adapter.h"
 #include <wincodec.h>
 #include <shobjidl_core.h>
 #include <shlwapi.h>
@@ -894,6 +894,10 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     if (!raw) return E_OUTOFMEMORY;
     int error = api.openWFile(raw, source.c_str());
     if (error == 0) error = api.unpack(raw);
+    rawcore::RawCoreShadowSnapshot rawCoreShadow;
+    if (error == 0 && rawcore::IsRawCoreShadowEnabled()) {
+        rawcore::RunRawCoreShadow(raw, rawCoreShadow);
+    }
     if (error == 0) {
         // Viewer-oriented rendering: full raster, sRGB 8-bit output and a quality
         // demosaic. Camera WB is used when the RAW exposes a valid multiplier.
@@ -922,6 +926,17 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     if (error == 0) {
         image = api.makeMemImage(raw, &memoryError);
         if (!image) error = memoryError != 0 ? memoryError : -1;
+    }
+    if (image && rawCoreShadow.attempted) {
+        rawcore::CompleteRawCoreShadow(
+            source,
+            rawCoreShadow,
+            image->width,
+            image->height,
+            image->colors,
+            image->bits,
+            image->data,
+            image->dataSize);
     }
     const bool written = error == 0 && image && WriteLibRawBitmap(outputPath, *image);
     if (image) api.clearMem(image);
