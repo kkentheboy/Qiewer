@@ -126,6 +126,36 @@ bool LocalizedPerfName(DWORD index, std::wstring& name) {
     return !name.empty();
 }
 
+bool LocalizeEnglishWildcard(const std::wstring& englishWildcard, std::wstring& localizedWildcard) {
+    PDH_HQUERY translationQuery = nullptr;
+    if (PdhOpenQueryW(nullptr, 0u, &translationQuery) != ERROR_SUCCESS || !translationQuery) return false;
+
+    PDH_HCOUNTER wildcardCounter = nullptr;
+    PDH_STATUS status = PdhAddEnglishCounterW(
+        translationQuery, englishWildcard.c_str(), 0u, &wildcardCounter);
+    if (status != ERROR_SUCCESS || !wildcardCounter) {
+        PdhCloseQuery(translationQuery);
+        return false;
+    }
+
+    DWORD bytes = 0u;
+    status = PdhGetCounterInfoW(wildcardCounter, FALSE, &bytes, nullptr);
+    if (status != PDH_MORE_DATA || bytes < sizeof(PDH_COUNTER_INFO_W)) {
+        PdhCloseQuery(translationQuery);
+        return false;
+    }
+    std::vector<std::byte> buffer(bytes);
+    auto* info = reinterpret_cast<PDH_COUNTER_INFO_W*>(buffer.data());
+    status = PdhGetCounterInfoW(wildcardCounter, FALSE, &bytes, info);
+    if (status != ERROR_SUCCESS || !info->szFullPath || !*info->szFullPath) {
+        PdhCloseQuery(translationQuery);
+        return false;
+    }
+    localizedWildcard.assign(info->szFullPath);
+    PdhCloseQuery(translationQuery);
+    return true;
+}
+
 class DedicatedGpuCounter final {
 public:
     DedicatedGpuCounter() = default;
@@ -136,21 +166,22 @@ public:
     DedicatedGpuCounter& operator=(const DedicatedGpuCounter&) = delete;
 
     bool Initialize(DWORD pid, std::wstring& error) {
+        std::wstring wildcard;
         DWORD objectIndex = 0u;
         DWORD counterIndex = 0u;
-        if (!EnglishPerfIndex(L"GPU Process Memory", objectIndex) ||
-            !EnglishPerfIndex(L"Dedicated Usage", counterIndex)) {
-            error = L"GPU Process Memory performance-counter indices are unavailable.";
-            return false;
-        }
         std::wstring objectName;
         std::wstring counterName;
-        if (!LocalizedPerfName(objectIndex, objectName) || !LocalizedPerfName(counterIndex, counterName)) {
-            error = L"GPU Process Memory localized counter names are unavailable.";
+        if (EnglishPerfIndex(L"GPU Process Memory", objectIndex) &&
+            EnglishPerfIndex(L"Dedicated Usage", counterIndex) &&
+            LocalizedPerfName(objectIndex, objectName) &&
+            LocalizedPerfName(counterIndex, counterName)) {
+            wildcard = L"\\" + objectName + L"(*)\\" + counterName;
+        } else if (!LocalizeEnglishWildcard(
+                       L"\\GPU Process Memory(*)\\Dedicated Usage", wildcard)) {
+            error = L"GPU Process Memory counter path could not be localized from its English contract.";
             return false;
         }
 
-        const std::wstring wildcard = L"\\" + objectName + L"(*)\\" + counterName;
         DWORD chars = 0u;
         PDH_STATUS status = PdhExpandWildCardPathW(
             nullptr, wildcard.c_str(), nullptr, &chars, PDH_REFRESHCOUNTERS);
