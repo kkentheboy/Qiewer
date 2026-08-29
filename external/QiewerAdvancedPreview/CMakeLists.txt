@@ -87,8 +87,6 @@ target_link_libraries(QiewerModelWorker PRIVATE QiewerPreviewCore)
 target_compile_definitions(QiewerModelWorker PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
-# The host resolves the worker beside Qiewer.exe. Keep that deployment contract
-# true for the normal root build instead of making the client search build trees.
 set_target_properties(QiewerModelWorker PROPERTIES
     OUTPUT_NAME "QiewerModelWorker"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -106,9 +104,7 @@ endif()
 
 if(QIEWER_PREVIEW_BUILD_HARNESS)
     add_executable(ModelPeekHarness WIN32 demo/main.cpp)
-    target_link_libraries(ModelPeekHarness PRIVATE
-        QiewerPreviewBridge comdlg32 shell32 user32 gdi32
-    )
+    target_link_libraries(ModelPeekHarness PRIVATE QiewerPreviewBridge comdlg32 shell32 user32 gdi32)
     target_compile_definitions(ModelPeekHarness PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
     )
@@ -132,8 +128,6 @@ if(MSVC)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
 
-# PR12 acceptance: exercise the actual subprocess, actual format loaders and the
-# actual DXGI shared-surface transfer. This is intentionally not a mock transport.
 add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
 target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
 target_link_libraries(QiewerModelWorkerTests PRIVATE d3d11 dxgi)
@@ -141,8 +135,7 @@ target_compile_definitions(QiewerModelWorkerTests PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 add_dependencies(QiewerModelWorkerTests QiewerModelWorker)
-set_target_properties(QiewerModelWorkerTests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set_target_properties(QiewerModelWorkerTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(MSVC)
     set_property(TARGET QiewerModelWorkerTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerModelWorkerTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
@@ -150,16 +143,13 @@ endif()
 add_test(NAME QiewerModelWorkerTests COMMAND QiewerModelWorkerTests)
 set_tests_properties(QiewerModelWorkerTests PROPERTIES TIMEOUT 120)
 
-# Host crash must close the kill-on-close job and reap the isolated worker even
-# when normal ModelWorkerClient destruction never runs.
 add_executable(QiewerModelWorkerHostCrashTests tests/model_worker_host_crash_tests.cpp)
 target_include_directories(QiewerModelWorkerHostCrashTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
 target_compile_definitions(QiewerModelWorkerHostCrashTests PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 add_dependencies(QiewerModelWorkerHostCrashTests QiewerModelWorker)
-set_target_properties(QiewerModelWorkerHostCrashTests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set_target_properties(QiewerModelWorkerHostCrashTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(MSVC)
     set_property(TARGET QiewerModelWorkerHostCrashTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerModelWorkerHostCrashTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
@@ -172,13 +162,12 @@ set_tests_properties(QiewerModelWorkerHostCrashTests PROPERTIES TIMEOUT 60)
 # gate, not a shortened smoke test.
 add_executable(QiewerModelWorkerSoakTests tests/model_worker_soak_tests.cpp)
 target_include_directories(QiewerModelWorkerSoakTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
-target_link_libraries(QiewerModelWorkerSoakTests PRIVATE d3d11 dxgi pdh psapi)
+target_link_libraries(QiewerModelWorkerSoakTests PRIVATE d3d11 dxgi pdh psapi advapi32)
 target_compile_definitions(QiewerModelWorkerSoakTests PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 add_dependencies(QiewerModelWorkerSoakTests QiewerModelWorker)
-set_target_properties(QiewerModelWorkerSoakTests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set_target_properties(QiewerModelWorkerSoakTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 if(MSVC)
     set_property(TARGET QiewerModelWorkerSoakTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerModelWorkerSoakTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
