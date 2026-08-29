@@ -22,6 +22,46 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 90
     steps:
+      - name: Recover prior PR05 RAW corpus evidence
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 7
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const root = path.join(process.cwd(), 'build', 'raw-corpus-gate');
+            const summaryPath = path.join(root, 'summary.json');
+            const csvPath = path.join(root, 'raw_corpus_gate.csv');
+            if (!fs.existsSync(summaryPath) && !fs.existsSync(csvPath)) {
+              core.info('No prior PR05 RAW corpus evidence remains in the self-hosted workspace.');
+              return;
+            }
+            const start = '<!-- QIEWER_RAW_CORPUS_RECOVERED_START -->';
+            const end = '<!-- QIEWER_RAW_CORPUS_RECOVERED_END -->';
+            let summary = 'summary.json unavailable';
+            let csv = 'raw_corpus_gate.csv unavailable';
+            if (fs.existsSync(summaryPath)) summary = fs.readFileSync(summaryPath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (fs.existsSync(csvPath)) csv = fs.readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (csv.length > 30000) csv = `${csv.slice(0, 30000)}\n... CSV truncated ...`;
+            const block = `${start}\n### Recovered PR05 RAW corpus evidence\nPrevious workspace before checkout\n\n` +
+              `\`\`\`json\n${summary}\n\`\`\`\n\n\`\`\`csv\n${csv}\n\`\`\`\n${end}`;
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            const oldBody = pr.data.body || '';
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
+            const cleaned = oldBody.replace(marker, '').trimEnd();
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              body: `${cleaned}\n\n${block}`,
+            });
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -235,14 +275,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD 'build\raw-corpus-gate'
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $transcriptPath = Join-Path $outDir 'raw_corpus_gate.log'
+          Start-Transcript -LiteralPath $transcriptPath -Force | Out-Null
           $corpus = 'C:\Users\Ken\Desktop\新建文件夹 (4) - 副本'
           if (-not (Test-Path -LiteralPath $corpus -PathType Container)) {
             throw "PR05 RAW corpus directory is missing: $corpus"
           }
           $exe = (Resolve-Path -LiteralPath 'build\Qiewer.exe').Path
-          $outDir = Join-Path $PWD 'build\raw-corpus-gate'
-          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $required = @('.cr2', '.cr3', '.nef', '.arw', '.raf', '.rw2', '.dng')
           $files = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
             $required -contains $_.Extension.ToLowerInvariant()
@@ -415,10 +457,13 @@ jobs:
           if ($supported -eq 0) { throw 'PR05 corpus produced no supported Bayer quality comparison rows' }
           if ($highlightEvidence -eq 0) { throw 'PR05 corpus contains no real RAW highlight-recovery evidence' }
           Write-Host "QIEWER_RAW_CORPUS_GATE=PASS files=$($files.Count) supported=$supported unsupported_fallback=$unsupported highlight_evidence=$highlightEvidence"
+          Stop-Transcript | Out-Null
 
       - name: Publish PR05 RAW corpus checkpoint
-        if: github.event_name == 'pull_request' && steps.raw_corpus.outcome == 'success'
+        if: always() && github.event_name == 'pull_request' && steps.raw_corpus.outcome != 'skipped'
         uses: actions/github-script@v7
+        env:
+          QIEWER_RAW_CORPUS_OUTCOME: ${{ steps.raw_corpus.outcome }}
         with:
           script: |
             const fs = require('fs');
@@ -426,22 +471,26 @@ jobs:
             const end = '<!-- QIEWER_RAW_CORPUS_END -->';
             const summaryPath = 'build/raw-corpus-gate/summary.json';
             const csvPath = 'build/raw-corpus-gate/raw_corpus_gate.csv';
-            if (!fs.existsSync(summaryPath) || !fs.existsSync(csvPath)) {
-              core.setFailed('PR05 RAW corpus report files are missing after a successful gate');
-              return;
+            const logPath = 'build/raw-corpus-gate/raw_corpus_gate.log';
+            const outcome = process.env.QIEWER_RAW_CORPUS_OUTCOME || 'unknown';
+            let summary = null;
+            let csv = '';
+            let log = '';
+            if (fs.existsSync(summaryPath)) {
+              summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8').replace(/^\uFEFF/, ''));
             }
-            const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8').replace(/^\uFEFF/, ''));
-            let csv = fs.readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '').trim();
-            if (csv.length > 30000) csv = `${csv.slice(0, 30000)}\n... CSV truncated in checkpoint ...`;
-            const formats = Array.isArray(summary.formats) ? summary.formats.join(', ') : String(summary.formats || '');
-            const block = `${start}\n### PR05 RAW corpus checkpoint\n` +
-              `Run ${context.runId} / ${context.sha}\n\n` +
-              `- files: ${summary.files}\n` +
-              `- supported: ${summary.supported}\n` +
-              `- unsupported fallback: ${summary.unsupported_fallback}\n` +
-              `- real highlight evidence: ${summary.highlight_evidence}\n` +
-              `- formats: ${formats}\n\n` +
-              `\`\`\`csv\n${csv}\n\`\`\`\n${end}`;
+            if (fs.existsSync(csvPath)) csv = fs.readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (fs.existsSync(logPath)) log = fs.readFileSync(logPath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (csv.length > 24000) csv = `${csv.slice(0, 24000)}\n... CSV truncated in checkpoint ...`;
+            if (log.length > 12000) log = `... transcript tail ...\n${log.slice(-12000)}`;
+            const formats = summary && Array.isArray(summary.formats) ? summary.formats.join(', ') : '';
+            const summaryLines = summary ?
+              `- files: ${summary.files}\n- supported: ${summary.supported}\n- unsupported fallback: ${summary.unsupported_fallback}\n- real highlight evidence: ${summary.highlight_evidence}\n- formats: ${formats}\n` :
+              '- summary.json: unavailable (gate failed before final summary)\n';
+            const csvBlock = csv ? `\n\`\`\`csv\n${csv}\n\`\`\`\n` : '\n- CSV: unavailable\n';
+            const logBlock = log ? `\n\`\`\`text\n${log}\n\`\`\`\n` : '\n- transcript: unavailable\n';
+            const block = `${start}\n### PR05 RAW corpus checkpoint\nRun ${context.runId} / ${context.sha}\n\n` +
+              `- gate outcome: ${outcome}\n${summaryLines}${csvBlock}${logBlock}${end}`;
             const pr = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
