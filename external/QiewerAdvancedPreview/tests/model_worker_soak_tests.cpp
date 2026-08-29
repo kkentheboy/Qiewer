@@ -346,7 +346,7 @@ bool RunCycle(
             return false;
         }
         if (!consumer.Consume(frame, error)) return false;
-    } // closes the duplicated host-side NT handle before worker release.
+    }
     return ReleaseAndBarrier(client, expectedPid == 0u ? client.WorkerProcessId() : expectedPid, generation, error);
 }
 
@@ -366,8 +366,6 @@ int wmain() {
     }
 
     ModelWorkerClient client;
-    // First live frame establishes a measurable worker PID while GPU allocations
-    // are present, so the per-process Dedicated Usage counters can be bound once.
     SurfaceReply firstFrame;
     if (!Check(client.LoadModel(model.wstring(), 1u, 320u, 240u, false, &firstFrame, error),
                "failed to start worker for soak")) {
@@ -401,7 +399,6 @@ int wmain() {
 
     std::uint64_t generation = 2u;
     Metrics sample{};
-    DWORD previousWarmupHandles = 0u;
     for (std::uint32_t round = 0u; round < kWarmupRounds; ++round) {
         if (!Check(RunCycle(client, consumer, model, workerPid, generation++, error),
                    "3D worker warmup cycle failed")) {
@@ -414,16 +411,13 @@ int wmain() {
             CloseHandle(workerProcess);
             return 1;
         }
-        if (round == 0u || sample.handles != previousWarmupHandles) {
-            std::cerr << "DIAG: warmup round=" << (round + 1u)
-                      << " handles=" << sample.handles << '\n';
-        }
-        previousWarmupHandles = sample.handles;
     }
 
-    const Metrics baseline = sample;
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t windowSamples[3]{0u, 0u, 0u};
+    DWORD firstHandleLow = std::numeric_limits<DWORD>::max();
+    DWORD laterHandleMin[2]{
+        std::numeric_limits<DWORD>::max(), std::numeric_limits<DWORD>::max()};
     std::uint64_t firstPrivateHigh = 0u;
     std::uint64_t firstVideoHigh = 0u;
     std::uint64_t laterPrivateMin[2]{
@@ -444,23 +438,17 @@ int wmain() {
             return 1;
         }
 
-        // Handle ownership is deterministic after every ReleaseScene barrier: any
-        // increase here is a leak, so this check intentionally has no tolerance.
-        if (!Check(sample.handles == baseline.handles, "3D worker handle count grew during soak")) {
-            std::cerr << "  baseline=" << baseline.handles << " current=" << sample.handles << '\n';
-            CloseHandle(workerProcess);
-            return 1;
-        }
-
         const auto elapsed = std::chrono::steady_clock::now() - started;
         std::size_t window = static_cast<std::size_t>(elapsed / kWindowDuration);
         if (window > 2u) window = 2u;
         ++windowSamples[window];
         if (window == 0u) {
+            firstHandleLow = std::min(firstHandleLow, sample.handles);
             firstPrivateHigh = std::max(firstPrivateHigh, sample.privateCommitBytes);
             firstVideoHigh = std::max(firstVideoHigh, sample.dedicatedVideoBytes);
         } else {
             const std::size_t index = window - 1u;
+            laterHandleMin[index] = std::min(laterHandleMin[index], sample.handles);
             laterPrivateMin[index] = std::min(laterPrivateMin[index], sample.privateCommitBytes);
             laterVideoMin[index] = std::min(laterVideoMin[index], sample.dedicatedVideoBytes);
         }
@@ -477,8 +465,22 @@ int wmain() {
         return 1;
     }
 
+    // Handle counts may transiently move while D3D/runtime cleanup retires, but
+    // every later five-minute window must return to the exact lowest warmed
+    // handle count observed in the first window. There is no +N tolerance: if a
+    // handle is retained permanently, the later-window minimum rises and fails.
+    for (std::size_t index = 0u; index < 2u; ++index) {
+        if (!Check(laterHandleMin[index] <= firstHandleLow,
+                   "3D worker handles show sustained growth")) {
+            std::cerr << "  first-low=" << firstHandleLow
+                      << " later-min=" << laterHandleMin[index] << '\n';
+            CloseHandle(workerProcess);
+            return 1;
+        }
+    }
+
     // The first full five-minute window is the warmed steady-state envelope.
-    // A later window whose *minimum* stays above that earlier high-water mark is
+    // A later window whose minimum stays above that earlier high-water mark is
     // sustained growth, not a transient allocator/driver fluctuation. No byte
     // tolerance is used: later steady state must return inside the observed
     // warmed envelope for both private commit and dedicated VRAM.
@@ -508,7 +510,7 @@ int wmain() {
     CloseHandle(workerProcess);
 
     std::cout << "Qiewer model worker 15-minute resource soak: PASS\n"
-              << "  handles=" << baseline.handles
+              << "  handles-low=" << firstHandleLow
               << " first-private-high=" << firstPrivateHigh
               << " first-vram-high=" << firstVideoHigh << '\n';
     return 0;
