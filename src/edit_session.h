@@ -31,16 +31,16 @@ struct AutoOptimizeState {
 };
 
 struct ColorAdjustmentState {
-    float exposureEv = 0.0f;       // -5 .. +5 EV
-    float contrast = 0.0f;         // -100 .. +100
-    float highlights = 0.0f;       // -100 .. +100
-    float shadows = 0.0f;          // -100 .. +100
-    float temperature = 0.0f;      // -100 .. +100
-    float tint = 0.0f;             // -100 .. +100
-    float saturation = 0.0f;       // -100 .. +100
-    float hslHueDegrees = 0.0f;    // -180 .. +180
-    float hslSaturation = 0.0f;    // -100 .. +100
-    float hslLightness = 0.0f;     // -100 .. +100
+    float exposureEv = 0.0f;
+    float contrast = 0.0f;
+    float highlights = 0.0f;
+    float shadows = 0.0f;
+    float temperature = 0.0f;
+    float tint = 0.0f;
+    float saturation = 0.0f;
+    float hslHueDegrees = 0.0f;
+    float hslSaturation = 0.0f;
+    float hslLightness = 0.0f;
     bool invert = false;
 
     bool IsIdentity() const noexcept;
@@ -50,8 +50,9 @@ struct ColorAdjustmentState {
 struct MaskState {
     std::uint32_t width = 0u;
     std::uint32_t height = 0u;
-    // 255 = fully retained; 0 = fully hidden. The shared buffer makes EditSession
-    // history cheap. Writers use MutableAlpha(), which performs copy-on-write.
+    // 255 = fully retained; 0 = fully hidden. The shared buffer makes
+    // DocumentSession history cheap. Writers use MutableAlpha(), which performs
+    // copy-on-write.
     std::shared_ptr<std::vector<std::uint8_t>> alpha;
     std::uint64_t revision = 0u;
 
@@ -80,7 +81,7 @@ struct AnnotationObject {
     RedactToolKind tool = RedactToolKind::Brush;
     RedactEffectKind effect = RedactEffectKind::Mosaic;
     float brushRadius = 0.025f;
-    std::vector<RedactPoint> points; // immutable/original-image normalized coordinates
+    std::vector<RedactPoint> points;
 };
 
 struct AnnotationState {
@@ -94,6 +95,8 @@ struct AnnotationState {
     bool Remove(std::uint64_t id);
 };
 
+// Raster edit payload retained during PR07 so render/save behavior remains
+// unchanged while the session authority is generalized. PSD migration is PR08.
 struct EditSessionState {
     AutoOptimizeState autoOptimize{};
     ColorAdjustmentState color{};
@@ -102,7 +105,9 @@ struct EditSessionState {
     AnnotationState annotation{};
 };
 
-class EditSession {
+// Unique writable action/history authority for the active document. PR07 evolves
+// the existing EditSession in place rather than creating a second session state.
+class DocumentSession {
 public:
     struct HistoryItem {
         std::wstring label;
@@ -119,16 +124,12 @@ public:
     EditSessionState& State() noexcept { return state_; }
     const EditSessionState& State() const noexcept { return state_; }
 
-    // Checkpoint stores the complete state, not rendered pixels. It is intended to
-    // be called at the end of a scrub/gesture or after an atomic parameter change.
     bool Checkpoint(const std::wstring& label = {});
     bool CanUndo() const noexcept;
     bool CanRedo() const noexcept;
     bool Undo();
     bool Redo();
 
-    // A read-only linear projection of the same stacks used by Undo/Redo.  Entries
-    // after CurrentHistoryIndex() are the redo branch, in chronological order.
     std::vector<HistoryItem> History() const;
     std::size_t CurrentHistoryIndex() const noexcept;
     bool JumpToHistory(std::size_t index);
@@ -159,6 +160,10 @@ private:
     std::wstring lastHistoryLabel_;
 };
 
+// Temporary source-compatibility name only. This is the same type and same
+// storage, not a second writable authority.
+using EditSession = DocumentSession;
+
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept;
 
 struct EditSessionRenderOptions {
@@ -174,15 +179,11 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const std::function<bool()>& shouldCancel = {},
     std::wstring* errorMessage = nullptr);
 
-// Converts a point on the current transformed/cropped rendered image back to
-// normalized original-image coordinates. Scale does not affect normalized
-// coordinates; crop and rotation are inverted explicitly.
 RedactPoint MapRenderedPointToOriginal(
     float renderedU,
     float renderedV,
     const CropTransformState& crop) noexcept;
 
-// Forward mapping counterpart used for editable overlays/handles.
 RedactPoint MapOriginalPointToRendered(
     float originalU,
     float originalV,

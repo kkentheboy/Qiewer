@@ -1275,6 +1275,20 @@ if(WIN32)
     add_test(NAME QiewerOcrTests COMMAND QiewerOcrTests)
 endif()
 
+add_executable(QiewerDocumentTests
+    tools/tests/test_qiewer_document.cpp
+)
+target_compile_features(QiewerDocumentTests PRIVATE cxx_std_17)
+target_include_directories(QiewerDocumentTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerDocumentTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerDocumentTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerDocumentTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)
+
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME QiewerImageLoadOwnershipContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py)
@@ -1394,6 +1408,9 @@ foreach(qiewer_test_target IN LISTS QIEWER_CPP_TEST_TARGETS)
 endforeach()
 
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerPr07QiewerDocumentContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)
+
     add_test(NAME QiewerSequenceEditSessionOwnershipContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)
     add_test(NAME QiewerModularizationV2Phase5OwnershipContract
