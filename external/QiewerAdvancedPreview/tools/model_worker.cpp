@@ -25,6 +25,7 @@ using fasticc::ipc::UniqueWinHandle;
 using namespace fasticc::ipc::model3d;
 
 constexpr wchar_t kWorkerWindowClass[] = L"QiewerModelWorkerHiddenSurface";
+constexpr int kBootstrapSurfaceEdge = 64;
 
 LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -86,9 +87,16 @@ public:
                 return false;
             }
         }
+        // D3D11CreateDeviceAndSwapChain derives its initial buffer extent from
+        // the output HWND when the swap-chain width/height are zero. A 1x1
+        // WS_OVERLAPPED window can have a zero-sized client area after non-client
+        // chrome is applied, causing the worker to exit during initialization.
+        // A hidden WS_POPUP gives the renderer a real bootstrap client surface;
+        // the first LoadModel request immediately resizes it to the requested size.
         surface_ = CreateWindowExW(
-            0u, kWorkerWindowClass, L"", WS_OVERLAPPED,
-            0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+            0u, kWorkerWindowClass, L"", WS_POPUP,
+            0, 0, kBootstrapSurfaceEdge, kBootstrapSurfaceEdge,
+            nullptr, nullptr, instance, nullptr);
         if (!surface_) {
             error = L"3D worker: hidden render surface creation failed.";
             return false;
