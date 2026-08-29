@@ -78,8 +78,21 @@ target_compile_definitions(QiewerPreviewBridge PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 
+# PR12: realtime Model3D parsing, texture decode and GPU rendering live in this
+# persistent subprocess. Its only rendered output is a DXGI shared NT texture.
+get_filename_component(_QIEWER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+add_executable(QiewerModelWorker tools/model_worker.cpp)
+target_include_directories(QiewerModelWorker PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_link_libraries(QiewerModelWorker PRIVATE QiewerPreviewCore)
+target_compile_definitions(QiewerModelWorker PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+set_target_properties(QiewerModelWorker PROPERTIES
+    OUTPUT_NAME "QiewerModelWorker"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
 if(MSVC)
-    foreach(target QiewerPreviewCore QiewerPreviewBridge)
+    foreach(target QiewerPreviewCore QiewerPreviewBridge QiewerModelWorker)
         set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8
             $<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL>)
@@ -91,9 +104,7 @@ endif()
 
 if(QIEWER_PREVIEW_BUILD_HARNESS)
     add_executable(ModelPeekHarness WIN32 demo/main.cpp)
-    target_link_libraries(ModelPeekHarness PRIVATE
-        QiewerPreviewBridge comdlg32 shell32 user32 gdi32
-    )
+    target_link_libraries(ModelPeekHarness PRIVATE QiewerPreviewBridge comdlg32 shell32 user32 gdi32)
     target_compile_definitions(ModelPeekHarness PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
     )
@@ -116,3 +127,50 @@ if(MSVC)
     target_compile_options(QiewerPreviewPbrTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
+
+add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
+target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_link_libraries(QiewerModelWorkerTests PRIVATE d3d11 dxgi)
+target_compile_definitions(QiewerModelWorkerTests PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+add_dependencies(QiewerModelWorkerTests QiewerModelWorker)
+set_target_properties(QiewerModelWorkerTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    set_property(TARGET QiewerModelWorkerTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelWorkerTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
+endif()
+add_test(NAME QiewerModelWorkerTests COMMAND QiewerModelWorkerTests)
+set_tests_properties(QiewerModelWorkerTests PROPERTIES TIMEOUT 120)
+
+add_executable(QiewerModelWorkerHostCrashTests tests/model_worker_host_crash_tests.cpp)
+target_include_directories(QiewerModelWorkerHostCrashTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_compile_definitions(QiewerModelWorkerHostCrashTests PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+add_dependencies(QiewerModelWorkerHostCrashTests QiewerModelWorker)
+set_target_properties(QiewerModelWorkerHostCrashTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    set_property(TARGET QiewerModelWorkerHostCrashTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelWorkerHostCrashTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
+endif()
+add_test(NAME QiewerModelWorkerHostCrashTests COMMAND QiewerModelWorkerHostCrashTests)
+set_tests_properties(QiewerModelWorkerHostCrashTests PROPERTIES TIMEOUT 60)
+
+# TASK Batch 06 explicitly requires >15 minutes of repeated 3D operation with no
+# sustained handle/private-commit/dedicated-VRAM growth. This is a mandatory long
+# gate, not a shortened smoke test.
+add_executable(QiewerModelWorkerSoakTests tests/model_worker_soak_tests.cpp)
+target_include_directories(QiewerModelWorkerSoakTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_link_libraries(QiewerModelWorkerSoakTests PRIVATE d3d11 dxgi pdh psapi advapi32)
+target_compile_definitions(QiewerModelWorkerSoakTests PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+add_dependencies(QiewerModelWorkerSoakTests QiewerModelWorker)
+set_target_properties(QiewerModelWorkerSoakTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    set_property(TARGET QiewerModelWorkerSoakTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelWorkerSoakTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
+endif()
+add_test(NAME QiewerModelWorkerSoakTests COMMAND QiewerModelWorkerSoakTests)
+set_tests_properties(QiewerModelWorkerSoakTests PROPERTIES TIMEOUT 1200 LABELS "isolated;3d-worker;soak")

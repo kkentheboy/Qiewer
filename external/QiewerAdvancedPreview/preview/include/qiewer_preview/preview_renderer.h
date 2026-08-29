@@ -4,6 +4,8 @@
 #include <qiewer_preview/pbr/pbr_preview_state.h>
 #include <array>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <vector>
 
@@ -44,6 +46,10 @@ public:
     };
 
     bool Initialize(NativeSurfaceHandle hostSurface, std::wstring& error);
+    // Isolated Model3D worker backend: no HWND or presentation authority. The
+    // worker owns this device/swap chain only as an offscreen render target and
+    // exports pixels exclusively through the existing DXGI shared-handle lease.
+    bool InitializeOffscreen(unsigned width, unsigned height, std::wstring& error);
     void Resize(unsigned width, unsigned height);
 
     // Device-only preparation. ID3D11Device is free-threaded; these methods do
@@ -51,6 +57,152 @@ public:
     bool PrepareModel(const ModelData& model, PreparedModel& out, std::wstring& error) const;
     bool PrepareHdr(const HdrImageData& image, bool buildMips, PreparedImage& out, std::wstring& error) const;
     bool PrepareLdrImage(const TextureImagePtr& image, PreparedImage& out, std::wstring& error) const;
+
+    // PR12 shared-frame boundary. The worker renders on its own device/swapchain
+    // and publishes only a keyed DXGI texture handle. The host imports that
+    // texture into its existing renderer; no pixel buffer crosses ordinary IPC.
+    bool PrepareSharedFrame(
+        HANDLE sharedHandle,
+        unsigned expectedWidth,
+        unsigned expectedHeight,
+        PreparedImage& out,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& keyedMutex,
+        std::wstring& error) const {
+        out = {};
+        keyedMutex.Reset();
+        if (!device_ || sharedHandle == nullptr || sharedHandle == INVALID_HANDLE_VALUE ||
+            expectedWidth == 0u || expectedHeight == 0u) {
+            error = L"PreviewCore: invalid shared-frame input.";
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Device1> device1;
+        if (FAILED(device_.As(&device1)) || !device1) {
+            error = L"PreviewCore: ID3D11Device1 is unavailable for shared-frame import.";
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(device1->OpenSharedResource1(sharedHandle, IID_PPV_ARGS(&texture))) || !texture) {
+            error = L"PreviewCore: failed to open worker shared frame.";
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Width != expectedWidth || desc.Height != expectedHeight ||
+            desc.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS || desc.SampleDesc.Count != 1u) {
+            error = L"PreviewCore: worker shared-frame descriptor mismatch.";
+            return false;
+        }
+        if (FAILED(texture.As(&keyedMutex)) || !keyedMutex) {
+            error = L"PreviewCore: worker shared frame has no keyed mutex.";
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MipLevels = 1u;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        if (FAILED(device_->CreateShaderResourceView(texture.Get(), &srvDesc, &srv)) || !srv) {
+            error = L"PreviewCore: failed to create worker shared-frame view.";
+            keyedMutex.Reset();
+            return false;
+        }
+        out.texture = std::move(texture);
+        out.srv = std::move(srv);
+        out.width = static_cast<int>(expectedWidth);
+        out.height = static_cast<int>(expectedHeight);
+        out.equirectangular = false;
+        out.suggestedEquirectangular = false;
+        out.hdrImage = false;
+        return true;
+    }
+
+    bool CreateSharedOutput(
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& keyedMutex,
+        HANDLE& sharedHandle,
+        std::wstring& error) const {
+        texture.Reset();
+        keyedMutex.Reset();
+        sharedHandle = nullptr;
+        if (!device_ || !swap_) {
+            error = L"PreviewCore: renderer is not initialized for shared output.";
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+        if (FAILED(swap_->GetBuffer(0u, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
+            error = L"PreviewCore: failed to access render backbuffer.";
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        backBuffer->GetDesc(&desc);
+        desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        desc.MipLevels = 1u;
+        desc.ArraySize = 1u;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = 0u;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &texture)) || !texture) {
+            error = L"PreviewCore: failed to create worker shared output.";
+            return false;
+        }
+        if (FAILED(texture.As(&keyedMutex)) || !keyedMutex) {
+            error = L"PreviewCore: failed to acquire worker keyed mutex.";
+            texture.Reset();
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IDXGIResource1> resource;
+        if (FAILED(texture.As(&resource)) || !resource ||
+            FAILED(resource->CreateSharedHandle(
+                nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &sharedHandle)) ||
+            sharedHandle == nullptr || sharedHandle == INVALID_HANDLE_VALUE) {
+            error = L"PreviewCore: failed to create worker NT shared handle.";
+            texture.Reset();
+            keyedMutex.Reset();
+            sharedHandle = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    bool PublishSharedOutput(
+        ID3D11Texture2D* texture,
+        IDXGIKeyedMutex* keyedMutex,
+        std::wstring& error) const {
+        if (!ctx_ || !swap_ || !texture || !keyedMutex) {
+            error = L"PreviewCore: shared output is not ready.";
+            return false;
+        }
+        const HRESULT acquired = keyedMutex->AcquireSync(0u, 5000u);
+        if (FAILED(acquired)) {
+            error = L"PreviewCore: timed out acquiring worker shared output.";
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+        const HRESULT backResult = swap_->GetBuffer(0u, IID_PPV_ARGS(&backBuffer));
+        if (FAILED(backResult) || !backBuffer) {
+            keyedMutex->ReleaseSync(0u);
+            error = L"PreviewCore: failed to access rendered worker frame.";
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC src{};
+        D3D11_TEXTURE2D_DESC dst{};
+        backBuffer->GetDesc(&src);
+        texture->GetDesc(&dst);
+        if (src.Width != dst.Width || src.Height != dst.Height ||
+            src.Format != DXGI_FORMAT_R8G8B8A8_UNORM || dst.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+            keyedMutex->ReleaseSync(0u);
+            error = L"PreviewCore: worker output dimensions changed unexpectedly.";
+            return false;
+        }
+        ctx_->CopyResource(texture, backBuffer.Get());
+        ctx_->Flush();
+        if (FAILED(keyedMutex->ReleaseSync(1u))) {
+            error = L"PreviewCore: failed to publish worker shared output.";
+            return false;
+        }
+        return true;
+    }
 
     // UI-thread commit/presentation.
     void CommitModel(PreparedModel&& model);

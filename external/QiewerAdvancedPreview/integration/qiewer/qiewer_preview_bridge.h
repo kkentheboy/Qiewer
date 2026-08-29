@@ -49,6 +49,25 @@ public:
     bool Commit(qiewer::preview::PreparedPreview&& prepared, std::uint64_t currentGeneration,
                 const std::wstring& currentPath);
 
+    bool PrepareExternalModelFrame(
+        HANDLE sharedHandle,
+        unsigned width,
+        unsigned height,
+        const std::wstring& sourcePath,
+        std::uint64_t generation,
+        qiewer::preview::PreparedPreview& out,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& keyedMutex,
+        std::wstring& error) const {
+        return session_.PrepareExternalModelFrame(
+            sharedHandle, width, height, sourcePath, generation, out, keyedMutex, error);
+    }
+    bool CommitExternalModelFrame(
+        qiewer::preview::PreparedPreview&& prepared,
+        std::uint64_t currentGeneration,
+        const std::wstring& currentPath) {
+        return session_.CommitExternalModelFrame(std::move(prepared), currentGeneration, currentPath);
+    }
+
     qiewer::preview::PreviewButtonState ButtonState() const;
     qiewer::preview::PreviewToolbarProfile ToolbarProfile() const { return session_.ToolbarProfile(); }
     const std::vector<qiewer::preview::PreviewToolbarAction>& ToolbarActions() const;

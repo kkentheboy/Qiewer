@@ -30,6 +30,7 @@ struct PreparedPreview {
     std::wstring formatLabel;
     AdvancedPreviewMode targetMode = AdvancedPreviewMode::None;
     bool force360 = false;
+    bool externalModelFrame = false;
     D3D11PreviewRenderer::PreparedModel model;
     // Model navigation can parse the current asset ahead of interaction while
     // intentionally deferring GPU allocation.  The parsed CPU model is moved
@@ -64,6 +65,9 @@ struct PreviewCommandEffect {
 class PreviewSession {
 public:
     bool Initialize(NativeSurfaceHandle hostSurface, std::wstring& error);
+    bool InitializeOffscreen(unsigned width, unsigned height, std::wstring& error) {
+        return renderer_.InitializeOffscreen(width, height, error);
+    }
     void Resize(unsigned width, unsigned height);
 
     PreviewProbeResult Probe(const std::wstring& path) const;
@@ -85,6 +89,64 @@ public:
     bool PrepareEnvironmentFile(const std::wstring& sourcePath, const std::wstring& environmentPath,
                                 std::uint64_t generation, PreparedPreview& out,
                                 std::wstring& error, const pbr::CancelFn& cancelled = {}) const;
+
+    // PR12 host-side import of a worker-owned render intermediate. The returned
+    // PreparedPreview contains a GPU view only; model/texture source data remains
+    // in the worker process.
+    bool PrepareExternalModelFrame(
+        HANDLE sharedHandle,
+        unsigned width,
+        unsigned height,
+        const std::wstring& sourcePath,
+        std::uint64_t generation,
+        PreparedPreview& out,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& keyedMutex,
+        std::wstring& error) const {
+        out = {};
+        D3D11PreviewRenderer::PreparedImage image;
+        if (!renderer_.PrepareSharedFrame(sharedHandle, width, height, image, keyedMutex, error)) return false;
+        out.kind = PreparedPreviewKind::AdvancedModel;
+        out.generation = generation;
+        out.sourcePath = sourcePath;
+        out.resolvedPath = sourcePath;
+        out.formatLabel = L"3D Worker";
+        out.targetMode = AdvancedPreviewMode::Model3D;
+        out.externalModelFrame = true;
+        out.image = std::move(image);
+        return true;
+    }
+
+    bool CommitExternalModelFrame(
+        PreparedPreview&& prepared,
+        std::uint64_t currentGeneration,
+        const std::wstring& currentPath) {
+        if (!prepared.externalModelFrame || prepared.kind != PreparedPreviewKind::AdvancedModel ||
+            prepared.image.empty() || prepared.generation != currentGeneration ||
+            !SamePath(prepared.sourcePath, currentPath)) {
+            return false;
+        }
+        renderer_.CommitImage(std::move(prepared.image));
+        activeMode_ = AdvancedPreviewMode::Model3D;
+        shape_ = PreviewShape::Sphere;
+        presentation_ = SessionPresentation::Advanced;
+        committedPath_ = currentPath;
+        return true;
+    }
+
+    bool CreateSharedOutput(
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& texture,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& keyedMutex,
+        HANDLE& sharedHandle,
+        std::wstring& error) const {
+        return renderer_.CreateSharedOutput(texture, keyedMutex, sharedHandle, error);
+    }
+
+    bool PublishSharedOutput(
+        ID3D11Texture2D* texture,
+        IDXGIKeyedMutex* keyedMutex,
+        std::wstring& error) const {
+        return renderer_.PublishSharedOutput(texture, keyedMutex, error);
+    }
 
     // Returns false for stale payloads. currentPath/currentGeneration are supplied
     // by the host; PreviewCore never guesses which file is current.
