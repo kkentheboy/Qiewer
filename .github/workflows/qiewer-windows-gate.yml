@@ -297,8 +297,20 @@ jobs:
             '.rw2' = @('panasonic_gf1.rw2', 'raw-conformance/valid/proprietary/panasonic_gf1.rw2')
             '.dng' = @('iphone12pro.dng', 'raw-conformance/valid/bayer/iphone12pro.dng')
           }
+          function Test-RawCorpusCandidate([System.IO.FileInfo]$item) {
+            $ext = $item.Extension.ToLowerInvariant()
+            if ($required -notcontains $ext) { return $false }
+            $path = $item.FullName.Replace('/', '\')
+            $publicRootMarker = '\codec-corpus\raw-conformance\'
+            if ($path.IndexOf($publicRootMarker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              $validMarker = '\codec-corpus\raw-conformance\valid\'
+              if ($path.IndexOf($validMarker, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+              if ($item.Length -lt 1MB) { return $false }
+            }
+            return $true
+          }
           $present = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
-            $required -contains $_.Extension.ToLowerInvariant()
+            Test-RawCorpusCandidate $_
           })
           $missing = @($required | Where-Object {
             $ext = $_
@@ -324,7 +336,7 @@ jobs:
             }
           }
           $files = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
-            $required -contains $_.Extension.ToLowerInvariant()
+            Test-RawCorpusCandidate $_
           } | Sort-Object FullName)
           foreach ($ext in $required) {
             if (-not ($files | Where-Object { $_.Extension.ToLowerInvariant() -eq $ext } | Select-Object -First 1)) {
