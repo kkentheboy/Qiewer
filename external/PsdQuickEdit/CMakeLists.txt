@@ -3,13 +3,18 @@ cmake_minimum_required(VERSION 3.20)
 add_library(QiewerPsdQuickEdit STATIC
     src/psd_quick_edit_window.cpp
     src/psd_text_core.cpp
+    src/psd_backend.cpp
+    src/psd_document_adapter.cpp
     src/text_rasterizer_win.cpp
     src/thumbnail_encoder_win.cpp
     src/image_replace_win.cpp
 )
 
 target_compile_features(QiewerPsdQuickEdit PRIVATE cxx_std_20)
-target_include_directories(QiewerPsdQuickEdit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(QiewerPsdQuickEdit PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_SOURCE_DIR}/src"
+)
 target_compile_definitions(QiewerPsdQuickEdit PRIVATE
     UNICODE
     _UNICODE
@@ -48,3 +53,12 @@ if(MSVC)
     target_compile_options(QiewerPsdQuickEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)
 endif()
 add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests)
+
+add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp)
+target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)
+target_compile_features(QiewerPsdBackendBoundaryTests PRIVATE cxx_std_20)
+if(MSVC)
+    set_property(TARGET QiewerPsdBackendBoundaryTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPsdBackendBoundaryTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus /UNDEBUG)
+endif()
+add_test(NAME QiewerPsdBackendBoundaryTests COMMAND QiewerPsdBackendBoundaryTests)
