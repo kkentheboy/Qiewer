@@ -381,8 +381,18 @@ jobs:
             }
             $stream = [System.IO.File]::OpenRead($output)
             try {
-              if ($stream.ReadByte() -ne 0x42 -or $stream.ReadByte() -ne 0x4d) {
-                throw "RAW worker output is not BMP: $($source.FullName)"
+              $first = $stream.ReadByte()
+              $second = $stream.ReadByte()
+              if ($mode -eq '--raw-worker') {
+                if ($first -ne 0xFF -or $second -ne 0xD8) {
+                  throw "RAW preview worker output is not JPEG: $($source.FullName)"
+                }
+              } elseif ($mode -eq '--raw-worker-full') {
+                if ($first -ne 0x42 -or $second -ne 0x4D) {
+                  throw "RAW full worker output is not BMP: $($source.FullName)"
+                }
+              } else {
+                throw "Unexpected RAW worker mode in corpus gate: $mode"
               }
             } finally {
               $stream.Dispose()
@@ -407,7 +417,7 @@ jobs:
           foreach ($file in $files) {
             ++$index
             $stem = '{0:D3}_{1}' -f $index, ([System.IO.Path]::GetFileNameWithoutExtension($file.Name) -replace '[^A-Za-z0-9._-]', '_')
-            $previewPath = Join-Path $outDir ($stem + '_preview.bmp')
+            $previewPath = Join-Path $outDir ($stem + '_preview.jpg')
             $legacyPath = Join-Path $outDir ($stem + '_legacy.bmp')
             $shadow1Path = Join-Path $outDir ($stem + '_shadow1.bmp')
             $shadow2Path = Join-Path $outDir ($stem + '_shadow2.bmp')
