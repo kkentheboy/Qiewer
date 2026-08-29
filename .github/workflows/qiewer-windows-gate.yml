@@ -228,8 +228,204 @@ jobs:
         shell: pwsh
         run: ctest --test-dir build --output-on-failure -C Release
 
+      - name: PR05 RAW corpus quality performance compatibility gate
+        id: raw_corpus
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 7 && steps.build.outcome == 'success' && steps.ctest.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $corpus = 'C:\Users\Ken\Desktop\新建文件夹 (4) - 副本'
+          if (-not (Test-Path -LiteralPath $corpus -PathType Container)) {
+            throw "PR05 RAW corpus directory is missing: $corpus"
+          }
+          $exe = (Resolve-Path -LiteralPath 'build\Qiewer.exe').Path
+          $outDir = Join-Path $PWD 'build\raw-corpus-gate'
+          if (Test-Path -LiteralPath $outDir) { Remove-Item -LiteralPath $outDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $required = @('.cr2', '.cr3', '.nef', '.arw', '.raf', '.rw2', '.dng')
+          $files = @(Get-ChildItem -LiteralPath $corpus -File -Recurse | Where-Object {
+            $required -contains $_.Extension.ToLowerInvariant()
+          } | Sort-Object FullName)
+          foreach ($ext in $required) {
+            if (-not ($files | Where-Object { $_.Extension.ToLowerInvariant() -eq $ext } | Select-Object -First 1)) {
+              throw "PR05 RAW corpus is missing required format: $ext"
+            }
+          }
+          Write-Host "QIEWER_RAW_CORPUS_FILES=$($files.Count)"
+
+          function Quote-Native([string]$value) {
+            return '"' + $value.Replace('"', '\"') + '"'
+          }
+
+          function Invoke-RawCase(
+            [System.IO.FileInfo]$source,
+            [string]$mode,
+            [string]$output,
+            [bool]$shadow,
+            [string]$shadowLog) {
+            if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force }
+            if ($shadowLog -and (Test-Path -LiteralPath $shadowLog)) { Remove-Item -LiteralPath $shadowLog -Force }
+            if ($shadow) {
+              $env:QIEWER_RAW_CORE_SHADOW = '1'
+              $env:QIEWER_RAW_CORE_SHADOW_LOG = $shadowLog
+            } else {
+              Remove-Item Env:QIEWER_RAW_CORE_SHADOW -ErrorAction SilentlyContinue
+              Remove-Item Env:QIEWER_RAW_CORE_SHADOW_LOG -ErrorAction SilentlyContinue
+            }
+            $arguments = "$mode $(Quote-Native $source.FullName) $(Quote-Native $output) 0"
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -Wait -NoNewWindow
+            $watch.Stop()
+            $process.Refresh()
+            if ($process.ExitCode -ne 0) {
+              throw "RAW worker failed exit=$($process.ExitCode) file=$($source.FullName) mode=$mode shadow=$shadow"
+            }
+            if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
+              throw "RAW worker produced no output: $($source.FullName) mode=$mode shadow=$shadow"
+            }
+            $item = Get-Item -LiteralPath $output
+            if ($item.Length -le 54) {
+              throw "RAW worker output is too small: $($source.FullName) bytes=$($item.Length)"
+            }
+            $stream = [System.IO.File]::OpenRead($output)
+            try {
+              if ($stream.ReadByte() -ne 0x42 -or $stream.ReadByte() -ne 0x4d) {
+                throw "RAW worker output is not BMP: $($source.FullName)"
+              }
+            } finally {
+              $stream.Dispose()
+            }
+            [pscustomobject]@{
+              elapsed_ms = [math]::Round($watch.Elapsed.TotalMilliseconds, 3)
+              peak_rss_mb = [math]::Round($process.PeakWorkingSet64 / 1MB, 3)
+              output_bytes = $item.Length
+              sha256 = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
+            }
+          }
+
+          $rows = @()
+          $supported = 0
+          $unsupported = 0
+          $highlightEvidence = 0
+          $stableFields = @(
+            'status','width','height','working_bytes','clipped','recovered','legacy_width','legacy_height',
+            'legacy_dims_match','pixel_mae','pixel_rmse','pixel_max_abs','mean_r_delta','mean_g_delta','mean_b_delta','detail'
+          )
+          $index = 0
+          foreach ($file in $files) {
+            ++$index
+            $stem = '{0:D3}_{1}' -f $index, ([System.IO.Path]::GetFileNameWithoutExtension($file.Name) -replace '[^A-Za-z0-9._-]', '_')
+            $previewPath = Join-Path $outDir ($stem + '_preview.bmp')
+            $legacyPath = Join-Path $outDir ($stem + '_legacy.bmp')
+            $shadow1Path = Join-Path $outDir ($stem + '_shadow1.bmp')
+            $shadow2Path = Join-Path $outDir ($stem + '_shadow2.bmp')
+            $log1 = Join-Path $outDir ($stem + '_shadow1.csv')
+            $log2 = Join-Path $outDir ($stem + '_shadow2.csv')
+
+            $preview = Invoke-RawCase $file '--raw-worker' $previewPath $false ''
+            $legacy = Invoke-RawCase $file '--raw-worker-full' $legacyPath $false ''
+            $shadow1 = Invoke-RawCase $file '--raw-worker-full' $shadow1Path $true $log1
+            $shadow2 = Invoke-RawCase $file '--raw-worker-full' $shadow2Path $true $log2
+
+            if ($legacy.sha256 -ne $shadow1.sha256 -or $legacy.sha256 -ne $shadow2.sha256) {
+              throw "Production pixels changed when Shadow enabled: $($file.FullName)"
+            }
+            if (-not (Test-Path -LiteralPath $log1) -or -not (Test-Path -LiteralPath $log2)) {
+              throw "Shadow diagnostic log missing: $($file.FullName)"
+            }
+            $diag1 = @(Import-Csv -LiteralPath $log1)
+            $diag2 = @(Import-Csv -LiteralPath $log2)
+            if ($diag1.Count -ne 1 -or $diag2.Count -ne 1) {
+              throw "Shadow diagnostic row count is not deterministic: $($file.FullName)"
+            }
+            foreach ($field in $stableFields) {
+              if ([string]$diag1[0].$field -cne [string]$diag2[0].$field) {
+                throw "Shadow deterministic field changed field=$field file=$($file.FullName)"
+              }
+            }
+            $status = [string]$diag1[0].status
+            if ($status -eq 'ok') {
+              ++$supported
+              if ([string]$diag1[0].legacy_dims_match -ne '1') {
+                throw "Shadow/legacy dimensions differ: $($file.FullName)"
+              }
+              foreach ($field in @('pixel_mae','pixel_rmse','pixel_max_abs','mean_r_delta','mean_g_delta','mean_b_delta')) {
+                $number = 0.0
+                if (-not [double]::TryParse([string]$diag1[0].$field,
+                    [System.Globalization.NumberStyles]::Float,
+                    [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or
+                    [double]::IsNaN($number) -or [double]::IsInfinity($number) -or $number -lt 0 -and $field -notlike 'mean_*') {
+                  throw "Invalid quality metric field=$field file=$($file.FullName) value=$($diag1[0].$field)"
+                }
+              }
+              $clipped = [int64]$diag1[0].clipped
+              $recovered = [int64]$diag1[0].recovered
+              if ($clipped -gt 0 -and $recovered -gt 0) { ++$highlightEvidence }
+            } elseif ($status -eq 'unsupported') {
+              ++$unsupported
+            } else {
+              throw "Unexpected Shadow status=$status for real corpus file=$($file.FullName) detail=$($diag1[0].detail)"
+            }
+
+            $rows += [pscustomobject]@{
+              source = $file.FullName
+              format = $file.Extension.ToLowerInvariant()
+              source_mb = [math]::Round($file.Length / 1MB, 3)
+              preview_ms = $preview.elapsed_ms
+              preview_peak_rss_mb = $preview.peak_rss_mb
+              full_old_ms = $legacy.elapsed_ms
+              full_old_peak_rss_mb = $legacy.peak_rss_mb
+              shadow_ms = $shadow1.elapsed_ms
+              shadow_peak_rss_mb = $shadow1.peak_rss_mb
+              shadow_repeat_ms = $shadow2.elapsed_ms
+              shadow_repeat_peak_rss_mb = $shadow2.peak_rss_mb
+              production_sha256 = $legacy.sha256
+              shadow_status = $status
+              shadow_width = $diag1[0].width
+              shadow_height = $diag1[0].height
+              working_bytes = $diag1[0].working_bytes
+              clipped = $diag1[0].clipped
+              recovered = $diag1[0].recovered
+              legacy_dims_match = $diag1[0].legacy_dims_match
+              pixel_mae = $diag1[0].pixel_mae
+              pixel_rmse = $diag1[0].pixel_rmse
+              pixel_max_abs = $diag1[0].pixel_max_abs
+              mean_r_delta = $diag1[0].mean_r_delta
+              mean_g_delta = $diag1[0].mean_g_delta
+              mean_b_delta = $diag1[0].mean_b_delta
+              detail = $diag1[0].detail
+            }
+            Remove-Item -LiteralPath $previewPath,$legacyPath,$shadow1Path,$shadow2Path -Force -ErrorAction SilentlyContinue
+            Write-Host "RAW_CORPUS_PASS format=$($file.Extension) status=$status file=$($file.Name) old_ms=$($legacy.elapsed_ms) shadow_ms=$($shadow1.elapsed_ms) old_peak_mb=$($legacy.peak_rss_mb) shadow_peak_mb=$($shadow1.peak_rss_mb)"
+          }
+          Remove-Item Env:QIEWER_RAW_CORE_SHADOW -ErrorAction SilentlyContinue
+          Remove-Item Env:QIEWER_RAW_CORE_SHADOW_LOG -ErrorAction SilentlyContinue
+          $report = Join-Path $outDir 'raw_corpus_gate.csv'
+          $rows | Export-Csv -LiteralPath $report -NoTypeInformation -Encoding UTF8
+          $summary = [ordered]@{
+            files = $files.Count
+            supported = $supported
+            unsupported_fallback = $unsupported
+            highlight_evidence = $highlightEvidence
+            formats = @($rows.format | Sort-Object -Unique)
+          }
+          $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $outDir 'summary.json') -Encoding UTF8
+          $rows | Format-Table format,shadow_status,full_old_ms,shadow_ms,full_old_peak_rss_mb,shadow_peak_rss_mb,pixel_mae,pixel_rmse,recovered -AutoSize | Out-String | Write-Host
+          if ($supported -eq 0) { throw 'PR05 corpus produced no supported Bayer quality comparison rows' }
+          if ($highlightEvidence -eq 0) { throw 'PR05 corpus contains no real RAW highlight-recovery evidence' }
+          Write-Host "QIEWER_RAW_CORPUS_GATE=PASS files=$($files.Count) supported=$supported unsupported_fallback=$unsupported highlight_evidence=$highlightEvidence"
+
+      - name: Upload PR05 RAW corpus report
+        if: always() && steps.raw_corpus.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr05-raw-corpus-gate
+          path: build/raw-corpus-gate/**
+          if-no-files-found: error
+
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.raw_corpus.outcome == 'failure'
         shell: pwsh
         run: exit 1
 
