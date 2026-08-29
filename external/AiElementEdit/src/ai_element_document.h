@@ -17,6 +17,8 @@
 
 namespace qiewer::aiedit::detail {
 
+class AiRetainedScene;
+
 class AiElementDocument final {
 public:
     ~AiElementDocument();
@@ -59,6 +61,20 @@ public:
     std::uint64_t HitTest(std::uint32_t pageIndex, float pageX, float pageY) const;
 
 private:
+    bool RenderViewportPdfiumLegacy(std::uint32_t pageIndex, const AiRectF& workspaceBounds,
+        std::uint32_t pagePixelWidth, std::uint32_t pagePixelHeight,
+        std::uint32_t viewX, std::uint32_t viewY, std::uint32_t viewWidth, std::uint32_t viewHeight,
+        AiBitmap& out, std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration = nullptr,
+        std::uint64_t expectedGeneration = 0);
+    bool SetVisibilityPdfiumLegacy(std::uint32_t pageIndex, std::uint64_t id, bool visible);
+    bool SetAdjustmentPdfiumLegacy(std::uint32_t pageIndex, std::uint64_t id, const AiElementAdjustment& adjustment);
+    bool SetFillColorPdfiumLegacy(std::uint32_t pageIndex, std::uint64_t id, const AiColorRgba8& color);
+    bool SetFillColorsPdfiumLegacy(std::uint32_t pageIndex,
+        const std::vector<std::pair<std::uint64_t, AiColorRgba8>>& colors);
+    bool TransformElementsPdfiumLegacy(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
+        double a, double b, double c, double d, double e, double f);
+    std::uint64_t HitTestPdfiumLegacy(std::uint32_t pageIndex, float pageX, float pageY) const;
+
     struct AffineMatrix {
         double a = 1.0;
         double b = 0.0;
@@ -136,6 +152,7 @@ private:
     static bool SavePng(const AiBitmap& bitmap, const std::wstring& outputPath, std::wstring& error);
     AiRectF VisibleWorkspaceBounds(std::uint32_t pageIndex) const;
     void EnsureNeutralShadow() const noexcept;
+    void EnsureRetainedScene() const noexcept;
 
     AiDocumentSource source_{};
     AiRectF initialArtworkBounds_{};
@@ -147,6 +164,20 @@ private:
     mutable bool neutralShadowBuilt_ = false;
     mutable AiNeutralDocument neutralDocument_{};
     mutable std::vector<fasticc::QiewerDocument> neutralQiewerDocuments_;
+    mutable std::shared_ptr<AiRetainedScene> retainedScene_;
 };
 
 } // namespace qiewer::aiedit::detail
+
+// Keep the old PDFium implementation in ai_element_document.cpp as the exact
+// semantic fallback. Only that translation unit receives this source-local
+// definition; all other callers bind to the PR10 retained wrappers above.
+#ifdef QIEWER_AI_ELEMENT_DOCUMENT_LEGACY_IMPL
+#define RenderViewport RenderViewportPdfiumLegacy
+#define SetVisibility SetVisibilityPdfiumLegacy
+#define SetAdjustment SetAdjustmentPdfiumLegacy
+#define SetFillColor SetFillColorPdfiumLegacy
+#define SetFillColors SetFillColorsPdfiumLegacy
+#define TransformElements TransformElementsPdfiumLegacy
+#define HitTest HitTestPdfiumLegacy
+#endif
