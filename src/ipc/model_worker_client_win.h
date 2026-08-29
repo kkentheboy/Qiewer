@@ -53,11 +53,15 @@ public:
             return false;
         }
         if (!SendPathMessageLocked(MessageType::LoadModel, generation, payload, path, error)) {
+            if (PipeWasBroken(error)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
         const bool ok = stageOnly ? ReadResultLocked(generation, error) : ReadSurfaceLocked(generation, surface, error);
-        if (!ok && PipeWasBroken(error)) ResetWorkerLocked();
+        if (!ok && PipeWasBroken(error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
         return ok;
     }
 
@@ -66,7 +70,10 @@ public:
         if (!EnsureWorkerLocked(error)) return false;
         if (!SendHeaderLocked(MessageType::ActivateStagedModel, generation, 0u, NextRequestIdLocked(), error) ||
             !ReadSurfaceLocked(generation, &surface, error)) {
-            if (PipeWasBroken(error)) ResetWorkerLocked();
+            if (PipeWasBroken(error)) {
+                AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+            }
             return false;
         }
         return true;
@@ -88,7 +95,10 @@ public:
         }
         if (!SendPathMessageLocked(MessageType::Environment, generation, payload, path, error) ||
             !ReadResultLocked(generation, error)) {
-            if (PipeWasBroken(error)) ResetWorkerLocked();
+            if (PipeWasBroken(error)) {
+                AppendWorkerExitDiagnosticLocked(error);
+                ResetWorkerLocked();
+            }
             return false;
         }
         return true;
@@ -170,6 +180,17 @@ private:
 
     bool WorkerAliveLocked() const noexcept {
         return process_ && WaitForSingleObject(process_.Get(), 0u) == WAIT_TIMEOUT;
+    }
+
+    void AppendWorkerExitDiagnosticLocked(std::wstring& error) const noexcept {
+        if (!process_) return;
+        if (WaitForSingleObject(process_.Get(), 250u) != WAIT_OBJECT_0) return;
+        DWORD exitCode = STILL_ACTIVE;
+        if (!GetExitCodeProcess(process_.Get(), &exitCode) || exitCode == STILL_ACTIVE) return;
+        try {
+            error += L" Worker exit code: " + std::to_wstring(static_cast<std::uint64_t>(exitCode)) + L".";
+        } catch (...) {
+        }
     }
 
     static std::wstring WorkerExecutablePath() {
