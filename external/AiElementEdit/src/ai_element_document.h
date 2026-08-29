@@ -2,7 +2,10 @@
 
 #include "ai_document_source.h"
 #include "ai_element_model.h"
+#include "ai_neutral_model.h"
 #include "ai_pdfium_runtime.h"
+
+#include "../../../src/qiewer_document.h"
 
 #include <atomic>
 #include <memory>
@@ -23,7 +26,19 @@ public:
     static std::unique_ptr<AiElementDocument> Open(
         const std::wstring& path, std::wstring& error, bool enumerateElements = false);
 
-    const AiDocumentSnapshot& Snapshot() const noexcept { return snapshot_; }
+    const AiDocumentSnapshot& Snapshot() const noexcept {
+        EnsureNeutralShadow();
+        return snapshot_;
+    }
+    const AiNeutralDocument& NeutralDocument() const noexcept {
+        EnsureNeutralShadow();
+        return neutralDocument_;
+    }
+    const std::vector<fasticc::QiewerDocument>& NeutralQiewerDocuments() const noexcept {
+        EnsureNeutralShadow();
+        return neutralQiewerDocuments_;
+    }
+
     bool RenderPreview(std::uint32_t pageIndex, std::uint32_t maximumEdge, AiBitmap& out, std::wstring& error);
     bool RenderViewport(std::uint32_t pageIndex, const AiRectF& workspaceBounds,
         std::uint32_t pagePixelWidth, std::uint32_t pagePixelHeight,
@@ -120,6 +135,7 @@ private:
         AiBitmap& cropped);
     static bool SavePng(const AiBitmap& bitmap, const std::wstring& outputPath, std::wstring& error);
     AiRectF VisibleWorkspaceBounds(std::uint32_t pageIndex) const;
+    void EnsureNeutralShadow() const noexcept;
 
     AiDocumentSource source_{};
     AiRectF initialArtworkBounds_{};
@@ -128,6 +144,9 @@ private:
     FPDF_DOCUMENT document_ = nullptr;
     AiDocumentSnapshot snapshot_{};
     std::vector<PageRecord> pages_;
+    mutable bool neutralShadowBuilt_ = false;
+    mutable AiNeutralDocument neutralDocument_{};
+    mutable std::vector<fasticc::QiewerDocument> neutralQiewerDocuments_;
 };
 
 } // namespace qiewer::aiedit::detail

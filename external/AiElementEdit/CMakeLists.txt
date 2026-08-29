@@ -6,6 +6,9 @@ add_library(QiewerAiElementEdit STATIC
     src/ai_native_pdf_bridge.cpp
     src/ai_pdfium_runtime.cpp
     src/ai_element_document.cpp
+    src/ai_neutral_normalizer.cpp
+    src/ai_neutral_document_adapter.cpp
+    src/ai_neutral_shadow.cpp
     src/ai_element_worker.cpp
     src/ai_element_edit_window.cpp
 )
@@ -46,6 +49,8 @@ if(MSVC)
     target_compile_options(QiewerAiElementEditTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
 add_test(NAME QiewerAiElementEditTests COMMAND QiewerAiElementEditTests)
+add_test(NAME QiewerAiNeutralImportContract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr09_neutral_contract.py")
 if(DEFINED QIEWER_ZSTD_RUNTIME AND EXISTS "${QIEWER_ZSTD_RUNTIME}")
     add_custom_command(TARGET QiewerAiElementEditTests POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
