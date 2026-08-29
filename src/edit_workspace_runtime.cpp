@@ -15,6 +15,22 @@ void EditWorkspaceRuntime::BeginWorkspace(
     sourcePath_ = std::move(sourcePath);
     sourceIdentity_ = std::move(sourceIdentity);
     originalDiskPath_.clear();
+
+    document_.Reset();
+    if (originalPreview_) {
+        const std::uint32_t width = originalPreview_->sourceWidth
+            ? originalPreview_->sourceWidth : originalPreview_->width;
+        const std::uint32_t height = originalPreview_->sourceHeight
+            ? originalPreview_->sourceHeight : originalPreview_->height;
+        if (width != 0u && height != 0u) {
+            DocumentResourceReference resource;
+            resource.uri = sourcePath_;
+            document_.BeginRaster(DocumentId{nextDocumentId_++}, width, height,
+                std::move(resource), L"Raster");
+            if (nextDocumentId_ == 0u) nextDocumentId_ = 1u;
+        }
+    }
+
     active_ = true;
     saveBusy_ = false;
     exitAfterSave_ = false;
@@ -23,6 +39,7 @@ void EditWorkspaceRuntime::BeginWorkspace(
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
     CancelPrepare();
     active_ = false;
+    document_.Reset();
     originalPreview_.reset();
     sourceIdentity_ = {};
     sourcePath_.clear();
