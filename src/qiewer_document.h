@@ -2,6 +2,7 @@
 
 #include "qiewer_layer_tree.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -25,6 +26,7 @@ struct DocumentSnapshot {
     DocumentId documentId{};
     DocumentCanvas canvas{};
     std::vector<DocumentObject> roots;
+    std::vector<DocumentMetadataEntry> metadata;
     std::uint64_t contentRevision = 0u;
 };
 
@@ -37,6 +39,7 @@ public:
         documentId_ = {};
         canvas_ = {};
         layerTree_.Reset();
+        metadata_.clear();
         nextObjectId_ = 1u;
         contentRevision_ = 0u;
     }
@@ -60,6 +63,27 @@ public:
         contentRevision_ = 1u;
     }
 
+    // Read-only import/adaptation seam for structured formats. The imported tree
+    // becomes persistent document content, while selection/Undo/dirty/save/runtime
+    // ownership remains outside QiewerDocument. Missing ids are assigned here;
+    // explicit nonzero ids are preserved and advance the local allocator.
+    void BeginStructured(DocumentId id,
+                         std::uint32_t width,
+                         std::uint32_t height,
+                         std::vector<QiewerLayer> roots,
+                         std::vector<DocumentMetadataEntry> metadata = {}) {
+        Reset();
+        documentId_ = id;
+        canvas_.width = width;
+        canvas_.height = height;
+        metadata_ = std::move(metadata);
+        for (QiewerLayer& root : roots) {
+            NormalizeObjectIds(root);
+            layerTree_.AddRoot(std::move(root));
+        }
+        contentRevision_ = 1u;
+    }
+
     bool Active() const noexcept {
         return static_cast<bool>(documentId_) && canvas_.width != 0u && canvas_.height != 0u;
     }
@@ -68,6 +92,7 @@ public:
     const DocumentCanvas& Canvas() const noexcept { return canvas_; }
     const std::vector<DocumentObject>& Roots() const noexcept { return layerTree_.Roots(); }
     const QiewerLayerTree& LayerTree() const noexcept { return layerTree_; }
+    const std::vector<DocumentMetadataEntry>& Metadata() const noexcept { return metadata_; }
     std::uint64_t ContentRevision() const noexcept { return contentRevision_; }
 
     DocumentObject* Find(ObjectId id) noexcept { return layerTree_.Find(id); }
@@ -78,6 +103,7 @@ public:
         snapshot.documentId = documentId_;
         snapshot.canvas = canvas_;
         snapshot.roots = layerTree_.Roots();
+        snapshot.metadata = metadata_;
         snapshot.contentRevision = contentRevision_;
         return snapshot;
     }
@@ -85,9 +111,19 @@ public:
 private:
     ObjectId AllocateObjectId() noexcept { return ObjectId{nextObjectId_++}; }
 
+    void NormalizeObjectIds(QiewerLayer& layer) noexcept {
+        if (!layer.id) {
+            layer.id = AllocateObjectId();
+        } else {
+            nextObjectId_ = std::max(nextObjectId_, layer.id.value + 1u);
+        }
+        for (QiewerLayer& child : layer.children) NormalizeObjectIds(child);
+    }
+
     DocumentId documentId_{};
     DocumentCanvas canvas_{};
     QiewerLayerTree layerTree_{};
+    std::vector<DocumentMetadataEntry> metadata_;
     std::uint64_t nextObjectId_ = 1u;
     std::uint64_t contentRevision_ = 0u;
 };
