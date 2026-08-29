@@ -181,6 +181,7 @@ void TestResourceBudgetRegistrationProof() {
 constexpr std::uint32_t kProbeMagic = 0x31525051u;
 constexpr DWORD kWorkerCrashExitCode = 197u;
 constexpr DWORD kHostCrashExitCode = 198u;
+constexpr std::uint64_t kProbeSurfaceBytes = 8u * 8u * 4u;
 
 struct SharedProbePayload final {
     std::uint32_t magic = kProbeMagic;
@@ -341,7 +342,7 @@ void TestCpuCrossProcessAndCrashCleanup() {
     Check(GetProcessHandleCount(GetCurrentProcess(), &handlesBefore) != FALSE, "handle count before failed");
 
     for (int iteration = 0; iteration < 16; ++iteration) {
-        auto surface = fasticc::ipc::CpuSharedSurface::Create(sizeof(SharedProbePayload), true);
+        auto surface = fasticc::ipc::CpuSharedSurface::Create(kProbeSurfaceBytes, true);
         Check(surface.IsValid(), "CPU shared surface creation failed");
         auto* payload = static_cast<SharedProbePayload*>(surface.Data());
         *payload = SharedProbePayload{};
