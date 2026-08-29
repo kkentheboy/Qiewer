@@ -1,7 +1,14 @@
 #include "raw_core/raw_core_libraw_adapter.h"
 
 #include <windows.h>
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4251)  // LibRaw public DLL types expose STL members.
+#endif
 #include <libraw/libraw.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 #include <algorithm>
 #include <chrono>
