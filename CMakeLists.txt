@@ -335,6 +335,9 @@ if(WIN32)
         ${QIEWER_RESTORE_ENGINE_SOURCE}
         src/editor_integration.cpp
         src/edit_workspace_runtime.cpp
+        src/qiewer_document.h
+        src/qiewer_layer.h
+        src/qiewer_layer_tree.h
         src/pdf_document.cpp
         src/pdf_text_search.cpp
         src/pdf_async_runtime.cpp
@@ -1091,6 +1094,9 @@ add_test(NAME QiewerSequenceRuntimeStateTests COMMAND QiewerSequenceRuntimeState
 add_executable(QiewerEditWorkspaceRuntimeTests
     tools/tests/test_edit_workspace_runtime.cpp
     src/edit_workspace_runtime.cpp
+        src/qiewer_document.h
+        src/qiewer_layer.h
+        src/qiewer_layer_tree.h
     src/ui_async_gate.cpp
 )
 target_compile_features(QiewerEditWorkspaceRuntimeTests PRIVATE cxx_std_17)
@@ -1348,6 +1354,9 @@ add_test(NAME QiewerSequenceSessionRuntimeTests COMMAND QiewerSequenceSessionRun
 add_executable(QiewerEditWorkspaceSessionStateTests
     tools/tests/test_edit_workspace_session_state.cpp
     src/edit_workspace_runtime.cpp
+        src/qiewer_document.h
+        src/qiewer_layer.h
+        src/qiewer_layer_tree.h
     src/ui_async_gate.cpp
 )
 target_compile_features(QiewerEditWorkspaceSessionStateTests PRIVATE cxx_std_17)
@@ -1410,6 +1419,9 @@ endforeach()
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME QiewerPr07QiewerDocumentContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)
+
+    add_test(NAME QiewerPr08DocumentCoreContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr08_document_core_contract.py)
 
     add_test(NAME QiewerSequenceEditSessionOwnershipContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)

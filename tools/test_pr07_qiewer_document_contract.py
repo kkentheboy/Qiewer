@@ -4,6 +4,9 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 document = (ROOT / 'src/qiewer_document.h').read_text(encoding='utf-8-sig')
+layer = (ROOT / 'src/qiewer_layer.h').read_text(encoding='utf-8-sig')
+tree = (ROOT / 'src/qiewer_layer_tree.h').read_text(encoding='utf-8-sig')
+document_core = '\n'.join((document, layer, tree))
 session = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 workspace_h = (ROOT / 'src/edit_workspace_runtime.h').read_text(encoding='utf-8-sig')
 workspace_cpp = (ROOT / 'src/edit_workspace_runtime.cpp').read_text(encoding='utf-8-sig')
@@ -15,13 +18,14 @@ for token in (
     'struct DocumentId', 'struct ObjectId', 'struct DocumentCanvas',
     'struct DocumentTransform', 'struct DocumentMaskReference',
     'struct DocumentResourceReference', 'enum class DocumentBlendMode',
-    'enum class DocumentObjectKind', 'struct DocumentObject',
-    'struct DocumentSnapshot', 'class QiewerDocument'):
-    assert token in document, token
+    'enum class DocumentObjectKind', 'struct QiewerLayer',
+    'class QiewerLayerTree', 'struct DocumentSnapshot', 'class QiewerDocument'):
+    assert token in document_core, token
+assert 'using DocumentObject = QiewerLayer;' in layer
 for forbidden in (
     'selection_', 'undo_', 'redo_', 'savedRevision_', 'HasUnsavedChanges',
     'EditTool', 'std::thread', 'UiAsyncGate', 'prepareBusy_', 'saveBusy_'):
-    assert forbidden not in document, f'QiewerDocument owns forbidden session/runtime state: {forbidden}'
+    assert forbidden not in document_core, f'Document Core owns forbidden session/runtime state: {forbidden}'
 
 # PR07 evolves the existing writable authority in place. EditSession is only a source-
 # compatibility alias, never a second class/storage owner.
@@ -57,7 +61,7 @@ assert 'DocumentSession& Session()' in workspace_h
 assert 'document_.BeginRaster(' in workspace_cpp
 assert 'document_.Reset();' in workspace_cpp
 
-# Raster is the only document adapter in PR07. PSD stays on the existing separate path for PR08.
+# Raster remains the only runtime document adapter after the PR08 static extraction.
 assert 'QiewerDocument' not in psd
 assert 'DocumentSession' not in psd
 
@@ -66,4 +70,4 @@ assert '`QiewerDocument`' in architecture
 assert '`DocumentSession`' in architecture
 assert 'one writable history/dirty/revision authority' in architecture
 
-print('PASS PR07 QiewerDocument + single DocumentSession raster ownership contract')
+print('PASS PR07 persistent Document Core + single DocumentSession raster ownership contract')
