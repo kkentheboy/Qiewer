@@ -31,6 +31,11 @@ struct DocumentResourceReference {
     bool Empty() const noexcept { return uri.empty(); }
 };
 
+struct DocumentMetadataEntry {
+    std::wstring key;
+    std::wstring value;
+};
+
 enum class DocumentBlendMode {
     Normal,
     Multiply,
@@ -47,7 +52,8 @@ enum class DocumentObjectKind {
 };
 
 // Persistent layer/content node only. Loader/editor/runtime ownership stays outside
-// this core type; PR08 only extracts the structural seam already present in PR07.
+// this core type; backend-specific provenance/fallback hints may be carried only
+// as inert metadata and never become a second writable authority.
 struct QiewerLayer {
     ObjectId id{};
     DocumentObjectKind kind = DocumentObjectKind::Raster;
@@ -58,6 +64,7 @@ struct QiewerLayer {
     DocumentResourceReference resource{};
     DocumentBlendMode blendMode = DocumentBlendMode::Normal;
     float opacity = 1.0f;
+    std::vector<DocumentMetadataEntry> metadata;
     std::vector<QiewerLayer> children;
 };
 
