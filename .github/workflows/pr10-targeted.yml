@@ -1,0 +1,113 @@
+name: PR10 AI Retained Render Targeted
+
+on:
+  push:
+    branches:
+      - ai/retained-vector-render
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr10-retained-render-targeted-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr10-targeted:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Clean and verify checkout
+        shell: pwsh
+        run: |
+          git reset --hard
+          git clean -ffdx
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "QIEWER_TARGET_SHA=$env:GITHUB_SHA"
+          Write-Host "QIEWER_CHECKOUT_SHA=$actual"
+          if ($actual -ne $env:GITHUB_SHA) {
+            throw "Checkout SHA mismatch: expected $env:GITHUB_SHA, got $actual"
+          }
+
+      - name: Verify runner Python 3.11
+        shell: pwsh
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            _deps
+            external/QiewerAdvancedPreview/_deps
+            external/QiewerAdvancedPreview/third_party/ufbx
+            external/QiewerAdvancedPreview/third_party/cgltf
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
+      - name: Seed OpenCV 4.13.0 from verified persistent cache
+        shell: pwsh
+        run: |
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $required = @(
+            (Join-Path $source 'build\include\opencv2\core.hpp'),
+            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
+            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Verified OpenCV 4.13.0 persistent cache is incomplete: $path"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $LASTEXITCODE" }
+          exit 0
+
+      - name: Bootstrap core pinned dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Bootstrap PDFium runtime
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+
+      - name: Bootstrap AdvancedPreview dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+
+      - name: Configure Release
+        shell: pwsh
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+
+      - name: Build AI retained targets
+        shell: pwsh
+        run: |
+          cmake --build build --target QiewerAiElementEditTests --verbose
+          cmake --build build --target QiewerAiRetainedSceneTests --verbose
+
+      - name: PR10 retained contract
+        shell: pwsh
+        run: python external/AiElementEdit/tests/test_pr10_retained_contract.py
+
+      - name: Targeted CTest contracts
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure -R "QiewerAiElementEditTests|QiewerAiElementEditStaticP0Contract|QiewerAiNeutralImportContract|QiewerAiRetainedSceneTests|QiewerAiRetainedRenderContract|QiewerArchitectureOwnershipContract"
