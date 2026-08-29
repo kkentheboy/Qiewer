@@ -36,6 +36,11 @@ std::wstring EnvironmentValue(const wchar_t* name) {
     return value;
 }
 
+bool EnvironmentEnabled(const wchar_t* name) noexcept {
+    const std::wstring value = EnvironmentValue(name);
+    return value == L"1" || value == L"true" || value == L"TRUE" || value == L"on" || value == L"ON";
+}
+
 std::string Utf8(const std::wstring& value) {
     if (value.empty()) return {};
     const int required = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
@@ -107,7 +112,13 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
         return false;
     }
     if (idata.filters == 0u || idata.filters < 1000u || idata.colors < 3) {
-        error = "unsupported CFA; PR05 CPU reference accepts classic Bayer only";
+        error = "unsupported CFA; RawCore production accepts classic Bayer only";
+        return false;
+    }
+    // LibRaw cblack[4]/[5] describe a repeated black-level pattern. PR06 does
+    // not guess that pattern: cameras needing it stay on the proven old path.
+    if (color.cblack[4] != 0u || color.cblack[5] != 0u) {
+        error = "pattern black level requires legacy fallback";
         return false;
     }
     const std::uint32_t width = std::min<std::uint32_t>(sizes.width,
@@ -163,6 +174,56 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
         std::copy_n(source, width, frame.samples.begin() + static_cast<std::size_t>(y) * width);
     }
     return true;
+}
+
+void RunCore(const void* libRawData,
+             bool injectFailure,
+             bool& attempted,
+             RawCoreStatus& status,
+             qiewer::raw::RawCoreResult& result,
+             std::string& detail,
+             std::uint64_t& captureMicros,
+             std::uint64_t& coreMicros) noexcept {
+    attempted = true;
+    status = RawCoreStatus::Unsupported;
+    result = {};
+    detail.clear();
+    captureMicros = 0u;
+    coreMicros = 0u;
+    if (!libRawData) {
+        status = RawCoreStatus::InvalidInput;
+        detail = "null LibRaw data";
+        return;
+    }
+    if (injectFailure) {
+        status = RawCoreStatus::InvalidInput;
+        detail = "PR06 fault injection requested";
+        return;
+    }
+    try {
+        qiewer::raw::RawFrame frame;
+        const auto captureStart = std::chrono::steady_clock::now();
+        if (!BuildFrame(*static_cast<const libraw_data_t*>(libRawData), frame, detail)) {
+            captureMicros = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - captureStart).count());
+            status = RawCoreStatus::Unsupported;
+            return;
+        }
+        const auto coreStart = std::chrono::steady_clock::now();
+        captureMicros = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(coreStart - captureStart).count());
+        status = qiewer::raw::ProcessReference(frame, &result, &detail);
+        coreMicros = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - coreStart).count());
+    } catch (const std::bad_alloc&) {
+        status = RawCoreStatus::InvalidInput;
+        detail = "RawCore allocation failed";
+    } catch (...) {
+        status = RawCoreStatus::InvalidInput;
+        detail = "RawCore exception";
+    }
 }
 
 struct Comparison {
@@ -226,42 +287,21 @@ Comparison CompareLegacy(const qiewer::raw::RawCoreResult& result,
 }  // namespace
 
 bool IsRawCoreShadowEnabled() noexcept {
-    const std::wstring value = EnvironmentValue(L"QIEWER_RAW_CORE_SHADOW");
-    return value == L"1" || value == L"true" || value == L"TRUE" || value == L"on" || value == L"ON";
+    return EnvironmentEnabled(L"QIEWER_RAW_CORE_SHADOW");
+}
+
+bool IsRawCoreLegacyForced() noexcept {
+    return EnvironmentEnabled(L"QIEWER_RAW_CORE_LEGACY");
+}
+
+bool IsRawCoreFaultInjectionEnabled() noexcept {
+    return EnvironmentEnabled(L"QIEWER_RAW_CORE_FAULT");
 }
 
 void RunRawCoreShadow(const void* libRawData, RawCoreShadowSnapshot& snapshot) noexcept {
     snapshot = {};
-    snapshot.attempted = true;
-    if (!libRawData) {
-        snapshot.status = RawCoreStatus::InvalidInput;
-        snapshot.detail = "null LibRaw data";
-        return;
-    }
-    try {
-        qiewer::raw::RawFrame frame;
-        const auto captureStart = std::chrono::steady_clock::now();
-        if (!BuildFrame(*static_cast<const libraw_data_t*>(libRawData), frame, snapshot.detail)) {
-            snapshot.captureMicros = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - captureStart).count());
-            snapshot.status = RawCoreStatus::Unsupported;
-            return;
-        }
-        const auto coreStart = std::chrono::steady_clock::now();
-        snapshot.captureMicros = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(coreStart - captureStart).count());
-        snapshot.status = qiewer::raw::ProcessReference(frame, &snapshot.result, &snapshot.detail);
-        const auto end = std::chrono::steady_clock::now();
-        snapshot.coreMicros = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(end - coreStart).count());
-    } catch (const std::bad_alloc&) {
-        snapshot.status = RawCoreStatus::InvalidInput;
-        snapshot.detail = "shadow allocation failed";
-    } catch (...) {
-        snapshot.status = RawCoreStatus::InvalidInput;
-        snapshot.detail = "shadow exception";
-    }
+    RunCore(libRawData, false, snapshot.attempted, snapshot.status, snapshot.result,
+        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
 }
 
 void CompleteRawCoreShadow(
@@ -292,6 +332,71 @@ void CompleteRawCoreShadow(
              << CsvField(snapshot.detail) << "\r\n";
         AppendCsvLine(line.str());
     } catch (...) {
+    }
+}
+
+void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& snapshot) noexcept {
+    snapshot = {};
+    RunCore(libRawData, IsRawCoreFaultInjectionEnabled(), snapshot.attempted, snapshot.status,
+        snapshot.result, snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
+}
+
+bool WriteRawCoreLegacyBitmap(const std::wstring& outputPath,
+                              const qiewer::raw::RawCoreResult& result) noexcept {
+    try {
+        if (result.width == 0u || result.height == 0u) return false;
+        const std::size_t pixelCount = static_cast<std::size_t>(result.width) * result.height;
+        if (pixelCount == 0u || result.linearWorkingRgb.size() != pixelCount * 3u) return false;
+
+        std::vector<std::uint8_t> rgb;
+        qiewer::raw::EncodeLinearWorkingToLegacyRgb8(result, &rgb);
+        if (rgb.size() != pixelCount * 3u) return false;
+
+        const std::size_t stride = (static_cast<std::size_t>(result.width) * 3u + 3u) & ~std::size_t(3u);
+        if (stride == 0u || result.height > std::numeric_limits<std::size_t>::max() / stride) return false;
+        const std::size_t bitmapBytes = stride * result.height;
+        BITMAPFILEHEADER fileHeader{};
+        BITMAPINFOHEADER infoHeader{};
+        fileHeader.bfType = 0x4D42u;
+        fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        const std::uint64_t totalBytes = static_cast<std::uint64_t>(fileHeader.bfOffBits) + bitmapBytes;
+        if (totalBytes > std::numeric_limits<DWORD>::max()) return false;
+        fileHeader.bfSize = static_cast<DWORD>(totalBytes);
+        infoHeader.biSize = sizeof(BITMAPINFOHEADER);
+        infoHeader.biWidth = static_cast<LONG>(result.width);
+        infoHeader.biHeight = -static_cast<LONG>(result.height);
+        infoHeader.biPlanes = 1u;
+        infoHeader.biBitCount = 24u;
+        infoHeader.biCompression = BI_RGB;
+        infoHeader.biSizeImage = static_cast<DWORD>(bitmapBytes);
+
+        const HANDLE file = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        bool ok = true;
+        auto writeExact = [&](const void* data, DWORD bytes) {
+            DWORD written = 0u;
+            return WriteFile(file, data, bytes, &written, nullptr) && written == bytes;
+        };
+        ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
+        std::vector<unsigned char> row(stride, 0u);
+        for (std::uint32_t y = 0u; ok && y < result.height; ++y) {
+            const auto* source = rgb.data() + static_cast<std::size_t>(y) * result.width * 3u;
+            for (std::uint32_t x = 0u; x < result.width; ++x) {
+                const std::size_t in = static_cast<std::size_t>(x) * 3u;
+                const std::size_t out = in;
+                row[out] = source[in + 2u];
+                row[out + 1u] = source[in + 1u];
+                row[out + 2u] = source[in];
+            }
+            ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
+        }
+        CloseHandle(file);
+        if (!ok) DeleteFileW(outputPath.c_str());
+        return ok;
+    } catch (...) {
+        DeleteFileW(outputPath.c_str());
+        return false;
     }
 }
 
