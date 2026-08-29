@@ -3,6 +3,7 @@
 #include "ipc/model_worker_client_win.h"
 
 #include <chrono>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -99,7 +100,7 @@ int HostCrashChild(const fs::path& model, const fs::path& pidFile) {
 bool ReadWorkerPid(const fs::path& path, DWORD& pid) {
     std::ifstream file(path, std::ios::binary);
     unsigned long value = 0u;
-    if (!(file >> value) || value == 0u || value > 0xfffffffful) return false;
+    if (!(file >> value) || value == 0u) return false;
     pid = static_cast<DWORD>(value);
     return true;
 }
