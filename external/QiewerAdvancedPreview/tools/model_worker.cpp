@@ -17,6 +17,166 @@
 
 namespace qiewer::preview {
 
+namespace {
+
+// The renderer historically targets IDXGISwapChain. The isolated worker must not
+// own a HWND or a real presentation chain, so this adapter exposes one ordinary
+// D3D11 render-target texture through only the small IDXGISwapChain surface that
+// the renderer already consumes. Present is deliberately a no-op: pixels leave
+// the worker only through the explicit DXGI shared-handle lease.
+class HeadlessRenderTarget final : public IDXGISwapChain {
+public:
+    HeadlessRenderTarget(ID3D11Device* device, UINT width, UINT height)
+        : device_(device), width_(std::max(1u, width)), height_(std::max(1u, height)) {
+        status_ = Recreate();
+    }
+
+    HRESULT Status() const noexcept { return status_; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (InlineIsEqualGUID(riid, __uuidof(IUnknown)) ||
+            InlineIsEqualGUID(riid, __uuidof(IDXGIObject)) ||
+            InlineIsEqualGUID(riid, __uuidof(IDXGIDeviceSubObject)) ||
+            InlineIsEqualGUID(riid, __uuidof(IDXGISwapChain))) {
+            *object = static_cast<IDXGISwapChain*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&references_));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG remaining = static_cast<ULONG>(InterlockedDecrement(&references_));
+        if (remaining == 0u) delete this;
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID, void** parent) override {
+        if (!parent) return E_POINTER;
+        *parent = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** device) override {
+        if (!device) return E_POINTER;
+        *device = nullptr;
+        return device_ ? device_->QueryInterface(riid, device) : E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override {
+        ++presentCount_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetBuffer(UINT buffer, REFIID riid, void** surface) override {
+        if (!surface) return E_POINTER;
+        *surface = nullptr;
+        if (buffer != 0u || !texture_) return DXGI_ERROR_INVALID_CALL;
+        return texture_->QueryInterface(riid, surface);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput*) override {
+        return fullscreen ? DXGI_ERROR_NOT_CURRENTLY_AVAILABLE : S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* fullscreen, IDXGIOutput** target) override {
+        if (!fullscreen) return E_POINTER;
+        *fullscreen = FALSE;
+        if (target) *target = nullptr;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* desc) override {
+        if (!desc) return E_POINTER;
+        *desc = {};
+        desc->BufferDesc.Width = width_;
+        desc->BufferDesc.Height = height_;
+        desc->BufferDesc.Format = format_;
+        desc->SampleDesc.Count = 1u;
+        desc->BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc->BufferCount = 1u;
+        desc->OutputWindow = nullptr;
+        desc->Windowed = TRUE;
+        desc->SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ResizeBuffers(
+        UINT, UINT width, UINT height, DXGI_FORMAT format, UINT) override {
+        if (width != 0u) width_ = width;
+        if (height != 0u) height_ = height;
+        if (format != DXGI_FORMAT_UNKNOWN) format_ = format;
+        status_ = Recreate();
+        return status_;
+    }
+
+    HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* target) override {
+        if (target) {
+            if (target->Width != 0u) width_ = target->Width;
+            if (target->Height != 0u) height_ = target->Height;
+            if (target->Format != DXGI_FORMAT_UNKNOWN) format_ = target->Format;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** output) override {
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* statistics) override {
+        if (!statistics) return E_POINTER;
+        *statistics = {};
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = presentCount_;
+        return S_OK;
+    }
+
+private:
+    ~HeadlessRenderTarget() override = default;
+
+    HRESULT Recreate() {
+        texture_.Reset();
+        if (!device_ || width_ == 0u || height_ == 0u || format_ == DXGI_FORMAT_UNKNOWN) return E_FAIL;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width_;
+        desc.Height = height_;
+        desc.MipLevels = 1u;
+        desc.ArraySize = 1u;
+        desc.Format = format_;
+        desc.SampleDesc.Count = 1u;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        return device_->CreateTexture2D(&desc, nullptr, &texture_);
+    }
+
+    LONG references_ = 1;
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;
+    UINT width_ = 1u;
+    UINT height_ = 1u;
+    DXGI_FORMAT format_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+    HRESULT status_ = E_FAIL;
+    UINT presentCount_ = 0u;
+};
+
+} // namespace
+
 bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, std::wstring& error) {
     hostSurface_ = nullptr;
     swap_.Reset();
@@ -44,34 +204,15 @@ bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, 
         return false;
     }
 
-    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
-    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
-    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-    Microsoft::WRL::ComPtr<IDXGISwapChain1> compositionSwap;
-    if (FAILED(device_.As(&dxgiDevice)) || !dxgiDevice ||
-        FAILED(dxgiDevice->GetAdapter(&adapter)) || !adapter ||
-        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || !factory) {
-        error = L"PreviewCore: failed to resolve DXGI factory for offscreen worker.";
-        return false;
-    }
     width = std::max(1u, width);
     height = std::max(1u, height);
-    DXGI_SWAP_CHAIN_DESC1 swapDesc{};
-    swapDesc.Width = width;
-    swapDesc.Height = height;
-    swapDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    swapDesc.SampleDesc.Count = 1u;
-    swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    swapDesc.BufferCount = 2u;
-    swapDesc.Scaling = DXGI_SCALING_STRETCH;
-    swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    swapDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    if (FAILED(factory->CreateSwapChainForComposition(
-            device_.Get(), &swapDesc, nullptr, &compositionSwap)) || !compositionSwap ||
-        FAILED(compositionSwap.As(&swap_)) || !swap_) {
-        error = L"PreviewCore: failed to create windowless DXGI composition swap chain.";
+    auto* headless = new HeadlessRenderTarget(device_.Get(), width, height);
+    if (FAILED(headless->Status())) {
+        headless->Release();
+        error = L"PreviewCore: failed to create headless D3D11 render target.";
         return false;
     }
+    swap_.Attach(headless);
 
     auto addressMode = [](TextureWrap wrap) {
         switch (wrap) {
