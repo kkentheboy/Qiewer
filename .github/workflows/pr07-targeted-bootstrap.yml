@@ -26,8 +26,11 @@ jobs:
           $path = 'CMakeLists.txt'
           $text = Get-Content -LiteralPath $path -Raw -Encoding UTF8
           if ($text.Contains('add_executable(QiewerDocumentTests')) { throw 'QiewerDocumentTests already registered' }
-          $anchor = "if(BUILD_TESTING AND Python3_Interpreter_FOUND)`n    add_test(NAME QiewerSequenceEditSessionOwnershipContract"
-          if (-not $text.Contains($anchor)) { throw 'PR07 CMake anchor not found' }
+
+          $pythonBlock = 'if(BUILD_TESTING AND Python3_Interpreter_FOUND)'
+          $pythonIndex = $text.IndexOf($pythonBlock, [System.StringComparison]::Ordinal)
+          if ($pythonIndex -lt 0) { throw 'PR07 Python test block not found' }
+
           $target = @(
             'add_executable(QiewerDocumentTests',
             '    tools/tests/test_qiewer_document.cpp',
@@ -42,13 +45,19 @@ jobs:
             '    target_compile_options(QiewerDocumentTests PRIVATE -Wall -Wextra -Wpedantic -Werror)',
             'endif()',
             'add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)',
-            '',
-            'if(BUILD_TESTING AND Python3_Interpreter_FOUND)',
+            ''
+          ) -join [Environment]::NewLine
+          $text = $text.Insert($pythonIndex, $target + [Environment]::NewLine)
+
+          $testAnchor = '    add_test(NAME QiewerSequenceEditSessionOwnershipContract'
+          $testIndex = $text.IndexOf($testAnchor, [System.StringComparison]::Ordinal)
+          if ($testIndex -lt 0) { throw 'PR07 ownership test anchor not found' }
+          $pythonTest = @(
             '    add_test(NAME QiewerPr07QiewerDocumentContract',
             '        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)',
-            '    add_test(NAME QiewerSequenceEditSessionOwnershipContract'
-          ) -join "`n"
-          $text = $text.Replace($anchor, $target)
+            ''
+          ) -join [Environment]::NewLine
+          $text = $text.Insert($testIndex, $pythonTest + [Environment]::NewLine)
           Set-Content -LiteralPath $path -Value $text -Encoding UTF8 -NoNewline
 
       - name: Verify Python 3.11
