@@ -99,9 +99,22 @@ std::shared_ptr<PdfiumApi> PdfiumApi::Load(std::wstring& error) {
 #undef REQ
     LoadOptional(api->module, "FPDFPageObj_GetMatrix", api->pageObjGetMatrix);
     LoadOptional(api->module, "FPDFPageObj_GetFillColor", api->pageObjGetFillColor);
+    LoadOptional(api->module, "FPDFPageObj_GetStrokeColor", api->pageObjGetStrokeColor);
+    LoadOptional(api->module, "FPDFPageObj_GetStrokeWidth", api->pageObjGetStrokeWidth);
     LoadOptional(api->module, "FPDFPageObj_SetFillColor", api->pageObjSetFillColor);
     LoadOptional(api->module, "FPDFPageObj_Transform", api->pageObjTransform);
     LoadOptional(api->module, "FPDFPage_GenerateContent", api->pageGenerateContent);
+    LoadOptional(api->module, "FPDFPath_CountSegments", api->pathCountSegments);
+    LoadOptional(api->module, "FPDFPath_GetPathSegment", api->pathGetPathSegment);
+    LoadOptional(api->module, "FPDFPathSegment_GetPoint", api->pathSegmentGetPoint);
+    LoadOptional(api->module, "FPDFPathSegment_GetType", api->pathSegmentGetType);
+    LoadOptional(api->module, "FPDFPathSegment_GetClose", api->pathSegmentGetClose);
+    LoadOptional(api->module, "FPDFPath_GetDrawMode", api->pathGetDrawMode);
+    LoadOptional(api->module, "FPDFPageObj_GetClipPath", api->pageObjGetClipPath);
+    LoadOptional(api->module, "FPDFClipPath_CountPaths", api->clipPathCountPaths);
+    LoadOptional(api->module, "FPDFTextObj_GetText", api->textObjGetText);
+    LoadOptional(api->module, "FPDFTextObj_GetFontSize", api->textObjGetFontSize);
+    LoadOptional(api->module, "FPDFTextObj_GetTextRenderMode", api->textObjGetTextRenderMode);
     LoadOptional(api->module, "FPDFPageObj_SetIsActive", api->pageObjSetIsActive);
     LoadOptional(api->module, "FPDFPageObj_GetIsActive", api->pageObjGetIsActive);
     LoadOptional(api->module, "FPDF_RenderPageBitmap_Start", api->renderPageBitmapStart);

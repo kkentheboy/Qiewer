@@ -14,10 +14,10 @@ using FPDF_PAGE = void*;
 using FPDF_PAGEOBJECT = void*;
 using FPDF_BITMAP = void*;
 using FPDF_TEXTPAGE = void*;
+using FPDF_PATHSEGMENT = void*;
+using FPDF_CLIPPATH = void*;
 using FPDF_BOOL = int;
 
-// PDFium public affine matrix. FPDFPageObj_GetMatrix returns an object's
-// transform relative to its containing page or Form object.
 struct FS_MATRIX {
     float a = 1.0f;
     float b = 0.0f;
@@ -39,6 +39,10 @@ constexpr int FPDF_PAGEOBJ_PATH = 2;
 constexpr int FPDF_PAGEOBJ_IMAGE = 3;
 constexpr int FPDF_PAGEOBJ_SHADING = 4;
 constexpr int FPDF_PAGEOBJ_FORM = 5;
+constexpr int FPDF_SEGMENT_UNKNOWN = -1;
+constexpr int FPDF_SEGMENT_LINETO = 0;
+constexpr int FPDF_SEGMENT_BEZIERTO = 1;
+constexpr int FPDF_SEGMENT_MOVETO = 2;
 constexpr int FPDF_BITMAP_BGRA = 4;
 constexpr int FPDF_RENDER_ANNOT = 0x01;
 constexpr int FPDF_RENDER_NO_NATIVETEXT = 0x04;
@@ -59,6 +63,9 @@ struct PdfiumApi final {
     using TextCountCharsFn = int (__stdcall*)(FPDF_TEXTPAGE);
     using TextGetUnicodeFn = unsigned int (__stdcall*)(FPDF_TEXTPAGE, int);
     using TextGetTextFn = int (__stdcall*)(FPDF_TEXTPAGE, int, int, unsigned short*);
+    using TextObjGetTextFn = unsigned long (__stdcall*)(FPDF_PAGEOBJECT, FPDF_TEXTPAGE, unsigned short*, unsigned long);
+    using TextObjGetFontSizeFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, float*);
+    using TextObjGetTextRenderModeFn = int (__stdcall*)(FPDF_PAGEOBJECT);
     using GetPageWidthFFn = float (__stdcall*)(FPDF_PAGE);
     using GetPageHeightFFn = float (__stdcall*)(FPDF_PAGE);
     using PageGetBoxFn = FPDF_BOOL (__stdcall*)(FPDF_PAGE, float*, float*, float*, float*);
@@ -69,9 +76,19 @@ struct PdfiumApi final {
     using PageObjGetBoundsFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, float*, float*, float*, float*);
     using PageObjGetMatrixFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, FS_MATRIX*);
     using PageObjGetFillColorFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, unsigned int*, unsigned int*, unsigned int*, unsigned int*);
+    using PageObjGetStrokeColorFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, unsigned int*, unsigned int*, unsigned int*, unsigned int*);
+    using PageObjGetStrokeWidthFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, float*);
     using PageObjSetFillColorFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, unsigned int, unsigned int, unsigned int, unsigned int);
     using PageObjTransformFn = void (__stdcall*)(FPDF_PAGEOBJECT, double, double, double, double, double, double);
     using PageGenerateContentFn = FPDF_BOOL (__stdcall*)(FPDF_PAGE);
+    using PathCountSegmentsFn = int (__stdcall*)(FPDF_PAGEOBJECT);
+    using PathGetPathSegmentFn = FPDF_PATHSEGMENT (__stdcall*)(FPDF_PAGEOBJECT, int);
+    using PathSegmentGetPointFn = FPDF_BOOL (__stdcall*)(FPDF_PATHSEGMENT, float*, float*);
+    using PathSegmentGetTypeFn = int (__stdcall*)(FPDF_PATHSEGMENT);
+    using PathSegmentGetCloseFn = FPDF_BOOL (__stdcall*)(FPDF_PATHSEGMENT);
+    using PathGetDrawModeFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, int*, FPDF_BOOL*);
+    using PageObjGetClipPathFn = FPDF_CLIPPATH (__stdcall*)(FPDF_PAGEOBJECT);
+    using ClipPathCountPathsFn = int (__stdcall*)(FPDF_CLIPPATH);
     using FormObjCountObjectsFn = int (__stdcall*)(FPDF_PAGEOBJECT);
     using FormObjGetObjectFn = FPDF_PAGEOBJECT (__stdcall*)(FPDF_PAGEOBJECT, unsigned long);
     using PageObjSetIsActiveFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, FPDF_BOOL);
@@ -92,6 +109,13 @@ struct PdfiumApi final {
     static std::shared_ptr<PdfiumApi> Load(std::wstring& error);
     bool HasTextExtraction() const noexcept {
         return textLoadPage && textClosePage && textCountChars && (textGetUnicode || textGetText);
+    }
+    bool HasNeutralTextExtraction() const noexcept {
+        return textLoadPage && textClosePage && textObjGetText;
+    }
+    bool HasNeutralPathExtraction() const noexcept {
+        return pathCountSegments && pathGetPathSegment && pathSegmentGetPoint &&
+            pathSegmentGetType && pathSegmentGetClose;
     }
     bool HasObjectActivation() const noexcept { return pageObjSetIsActive != nullptr; }
     bool HasFillColorEditing() const noexcept { return pageObjGetFillColor != nullptr && pageObjSetFillColor != nullptr; }
@@ -114,6 +138,9 @@ struct PdfiumApi final {
     TextCountCharsFn textCountChars = nullptr;
     TextGetUnicodeFn textGetUnicode = nullptr;
     TextGetTextFn textGetText = nullptr;
+    TextObjGetTextFn textObjGetText = nullptr;
+    TextObjGetFontSizeFn textObjGetFontSize = nullptr;
+    TextObjGetTextRenderModeFn textObjGetTextRenderMode = nullptr;
     GetPageWidthFFn getPageWidthF = nullptr;
     GetPageHeightFFn getPageHeightF = nullptr;
     PageGetBoxFn pageGetMediaBox = nullptr;
@@ -126,9 +153,19 @@ struct PdfiumApi final {
     PageObjGetBoundsFn pageObjGetBounds = nullptr;
     PageObjGetMatrixFn pageObjGetMatrix = nullptr;
     PageObjGetFillColorFn pageObjGetFillColor = nullptr;
+    PageObjGetStrokeColorFn pageObjGetStrokeColor = nullptr;
+    PageObjGetStrokeWidthFn pageObjGetStrokeWidth = nullptr;
     PageObjSetFillColorFn pageObjSetFillColor = nullptr;
     PageObjTransformFn pageObjTransform = nullptr;
     PageGenerateContentFn pageGenerateContent = nullptr;
+    PathCountSegmentsFn pathCountSegments = nullptr;
+    PathGetPathSegmentFn pathGetPathSegment = nullptr;
+    PathSegmentGetPointFn pathSegmentGetPoint = nullptr;
+    PathSegmentGetTypeFn pathSegmentGetType = nullptr;
+    PathSegmentGetCloseFn pathSegmentGetClose = nullptr;
+    PathGetDrawModeFn pathGetDrawMode = nullptr;
+    PageObjGetClipPathFn pageObjGetClipPath = nullptr;
+    ClipPathCountPathsFn clipPathCountPaths = nullptr;
     FormObjCountObjectsFn formObjCountObjects = nullptr;
     FormObjGetObjectFn formObjGetObject = nullptr;
     PageObjSetIsActiveFn pageObjSetIsActive = nullptr;
