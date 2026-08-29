@@ -148,7 +148,7 @@ public:
     }
 
 private:
-    ~HeadlessRenderTarget() override = default;
+    ~HeadlessRenderTarget() = default;
 
     HRESULT Recreate() {
         texture_.Reset();
