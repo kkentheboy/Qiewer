@@ -16,12 +16,14 @@ Business/session state belongs to one dedicated owner. The current major owners 
 - `CompareSessionRuntime`: Compare pane/session state, Compare-specific pending work, generations, and worker bookkeeping.
 - `PdfSessionRuntime`: PDF document/page/search/gallery operation state and PDF-specific cache/request authority.
 - `SequenceSessionRuntime`: sequence playback/session state.
-- `EditWorkspaceRuntime`: normal raster edit-workspace lifetime, prepared-proxy authority, edit session and recipe state.
+- `EditWorkspaceRuntime`: normal raster edit-workspace lifetime, prepared-proxy authority, save/recipe integration, and ownership of the active raster document/session pair.
+- `QiewerDocument`: persistent editable document content for the active raster document: canvas, object identity/structure, transform, mask/resource references, visibility/compositing fields, and content snapshots. It does not own UI/session state, workers, Undo/Redo, dirty state, or request generations.
+- `DocumentSession`: the one writable history/dirty/revision authority for the active raster document. PR07 evolves the previous `EditSession` authority in place; the temporary `EditSession` source alias is not a second owner or second storage copy.
 - `RecipeSaveRuntime`: asynchronous recipe-save queue, worker, generations, pending accounting and failed-save snapshots.
 - `FolderBrowseRuntime`: folder-scan/fingerprint state.
 - `TemporaryGroupRuntime`: temporary-group state and thumbnail/fallback bookkeeping.
 
-The same business state must not also exist as a second mutable copy in `ViewerApp` or another runtime.
+The same business state must not also exist as a second mutable copy in `ViewerApp` or another runtime. In particular, a document must not acquire a second writable history/dirty/revision authority beside `DocumentSession`.
 
 ## 2. Main viewer call direction
 
@@ -74,9 +76,11 @@ PDF and Sequence are capabilities, not alternate copies of the ordinary viewer.
 
 ## 6. Edit boundary
 
-`EditWorkspaceRuntime` owns the lifetime of the normal raster edit workspace and contains the `EditSession`. `EditSession` is the domain object for edit state/history; using its public edit operations is not a second ownership copy.
+`EditWorkspaceRuntime` owns the lifetime of the normal raster edit workspace. Persistent document content lives in `QiewerDocument`; editable action/history state has one writable history/dirty/revision authority, `DocumentSession`. PR07 intentionally evolves the previous `EditSession` in place rather than introducing a parallel session. Existing raster render/save helper names may remain during migration when they refer to the same state and behavior.
 
-PSD Quick Edit and AI Element Edit remain separate editors. They share shell/theme/integration conventions where appropriate but are not routed through the normal raster edit session.
+For the PR07 raster adapter, entering the normal raster workspace creates one raster-root `QiewerDocument` from the current source and keeps existing non-destructive raster edit behavior under `DocumentSession`. Leaving the workspace resets that document. Persistent document content must not absorb UI-only tool state, worker lifetime, busy flags, or asynchronous request ownership.
+
+PSD Quick Edit and AI Element Edit remain separate editors in PR07. They are not attached to `QiewerDocument`/`DocumentSession` until their dedicated migration work; they share shell/theme/integration conventions where appropriate but are not routed through the normal raster session prematurely.
 
 Recipe preview/save background work must have an explicit owner. Save queue/generation/failure accounting belongs to `RecipeSaveRuntime`; the Win32/WIC disk commit may stay in `ViewerApp` as a platform operation.
 
