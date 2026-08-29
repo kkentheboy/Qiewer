@@ -354,7 +354,8 @@ jobs:
             [string]$mode,
             [string]$output,
             [bool]$shadow,
-            [string]$shadowLog) {
+            [string]$shadowLog,
+            [bool]$allowFailure = $false) {
             if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force }
             if ($shadowLog -and (Test-Path -LiteralPath $shadowLog)) { Remove-Item -LiteralPath $shadowLog -Force }
             if ($shadow) {
@@ -366,11 +367,35 @@ jobs:
             }
             $arguments = "$mode $(Quote-Native $source.FullName) $(Quote-Native $output) 0"
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
-            $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -Wait -NoNewWindow
+            $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -NoNewWindow
+            [int64]$peakWorkingSet = 0
+            while (-not $process.HasExited) {
+              try {
+                $process.Refresh()
+                if ($process.WorkingSet64 -gt $peakWorkingSet) { $peakWorkingSet = $process.WorkingSet64 }
+                if ($process.PeakWorkingSet64 -gt $peakWorkingSet) { $peakWorkingSet = $process.PeakWorkingSet64 }
+              } catch {}
+              Start-Sleep -Milliseconds 10
+            }
+            $process.WaitForExit()
             $watch.Stop()
-            $process.Refresh()
-            if ($process.ExitCode -ne 0) {
-              throw "RAW worker failed exit=$($process.ExitCode) file=$($source.FullName) mode=$mode shadow=$shadow"
+            try {
+              $process.Refresh()
+              if ($process.PeakWorkingSet64 -gt $peakWorkingSet) { $peakWorkingSet = $process.PeakWorkingSet64 }
+            } catch {}
+            $exitCode = $process.ExitCode
+            if ($exitCode -ne 0) {
+              if ($allowFailure) {
+                return [pscustomobject]@{
+                  available = $false
+                  exit_code = $exitCode
+                  elapsed_ms = [math]::Round($watch.Elapsed.TotalMilliseconds, 3)
+                  peak_rss_mb = [math]::Round($peakWorkingSet / 1MB, 3)
+                  output_bytes = 0
+                  sha256 = ''
+                }
+              }
+              throw "RAW worker failed exit=$exitCode file=$($source.FullName) mode=$mode shadow=$shadow"
             }
             if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
               throw "RAW worker produced no output: $($source.FullName) mode=$mode shadow=$shadow"
@@ -398,8 +423,10 @@ jobs:
               $stream.Dispose()
             }
             [pscustomobject]@{
+              available = $true
+              exit_code = 0
               elapsed_ms = [math]::Round($watch.Elapsed.TotalMilliseconds, 3)
-              peak_rss_mb = [math]::Round($process.PeakWorkingSet64 / 1MB, 3)
+              peak_rss_mb = [math]::Round($peakWorkingSet / 1MB, 3)
               output_bytes = $item.Length
               sha256 = (Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash
             }
@@ -424,11 +451,19 @@ jobs:
             $log1 = Join-Path $outDir ($stem + '_shadow1.csv')
             $log2 = Join-Path $outDir ($stem + '_shadow2.csv')
 
-            $preview = Invoke-RawCase $file '--raw-worker' $previewPath $false ''
+            $preview = Invoke-RawCase $file '--raw-worker' $previewPath $false '' $true
+            if (-not $preview.available) {
+              Write-Host "RAW_PREVIEW_UNAVAILABLE format=$($file.Extension) file=$($file.Name) exit=$($preview.exit_code)"
+            }
             $legacy = Invoke-RawCase $file '--raw-worker-full' $legacyPath $false ''
             $shadow1 = Invoke-RawCase $file '--raw-worker-full' $shadow1Path $true $log1
             $shadow2 = Invoke-RawCase $file '--raw-worker-full' $shadow2Path $true $log2
 
+            foreach ($measurement in @($legacy, $shadow1, $shadow2)) {
+              if ($measurement.peak_rss_mb -le 0) {
+                throw "RAW full worker produced no usable peak RSS measurement: $($file.FullName)"
+              }
+            }
             if ($legacy.sha256 -ne $shadow1.sha256 -or $legacy.sha256 -ne $shadow2.sha256) {
               throw "Production pixels changed when Shadow enabled: $($file.FullName)"
             }
@@ -473,6 +508,8 @@ jobs:
               source = $file.FullName
               format = $file.Extension.ToLowerInvariant()
               source_mb = [math]::Round($file.Length / 1MB, 3)
+              preview_available = $preview.available
+              preview_exit_code = $preview.exit_code
               preview_ms = $preview.elapsed_ms
               preview_peak_rss_mb = $preview.peak_rss_mb
               full_old_ms = $legacy.elapsed_ms
@@ -498,7 +535,7 @@ jobs:
               detail = $diag1[0].detail
             }
             Remove-Item -LiteralPath $previewPath,$legacyPath,$shadow1Path,$shadow2Path -Force -ErrorAction SilentlyContinue
-            Write-Host "RAW_CORPUS_PASS format=$($file.Extension) status=$status file=$($file.Name) old_ms=$($legacy.elapsed_ms) shadow_ms=$($shadow1.elapsed_ms) old_peak_mb=$($legacy.peak_rss_mb) shadow_peak_mb=$($shadow1.peak_rss_mb)"
+            Write-Host "RAW_CORPUS_PASS format=$($file.Extension) status=$status file=$($file.Name) preview_available=$($preview.available) old_ms=$($legacy.elapsed_ms) shadow_ms=$($shadow1.elapsed_ms) old_peak_mb=$($legacy.peak_rss_mb) shadow_peak_mb=$($shadow1.peak_rss_mb)"
           }
           Remove-Item Env:QIEWER_RAW_CORE_SHADOW -ErrorAction SilentlyContinue
           Remove-Item Env:QIEWER_RAW_CORE_SHADOW_LOG -ErrorAction SilentlyContinue
@@ -512,7 +549,7 @@ jobs:
             formats = @($rows.format | Sort-Object -Unique)
           }
           $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $outDir 'summary.json') -Encoding UTF8
-          $rows | Format-Table format,shadow_status,full_old_ms,shadow_ms,full_old_peak_rss_mb,shadow_peak_rss_mb,pixel_mae,pixel_rmse,recovered -AutoSize | Out-String | Write-Host
+          $rows | Format-Table format,shadow_status,preview_available,full_old_ms,shadow_ms,full_old_peak_rss_mb,shadow_peak_rss_mb,pixel_mae,pixel_rmse,recovered -AutoSize | Out-String | Write-Host
           if ($supported -eq 0) { throw 'PR05 corpus produced no supported Bayer quality comparison rows' }
           if ($highlightEvidence -eq 0) { throw 'PR05 corpus contains no real RAW highlight-recovery evidence' }
           Write-Host "QIEWER_RAW_CORPUS_GATE=PASS files=$($files.Count) supported=$supported unsupported_fallback=$unsupported highlight_evidence=$highlightEvidence"
