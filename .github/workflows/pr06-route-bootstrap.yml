@@ -25,35 +25,35 @@ jobs:
           $path = 'src/raw_worker.cpp'
           $text = Get-Content -LiteralPath $path -Raw -Encoding UTF8
           $old = @'
-    rawcore::RawCoreShadowSnapshot rawCoreShadow;
-    if (error == 0 && rawcore::IsRawCoreShadowEnabled()) {
-        rawcore::RunRawCoreShadow(raw, rawCoreShadow);
-    }
-    if (error == 0) {
-'@
+          rawcore::RawCoreShadowSnapshot rawCoreShadow;
+          if (error == 0 && rawcore::IsRawCoreShadowEnabled()) {
+              rawcore::RunRawCoreShadow(raw, rawCoreShadow);
+          }
+          if (error == 0) {
+          '@
           $new = @'
-    const bool rawCoreShadowEnabled = rawcore::IsRawCoreShadowEnabled();
-    rawcore::RawCoreShadowSnapshot rawCoreShadow;
-    if (error == 0 && rawCoreShadowEnabled) {
-        rawcore::RunRawCoreShadow(raw, rawCoreShadow);
-    }
+          const bool rawCoreShadowEnabled = rawcore::IsRawCoreShadowEnabled();
+          rawcore::RawCoreShadowSnapshot rawCoreShadow;
+          if (error == 0 && rawCoreShadowEnabled) {
+              rawcore::RunRawCoreShadow(raw, rawCoreShadow);
+          }
 
-    // PR06: New RawCore owns Full RAW production for supported Bayer inputs.
-    // Explicit Shadow keeps the PR05 comparison contract on the old production
-    // path; forced legacy, unsupported input, injected failure, or adapter write
-    // failure all fall through to the unchanged LibRaw production path below.
-    if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced()) {
-        rawcore::RawCoreProductionSnapshot rawCoreProduction;
-        rawcore::RunRawCoreProduction(raw, rawCoreProduction);
-        if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
-            rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)) {
-            api.close(raw);
-            return S_OK;
-        }
-    }
+          // PR06: New RawCore owns Full RAW production for supported Bayer inputs.
+          // Explicit Shadow keeps the PR05 comparison contract on the old production
+          // path; forced legacy, unsupported input, injected failure, or adapter write
+          // failure all fall through to the unchanged LibRaw production path below.
+          if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced()) {
+              rawcore::RawCoreProductionSnapshot rawCoreProduction;
+              rawcore::RunRawCoreProduction(raw, rawCoreProduction);
+              if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
+                  rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)) {
+                  api.close(raw);
+                  return S_OK;
+              }
+          }
 
-    if (error == 0) {
-'@
+          if (error == 0) {
+          '@
           $count = ([regex]::Matches($text, [regex]::Escape($old))).Count
           if ($count -ne 1) { throw "Expected exactly one PR05 RAW route block, found $count" }
           $text = $text.Replace($old, $new)
