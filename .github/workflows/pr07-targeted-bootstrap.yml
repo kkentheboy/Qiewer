@@ -1,0 +1,137 @@
+name: PR07 Document targeted bootstrap
+
+on:
+  push:
+    branches:
+      - document/qiewer-document-raster
+
+permissions:
+  contents: write
+
+jobs:
+  document-targeted:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 60
+    if: github.actor != 'github-actions[bot]'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Register PR07 tests in CMake
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = 'CMakeLists.txt'
+          $text = Get-Content -LiteralPath $path -Raw -Encoding UTF8
+          if ($text.Contains('add_executable(QiewerDocumentTests')) { throw 'QiewerDocumentTests already registered' }
+          $anchor = "if(BUILD_TESTING AND Python3_Interpreter_FOUND)`n    add_test(NAME QiewerSequenceEditSessionOwnershipContract"
+          if (-not $text.Contains($anchor)) { throw 'PR07 CMake anchor not found' }
+          $target = @(
+            'add_executable(QiewerDocumentTests',
+            '    tools/tests/test_qiewer_document.cpp',
+            ')',
+            'target_compile_features(QiewerDocumentTests PRIVATE cxx_std_17)',
+            'target_include_directories(QiewerDocumentTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")',
+            'if(MSVC)',
+            '    set_property(TARGET QiewerDocumentTests PROPERTY',
+            '        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")',
+            '    target_compile_options(QiewerDocumentTests PRIVATE /W4 /WX /permissive- /utf-8)',
+            'else()',
+            '    target_compile_options(QiewerDocumentTests PRIVATE -Wall -Wextra -Wpedantic -Werror)',
+            'endif()',
+            'add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)',
+            '',
+            'if(BUILD_TESTING AND Python3_Interpreter_FOUND)',
+            '    add_test(NAME QiewerPr07QiewerDocumentContract',
+            '        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)',
+            '    add_test(NAME QiewerSequenceEditSessionOwnershipContract'
+          ) -join "`n"
+          $text = $text.Replace($anchor, $target)
+          Set-Content -LiteralPath $path -Value $text -Encoding UTF8 -NoNewline
+
+      - name: Verify Python 3.11
+        shell: pwsh
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          if ($version -ne '3.11') { throw "Python 3.11 required, found $version" }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            _deps
+            external/QiewerAdvancedPreview/_deps
+            external/QiewerAdvancedPreview/third_party/ufbx
+            external/QiewerAdvancedPreview/third_party/cgltf
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
+      - name: Seed OpenCV 4.13.0
+        shell: pwsh
+        run: |
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $required = @(
+            (Join-Path $source 'build\include\opencv2\core.hpp'),
+            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
+            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll')
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path -LiteralPath $item)) { throw "OpenCV cache incomplete: $item" }
+          }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "OpenCV cache copy failed: $LASTEXITCODE" }
+          exit 0
+
+      - name: Bootstrap core dependencies
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Bootstrap PDFium
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+
+      - name: Bootstrap AdvancedPreview
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+
+      - name: Configure Release
+        shell: pwsh
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+
+      - name: Build QiewerDocument unit target
+        shell: pwsh
+        run: cmake --build build --target QiewerDocumentTests --verbose
+
+      - name: Run QiewerDocument unit and ownership contracts
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release -R '^QiewerDocumentTests$|^QiewerPr07QiewerDocumentContract$' --output-on-failure
+          python tools/test_edit_workspace_contract.py
+          python tools/test_modularization_v3_phase11_edit_behavior_contract.py
+          python tools/test_sequence_edit_session_ownership_contract.py
+
+      - name: Build Qiewer integration target
+        shell: pwsh
+        run: cmake --build build --target Qiewer --verbose
+
+      - name: Commit permanent CMake registration and remove bootstrap
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/pr07-targeted-bootstrap.yml
+          git add CMakeLists.txt
+          git diff --cached --check
+          git commit -m "PR07 Document: register document ownership gates"
+          git push origin HEAD:document/qiewer-document-raster
