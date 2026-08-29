@@ -416,8 +416,52 @@ jobs:
           if ($highlightEvidence -eq 0) { throw 'PR05 corpus contains no real RAW highlight-recovery evidence' }
           Write-Host "QIEWER_RAW_CORPUS_GATE=PASS files=$($files.Count) supported=$supported unsupported_fallback=$unsupported highlight_evidence=$highlightEvidence"
 
+      - name: Publish PR05 RAW corpus checkpoint
+        if: github.event_name == 'pull_request' && steps.raw_corpus.outcome == 'success'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const start = '<!-- QIEWER_RAW_CORPUS_START -->';
+            const end = '<!-- QIEWER_RAW_CORPUS_END -->';
+            const summaryPath = 'build/raw-corpus-gate/summary.json';
+            const csvPath = 'build/raw-corpus-gate/raw_corpus_gate.csv';
+            if (!fs.existsSync(summaryPath) || !fs.existsSync(csvPath)) {
+              core.setFailed('PR05 RAW corpus report files are missing after a successful gate');
+              return;
+            }
+            const summary = JSON.parse(fs.readFileSync(summaryPath, 'utf8').replace(/^\uFEFF/, ''));
+            let csv = fs.readFileSync(csvPath, 'utf8').replace(/^\uFEFF/, '').trim();
+            if (csv.length > 30000) csv = `${csv.slice(0, 30000)}\n... CSV truncated in checkpoint ...`;
+            const formats = Array.isArray(summary.formats) ? summary.formats.join(', ') : String(summary.formats || '');
+            const block = `${start}\n### PR05 RAW corpus checkpoint\n` +
+              `Run ${context.runId} / ${context.sha}\n\n` +
+              `- files: ${summary.files}\n` +
+              `- supported: ${summary.supported}\n` +
+              `- unsupported fallback: ${summary.unsupported_fallback}\n` +
+              `- real highlight evidence: ${summary.highlight_evidence}\n` +
+              `- formats: ${formats}\n\n` +
+              `\`\`\`csv\n${csv}\n\`\`\`\n${end}`;
+            const pr = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+            });
+            const oldBody = pr.data.body || '';
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
+            const cleaned = oldBody.replace(marker, '').trimEnd();
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              body: `${cleaned}\n\n${block}`,
+            });
+
       - name: Upload PR05 RAW corpus report
         if: always() && steps.raw_corpus.outcome != 'skipped'
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: pr05-raw-corpus-gate
