@@ -79,7 +79,7 @@ target_compile_definitions(QiewerPreviewBridge PRIVATE
 )
 
 # PR12: realtime Model3D parsing, texture decode and GPU rendering live in this
-# persistent subprocess.  Its only rendered output is a DXGI shared NT texture.
+# persistent subprocess. Its only rendered output is a DXGI shared NT texture.
 get_filename_component(_QIEWER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 add_executable(QiewerModelWorker tools/model_worker.cpp)
 target_include_directories(QiewerModelWorker PRIVATE "${_QIEWER_REPO_ROOT}/src")
@@ -131,3 +131,21 @@ if(MSVC)
     target_compile_options(QiewerPreviewPbrTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
 endif()
 add_test(NAME QiewerPreviewPbrTests COMMAND QiewerPreviewPbrTests)
+
+# PR12 acceptance: exercise the actual subprocess, actual format loaders and the
+# actual DXGI shared-surface transfer. This is intentionally not a mock transport.
+add_executable(QiewerModelWorkerTests tests/model_worker_tests.cpp)
+target_include_directories(QiewerModelWorkerTests PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_link_libraries(QiewerModelWorkerTests PRIVATE d3d11 dxgi)
+target_compile_definitions(QiewerModelWorkerTests PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+add_dependencies(QiewerModelWorkerTests QiewerModelWorker)
+set_target_properties(QiewerModelWorkerTests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    set_property(TARGET QiewerModelWorkerTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerModelWorkerTests PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8 /UNDEBUG)
+endif()
+add_test(NAME QiewerModelWorkerTests COMMAND QiewerModelWorkerTests)
+set_tests_properties(QiewerModelWorkerTests PROPERTIES TIMEOUT 120)
