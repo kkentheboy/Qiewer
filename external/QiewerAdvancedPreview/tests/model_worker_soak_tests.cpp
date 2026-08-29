@@ -401,6 +401,7 @@ int wmain() {
 
     std::uint64_t generation = 2u;
     Metrics sample{};
+    DWORD previousWarmupHandles = 0u;
     for (std::uint32_t round = 0u; round < kWarmupRounds; ++round) {
         if (!Check(RunCycle(client, consumer, model, workerPid, generation++, error),
                    "3D worker warmup cycle failed")) {
@@ -413,6 +414,11 @@ int wmain() {
             CloseHandle(workerProcess);
             return 1;
         }
+        if (round == 0u || sample.handles != previousWarmupHandles) {
+            std::cerr << "DIAG: warmup round=" << (round + 1u)
+                      << " handles=" << sample.handles << '\n';
+        }
+        previousWarmupHandles = sample.handles;
     }
 
     const Metrics baseline = sample;
