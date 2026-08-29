@@ -78,8 +78,23 @@ target_compile_definitions(QiewerPreviewBridge PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
 )
 
+# PR12: realtime Model3D parsing, texture decode and GPU rendering live in this
+# persistent subprocess.  Its only rendered output is a DXGI shared NT texture.
+get_filename_component(_QIEWER_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+add_executable(QiewerModelWorker tools/model_worker.cpp)
+target_include_directories(QiewerModelWorker PRIVATE "${_QIEWER_REPO_ROOT}/src")
+target_link_libraries(QiewerModelWorker PRIVATE QiewerPreviewCore)
+target_compile_definitions(QiewerModelWorker PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
+)
+# The host resolves the worker beside Qiewer.exe. Keep that deployment contract
+# true for the normal root build instead of making the client search build trees.
+set_target_properties(QiewerModelWorker PROPERTIES
+    OUTPUT_NAME "QiewerModelWorker"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
 if(MSVC)
-    foreach(target QiewerPreviewCore QiewerPreviewBridge)
+    foreach(target QiewerPreviewCore QiewerPreviewBridge QiewerModelWorker)
         set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(${target} PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /utf-8
             $<$<CONFIG:Release>:/O2> $<$<CONFIG:Release>:/GL>)
