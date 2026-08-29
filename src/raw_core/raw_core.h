@@ -48,6 +48,15 @@ enum class RawCoreStatus {
 
 int CfaChannelAt(const RawMetadata& metadata, std::uint32_t row, std::uint32_t col) noexcept;
 RawCoreStatus ProcessReference(const RawFrame& frame, RawCoreResult* result, std::string* error);
+
+// PR05 diagnostic encoder. This intentionally has no auto-bright and uses the
+// standard sRGB transfer so Shadow comparisons remain stable and reproducible.
 void EncodeLinearWorkingToSrgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8);
+
+// PR06 compatibility adapter for the existing Viewer bitmap contract. RawCore
+// remains scene/working-linear internally; this function applies deterministic
+// display scaling and a LibRaw/dcraw-compatible transfer only at the legacy
+// 8-bit boundary.
+void EncodeLinearWorkingToLegacyRgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8);
 
 }  // namespace qiewer::raw
