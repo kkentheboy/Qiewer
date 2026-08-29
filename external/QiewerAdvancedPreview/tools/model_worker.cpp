@@ -15,6 +15,169 @@
 #include <utility>
 #include <vector>
 
+namespace qiewer::preview {
+
+bool D3D11PreviewRenderer::InitializeOffscreen(unsigned width, unsigned height, std::wstring& error) {
+    hostSurface_ = nullptr;
+    swap_.Reset();
+    device_.Reset();
+    ctx_.Reset();
+
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL level11Only[] = {D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL got{};
+    auto createDevice = [&](D3D_DRIVER_TYPE driver, const D3D_FEATURE_LEVEL* requested, UINT count) {
+        device_.Reset();
+        ctx_.Reset();
+        return D3D11CreateDevice(
+            nullptr, driver, nullptr, 0u, requested, count,
+            D3D11_SDK_VERSION, &device_, &got, &ctx_);
+    };
+    HRESULT hr = createDevice(D3D_DRIVER_TYPE_HARDWARE, levels, 2u);
+    if (hr == E_INVALIDARG) hr = createDevice(D3D_DRIVER_TYPE_HARDWARE, level11Only, 1u);
+    if (FAILED(hr)) {
+        hr = createDevice(D3D_DRIVER_TYPE_WARP, levels, 2u);
+        if (hr == E_INVALIDARG) hr = createDevice(D3D_DRIVER_TYPE_WARP, level11Only, 1u);
+    }
+    if (FAILED(hr) || !device_ || !ctx_) {
+        error = L"PreviewCore: hardware and WARP offscreen D3D11 device creation failed.";
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+    Microsoft::WRL::ComPtr<IDXGISwapChain1> compositionSwap;
+    if (FAILED(device_.As(&dxgiDevice)) || !dxgiDevice ||
+        FAILED(dxgiDevice->GetAdapter(&adapter)) || !adapter ||
+        FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || !factory) {
+        error = L"PreviewCore: failed to resolve DXGI factory for offscreen worker.";
+        return false;
+    }
+    width = std::max(1u, width);
+    height = std::max(1u, height);
+    DXGI_SWAP_CHAIN_DESC1 swapDesc{};
+    swapDesc.Width = width;
+    swapDesc.Height = height;
+    swapDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapDesc.SampleDesc.Count = 1u;
+    swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    swapDesc.BufferCount = 2u;
+    swapDesc.Scaling = DXGI_SCALING_STRETCH;
+    swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    swapDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (FAILED(factory->CreateSwapChainForComposition(
+            device_.Get(), &swapDesc, nullptr, &compositionSwap)) || !compositionSwap ||
+        FAILED(compositionSwap.As(&swap_)) || !swap_) {
+        error = L"PreviewCore: failed to create windowless DXGI composition swap chain.";
+        return false;
+    }
+
+    auto addressMode = [](TextureWrap wrap) {
+        switch (wrap) {
+        case TextureWrap::Clamp: return D3D11_TEXTURE_ADDRESS_CLAMP;
+        case TextureWrap::Mirror: return D3D11_TEXTURE_ADDRESS_MIRROR;
+        default: return D3D11_TEXTURE_ADDRESS_WRAP;
+        }
+    };
+
+    D3D11_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D11_FILL_SOLID;
+    raster.CullMode = D3D11_CULL_NONE;
+    raster.DepthClipEnable = TRUE;
+    if (FAILED(device_->CreateRasterizerState(&raster, &raster_))) {
+        error = L"创建双面 RasterizerState 失败。";
+        return false;
+    }
+    raster.CullMode = D3D11_CULL_BACK;
+    if (FAILED(device_->CreateRasterizerState(&raster, &rasterCull_))) {
+        error = L"创建背面剔除 RasterizerState 失败。";
+        return false;
+    }
+    raster.FillMode = D3D11_FILL_WIREFRAME;
+    raster.CullMode = D3D11_CULL_NONE;
+    if (FAILED(device_->CreateRasterizerState(&raster, &wireRaster_))) {
+        error = L"创建线框 RasterizerState 失败。";
+        return false;
+    }
+    raster.CullMode = D3D11_CULL_BACK;
+    if (FAILED(device_->CreateRasterizerState(&raster, &wireRasterCull_))) {
+        error = L"创建线框背面剔除 RasterizerState 失败。";
+        return false;
+    }
+
+    D3D11_DEPTH_STENCIL_DESC depthState{};
+    depthState.DepthEnable = TRUE;
+    depthState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    depthState.DepthFunc = D3D11_COMPARISON_LESS;
+    if (FAILED(device_->CreateDepthStencilState(&depthState, &depthWriteState_))) {
+        error = L"创建 DepthState 失败。";
+        return false;
+    }
+    depthState.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    if (FAILED(device_->CreateDepthStencilState(&depthState, &depthReadState_))) {
+        error = L"创建透明 DepthState 失败。";
+        return false;
+    }
+
+    D3D11_BLEND_DESC blend{};
+    blend.RenderTarget[0].BlendEnable = TRUE;
+    blend.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blend.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    if (FAILED(device_->CreateBlendState(&blend, &alphaBlendState_))) {
+        error = L"创建透明 BlendState 失败。";
+        return false;
+    }
+
+    for (int filter = 0; filter < 2; ++filter) {
+        for (int wrapU = 0; wrapU < 3; ++wrapU) {
+            for (int wrapV = 0; wrapV < 3; ++wrapV) {
+                D3D11_SAMPLER_DESC sampler{};
+                sampler.Filter = filter == 0 ? D3D11_FILTER_ANISOTROPIC : D3D11_FILTER_MIN_MAG_MIP_POINT;
+                sampler.AddressU = addressMode(static_cast<TextureWrap>(wrapU));
+                sampler.AddressV = addressMode(static_cast<TextureWrap>(wrapV));
+                sampler.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+                sampler.MaxAnisotropy = filter == 0 ? 8u : 1u;
+                sampler.MaxLOD = D3D11_FLOAT32_MAX;
+                const std::size_t index = static_cast<std::size_t>(filter) * 9u +
+                    static_cast<std::size_t>(wrapU) * 3u + static_cast<std::size_t>(wrapV);
+                if (FAILED(device_->CreateSamplerState(&sampler, &materialSamplers_[index]))) {
+                    error = L"创建材质采样器失败。";
+                    return false;
+                }
+            }
+        }
+    }
+
+    D3D11_SAMPLER_DESC environmentSampler{};
+    environmentSampler.Filter = D3D11_FILTER_ANISOTROPIC;
+    environmentSampler.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
+    environmentSampler.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    environmentSampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    environmentSampler.MaxAnisotropy = 8u;
+    environmentSampler.MaxLOD = D3D11_FLOAT32_MAX;
+    if (FAILED(device_->CreateSamplerState(&environmentSampler, &environmentSampler_))) {
+        error = L"创建环境采样器失败。";
+        return false;
+    }
+
+    if (!CreateShaders(error)) return false;
+    width_ = width;
+    height_ = height;
+    if (!CreateTargets(width_, height_)) {
+        error = L"PreviewCore: failed to create offscreen worker render targets.";
+        return false;
+    }
+    return true;
+}
+
+} // namespace qiewer::preview
+
 namespace {
 
 using fasticc::ipc::ErrorCode;
@@ -24,12 +187,7 @@ using fasticc::ipc::SurfaceDescriptor;
 using fasticc::ipc::UniqueWinHandle;
 using namespace fasticc::ipc::model3d;
 
-constexpr wchar_t kWorkerWindowClass[] = L"QiewerModelWorkerHiddenSurface";
-constexpr int kBootstrapSurfaceEdge = 64;
-
-LRESULT CALLBACK WorkerWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    return DefWindowProcW(hwnd, message, wParam, lParam);
-}
+constexpr unsigned kBootstrapSurfaceEdge = 64u;
 
 bool ReadExact(HANDLE handle, void* data, DWORD bytes) noexcept {
     auto* cursor = static_cast<std::byte*>(data);
@@ -69,42 +227,8 @@ public:
     WorkerServer(HANDLE commandRead, HANDLE responseWrite, HANDLE parentProcess)
         : commandRead_(commandRead), responseWrite_(responseWrite), parentProcess_(parentProcess) {}
 
-    ~WorkerServer() {
-        sharedHandle_.Reset();
-        if (surface_) DestroyWindow(surface_);
-    }
-
     bool Initialize(std::wstring& error) {
-        HINSTANCE instance = GetModuleHandleW(nullptr);
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = WorkerWndProc;
-        wc.hInstance = instance;
-        wc.lpszClassName = kWorkerWindowClass;
-        if (!GetClassInfoExW(instance, kWorkerWindowClass, &wc)) {
-            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-                error = L"3D worker: hidden window class registration failed.";
-                return false;
-            }
-        }
-        // D3D11CreateDeviceAndSwapChain derives its initial buffer extent from
-        // the output HWND when the swap-chain width/height are zero. A 1x1
-        // WS_OVERLAPPED window can have a zero-sized client area after non-client
-        // chrome is applied, causing the worker to exit during initialization.
-        // A hidden WS_POPUP gives the renderer a real bootstrap client surface;
-        // the first LoadModel request immediately resizes it to the requested size.
-        surface_ = CreateWindowExW(
-            0u, kWorkerWindowClass, L"", WS_POPUP,
-            0, 0, kBootstrapSurfaceEdge, kBootstrapSurfaceEdge,
-            nullptr, nullptr, instance, nullptr);
-        if (!surface_) {
-            error = L"3D worker: hidden render surface creation failed.";
-            return false;
-        }
-        if (!session_.Initialize(reinterpret_cast<qiewer::preview::NativeSurfaceHandle>(surface_), error)) {
-            return false;
-        }
-        return true;
+        return session_.InitializeOffscreen(kBootstrapSurfaceEdge, kBootstrapSurfaceEdge, error);
     }
 
     int Run() {
@@ -414,7 +538,6 @@ private:
     HANDLE commandRead_ = nullptr;
     HANDLE responseWrite_ = nullptr;
     HANDLE parentProcess_ = nullptr;
-    HWND surface_ = nullptr;
     qiewer::preview::PreviewSession session_{};
     std::optional<qiewer::preview::PreparedPreview> staged_{};
     std::wstring stagedPath_;

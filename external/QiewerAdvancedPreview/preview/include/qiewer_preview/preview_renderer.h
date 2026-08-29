@@ -46,6 +46,10 @@ public:
     };
 
     bool Initialize(NativeSurfaceHandle hostSurface, std::wstring& error);
+    // Isolated Model3D worker backend: no HWND or presentation authority. The
+    // worker owns this device/swap chain only as an offscreen render target and
+    // exports pixels exclusively through the existing DXGI shared-handle lease.
+    bool InitializeOffscreen(unsigned width, unsigned height, std::wstring& error);
     void Resize(unsigned width, unsigned height);
 
     // Device-only preparation. ID3D11Device is free-threaded; these methods do

@@ -65,6 +65,9 @@ struct PreviewCommandEffect {
 class PreviewSession {
 public:
     bool Initialize(NativeSurfaceHandle hostSurface, std::wstring& error);
+    bool InitializeOffscreen(unsigned width, unsigned height, std::wstring& error) {
+        return renderer_.InitializeOffscreen(width, height, error);
+    }
     void Resize(unsigned width, unsigned height);
 
     PreviewProbeResult Probe(const std::wstring& path) const;
