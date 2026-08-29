@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace qiewer::raw {
 namespace {
 
 constexpr float kHighlightThreshold = 0.995f;
+constexpr std::size_t kAutoBrightHistogramBins = 4096u;
+constexpr double kAutoBrightClipFraction = 0.01;
 
 float FiniteOr(float value, float fallback) noexcept {
     return std::isfinite(value) ? value : fallback;
@@ -148,6 +151,69 @@ float SrgbEncode(float linear) noexcept {
     return 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
 }
 
+float LegacyDisplayEncode(float linear) noexcept {
+    const float x = std::max(0.0f, FiniteOr(linear, 0.0f));
+    // LibRaw's dcraw-compatible default curve uses approximately gamma 1/2.222
+    // with a 4.5 toe. Keep that display convention at the compatibility edge;
+    // RawCore's owned image math remains linear.
+    if (x < 0.018f) {
+        return 4.5f * x;
+    }
+    return 1.099f * std::pow(x, 0.45f) - 0.099f;
+}
+
+float AutoBrightScale(const RawCoreResult& result) noexcept {
+    const std::size_t pixels = static_cast<std::size_t>(result.width) * result.height;
+    if (pixels == 0u || result.linearWorkingRgb.size() != pixels * 3u) {
+        return 1.0f;
+    }
+
+    float maximum = 0.0f;
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        const std::size_t base = pixel * 3u;
+        const float peak = std::max({
+            ClampNonNegative(result.linearWorkingRgb[base]),
+            ClampNonNegative(result.linearWorkingRgb[base + 1u]),
+            ClampNonNegative(result.linearWorkingRgb[base + 2u])});
+        maximum = std::max(maximum, peak);
+    }
+    if (!(maximum > 1.0e-6f) || !std::isfinite(maximum)) {
+        return 1.0f;
+    }
+
+    std::array<std::uint64_t, kAutoBrightHistogramBins> histogram{};
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        const std::size_t base = pixel * 3u;
+        const float peak = std::max({
+            ClampNonNegative(result.linearWorkingRgb[base]),
+            ClampNonNegative(result.linearWorkingRgb[base + 1u]),
+            ClampNonNegative(result.linearWorkingRgb[base + 2u])});
+        const float normalized = std::clamp(peak / maximum, 0.0f, 1.0f);
+        const std::size_t bin = std::min<std::size_t>(
+            static_cast<std::size_t>(normalized * static_cast<float>(kAutoBrightHistogramBins - 1u)),
+            kAutoBrightHistogramBins - 1u);
+        ++histogram[bin];
+    }
+
+    const std::uint64_t clipCount = std::max<std::uint64_t>(
+        1u, static_cast<std::uint64_t>(std::ceil(static_cast<double>(pixels) * kAutoBrightClipFraction)));
+    std::uint64_t accumulated = 0u;
+    std::size_t percentileBin = kAutoBrightHistogramBins - 1u;
+    for (std::size_t bin = kAutoBrightHistogramBins; bin-- > 0u;) {
+        accumulated += histogram[bin];
+        percentileBin = bin;
+        if (accumulated >= clipCount) {
+            break;
+        }
+    }
+    const float percentile = maximum *
+        (static_cast<float>(percentileBin + 1u) / static_cast<float>(kAutoBrightHistogramBins));
+    if (!(percentile > 1.0e-6f) || !std::isfinite(percentile)) {
+        return 1.0f;
+    }
+    return std::clamp(1.0f / percentile, 0.125f, 16.0f);
+}
+
 }  // namespace
 
 int CfaChannelAt(const RawMetadata& metadata, std::uint32_t row, std::uint32_t col) noexcept {
@@ -269,6 +335,23 @@ void EncodeLinearWorkingToSrgb8(const RawCoreResult& result, std::vector<std::ui
     rgb8->resize(result.linearWorkingRgb.size());
     for (std::size_t i = 0; i < result.linearWorkingRgb.size(); ++i) {
         const float encoded = std::clamp(SrgbEncode(result.linearWorkingRgb[i]), 0.0f, 1.0f);
+        (*rgb8)[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
+    }
+}
+
+void EncodeLinearWorkingToLegacyRgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8) {
+    if (!rgb8) {
+        return;
+    }
+    const std::size_t pixels = static_cast<std::size_t>(result.width) * result.height;
+    if (pixels == 0u || result.linearWorkingRgb.size() != pixels * 3u) {
+        rgb8->clear();
+        return;
+    }
+    const float scale = AutoBrightScale(result);
+    rgb8->resize(result.linearWorkingRgb.size());
+    for (std::size_t i = 0; i < result.linearWorkingRgb.size(); ++i) {
+        const float encoded = std::clamp(LegacyDisplayEncode(result.linearWorkingRgb[i] * scale), 0.0f, 1.0f);
         (*rgb8)[i] = static_cast<std::uint8_t>(std::lround(encoded * 255.0f));
     }
 }

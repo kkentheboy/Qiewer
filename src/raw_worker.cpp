@@ -894,10 +894,26 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     if (!raw) return E_OUTOFMEMORY;
     int error = api.openWFile(raw, source.c_str());
     if (error == 0) error = api.unpack(raw);
+    const bool rawCoreShadowEnabled = rawcore::IsRawCoreShadowEnabled();
     rawcore::RawCoreShadowSnapshot rawCoreShadow;
-    if (error == 0 && rawcore::IsRawCoreShadowEnabled()) {
+    if (error == 0 && rawCoreShadowEnabled) {
         rawcore::RunRawCoreShadow(raw, rawCoreShadow);
     }
+
+    // PR06: New RawCore owns Full RAW production for supported Bayer inputs.
+    // Explicit Shadow keeps the PR05 comparison contract on the old production
+    // path; forced legacy, unsupported input, injected failure, or adapter write
+    // failure all fall through to the unchanged LibRaw production path below.
+    if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced()) {
+        rawcore::RawCoreProductionSnapshot rawCoreProduction;
+        rawcore::RunRawCoreProduction(raw, rawCoreProduction);
+        if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
+            rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)) {
+            api.close(raw);
+            return S_OK;
+        }
+    }
+
     if (error == 0) {
         // Viewer-oriented rendering: full raster, sRGB 8-bit output and a quality
         // demosaic. Camera WB is used when the RAW exposes a valid multiplier.

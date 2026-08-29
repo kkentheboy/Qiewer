@@ -79,6 +79,29 @@ int main() {
         return Fail("sRGB diagnostic encoding size mismatch");
     }
 
+    std::vector<std::uint8_t> legacyFirst;
+    std::vector<std::uint8_t> legacySecond;
+    EncodeLinearWorkingToLegacyRgb8(highlight, &legacyFirst);
+    EncodeLinearWorkingToLegacyRgb8(highlight, &legacySecond);
+    if (legacyFirst.size() != highlight.linearWorkingRgb.size() || legacyFirst != legacySecond) {
+        return Fail("PR06 legacy display adapter is not deterministic");
+    }
+    bool anyLegacySignal = false;
+    for (std::uint8_t value : legacyFirst) {
+        anyLegacySignal = anyLegacySignal || value != 0u;
+    }
+    if (!anyLegacySignal) {
+        return Fail("PR06 legacy display adapter produced an empty-black result");
+    }
+
+    RawCoreResult malformedResult = highlight;
+    malformedResult.linearWorkingRgb.pop_back();
+    std::vector<std::uint8_t> malformedDisplay{1u};
+    EncodeLinearWorkingToLegacyRgb8(malformedResult, &malformedDisplay);
+    if (!malformedDisplay.empty()) {
+        return Fail("legacy display adapter accepted malformed RGB dimensions");
+    }
+
     frame.metadata.cfaFilters = 0;
     RawCoreResult unsupported;
     if (ProcessReference(frame, &unsupported, &error) != RawCoreStatus::Unsupported) {
@@ -91,6 +114,6 @@ int main() {
         return Fail("malformed frame was not rejected");
     }
 
-    std::cout << "PASS raw_core synthetic deterministic/highlight/fallback\n";
+    std::cout << "PASS raw_core deterministic/highlight/production-display/fallback\n";
     return 0;
 }
