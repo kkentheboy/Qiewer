@@ -39,12 +39,14 @@ public:
         qiewer::preview::PreparedPreview prepared{};
     };
 
-    AdvancedPreviewHost() = default;
+    AdvancedPreviewHost() { bridge_.BindResourceBudget(&resourceBudgetCoordinator_); }
     AdvancedPreviewHost(const AdvancedPreviewHost&) = delete;
     AdvancedPreviewHost& operator=(const AdvancedPreviewHost&) = delete;
     ~AdvancedPreviewHost();
 
     void Initialize(HWND owner, HINSTANCE instance, UINT completionMessage);
+    // A process-level coordinator may replace the host-owned default later. The
+    // bridge always unregisters from the previous coordinator before rebinding.
     void BindResourceBudget(ResourceBudgetCoordinator* coordinator) { bridge_.BindResourceBudget(coordinator); }
     void RequestStop() noexcept;
     void Shutdown() noexcept;
@@ -168,6 +170,10 @@ private:
     std::wstring currentPath_;
     std::uint64_t currentGeneration_ = 0;
 
+    // This is the current production composition root for the isolated 3D
+    // surface budget. It is declared before bridge_ so bridge_ unregisters while
+    // the coordinator is still alive during destruction.
+    ResourceBudgetCoordinator resourceBudgetCoordinator_;
     ipc::model3d::ModelWorkerPreviewBridge bridge_;
 
     mutable std::mutex workMutex_;
