@@ -4,6 +4,7 @@
 #include <wincodec.h>
 
 #include "image_types.h"
+#include "region_request.h"
 
 #include <functional>
 #include <memory>
@@ -30,6 +31,13 @@ struct ImageDecodeResult {
     bool usedFastJpeg = false;
     bool usedEmbeddedPreview = false;
 };
+
+// Current raster backends can produce bounded preview/full outputs but do not
+// provide true source-region decode. Keep Region=false so LargeRaster never
+// mistakes output scaling for partial source I/O.
+inline constexpr ImageSourceCapabilities RasterDecodeCapabilities() noexcept {
+    return LegacyFullFrameCapabilities(true);
+}
 
 using RasterDecodeBackend = std::function<HRESULT(
     IWICImagingFactory*, const ImageDecodeRequest&, std::shared_ptr<DecodedImage>&)>;

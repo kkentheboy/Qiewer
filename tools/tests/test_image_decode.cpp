@@ -1,6 +1,8 @@
 #include "decoded_image_surface_adapter.h"
 #include "image_decode.h"
 #include "image_surface.h"
+#include "performance_metrics.h"
+#include "resource_budget.h"
 #include "wic_image_decode.h"
 
 #include <cstdlib>
@@ -8,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -61,6 +64,130 @@ int main() {
            std::shared_ptr<DecodedImage>&) { return WINCODEC_ERR_UNKNOWNIMAGEFORMAT; });
     CHECK(unsupported.status == ImageDecodeStatus::Unsupported);
     CHECK(!unsupported.image);
+
+    // PR04: current raster decode remains a full-frame/bounded-output backend.
+    // Region=false is deliberate: maximumEdge scaling is not partial source I/O.
+    const ImageSourceCapabilities rasterCapabilities = RasterDecodeCapabilities();
+    CHECK(rasterCapabilities.metadata);
+    CHECK(rasterCapabilities.preview);
+    CHECK(rasterCapabilities.full);
+    CHECK(!rasterCapabilities.region);
+    CHECK(!rasterCapabilities.nativePyramid);
+
+    const LargeRasterPlan legacyPlan = BuildLargeRasterPlan(rasterCapabilities);
+    CHECK(legacyPlan.count == 3u);
+    CHECK(legacyPlan.stages[0] == LargeRasterStage::Preview);
+    CHECK(legacyPlan.stages[1] == LargeRasterStage::FullHighQuality);
+    CHECK(legacyPlan.stages[2] == LargeRasterStage::ImmediateNeighbor);
+    CHECK(!legacyPlan.Contains(LargeRasterStage::VisibleRegion));
+
+    const ImageSourceCapabilities realRegionCapabilities{true, true, true, true, true};
+    const LargeRasterPlan regionPlan = BuildLargeRasterPlan(realRegionCapabilities);
+    CHECK(regionPlan.count == 4u);
+    CHECK(regionPlan.stages[0] == LargeRasterStage::Preview);
+    CHECK(regionPlan.stages[1] == LargeRasterStage::VisibleRegion);
+    CHECK(regionPlan.stages[2] == LargeRasterStage::FullHighQuality);
+    CHECK(regionPlan.stages[3] == LargeRasterStage::ImmediateNeighbor);
+
+    unsigned priorityOrder[] = {
+        static_cast<unsigned>(PriorityClass::VisibleViewport),
+        static_cast<unsigned>(PriorityClass::ForegroundFull),
+        static_cast<unsigned>(PriorityClass::ImmediateNeighbor),
+        static_cast<unsigned>(PriorityClass::ShortRetention),
+        static_cast<unsigned>(PriorityClass::Thumbnail),
+        static_cast<unsigned>(PriorityClass::Background)};
+    CHECK(priorityOrder[0] < priorityOrder[1]);
+    CHECK(priorityOrder[1] < priorityOrder[2]);
+    CHECK(priorityOrder[2] < priorityOrder[3]);
+    CHECK(priorityOrder[3] < priorityOrder[4]);
+    CHECK(priorityOrder[4] < priorityOrder[5]);
+
+    RegionRequest regionRequest;
+    regionRequest.sourceId.value = L"fixture-source";
+    regionRequest.rect = {10u, 20u, 300u, 200u};
+    regionRequest.resolutionLevel = 2u;
+    regionRequest.halo = 8u;
+    regionRequest.quality = RegionQuality::HighQuality;
+    regionRequest.generation = GenerationTag(31u);
+    CHECK(!regionRequest.sourceId.Empty());
+    CHECK(regionRequest.rect.width == 300u && regionRequest.halo == 8u);
+    CHECK(regionRequest.resolutionLevel == 2u);
+    CHECK(regionRequest.generation.Value() == 31u);
+
+    // ResourceBudgetCoordinator is observation + soft-pressure only. Owner
+    // callbacks execute outside its lock, so callbacks may query/report or even
+    // unregister themselves without introducing a second cache authority.
+    ResourceBudgetCoordinator budgetCoordinator;
+    std::size_t observedUsage = 120u;
+    std::size_t reclaimCalls = 0u;
+    auto callbackLifetime = std::make_shared<int>(7);
+    std::weak_ptr<int> weakCallbackLifetime = callbackLifetime;
+    ResourceBudgetOwnerId ownerId = 0u;
+    ownerId = budgetCoordinator.RegisterOwner({
+        "fixture-cache",
+        100u,
+        [&]() {
+            const auto duringUsage = budgetCoordinator.Snapshot();
+            CHECK(duringUsage.size() == 1u);
+            return observedUsage;
+        },
+        [&, callbackLifetime](const ResourcePressure& pressure) {
+            ++reclaimCalls;
+            CHECK(pressure.usageBytes == 120u);
+            CHECK(pressure.softQuotaBytes == 100u);
+            CHECK(pressure.overageBytes == 20u);
+            const auto duringReclaim = budgetCoordinator.Snapshot();
+            CHECK(duringReclaim.size() == 1u);
+            CHECK(budgetCoordinator.ReportUsage(ownerId, pressure.softQuotaBytes));
+        }});
+    callbackLifetime.reset();
+    CHECK(!weakCallbackLifetime.expired());
+
+    auto budgetSnapshot = budgetCoordinator.RefreshUsage();
+    CHECK(budgetSnapshot.size() == 1u);
+    CHECK(budgetSnapshot[0].usageBytes == 120u);
+    CHECK(budgetSnapshot[0].softQuotaBytes == 100u);
+    CHECK(budgetSnapshot[0].OverSoftQuota());
+    CHECK(budgetCoordinator.RequestSoftReclaim() == 1u);
+    CHECK(reclaimCalls == 1u);
+    CHECK(budgetCoordinator.Snapshot()[0].usageBytes == 100u);
+    CHECK(budgetCoordinator.UpdateSoftQuota(ownerId, 160u));
+    observedUsage = 120u;
+    CHECK(budgetCoordinator.RequestSoftReclaim() == 0u);
+    CHECK(budgetCoordinator.UnregisterOwner(ownerId));
+    CHECK(weakCallbackLifetime.expired());
+    CHECK(budgetCoordinator.Snapshot().empty());
+
+    ResourceBudgetOwnerId selfRemovingOwner = 0u;
+    selfRemovingOwner = budgetCoordinator.RegisterOwner({
+        "self-removing",
+        32u,
+        []() { return std::size_t{64u}; },
+        [&](const ResourcePressure&) {
+            CHECK(budgetCoordinator.UnregisterOwner(selfRemovingOwner));
+        }});
+    CHECK(budgetCoordinator.RequestSoftReclaim() == 1u);
+    CHECK(budgetCoordinator.Snapshot().empty());
+
+    // Metrics vocabulary is frozen here for later RAW/PSD/AI/Region/IPC and
+    // LargeRaster instrumentation. Recording remains opt-in at the actual owner.
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::RawPreviewDecode, 1.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::PsdPreviewDecode, 2.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::AiPreviewDecode, 3.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::RegionDecode, 4.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::IpcRoundTrip, 5.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterFirstVisible, 6.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterViewportReady, 7.0);
+    PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterFullUpgrade, 8.0);
+    const std::wstring metricsSummary = PerformanceMetrics::Global().FormatSummary();
+    CHECK(metricsSummary.find(L"raw_preview_decode{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"psd_preview_decode{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"ai_preview_decode{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"region_decode{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"ipc_round_trip{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"large_raster_first_visible{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"large_raster_viewport_ready{") != std::wstring::npos);
+    CHECK(metricsSummary.find(L"large_raster_full_upgrade{") != std::wstring::npos);
 
     // PR03: base pixel formats must describe legacy 8-bit layouts without
     // changing the production decoder path, while leaving room for 16/float.
