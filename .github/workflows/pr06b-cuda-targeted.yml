@@ -135,10 +135,19 @@ jobs:
           python tools/pr06b_raw_cuda_gate.py --exe build/Qiewer.exe --output build/pr06b_raw_cuda_gate.csv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload PR06B evidence
+      - name: Publish PR06B evidence
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr06b-cuda-targeted-evidence-${{ github.run_id }}
-          path: build/pr06b_raw_cuda_gate.csv
-          if-no-files-found: error
+        shell: powershell
+        run: |
+          $path = 'build/pr06b_raw_cuda_gate.csv'
+          if (-not (Test-Path -LiteralPath $path)) { throw 'PR06B evidence CSV missing' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+          Write-Host "QIEWER_PR06B_EVIDENCE_SHA256=$hash"
+          Write-Host 'QIEWER_PR06B_EVIDENCE_BEGIN'
+          Get-Content -LiteralPath $path
+          Write-Host 'QIEWER_PR06B_EVIDENCE_END'
+          "## PR06B CUDA targeted evidence" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          "SHA256: ``$hash``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```csv' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          Get-Content -LiteralPath $path | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
