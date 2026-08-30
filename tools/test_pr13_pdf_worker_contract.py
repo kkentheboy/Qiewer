@@ -11,7 +11,7 @@ runtime = (root / "src/pdf_session_runtime.h").read_text(encoding="utf-8")
 vscode_build = (root / "tools/vscode_build.bat").read_text(encoding="utf-8")
 release_build = (root / "build_release.bat").read_text(encoding="utf-8")
 installer = (root / "installer/Qiewer.iss").read_text(encoding="utf-8")
-for token in ("currentPage_", "zoom_", "fit_", "pageRequestGeneration_"):
+for token in ("pageIndex_", "zoom_", "fit_", "pageRequestGeneration_"):
     assert token in runtime, f"PdfSessionRuntime authority token missing: {token}"
 assert "PdfWorkerClient" not in runtime
 assert "QiewerDocument" not in proxy + text_proxy + worker

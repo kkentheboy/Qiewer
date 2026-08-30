@@ -125,7 +125,10 @@ jobs:
       - name: Bootstrap core pinned dependencies
         timeout-minutes: 20
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
 
       - name: Bootstrap PDFium runtime
         shell: powershell
