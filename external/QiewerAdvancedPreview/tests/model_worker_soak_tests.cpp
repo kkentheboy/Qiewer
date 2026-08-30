@@ -28,7 +28,7 @@ namespace {
 
 constexpr auto kRequiredSoakDuration = std::chrono::minutes(15);
 constexpr auto kWindowDuration = std::chrono::minutes(5);
-constexpr std::uint32_t kWarmupRounds = 32u;
+constexpr std::uint32_t kWarmupRounds = 128u;
 
 bool Check(bool condition, const char* message) {
     if (condition) return true;
