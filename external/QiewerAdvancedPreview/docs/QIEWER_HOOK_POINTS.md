@@ -1,37 +1,39 @@
-# Qiewer 4.5.91 hook map
+# Qiewer AdvancedPreview hook map — Final HEAD
 
-This map was prepared against `Qiewer_4.5.91_last_normal_rect_fix`. Symbols matter more than line numbers when rebasing later.
+Status: **Current symbol map**. Do not use historical 4.5.91 line numbers or the retired first-integration bridge API.
 
-## `src/file_scan.cpp`
+## `src/advanced_preview_host.h/.cpp`
 
-- `IsImage()` / `ScanImageFolder()` enumeration: extend browse inclusion with `qiewer::integration::ShouldIncludeInBrowse()`.
-- sequence-candidate pre-index loop: call `ShouldRunSequenceDetection()` before grouping numeric filenames.
-- Do not perform `ProbeFileLightweight()` here; folder scans must stay extension-only.
+This is the Qiewer-owned integration authority.
 
-## `src/main.cpp`
+- current path/generation are the only commit identity for AdvancedPreview work;
+- `OnCurrentFileChanged`, `RequestProbe`, `RequestBrowse2D`, `RequestAdvanced`, environment requests and `ApplyCompletion` are the Host seam;
+- Host owns child-surface visibility/resize/input/mode/presentation;
+- pending heavy work remains bounded and stale completion is rejected.
 
-### Toolbar
-- command ID block near `kButtonSequence`: reserve a new non-conflicting ID. 4.5.91 already uses 1007 for `kEditSequenceFps`; the reference patch uses **1071**.
-- `CreateToolbarButtons()`: create Advanced button immediately after Sequence.
-- `CreateToolbarTooltips()`: register a dynamic tooltip.
-- `LayoutToolbarButtons()`: insert it between Sequence and Open only in normal browsing. Advanced mode gets its own toolbar profile, not `WorkspaceMode::Sequence` reuse.
-- `UpdateToolbarState()`: enabled state comes from `QiewerPreviewBridge::ButtonState()` after the current lightweight probe commits.
-- command switch near `case kButtonSequence`: enter `ButtonState().preferredMode`.
+## `src/ipc/model_worker_preview_bridge.h`
 
-### File change / generation
-- `Navigate()` / `NavigateTo()` eventually call `LoadCurrent()`: notify bridge of `CurrentSourcePath + loadGeneration_` before scheduling preview-owned work.
-- reuse existing fast-navigation/browse-settle mechanism for `DeferredPreview2D` instead of adding another timer family.
-- current-file lightweight probe should run off UI thread and be generation/path checked on commit.
+This bridges Host requests to the isolated model worker and binds shared-resource budgeting. It does not own Viewer navigation or generation.
 
-### Prefetch
-- `QueueAdjacentPrefetch()`, `QueueThumbnailStripPrefetch()` and generic `EnqueuePrefetchCandidates()` must filter PreviewCore-only items through `DecideBrowseRoute()`. Do not send models/EXR/HDR/TGA/DDS into the ordinary raster decoder merely because they now appear in `files_`.
+## `src/ipc/model_worker_client_win.h`
 
-### Rendering
-- create one host-owned child preview HWND covering the image viewport.
-- attach it once with `QiewerPreviewBridge::AttachSurface()`.
-- show it for PreviewCore-owned 2D or active Advanced mode; otherwise hide it and let existing D2D render normally.
-- resize it with the image viewport, not the full top-level window/toolbars.
+- launches/resets `QiewerModelWorker.exe`;
+- sends versioned RequestId + carried generation messages;
+- owns client-side pipe/process/job/transferred-handle lifetime;
+- resets broken transport and lets later requests relaunch the worker.
+
+## `tools/model_worker.cpp`
+
+Worker-side heavy model/scene/render execution. It may own execution-local scene/resources only. It must not acquire current path/mode/presentation authority.
+
+## `src/main.cpp` / ViewerApp implementation fragments
+
+ViewerApp remains the sole composition root. It routes file change, toolbar/input/navigation and viewport events to `AdvancedPreviewHost`. Do not add a second AdvancedPreview controller or duplicate Host state in an implementation fragment.
 
 ## `CMakeLists.txt`
 
-Recommended first integration: vendor this package under `external/QiewerAdvancedPreview`, set `QIEWER_PREVIEW_BUILD_HARNESS=OFF`, `add_subdirectory()`, and link `Qiewer::PreviewBridge`.
+Current main already vendors `external/QiewerAdvancedPreview`, builds the worker/integration targets and marks ViewerApp fragments as private implementation pieces. Future changes should modify current targets rather than re-running the original vendor/link recipe.
+
+## Regression boundary
+
+Any hook change must preserve ordinary raster fast paths, rapid-navigation no-parse-storm behavior, path+generation stale-result rejection, worker crash/reset, shared-surface lifetime and clean close/exit.

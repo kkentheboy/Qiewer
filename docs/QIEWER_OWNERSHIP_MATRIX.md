@@ -1,0 +1,43 @@
+# Qiewer Ownership Matrix
+
+Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A row identifies the writable authority; transport/adapters/workers do not inherit that authority merely because they execute work.
+
+| State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | none | `ViewerApp` | Host |
+| ordinary foreground/upgrade/prefetch eligibility | `ViewerPipelineRuntime` | `ViewerPipelineRuntime` | load/decode/presentation integration | existing viewer pipeline/load authority | pipeline/load runtime | none | owning ViewerApp/runtime | Host |
+| ordinary image load lifecycle | `ImageLoadRuntime` | `ImageLoadRuntime` methods | ViewerApp/pipeline | `ImageLoadRuntime` | `ImageLoadRuntime` | no separate cache | owning ViewerApp/runtime | Host |
+| ordinary browse CPU/GPU cache | `ImageCacheRuntime` | `ImageCacheRuntime` | viewer pipeline/presentation | carries request generation; does not mint a second generation | owner-specific in-flight cancellation | `ImageCacheRuntime` | owning ViewerApp/runtime | Host |
+| Compare panes/layout/current items | `CompareSessionRuntime` | `CompareSessionRuntime` | ViewerApp/Compare render | `CompareSessionRuntime` generation/ticket state | Compare runtime/async owner | Compare-local resources only | Compare runtime/ViewerApp | Host |
+| Sequence playback/resident frames | `SequenceSessionRuntime` | `SequenceSessionRuntime` | ViewerApp/sequence render | `SequenceSessionRuntime` | Sequence runtime | Sequence-local frame/GPU policy | Sequence runtime/ViewerApp | Host |
+| PDF document/page/search/gallery/zoom/fit/selection | `PdfSessionRuntime` | `PdfSessionRuntime` behavior methods | ViewerApp/PDF async façade | `PdfSessionRuntime` (`generation_`, page/search/gallery/export generations) | `PdfSessionRuntime` tokens | Host PDF session cache plus worker-local backend cache, each owned locally | `PdfSessionRuntime`/ViewerApp; worker client shutdown for process | Host authority + worker execution |
+| ordinary PDF parse/render/text backend work | PDF worker using `PdfDocumentSession` | worker backend state only | `PdfWorkerClient` | **none**; request carries Host generation | Host request/token; transport reset on failure | worker-local render cache/quota | `PdfWorkerClient` | Worker |
+| raster edit workspace lifecycle | `EditWorkspaceRuntime` | `EditWorkspaceRuntime` | ViewerApp/edit UI | workspace/runtime generation as defined by existing path | `EditWorkspaceRuntime` | preview resources owned by workspace/runtime | `EditWorkspaceRuntime` | Host |
+| document selection/history/Undo/Redo/dirty/revision | `DocumentSession` | `DocumentSession` | edit UI/render/save | session revision/generation semantics | workspace/session owner | history owned by `DocumentSession` | `EditWorkspaceRuntime` | Host |
+| persistent document canvas/object tree/resources/metadata | `QiewerDocument` | document import/adaptation/content mutation only | DocumentSession/render adapters | `contentRevision`; not async generation | none | referenced resources stay with their resource owner | containing document/workspace | Host |
+| recipe save queue/pending/failure snapshots | `RecipeSaveRuntime` | `RecipeSaveRuntime` | edit UI/lifecycle | `RecipeSaveRuntime` | `RecipeSaveRuntime` | save queue only | `RecipeSaveRuntime` | Host |
+| folder scan/fingerprint state | `FolderBrowseRuntime` | `FolderBrowseRuntime` | ViewerApp | owner-local generation/ticket | owner | owner-local scan state | `FolderBrowseRuntime` | Host |
+| temporary group/fallback/thumbnail bookkeeping | `TemporaryGroupRuntime` | `TemporaryGroupRuntime` | ViewerApp | owner-local generation/ticket | owner | owner-local | `TemporaryGroupRuntime` | Host |
+| OCR request/overlay lifecycle | existing OCR controller/runtime | OCR owner | ViewerApp/overlay | OCR owner | OCR owner | OCR-local | OCR owner/ViewerApp | Host |
+| PSD production edit/model/save state | existing PsdQuickEdit model/UI | existing PSD capability | PsdQuickEdit UI/render/save | existing PSD capability | existing PSD capability | existing PSD resources | PSD capability host | Host |
+| PSD normalized structure | `IPsdBackend` implementation (`CurrentBackend`) result | backend creates immutable snapshot | PSD adapter/tests | none | caller | none | caller | Host |
+| PSD `QiewerDocument` adaptation | read-only adapter result | `ToQiewerDocument` during adaptation | diagnostics/future shared document consumers | none | caller | resource references only | caller | Host |
+| AI production object identity/edit state | existing AiElementEdit system / `AiElementDocument` | existing AI capability | AI UI/render | existing AI worker/session authority | existing AI capability | existing AI resources | existing AI host/worker lifecycle | Host + existing AI worker where applicable |
+| AI neutral geometry/text/style/provenance | neutral normalizer output | importer/normalizer | retained scene/document shadow | none; carries provenance | caller | neutral content owner | caller | Host |
+| AI retained visibility/spatial/dirty rendering state | `AiRetainedScene` inside existing AI capability | existing AI render/edit bridge | retained renderer | does not create a second session generation | existing AI capability | retained-scene local structures | AI capability | Host |
+| RAW full decode execution | existing RAW worker | RAW worker | host RAW load path | Host request/generation remains authority | Host/worker lifecycle | RAW worker/core workspace | RAW worker parent/client | RAW worker process |
+| RawCore camera/raw-domain -> Working math | RawCore call within RAW worker | RawCore | RAW legacy-surface/display adapter | none | caller | transient CPU/CUDA workspace | caller/RAW worker | RAW worker process |
+| CUDA RawCore workspace | CUDA backend | CUDA driver for current request | RawCore | none | caller/fault fallback | CUDA backend workspace/budget | RawCore/worker teardown | RAW worker process/GPU |
+| AdvancedPreview current path/mode/generation/presentation | `AdvancedPreviewHost` | `AdvancedPreviewHost` | ViewerApp/bridge | `AdvancedPreviewHost` reuses Qiewer current path+generation | `AdvancedPreviewHost` | host/bridge-owned presentation references | `AdvancedPreviewHost` | Host |
+| heavy 3D scene/render execution | model worker through `ModelWorkerPreviewBridge` | model worker scene only | bridge/host | **none**; receives Host generation | Host resets/releases worker; transport reset | worker scene/texture resources | `ModelWorkerClient` / `AdvancedPreviewHost` | Worker |
+| shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
+| resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
+
+## Rules
+
+1. Only the Current owner/writer may mutate the state in its row.
+2. A Worker owns execution-local parser/render/cache state only; it never becomes the Session owner.
+3. `GenerationTag` is data. It does not grant permission to increment/invalidate a generation.
+4. ResourceBudget reclaim calls the registered owner. The coordinator never directly erases business objects.
+5. Adapters and shadow documents are read-only seams until a later Gate explicitly transfers authority.
+6. If a new state cannot be placed unambiguously in this table, architecture review is required before implementation.

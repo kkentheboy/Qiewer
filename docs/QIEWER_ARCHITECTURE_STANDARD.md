@@ -1,122 +1,154 @@
 # Qiewer Architecture Standard
 
-Version scope: Qiewer 4.5.167
+Status: **Current / Final Architecture Standard**  
+PR14 audit baseline: Qiewer 4.5.167, main `3551e27baad07686664e35af06aa63e3960ab48f`  
+Authority: this is the highest repository-wide architecture standard. Subsystem documents may add detail but must not contradict it.
 
-This document is the long-lived architecture contract for the viewer core. It describes ownership, call direction, asynchronous invalidation, and the boundary between platform/UI code and business/runtime code. A refactor phase is not complete merely because code moved to another file; the rules below must remain true in source and tests.
+## 1. Core rule: one writable authority per state
 
-## 1. Top-level ownership
+Qiewer keeps existing business owners and composes them through one `ViewerApp`. A new abstraction may transport, adapt, render, cache, or execute work, but it does not become the writable owner of state already owned by a Runtime/Session.
 
-`ViewerApp` is the Win32 composition root. It may own HWND/D2D presentation resources, translate Windows messages, route input, coordinate top-level modes, and perform platform-only operations that cannot live in portable runtimes.
+`ViewerApp` is the sole application composition root. It owns Win32/D2D presentation integration and coordinates capability runtimes. It is not a second store for business state already owned by those runtimes.
 
-Business/session state belongs to one dedicated owner. The current major owners are:
+Principal production owners are:
 
-- `ViewerPipelineRuntime`: foreground/upgrade/prefetch request authority and stale-result validation for ordinary viewer loading.
-- `ImageLoadRuntime`: ordinary image-load request state.
-- `ImageCacheRuntime`: CPU/GPU browse-cache policy and prefetch accounting.
-- `CompareSessionRuntime`: Compare pane/session state, Compare-specific pending work, generations, and worker bookkeeping.
-- `PdfSessionRuntime`: PDF document/page/search/gallery operation state and PDF-specific cache/request authority.
-- `SequenceSessionRuntime`: sequence playback/session state.
-- `EditWorkspaceRuntime`: normal raster edit-workspace lifetime, prepared-proxy authority, save/recipe integration, and ownership of the active raster document/session pair.
-- `QiewerDocument`: persistent editable document content for the active raster document: canvas, object identity/structure, transform, mask/resource references, visibility/compositing fields, and content snapshots. It does not own UI/session state, workers, Undo/Redo, dirty state, or request generations.
-- `DocumentSession`: the one writable history/dirty/revision authority for the active raster document. PR07 evolves the previous `EditSession` authority in place; the temporary `EditSession` source alias is not a second owner or second storage copy.
-- `RecipeSaveRuntime`: asynchronous recipe-save queue, worker, generations, pending accounting and failed-save snapshots.
-- `FolderBrowseRuntime`: folder-scan/fingerprint state.
-- `TemporaryGroupRuntime`: temporary-group state and thumbnail/fallback bookkeeping.
+- ordinary request eligibility: `ViewerPipelineRuntime`;
+- ordinary load/generation lifecycle: `ImageLoadRuntime`;
+- ordinary browse CPU/GPU cache policy: `ImageCacheRuntime`;
+- Compare session/panes: `CompareSessionRuntime`;
+- Sequence playback/session: `SequenceSessionRuntime`;
+- PDF page/search/gallery/zoom/selection/generation: `PdfSessionRuntime`;
+- raster workspace lifecycle: `EditWorkspaceRuntime`;
+- selection/history/Undo/Redo/dirty/revision semantics: `DocumentSession` (the evolved `EditSession`; the old name is only a type alias);
+- persistent document content: `QiewerDocument`;
+- recipe-save queue/lifecycle: `RecipeSaveRuntime`;
+- folder browse/fingerprint state: `FolderBrowseRuntime`;
+- temporary group state: `TemporaryGroupRuntime`;
+- 3D/AdvancedPreview host state and final commit eligibility: `AdvancedPreviewHost`;
+- PSD production UI/edit/save state: the existing PsdQuickEdit model; `IPsdBackend`/`QiewerDocument` adapters are read-only normalization seams;
+- AI production object/session identity: the existing AiElementEdit system; neutral/retained structures extend rendering without creating another session owner.
 
-The same business state must not also exist as a second mutable copy in `ViewerApp` or another runtime. In particular, a document must not acquire a second writable history/dirty/revision authority beside `DocumentSession`.
+The full writer/reader/cancel/cache/shutdown table is in `docs/QIEWER_OWNERSHIP_MATRIX.md`.
 
-## 2. Main viewer call direction
+## 2. Allowed dependency direction
 
-The normal browse/display chain is:
+Normal direction is:
 
-`Navigation -> ViewerPipelineRuntime / ImageLoadRuntime -> decoder -> ImageCacheRuntime -> display commit -> speculative prefetch`
+```text
+Win32/UI intent
+  -> existing Runtime/Session authority
+  -> capability service / decoder / backend / worker client
+  -> neutral data, ImageRendition or worker result
+  -> authority CanCommit/current-result check
+  -> ViewerApp presentation
+```
 
-Rules:
+Adapters point from existing production models toward shared contracts. Shared contracts do not reach upward and mutate Session/UI state.
 
-1. Navigation selects intent; it does not implement a private loader or cache.
-2. A request receives one request identity/generation authority.
-3. Decoding may run in a worker, but the result is not presentation-authoritative until the owning runtime accepts it as current.
-4. Cache insertion and cache lookup belong to the cache owner; callers must not keep a parallel cache with the same semantic key.
-5. Prefetch is speculative and must never become a second foreground navigation path.
-6. Stale results are dropped before they mutate the visible state.
+Forbidden architecture shapes include:
 
-## 3. Common asynchronous lifecycle
+- a second writable authority for the same state;
+- a Global Decode Scheduler above `ViewerPipelineRuntime`/capability runtimes;
+- a Global CacheManager that owns module eviction policy;
+- Worker processes that own current file/page/zoom/selection/mode/generation;
+- a renderer that guesses source color space or increments generation;
+- a parallel `EditSession` beside `DocumentSession`;
+- ordinary JPG/PNG forced through Document, IPC, OIIO, or another heavy backend only for architectural uniformity.
 
-Every important asynchronous path must be auditable as:
+## 3. ViewerApp physical shape
 
-`Begin -> identify -> cancel/invalidate -> work -> validate current -> deliver/commit -> account completion -> shutdown/join`
+`ViewerApp` remains one class and one composition root. PR01 moved responsibilities into private implementation fragments such as `viewer_app_chrome.inc`, `viewer_app_edit.inc`, `viewer_app_pdf.inc`, and `viewer_app_sequence.inc`. Those files are not independent controllers and must not acquire duplicated state.
 
-Required properties:
+Physical file size is not the architecture metric. Ownership and dependency direction are.
 
-- request identity is monotonic or otherwise unambiguous;
-- cancellation and generation invalidation agree on which result is current;
-- completion accounting cannot underflow or leave a permanent busy state;
-- queued work can be discarded during shutdown;
-- a late result cannot overwrite a newer request;
-- worker lifetime has an explicit stop/join path;
-- `CancelSynchronousIo` and similar Win32-only interruption remain platform operations even when the worker itself is runtime-owned.
+## 4. Shared data contracts
 
-`UiAsyncGate`, `ViewerPipelineRuntime`, Compare/PDF async runtimes and the save runtime are the shared patterns. New code should extend these patterns rather than create another independent request/cancel protocol.
+The public raster contract is:
 
-## 4. Compare boundary
+- `ImageSurface`: immutable pixel/resource backing plus pixel/color descriptor;
+- `ImageRendition`: source/output dimensions, quality/provenance, generation and working/display surfaces;
+- `SurfaceView`: bounded view into a surface;
+- `RegionRequest`: source/rect/resolution/halo/quality plus immutable `GenerationTag`;
+- `GenerationTag`: transported read-only generation identity.
 
-Compare owns Compare-specific state: pane assignment, active pane, layout, synchronization/follow flags, family navigation, pane transforms, Compare request generations and Compare worker bookkeeping.
+`DecodedImage` remains a compatibility model where existing paths still need it. Adapter retention is intentional; it is not a second Surface authority. Do not delete legacy adapters without measured capability/performance benefit and a dedicated Gate.
 
-Compare must not implement a second general-purpose image decoder/cache contract. It may orchestrate Compare-specific loads using the shared image-load source/proxy/decoder infrastructure. D2D presentation objects may remain in `ViewerApp` when their lifetime is tied to the render target.
+See `docs/QIEWER_DATA_AND_COLOR_CONTRACT.md`.
 
-## 5. PDF and Sequence boundary
+## 5. Resource and async model
 
-PDF and Sequence are capabilities, not alternate copies of the ordinary viewer.
+`ResourceBudgetCoordinator` coordinates owner registration, soft quota, observed pressure and owner reclaim callbacks. It does **not** own PDF pages, Sequence frames, RAW workspaces, PSD resources, AI retained data or 3D textures, and it does not decide their eviction policy.
 
-- PDF owns PDF document/page/search/gallery state and PDF-specific page caches.
-- Sequence owns playback/frame/session state.
-- Both reuse the common stale-result/lifecycle rules.
-- PDF UI-only state may be surfaced through the PDF runtime, but request generations, cancellation tokens, queues and caches have one storage owner only.
-- D2D/Win32 presentation lifetime stays in the platform/UI layer when it cannot be portable.
+Async paths must have an explicit owner, RequestId/ticket where applicable, cancel authority, generation authority, commit check and shutdown owner. Only the owning Runtime/Session may increment or invalidate its generation. Surfaces, IPC headers, render nodes and workers may only carry `GenerationTag`/the supplied generation value.
 
-## 6. Edit boundary
+See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
-`EditWorkspaceRuntime` owns the lifetime of the normal raster edit workspace. Persistent document content lives in `QiewerDocument`; editable action/history state has one writable history/dirty/revision authority, `DocumentSession`. PR07 intentionally evolves the previous `EditSession` in place rather than introducing a parallel session. Existing raster render/save helper names may remain during migration when they refer to the same state and behavior.
+## 6. Document model
 
-For the PR07 raster adapter, entering the normal raster workspace creates one raster-root `QiewerDocument` from the current source and keeps existing non-destructive raster edit behavior under `DocumentSession`. Leaving the workspace resets that document. Persistent document content must not absorb UI-only tool state, worker lifetime, busy flags, or asynchronous request ownership.
+`QiewerDocument` stores persistent content only: canvas, object/layer tree, resource references, metadata and content revision. It does not store selection, tool state, Undo/Redo cursor, dirty state, busy state or worker lifetime.
 
-PSD Quick Edit and AI Element Edit remain separate editors in PR07. They are not attached to `QiewerDocument`/`DocumentSession` until their dedicated migration work; they share shell/theme/integration conventions where appropriate but are not routed through the normal raster session prematurely.
+`DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
 
-Recipe preview/save background work must have an explicit owner. Save queue/generation/failure accounting belongs to `RecipeSaveRuntime`; the Win32/WIC disk commit may stay in `ViewerApp` as a platform operation.
+PSD and AI adapters can populate normalized `QiewerDocument` shadow/content representations without taking edit/session/save authority. Unsupported objects keep provenance/fallback rather than being silently flattened into a second model.
 
-## 7. Presentation-state exception
+See `docs/QIEWER_DOCUMENT_MODEL.md`.
 
-The architecture rule is about semantic ownership, not mechanical line count. It is valid for `ViewerApp` to own:
+## 7. Process boundary
 
-- HWND/control handles;
-- D2D brushes/bitmaps/render targets tied to the current render target;
-- transient pointer/drag coordinates;
-- top-level mode-transition animation state;
-- platform cancellation calls that require native thread handles.
+Process isolation is an execution boundary, not a business-state boundary.
 
-It is not valid for `ViewerApp` to regain a second copy of session/business state merely to simplify a call site.
+- RAW: the existing RAW worker owns decode execution; after LibRaw unpack, supported Bayer files use production RawCore, with guarded legacy fallback. PR06B adds optional CUDA acceleration with the frozen CPU math as fallback.
+- 3D: `AdvancedPreviewHost` owns current path/generation/mode/presentation decisions; `ModelWorkerPreviewBridge`/model worker execute heavy model/render work and return leased shared surfaces.
+- ordinary PDF: `PdfSessionRuntime` owns current page/zoom/selection/generation; the PDF worker executes the existing `PdfDocumentSession` WinRT `Windows.Data.Pdf` backend work.
+- AI: AiElementEdit's PDFium/native recovery remains its object import/edit backend. It is not the ordinary PDF backend.
 
-## 8. Source hygiene and dead-code removal
+IPC uses versioned headers, RequestId, carried generation, resource ids and `ResourceLease`. Worker crash/reset invalidates transport state; a worker result still requires host-authority currentness before presentation.
 
-A source/controller is removable only after all four checks are satisfied:
+See `docs/QIEWER_PROCESS_BOUNDARY.md`.
 
-1. it is absent from production build inputs;
-2. no production source includes it;
-3. no production call site references its symbols;
-4. replacement behavior is covered by a source contract, C++ test, or documented manual-only acceptance item.
+## 8. Color authority and fast-path protection
 
-Deleted `viewer_*_controller` files must not return as a parallel architecture.
+The only allowed color direction is:
 
-## 9. Phase completion Gate
+```text
+Source metadata/camera data
+  -> Input Transform
+  -> Working
+  -> Display Transform
+  -> DisplayPrepared
+  -> Monitor/HDR output
+```
 
-A modularization phase is complete only after:
+A stage that receives Working or DisplayPrepared pixels must not repeat an earlier transform. RAW Core owns camera/raw-domain to working math, not monitor ICC. Renderers do not infer color identity from pixels.
 
-1. ownership/call-chain audit;
-2. source validation;
-3. relevant C++/contract tests;
-4. Windows MSVC Release build;
-5. full CTest with no prior PASS becoming FAIL.
+Ordinary JPEG/PNG and other established fast paths remain direct unless a measured feature requires otherwise. Shared abstractions must be zero/near-zero overhead adapters on those paths.
 
-`Phase 10 / architecture complete` additionally requires the repository audit records to match the current source. GitHub-hosted CI and local Windows validation are reported separately; a runner that never starts is not a source failure and is not a passing Gate.
+## 9. Format-specific current state
 
-Real Explorer, installer, DPI/multi-display and visual behavior remain a separate final Windows acceptance layer and cannot be inferred from source/CTest alone.
+- LargeRaster capability flags are truthful: legacy full-frame sources report no region/native-pyramid support until a backend actually performs partial source decode.
+- PSD `CurrentBackend` exposes normalized read-only structure; PhotoshopAPI was not adopted into Final HEAD and is not a hard dependency.
+- AI has renderer-neutral geometry/text/style/provenance plus retained spatial/dirty structures, while existing object identity/PDFium/native recovery remain authoritative import/edit machinery.
+- CUDA RawCore is an optional production accelerator. CPU fallback remains mandatory.
+- OpenImageIO LargeRaster, PhotoshopAPI backend, Clipper2, OpenColorIO-as-authority, Poppler, Skia and other unmerged candidates are not current architecture.
+
+## 10. Migration and deletion rule
+
+High-risk replacement follows:
+
+`Adapter -> Shadow -> Gate -> Switch -> Fallback -> Delete old`.
+
+Old production code may be deleted only when the replacement owns the intended authority, fallback/unsupported behavior is understood, targeted + full Gate pass, and relevant real Windows acceptance has passed. A conditional dependency cannot become a hard dependency before its own compatibility/performance/quality Gate.
+
+## 11. Documentation rule
+
+Architecture-changing code must update these documents in the same PR:
+
+- `QIEWER_ARCHITECTURE_STANDARD.md`
+- `QIEWER_OWNERSHIP_MATRIX.md`
+- `QIEWER_DATA_AND_COLOR_CONTRACT.md`
+- `QIEWER_RESOURCE_AND_ASYNC_RULES.md`
+- `QIEWER_DOCUMENT_MODEL.md`
+- `QIEWER_PROCESS_BOUNDARY.md`
+- `QIEWER_DEVELOPMENT_RULES.md`
+
+Historical phase documents are evidence only and must be visibly marked Historical/Superseded. Code and current docs disagreeing is an architecture Gate failure.

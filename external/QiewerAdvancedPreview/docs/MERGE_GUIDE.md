@@ -1,43 +1,35 @@
-# Merge guide
+# AdvancedPreview current-main maintenance guide
 
-## 1. Vendor the module
+Status: **Current**. The module is already merged into Qiewer; do not repeat the historical vendor/`QiewerPreviewBridge` integration procedure.
 
-Place this directory at `Qiewer/external/QiewerAdvancedPreview` (or another stable location). Run `external/QiewerAdvancedPreview/tools/prepare_deps.ps1` once in the same VS developer environment used by Qiewer.
+## 1. Keep the existing boundary
 
-Add the subdirectory and link `Qiewer::PreviewBridge`. Do not copy loader/renderer implementation into `src/main.cpp`.
+Current integration is:
 
-## 2. Extend browse enumeration first
+- `src/advanced_preview_host.*`: Qiewer-owned Host authority and UI/presentation integration;
+- `src/ipc/model_worker_preview_bridge.h`: bridge between Host and process transport;
+- `src/ipc/model_worker_client_win.h`: worker process/pipe/lease client;
+- `tools/model_worker.cpp`: heavy model worker entry;
+- `external/QiewerAdvancedPreview`: PreviewCore and rendering implementation.
 
-Use the extension-only route helper. Verify normal JPG/RAW folder behavior remains unchanged before wiring rendering.
+Do not copy PreviewCore implementation into `src/main.cpp` and do not create another controller around the Host.
 
-Then filter Qiewer's prefetch queues so newly browseable 3D/HDR files cannot fall into the ordinary raster decoder.
+## 2. Browse routing
 
-## 3. Add the button/probe
+Extension/lightweight routing stays cheap during rapid navigation. Model/deferred-preview formats must not accidentally enter the ordinary raster prefetch/decode path merely because they are in folder enumeration.
 
-Create the Advanced Preview button after Sequence. On current-file change:
+## 3. Advanced mode
 
-- apply `OnCurrentFileChanged(path,generation)` synchronously (no I/O);
-- queue `ProbeCurrentLightweight()` on an existing Qiewer background lane;
-- commit probe only if path/generation still match;
-- update button enabled state + tooltip.
+ViewerApp sends user intent to `AdvancedPreviewHost`. The Host owns current path/generation/mode/presentation. Heavy model/environment work may cross to `QiewerModelWorker`; returned surfaces are presented only after Host currentness checks.
 
-## 4. Add Preview2D routing
+Input/navigation remains Host-owned. Worker controls are execution commands, not authority transfer.
 
-For EXR/HDR/PIC/TGA/DDS normal browsing, use `DecideBrowseRoute()`.
-During fast navigation show a placeholder/previous frame and use the existing settle mechanism. Once settled, queue `PrepareBrowse2D()` and UI-commit it. Route Qiewer wheel/pan gestures to `Zoom()` / `Pan()` while this Preview2D surface is visible; this path has its own fit-based 2D zoom/pan and does not require `DecodedImage`.
+## 4. Resource/process behavior
 
-## 5. Add Advanced mode
+Shared DXGI surfaces use the common IPC `ResourceLease` contract. Broken worker transport is reset and may be relaunched by later requests. ResourceBudget coordinates pressure but does not own model textures/scene eviction semantics.
 
-Clicking the button queues `PrepareAdvanced(preferredMode)`. Show the preview child HWND after successful commit. Switch toolbar to `ToolbarActions()` for that profile.
+## 5. Regression Gate
 
-For Model/PBR, queue `PrepareEnvironment()` only **after** the model is visible. Environment failure must not fail the model itself.
+Before accepting AdvancedPreview changes, test ordinary Qiewer paths plus model rapid-browse placeholder behavior, model entry/exit, HDR 2D/360, PBR, TGA/DDS as applicable, repeated fast switching, resize/DPI, worker crash/restart and immediate close during heavy work.
 
-## 6. Input and navigation
-
-Route pointer/wheel/key events to Bridge only while Advanced mode is active. `PreviewCommandEffect` deliberately returns Open/Previous/Next/Exit as host intents; Qiewer performs those actions so file navigation stays single-source.
-
-## 7. Regression gate
-
-Before accepting the merge, test ordinary Qiewer behavior plus: model placeholder in rapid browse, model entry/exit, HDR 2D and 360, PBR entry, TGA/DDS, repeated fast switching, and immediate application close during a heavy prepare.
-
-The module is integrated into the current Qiewer mainline. Use `QIEWER_HOOK_POINTS.md` and current symbols when rebasing; do not rely on historical line numbers.
+Architecture changes must also keep `docs/QIEWER_PROCESS_BOUNDARY.md`, `QIEWER_OWNERSHIP_MATRIX.md` and the documentation contract synchronized.

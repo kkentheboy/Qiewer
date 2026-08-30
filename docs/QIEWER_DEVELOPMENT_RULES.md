@@ -1,0 +1,50 @@
+# Qiewer Development Rules
+
+Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTURE_STANDARD.md` first.
+
+1. **No second writable authority.** Find the current owner before adding state.
+2. **No Global Decode Scheduler.** Existing Viewer/capability runtimes keep scheduling and commit authority.
+3. **No Global CacheManager.** `ResourceBudgetCoordinator` coordinates pressure/quota only; each owner keeps its eviction policy.
+4. **Worker != Session Owner.** Moving parse/decode/render to a process never moves current file/page/zoom/selection/mode/generation by implication.
+5. **Generation is owner-only.** Only the original Runtime/Session increments/invalidates it. Surface/IPC/render nodes carry immutable `GenerationTag` only.
+6. **No DocumentSession/EditSession double write.** `EditSession` is a compatibility alias of `DocumentSession`, not a second model.
+7. **QiewerDocument is persistent content only.** No selection/tool/Undo cursor/dirty/busy/thread/worker state in it.
+8. **Protect ordinary fast paths.** JPG/PNG and established ordinary browse paths are not forced through Document/OIIO/IPC/heavy structured backends for uniformity.
+9. **Truthful capabilities only.** Region/NativePyramid is advertised only when the backend performs real source partial/native-pyramid decode.
+10. **One color contract.** Source -> Input Transform -> Working -> Display Transform -> DisplayPrepared -> Monitor/HDR; no renderer guessing and no double transform.
+11. **Large caches register pressure deliberately.** Registration does not transfer cache ownership to ResourceBudget.
+12. **Every new async path declares Owner / RequestId-or-ticket / Cancel / Generation / CanCommit / Shutdown.** Missing one is an architecture failure.
+13. **High-risk replacement uses Adapter -> Shadow -> Gate -> Switch -> Fallback -> Delete old.** Do not combine all stages into one irreversible replacement.
+14. **Conditional third party stays conditional until Gate.** Unmerged/ungated dependencies cannot become hard build/runtime requirements.
+15. **PSD backend changes go through `IPsdBackend`.** Import parity and Save Authority are separate Gates. PhotoshopAPI is not current Final HEAD production backend.
+16. **AI reuses existing identity/worker/PDFium/native recovery.** Do not create another VectorDocument, AI worker, or general PDF parser.
+17. **Ordinary PDF remains distinct from AI PDFium.** Current ordinary backend is WinRT `Windows.Data.Pdf` behind the PDF worker façade.
+18. **3D Host remains authority.** `AdvancedPreviewHost` decides current path/generation/mode/presentation; model worker only executes heavy work.
+19. **RawCore color boundary stays Working.** CUDA is optional acceleration with CPU fallback; neither path owns monitor ICC/UI state.
+20. **Interface change => whole-repo old-reference search.** Include `src`, `external`, tests/contracts, CMake/workflow, audits and generators.
+21. **Do targeted validation before the full Gate.** Do not use self-hosted CI as a one-error-at-a-time syntax debugger.
+22. **Do not weaken Gates to get green.** Thresholds, baselines, samples, statistics and acceptance semantics are immutable unless the validation tool itself is proven wrong.
+23. **Architecture code and docs move together.** An architecture-changing PR updates the affected current docs and doc contract.
+24. **Historical docs are not current standards.** `PHASE0_10_*` is evidence only when marked Historical/Superseded.
+25. **Shell/Thumbnail safety remains independent.** Root `AGENTS.md` Shell/Thumbnail rules cannot be overridden by architecture cleanup.
+
+## Dependency status at PR14 baseline
+
+Adopted/current:
+
+- existing LibRaw/OpenCV/libjpeg/TinyEXR and module dependencies already in the product;
+- WinRT `Windows.Data.Pdf` for ordinary PDF;
+- PDFium runtime only inside AI Element Edit semantics;
+- optional CUDA RawCore production accelerator with CPU fallback.
+
+Not current hard production architecture unless a later independent Gate changes it:
+
+- OpenImageIO LargeRaster backend;
+- PhotoshopAPI PSD backend;
+- Clipper2;
+- OpenColorIO as Qiewer color authority;
+- Poppler/Skia/lib2geom/Vello/HarfBuzz/FreeType as default replacements.
+
+## Before modifying Runtime / Cache / Surface / Document / Color / Worker
+
+Read the corresponding current document first, identify the row in `QIEWER_OWNERSHIP_MATRIX.md`, and state in the PR which existing owner remains authoritative. If you cannot do that without inventing another owner, stop the design and resolve the architecture first.

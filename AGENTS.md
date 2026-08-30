@@ -3,6 +3,13 @@
 ## 适用范围
 本文件适用于整个 Qiewer 仓库；子目录存在更具体的 `AGENTS.md` 时同时遵守。
 
+## Architecture First
+- `docs/QIEWER_ARCHITECTURE_STANDARD.md` 是当前仓库最高架构标准；长期架构修改必须以 Final HEAD 代码事实和该标准为准。
+- 修改 Runtime / Cache / Surface / Document / Color / Worker 前，先读对应的 `docs/QIEWER_OWNERSHIP_MATRIX.md`、`QIEWER_DATA_AND_COLOR_CONTRACT.md`、`QIEWER_RESOURCE_AND_ASYNC_RULES.md`、`QIEWER_DOCUMENT_MODEL.md`、`QIEWER_PROCESS_BOUNDARY.md`、`QIEWER_DEVELOPMENT_RULES.md`。
+- 禁止建立第二 writable authority、Global Decode Scheduler 或 Global CacheManager；Worker 不自动成为 Session Owner；Generation 只能由原 Runtime/Session authority 递增/失效。
+- 架构代码变化必须同步更新受影响的 current docs；`PHASE0_10_*` 等 Historical/Superseded 文档不得当作当前标准。
+- 子目录 `AGENTS.md` 可以增加更具体规则，但不得覆盖本文件的 Architecture、Thumbnail 或 Shell 安全边界。
+
 ## 接管、续跑与 GitHub 长任务
 - 本批首次接管时才读取当前 TASK、根目录 `AGENTS.md`、`CHATGPT_BUILD_LESSONS.md`、相关 workflow 和必要文件；内容未变化时，后续 turn、超时恢复或用户说“继续”不得重新读取、重扫仓库或重跑已 PASS 项。
 - 续跑直接复用已确认的 Branch/HEAD、Commit、PR/Run、已 PASS Gate、失败日志和下一执行点；只有外部状态可能变化时才检查对应 PR/Run。
@@ -25,7 +32,7 @@
 
 ## Shell 集成规则
 - Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证，未检查 CLSID、DLL 路径/版本、ProgID、`TypeOverlay` 前不得先归因缓存。
-- 程序小标只服从 Windows 当前真实默认启动程序：优先 `UserChoice\ProgId`，否则扩展名真实默认 ProgID；`OpenWithProgids` 绝不能当默认程序。
+- 程序小标只服从 Windows 当前真实默认启动程序：优先 `UserChoice\\ProgId`，否则扩展名真实默认 ProgID；`OpenWithProgids` 绝不能当默认程序。
 - 仅在真实默认程序不存在时，Qiewer 才可按既定规则临时写空 `TypeOverlay`；必须备份原值并在真实默认程序出现、关闭接管或卸载时恢复；非空第三方值永远优先。
 - `DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立，不得挪用其他层修问题。
 - 安装、应用内修复、验证、升级迁移、卸载逻辑必须一致；只恢复 Qiewer 自己写入且仍由 Qiewer 持有的值。

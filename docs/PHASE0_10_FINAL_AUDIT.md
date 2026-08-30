@@ -1,5 +1,7 @@
 # Qiewer Phase 0-10 Final Audit
 
+> **Status: Historical / Superseded.** This document records the pre-PR00A architecture baseline around Qiewer 4.5.167. It is evidence only. The current architecture authority is `docs/QIEWER_ARCHITECTURE_STANDARD.md` plus the PR14 current-document set.
+
 Version: 4.5.167
 
 This record closes the original modularization plan at source/ownership level. It intentionally separates source architecture, local Windows automation, GitHub-hosted automation, and real Windows UI/Explorer acceptance.
@@ -8,21 +10,21 @@ This record closes the original modularization plan at source/ownership level. I
 
 | Phase | Result | Evidence |
 | --- | --- | --- |
-| 0 - architecture standard | PASS | `docs/QIEWER_ARCHITECTURE_STANDARD.md` is the canonical ownership/call-chain contract. |
-| 1 - dead-file audit | PASS | retired `viewer_*_controller` stems are absent and guarded by `tools/test_architecture_ownership_contract.py`; migration mapping is in `docs/PHASE0_10_MIGRATION_LEDGER.md`. |
-| 2 - internal ID/timer conflicts | PASS | timer uniqueness contract remains registered in the full test suite. |
-| 3 - common behavior standards | PASS | `UiAsyncGate`, viewer pipeline and capability async runtimes provide Begin/Cancel/current-result validation patterns; common authority contract is in the test suite. |
-| 4 - Navigation/Loader/Cache/Prefetch/Display | PASS | ordinary viewing has dedicated pipeline/load/cache owners; no retired navigation/cache controller is present. |
-| 5 - Compare | PASS | `CompareSessionRuntime` owns Compare pane/session/generation/worker bookkeeping; shared image source/async authority is reused instead of restoring a general duplicate controller. |
-| 6 - PDF/Sequence | PASS | capability-specific session runtimes own PDF/Sequence state while using common invalidation/current-result rules. |
-| 7 - EditWorkspace | PASS | normal raster edit lifetime is owned by `EditWorkspaceRuntime`/`EditSession`; PSD Quick Edit and AI Element Edit remain separate capability implementations. |
-| 8 - background lifecycle | PASS | principal async owners, invalidation, validation and shutdown paths are enumerated in `docs/ASYNC_OWNERSHIP_MATRIX.md`; save queue/worker/generation/accounting is owned by `RecipeSaveRuntime`. |
-| 9 - ViewerApp semantic slimming | PASS | business/session owners exist as dedicated runtime members and retired duplicate controller state is guarded against return; Win32/D2D presentation and platform-only interruption remain allowed in the composition layer. |
-| 10 - final source audit | LOCAL PASS / REMOTE INFRA BLOCKED | local MSVC Release Build, Source Validation, CTest and Thumbnail Provider probe passed at baseline `ea5f35e4`; GitHub-hosted job currently fails before runner assignment and therefore has executed no source Gate steps. |
+| 0 - architecture standard | PASS | `docs/QIEWER_ARCHITECTURE_STANDARD.md` was the canonical ownership/call-chain contract for this historical phase. |
+| 1 - dead-file audit | PASS | retired `viewer_*_controller` stems were absent and guarded by `tools/test_architecture_ownership_contract.py`; migration mapping is in `docs/PHASE0_10_MIGRATION_LEDGER.md`. |
+| 2 - internal ID/timer conflicts | PASS | timer uniqueness contract remained registered in the full test suite. |
+| 3 - common behavior standards | PASS | `UiAsyncGate`, viewer pipeline and capability async runtimes provided Begin/Cancel/current-result validation patterns. |
+| 4 - Navigation/Loader/Cache/Prefetch/Display | PASS | ordinary viewing had dedicated pipeline/load/cache owners; no retired navigation/cache controller was present. |
+| 5 - Compare | PASS | `CompareSessionRuntime` owned Compare pane/session/generation/worker bookkeeping at this baseline. |
+| 6 - PDF/Sequence | PASS | capability-specific session runtimes owned PDF/Sequence state using common invalidation/current-result rules. |
+| 7 - EditWorkspace | PASS | normal raster edit lifetime was owned by `EditWorkspaceRuntime`/then-`EditSession`; PSD Quick Edit and AI Element Edit were separate capability implementations. |
+| 8 - background lifecycle | PASS | principal async owners were enumerated in the then-current async matrix. |
+| 9 - ViewerApp semantic slimming | PASS | business/session owners existed as dedicated runtime members; Win32/D2D presentation remained in the composition layer. |
+| 10 - final source audit | LOCAL PASS / REMOTE INFRA BLOCKED | local Release Build, Source Validation, CTest and Thumbnail Provider probe passed at the recorded historical baseline; hosted automation had not run. |
 
-## Local Windows baseline evidence
+## Historical local Windows baseline evidence
 
-Baseline before documentation-only final-audit commits: `ea5f35e46ed4d7343b6c984e7344a8c1f38d9c7b`.
+Baseline before the original documentation-only final-audit commits: `ea5f35e46ed4d7343b6c984e7344a8c1f38d9c7b`.
 
 - MSVC Release all-target build: PASS
 - Source Validation: PASS (151 source files)
@@ -30,16 +32,10 @@ Baseline before documentation-only final-audit commits: `ea5f35e46ed4d7343b6c984
 - independent Thumbnail Provider probe: PASS
 - worktree: clean
 
-The subsequent architecture documentation and architecture-contract commits do not modify production C++ behavior. The architecture contract was strengthened to require the three persistent evidence documents and the existing single-owner runtime members.
+## Historical GitHub Windows Gate note
 
-## GitHub Windows Gate status
+At that time the workflow still targeted GitHub-hosted Windows and observed attempts stopped before runner assignment. This status is historical and **must not** be used to describe the current Gate. PR00A later established the current `[self-hosted, Windows, X64]` workflow.
 
-The GitHub workflow is still the authoritative hosted automation entry. The latest observed failed attempts terminated before any workflow step was assigned to a runner (`steps=[]`, no runner id/name). `windows-2022` remains a supported hosted runner label. Therefore:
+## Historical acceptance boundary
 
-- this is not evidence of a compiler/test regression;
-- this is not a passing remote Gate;
-- Phase 10 hosted status remains blocked until a runner actually executes Bootstrap -> Configure -> Build -> Source Validation -> CTest.
-
-## Remaining acceptance boundary
-
-Architecture completion does not certify installed Windows behavior. The following remain in the separate final real-machine acceptance stage: ordinary images/rapid navigation, Compare, PDF, animated/sequence formats, PSD/AI editors, RAW/HDR/EXR, OCR, edit enter/exit, drag/drop, Explorer thumbnails/associations, installer behavior, 4K/DPI/multi-display, animations, stress switching and exit/process cleanup.
+This record did not certify installed Windows behavior. Subsequent PR00A-PR13/PR06B architecture work and PR14 supersede its architecture descriptions. Use the current document set and Final Acceptance for release decisions.
