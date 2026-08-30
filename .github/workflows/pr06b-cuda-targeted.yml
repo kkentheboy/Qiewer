@@ -103,8 +103,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $previewReady = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+            if ($LASTEXITCODE -eq 0) {
+              $previewReady = $true
+              break
+            }
+            if ($attempt -lt 3) {
+              Write-Warning "AdvancedPreview bootstrap attempt $attempt/3 failed; retrying after $($attempt * 10)s"
+              Start-Sleep -Seconds ($attempt * 10)
+            }
+          }
+          if (-not $previewReady) { throw 'AdvancedPreview bootstrap failed after 3 attempts' }
 
       - name: Configure Release
         shell: powershell
