@@ -149,8 +149,9 @@ jobs:
         continue-on-error: true
         shell: powershell
         run: |
-          & cmake --build build --verbose *>&1 | Tee-Object -FilePath build/build-output.log
+          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
           $buildExit = $LASTEXITCODE
+          Get-Content -LiteralPath build\build-output.log
           if ($buildExit -ne 0) { exit $buildExit }
 
       - name: Publish build diagnostic to PR checkpoint
