@@ -51,14 +51,30 @@ function Get-PinnedLargeArchive(
         Remove-Item -LiteralPath $Destination -Force
     }
 
+    $curl = (Get-Command curl.exe -ErrorAction Stop).Source
     $partial = "$Destination.part"
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (Test-Path -LiteralPath $partial) {
             Remove-Item -LiteralPath $partial -Force
         }
         try {
-            Write-Host "[INFO] Downloading $Url (attempt $attempt/3; timeout 300s)"
-            Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $partial -TimeoutSec 300
+            Write-Host "[INFO] Downloading $Url (attempt $attempt/3; hard timeout 300s)"
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $curl
+            $startInfo.Arguments = "--fail --location --silent --show-error --retry 2 --retry-delay 5 --connect-timeout 30 --output `"$partial`" `"$Url`""
+            $startInfo.UseShellExecute = $false
+            $process = [System.Diagnostics.Process]::Start($startInfo)
+            if (-not $process) {
+                throw "Failed to start curl.exe"
+            }
+            if (-not $process.WaitForExit(300000)) {
+                try { $process.Kill() } catch {}
+                try { $process.WaitForExit() } catch {}
+                throw "OpenCV archive download exceeded hard 300s wall timeout"
+            }
+            if ($process.ExitCode -ne 0) {
+                throw "curl.exe failed with exit code $($process.ExitCode)"
+            }
             $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $Sha256.ToLowerInvariant()) {
                 throw "SHA256 mismatch for $partial (actual $actual)"
