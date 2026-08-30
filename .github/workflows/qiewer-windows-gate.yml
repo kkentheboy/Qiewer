@@ -123,6 +123,7 @@ jobs:
           exit 0
 
       - name: Bootstrap core pinned dependencies
+        timeout-minutes: 20
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
 
