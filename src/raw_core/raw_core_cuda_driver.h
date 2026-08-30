@@ -47,6 +47,7 @@ constexpr std::size_t kFreeReserveBytes = 64u * 1024u * 1024u;
 
 struct DriverApi {
     HMODULE library = nullptr;
+    bool ready = false;
     CuResult (WINAPI* init)(unsigned int) = nullptr;
     CuResult (WINAPI* deviceGetCount)(int*) = nullptr;
     CuResult (WINAPI* deviceGet)(CuDevice*, int) = nullptr;
@@ -67,6 +68,7 @@ struct DriverApi {
     CuResult (WINAPI* getErrorName)(CuResult, const char**) = nullptr;
 
     bool Load(std::string& error) {
+        ready = false;
         library = LoadLibraryW(L"nvcuda.dll");
         if (!library) {
             error = "nvcuda.dll unavailable";
@@ -98,6 +100,7 @@ struct DriverApi {
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+        ready = true;
         return true;
     }
 
@@ -144,8 +147,8 @@ inline bool Check(DriverApi& api, CuResult result, const char* operation, std::s
 
 inline bool EnsureModule(CuContext& context, CuFunction& function, std::string& error) {
     DriverApi& api = Api();
-    if (!api.library || !api.init) {
-        error = "CUDA driver unavailable";
+    if (!api.ready) {
+        error = "CUDA driver unavailable or incomplete";
         return false;
     }
     ModuleState& state = Module();
@@ -190,7 +193,7 @@ struct Workspace {
 
     ~Workspace() {
         DriverApi& api = Api();
-        if (!api.library || !api.ctxSetCurrent || !api.memFree || !context) return;
+        if (!api.ready || !context) return;
         (void)api.ctxSetCurrent(context);
         if (mosaic) (void)api.memFree(mosaic);
         if (output) (void)api.memFree(output);
