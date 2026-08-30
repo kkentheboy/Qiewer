@@ -62,6 +62,16 @@ jobs:
           if ($actual -ne $env:GITHUB_SHA) { throw "Target HEAD moved during verification: expected $env:GITHUB_SHA got $actual" }
           Write-Host "QIEWER_PR06B_VALIDATED_SHA=$actual"
 
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            _deps
+            external/QiewerAdvancedPreview/_deps
+            external/QiewerAdvancedPreview/third_party/ufbx
+            external/QiewerAdvancedPreview/third_party/cgltf
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
       - name: Seed OpenCV 4.13.0 from verified persistent cache
         shell: powershell
         run: |
@@ -93,20 +103,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $previewReady = $false
-          for ($attempt = 1; $attempt -le 3; $attempt++) {
-            powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
-            if ($LASTEXITCODE -eq 0) {
-              $previewReady = $true
-              break
-            }
-            if ($attempt -lt 3) {
-              $delay = 15 * $attempt
-              Write-Warning "AdvancedPreview dependency bootstrap failed on attempt $attempt; retrying in $delay seconds."
-              Start-Sleep -Seconds $delay
-            }
-          }
-          if (-not $previewReady) { throw 'AdvancedPreview dependency bootstrap failed after 3 attempts' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Configure Release
         shell: powershell
@@ -146,6 +144,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Publish PR06B evidence
+        if: always()
         shell: powershell
         run: |
           $path = 'build/pr06b_raw_cuda_gate.csv'
