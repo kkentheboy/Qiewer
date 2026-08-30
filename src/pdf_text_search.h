@@ -38,4 +38,15 @@ bool CheckPdfHasTextLayer(
     const std::wstring& path,
     const std::atomic<bool>* cancel = nullptr);
 
+// PR13 worker-internal compatibility adapter. The pre-existing public probe has
+// no error channel, so keep that behavior and only provide an empty diagnostic
+// to code paths that share the worker's result plumbing.
+inline bool CheckPdfHasTextLayer(
+    const std::wstring& path,
+    std::wstring& error,
+    const std::atomic<bool>* cancel) {
+    error.clear();
+    return CheckPdfHasTextLayer(path, cancel);
+}
+
 }  // namespace fasticc

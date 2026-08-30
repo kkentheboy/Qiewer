@@ -44,6 +44,6 @@ bool RenderPdfPagesPngInProcess(const std::wstring&, const std::vector<std::pair
     const std::atomic<bool>* = nullptr, const std::function<void(std::size_t, std::size_t)>& = {});
 bool ExtractPdfTextPagesInProcess(const std::wstring&, std::vector<std::wstring>&, std::wstring&, const std::atomic<bool>* = nullptr);
 bool SearchPdfTextLayerInProcess(const std::wstring&, const std::wstring&, PdfTextSearchReport&, std::wstring&, const std::atomic<bool>* = nullptr);
-bool CheckPdfHasTextLayerInProcess(const std::wstring&, std::wstring&, const std::atomic<bool>* = nullptr);
+bool CheckPdfHasTextLayerInProcess(const std::wstring&, const std::atomic<bool>* = nullptr);
 
 } // namespace fasticc

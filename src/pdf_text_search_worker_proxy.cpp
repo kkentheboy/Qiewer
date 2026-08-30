@@ -25,12 +25,13 @@ bool SearchPdfTextLayer(const std::wstring& path, const std::wstring& query,
     if (!ShouldFallback(status)) return false;
     return SearchPdfTextLayerInProcess(path, query, report, error, cancel);
 }
-bool CheckPdfHasTextLayer(const std::wstring& path, std::wstring& error, const std::atomic<bool>* cancel) {
+bool CheckPdfHasTextLayer(const std::wstring& path, const std::atomic<bool>* cancel) {
     bool hasText = false;
+    std::wstring error;
     const CallStatus status = PdfWorkerClient::Shared().HasText(path, hasText, error, cancel, 0u);
     if (status == CallStatus::Success) return hasText;
     if (!ShouldFallback(status)) return false;
-    return CheckPdfHasTextLayerInProcess(path, error, cancel);
+    return CheckPdfHasTextLayerInProcess(path, cancel);
 }
 
 } // namespace fasticc
