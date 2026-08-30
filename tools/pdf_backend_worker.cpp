@@ -82,7 +82,7 @@ public:
         for (;;) {
             MessageHeader header{};
             if (!ReadExact(commandRead_, &header, sizeof(header))) return 0;
-            if (ValidateHeader(header) != ErrorCode::None) return 21;
+            if (fasticc::ipc::pdfworker::ValidateHeader(header) != ErrorCode::None) return 21;
 
             switch (PdfType(header)) {
             case MessageType::Open:

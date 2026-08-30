@@ -45,7 +45,8 @@ bool ReadSerializedStrings(
     const void* data, std::uint64_t byteSize, std::uint32_t expectedCount,
     std::vector<std::wstring>& strings) {
     strings.clear();
-    if (byteSize > static_cast<std::uint64_t>(SIZE_MAX)) return false;
+    if (expectedCount == 0u) return byteSize == 0u;
+    if (!data || byteSize > static_cast<std::uint64_t>(SIZE_MAX)) return false;
     const auto* cursor = static_cast<const std::byte*>(data);
     const auto* end = cursor + static_cast<std::size_t>(byteSize);
     strings.reserve(expectedCount);
@@ -218,7 +219,19 @@ bool PdfWorkerClient::EnsureWorkerLocked(std::wstring& error) {
     }
     if (WorkerAliveLocked()) return true;
     ResetWorkerLocked();
-    return LaunchWorkerLocked(error);
+    if (!LaunchWorkerLocked(error)) return false;
+    if (desiredCacheQuota_ == kDefaultRenderCacheQuota) return true;
+
+    CacheQuotaPayload payload{};
+    payload.bytes = desiredCacheQuota_;
+    const RequestId id = NextRequestIdLocked();
+    if (!SendHeaderLocked(MessageType::SetCacheQuota, 0u, sizeof(payload), id, error) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error) ||
+        ReadResultLocked(id, 0u, nullptr, error) != CallStatus::Success) {
+        ResetWorkerLocked();
+        return false;
+    }
+    return true;
 }
 
 bool PdfWorkerClient::WriteExact(HANDLE handle, const void* data, DWORD bytes, std::wstring& error) const {
@@ -737,8 +750,11 @@ CallStatus PdfWorkerClient::HasText(
 
 bool PdfWorkerClient::SetCacheQuota(std::uint64_t bytes, std::wstring& error) {
     std::lock_guard<std::mutex> lock(ioMutex_);
+    const bool workerWasAlive = WorkerAliveLocked();
     desiredCacheQuota_ = std::min(bytes, kMaximumRenderCacheQuota);
     if (!EnsureWorkerLocked(error)) return false;
+    if (!workerWasAlive) return true;
+
     CacheQuotaPayload payload{};
     payload.bytes = desiredCacheQuota_;
     const RequestId id = NextRequestIdLocked();
