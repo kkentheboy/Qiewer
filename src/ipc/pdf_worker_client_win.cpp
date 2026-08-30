@@ -333,7 +333,7 @@ bool PdfWorkerClient::ReadHeader(
     HANDLE handle, fasticc::ipc::MessageHeader& header, std::uint64_t generation,
     const std::atomic<bool>* cancel, std::wstring& error) {
     if (!ReadExact(handle, &header, sizeof(header), cancel, error)) return false;
-    if (ValidateHeader(header) != ErrorCode::None || header.generation.Value() != generation) {
+    if (pdfworker::ValidateHeader(header) != ErrorCode::None || header.generation.Value() != generation) {
         error = L"PDF worker returned an invalid or stale envelope.";
         return false;
     }
