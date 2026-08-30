@@ -100,10 +100,16 @@ jobs:
             (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
             (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
           )
+          $cacheReady = $true
           foreach ($path in $required) {
             if (-not (Test-Path -LiteralPath $path)) {
-              throw "Verified OpenCV 4.13.0 persistent cache is incomplete: $path"
+              $cacheReady = $false
+              break
             }
+          }
+          if (-not $cacheReady) {
+            Write-Host '[INFO] Verified persistent OpenCV cache unavailable; pinned bootstrap will install OpenCV 4.13.0.'
+            exit 0
           }
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
           if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
