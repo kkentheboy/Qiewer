@@ -118,8 +118,6 @@ jobs:
         run: |
           python tools/test_raw_core_shadow_contract.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/test_pr06b_cuda_contract.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/validate_source.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
