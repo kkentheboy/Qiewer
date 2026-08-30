@@ -51,6 +51,11 @@ function Get-ArchiveProject([string]$Url, [string]$ArchiveName, [string]$Destina
             if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
             throw "Fallback clone failed for $repo@$tag with exit code $cloneExit"
         }
+        $resolvedTag = (& git -C $Destination describe --tags --exact-match 2>$null).Trim()
+        if ($LASTEXITCODE -ne 0 -or $resolvedTag -ne $tag) {
+            if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
+            throw "Fallback clone did not resolve the requested tag $repo@$tag"
+        }
         $gitDir = Join-Path $Destination '.git'
         if (Test-Path -LiteralPath $gitDir) { Remove-Item -LiteralPath $gitDir -Recurse -Force }
         if (!(Test-Path -LiteralPath $expected)) { throw "Fallback clone $repo@$tag did not contain $ExpectedFile" }
