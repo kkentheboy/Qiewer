@@ -40,6 +40,17 @@ struct RawCoreResult {
     RawCoreMetrics metrics;
 };
 
+// PR06B splits the frozen CPU math into an immutable preparation stage and the
+// demosaic/camera-to-working stage. ProcessReference still composes both stages,
+// so the established CPU golden remains the production fallback authority.
+struct RawPreparedFrame {
+    RawMetadata metadata;
+    std::vector<float> normalizedMosaic;
+    std::array<float, 4> normalizedWhiteBalance{{1.0f, 1.0f, 1.0f, 1.0f}};
+    RawCoreMetrics metrics;
+    std::size_t sourceSampleBytes = 0u;
+};
+
 enum class RawCoreStatus {
     Ok,
     Unsupported,
@@ -47,6 +58,8 @@ enum class RawCoreStatus {
 };
 
 int CfaChannelAt(const RawMetadata& metadata, std::uint32_t row, std::uint32_t col) noexcept;
+RawCoreStatus PrepareReference(const RawFrame& frame, RawPreparedFrame* prepared, std::string* error);
+RawCoreStatus ProcessPreparedReference(const RawPreparedFrame& prepared, RawCoreResult* result, std::string* error);
 RawCoreStatus ProcessReference(const RawFrame& frame, RawCoreResult* result, std::string* error);
 
 // PR05 diagnostic encoder. This intentionally has no auto-bright and uses the
@@ -54,9 +67,14 @@ RawCoreStatus ProcessReference(const RawFrame& frame, RawCoreResult* result, std
 void EncodeLinearWorkingToSrgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8);
 
 // PR06 compatibility adapter for the existing Viewer bitmap contract. RawCore
-// remains scene/working-linear internally; this function applies deterministic
-// display scaling and a LibRaw/dcraw-compatible transfer only at the legacy
-// 8-bit boundary.
+// remains scene/working-linear internally; these overloads apply deterministic
+// display scaling only at the legacy 8-bit boundary.
+void EncodeLinearWorkingToLegacyRgb8(
+    std::uint32_t width,
+    std::uint32_t height,
+    const float* linearWorkingRgb,
+    std::size_t valueCount,
+    std::vector<std::uint8_t>* rgb8);
 void EncodeLinearWorkingToLegacyRgb8(const RawCoreResult& result, std::vector<std::uint8_t>* rgb8);
 
 }  // namespace qiewer::raw

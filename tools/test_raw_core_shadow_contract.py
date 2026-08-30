@@ -1,4 +1,5 @@
 from pathlib import Path
+import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
 worker = (ROOT / "src/raw_worker.cpp").read_text(encoding="utf-8-sig")
@@ -50,3 +51,4 @@ if "pattern black level requires legacy fallback" not in adapter:
     raise SystemExit("FAIL unsupported black-pattern metadata is not routed conservatively")
 
 print("PASS PR06 RAW production-authority / rollback / fallback contract")
+runpy.run_path(str(ROOT / "tools/test_pr06b_cuda_contract.py"), run_name="__main__")

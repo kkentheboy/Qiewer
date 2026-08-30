@@ -1,8 +1,9 @@
 #include "raw_core/raw_core.h"
+#include "raw_core/raw_core_surface.h"
 
-#include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,9 +45,7 @@ int main() {
     RawMetadata shifted = frame.metadata;
     shifted.topMargin = 1;
     shifted.leftMargin = 1;
-    if (CfaChannelAt(shifted, 0, 0) != 2) {
-        return Fail("CFA margin offset was ignored");
-    }
+    if (CfaChannelAt(shifted, 0, 0) != 2) return Fail("CFA margin offset was ignored");
 
     RawCoreResult first;
     std::string error;
@@ -59,8 +58,34 @@ int main() {
         first.linearWorkingRgb != second.linearWorkingRgb) {
         return Fail("CPU reference is not deterministic");
     }
+
+    RawPreparedFrame prepared;
+    RawCoreResult split;
+    if (PrepareReference(frame, &prepared, &error) != RawCoreStatus::Ok ||
+        ProcessPreparedReference(prepared, &split, &error) != RawCoreStatus::Ok ||
+        split.linearWorkingRgb != first.linearWorkingRgb || split.metrics.workingBytes != first.metrics.workingBytes) {
+        return Fail("PR06B preparation split changed the frozen CPU golden");
+    }
     if (first.linearWorkingRgb.size() != 8U * 8U * 3U || first.metrics.workingBytes == 0U) {
         return Fail("output dimensions or working byte metrics invalid");
+    }
+
+    auto owner = std::make_shared<RawCoreResult>(first);
+    const auto surface = fasticc::rawcore::CreateLinearWorkingSurface(owner);
+    if (!surface || surface->Format().sampleType != fasticc::SampleType::Float32 ||
+        surface->Format().layout != fasticc::ChannelLayout::RGB ||
+        surface->Format().alpha != fasticc::AlphaMode::None ||
+        surface->Color().state != fasticc::ColorState::Working ||
+        surface->Color().encoding != fasticc::ColorEncoding::SceneLinear ||
+        surface->Data() != reinterpret_cast<const std::uint8_t*>(owner->linearWorkingRgb.data())) {
+        return Fail("PR06B float ImageSurface contract/zero-copy backing mismatch");
+    }
+    std::vector<std::uint8_t> legacyFromResult;
+    std::vector<std::uint8_t> legacyFromSurface;
+    EncodeLinearWorkingToLegacyRgb8(first, &legacyFromResult);
+    if (!fasticc::rawcore::EncodeLinearWorkingSurfaceToLegacyRgb8(*surface, &legacyFromSurface) ||
+        legacyFromSurface != legacyFromResult) {
+        return Fail("float ImageSurface changed legacy presentation bytes");
     }
 
     frame = MakeRggb(10, 10, 3000);
@@ -87,20 +112,14 @@ int main() {
         return Fail("PR06 legacy display adapter is not deterministic");
     }
     bool anyLegacySignal = false;
-    for (std::uint8_t value : legacyFirst) {
-        anyLegacySignal = anyLegacySignal || value != 0u;
-    }
-    if (!anyLegacySignal) {
-        return Fail("PR06 legacy display adapter produced an empty-black result");
-    }
+    for (std::uint8_t value : legacyFirst) anyLegacySignal = anyLegacySignal || value != 0u;
+    if (!anyLegacySignal) return Fail("PR06 legacy display adapter produced an empty-black result");
 
     RawCoreResult malformedResult = highlight;
     malformedResult.linearWorkingRgb.pop_back();
     std::vector<std::uint8_t> malformedDisplay{1u};
     EncodeLinearWorkingToLegacyRgb8(malformedResult, &malformedDisplay);
-    if (!malformedDisplay.empty()) {
-        return Fail("legacy display adapter accepted malformed RGB dimensions");
-    }
+    if (!malformedDisplay.empty()) return Fail("legacy display adapter accepted malformed RGB dimensions");
 
     frame.metadata.cfaFilters = 0;
     RawCoreResult unsupported;
@@ -114,6 +133,6 @@ int main() {
         return Fail("malformed frame was not rejected");
     }
 
-    std::cout << "PASS raw_core deterministic/highlight/production-display/fallback\n";
+    std::cout << "PASS raw_core frozen-cpu/prepared/surface/highlight/fallback\n";
     return 0;
 }

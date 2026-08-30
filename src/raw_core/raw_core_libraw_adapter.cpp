@@ -1,4 +1,6 @@
 #include "raw_core/raw_core_libraw_adapter.h"
+#include "raw_core/raw_core_cuda_driver.h"
+#include "raw_core/raw_core_surface.h"
 
 #include <windows.h>
 #ifdef _MSC_VER
@@ -11,20 +13,24 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <new>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fasticc::rawcore {
 namespace {
 
 using qiewer::raw::RawCoreStatus;
+using cuda_backend::RawCudaMetrics;
 
 std::wstring EnvironmentValue(const wchar_t* name) {
     const DWORD length = GetEnvironmentVariableW(name, nullptr, 0u);
@@ -85,21 +91,43 @@ std::wstring ShadowLogPath() {
     return (folder / L"raw_core_shadow.csv").wstring();
 }
 
-void AppendCsvLine(const std::string& line) noexcept {
-    const std::wstring path = ShadowLogPath();
+void AppendLine(const std::wstring& path, const char* header, const std::string& line) noexcept {
     if (path.empty()) return;
     HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER size{};
     const bool empty = GetFileSizeEx(file, &size) && size.QuadPart == 0;
+    DWORD written = 0u;
+    if (empty && header) {
+        WriteFile(file, header, static_cast<DWORD>(std::char_traits<char>::length(header)), &written, nullptr);
+    }
+    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    CloseHandle(file);
+}
+
+void AppendShadowCsvLine(const std::string& line) noexcept {
     static constexpr char kHeader[] =
         "source,status,width,height,capture_us,core_us,working_bytes,clipped,recovered,legacy_width,legacy_height,"
         "legacy_dims_match,pixel_mae,pixel_rmse,pixel_max_abs,mean_r_delta,mean_g_delta,mean_b_delta,detail\r\n";
-    DWORD written = 0u;
-    if (empty) WriteFile(file, kHeader, static_cast<DWORD>(sizeof(kHeader) - 1u), &written, nullptr);
-    WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    CloseHandle(file);
+    AppendLine(ShadowLogPath(), kHeader, line);
+}
+
+void AppendGpuCsv(const char* backend,
+                  std::uint64_t captureMicros,
+                  std::uint64_t coreMicros,
+                  const RawCudaMetrics& metrics,
+                  const std::string& detail) noexcept {
+    const std::wstring path = EnvironmentValue(L"QIEWER_RAW_CORE_GPU_LOG");
+    if (path.empty()) return;
+    static constexpr char kHeader[] =
+        "backend,capture_us,core_us,upload_us,kernel_us,download_us,workspace_bytes,budget_bytes,workspace_reused,uploads,downloads,detail\r\n";
+    std::ostringstream line;
+    line << backend << ',' << captureMicros << ',' << coreMicros << ','
+         << metrics.uploadMicros << ',' << metrics.kernelMicros << ',' << metrics.downloadMicros << ','
+         << metrics.workspaceBytes << ',' << metrics.budgetBytes << ',' << (metrics.workspaceReused ? 1 : 0) << ','
+         << metrics.uploadCount << ',' << metrics.downloadCount << ',' << CsvField(detail) << "\r\n";
+    AppendLine(path, kHeader, line.str());
 }
 
 bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::string& error) {
@@ -115,8 +143,6 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
         error = "unsupported CFA; RawCore production accepts classic Bayer only";
         return false;
     }
-    // LibRaw cblack[4]/[5] describe a repeated black-level pattern. PR06 does
-    // not guess that pattern: cameras needing it stay on the proven old path.
     if (color.cblack[4] != 0u || color.cblack[5] != 0u) {
         error = "pattern black level requires legacy fallback";
         return false;
@@ -130,7 +156,7 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
         return false;
     }
     const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    if (pixelCount == 0u || pixelCount > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+    if (pixelCount == 0u || pixelCount > (std::numeric_limits<std::size_t>::max)() / sizeof(std::uint16_t)) {
         error = "invalid Bayer sample count";
         return false;
     }
@@ -178,6 +204,7 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
 
 void RunCore(const void* libRawData,
              bool injectFailure,
+             bool allowCuda,
              bool& attempted,
              RawCoreStatus& status,
              qiewer::raw::RawCoreResult& result,
@@ -190,6 +217,9 @@ void RunCore(const void* libRawData,
     detail.clear();
     captureMicros = 0u;
     coreMicros = 0u;
+    RawCudaMetrics cudaMetrics{};
+    const char* backend = allowCuda ? "cpu" : "shadow_cpu";
+    std::string cudaDetail;
     if (!libRawData) {
         status = RawCoreStatus::InvalidInput;
         detail = "null LibRaw data";
@@ -213,10 +243,38 @@ void RunCore(const void* libRawData,
         const auto coreStart = std::chrono::steady_clock::now();
         captureMicros = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(coreStart - captureStart).count());
-        status = qiewer::raw::ProcessReference(frame, &result, &detail);
+        if (!allowCuda || EnvironmentEnabled(L"QIEWER_RAW_CORE_CPU")) {
+            backend = allowCuda ? "cpu_forced" : "shadow_cpu";
+            status = qiewer::raw::ProcessReference(frame, &result, &detail);
+        } else {
+            qiewer::raw::RawPreparedFrame prepared;
+            status = qiewer::raw::PrepareReference(frame, &prepared, &detail);
+            if (status == RawCoreStatus::Ok) {
+                // The normalized mosaic is now the only GPU input. Release the
+                // original uint16 capture before allocating GPU/output storage.
+                std::vector<std::uint16_t>().swap(frame.samples);
+                bool cudaOk = false;
+                if (!EnvironmentEnabled(L"QIEWER_RAW_CORE_CUDA_FAULT")) {
+                    cudaOk = cuda_backend::ProcessPrepared(
+                        prepared, &result, &cudaMetrics, &cudaDetail);
+                } else {
+                    cudaMetrics.attempted = true;
+                    cudaDetail = "CUDA fault injection requested";
+                }
+                if (cudaOk) {
+                    backend = "cuda";
+                    status = RawCoreStatus::Ok;
+                    detail.clear();
+                } else {
+                    backend = "cpu_fallback";
+                    status = qiewer::raw::ProcessPreparedReference(prepared, &result, &detail);
+                }
+            }
+        }
         coreMicros = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - coreStart).count());
+        if (allowCuda) AppendGpuCsv(backend, captureMicros, coreMicros, cudaMetrics, cudaDetail);
     } catch (const std::bad_alloc&) {
         status = RawCoreStatus::InvalidInput;
         detail = "RawCore allocation failed";
@@ -300,7 +358,7 @@ bool IsRawCoreFaultInjectionEnabled() noexcept {
 
 void RunRawCoreShadow(const void* libRawData, RawCoreShadowSnapshot& snapshot) noexcept {
     snapshot = {};
-    RunCore(libRawData, false, snapshot.attempted, snapshot.status, snapshot.result,
+    RunCore(libRawData, false, false, snapshot.attempted, snapshot.status, snapshot.result,
         snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
 }
 
@@ -330,41 +388,44 @@ void CompleteRawCoreShadow(
              << comparison.mae << ',' << comparison.rmse << ',' << comparison.maxAbs << ','
              << comparison.meanDelta[0] << ',' << comparison.meanDelta[1] << ',' << comparison.meanDelta[2] << ','
              << CsvField(snapshot.detail) << "\r\n";
-        AppendCsvLine(line.str());
+        AppendShadowCsvLine(line.str());
     } catch (...) {
     }
 }
 
 void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& snapshot) noexcept {
     snapshot = {};
-    RunCore(libRawData, IsRawCoreFaultInjectionEnabled(), snapshot.attempted, snapshot.status,
-        snapshot.result, snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
+    RunCore(libRawData, IsRawCoreFaultInjectionEnabled(), true,
+        snapshot.attempted, snapshot.status, snapshot.result,
+        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
 }
 
-bool WriteRawCoreLegacyBitmap(const std::wstring& outputPath,
-                              const qiewer::raw::RawCoreResult& result) noexcept {
+bool WriteRawCoreLegacyBitmap(
+    const std::wstring& outputPath,
+    qiewer::raw::RawCoreResult& result) noexcept {
     try {
         if (result.width == 0u || result.height == 0u) return false;
-        const std::size_t pixelCount = static_cast<std::size_t>(result.width) * result.height;
-        if (pixelCount == 0u || result.linearWorkingRgb.size() != pixelCount * 3u) return false;
-
+        auto owner = std::make_shared<qiewer::raw::RawCoreResult>(std::move(result));
+        const auto surface = CreateLinearWorkingSurface(owner);
+        if (!surface) return false;
+        const auto& dimensions = surface->Dimensions();
+        const std::size_t pixelCount = static_cast<std::size_t>(dimensions.width) * dimensions.height;
         std::vector<std::uint8_t> rgb;
-        qiewer::raw::EncodeLinearWorkingToLegacyRgb8(result, &rgb);
-        if (rgb.size() != pixelCount * 3u) return false;
+        if (!EncodeLinearWorkingSurfaceToLegacyRgb8(*surface, &rgb) || rgb.size() != pixelCount * 3u) return false;
 
-        const std::size_t stride = (static_cast<std::size_t>(result.width) * 3u + 3u) & ~std::size_t(3u);
-        if (stride == 0u || result.height > std::numeric_limits<std::size_t>::max() / stride) return false;
-        const std::size_t bitmapBytes = stride * result.height;
+        const std::size_t stride = (static_cast<std::size_t>(dimensions.width) * 3u + 3u) & ~std::size_t(3u);
+        if (stride == 0u || dimensions.height > (std::numeric_limits<std::size_t>::max)() / stride) return false;
+        const std::size_t bitmapBytes = stride * dimensions.height;
         BITMAPFILEHEADER fileHeader{};
         BITMAPINFOHEADER infoHeader{};
         fileHeader.bfType = 0x4D42u;
         fileHeader.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
         const std::uint64_t totalBytes = static_cast<std::uint64_t>(fileHeader.bfOffBits) + bitmapBytes;
-        if (totalBytes > std::numeric_limits<DWORD>::max()) return false;
+        if (totalBytes > (std::numeric_limits<DWORD>::max)()) return false;
         fileHeader.bfSize = static_cast<DWORD>(totalBytes);
         infoHeader.biSize = sizeof(BITMAPINFOHEADER);
-        infoHeader.biWidth = static_cast<LONG>(result.width);
-        infoHeader.biHeight = -static_cast<LONG>(result.height);
+        infoHeader.biWidth = static_cast<LONG>(dimensions.width);
+        infoHeader.biHeight = -static_cast<LONG>(dimensions.height);
         infoHeader.biPlanes = 1u;
         infoHeader.biBitCount = 24u;
         infoHeader.biCompression = BI_RGB;
@@ -380,14 +441,13 @@ bool WriteRawCoreLegacyBitmap(const std::wstring& outputPath,
         };
         ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
         std::vector<unsigned char> row(stride, 0u);
-        for (std::uint32_t y = 0u; ok && y < result.height; ++y) {
-            const auto* source = rgb.data() + static_cast<std::size_t>(y) * result.width * 3u;
-            for (std::uint32_t x = 0u; x < result.width; ++x) {
+        for (std::uint32_t y = 0u; ok && y < dimensions.height; ++y) {
+            const auto* source = rgb.data() + static_cast<std::size_t>(y) * dimensions.width * 3u;
+            for (std::uint32_t x = 0u; x < dimensions.width; ++x) {
                 const std::size_t in = static_cast<std::size_t>(x) * 3u;
-                const std::size_t out = in;
-                row[out] = source[in + 2u];
-                row[out + 1u] = source[in + 1u];
-                row[out + 2u] = source[in];
+                row[in] = source[in + 2u];
+                row[in + 1u] = source[in + 1u];
+                row[in + 2u] = source[in];
             }
             ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
         }
