@@ -24,6 +24,7 @@ namespace {
 using namespace fasticc;
 using namespace fasticc::ipc;
 using namespace fasticc::ipc::pdfworker;
+using MessageType = fasticc::ipc::pdfworker::MessageType;
 
 bool ReadExact(HANDLE handle, void* data, DWORD bytes) {
     auto* cursor = static_cast<std::byte*>(data);
