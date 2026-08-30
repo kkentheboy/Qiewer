@@ -13,6 +13,7 @@ from pathlib import Path
 
 DEFAULT_ROOT = Path(r"C:\Users\Ken\Desktop\新建文件夹 (4) - 副本\codec-corpus\raw-conformance\valid")
 DEFAULT_EXTRA = Path(r"C:\Users\Ken\Desktop\新建文件夹 (4) - 副本\IMG_3215.CR2")
+ROUNDS = 3
 SAMPLES = [
     (Path("bayer/canon_350d.cr2"), True),
     (Path("bayer/iphone12pro.dng"), False),
@@ -71,6 +72,12 @@ def parse_gpu_log(path: Path):
     return rows[0]
 
 
+def prewarm_file(path: Path) -> None:
+    with path.open("rb") as handle:
+        while handle.read(8 * 1024 * 1024):
+            pass
+
+
 def run_once(exe: Path, source: Path, mode: str, work: Path, index: int):
     output = work / f"{source.stem}_{mode}_{index}.bmp"
     log = work / f"{source.stem}_{mode}_{index}.csv"
@@ -85,6 +92,10 @@ def run_once(exe: Path, source: Path, mode: str, work: Path, index: int):
         env.pop(key, None)
     if mode == "cpu":
         env["QIEWER_RAW_CORE_CPU"] = "1"
+    elif mode == "fault":
+        env["QIEWER_RAW_CORE_CUDA_FAULT"] = "1"
+    elif mode != "gpu":
+        raise ValueError(f"unknown mode: {mode}")
     env["QIEWER_RAW_CORE_GPU_LOG"] = str(log)
     started = time.perf_counter()
     completed = subprocess.run(
@@ -129,18 +140,25 @@ def main() -> int:
     supported_gpu_core = []
     supported_cpu_wall = []
     supported_gpu_wall = []
-    per_sample_speed = []
+    per_sample_core_speed = []
+    per_sample_wall_speed = []
+    first_supported = next(path for path, supported in sample_set if supported)
 
     with tempfile.TemporaryDirectory(prefix="qiewer-pr06b-raw-") as tmp:
         work = Path(tmp)
         for source, supported in sample_set:
+            prewarm_file(source)
             cpu_core = []
             gpu_core = []
             cpu_wall = []
             gpu_wall = []
-            for index in range(2):
-                cpu_output, cpu_log, cpu_ms = run_once(exe, source, "cpu", work, index)
-                gpu_output, gpu_log, gpu_ms = run_once(exe, source, "gpu", work, index)
+            for index in range(ROUNDS):
+                ordered_modes = ("cpu", "gpu") if index % 2 == 0 else ("gpu", "cpu")
+                results = {}
+                for mode in ordered_modes:
+                    results[mode] = run_once(exe, source, mode, work, index)
+                cpu_output, cpu_log, cpu_ms = results["cpu"]
+                gpu_output, gpu_log, gpu_ms = results["gpu"]
                 max_delta, mean_delta = compare_bmp(cpu_output, gpu_output)
                 cpu_hash = hashlib.sha256(cpu_output.read_bytes()).hexdigest()
                 gpu_hash = hashlib.sha256(gpu_output.read_bytes()).hexdigest()
@@ -185,22 +203,43 @@ def main() -> int:
                 gpu_output.unlink(missing_ok=True)
 
             if supported:
-                cpu_med = statistics.median(cpu_core)
-                gpu_med = statistics.median(gpu_core)
-                if gpu_med > cpu_med * 0.90:
+                cpu_core_med = statistics.median(cpu_core)
+                gpu_core_med = statistics.median(gpu_core)
+                cpu_wall_med = statistics.median(cpu_wall)
+                gpu_wall_med = statistics.median(gpu_wall)
+                if gpu_core_med > cpu_core_med * 0.90:
                     raise RuntimeError(
-                        f"CUDA core speed regression for {source.name}: cpu={cpu_med:.3f}ms gpu={gpu_med:.3f}ms"
+                        f"CUDA core speed regression for {source.name}: cpu={cpu_core_med:.3f}ms gpu={gpu_core_med:.3f}ms"
                     )
-                per_sample_speed.append(cpu_med / gpu_med)
+                if gpu_wall_med > cpu_wall_med:
+                    raise RuntimeError(
+                        f"CUDA end-to-end median slower for {source.name}: cpu={cpu_wall_med:.3f}ms gpu={gpu_wall_med:.3f}ms"
+                    )
+                per_sample_core_speed.append(cpu_core_med / gpu_core_med)
+                per_sample_wall_speed.append(cpu_wall_med / gpu_wall_med)
                 supported_cpu_core.extend(cpu_core)
                 supported_gpu_core.extend(gpu_core)
                 supported_cpu_wall.extend(cpu_wall)
                 supported_gpu_wall.extend(gpu_wall)
 
+        prewarm_file(first_supported)
+        cpu_fallback_ref, cpu_fallback_log, _ = run_once(exe, first_supported, "cpu", work, ROUNDS)
+        fault_output, fault_log, _ = run_once(exe, first_supported, "fault", work, ROUNDS)
+        if not cpu_fallback_log or cpu_fallback_log["backend"] != "cpu_forced":
+            raise RuntimeError("CUDA-fault fallback reference did not use forced CPU RawCore")
+        if not fault_log or fault_log["backend"] != "cpu_fallback":
+            detail = "" if not fault_log else fault_log.get("detail", "")
+            raise RuntimeError(f"CUDA-fault path did not use CPU RawCore fallback: {detail}")
+        if cpu_fallback_ref.read_bytes() != fault_output.read_bytes():
+            raise RuntimeError("CUDA-fault CPU fallback is not exact-equal to forced CPU result")
+        cpu_fallback_ref.unlink(missing_ok=True)
+        fault_output.unlink(missing_ok=True)
+
     cpu_core_median = statistics.median(supported_cpu_core)
     gpu_core_median = statistics.median(supported_gpu_core)
     cpu_wall_median = statistics.median(supported_cpu_wall)
     gpu_wall_median = statistics.median(supported_gpu_wall)
+    median_sample_wall_speedup = statistics.median(per_sample_wall_speed)
     if gpu_core_median > cpu_core_median * 0.70:
         raise SystemExit(
             f"PR06B aggregate core performance failed: cpu={cpu_core_median:.3f}ms gpu={gpu_core_median:.3f}ms"
@@ -208,6 +247,10 @@ def main() -> int:
     if gpu_wall_median > cpu_wall_median * 0.90:
         raise SystemExit(
             f"PR06B aggregate end-to-end performance failed: cpu={cpu_wall_median:.3f}ms gpu={gpu_wall_median:.3f}ms"
+        )
+    if median_sample_wall_speedup < 1.10:
+        raise SystemExit(
+            f"PR06B median per-sample end-to-end speedup failed: {median_sample_wall_speedup:.3f}x < 1.10x"
         )
 
     with args.output.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -217,12 +260,13 @@ def main() -> int:
 
     print(
         "QIEWER_PR06B_RAW_CUDA_GATE=PASS "
-        f"samples={len(sample_set)} supported=6 fallback=2 "
+        f"samples={len(sample_set)} supported=6 fallback=2 rounds={ROUNDS} "
         f"cpu_core_median_ms={cpu_core_median:.3f} gpu_core_median_ms={gpu_core_median:.3f} "
         f"core_speedup={cpu_core_median / gpu_core_median:.3f}x "
         f"cpu_wall_median_ms={cpu_wall_median:.3f} gpu_wall_median_ms={gpu_wall_median:.3f} "
         f"wall_speedup={cpu_wall_median / gpu_wall_median:.3f}x "
-        f"min_sample_core_speedup={min(per_sample_speed):.3f}x"
+        f"median_sample_wall_speedup={median_sample_wall_speedup:.3f}x "
+        f"min_sample_core_speedup={min(per_sample_core_speed):.3f}x"
     )
     return 0
 
