@@ -20,9 +20,19 @@ async_text = ASYNC_MATRIX.read_text(encoding='utf-8')
 for token in ('ViewerPipelineRuntime', 'CompareSessionRuntime', 'PdfSessionRuntime',
               'SequenceSessionRuntime', 'EditWorkspaceRuntime', 'RecipeSaveRuntime'):
     assert token in arch_text, f'architecture owner undocumented: {token}'
-assert 'Navigation -> ViewerPipelineRuntime / ImageLoadRuntime -> decoder -> ImageCacheRuntime' in arch_text
+for token in (
+    'ordinary request eligibility: `ViewerPipelineRuntime`',
+    'ordinary load/generation lifecycle: `ImageLoadRuntime`',
+    'ordinary browse CPU/GPU cache policy: `ImageCacheRuntime`',
+    'capability service / decoder / backend / worker client',
+):
+    assert token in arch_text, f'ordinary viewer ownership chain undocumented: {token}'
 assert 'viewer_cache_controller' in ledger_text and 'viewer_pdf_controller' in ledger_text
-assert 'recipe disk save' in async_text and 'PDF page preview' in async_text
+for token in (
+    '| PDF document open/page | `PdfSessionRuntime`',
+    '| recipe save | `RecipeSaveRuntime`',
+):
+    assert token in async_text, f'async ownership row undocumented: {token}'
 
 # Browse session has one source of truth for burst count, direction and fast mode.
 for dead in ('navigationBurstCount_', 'lastNavigationDirection_', 'fastNavigationMode_'):

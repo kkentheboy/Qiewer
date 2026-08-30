@@ -1,0 +1,134 @@
+# Qiewer Resource and Async Rules
+
+Status: **Current**.
+
+## 1. ResourceBudgetCoordinator is a coordinator, not a cache
+
+`ResourceBudgetCoordinator` may:
+
+- register/unregister a resource owner;
+- store/update a soft quota;
+- sample/report observed bytes;
+- identify owners over soft quota;
+- invoke that owner's reclaim callback.
+
+It must not:
+
+- own PDF pages, Sequence frames, RAW workspaces, PSD layers, AI retained objects or 3D textures;
+- choose an owner's eviction order;
+- directly erase another owner's resource;
+- become a Global CacheManager.
+
+Reclaim callbacks are copied under the coordinator lock and invoked after unlocking so the owner may safely report/query/unregister. The owner remains responsible for the actual reclamation.
+
+The current 3D integration can bind a composition-owned coordinator to `ModelWorkerPreviewBridge`; this does not imply that all Qiewer caches have been merged into one global cache.
+
+## 2. Request identity
+
+Use the narrowest identity already owned by the capability:
+
+- generation/ticket for in-process runtime work;
+- `ipc::RequestId` for process messages;
+- path/page/object identity where the capability requires it;
+- `GenerationTag` as transported currentness metadata.
+
+A RequestId is not a generation. A GenerationTag is not a RequestId.
+
+## 3. Generation vs GenerationTag
+
+Generation is writable authority state. It belongs to the original Runtime/Session owner (`ImageLoadRuntime`, `PdfSessionRuntime`, `CompareSessionRuntime`, `AdvancedPreviewHost`, etc.).
+
+`GenerationTag` is immutable data copied into a request/result/Surface/IPC header. Workers, transport, render nodes and adapters may carry or compare it. They may not increment it, reset it to create a new session, or use it to become the owner.
+
+## 4. Required async lifecycle
+
+Every asynchronous path must map to this semantic lifecycle:
+
+```text
+Begin
+  -> capture request identity + current generation/tag
+  -> start/queue work
+Cancel / supersede
+  -> owner invalidates or cancels the request
+Complete
+  -> transport/worker returns data
+CanCommit
+  -> owner checks generation + capability-specific identity
+Commit or discard
+Shutdown
+  -> owner stops accepting work, cancels/invalidates, joins/resets workers, releases resources
+```
+
+The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but the responsibilities must exist and have one owner.
+
+## 5. Commit rules
+
+- stale work is discarded; it cannot overwrite newer state;
+- IPC `CanCommit()` only checks a nonzero equal GenerationTag; the host capability may additionally require current path/page/request/serial;
+- worker success does not imply UI commit eligibility;
+- presentation resources are created/applied only after the owning Host/Runtime accepts the result;
+- cancelled or old requests cannot re-enter through a later callback.
+
+## 6. PriorityClass
+
+`PriorityClass` is capability scheduling metadata:
+
+`VisibleViewport > ForegroundFull > ImmediateNeighbor > ShortRetention > Thumbnail > Background`.
+
+It expresses relative urgency to an existing owner. It must not be used to introduce a repository-wide decode scheduler.
+
+## 7. Worker ownership
+
+Worker process/thread responsibilities are deliberately narrow:
+
+- execute parse/decode/render/text/heavy compute;
+- maintain execution-local backend/cache/workspace state;
+- return versioned results/resources;
+- honor shutdown/release/transport failure.
+
+Workers do not own current file, page, zoom, selection, tool, mode, document dirty state or session generation.
+
+For 3D, `AdvancedPreviewHost` remains path/generation/mode/presentation authority. For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority. RAW worker executes RawCore but does not become Viewer authority.
+
+## 8. ResourceLease and handles
+
+IPC surface transport uses explicit `ResourceId`/`LeaseId`, descriptor and transferred handle. Rules:
+
+- the worker creates the resource and exports a valid mapping/DXGI handle;
+- the client owns the transferred handle object it receives;
+- release/reset/shutdown closes client transport lifetime and tells the worker to release its resource where the protocol supports it;
+- a lease is not reusable after worker reset/crash unless explicitly re-created;
+- handle values are process-specific transport data, not persistent document ids.
+
+## 9. Crash/restart
+
+Worker clients must treat broken transport/worker exit as failure for the current request, reset transport/process state and never commit a partial result. A later request may launch/relaunch the worker through the client. The business Session stays in the Host and survives/falls back according to that capability's existing behavior.
+
+## 10. Shutdown
+
+Shutdown owner is the component that owns the worker/runtime lifetime. It must:
+
+1. stop new work;
+2. cancel/invalidate pending requests;
+3. send best-effort worker Shutdown where supported;
+4. reset/close IPC handles/process/job objects;
+5. join in-process threads;
+6. release leased surfaces/resources;
+7. prevent late callbacks from committing.
+
+No background worker may outlive the owner whose state it could commit into.
+
+## 11. New async path checklist
+
+Before merge, document:
+
+- state owner;
+- request id/ticket;
+- generation authority and carried GenerationTag;
+- cancel authority;
+- `CanCommit` condition;
+- cache/resource owner;
+- pressure/reclaim behavior;
+- shutdown owner;
+- process location;
+- failure/fallback behavior.

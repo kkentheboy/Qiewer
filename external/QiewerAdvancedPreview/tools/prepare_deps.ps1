@@ -34,7 +34,33 @@ function Get-ArchiveProject([string]$Url, [string]$ArchiveName, [string]$Destina
     if (Test-Path -LiteralPath $expected) { return }
 
     $archive = Join-Path $ArchiveRoot $ArchiveName
-    Get-Dep $Url $archive
+    try {
+        Get-Dep $Url $archive
+    } catch {
+        $githubArchive = [regex]::Match($Url, '^https://github\.com/(?<repo>[^/]+/[^/]+)/archive/refs/tags/(?<tag>[^/]+)\.zip$')
+        if (-not $githubArchive.Success) { throw }
+
+        $repo = $githubArchive.Groups['repo'].Value
+        $tag = $githubArchive.Groups['tag'].Value
+        Write-Host "[WARN] GitHub archive download failed; cloning the same tag from github.com instead: $repo@$tag"
+        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
+        & git clone --quiet --depth 1 --branch $tag --single-branch "https://github.com/$repo.git" $Destination
+        $cloneExit = $LASTEXITCODE
+        if ($cloneExit -ne 0) {
+            if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
+            throw "Fallback clone failed for $repo@$tag with exit code $cloneExit"
+        }
+        $resolvedTag = (& git -C $Destination describe --tags --exact-match 2>$null).Trim()
+        if ($LASTEXITCODE -ne 0 -or $resolvedTag -ne $tag) {
+            if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
+            throw "Fallback clone did not resolve the requested tag $repo@$tag"
+        }
+        $gitDir = Join-Path $Destination '.git'
+        if (Test-Path -LiteralPath $gitDir) { Remove-Item -LiteralPath $gitDir -Recurse -Force }
+        if (!(Test-Path -LiteralPath $expected)) { throw "Fallback clone $repo@$tag did not contain $ExpectedFile" }
+        return
+    }
 
     Write-Host "[INFO] Extracting $ArchiveName"
     $temp = "$Destination.extracting"

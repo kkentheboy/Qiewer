@@ -1,0 +1,129 @@
+# Qiewer Data and Color Contract
+
+Status: **Current**. Source definitions are primarily `src/image_surface.h`, `src/image_rendition.h`, `src/region_request.h` and their adapters.
+
+## 1. ImageSurface
+
+`ImageSurface` is immutable storage + description. It describes:
+
+- sample type: `UNorm8`, `UNorm16`, `Float16`, `Float32`;
+- channel layout: Gray/RGB/BGR/RGBA/BGRA;
+- alpha mode: none/opaque/straight/premultiplied;
+- dimensions and row stride;
+- color descriptor;
+- backing: `CpuOwned`, `ExternalReadOnly`, `GpuDescriptor`, `SharedDescriptor`.
+
+GPU/shared descriptors carry opaque owner-defined resource tokens. The Surface type itself does not become GPU/shared resource authority.
+
+## 2. ColorDescriptor
+
+A surface explicitly records:
+
+- `ColorState`: `Source`, `Working`, or `DisplayPrepared`;
+- `ColorEncoding`: Unknown/SRGB/LinearSRGB/SceneLinear/DisplayEncoded;
+- `ColorProfileRef`: kind plus stable identity where the producer knows it.
+
+Empty profile identity is allowed for legacy adapters that cannot reconstruct an embedded-profile identity. Consumers must not invent one.
+
+## 3. ImageRendition
+
+`ImageRendition` describes one viewable result and carries:
+
+- source/decoded/output dimensions;
+- Preview or Full quality;
+- RAW/PSD/sequence/display-proxy provenance;
+- edit preview/revision;
+- immutable `GenerationTag`;
+- source profile metadata and embedded-ICC acceptance flags;
+- optional Working and DisplayPrepared surfaces.
+
+A rendition is result data. It does not own the generation or request lifecycle.
+
+## 4. SurfaceView and RegionRequest
+
+`SurfaceView` is a validated rectangle into one `ImageSurface`; it does not duplicate pixels or ownership.
+
+`RegionRequest` contains source id, source rectangle, resolution level, halo, quality and a carried `GenerationTag`.
+
+`ImageSourceCapabilities` must be truthful. `LegacyFullFrameCapabilities()` intentionally reports `region=false` and `nativePyramid=false`. A backend may advertise Region/NativePyramid only if it really performs partial/native-pyramid source decode; cropping a full decode does not qualify.
+
+`PriorityClass` ordering is:
+
+1. VisibleViewport
+2. ForegroundFull
+3. ImmediateNeighbor
+4. ShortRetention
+5. Thumbnail
+6. Background
+
+Priority is scheduling metadata inside an owner; it does not create a global scheduler.
+
+## 5. GenerationTag contract
+
+`GenerationTag` is an immutable numeric tag carried by Surface/Rendition/Region/IPC work. Only the original Runtime/Session authority may increment or invalidate its generation. Adapters, renderers, workers and surfaces may compare/carry the value only.
+
+For IPC, `CanCommit(received,current)` is true only for a nonzero equal tag. Passing this test is necessary but not sufficient when the capability also validates path/page/request identity.
+
+## 6. Canonical color direction
+
+```text
+Source metadata / camera data
+  -> Input Transform
+  -> Working
+  -> Display Transform
+  -> DisplayPrepared
+  -> Monitor / HDR output
+```
+
+Rules:
+
+- Source bytes are not assumed to be sRGB when metadata says otherwise.
+- Input transform occurs once on the Source -> Working boundary.
+- Working data is the place for scene/working-space math.
+- Display transform occurs once on Working -> DisplayPrepared.
+- Monitor/HDR presentation consumes the prepared state appropriate to that presentation path; it must not redo the source/input transform.
+- A renderer never guesses color space from file extension or pixel values.
+- A decoder must not silently bake monitor output into pixels still labeled Source/Working.
+- `DisplayPrepared` pixels must not be sent through the same display transform again.
+
+This is the no-double-transform rule.
+
+## 7. Existing ordinary raster path
+
+Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
+
+Delete/migrate a legacy raster path only for measured capability/performance benefit with its own Gate.
+
+## 8. RAW
+
+RawCore consumes unpacked RAW-domain samples and produces `linearWorkingRgb`. This is Working/scene-linear data. RawCore does camera/raw math and optional CUDA acceleration; it does not own monitor ICC/presentation.
+
+The existing legacy bitmap adapter is a compatibility boundary from Working data to the established 8-bit viewer path. Unsupported RAW layouts use guarded legacy fallback rather than mislabeling unsupported data.
+
+## 9. PSD
+
+`CurrentBackend` creates normalized PSD structural metadata. `ToQiewerDocument()` adapts that structure into persistent document content as read-only/shadow data. Existing PSD render/edit/save remains authoritative until a dedicated backend/save Gate transfers it.
+
+PSD 8/16/32-bit capability must never be inferred from this structural adapter alone; actual pixel backing must carry its real `ImageSurface` format/color descriptor when introduced.
+
+## 10. AI
+
+AI import normalizes existing PDFium/native-recovery objects into renderer-neutral geometry/text/style/image/provenance. Neutral content and `QiewerDocument` shadow data do not replace the existing AI session authority. Retained rendering/spatial indexing consumes neutral content and tracks dirty render state, not a second document session.
+
+PDFium used here is an AI object backend, not the ordinary PDF browse backend.
+
+## 11. Shared/external backing
+
+A Surface backed by an external/GPU/shared resource holds only the lifetime/token contract supplied by its owner. IPC `ResourceLease` and transferred Win32/DXGI handles have explicit release/reset lifetime; they are not copied into a second resource manager.
+
+## 12. Required review questions
+
+Any new pixel path must answer:
+
+- What is the actual sample/layout/alpha/backing?
+- Is its color state Source, Working or DisplayPrepared?
+- Who owns the source profile identity?
+- Which exact stage applies input and display transforms?
+- Who owns generation/cancel/commit?
+- Does the backend really support region decode?
+- Does it preserve the ordinary fast path?

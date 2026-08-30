@@ -1,0 +1,123 @@
+# Qiewer Document Model
+
+Status: **Current**.
+
+## 1. QiewerDocument = persistent content
+
+`QiewerDocument` contains persistent/structural content only:
+
+- `DocumentId`;
+- canvas dimensions;
+- `QiewerLayerTree` / document objects;
+- resource references;
+- metadata;
+- `contentRevision`.
+
+It explicitly does **not** own selection, active tool, Undo/Redo cursors, dirty state, busy flags, async queues or worker lifetime.
+
+`BeginRaster()` creates a persistent raster root. `BeginStructured()` imports normalized structured roots and preserves/normalizes object ids. `Snapshot()` is persistent content data, not a Session snapshot.
+
+## 2. DocumentSession = unique action/history authority
+
+`DocumentSession` is the existing raster `EditSession` evolved in place. `using EditSession = DocumentSession` exists only for source compatibility; it is the same type/storage and is not a second authority.
+
+It owns:
+
+- active raster edit state;
+- selection/edit state represented by the existing raster payload;
+- checkpoints/history;
+- Undo/Redo;
+- revision and saved revision;
+- dirty/unsaved comparison.
+
+Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
+
+## 3. EditWorkspaceRuntime
+
+`EditWorkspaceRuntime` is the workspace lifecycle owner around the session. It owns enter/exit, prepare, preview asynchronous work and save/exit coordination. It may expose the unique `DocumentSession` to domain editing code, but worker/thread implementation details remain encapsulated.
+
+The split is:
+
+```text
+QiewerDocument      persistent content
+DocumentSession     active action/history/dirty semantics
+EditWorkspaceRuntime workspace lifecycle + async preview/save coordination
+ViewerApp           UI composition/presentation
+```
+
+## 4. Raster adapter
+
+Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Do not force ordinary browsing through Document just because edit mode can adapt it.
+
+## 5. PSD backend boundary
+
+Current Final HEAD has:
+
+```text
+PSD file
+  -> IPsdBackend / CurrentBackend
+  -> normalized psdbackend::DocumentSnapshot
+  -> ToQiewerDocument() read-only adaptation
+```
+
+This seam is structural/read-only. Existing PsdQuickEdit model/UI retains production selection/edit/render/save authority. The adapter does not own Undo/Redo, dirty state, save, worker lifetime or UI state.
+
+PhotoshopAPI is not present as an adopted Final HEAD backend. A future backend must enter through `IPsdBackend`, run Shadow/Parity Gate, and switch Save Authority separately.
+
+Unsupported PSD features keep metadata/fallback evidence; they are not silently rewritten into a lossy new authority.
+
+## 6. AI import and neutral content
+
+Current AI architecture reuses the existing AiElementEdit identity/PDFium/native-recovery path and adds a normalizing seam:
+
+```text
+PDFium objects + Illustrator native recovery
+  -> AI Import Normalizer
+  -> AiNeutralDocument (geometry/text/style/image/provenance/fallback)
+  -> retained scene / spatial index / dirty-region renderer
+  -> optional QiewerDocument shadow adaptation
+```
+
+`BuildQiewerDocumentShadow()` is explicitly shadow adaptation. It does not create a new AI session, worker, Undo/dirty owner or PDF parser authority.
+
+Neutral nodes preserve provenance (`backendObjectId`, paint order, contributing/collapsed ids) and mark unsupported/local raster fallback explicitly. Retained render state tracks visibility/spatial/dirty rendering inside the existing AI capability; it is not a second DocumentSession.
+
+## 7. Resources
+
+Document objects refer to resources; they do not require every raster/vector resource to be copied into document-owned memory. Actual pixel resources use the `ImageSurface`/resource-owner contract. External/shared/GPU lifetime remains with the producing owner/lease.
+
+A Document may contain raster, group, text, smart-object-like/provenance/fallback structures as supported by the importing adapter. Lack of a normalized representation must produce an explicit unsupported/fallback path rather than inventing fidelity.
+
+## 8. Save authority
+
+Save Authority is capability-specific and cannot move implicitly with an importer or renderer.
+
+- raster save remains the existing edit/save chain (`DocumentSession` state + workspace/recipe save lifecycle);
+- PSD save remains existing PsdQuickEdit until separately gated;
+- AI export/save remains existing AI capability rules;
+- a read-only `QiewerDocument` adapter is never sufficient evidence to switch round-trip save.
+
+## 9. Unsupported/fallback rule
+
+Importers must prefer:
+
+1. normalized native representation when supported;
+2. provenance-preserving local fallback for unsupported objects;
+3. existing production backend fallback when parity is not proven.
+
+They must not flatten an entire document merely to make the new model appear complete.
+
+## 10. Review rule
+
+Any new structured format must answer separately:
+
+- persistent content owner;
+- Session/action-history owner;
+- workspace owner;
+- renderer;
+- resource owner;
+- import provenance;
+- unsupported fallback;
+- save authority.
+
+If two components can both write selection/Undo/dirty/revision, the design fails architecture review.
