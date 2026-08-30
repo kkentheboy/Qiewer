@@ -91,14 +91,14 @@ jobs:
       - name: Seed OpenCV 4.13.0 from verified persistent cache
         shell: powershell
         run: |
-          $source = 'C:\\actions-runner\\_deps\\restorecolor\\opencv_prebuilt\\opencv'
-          $target = Join-Path $PWD '_deps\\opencv-4.13.0\\opencv'
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
           $required = @(
-            (Join-Path $source 'build\\include\\opencv2\\core.hpp'),
-            (Join-Path $source 'build\\x64\\vc16\\lib\\OpenCVConfig.cmake'),
-            (Join-Path $source 'build\\x64\\vc16\\bin\\opencv_world4130.dll'),
-            (Join-Path $source 'sources\\data\\haarcascades\\haarcascade_frontalface_alt2.xml'),
-            (Join-Path $source 'sources\\data\\haarcascades\\haarcascade_eye.xml')
+            (Join-Path $source 'build\include\opencv2\core.hpp'),
+            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
+            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
           )
           $cacheReady = $true
           foreach ($path in $required) {
@@ -116,7 +116,7 @@ jobs:
           robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
           $copyExit = $LASTEXITCODE
           if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
-          if (-not (Test-Path -LiteralPath (Join-Path $target 'build\\x64\\vc16\\lib\\OpenCVConfig.cmake'))) {
+          if (-not (Test-Path -LiteralPath (Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'))) {
             throw 'Qiewer OpenCV seed verification failed'
           }
           Write-Host 'QIEWER_OPENCV_SEED=verified-persistent-4.13.0'
@@ -149,9 +149,9 @@ jobs:
         continue-on-error: true
         shell: powershell
         run: |
-          cmd.exe /c "cmake --build build --verbose > build\\build-output.log 2>&1"
+          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
           $buildExit = $LASTEXITCODE
-          Get-Content -LiteralPath build\\build-output.log
+          Get-Content -LiteralPath build\build-output.log
           if ($buildExit -ne 0) { exit $buildExit }
 
       - name: Publish build diagnostic to PR checkpoint
@@ -164,14 +164,14 @@ jobs:
             const end = '<!-- QIEWER_BUILD_DIAGNOSTIC_END -->';
             const path = 'build/build-output.log';
             const text = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : 'build-output.log missing';
-            const lines = text.split(/\\r?\\n/);
+            const lines = text.split(/\r?\n/);
             const selected = new Set();
             const patterns = [
               /fatal error/i,
-              /\\berror\\s+(?:C\\d+|LNK\\d+|MSB\\d+)/i,
-              /:\\s*error\\s+[A-Z]+\\d+:/i,
+              /\berror\s+(?:C\d+|LNK\d+|MSB\d+)/i,
+              /:\s*error\s+[A-Z]+\d+:/i,
               /NMAKE.*(?:fatal|stop)/i,
-              /\\bLNK\\d+\\b/i,
+              /\bLNK\d+\b/i,
               /FAILED:/i,
             ];
             for (let i = 0; i < lines.length; ++i) {
@@ -181,24 +181,24 @@ jobs:
             const tailStart = Math.max(0, lines.length - 160);
             for (let i = tailStart; i < lines.length; ++i) selected.add(i);
             const indices = [...selected].sort((a, b) => a - b);
-            let diagnostic = indices.map((i) => `${i + 1}: ${lines[i]}`).join('\\n');
+            let diagnostic = indices.map((i) => `${i + 1}: ${lines[i]}`).join('\n');
             if (diagnostic.length > 24000) diagnostic = diagnostic.slice(-24000);
-            const block = `${start}\\n### CI build diagnostic\\nRun ${context.runId} / ${context.sha}\\n\\n\\`\\`\\`text\\n${diagnostic}\\n\\`\\`\\`\\n${end}`;
+            const block = `${start}\n### CI build diagnostic\nRun ${context.runId} / ${context.sha}\n\n\`\`\`text\n${diagnostic}\n\`\`\`\n${end}`;
             const pr = await github.rest.pulls.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.issue.number,
             });
             const oldBody = pr.data.body || '';
-            const escapedStart = start.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-            const escapedEnd = end.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-            const marker = new RegExp(`${escapedStart}[\\\\s\\\\S]*?${escapedEnd}`, 'm');
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
             const cleaned = oldBody.replace(marker, '').trimEnd();
             await github.rest.pulls.update({
               owner: context.repo.owner,
               repo: context.repo.repo,
               pull_number: context.issue.number,
-              body: `${cleaned}\\n\\n${block}`,
+              body: `${cleaned}\n\n${block}`,
             });
 
       - name: Clear stale build diagnostic after successful build
@@ -214,9 +214,9 @@ jobs:
               pull_number: context.issue.number,
             });
             const oldBody = pr.data.body || '';
-            const escapedStart = start.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-            const escapedEnd = end.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
-            const marker = new RegExp(`${escapedStart}[\\\\s\\\\S]*?${escapedEnd}`, 'm');
+            const escapedStart = start.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const escapedEnd = end.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const marker = new RegExp(`${escapedStart}[\\s\\S]*?${escapedEnd}`, 'm');
             const cleaned = oldBody.replace(marker, '').trimEnd();
             if (cleaned !== oldBody.trimEnd()) {
               await github.rest.pulls.update({
