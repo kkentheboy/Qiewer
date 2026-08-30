@@ -29,7 +29,7 @@ jobs:
           fetch-depth: 1
 
       - name: Clean and verify checkout
-        shell: pwsh
+        shell: powershell
         run: |
           git reset --hard
           git clean -ffdx
@@ -46,7 +46,7 @@ jobs:
           }
 
       - name: Verify runner Python 3.11
-        shell: pwsh
+        shell: powershell
         run: |
           $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
           python --version
@@ -59,7 +59,7 @@ jobs:
           arch: x64
 
       - name: Record self-hosted baseline environment
-        shell: pwsh
+        shell: powershell
         run: |
           Write-Host "QIEWER_RUNNER_NAME=$env:RUNNER_NAME"
           Write-Host "QIEWER_RUNNER_OS=$env:RUNNER_OS"
@@ -89,7 +89,7 @@ jobs:
           key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
 
       - name: Seed OpenCV 4.13.0 from verified persistent cache
-        shell: pwsh
+        shell: powershell
         run: |
           $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
           $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
@@ -117,19 +117,19 @@ jobs:
           exit 0
 
       - name: Bootstrap core pinned dependencies
-        shell: pwsh
+        shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
 
       - name: Bootstrap PDFium runtime
-        shell: pwsh
+        shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
 
       - name: Bootstrap AdvancedPreview dependencies
-        shell: pwsh
+        shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
 
       - name: Configure Release
-        shell: pwsh
+        shell: powershell
         run: |
           if (Test-Path build) { Remove-Item -Recurse -Force build }
           cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
@@ -137,7 +137,7 @@ jobs:
       - name: Build all targets
         id: build
         continue-on-error: true
-        shell: pwsh
+        shell: powershell
         run: |
           & cmake --build build --verbose *>&1 | Tee-Object -FilePath build/build-output.log
           $buildExit = $LASTEXITCODE
@@ -219,18 +219,18 @@ jobs:
       - name: Source validation
         id: source_validation
         continue-on-error: true
-        shell: pwsh
+        shell: powershell
         run: python tools/validate_source.py
 
       - name: CTest
         id: ctest
         continue-on-error: true
-        shell: pwsh
+        shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Fail on validation errors
         if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.ctest.outcome == 'failure'
-        shell: pwsh
+        shell: powershell
         run: exit 1
 
       - name: Upload test logs on failure
