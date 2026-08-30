@@ -781,6 +781,24 @@ else()
 endif()
 add_test(NAME QiewerRawCoreTests COMMAND QiewerRawCoreTests)
 
+
+if(WIN32)
+    add_executable(QiewerRawCudaDriverTests
+        tools/tests/test_raw_cuda_driver.cpp
+        src/raw_core/raw_core.cpp
+    )
+    target_compile_features(QiewerRawCudaDriverTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerRawCudaDriverTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerRawCudaDriverTests PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    if(MSVC)
+        set_property(TARGET QiewerRawCudaDriverTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerRawCudaDriverTests PRIVATE /W4 /WX /permissive- /utf-8)
+    endif()
+    add_test(NAME QiewerRawCudaDriverTests COMMAND QiewerRawCudaDriverTests)
+endif()
+
 add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/sequence_runtime.cpp
     src/animation_runtime.cpp
