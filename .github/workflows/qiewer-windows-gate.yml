@@ -75,7 +75,7 @@ jobs:
           Write-Host "QIEWER_GPU=$gpus"
           Write-Host "QIEWER_WINDOWS=$($os.Caption) $($os.Version) build $($os.BuildNumber)"
           cmake --version
-          cl 2>&1 | Select-Object -First 3
+          cmd /c "cl 2>&1" | Select-Object -First 3
           python --version
 
       - name: Cache pinned dependencies
