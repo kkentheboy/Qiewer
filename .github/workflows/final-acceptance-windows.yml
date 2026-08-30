@@ -68,9 +68,13 @@ jobs:
         shell: powershell
         run: python tools/test_custom_png_worker.py build/Qiewer.exe --stress
 
+      - name: Preflight real-window stress instance state
+        shell: powershell
+        run: python tools/check_qiewer_instance_preflight.py
+
       - name: Extended real-window navigation stress
         shell: powershell
-        run: python tools/test_gui_stress.py build/Qiewer.exe 10000 10
+        run: python tools/test_gui_stress_diagnostic.py build/Qiewer.exe 10000 10
 
       - name: Startup and multi-instance matrix
         shell: powershell
