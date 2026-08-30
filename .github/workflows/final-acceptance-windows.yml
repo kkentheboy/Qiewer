@@ -1,0 +1,80 @@
+name: Qiewer Final Windows Acceptance
+
+on:
+  push:
+    branches:
+      - accept/final-windows-validation
+
+permissions:
+  contents: read
+
+jobs:
+  final-windows-acceptance:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact acceptance candidate
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Verify checkout
+        shell: powershell
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "QIEWER_ACCEPTANCE_SHA=$actual"
+          if ($actual -ne $env:GITHUB_SHA) { throw "Checkout SHA mismatch" }
+          if (git status --porcelain --untracked-files=all) { throw "Dirty checkout" }
+
+      - name: Verify Python 3.11
+        shell: powershell
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          python --version
+          if ($version -ne '3.11') { throw "Python 3.11 required, found $version" }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Bootstrap pinned dependencies
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Release build and full release validation
+        shell: cmd
+        env:
+          FASTICC_NO_PAUSE: "1"
+          FASTICC_NO_OPEN: "1"
+        run: call build_release.bat
+
+      - name: Extended Custom PNG worker stress
+        shell: powershell
+        run: python tools/test_custom_png_worker.py build/Qiewer.exe --stress
+
+      - name: Extended real-window navigation stress
+        shell: powershell
+        run: python tools/test_gui_stress.py build/Qiewer.exe 10000 10
+
+      - name: Startup and multi-instance matrix
+        shell: powershell
+        run: python tools/test_startup_matrix.py build/Qiewer.exe
+
+      - name: Upload acceptance telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiewer-final-acceptance-telemetry
+          path: |
+            test_artifacts/telemetry/**
+          if-no-files-found: ignore
