@@ -128,7 +128,7 @@ set "QIEWER_EXE=build\Qiewer.exe"
 
 rem Build the /WX test targets and the thumbnail validation targets before
 rem running CTest.  CTest does not build missing test executables itself.
-for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests) do (
+for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorker QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
   call :build_target %%T
   if errorlevel 1 goto :failed
 )
@@ -154,12 +154,20 @@ call :require_artifact "build\external\PsdQuickEdit\QiewerPsdQuickEditTests.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\external\AiElementEdit\QiewerAiElementEditTests.exe"
 if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorker.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorkerSmokeTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorkerFacadeTests.exe"
+if errorlevel 1 goto :failed
 
 rem Compile the GUI before runtime CTest. This makes any remaining /WX or link
 rem failure surface in the same validation pass instead of after all tests finish.
 call :build_target Qiewer
 if errorlevel 1 goto :failed
 call :require_artifact "%QIEWER_EXE%"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorker.exe"
 if errorlevel 1 goto :failed
 
 pushd build
@@ -245,6 +253,7 @@ if not "%ZOOM_STRESS_ERROR%"=="0" goto :failed
 
 mkdir dist 2>nul
 copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
+copy /y "build\QiewerPdfWorker.exe" "dist\QiewerPdfWorker.exe" >nul
 copy /y "build\libraw.dll" "dist\libraw.dll" >nul
 copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
 copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
@@ -260,6 +269,7 @@ copy /y "tools\register_open_with.bat" "dist\register_open_with.bat" >nul
 copy /y "tools\unregister_open_with.bat" "dist\unregister_open_with.bat" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
+if not exist "dist\QiewerPdfWorker.exe" goto :failed
 if not exist "dist\libraw.dll" goto :failed
 if not exist "dist\pdfium.dll" goto :failed
 if not exist "dist\libzstd.dll" goto :failed
@@ -283,6 +293,7 @@ if exist "%PACKAGE_STAGE%" (
 mkdir "%PACKAGE_STAGE%" >nul 2>&1
 if errorlevel 1 goto :failed
 copy /y "%QIEWER_EXE%" "%PACKAGE_STAGE%\Qiewer.exe" >nul || goto :failed
+copy /y "build\QiewerPdfWorker.exe" "%PACKAGE_STAGE%\QiewerPdfWorker.exe" >nul || goto :failed
 copy /y "build\libraw.dll" "%PACKAGE_STAGE%\libraw.dll" >nul || goto :failed
 copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
 copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed

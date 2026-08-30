@@ -1,0 +1,572 @@
+#include "pdf_document.h"
+#include "pdf_text_search.h"
+#include "ipc/pdf_worker_protocol.h"
+#include "ipc/shared_surface_win.h"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace fasticc;
+using namespace fasticc::ipc;
+using namespace fasticc::ipc::pdfworker;
+using MessageType = fasticc::ipc::pdfworker::MessageType;
+
+bool ReadExact(HANDLE handle, void* data, DWORD bytes) {
+    auto* cursor = static_cast<std::byte*>(data);
+    DWORD remaining = bytes;
+    while (remaining != 0u) {
+        DWORD read = 0u;
+        if (!ReadFile(handle, cursor, remaining, &read, nullptr) || read == 0u) return false;
+        cursor += read;
+        remaining -= read;
+    }
+    return true;
+}
+
+bool WriteExact(HANDLE handle, const void* data, DWORD bytes) {
+    const auto* cursor = static_cast<const std::byte*>(data);
+    DWORD remaining = bytes;
+    while (remaining != 0u) {
+        DWORD written = 0u;
+        if (!WriteFile(handle, cursor, remaining, &written, nullptr) || written == 0u) return false;
+        cursor += written;
+        remaining -= written;
+    }
+    return true;
+}
+
+std::vector<std::byte> SerializeStrings(const std::vector<std::wstring>& strings) {
+    std::uint64_t total = 0u;
+    for (const auto& text : strings) {
+        total += sizeof(std::uint32_t) +
+            static_cast<std::uint64_t>(text.size()) * sizeof(wchar_t);
+    }
+    if (total == 0u || total > static_cast<std::uint64_t>(SIZE_MAX)) return {};
+    std::vector<std::byte> bytes(static_cast<std::size_t>(total));
+    std::byte* cursor = bytes.data();
+    for (const auto& text : strings) {
+        const std::uint32_t chars = static_cast<std::uint32_t>(
+            std::min<std::size_t>(text.size(), std::numeric_limits<std::uint32_t>::max()));
+        std::memcpy(cursor, &chars, sizeof(chars));
+        cursor += sizeof(chars);
+        const std::size_t count = static_cast<std::size_t>(chars) * sizeof(wchar_t);
+        if (count != 0u) {
+            std::memcpy(cursor, text.data(), count);
+            cursor += count;
+        }
+    }
+    return bytes;
+}
+
+class PdfWorkerServer final {
+public:
+    PdfWorkerServer(HANDLE commandRead, HANDLE responseWrite, HANDLE parentProcess)
+        : commandRead_(commandRead), responseWrite_(responseWrite), parentProcess_(parentProcess) {}
+
+    int Run() {
+        for (;;) {
+            MessageHeader header{};
+            if (!ReadExact(commandRead_, &header, sizeof(header))) return 0;
+            if (fasticc::ipc::pdfworker::ValidateHeader(header) != ErrorCode::None) return 21;
+
+            switch (PdfType(header)) {
+            case MessageType::Open:
+                if (!HandleOpen(header)) return 22;
+                break;
+            case MessageType::PageDescriptor:
+                if (!HandlePageDescriptor(header)) return 23;
+                break;
+            case MessageType::RenderPreview:
+                if (!HandleRenderPreview(header)) return 24;
+                break;
+            case MessageType::RenderPng:
+                if (!HandleRenderPng(header)) return 25;
+                break;
+            case MessageType::ExtractTextPages:
+                if (!HandleExtractText(header)) return 26;
+                break;
+            case MessageType::SearchText:
+                if (!HandleSearchText(header)) return 27;
+                break;
+            case MessageType::HasText:
+                if (!HandleHasText(header)) return 28;
+                break;
+            case MessageType::SetCacheQuota:
+                if (!HandleSetQuota(header)) return 29;
+                break;
+            case MessageType::Shutdown:
+                if (header.payloadSize != 0u || !SendResult(header)) return 30;
+                return 0;
+            case MessageType::CrashProbe:
+                TerminateProcess(GetCurrentProcess(), 0xE1C3u);
+                return 31;
+            default:
+                if (!Discard(header.payloadSize)) return 32;
+                if (!SendError(header, Status::InvalidMessage, L"PDF worker: unsupported request.")) return 33;
+                break;
+            }
+        }
+    }
+
+private:
+    struct CachedRender final {
+        std::uint32_t pageIndex = 0u;
+        std::uint32_t maximumEdge = 0u;
+        std::shared_ptr<DecodedImage> image;
+        std::uint64_t bytes = 0u;
+    };
+
+    bool Discard(std::uint32_t bytes) {
+        std::array<std::byte, 4096> scratch{};
+        std::uint32_t remaining = bytes;
+        while (remaining != 0u) {
+            const DWORD chunk = std::min<DWORD>(remaining, static_cast<DWORD>(scratch.size()));
+            if (!ReadExact(commandRead_, scratch.data(), chunk)) return false;
+            remaining -= chunk;
+        }
+        return true;
+    }
+
+    bool ReadString(std::uint32_t chars, std::uint32_t maxChars, std::wstring& value) {
+        if (chars == 0u || chars > maxChars) return false;
+        const std::uint64_t bytes64 = static_cast<std::uint64_t>(chars) * sizeof(wchar_t);
+        if (bytes64 > std::numeric_limits<DWORD>::max()) return false;
+        value.assign(chars, L'\0');
+        return ReadExact(commandRead_, value.data(), static_cast<DWORD>(bytes64));
+    }
+
+    std::shared_ptr<PdfDocumentSession> GetSession(
+        const std::wstring& path, std::wstring& error) {
+        if (session_ && sessionPath_ == path) return session_;
+        session_.reset();
+        sessionPath_.clear();
+        renderCache_.clear();
+        renderCacheBytes_ = 0u;
+        auto opened = PdfDocumentSession::Open(path, error, nullptr);
+        if (!opened) return {};
+        sessionPath_ = path;
+        session_ = std::move(opened);
+        return session_;
+    }
+
+    std::shared_ptr<DecodedImage> FindCachedRender(
+        std::uint32_t pageIndex, std::uint32_t maximumEdge) {
+        for (auto& entry : renderCache_) {
+            if (entry.pageIndex == pageIndex && entry.maximumEdge == maximumEdge) return entry.image;
+        }
+        return {};
+    }
+
+    void CacheRender(
+        std::uint32_t pageIndex, std::uint32_t maximumEdge,
+        const std::shared_ptr<DecodedImage>& image) {
+        if (!image || cacheQuota_ == 0u) return;
+        const std::uint64_t bytes = image->srgbPixels.size();
+        if (bytes == 0u || bytes > cacheQuota_) return;
+        for (auto it = renderCache_.begin(); it != renderCache_.end(); ++it) {
+            if (it->pageIndex == pageIndex && it->maximumEdge == maximumEdge) {
+                renderCacheBytes_ -= it->bytes;
+                renderCache_.erase(it);
+                break;
+            }
+        }
+        while (!renderCache_.empty() && renderCacheBytes_ + bytes > cacheQuota_) {
+            renderCacheBytes_ -= renderCache_.front().bytes;
+            renderCache_.pop_front();
+        }
+        renderCache_.push_back(CachedRender{pageIndex, maximumEdge, image, bytes});
+        renderCacheBytes_ += bytes;
+    }
+
+    void TrimCache() {
+        while (!renderCache_.empty() && renderCacheBytes_ > cacheQuota_) {
+            renderCacheBytes_ -= renderCache_.front().bytes;
+            renderCache_.pop_front();
+        }
+    }
+
+    bool HandleOpen(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(PathPayload)) return false;
+        PathPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid open request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::wstring error;
+        auto session = GetSession(path, error);
+        if (!session) return SendError(header, Status::OpenFailed, error);
+        OpenResultPayload result{};
+        result.pageCount = session->PageCount();
+        return SendPayload(header, MessageType::OpenResult, result);
+    }
+
+    bool HandlePageDescriptor(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(PagePayload)) return false;
+        PagePayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid page request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::wstring error;
+        auto session = GetSession(path, error);
+        if (!session) return SendError(header, Status::OpenFailed, error);
+        PdfPageDescriptor descriptor{};
+        if (!session->PageDescriptor(payload.pageIndex, descriptor, error, nullptr, true)) {
+            return SendError(header, Status::RenderFailed, error);
+        }
+        DescriptorResultPayload result{};
+        result.widthDip = descriptor.widthDip;
+        result.heightDip = descriptor.heightDip;
+        return SendPayload(header, MessageType::DescriptorResult, result);
+    }
+
+    bool HandleRenderPreview(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(PagePayload)) return false;
+        PagePayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None ||
+            payload.value == 0u) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid render request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::wstring error;
+        auto session = GetSession(path, error);
+        if (!session) return SendError(header, Status::OpenFailed, error);
+
+        auto image = FindCachedRender(payload.pageIndex, payload.value);
+        if (!image) {
+            if (!session->RenderPreview(payload.pageIndex, payload.value, image, error, nullptr, true) || !image) {
+                return SendError(header, Status::RenderFailed, error);
+            }
+            CacheRender(payload.pageIndex, payload.value, image);
+        }
+        return SendImageSurface(header, image);
+    }
+
+    bool HandleRenderPng(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(ExportPayload)) return false;
+        ExportPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        const std::uint64_t expected = sizeof(payload) +
+            static_cast<std::uint64_t>(payload.pathChars + payload.outputChars) * sizeof(wchar_t);
+        if (payload.pathChars == 0u || payload.pathChars > kMaxPathChars ||
+            payload.outputChars == 0u || payload.outputChars > kMaxPathChars ||
+            expected != header.payloadSize || expected > kMaxControlPayloadBytes) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid export request.");
+        }
+        std::wstring path;
+        std::wstring output;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path) ||
+            !ReadString(payload.outputChars, kMaxPathChars, output)) {
+            return false;
+        }
+        std::wstring error;
+        auto session = GetSession(path, error);
+        if (!session) return SendError(header, Status::OpenFailed, error);
+        if (!session->RenderPng(payload.pageIndex, output, payload.targetDpi, error, nullptr)) {
+            return SendError(header, Status::RenderFailed, error);
+        }
+        return SendResult(header);
+    }
+
+    bool HandleExtractText(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(PathPayload)) return false;
+        PathPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid text request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::vector<std::wstring> pages;
+        std::wstring error;
+        if (!ExtractPdfTextPages(path, pages, error, nullptr)) {
+            return SendError(header, Status::TextFailed, error);
+        }
+        const auto bytes = SerializeStrings(pages);
+        if (bytes.empty()) {
+            return SendError(header, Status::TextFailed, L"PDF worker: empty text payload.");
+        }
+        return SendBlob(header, bytes, static_cast<std::uint32_t>(pages.size()));
+    }
+
+    bool HandleSearchText(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(SearchPayload)) return false;
+        SearchPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        const std::uint64_t expected = sizeof(payload) +
+            static_cast<std::uint64_t>(payload.pathChars + payload.queryChars) * sizeof(wchar_t);
+        if (payload.pathChars == 0u || payload.pathChars > kMaxPathChars ||
+            payload.queryChars == 0u || payload.queryChars > kMaxQueryChars ||
+            expected != header.payloadSize || expected > kMaxControlPayloadBytes) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid search request.");
+        }
+        std::wstring path;
+        std::wstring query;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path) ||
+            !ReadString(payload.queryChars, kMaxQueryChars, query)) {
+            return false;
+        }
+        PdfTextSearchReport report{};
+        std::wstring error;
+        if (!SearchPdfTextLayer(path, query, report, error, nullptr)) {
+            return SendError(header, Status::TextFailed, error);
+        }
+        std::vector<std::wstring> snippets = report.snippets;
+        if (snippets.size() > kMaxSnippetCount) snippets.resize(kMaxSnippetCount);
+        for (auto& snippet : snippets) {
+            if (snippet.size() > kMaxSnippetChars) snippet.resize(kMaxSnippetChars);
+        }
+        const auto serialized = SerializeStrings(snippets);
+        SearchResultPayload result{};
+        result.matchCount = static_cast<std::uint64_t>(report.matchCount);
+        result.snippetCount = static_cast<std::uint32_t>(snippets.size());
+        std::uint64_t textChars = 0u;
+        for (const auto& snippet : snippets) textChars += snippet.size();
+        result.textChars = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(textChars, std::numeric_limits<std::uint32_t>::max()));
+        const std::uint64_t total = sizeof(result) + serialized.size();
+        if (total > kMaxControlPayloadBytes) {
+            return SendError(header, Status::TextFailed, L"PDF worker: search response too large.");
+        }
+        MessageHeader response{};
+        response.type = WireType(MessageType::SearchResult);
+        response.payloadSize = static_cast<std::uint32_t>(total);
+        response.requestId = header.requestId;
+        response.generation = header.generation;
+        response.resourceId = header.resourceId;
+        if (!WriteExact(responseWrite_, &response, sizeof(response)) ||
+            !WriteExact(responseWrite_, &result, sizeof(result))) {
+            return false;
+        }
+        return serialized.empty() ||
+            WriteExact(responseWrite_, serialized.data(), static_cast<DWORD>(serialized.size()));
+    }
+
+    bool HandleHasText(const MessageHeader& header) {
+        if (header.payloadSize < sizeof(PathPayload)) return false;
+        PathPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        if (ValidatePathChars(sizeof(payload), payload.pathChars, header.payloadSize) != ErrorCode::None) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker: invalid text-layer request.");
+        }
+        std::wstring path;
+        if (!ReadString(payload.pathChars, kMaxPathChars, path)) return false;
+        std::wstring error;
+        const bool hasText = CheckPdfHasTextLayer(path, error, nullptr);
+        if (!hasText && !error.empty()) return SendError(header, Status::TextFailed, error);
+        BoolResultPayload result{};
+        result.value = hasText ? 1u : 0u;
+        return SendPayload(header, MessageType::BoolResult, result);
+    }
+
+    bool HandleSetQuota(const MessageHeader& header) {
+        if (header.payloadSize != sizeof(CacheQuotaPayload)) return false;
+        CacheQuotaPayload payload{};
+        if (!ReadExact(commandRead_, &payload, sizeof(payload))) return false;
+        cacheQuota_ = std::min(payload.bytes, kMaximumRenderCacheQuota);
+        TrimCache();
+        return SendResult(header);
+    }
+
+    template <typename Payload>
+    bool SendPayload(const MessageHeader& request, MessageType type, const Payload& payload) {
+        MessageHeader response{};
+        response.type = WireType(type);
+        response.payloadSize = sizeof(payload);
+        response.requestId = request.requestId;
+        response.generation = request.generation;
+        response.resourceId = request.resourceId;
+        return WriteExact(responseWrite_, &response, sizeof(response)) &&
+            WriteExact(responseWrite_, &payload, sizeof(payload));
+    }
+
+    bool SendResult(const MessageHeader& request) {
+        MessageHeader response{};
+        response.type = WireType(MessageType::Result);
+        response.payloadSize = 0u;
+        response.requestId = request.requestId;
+        response.generation = request.generation;
+        response.resourceId = request.resourceId;
+        return WriteExact(responseWrite_, &response, sizeof(response));
+    }
+
+    bool SendError(const MessageHeader& request, Status status, const std::wstring& rawMessage) {
+        const std::wstring message = rawMessage.substr(0u, kMaxErrorChars);
+        ResultPayload payload{};
+        payload.status = status;
+        payload.messageChars = static_cast<std::uint32_t>(message.size());
+        const std::uint32_t bytes =
+            payload.messageChars * static_cast<std::uint32_t>(sizeof(wchar_t));
+        MessageHeader response{};
+        response.type = WireType(MessageType::Error);
+        response.payloadSize = sizeof(payload) + bytes;
+        response.requestId = request.requestId;
+        response.generation = request.generation;
+        response.resourceId = request.resourceId;
+        if (!WriteExact(responseWrite_, &response, sizeof(response)) ||
+            !WriteExact(responseWrite_, &payload, sizeof(payload))) {
+            return false;
+        }
+        return bytes == 0u || WriteExact(responseWrite_, message.data(), bytes);
+    }
+
+    bool SendImageSurface(
+        const MessageHeader& request, const std::shared_ptr<DecodedImage>& image) {
+        if (!image || image->width == 0u || image->height == 0u ||
+            image->srgbPixels.size() !=
+                static_cast<std::size_t>(image->width) * image->height * 4u) {
+            return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: invalid render pixels.");
+        }
+        CpuSharedSurface surface =
+            CpuSharedSurface::Create(static_cast<std::uint64_t>(image->srgbPixels.size()), false);
+        if (!surface.IsValid()) {
+            return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: shared surface allocation failed.");
+        }
+        std::memcpy(surface.Data(), image->srgbPixels.data(), image->srgbPixels.size());
+
+        ++resourceId_;
+        if (resourceId_ == 0u) ++resourceId_;
+        ++leaseId_;
+        if (leaseId_ == 0u) ++leaseId_;
+        HANDLE parentHandle = nullptr;
+        if (!DuplicateHandle(
+                GetCurrentProcess(), surface.MappingHandle(), parentProcess_, &parentHandle,
+                0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
+            return SendError(request, Status::HandleTransferFailed, L"PDF worker: surface handle transfer failed.");
+        }
+
+        SurfaceReadyPayload payload{};
+        payload.lease.resourceId = resourceId_;
+        payload.lease.leaseId = leaseId_;
+        payload.lease.byteSize = surface.ByteSize();
+        payload.lease.handleValue =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
+        payload.lease.handleType = HandleType::Win32FileMapping;
+        payload.width = image->width;
+        payload.height = image->height;
+        payload.rowStrideBytes = image->width * 4u;
+
+        MessageHeader response{};
+        response.type = WireType(MessageType::SurfaceReady);
+        response.payloadSize = sizeof(payload);
+        response.requestId = request.requestId;
+        response.generation = request.generation;
+        response.resourceId = resourceId_;
+        if (WriteExact(responseWrite_, &response, sizeof(response)) &&
+            WriteExact(responseWrite_, &payload, sizeof(payload))) {
+            return true;
+        }
+        CloseRemoteHandle(parentHandle);
+        return false;
+    }
+
+    bool SendBlob(
+        const MessageHeader& request, const std::vector<std::byte>& bytes,
+        std::uint32_t itemCount) {
+        CpuSharedSurface surface =
+            CpuSharedSurface::Create(static_cast<std::uint64_t>(bytes.size()), false);
+        if (!surface.IsValid()) {
+            return SendError(request, Status::SharedSurfaceFailed, L"PDF worker: text shared resource allocation failed.");
+        }
+        std::memcpy(surface.Data(), bytes.data(), bytes.size());
+        ++resourceId_;
+        if (resourceId_ == 0u) ++resourceId_;
+        ++leaseId_;
+        if (leaseId_ == 0u) ++leaseId_;
+        HANDLE parentHandle = nullptr;
+        if (!DuplicateHandle(
+                GetCurrentProcess(), surface.MappingHandle(), parentProcess_, &parentHandle,
+                0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
+            return SendError(request, Status::HandleTransferFailed, L"PDF worker: text handle transfer failed.");
+        }
+
+        BlobReadyPayload payload{};
+        payload.lease.resourceId = resourceId_;
+        payload.lease.leaseId = leaseId_;
+        payload.lease.byteSize = surface.ByteSize();
+        payload.lease.handleValue =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
+        payload.lease.handleType = HandleType::Win32FileMapping;
+        payload.itemCount = itemCount;
+
+        MessageHeader response{};
+        response.type = WireType(MessageType::BlobReady);
+        response.payloadSize = sizeof(payload);
+        response.requestId = request.requestId;
+        response.generation = request.generation;
+        response.resourceId = resourceId_;
+        if (WriteExact(responseWrite_, &response, sizeof(response)) &&
+            WriteExact(responseWrite_, &payload, sizeof(payload))) {
+            return true;
+        }
+        CloseRemoteHandle(parentHandle);
+        return false;
+    }
+
+    void CloseRemoteHandle(HANDLE parentHandle) noexcept {
+        if (!parentHandle || !parentProcess_) return;
+        HANDLE localDuplicate = nullptr;
+        if (DuplicateHandle(
+                parentProcess_, parentHandle, GetCurrentProcess(), &localDuplicate,
+                0u, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE)) {
+            if (localDuplicate) CloseHandle(localDuplicate);
+        }
+    }
+
+    HANDLE commandRead_ = nullptr;
+    HANDLE responseWrite_ = nullptr;
+    HANDLE parentProcess_ = nullptr;
+    std::wstring sessionPath_;
+    std::shared_ptr<PdfDocumentSession> session_;
+    std::deque<CachedRender> renderCache_;
+    std::uint64_t renderCacheBytes_ = 0u;
+    std::uint64_t cacheQuota_ = kDefaultRenderCacheQuota;
+    std::uint64_t resourceId_ = 0u;
+    std::uint64_t leaseId_ = 0u;
+};
+
+bool ParseHandle(const wchar_t* text, HANDLE& handle) {
+    if (!text || !*text) return false;
+    wchar_t* end = nullptr;
+    const unsigned long long value = _wcstoui64(text, &end, 10);
+    if (!end || *end != L'\0' || value == 0u) return false;
+    handle = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(value));
+    return true;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 5 || std::wstring(argv[1]) != L"--qiewer-pdf-worker") return 2;
+    HANDLE commandRead = nullptr;
+    HANDLE responseWrite = nullptr;
+    HANDLE parentProcess = nullptr;
+    if (!ParseHandle(argv[2], commandRead) ||
+        !ParseHandle(argv[3], responseWrite) ||
+        !ParseHandle(argv[4], parentProcess)) {
+        return 3;
+    }
+    PdfWorkerServer server(commandRead, responseWrite, parentProcess);
+    return server.Run();
+}

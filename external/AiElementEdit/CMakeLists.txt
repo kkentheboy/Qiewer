@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerAiElementEdit STATIC
     ../../src/embedded_preview_decode.cpp
+    ../../src/ipc/pdf_worker_client_win.cpp
+    ../../src/pdf_document_worker_proxy.cpp
+    ../../src/pdf_text_search_worker_proxy.cpp
     src/ai_document_source.cpp
     src/ai_native_pdf_bridge.cpp
     src/ai_pdfium_runtime.cpp
@@ -15,36 +18,66 @@ add_library(QiewerAiElementEdit STATIC
     src/ai_element_edit_window.cpp
 )
 
-set_source_files_properties(src/ai_element_document.cpp PROPERTIES
-    COMPILE_DEFINITIONS QIEWER_AI_ELEMENT_DOCUMENT_LEGACY_IMPL=1)
+set_source_files_properties(src/ai_element_document.cpp PROPERTIES COMPILE_DEFINITIONS QIEWER_AI_ELEMENT_DOCUMENT_LEGACY_IMPL=1)
+set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/pdf_document.cpp" DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY COMPILE_DEFINITIONS
+    PdfDocumentSession=PdfDocumentSessionInProcess IsPdfDocumentPath=IsPdfDocumentPathInProcess
+    LoadPdfDocumentDescriptor=LoadPdfDocumentDescriptorInProcess RenderPdfPagePreview=RenderPdfPagePreviewInProcess
+    RenderPdfPagePreviewBatch=RenderPdfPagePreviewBatchInProcess RenderPdfPagePng=RenderPdfPagePngInProcess RenderPdfPagesPng=RenderPdfPagesPngInProcess)
+set_property(SOURCE "${CMAKE_SOURCE_DIR}/src/pdf_text_search.cpp" DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY COMPILE_DEFINITIONS
+    ExtractPdfTextPages=ExtractPdfTextPagesInProcess SearchPdfTextLayer=SearchPdfTextLayerInProcess CheckPdfHasTextLayer=CheckPdfHasTextLayerInProcess)
 
 target_compile_features(QiewerAiElementEdit PRIVATE cxx_std_20)
-target_include_directories(QiewerAiElementEdit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
-target_compile_definitions(QiewerAiElementEdit PRIVATE
-    UNICODE
-    _UNICODE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _WIN32_WINNT=0x0A00
-)
-
+target_include_directories(QiewerAiElementEdit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/src")
+target_compile_definitions(QiewerAiElementEdit PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 if(MSVC)
-    set_property(TARGET QiewerAiElementEdit PROPERTY
-        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set_property(TARGET QiewerAiElementEdit PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerAiElementEdit PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
 endif()
+target_link_libraries(QiewerAiElementEdit PUBLIC windowscodecs comctl32 comdlg32 shell32 shlwapi ole32 user32 gdi32 msimg32)
 
-target_link_libraries(QiewerAiElementEdit PUBLIC
-    windowscodecs
-    comctl32
-    comdlg32
-    shell32
-    shlwapi
-    ole32
-    user32
-    gdi32
-    msimg32
-)
+if(WIN32)
+    add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
+    target_compile_features(QiewerPdfWorker PRIVATE cxx_std_20)
+    target_include_directories(QiewerPdfWorker PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerPdfWorker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerPdfWorker PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
+    set_target_properties(QiewerPdfWorker PROPERTIES OUTPUT_NAME "QiewerPdfWorker" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
+    if(MSVC)
+        set_property(TARGET QiewerPdfWorker PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerPdfWorker PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+    endif()
+    set(QIEWER_PR13_PDFIUM_RUNTIME "${CMAKE_SOURCE_DIR}/_deps/pdfium/bin/pdfium.dll")
+    if(EXISTS "${QIEWER_PR13_PDFIUM_RUNTIME}")
+        add_custom_command(TARGET QiewerPdfWorker POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${QIEWER_PR13_PDFIUM_RUNTIME}" "${CMAKE_BINARY_DIR}/pdfium.dll" COMMENT "QiewerPdfWorker: staging PDFium runtime for existing text extraction")
+    endif()
+    add_dependencies(QiewerAiElementEdit QiewerPdfWorker)
+
+    add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
+    target_compile_features(QiewerPdfWorkerSmokeTests PRIVATE cxx_std_20)
+    target_include_directories(QiewerPdfWorkerSmokeTests PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerPdfWorkerSmokeTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerPdfWorkerSmokeTests PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
+    set_target_properties(QiewerPdfWorkerSmokeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
+    if(MSVC)
+        set_property(TARGET QiewerPdfWorkerSmokeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerPdfWorkerSmokeTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+    endif()
+    add_dependencies(QiewerPdfWorkerSmokeTests QiewerPdfWorker)
+    add_test(NAME QiewerPdfWorkerSmokeTests COMMAND QiewerPdfWorkerSmokeTests)
+
+    add_executable(QiewerPdfWorkerFacadeTests ../../tools/pdf_worker_facade_test.cpp ../../tools/pdf_document_inprocess_wrapper.cpp ../../tools/pdf_text_inprocess_wrapper.cpp)
+    target_compile_features(QiewerPdfWorkerFacadeTests PRIVATE cxx_std_20)
+    target_include_directories(QiewerPdfWorkerFacadeTests PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerPdfWorkerFacadeTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_link_libraries(QiewerPdfWorkerFacadeTests PRIVATE QiewerAiElementEdit windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
+    set_target_properties(QiewerPdfWorkerFacadeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
+    if(MSVC)
+        set_property(TARGET QiewerPdfWorkerFacadeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerPdfWorkerFacadeTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
+    endif()
+    add_dependencies(QiewerPdfWorkerFacadeTests QiewerPdfWorker)
+    add_test(NAME QiewerPdfWorkerFacadeTests COMMAND QiewerPdfWorkerFacadeTests)
+endif()
 
 add_executable(QiewerAiElementEditTests tests/core_selftest.cpp)
 target_link_libraries(QiewerAiElementEditTests PRIVATE QiewerAiElementEdit)
@@ -55,10 +88,7 @@ if(MSVC)
 endif()
 add_test(NAME QiewerAiElementEditTests COMMAND QiewerAiElementEditTests)
 
-add_executable(QiewerAiRetainedSceneTests
-    tests/retained_scene_selftest.cpp
-    src/ai_retained_scene.cpp
-)
+add_executable(QiewerAiRetainedSceneTests tests/retained_scene_selftest.cpp src/ai_retained_scene.cpp)
 target_compile_features(QiewerAiRetainedSceneTests PRIVATE cxx_std_20)
 target_include_directories(QiewerAiRetainedSceneTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 if(MSVC)
@@ -70,13 +100,9 @@ add_test(NAME QiewerAiRetainedSceneTests COMMAND QiewerAiRetainedSceneTests)
 if(NOT Python3_EXECUTABLE)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
-add_test(NAME QiewerAiNeutralImportContract
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr09_neutral_contract.py")
-add_test(NAME QiewerAiRetainedRenderContract
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr10_retained_contract.py")
+add_test(NAME QiewerPr13PdfWorkerContract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/test_pr13_pdf_worker_contract.py")
+add_test(NAME QiewerAiNeutralImportContract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr09_neutral_contract.py")
+add_test(NAME QiewerAiRetainedRenderContract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pr10_retained_contract.py")
 if(DEFINED QIEWER_ZSTD_RUNTIME AND EXISTS "${QIEWER_ZSTD_RUNTIME}")
-    add_custom_command(TARGET QiewerAiElementEditTests POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${QIEWER_ZSTD_RUNTIME}" "$<TARGET_FILE_DIR:QiewerAiElementEditTests>/libzstd.dll"
-        COMMENT "QiewerAiElementEditTests: staging Zstandard runtime")
+    add_custom_command(TARGET QiewerAiElementEditTests POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${QIEWER_ZSTD_RUNTIME}" "$<TARGET_FILE_DIR:QiewerAiElementEditTests>/libzstd.dll" COMMENT "QiewerAiElementEditTests: staging Zstandard runtime")
 endif()

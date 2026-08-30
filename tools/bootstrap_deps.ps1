@@ -40,6 +40,61 @@ function Get-PinnedArchive(
     }
 }
 
+function Get-PinnedLargeArchive(
+    [string]$Url,
+    [string]$Destination,
+    [string]$Sha256) {
+    if (Test-Path -LiteralPath $Destination) {
+        $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -eq $Sha256.ToLowerInvariant()) { return }
+        Write-Warning "Discarding invalid cached archive: $Destination"
+        Remove-Item -LiteralPath $Destination -Force
+    }
+
+    $curl = (Get-Command curl.exe -ErrorAction Stop).Source
+    $partial = "$Destination.part"
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        if (Test-Path -LiteralPath $partial) {
+            Remove-Item -LiteralPath $partial -Force
+        }
+        try {
+            Write-Host "[INFO] Downloading $Url (attempt $attempt/3; hard timeout 300s)"
+            $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $curl
+            $startInfo.Arguments = "--fail --location --silent --show-error --retry 2 --retry-delay 5 --connect-timeout 30 --output `"$partial`" `"$Url`""
+            $startInfo.UseShellExecute = $false
+            $process = [System.Diagnostics.Process]::Start($startInfo)
+            if (-not $process) {
+                throw "Failed to start curl.exe"
+            }
+            if (-not $process.WaitForExit(300000)) {
+                try { $process.Kill() } catch {}
+                try { $process.WaitForExit() } catch {}
+                throw "OpenCV archive download exceeded hard 300s wall timeout"
+            }
+            if ($process.ExitCode -ne 0) {
+                throw "curl.exe failed with exit code $($process.ExitCode)"
+            }
+            $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $Sha256.ToLowerInvariant()) {
+                throw "SHA256 mismatch for $partial (actual $actual)"
+            }
+            Move-Item -LiteralPath $partial -Destination $Destination -Force
+            return
+        }
+        catch {
+            if (Test-Path -LiteralPath $partial) {
+                Remove-Item -LiteralPath $partial -Force
+            }
+            if ($attempt -ge 3) {
+                throw "Pinned large archive download failed after 3 attempts: $Url`n$($_.Exception.Message)"
+            }
+            Write-Warning "Pinned large archive download attempt $attempt failed: $($_.Exception.Message)"
+            Start-Sleep -Seconds (5 * $attempt)
+        }
+    }
+}
+
 function Install-ZipDependency(
     [string]$Archive,
     [string]$Target,
@@ -138,7 +193,7 @@ function Install-OpenCV {
     if ((Test-Path $header) -and (Test-Path $runtime) -and (Test-Path $face) -and (Test-Path $eye)) { return }
 
     $archive = Join-Path $DepsRoot "opencv-4.13.0-windows.exe"
-    Get-PinnedArchive `
+    Get-PinnedLargeArchive `
         "https://github.com/opencv/opencv/releases/download/4.13.0/opencv-4.13.0-windows.exe" `
         $archive `
         "f0e98c302464d6860777a7015065e11b9b271b5394e6ba92663f0cf1fc303f2c"
