@@ -1,3 +1,5 @@
+import hashlib
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7,6 +9,7 @@ adapter = (ROOT / "src/raw_core/raw_core_libraw_adapter.cpp").read_text(encoding
 driver = (ROOT / "src/raw_core/raw_core_cuda_driver.h").read_text(encoding="utf-8-sig")
 surface = (ROOT / "src/raw_core/raw_core_surface.h").read_text(encoding="utf-8-sig")
 fatbin = (ROOT / "src/raw_core/raw_core_cuda_fatbin.h").read_text(encoding="utf-8-sig")
+kernel_path = ROOT / "src/raw_core/raw_core_cuda_kernel.inc"
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8-sig")
 
 required = {
@@ -31,6 +34,20 @@ required = {
 for name, ok in required.items():
     if not ok:
         raise SystemExit(f"FAIL {name}")
+
+if driver.count("api.memcpyHtoD(") != 1 or driver.count("api.memcpyDtoH(") != 1:
+    raise SystemExit("FAIL PR06B must keep exactly one image HtoD and one image DtoH transfer")
+
+if "tiled" in driver.lower():
+    raise SystemExit("FAIL PR06B FullFrame backend must not introduce a tiled CUDA path")
+
+sha_match = re.search(r'kRawCudaKernelSourceSha256\s*=\s*"([0-9a-f]{64})"', fatbin)
+actual_kernel_sha = hashlib.sha256(kernel_path.read_bytes()).hexdigest()
+if not sha_match or sha_match.group(1) != actual_kernel_sha:
+    raise SystemExit(
+        f"FAIL embedded CUDA kernel source SHA is stale: expected {actual_kernel_sha}, "
+        f"found {sha_match.group(1) if sha_match else 'missing'}"
+    )
 
 for forbidden in ("class RawScheduler", "class RawCache", "class RawDocument", "class RawColorOwner"):
     if forbidden in driver or forbidden in adapter:
