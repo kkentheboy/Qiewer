@@ -51,12 +51,18 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Release build and full release validation
+      # Qiewer Windows Gate is the mandatory clean-build/full-CTest authority.
+      # This additive workflow builds only the runtime needed by the extended
+      # real-machine acceptance checks so the 15+ minute CTest is not duplicated.
+      - name: Build acceptance runtime without duplicate CTest
         shell: cmd
-        env:
-          FASTICC_NO_PAUSE: "1"
-          FASTICC_NO_OPEN: "1"
-        run: call build_release.bat
+        run: |
+          if exist build rmdir /s /q build
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if errorlevel 1 exit /b 1
+          cmake --build build --target Qiewer
+          if errorlevel 1 exit /b 1
+          if not exist build\Qiewer.exe exit /b 1
 
       - name: Extended Custom PNG worker stress
         shell: powershell
