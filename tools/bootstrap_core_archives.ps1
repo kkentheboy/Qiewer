@@ -54,6 +54,63 @@ function Get-BoundedPinnedArchive(
     throw "Pinned archive download failed after 3 bounded attempts: $Url"
 }
 
+function Install-PrimedOpenCV {
+    $archive = Join-Path $DepsRoot "opencv-4.13.0-windows.exe"
+    $target = Join-Path $DepsRoot "opencv-4.13.0"
+    $root = Join-Path $target "opencv"
+    $required = @(
+        (Join-Path $root "build\include\opencv2\core.hpp"),
+        (Join-Path $root "build\x64\vc16\lib\OpenCVConfig.cmake"),
+        (Join-Path $root "build\x64\vc16\bin\opencv_world4130.dll"),
+        (Join-Path $root "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"),
+        (Join-Path $root "sources\data\haarcascades\haarcascade_eye.xml")
+    )
+    if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) { return }
+    if (-not (Test-Path -LiteralPath $archive)) { throw "Pinned OpenCV archive is missing" }
+
+    $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
+    $stage = Join-Path $DepsRoot (".opencv-extract-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        Write-Host "[INFO] Extracting pinned OpenCV 4.13.0 with 7-Zip (hard timeout 300s)"
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $sevenZip
+        $startInfo.Arguments = "x `"$archive`" -o`"$stage`" -y -bso0 -bsp0"
+        $startInfo.UseShellExecute = $false
+        $process = [System.Diagnostics.Process]::Start($startInfo)
+        if (-not $process) { throw "Failed to start 7z.exe" }
+        if (-not $process.WaitForExit(300000)) {
+            try { $process.Kill() } catch {}
+            try { $process.WaitForExit() } catch {}
+            throw "OpenCV 4.13.0 extraction exceeded hard 300s wall timeout"
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "OpenCV 4.13.0 7-Zip extraction failed with exit code $($process.ExitCode)"
+        }
+
+        $stageRoot = Join-Path $stage "opencv"
+        $stageRequired = @(
+            (Join-Path $stageRoot "build\include\opencv2\core.hpp"),
+            (Join-Path $stageRoot "build\x64\vc16\lib\OpenCVConfig.cmake"),
+            (Join-Path $stageRoot "build\x64\vc16\bin\opencv_world4130.dll"),
+            (Join-Path $stageRoot "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"),
+            (Join-Path $stageRoot "sources\data\haarcascades\haarcascade_eye.xml")
+        )
+        $missing = $stageRequired | Where-Object { -not (Test-Path -LiteralPath $_) }
+        if ($missing) { throw "OpenCV archive layout is invalid after 7-Zip extraction" }
+
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+        Move-Item -LiteralPath $stage -Destination $target
+        $stage = $null
+        Write-Host "[OK] Pinned OpenCV 4.13.0 extracted without executing the self-extractor."
+    }
+    finally {
+        if ($stage -and (Test-Path -LiteralPath $stage)) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    }
+}
+
 Get-BoundedPinnedArchive `
     "https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.13.zip" `
     (Join-Path $DepsRoot "tinyexr-v1.0.13.zip") `
@@ -78,5 +135,6 @@ Get-BoundedPinnedArchive `
     (Join-Path $DepsRoot "opencv-4.13.0-windows.exe") `
     "f0e98c302464d6860777a7015065e11b9b271b5394e6ba92663f0cf1fc303f2c" `
     300
+Install-PrimedOpenCV
 
 Write-Host "[OK] Core pinned archives are locally primed."
