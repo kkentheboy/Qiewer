@@ -18,6 +18,8 @@ def generate_fatbin(nvcc: str) -> bytes:
         command = [
             nvcc,
             "-fatbin",
+            "-x",
+            "cu",
             "-std=c++17",
             "-O3",
             "-Wno-deprecated-gpu-targets",
