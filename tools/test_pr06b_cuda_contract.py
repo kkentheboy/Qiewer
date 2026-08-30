@@ -20,6 +20,7 @@ required = {
     "single upload/download metrics": "uploadCount" in driver and "downloadCount" in driver,
     "workspace soft budget": "ComputeBudget" in driver and "ResourceBudget soft limit" in driver,
     "Driver API dynamic boundary": 'LoadLibraryW(L"nvcuda.dll")' in driver,
+    "complete Driver API gate": "bool ready = false;" in driver and "ready = true;" in driver and "if (!api.ready)" in driver,
     "no cudart link dependency": "cudart" not in cmake.lower(),
     "embedded fatbin generated": "PLACEHOLDER" not in fatbin and "kRawCudaKernelSourceSha256" in fatbin,
     "working float surface": "SampleType::Float32" in surface and "ChannelLayout::RGB" in surface,
