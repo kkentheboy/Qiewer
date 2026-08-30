@@ -50,6 +50,7 @@ if(WIN32)
     if(EXISTS "${QIEWER_PR13_PDFIUM_RUNTIME}")
         add_custom_command(TARGET QiewerPdfWorker POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${QIEWER_PR13_PDFIUM_RUNTIME}" "${CMAKE_BINARY_DIR}/pdfium.dll" COMMENT "QiewerPdfWorker: staging PDFium runtime for existing text extraction")
     endif()
+    add_dependencies(QiewerAiElementEdit QiewerPdfWorker)
 
     add_executable(QiewerPdfWorkerSmokeTests ../../tools/pdf_worker_smoke_test.cpp ../../src/ipc/pdf_worker_client_win.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
     target_compile_features(QiewerPdfWorkerSmokeTests PRIVATE cxx_std_20)

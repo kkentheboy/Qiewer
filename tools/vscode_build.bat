@@ -135,23 +135,31 @@ if errorlevel 1 exit /b 1
 echo [INFO] Building target Qiewer...
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target Qiewer
 if errorlevel 1 exit /b 1
+echo [INFO] Building target QiewerPdfWorker...
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --target QiewerPdfWorker
+if errorlevel 1 exit /b 1
 if not exist "%BUILD_DIR%\Qiewer.exe" (
   echo [ERROR] Build finished without %BUILD_DIR%\Qiewer.exe
   exit /b 1
 )
+if not exist "%BUILD_DIR%\QiewerPdfWorker.exe" (
+  echo [ERROR] Build finished without %BUILD_DIR%\QiewerPdfWorker.exe
+  exit /b 1
+)
 echo [OK] Qiewer.exe: %CD%\%BUILD_DIR%\Qiewer.exe
+echo [OK] QiewerPdfWorker.exe: %CD%\%BUILD_DIR%\QiewerPdfWorker.exe
 exit /b 0
 
 :do_build_dist
 echo [INFO] Incremental build ^-^> dist\
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-for %%T in (Qiewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost) do (
+for %%T in (Qiewer QiewerPdfWorker QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
 )
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   if not exist "%BUILD_DIR%\%%F" (
     echo [ERROR] Missing build artifact: %BUILD_DIR%\%%F
     exit /b 1
@@ -162,7 +170,7 @@ rem 如果 dist\Qiewer.exe 正在运行，先关掉它再覆盖
 set "QIEWER_DIST_EXE=%CD%\dist\Qiewer.exe"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$target=$env:QIEWER_DIST_EXE; Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host '[INFO] Closed running dist\Qiewer.exe' } } catch {} }; Start-Sleep -Milliseconds 200"
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   copy /y "%BUILD_DIR%\%%F" "dist\%%F" >nul
   if errorlevel 1 (
     echo [ERROR] Failed to copy %%F to dist\
@@ -173,7 +181,7 @@ if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   if exist "%BUILD_DIR%\%%F" del /q "%BUILD_DIR%\%%F" >nul 2>&1
 )
 echo [OK] dist\Qiewer.exe: %CD%\dist\Qiewer.exe
@@ -199,9 +207,15 @@ if not exist "%BUILD_DIR%\CMakeCache.txt" (
 echo [INFO] Full MSVC compile started. Verbose compiler commands follow...
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --target Qiewer --verbose
 if errorlevel 1 exit /b 1
+"%CMAKE_EXE%" --build "%BUILD_DIR%" --target QiewerPdfWorker --verbose
+if errorlevel 1 exit /b 1
 
 if not exist "%BUILD_DIR%\Qiewer.exe" (
   echo [ERROR] Full build finished without %BUILD_DIR%\Qiewer.exe
+  exit /b 1
+)
+if not exist "%BUILD_DIR%\QiewerPdfWorker.exe" (
+  echo [ERROR] Full build finished without %BUILD_DIR%\QiewerPdfWorker.exe
   exit /b 1
 )
 
@@ -215,17 +229,18 @@ if !QIEWER_OBJ_COUNT! LSS 10 (
 
 echo [OK] Full MSVC compile verified: !QIEWER_OBJ_COUNT! Qiewer object files rebuilt.
 echo [OK] Qiewer.exe: %CD%\%BUILD_DIR%\Qiewer.exe
+echo [OK] QiewerPdfWorker.exe: %CD%\%BUILD_DIR%\QiewerPdfWorker.exe
 exit /b 0
 
 :do_tests
 call :configure_if_needed
 if errorlevel 1 exit /b 1
-for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests) do (
+for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
 )
-for %%F in (QiewerCoreTests.exe QiewerPathUtilsTests.exe QiewerSettingsPersistenceTests.exe QiewerFileAssociationTests.exe QiewerImageDecodeTests.exe QiewerIccColorTests.exe QiewerAnimatedImageDecodeTests.exe QiewerEmbeddedPreviewDecodeTests.exe QiewerUiAsyncGateTests.exe QiewerContextPopupLayoutTests.exe QiewerToolbarLayoutTests.exe QiewerViewportGeometryTests.exe QiewerViewportInteractionRouteTests.exe QiewerSplitGeometryTests.exe QiewerOcrTests.exe QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerThumbnailRegistrationProbe.exe QiewerThumbnailProviderProbe.exe external\QiewerAdvancedPreview\QiewerPreviewPbrTests.exe external\PsdQuickEdit\QiewerPsdQuickEditTests.exe external\AiElementEdit\QiewerAiElementEditTests.exe) do (
+for %%F in (QiewerCoreTests.exe QiewerPathUtilsTests.exe QiewerSettingsPersistenceTests.exe QiewerFileAssociationTests.exe QiewerImageDecodeTests.exe QiewerIccColorTests.exe QiewerAnimatedImageDecodeTests.exe QiewerEmbeddedPreviewDecodeTests.exe QiewerUiAsyncGateTests.exe QiewerContextPopupLayoutTests.exe QiewerToolbarLayoutTests.exe QiewerViewportGeometryTests.exe QiewerViewportInteractionRouteTests.exe QiewerSplitGeometryTests.exe QiewerOcrTests.exe QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerThumbnailRegistrationProbe.exe QiewerThumbnailProviderProbe.exe external\QiewerAdvancedPreview\QiewerPreviewPbrTests.exe external\PsdQuickEdit\QiewerPsdQuickEditTests.exe external\AiElementEdit\QiewerAiElementEditTests.exe QiewerPdfWorkerSmokeTests.exe QiewerPdfWorkerFacadeTests.exe) do (
   if not exist "%BUILD_DIR%\%%F" (
     echo [ERROR] Missing test/build artifact: %BUILD_DIR%\%%F
     exit /b 1
@@ -273,6 +288,10 @@ if not exist "%BUILD_DIR%\Qiewer.exe" (
   call :do_fast_build
   if errorlevel 1 exit /b 1
 )
+if not exist "%BUILD_DIR%\QiewerPdfWorker.exe" (
+  call :do_fast_build
+  if errorlevel 1 exit /b 1
+)
 echo [INFO] Starting current build\Qiewer.exe
 start "" "%CD%\%BUILD_DIR%\Qiewer.exe"
 exit /b 0
@@ -305,12 +324,12 @@ if errorlevel 1 exit /b 1
 rem Reconfigure even when a cache exists so Qiewer picks up a runtime installed after an earlier optional build.
 call :configure
 if errorlevel 1 exit /b 1
-for %%T in (Qiewer QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost) do (
+for %%T in (Qiewer QiewerPdfWorker QiewerStageLibRaw QiewerStagePdfium QiewerStageZstd QiewerStageOpenCV QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost) do (
   echo [INFO] Building target %%T...
   "%CMAKE_EXE%" --build "%BUILD_DIR%" --target %%T
   if errorlevel 1 exit /b 1
 )
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   if not exist "%BUILD_DIR%\%%F" (
     echo [ERROR] Missing package artifact: %BUILD_DIR%\%%F
     exit /b 1
@@ -347,7 +366,7 @@ if errorlevel 1 (
   echo [ERROR] Failed to create package stage: !PACKAGE_STAGE!
   exit /b 1
 )
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   echo [INFO] Staging %%F for installer...
   copy /y "%BUILD_DIR%\%%F" "!PACKAGE_STAGE!\%%F" >nul
   if errorlevel 1 (
@@ -390,12 +409,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
 rem Keep the traditional raw dist artifacts when possible, but do not let a
 rem running dist\Qiewer.exe or a mapped DLL invalidate an otherwise valid
 rem installer build. The installer has already consumed the private stage.
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   copy /y "!PACKAGE_STAGE!\%%F" "dist\%%F" >nul 2>&1
   if errorlevel 1 echo [WARN] dist\%%F is in use; installer packaging still succeeded.
 )
 rem 清理 build 目录里的链接产物；obj 保留供下次增量复用
-for %%F in (Qiewer.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
+for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerThumbnail.lib QiewerThumbnail.exp QiewerCmykThumbnail.lib QiewerCmykThumbnail.exp QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe) do (
   if exist "%BUILD_DIR%\%%F" del /q "%BUILD_DIR%\%%F" >nul 2>&1
 )
 rem 删除打包临时目录
