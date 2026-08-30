@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: pr06b-cuda-fullframe-targeted
@@ -47,28 +47,20 @@ jobs:
           nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
           if ($LASTEXITCODE -ne 0) { throw 'nvidia-smi failed' }
 
-      - name: Generate embedded CUDA image and permanent test registration
-        id: prepare
+      - name: Verify embedded CUDA candidate is current
         shell: powershell
         run: |
           python tools/pr06b_prepare_candidate.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- CMakeLists.txt src/raw_core/raw_core_cuda_fatbin.h
+          if ($LASTEXITCODE -ne 0) { throw 'Committed generated CUDA candidate is stale' }
           $dirty = git status --porcelain -- CMakeLists.txt src/raw_core/raw_core_cuda_fatbin.h
-          if ($dirty) {
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add CMakeLists.txt src/raw_core/raw_core_cuda_fatbin.h
-            git commit -m 'PR06B: embed CUDA kernel and register direct gate'
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            git push origin "HEAD:$env:GITHUB_REF_NAME"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "generated=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          } else {
-            "generated=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          }
-          Write-Host "QIEWER_PR06B_VALIDATED_SHA=$((git rev-parse HEAD).Trim())"
+          if ($dirty) { throw "Generated CUDA candidate left tracked changes: $dirty" }
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne $env:GITHUB_SHA) { throw "Target HEAD moved during verification: expected $env:GITHUB_SHA got $actual" }
+          Write-Host "QIEWER_PR06B_VALIDATED_SHA=$actual"
 
       - name: Seed OpenCV 4.13.0 from verified persistent cache
         shell: powershell
@@ -147,8 +139,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr06b-cuda-targeted-evidence
-          path: |
-            build/pr06b_raw_cuda_gate.csv
-            build/Testing/**
-          if-no-files-found: ignore
+          name: pr06b-cuda-targeted-evidence-${{ github.run_id }}
+          path: build/pr06b_raw_cuda_gate.csv
+          if-no-files-found: error
