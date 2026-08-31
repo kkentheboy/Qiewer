@@ -10,7 +10,7 @@ document_core = '\n'.join((document, layer, tree))
 session = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 workspace_h = (ROOT / 'src/edit_workspace_runtime.h').read_text(encoding='utf-8-sig')
 workspace_cpp = (ROOT / 'src/edit_workspace_runtime.cpp').read_text(encoding='utf-8-sig')
-psd = (ROOT / 'src/psd_quick_edit.h').read_text(encoding='utf-8-sig')
+psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit.h').read_text(encoding='utf-8-sig')
 architecture = (ROOT / 'docs/QIEWER_ARCHITECTURE_STANDARD.md').read_text(encoding='utf-8-sig')
 
 # Persistent Document Core contains structure/content vocabulary and no session/runtime ownership.
