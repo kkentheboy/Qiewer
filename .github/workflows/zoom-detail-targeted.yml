@@ -126,7 +126,24 @@ jobs:
                   raise SystemExit(f'version token not found: {old}')
               rc = rc.replace(old, new, 1)
           rc_path.write_text(rc, encoding='utf-8-sig')
-          print('REFINE_OK lightweight baseline + 4.5.168')
+
+          cmake_path = Path('CMakeLists.txt')
+          cmake = cmake_path.read_text(encoding='utf-8-sig')
+          old_cmake = 'set(QIEWER_VERSION "4.5.167")'
+          if old_cmake not in cmake:
+              raise SystemExit('CMake QIEWER_VERSION 4.5.167 not found')
+          cmake_path.write_text(cmake.replace(old_cmake, 'set(QIEWER_VERSION "4.5.168")', 1), encoding='utf-8-sig')
+
+          manifest_path = Path('resources/app.manifest')
+          manifest = manifest_path.read_text(encoding='utf-8-sig')
+          old_manifest = 'assemblyIdentity version="4.5.167.0"'
+          if old_manifest not in manifest:
+              raise SystemExit('app.manifest Qiewer version 4.5.167.0 not found')
+          manifest_path.write_text(
+              manifest.replace(old_manifest, 'assemblyIdentity version="4.5.168.0"', 1),
+              encoding='utf-8-sig')
+
+          print('REFINE_OK lightweight baseline + synchronized 4.5.168')
           '@ | python -
 
       - name: Targeted zoom contract
@@ -183,8 +200,8 @@ jobs:
       - name: Commit validated refinement
         shell: powershell
         run: |
-          git add src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc
-          $status = git status --porcelain -- src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc
+          git add src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc CMakeLists.txt resources/app.manifest
+          $status = git status --porcelain -- src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc CMakeLists.txt resources/app.manifest
           if (-not $status) { throw 'validated refinement produced no diff' }
           git -c user.name='Qiewer CI' -c user.email='qiewer-ci@users.noreply.github.com' commit -m 'perf: preserve lightweight zoom baseline'
           git push origin HEAD:fix/zoom-demand-detail-upgrade
