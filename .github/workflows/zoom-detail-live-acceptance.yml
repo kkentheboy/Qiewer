@@ -81,6 +81,7 @@ jobs:
           @'
           #define UNICODE
           #define _UNICODE
+          #define NOMINMAX
           #include <windows.h>
           #include <algorithm>
           #include <chrono>
@@ -89,6 +90,7 @@ jobs:
           #include <sstream>
           #include <string>
           #include <thread>
+          #include <vector>
 
           struct WindowSearch { DWORD pid = 0; HWND hwnd = nullptr; };
           BOOL CALLBACK FindProcessWindow(HWND hwnd, LPARAM raw) {
@@ -159,18 +161,23 @@ jobs:
               ULONGLONG maxWheelDispatchMs = 0;
               unsigned responsiveWheelEvents = 0;
               const ULONGLONG started = GetTickCount64();
-              HWND hwnd = WaitForWindow(process.dwProcessId, 15000);
+              HWND hwnd = nullptr;
+              RECT windowRect{};
+              int centerX = 0;
+              int centerY = 0;
+              LPARAM wheelPoint = 0;
+
+              hwnd = WaitForWindow(process.dwProcessId, 15000);
               if (!hwnd) {
                   failure = L"visible top-level Qiewer window not found";
                   goto finish;
               }
 
               Sleep(800);
-              RECT windowRect{};
               GetWindowRect(hwnd, &windowRect);
-              const int centerX = (windowRect.left + windowRect.right) / 2;
-              const int centerY = (windowRect.top + windowRect.bottom) / 2;
-              const LPARAM wheelPoint = MAKELPARAM(static_cast<short>(centerX), static_cast<short>(centerY));
+              centerX = (windowRect.left + windowRect.right) / 2;
+              centerY = (windowRect.top + windowRect.bottom) / 2;
+              wheelPoint = MAKELPARAM(static_cast<short>(centerX), static_cast<short>(centerY));
 
               for (int i = 0; i < 16; ++i) {
                   if (!ProcessAlive(process.hProcess)) {
