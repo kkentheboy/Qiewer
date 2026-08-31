@@ -21,6 +21,10 @@ user32.SendMessageTimeoutW.argtypes = [
     wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
 ]
 user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
 
 
 def windows_for_pid(pid: int) -> list[int]:
@@ -47,25 +51,51 @@ def qiewer_windows_for_pid(pid: int) -> list[int]:
     ]
 
 
+def window_text(hwnd: int) -> str:
+    length = max(0, int(user32.GetWindowTextLengthW(hwnd)))
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    if length:
+        user32.GetWindowTextW(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
 WM_APP = 0x8000
 MESSAGE_QUERY_STARTUP_INITIAL_IMAGE = WM_APP + 28
 
 
-def query_initial_image(hwnd: int) -> bool:
+def query_initial_image(hwnd: int) -> tuple[bool, bool]:
     ready = ctypes.c_size_t()
     sent = user32.SendMessageTimeoutW(
         hwnd, MESSAGE_QUERY_STARTUP_INITIAL_IMAGE, 0, 0,
         0x0002, 50, ctypes.byref(ready))  # SMTO_ABORTIFHUNG
-    return bool(sent and ready.value)
+    return bool(sent), bool(sent and ready.value)
 
 
-def wait_for_initial_image(hwnd: int, started_perf: float, timeout: float = 8.0) -> float | None:
+def wait_for_initial_image(
+    hwnd: int,
+    started_perf: float,
+    timeout: float = 8.0,
+) -> tuple[float | None, dict[str, object]]:
     deadline = time.perf_counter() + timeout
+    attempts = 0
+    successful_sends = 0
     while time.perf_counter() < deadline:
-        if query_initial_image(hwnd):
-            return round((time.perf_counter() - started_perf) * 1000.0, 3)
+        attempts += 1
+        sent, ready = query_initial_image(hwnd)
+        if sent:
+            successful_sends += 1
+        if ready:
+            return round((time.perf_counter() - started_perf) * 1000.0, 3), {
+                "attempts": attempts,
+                "successful_sends": successful_sends,
+            }
         time.sleep(0.005)
-    return None
+    return None, {
+        "attempts": attempts,
+        "successful_sends": successful_sends,
+        "window_title": window_text(hwnd),
+        "window_visible": bool(user32.IsWindowVisible(hwnd)),
+    }
 
 
 def close_pid(process: subprocess.Popen[bytes], timeout: float = 22.0) -> dict[str, object]:
@@ -128,8 +158,9 @@ def single_case(
             case["window_found"] = True
             case["window_found_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 3)
             if measure_initial_image:
-                initial_image_ms = wait_for_initial_image(hwnd, started_perf)
+                initial_image_ms, probe = wait_for_initial_image(hwnd, started_perf)
                 case["initial_image_ready"] = initial_image_ms is not None
+                case["initial_image_probe"] = probe
                 if initial_image_ms is not None:
                     case["initial_image_ms"] = initial_image_ms
             case["metrics"] = metrics(process.pid, hwnd)
@@ -396,9 +427,9 @@ def main() -> int:
 
     summary = {"output": str(output.relative_to(ROOT)), "cases": len(cases),
                "failed_cases": len(failures), "performance": performance_summary}
-    print(json.dumps(summary, ensure_ascii=False))
+    print(json.dumps(summary, ensure_ascii=True))
     for case in failures:
-        print("[FAILED_CASE] " + json.dumps(case, ensure_ascii=False, sort_keys=True))
+        print("[FAILED_CASE] " + json.dumps(case, ensure_ascii=True, sort_keys=True))
     return 1 if failures else 0
 
 
