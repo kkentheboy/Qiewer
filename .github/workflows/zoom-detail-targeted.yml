@@ -35,6 +35,20 @@ jobs:
         shell: powershell
         run: python tools/diag_apply_zoom_detail_patch.py
 
+      - name: Repair generated contract boundary
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          path = Path('tools/test_zoom_detail_upgrade_contract.py')
+          text = path.read_text(encoding='utf-8')
+          old = "'    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom('"
+          new = "'    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom(float x, float y) const {'"
+          if old not in text:
+              raise SystemExit('generated dispatch boundary not found')
+          path.write_text(text.replace(old, new, 1), encoding='utf-8')
+          '@ | python -
+
       - name: Targeted zoom contract
         shell: powershell
         run: python tools/test_zoom_detail_upgrade_contract.py
