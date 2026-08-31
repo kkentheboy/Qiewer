@@ -658,6 +658,23 @@ private:
     }
 
     void ReleaseCommittedSurfaceOnly() noexcept {
+        // The worker reuses one D3D11 device/context across scene generations.
+        // Clear the immediate-context bindings before dropping the last scene
+        // references, otherwise the runtime/driver may retain the previous
+        // generation after ReleaseScene and the worker's resource footprint can
+        // step upward during long navigation soaks.
+        if (sharedTexture_) {
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            sharedTexture_->GetDevice(&device);
+            if (device) {
+                Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+                device->GetImmediateContext(&context);
+                if (context) {
+                    context->ClearState();
+                    context->Flush();
+                }
+            }
+        }
         sharedHandle_.Reset();
         sharedMutex_.Reset();
         sharedTexture_.Reset();
