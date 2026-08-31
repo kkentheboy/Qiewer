@@ -1,0 +1,411 @@
+name: Qiewer Zoom Detail Live Acceptance
+
+on:
+  push:
+    branches:
+      - fix/zoom-demand-detail-upgrade
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zoom-detail-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-acceptance:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 0
+
+      - name: Verify checkout
+        shell: powershell
+        run: |
+          git reset --hard
+          git clean -ffdx
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'checkout SHA mismatch' }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Seed OpenCV 4.13.0 when available
+        shell: powershell
+        run: |
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $candidates = @(
+            'C:\actions-runner-qiewer\_deps\restorecolor\opencv_prebuilt\opencv',
+            'C:\actions-runner-restorecolor\_deps\restorecolor\opencv_prebuilt\opencv',
+            'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          )
+          $source = $candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'build\x64\vc16\lib\OpenCVConfig.cmake') } | Select-Object -First 1
+          if (-not $source) { Write-Host '[INFO] no persistent OpenCV seed; bootstrap will supply it'; exit 0 }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "OpenCV seed copy failed: $LASTEXITCODE" }
+          exit 0
+
+      - name: Bootstrap focused dependencies
+        timeout-minutes: 20
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build exact Qiewer candidate
+        shell: powershell
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --target Qiewer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build interactive acceptance driver
+        shell: powershell
+        run: |
+          $driver = Join-Path $env:RUNNER_TEMP 'qiewer_zoom_live_driver.cpp'
+          @'
+          #define UNICODE
+          #define _UNICODE
+          #include <windows.h>
+          #include <algorithm>
+          #include <chrono>
+          #include <filesystem>
+          #include <fstream>
+          #include <sstream>
+          #include <string>
+          #include <thread>
+
+          struct WindowSearch { DWORD pid = 0; HWND hwnd = nullptr; };
+          BOOL CALLBACK FindProcessWindow(HWND hwnd, LPARAM raw) {
+              auto* state = reinterpret_cast<WindowSearch*>(raw);
+              DWORD pid = 0;
+              GetWindowThreadProcessId(hwnd, &pid);
+              if (pid == state->pid && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == nullptr) {
+                  state->hwnd = hwnd;
+                  return FALSE;
+              }
+              return TRUE;
+          }
+
+          static HWND WaitForWindow(DWORD pid, DWORD timeoutMs) {
+              const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+              while (GetTickCount64() < deadline) {
+                  WindowSearch state{pid, nullptr};
+                  EnumWindows(FindProcessWindow, reinterpret_cast<LPARAM>(&state));
+                  if (state.hwnd) return state.hwnd;
+                  Sleep(50);
+              }
+              return nullptr;
+          }
+
+          static std::string ReadTail(const std::filesystem::path& path, std::uintmax_t offset) {
+              std::ifstream stream(path, std::ios::binary);
+              if (!stream) return {};
+              stream.seekg(0, std::ios::end);
+              const auto end = stream.tellg();
+              if (end <= 0) return {};
+              const std::uintmax_t size = static_cast<std::uintmax_t>(end);
+              if (offset > size) offset = 0;
+              stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+              return std::string(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+          }
+
+          static bool ProcessAlive(HANDLE process) {
+              return WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+          }
+
+          int wmain(int argc, wchar_t** argv) {
+              if (argc != 4) return 2;
+              const std::wstring qiewer = argv[1];
+              const std::wstring image = argv[2];
+              const std::wstring resultPath = argv[3];
+
+              wchar_t localAppData[32768]{};
+              const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, static_cast<DWORD>(std::size(localAppData)));
+              if (envLen == 0 || envLen >= std::size(localAppData)) return 3;
+              const std::filesystem::path logPath = std::filesystem::path(localAppData) / L"Qiewer" / L"Logs" / L"Qiewer.log";
+              std::uintmax_t logOffset = 0;
+              std::error_code ec;
+              if (std::filesystem::exists(logPath, ec)) logOffset = std::filesystem::file_size(logPath, ec);
+
+              std::wstring command = L"\"" + qiewer + L"\" \"" + image + L"\"";
+              std::vector<wchar_t> mutableCommand(command.begin(), command.end());
+              mutableCommand.push_back(L'\0');
+              STARTUPINFOW startup{};
+              startup.cb = sizeof(startup);
+              PROCESS_INFORMATION process{};
+              if (!CreateProcessW(qiewer.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+                  return 4;
+              }
+
+              int exitCode = 1;
+              std::wstring failure;
+              ULONGLONG detailReadyMs = 0;
+              ULONGLONG maxWheelDispatchMs = 0;
+              unsigned responsiveWheelEvents = 0;
+              const ULONGLONG started = GetTickCount64();
+              HWND hwnd = WaitForWindow(process.dwProcessId, 15000);
+              if (!hwnd) {
+                  failure = L"visible top-level Qiewer window not found";
+                  goto finish;
+              }
+
+              Sleep(800);
+              RECT windowRect{};
+              GetWindowRect(hwnd, &windowRect);
+              const int centerX = (windowRect.left + windowRect.right) / 2;
+              const int centerY = (windowRect.top + windowRect.bottom) / 2;
+              const LPARAM wheelPoint = MAKELPARAM(static_cast<short>(centerX), static_cast<short>(centerY));
+
+              for (int i = 0; i < 16; ++i) {
+                  if (!ProcessAlive(process.hProcess)) {
+                      failure = L"Qiewer exited during continuous wheel zoom";
+                      goto finish;
+                  }
+                  DWORD_PTR ignored = 0;
+                  const ULONGLONG before = GetTickCount64();
+                  const LRESULT ok = SendMessageTimeoutW(hwnd, WM_MOUSEWHEEL,
+                      MAKEWPARAM(0, WHEEL_DELTA), wheelPoint,
+                      SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &ignored);
+                  const ULONGLONG elapsed = GetTickCount64() - before;
+                  maxWheelDispatchMs = std::max(maxWheelDispatchMs, elapsed);
+                  if (!ok) {
+                      failure = L"wheel dispatch timed out";
+                      goto finish;
+                  }
+                  ++responsiveWheelEvents;
+                  Sleep(75);
+              }
+
+              {
+                  const std::string pidToken = "[pid=" + std::to_string(process.dwProcessId) + "]";
+                  const ULONGLONG deadline = GetTickCount64() + 40000;
+                  while (GetTickCount64() < deadline) {
+                      if (!ProcessAlive(process.hProcess)) {
+                          failure = L"Qiewer exited before full detail became ready";
+                          goto finish;
+                      }
+                      const std::string tail = ReadTail(logPath, logOffset);
+                      const auto pidPos = tail.find(pidToken);
+                      const auto detailPos = tail.find("detail ready generation=");
+                      if (pidPos != std::string::npos && detailPos != std::string::npos && detailPos > pidPos) {
+                          detailReadyMs = GetTickCount64() - started;
+                          break;
+                      }
+                      Sleep(200);
+                  }
+              }
+              if (detailReadyMs == 0) {
+                  failure = L"continuous wheel zoom never reached full-detail readiness";
+                  goto finish;
+              }
+
+              for (int i = 0; i < 4; ++i) {
+                  DWORD_PTR ignored = 0;
+                  const ULONGLONG before = GetTickCount64();
+                  const LRESULT ok = SendMessageTimeoutW(hwnd, WM_MOUSEWHEEL,
+                      MAKEWPARAM(0, WHEEL_DELTA), wheelPoint,
+                      SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &ignored);
+                  const ULONGLONG elapsed = GetTickCount64() - before;
+                  maxWheelDispatchMs = std::max(maxWheelDispatchMs, elapsed);
+                  if (!ok) {
+                      failure = L"post-full wheel dispatch timed out";
+                      goto finish;
+                  }
+                  ++responsiveWheelEvents;
+                  Sleep(75);
+              }
+              Sleep(500);
+              if (!ProcessAlive(process.hProcess) || !IsWindowVisible(hwnd)) {
+                  failure = L"Qiewer lost process/window after full-detail wheel continuation";
+                  goto finish;
+              }
+              exitCode = 0;
+
+          finish:
+              {
+                  std::wofstream output(resultPath, std::ios::trunc);
+                  if (output) {
+                      if (exitCode == 0) {
+                          output << L"PASS pid=" << process.dwProcessId
+                                 << L" visible=1 wheel_events=" << responsiveWheelEvents
+                                 << L" detail_ready_ms=" << detailReadyMs
+                                 << L" max_wheel_dispatch_ms=" << maxWheelDispatchMs << L"\n";
+                      } else {
+                          output << L"FAIL pid=" << process.dwProcessId
+                                 << L" reason=" << failure
+                                 << L" wheel_events=" << responsiveWheelEvents
+                                 << L" detail_ready_ms=" << detailReadyMs
+                                 << L" max_wheel_dispatch_ms=" << maxWheelDispatchMs << L"\n";
+                      }
+                  }
+              }
+              if (hwnd) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+              if (WaitForSingleObject(process.hProcess, 5000) == WAIT_TIMEOUT) {
+                  TerminateProcess(process.hProcess, 9);
+                  WaitForSingleObject(process.hProcess, 2000);
+              }
+              CloseHandle(process.hThread);
+              CloseHandle(process.hProcess);
+              return exitCode;
+          }
+          '@ | Set-Content -LiteralPath $driver -Encoding UTF8
+          cl /nologo /std:c++17 /EHsc /O2 /W4 /WX /utf-8 $driver /Fe:$env:RUNNER_TEMP\qiewer_zoom_live_driver.exe user32.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate 6000x4000 JPEG fixture
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $path = Join-Path $env:RUNNER_TEMP 'qiewer_zoom_6000x4000.jpg'
+          $bitmap = New-Object System.Drawing.Bitmap 6000, 4000
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $rect = New-Object System.Drawing.Rectangle 0, 0, 6000, 4000
+            $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush(
+              $rect,
+              [System.Drawing.Color]::FromArgb(20, 70, 170),
+              [System.Drawing.Color]::FromArgb(235, 175, 60),
+              37.0)
+            try { $graphics.FillRectangle($brush, $rect) } finally { $brush.Dispose() }
+            $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+          } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+          $item = Get-Item -LiteralPath $path
+          if ($item.Length -le 0) { throw 'JPEG fixture was not created' }
+          Write-Host "FIXTURE=$($item.FullName) bytes=$($item.Length)"
+
+      - name: Run in active interactive Windows session
+        shell: powershell
+        run: |
+          $result = Join-Path $env:PUBLIC ("qiewer_zoom_live_" + $env:GITHUB_RUN_ID + ".txt")
+          $driver = Join-Path $env:RUNNER_TEMP 'qiewer_zoom_live_driver.exe'
+          $qiewer = Join-Path $PWD 'build\Qiewer.exe'
+          $image = Join-Path $env:RUNNER_TEMP 'qiewer_zoom_6000x4000.jpg'
+          $env:QIEWER_ZOOM_RESULT = $result
+          $env:QIEWER_ZOOM_DRIVER = $driver
+          $env:QIEWER_ZOOM_EXE = $qiewer
+          $env:QIEWER_ZOOM_IMAGE = $image
+          @'
+          import ctypes
+          import os
+          import sys
+          from ctypes import wintypes
+
+          kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+          advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+          wtsapi32 = ctypes.WinDLL('wtsapi32', use_last_error=True)
+          userenv = ctypes.WinDLL('userenv', use_last_error=True)
+
+          TOKEN_ALL_ACCESS = 0xF01FF
+          SecurityImpersonation = 2
+          TokenPrimary = 1
+          CREATE_UNICODE_ENVIRONMENT = 0x00000400
+          INFINITE = 0xFFFFFFFF
+
+          class STARTUPINFOW(ctypes.Structure):
+              _fields_ = [
+                  ('cb', wintypes.DWORD), ('lpReserved', wintypes.LPWSTR), ('lpDesktop', wintypes.LPWSTR),
+                  ('lpTitle', wintypes.LPWSTR), ('dwX', wintypes.DWORD), ('dwY', wintypes.DWORD),
+                  ('dwXSize', wintypes.DWORD), ('dwYSize', wintypes.DWORD), ('dwXCountChars', wintypes.DWORD),
+                  ('dwYCountChars', wintypes.DWORD), ('dwFillAttribute', wintypes.DWORD), ('dwFlags', wintypes.DWORD),
+                  ('wShowWindow', wintypes.WORD), ('cbReserved2', wintypes.WORD), ('lpReserved2', ctypes.POINTER(ctypes.c_byte)),
+                  ('hStdInput', wintypes.HANDLE), ('hStdOutput', wintypes.HANDLE), ('hStdError', wintypes.HANDLE)]
+
+          class PROCESS_INFORMATION(ctypes.Structure):
+              _fields_ = [('hProcess', wintypes.HANDLE), ('hThread', wintypes.HANDLE),
+                          ('dwProcessId', wintypes.DWORD), ('dwThreadId', wintypes.DWORD)]
+
+          wtsapi32.WTSQueryUserToken.argtypes = [wintypes.ULONG, ctypes.POINTER(wintypes.HANDLE)]
+          wtsapi32.WTSQueryUserToken.restype = wintypes.BOOL
+          advapi32.DuplicateTokenEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                                                ctypes.c_int, ctypes.c_int, ctypes.POINTER(wintypes.HANDLE)]
+          advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+          userenv.CreateEnvironmentBlock.argtypes = [ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL]
+          userenv.CreateEnvironmentBlock.restype = wintypes.BOOL
+          userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+          advapi32.CreateProcessAsUserW.argtypes = [
+              wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+              wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+              ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)]
+          advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+
+          session_id = kernel32.WTSGetActiveConsoleSessionId()
+          if session_id == 0xFFFFFFFF:
+              raise SystemExit('no active console session')
+          print(f'ACTIVE_CONSOLE_SESSION={session_id}')
+
+          user_token = wintypes.HANDLE()
+          primary = wintypes.HANDLE()
+          env_block = ctypes.c_void_p()
+          pi = PROCESS_INFORMATION()
+          try:
+              if not wtsapi32.WTSQueryUserToken(session_id, ctypes.byref(user_token)):
+                  raise ctypes.WinError(ctypes.get_last_error())
+              if not advapi32.DuplicateTokenEx(user_token, TOKEN_ALL_ACCESS, None,
+                                               SecurityImpersonation, TokenPrimary, ctypes.byref(primary)):
+                  raise ctypes.WinError(ctypes.get_last_error())
+              if not userenv.CreateEnvironmentBlock(ctypes.byref(env_block), primary, False):
+                  raise ctypes.WinError(ctypes.get_last_error())
+
+              driver = os.environ['QIEWER_ZOOM_DRIVER']
+              qiewer = os.environ['QIEWER_ZOOM_EXE']
+              image = os.environ['QIEWER_ZOOM_IMAGE']
+              result = os.environ['QIEWER_ZOOM_RESULT']
+              command = f'"{driver}" "{qiewer}" "{image}" "{result}"'
+              mutable = ctypes.create_unicode_buffer(command)
+              startup = STARTUPINFOW()
+              startup.cb = ctypes.sizeof(startup)
+              startup.lpDesktop = 'winsta0\\default'
+              cwd = os.path.dirname(qiewer)
+              if not advapi32.CreateProcessAsUserW(primary, None, mutable, None, None, False,
+                                                   CREATE_UNICODE_ENVIRONMENT, env_block, cwd,
+                                                   ctypes.byref(startup), ctypes.byref(pi)):
+                  raise ctypes.WinError(ctypes.get_last_error())
+              wait = kernel32.WaitForSingleObject(pi.hProcess, 70000)
+              if wait != 0:
+                  raise SystemExit(f'interactive driver wait failed: {wait}')
+              exit_code = wintypes.DWORD()
+              if not kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code)):
+                  raise ctypes.WinError(ctypes.get_last_error())
+              print(f'INTERACTIVE_DRIVER_EXIT={exit_code.value}')
+              if os.path.exists(result):
+                  print(open(result, 'r', encoding='utf-8-sig', errors='replace').read().strip())
+              else:
+                  print('RESULT_FILE_MISSING')
+              raise SystemExit(exit_code.value)
+          finally:
+              if pi.hThread: kernel32.CloseHandle(pi.hThread)
+              if pi.hProcess: kernel32.CloseHandle(pi.hProcess)
+              if env_block: userenv.DestroyEnvironmentBlock(env_block)
+              if primary: kernel32.CloseHandle(primary)
+              if user_token: kernel32.CloseHandle(user_token)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cleanup acceptance scratch
+        if: always()
+        shell: powershell
+        run: |
+          $result = Join-Path $env:PUBLIC ("qiewer_zoom_live_" + $env:GITHUB_RUN_ID + ".txt")
+          Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'qiewer_zoom_6000x4000.jpg') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'qiewer_zoom_live_driver.cpp') -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'qiewer_zoom_live_driver.exe') -Force -ErrorAction SilentlyContinue
