@@ -31,6 +31,36 @@ jobs:
           if ($actual -ne $env:GITHUB_SHA) { throw "Checkout SHA mismatch" }
           if (git status --porcelain --untracked-files=all) { throw "Dirty checkout" }
 
+      - name: Diagnose main-window visibility source paths
+        shell: powershell
+        run: |
+          $patterns = @(
+            'ShowWindow\(hwnd_,',
+            'case\s+WM_CLOSE',
+            'PostMessageW\(hwnd_,\s*WM_CLOSE',
+            'DestroyWindow\(hwnd_\)',
+            'compareTransferCommitClosing_'
+          )
+          $lines = Get-Content -Path src/main.cpp
+          $matches = @(Select-String -Path src/main.cpp -Pattern $patterns)
+          if ($matches.Count -eq 0) {
+            Write-Host '[SOURCE_DIAG] no main-window visibility/close matches'
+            exit 0
+          }
+          $seen = @{}
+          foreach ($match in $matches) {
+            $line = [int]$match.LineNumber
+            $key = "$($match.Pattern):$line"
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $start = [Math]::Max(1, $line - 10)
+            $end = [Math]::Min($lines.Count, $line + 10)
+            Write-Host "[SOURCE_DIAG] pattern=$($match.Pattern) line=$line context=$start-$end"
+            for ($n = $start; $n -le $end; ++$n) {
+              Write-Host ("{0,7}: {1}" -f $n, $lines[$n - 1])
+            }
+          }
+
       - name: Verify Python 3.11
         shell: powershell
         run: |
