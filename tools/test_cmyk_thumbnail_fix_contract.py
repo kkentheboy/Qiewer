@@ -1,14 +1,15 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer, read_effective_release
 
 ROOT = Path(__file__).resolve().parents[1]
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 build = (ROOT / "tools" / "vscode_build.bat").read_text(encoding="utf-8")
-release = (ROOT / "build_release.bat").read_text(encoding="utf-8")
+release = read_effective_release(ROOT)
 bootstrap = (ROOT / "tools" / "bootstrap_deps.ps1").read_text(encoding="utf-8")
 provider = (ROOT / "tools" / "cmyk_thumbnail_fix" / "QiewerCmykThumbnail.cpp").read_text(encoding="utf-8")
 manual_install = (ROOT / "tools" / "cmyk_thumbnail_fix" / "install.ps1").read_text(encoding="utf-8")
 manual_uninstall = (ROOT / "tools" / "cmyk_thumbnail_fix" / "uninstall.ps1").read_text(encoding="utf-8")
-installer = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8")
+installer = read_effective_installer(ROOT)
 integrated = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8")
 main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
 

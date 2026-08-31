@@ -1,11 +1,12 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 BADGE = (ROOT / "src/thumbnail_badge.h").read_text(encoding="utf-8")
 RASTER = (ROOT / "tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp").read_text(encoding="utf-8")
 SHELL = (ROOT / "thumbnail/QiewerThumbnail.cpp").read_text(encoding="utf-8")
 VERSIONS = (ROOT / "src/thumbnail_provider_versions.h").read_text(encoding="utf-8")
-INSTALLER = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")
+INSTALLER = read_effective_installer(ROOT)
 
 assert "const int size = std::max(bitmapWidth, bitmapHeight);" in BADGE
 assert "std::min(bitmapWidth, bitmapHeight)" not in BADGE

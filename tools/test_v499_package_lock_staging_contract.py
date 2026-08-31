@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from contract_effective_sources import read_effective_installer, read_effective_release
 
 root = Path(__file__).resolve().parents[1]
 batch = (root / 'tools/vscode_build.bat').read_text(encoding='utf-8-sig')
-installer = (root / 'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
-release = (root / 'build_release.bat').read_text(encoding='utf-8-sig')
+installer = read_effective_installer(root)
+release = read_effective_release(root)
 
 start = batch.index('\n:do_package\n')
 end = batch.index('\n:do_release\n', start)

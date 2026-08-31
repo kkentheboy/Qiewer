@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSET = (ROOT/'external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp').read_text(encoding='utf-8-sig')
@@ -9,7 +10,7 @@ HOST = (ROOT/'src/advanced_preview_host.cpp').read_text(encoding='utf-8-sig')
 HOST_H = (ROOT/'src/advanced_preview_host.h').read_text(encoding='utf-8-sig')
 THUMB = (ROOT/'thumbnail/QiewerThumbnail.cpp').read_text(encoding='utf-8-sig')
 PROBE = (ROOT/'tools/thumbnail_provider_probe.cpp').read_text(encoding='utf-8-sig')
-ISS = (ROOT/'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+ISS = read_effective_installer(ROOT)
 VALIDATE = (ROOT/'external/QiewerAdvancedPreview/tools/validate_source.py').read_text(encoding='utf-8-sig')
 
 # EXR: decode is displayWindow-sized, dataWindow is placed at its real offset,

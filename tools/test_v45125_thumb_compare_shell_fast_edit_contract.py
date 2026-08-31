@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import re
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8-sig')
 SETTINGS = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8-sig')
-ISS = (ROOT / 'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+ISS = read_effective_installer(ROOT)
 POLICY = (ROOT / 'src/image_format_policy.cpp').read_text(encoding='utf-8-sig')
 PREVIEW = (ROOT / 'external/QiewerAdvancedPreview/preview/src/preview_probe.cpp').read_text(encoding='utf-8-sig')
 

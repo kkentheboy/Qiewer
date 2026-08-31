@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import re
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
+
 ROOT = Path(__file__).resolve().parents[1]
 CPP = (ROOT/'src/thumbnail_registration.cpp').read_text(encoding='utf-8-sig')
 HDR = (ROOT/'src/thumbnail_registration.h').read_text(encoding='utf-8-sig')
-ISS = (ROOT/'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+ISS = read_effective_installer(ROOT)
 VERS = (ROOT/'src/thumbnail_provider_versions.h').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
 PS1 = (ROOT/'installer/qiewer-cmyk-thumbnail.ps1').read_text(encoding='utf-8-sig')
