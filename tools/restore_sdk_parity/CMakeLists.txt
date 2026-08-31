@@ -10,12 +10,14 @@ add_executable(QiewerRestoreSdkParity
     ../../src/auto_optimize.cpp
     ../../src/auto_optimize_restore_adapter.cpp
     ../../src/restore_engine.cpp
+    ../../src/thread_pool.cpp
 )
 target_include_directories(QiewerRestoreSdkParity PRIVATE
     ../../src
     ../../third_party/restore_sdk
 )
 target_compile_definitions(QiewerRestoreSdkParity PRIVATE
+    FASTICC_HAVE_OPENCV=1
     NOMINMAX
     WIN32_LEAN_AND_MEAN
 )
