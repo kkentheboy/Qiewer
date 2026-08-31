@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   patch-build:
-    if: github.event.head_commit.message != 'fix: upgrade wheel zoom detail on demand'
+    if: ${{ !contains(github.event.head_commit.message, 'upgrade wheel zoom detail on demand') }}
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 45
     steps:
