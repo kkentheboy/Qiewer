@@ -44,7 +44,9 @@ jobs:
             '0x801[cC]',
             'initialImage',
             'initial_image',
-            'startup.*image'
+            'startup.*image',
+            'startupComparePaths_',
+            'MaybeStartStartupAutoCompare'
           )
           $lines = Get-Content -Path src/main.cpp
           $matches = @(Select-String -Path src/main.cpp -Pattern $patterns)
@@ -114,6 +116,10 @@ jobs:
       - name: Extended real-window navigation stress
         shell: powershell
         run: python tools/test_gui_stress_diagnostic.py build/Qiewer.exe 10000 10
+
+      - name: Postflight navigation instance state
+        shell: powershell
+        run: python tools/check_qiewer_instance_preflight.py
 
       - name: Startup and multi-instance matrix
         shell: powershell
