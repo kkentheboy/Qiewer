@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>
@@ -26225,10 +26225,19 @@ private:
         if (SUCCEEDED(result->result) && result->image) {
             if (result->backgroundUpgrade) {
                 if (windowMinimized_ || zoomAnimating_ || panning_ || imageCache_.IsViewportPrefetchPaused()) {
-                    // The current interaction owns responsiveness. Even a valid
-                    // decode result is discarded rather than performing a large
-                    // UI-thread texture upload in the middle of a gesture/resize.
+                    // Keep interaction latency independent of large texture uploads,
+                    // but do not throw away useful decoded detail. The newest valid
+                    // result is committed once zoom/pan settles.
+                    deferredDetailUpgradeResult_ = std::move(result);
                     return;
+                }
+                const bool zoomDemandResult = zoomDetailUpgradeInFlight_ &&
+                    result->generation == zoomDetailUpgradeGeneration_ &&
+                    !zoomDetailUpgradePath_.empty() && SamePath(result->path, zoomDetailUpgradePath_);
+                if (zoomDemandResult) {
+                    zoomDetailUpgradeInFlight_ = false;
+                    zoomDetailUpgradeGeneration_ = 0u;
+                    zoomDetailUpgradePath_.clear();
                 }
                 // A RAW decode is still an embedded/camera preview even when we
                 // obtained every pixel in that preview. Never label it as the
@@ -26261,6 +26270,7 @@ private:
                             zoomAnchorImage_.y /= std::max(0.0001f, resolutionRatio);
                         }
                         DisplayLoadedImage(result->image, &result->identity);
+                        RequestZoomDetailForTarget(zoomTarget_);
                     }
                     UpdateTitle();
                     UpdateToolbarState();
@@ -26312,6 +26322,7 @@ private:
                         InvalidateImageViewport();
                     }
                 }
+                RequestZoomDetailForTarget(zoomTarget_);
                 fasticc::AppendDiagnosticLog(L"UPGRADE", L"detail ready generation=" +
                     std::to_wstring(result->generation) + L" path=" + result->path);
                 return;
@@ -26325,11 +26336,9 @@ private:
                 DisplayLoadedImage(result->image, &storedIdentity);
                 loadStatusOverlayText_.clear();
                 UpdateTitle();
-                // Keep the foreground proxy as the stable browsing/zoom surface.
-                // Do not automatically promote ordinary camera rasters after first
-                // paint or after fast browsing: those hidden decodes were able to
-                // collide with a later wheel gesture. Explicit 100%/actual-size is
-                // the only normal-view path that asks for source-resolution pixels.
+                // Keep the foreground proxy as the fast first-paint surface.
+                // Detail promotion is demand-driven by zoom: it starts only when
+                // visible pixels approach this proxy's native resolution.
             } else {
                 const bool replacingProxy = currentImage_ && currentImage_->displayProxy;
                 if (!replacingProxy) ResetViewForNewImage();
@@ -26344,6 +26353,12 @@ private:
             }
         } else {
             if (result->backgroundUpgrade) {
+                if (zoomDetailUpgradeInFlight_ && result->generation == zoomDetailUpgradeGeneration_ &&
+                    !zoomDetailUpgradePath_.empty() && SamePath(result->path, zoomDetailUpgradePath_)) {
+                    zoomDetailUpgradeInFlight_ = false;
+                    zoomDetailUpgradeGeneration_ = 0u;
+                    zoomDetailUpgradePath_.clear();
+                }
                 if (rawActualSizeRequest) {
                     imageLoad_.ClearRawActualSizeUpgrade();
                 }
@@ -26463,9 +26478,9 @@ private:
     }
 
     bool ShouldUseForegroundRasterPreview(const std::wstring& path) const {
-        // Editable WIC rasters get a canvas-sized foreground proxy first. Source
-        // resolution is requested only by explicit 100%/actual-size actions;
-        // ordinary browsing, wheel zoom and resize stay on this bounded proxy.
+        // Editable WIC rasters get a canvas-sized foreground proxy first. Wheel
+        // zoom later promotes detail only when the visible pixel demand requires it;
+        // ordinary Fit/browsing stays on this bounded first-paint surface.
         return !SequenceActive() && (IsEditableExtension(path) || IsPsdExtension(path) ||
             HasExtension(path, {L".heic", L".heif", L".avif"}));
     }
@@ -26553,6 +26568,7 @@ private:
     void ResumeSpeculativePrefetchAfterViewportInteraction() {
         if (!imageCache_.IsViewportPrefetchPaused()) return;
         imageCache_.SetViewportPrefetchPaused(false);
+        CommitDeferredDetailUpgradeIfIdle();
         if (shuttingDown_.load() || windowMinimized_ || navigationState_.fast ||
             imageLoad_.IsForegroundActive()) {
             return;
@@ -30900,16 +30916,13 @@ private:
 
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen) {
         if (!currentImage_ || !bitmap_ || wheelDelta == 0) return;
-        DemoteCurrentDetailToInteractiveProxyForGesture();
         HideToolbarForViewportTransform();
         zoomEaseInOut_ = false;
         imageLoad_.ClearRawActualSizeUpgrade();
-        // Every wheel event owns the interaction immediately. Any outstanding
-        // detail decode (including an explicit request that has not yet committed)
-        // is cancelled before changing the transform. Wheel zoom itself never
-        // launches a new raster decode; it only scales the already-uploaded proxy.
-        // This keeps continuous in/out gestures independent of JPEG size.
-        CancelPendingFullUpgrade();
+        // Wheel input owns only the transform. Keep an already-sharp raster and
+        // keep a useful detail decode alive while the user continues scrolling;
+        // cancelling/demoting on every notch is exactly what made zoom outrun
+        // image quality. Navigation/Fit still cancel detail work explicitly.
         editWorkspaceRuntime_.NextRecipePreviewGeneration();
         PauseSpeculativePrefetchForViewportInteraction();
 
@@ -30932,6 +30945,7 @@ private:
         // One wheel notch is about 17% now: roughly 30% stronger than the previous step.
         const float factor = std::pow(1.17f, wheelNotches);
         zoomTarget_ = std::clamp(base * factor, 0.01f, 64.0f);
+        RequestZoomDetailForTarget(zoomTarget_);
         zoomAnchorImage_ = anchorImage;
         zoomAnchorScreen_ = D2D1::Point2F(
             static_cast<float>(anchorScreen.x),
@@ -45605,9 +45619,59 @@ void StartCustomCompression() {
         }
     }
 
+    void ResetZoomDetailUpgradeState() {
+        zoomDetailUpgradeInFlight_ = false;
+        zoomDetailUpgradeGeneration_ = 0u;
+        zoomDetailUpgradePath_.clear();
+        deferredDetailUpgradeResult_.reset();
+    }
+
+    void CommitDeferredDetailUpgradeIfIdle() {
+        if (!deferredDetailUpgradeResult_ || windowMinimized_ || zoomAnimating_ || panning_ ||
+            imageCache_.IsViewportPrefetchPaused()) return;
+        std::unique_ptr<AsyncLoadResult> deferred = std::move(deferredDetailUpgradeResult_);
+        HandleAsyncImageReady(deferred.release());
+    }
+
+    void RequestZoomDetailForTarget(float targetZoom) {
+        if (workspaceMode_ != WorkspaceMode::Normal || pdfRuntime_.DocumentActive() || SequenceActive() ||
+            IsCompareVisualMode() || navigationState_.fast || !currentImage_ || !currentImageMatchesSource_ ||
+            !currentImage_->displayProxy || files_.empty() || currentIndex_ >= files_.size()) return;
+        const UINT decodedEdge = std::max(currentImage_->width, currentImage_->height);
+        const auto outputDimensions = ResolveDisplayedOutputDimensions();
+        const UINT sourceEdge = std::max(outputDimensions.first, outputDimensions.second);
+        if (decodedEdge == 0u || sourceEdge <= decodedEdge) return;
+
+        // Trigger before a proxy reaches visible 1:1 so detail normally arrives
+        // before softness becomes obvious. 25% headroom prevents rebuilding for
+        // every small wheel notch; 1.65x is the minimum useful quality jump.
+        const float visibleDemand = static_cast<float>(decodedEdge) * std::max(0.01f, targetZoom);
+        if (visibleDemand < static_cast<float>(decodedEdge) * 0.82f) return;
+        if (zoomDetailUpgradeInFlight_ && zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration() &&
+            SamePath(zoomDetailUpgradePath_, files_[currentIndex_])) return;
+
+        const double demandWithHeadroom = std::ceil(static_cast<double>(visibleDemand) * 1.25);
+        const double growthTarget = std::ceil(static_cast<double>(decodedEdge) * 1.65);
+        UINT requestedEdge = static_cast<UINT>(std::min<double>(
+            static_cast<double>(sourceEdge), std::max(demandWithHeadroom, growthTarget)));
+        const bool requestFull = static_cast<double>(requestedEdge) >=
+            static_cast<double>(sourceEdge) * 0.85;
+        if (!requestFull && requestedEdge <= decodedEdge) return;
+        if (!EnsureUpgradeWorkerStarted()) return;
+
+        zoomDetailUpgradeInFlight_ = true;
+        zoomDetailUpgradeGeneration_ = imageLoad_.CurrentGeneration();
+        zoomDetailUpgradePath_ = files_[currentIndex_];
+        // Decode starts immediately on the existing background upgrade worker.
+        // GPU replacement is separately deferred until the interaction is idle.
+        QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_,
+            requestFull ? 0u : requestedEdge);
+    }
+
     void CancelPendingFullUpgrade() {
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         imageLoad_.ClearPendingFullUpgrade();
+        ResetZoomDetailUpgradeState();
         // loadGeneration only changes when switching files. Zoom changes happen
         // within one load generation, so they need their own cancellation epoch.
         // Bumping it makes an already-running upgrade cooperatively abort and also
@@ -45735,11 +45799,9 @@ void StartCustomCompression() {
     }
 
     void DispatchPendingFullUpgrade() {
-        // Smooth zoom already owns a refresh-rate-aware ticker. Do not add a
-        // second 60 Hz WM_TIMER loop that can starve input/paint while doing no
-        // useful upgrade work. The pending request stays intact and every zoom
-        // completion path dispatches it exactly once.
-        if (zoomAnimating_) return;
+        // Detail decode is background work and may overlap a smooth zoom. Only the
+        // D2D replacement upload is deferred until interaction settles, so there is
+        // no reason to strand source-resolution IO behind the animation ticker.
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         const auto pendingUpgrade = imageLoad_.TakePendingFullUpgrade();
         const std::wstring path = pendingUpgrade.path;
@@ -46694,6 +46756,10 @@ private:
     bool pendingDefaultView_ = false;
     float actualZoom_ = 1.0f;
     float zoomTarget_ = 1.0f;
+    bool zoomDetailUpgradeInFlight_ = false;
+    uint64_t zoomDetailUpgradeGeneration_ = 0u;
+    std::wstring zoomDetailUpgradePath_;
+    std::unique_ptr<AsyncLoadResult> deferredDetailUpgradeResult_;
     float panX_ = 0.0f;
     float panY_ = 0.0f;
     bool normalViewLockActive_ = false;
