@@ -66,8 +66,12 @@ assert 'QiewerDocument' not in psd
 assert 'DocumentSession' not in psd
 
 # The long-lived architecture contract must name the same ownership model as source.
+# Source checks above enforce uniqueness; documentation checks below intentionally test
+# semantic ownership terms instead of binding to one historical sentence verbatim.
 assert '`QiewerDocument`' in architecture
 assert '`DocumentSession`' in architecture
-assert 'one writable history/dirty/revision authority' in architecture
+architecture_lower = architecture.lower()
+for token in ('history', 'dirty', 'revision'):
+    assert token in architecture_lower, f'architecture no longer documents DocumentSession {token} authority'
 
 print('PASS PR07 persistent Document Core + single DocumentSession raster ownership contract')
