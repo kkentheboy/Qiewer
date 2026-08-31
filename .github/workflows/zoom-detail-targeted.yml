@@ -1,0 +1,96 @@
+name: Qiewer Zoom Detail Targeted
+
+on:
+  push:
+    branches:
+      - fix/zoom-demand-detail-upgrade
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zoom-detail-targeted-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patch-build:
+    if: github.event.head_commit.message != 'fix: upgrade wheel zoom detail on demand'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact branch
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 0
+
+      - name: Verify checkout
+        shell: powershell
+        run: |
+          git reset --hard
+          git clean -ffdx
+          if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'checkout SHA mismatch' }
+
+      - name: Apply demand-detail patch
+        shell: powershell
+        run: python tools/diag_apply_zoom_detail_patch.py
+
+      - name: Targeted zoom contract
+        shell: powershell
+        run: python tools/test_zoom_detail_upgrade_contract.py
+
+      - name: Source validation
+        shell: powershell
+        run: python tools/validate_source.py
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Seed OpenCV 4.13.0 when available
+        shell: powershell
+        run: |
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $candidates = @(
+            'C:\actions-runner-qiewer\_deps\restorecolor\opencv_prebuilt\opencv',
+            'C:\actions-runner-restorecolor\_deps\restorecolor\opencv_prebuilt\opencv',
+            'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          )
+          $source = $candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'build\x64\vc16\lib\OpenCVConfig.cmake') } | Select-Object -First 1
+          if (-not $source) { Write-Host '[INFO] no persistent OpenCV seed; bootstrap will supply it'; exit 0 }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "OpenCV seed copy failed: $LASTEXITCODE" }
+          exit 0
+
+      - name: Bootstrap focused dependencies
+        timeout-minutes: 20
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+
+      - name: Configure and build Qiewer
+        shell: powershell
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --target Qiewer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Commit validated product change
+        shell: powershell
+        run: |
+          git add src/main.cpp tools/test_zoom_detail_upgrade_contract.py
+          $status = git status --porcelain -- src/main.cpp tools/test_zoom_detail_upgrade_contract.py
+          if (-not $status) { throw 'validated patch produced no product/test diff' }
+          git -c user.name='Qiewer CI' -c user.email='qiewer-ci@users.noreply.github.com' commit -m 'fix: upgrade wheel zoom detail on demand'
+          git push origin HEAD:fix/zoom-demand-detail-upgrade
