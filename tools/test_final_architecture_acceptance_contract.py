@@ -56,6 +56,7 @@ DOCUMENT = read('src/qiewer_document.h')
 REGION = read('src/region_request.h')
 ADAPTER = read('src/decoded_image_surface_adapter.h')
 PDF = read('src/pdf_document.cpp')
+PROCESS_CONTRACT = read('src/ipc/process_contract.h')
 AI_PDFIUM = read('external/AiElementEdit/src/ai_pdfium_runtime.cpp')
 PSD_ADAPTER = read('external/PsdQuickEdit/src/psd_document_adapter.cpp')
 PSD_UI = read('external/PsdQuickEdit/src/psd_quick_edit_window.cpp')
@@ -102,15 +103,17 @@ need(6, len(re.findall(r'\bclass\s+GenerationTag\s+final\b', ALL_PRODUCTION)) ==
      'GenerationTag must have exactly one production definition')
 need(6, 'GenerationTag generation{};' in RENDITION,
      'ImageRendition no longer carries GenerationTag')
-need(6, 'header.generation' in MODEL_CLIENT and 'GenerationTag' in MODEL_PROTOCOL,
-     'model IPC no longer transports the caller generation tag')
+need(6, 'header.generation = fasticc::GenerationTag(generation);' in MODEL_CLIENT and
+     'fasticc::GenerationTag generation{};' in PROCESS_CONTRACT,
+     'shared IPC envelope no longer transports the caller generation tag')
 require_contract(6, 'tools/test_common_async_authority_contract.py')
 
 # 7. ResourceBudgetCoordinator coordinates pressure only; it is not a business cache/document owner.
 for token in ('DecodedImage', 'ID2D1Bitmap', 'QiewerDocument', 'PdfDocumentSession'):
     need(7, token not in BUDGET, f'ResourceBudgetCoordinator owns business type {token}')
 need(7, 'reclaim' in BUDGET and 'softQuotaBytes' in BUDGET and
-     'never deletes business objects' in BUDGET,
+     'never' in BUDGET and 'deletes business objects' in BUDGET and
+     "changes an owner's eviction policy" in BUDGET,
      'resource budget no longer documents callback-only reclaim semantics')
 
 # 8-9. Persistent document and writable session are separate; EditSession is alias-only.
@@ -129,13 +132,18 @@ need(10, 'ToQiewerDocument' in PSD_ADAPTER and 'psd-current://' in PSD_ADAPTER,
 for token in ('PhotoshopAPI', 'OpenImageIO', 'OIIO::', 'OpenImageIO::'):
     need(10, token not in PSD_UI, f'PSD UI directly references forbidden third-party backend: {token}')
 
-# 11. AI has one document/worker implementation path and no second app-level document/session authority.
+# 11. AI keeps its current document/worker authority. PR09 QiewerDocument is a read-only
+# neutral shadow only and must not become UI/worker production render authority.
 require_contract(11, 'external/AiElementEdit/tests/test_static_contract.py')
-for token in ('class VectorDocument', 'struct VectorDocument', 'QiewerDocument', 'DocumentSession'):
+require_contract(11, 'external/AiElementEdit/tests/test_pr09_neutral_contract.py')
+for token in ('class VectorDocument', 'struct VectorDocument', 'DocumentSession'):
     need(11, token not in AI_UI + AI_DOC_H + AI_WORKER_H,
-         f'AI path introduces a second app/document authority: {token}')
+         f'AI path introduces a second writable/document authority: {token}')
 need(11, 'class AiElementDocument' in AI_DOC_H and 'class AiElementWorker' in AI_WORKER_H,
      'AI document/worker service boundary missing')
+need(11, 'NeutralQiewerDocuments()' in AI_DOC_H and
+     'NeutralQiewerDocuments()' not in AI_UI and 'NeutralQiewerDocuments()' not in AI_WORKER_H,
+     'AI neutral QiewerDocument shadow escaped into UI/worker authority')
 
 # 12. PDF worker is a rendering/process service; current page/zoom/fit/generation stay in PdfSessionRuntime.
 require_contract(12, 'tools/test_pr13_pdf_worker_contract.py')
@@ -181,12 +189,7 @@ need(16, 'workingColor.state = ColorState::Working;' in ADAPTER and
 need(16, 'const std::vector<BYTE>& srgbPixels' in MAIN and
      'HRESULT ConvertSrgbPixelsForMonitor(' in MAIN,
      'monitor transform no longer takes working sRGB bytes explicitly')
-# Reject the dangerous semantic inversion directly: monitor-prepared buffers must never be fed back
-# as the input pixel argument to the monitor transform.
-for bad in ('displayPixels, monitorProfilePath', 'animationDisplayFrames[index],',
-            'displayPreparedSurface'):
-    if bad == 'displayPreparedSurface':
-        continue
+for bad in ('displayPixels, monitorProfilePath', 'animationDisplayFrames[index],'):
     need(16, bad not in MAIN, f'possible duplicate monitor transform input: {bad}')
 
 # 17. Ordinary PDF stays on Windows.Data.Pdf; AI object editing owns its separate PDFium runtime.
