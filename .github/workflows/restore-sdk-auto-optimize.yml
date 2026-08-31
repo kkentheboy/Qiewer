@@ -65,6 +65,7 @@ jobs:
           if (Test-Path $target) { Remove-Item -Recurse -Force $target }
           robocopy $cache $target /MIR /NFL /NDL /NJH /NJS /NP
           if ($LASTEXITCODE -gt 7) { throw "OpenCV seed failed: $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
           $config = Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'
           if (-not (Test-Path $config)) { throw "Seeded OpenCVConfig.cmake missing: $config" }
           "OpenCV_DIR=$(Split-Path -Parent $config)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
