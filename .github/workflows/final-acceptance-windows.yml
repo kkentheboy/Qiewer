@@ -82,10 +82,13 @@ jobs:
 
       - name: Startup and multi-instance matrix
         shell: powershell
+        env:
+          QIEWER_STARTUP_MAX_WINDOW_MS: "95"
         run: python tools/test_startup_matrix.py build/Qiewer.exe
 
       - name: Upload acceptance telemetry
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: qiewer-final-acceptance-telemetry
