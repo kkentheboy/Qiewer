@@ -2,7 +2,9 @@
 #include "../third_party/restore_sdk/restore_sdk.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -25,14 +27,10 @@ std::string BoundedText(const char* value, std::size_t capacity) {
 #ifdef _WIN32
 std::string WideToUtf8(const std::wstring& text) {
     if (text.empty()) return {};
-    const int count = WideCharToMultiByte(
-        CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-        nullptr, 0, nullptr, nullptr);
+    const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     if (count <= 0) return {};
     std::string output(static_cast<std::size_t>(count), '\0');
-    if (WideCharToMultiByte(
-            CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-            output.data(), count, nullptr, nullptr) <= 0) return {};
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), output.data(), count, nullptr, nullptr) <= 0) return {};
     return output;
 }
 
@@ -61,26 +59,19 @@ public:
     RestoreSdkRuntime(const RestoreSdkRuntime&) = delete;
     RestoreSdkRuntime& operator=(const RestoreSdkRuntime&) = delete;
 
-    RestoreSdkRunStatus Process(
-        const cv::Mat& input,
-        cv::Mat& output,
-        RestoreSdkDiagnostics& diagnostics,
-        const std::function<bool()>& shouldCancel) {
+    RestoreSdkRunStatus Process(const cv::Mat& input, cv::Mat& output, RestoreSdkDiagnostics& diagnostics, const std::function<bool()>& shouldCancel) {
         diagnostics = {};
         output.release();
         if (input.empty() || input.type() != CV_8UC3) {
             diagnostics.error = "Restore SDK requires non-empty CV_8UC3 BGR input";
             return RestoreSdkRunStatus::Failed;
         }
-
 #ifdef _WIN32
         std::unique_lock<std::mutex> lock(mutex_);
         if (shouldCancel && shouldCancel()) return RestoreSdkRunStatus::Cancelled;
         if (!EnsureReady(diagnostics.error)) return RestoreSdkRunStatus::Unavailable;
-
         cv::Mat contiguous = input.isContinuous() ? input : input.clone();
         output.create(contiguous.size(), CV_8UC3);
-
         RestoreProcessRequest request{};
         requestInit_(&request);
         request.input.data = contiguous.ptr<std::uint8_t>();
@@ -93,20 +84,17 @@ public:
         request.output.width = static_cast<std::uint32_t>(output.cols);
         request.output.height = static_cast<std::uint32_t>(output.rows);
         request.output.format = RESTORE_PIXEL_FORMAT_BGR8;
-
         currentShouldCancel_ = &shouldCancel;
         RestoreProcessResult result{};
         processResultInit_(&result);
         const RestoreStatus status = contextProcess_(context_, &request, &result);
         currentShouldCancel_ = nullptr;
-
         diagnostics.totalMs = result.total_ms;
         diagnostics.mode = BoundedText(result.mode, sizeof(result.mode));
         diagnostics.repairRoute = BoundedText(result.repair_route, sizeof(result.repair_route));
         diagnostics.backendUsed = BoundedText(result.backend_used, sizeof(result.backend_used));
         diagnostics.deviceName = BoundedText(result.device_name, sizeof(result.device_name));
         diagnostics.error = BoundedText(result.error_message, sizeof(result.error_message));
-
         if (status == RESTORE_STATUS_OK) return RestoreSdkRunStatus::Success;
         output.release();
         if (status == RESTORE_STATUS_CANCELLED) return RestoreSdkRunStatus::Cancelled;
@@ -143,11 +131,8 @@ private:
         auto* self = static_cast<RestoreSdkRuntime*>(user);
         if (!self || !self->currentShouldCancel_ || !*self->currentShouldCancel_) return;
         try {
-            if ((*self->currentShouldCancel_)() && self->context_ && self->contextCancel_) {
-                (void)self->contextCancel_(self->context_);
-            }
+            if ((*self->currentShouldCancel_)() && self->context_ && self->contextCancel_) (void)self->contextCancel_(self->context_);
         } catch (...) {
-            // Host cancellation probes are observational; SDK math remains authoritative.
         }
     }
 
@@ -160,7 +145,6 @@ private:
     bool EnsureReady(std::string& error) {
         if (context_ && module_) return true;
         ShutdownUnlocked();
-
         std::filesystem::path dllPath = EnvironmentPath(L"QIEWER_RESTORE_SDK_DLL");
         const std::filesystem::path exeDir = ExecutableDirectory();
         if (dllPath.empty() && !exeDir.empty()) dllPath = exeDir / L"restore_sdk.dll";
@@ -168,23 +152,12 @@ private:
             error = "restore_sdk.dll is missing";
             return false;
         }
-
         module_ = LoadLibraryW(dllPath.c_str());
         if (!module_) {
             error = "restore_sdk.dll could not be loaded";
             return false;
         }
-        if (!Load(abiMajor_, "restore_sdk_abi_major") ||
-            !Load(abiMinor_, "restore_sdk_abi_minor") ||
-            !Load(configInit_, "restore_context_config_init") ||
-            !Load(requestInit_, "restore_process_request_init") ||
-            !Load(createResultInit_, "restore_context_create_result_init") ||
-            !Load(processResultInit_, "restore_process_result_init") ||
-            !Load(contextCreate_, "restore_context_create") ||
-            !Load(contextDestroy_, "restore_context_destroy") ||
-            !Load(contextProcess_, "restore_context_process") ||
-            !Load(contextCancel_, "restore_context_cancel") ||
-            !Load(trimCaches_, "restore_context_trim_caches")) {
+        if (!Load(abiMajor_, "restore_sdk_abi_major") || !Load(abiMinor_, "restore_sdk_abi_minor") || !Load(configInit_, "restore_context_config_init") || !Load(requestInit_, "restore_process_request_init") || !Load(createResultInit_, "restore_context_create_result_init") || !Load(processResultInit_, "restore_process_result_init") || !Load(contextCreate_, "restore_context_create") || !Load(contextDestroy_, "restore_context_destroy") || !Load(contextProcess_, "restore_context_process") || !Load(contextCancel_, "restore_context_cancel") || !Load(trimCaches_, "restore_context_trim_caches")) {
             error = "restore_sdk.dll is missing an ABI v1 export";
             ShutdownUnlocked();
             return false;
@@ -194,7 +167,6 @@ private:
             ShutdownUnlocked();
             return false;
         }
-
         std::filesystem::path cascadeRoot = EnvironmentPath(L"QIEWER_RESTORE_CASCADE_ROOT");
         if (cascadeRoot.empty() && !exeDir.empty()) cascadeRoot = exeDir / L"haarcascades";
         const std::string cascadeUtf8 = WideToUtf8(cascadeRoot.wstring());
@@ -203,14 +175,12 @@ private:
             ShutdownUnlocked();
             return false;
         }
-
         RestoreContextConfig config{};
         configInit_(&config);
         config.backend = RESTORE_BACKEND_AUTO;
         config.cascade_root_utf8 = cascadeUtf8.c_str();
         config.stage_callback = &RestoreSdkRuntime::StageCallback;
         config.stage_user = this;
-
         RestoreContextCreateResult createResult{};
         createResultInit_(&createResult);
         const RestoreStatus status = contextCreate_(&config, &createResult, &context_);
@@ -274,16 +244,10 @@ RestoreSdkRuntime& Runtime() {
 
 } // namespace
 
-RestoreSdkRunStatus ProcessRestoreSdkBgr8(
-    const cv::Mat& inputBgr8,
-    cv::Mat& outputBgr8,
-    RestoreSdkDiagnostics& diagnostics,
-    const std::function<bool()>& shouldCancel) {
+RestoreSdkRunStatus ProcessRestoreSdkBgr8(const cv::Mat& inputBgr8, cv::Mat& outputBgr8, RestoreSdkDiagnostics& diagnostics, const std::function<bool()>& shouldCancel) {
     return Runtime().Process(inputBgr8, outputBgr8, diagnostics, shouldCancel);
 }
 
-void TrimRestoreSdkCaches() noexcept {
-    Runtime().Trim();
-}
+void TrimRestoreSdkCaches() noexcept { Runtime().Trim(); }
 
 } // namespace fasticc
