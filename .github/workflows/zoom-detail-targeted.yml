@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  patch-build:
-    if: ${{ !contains(github.event.head_commit.message, 'upgrade wheel zoom detail on demand') }}
+  refine-build:
+    if: ${{ !contains(github.event.head_commit.message, 'preserve lightweight zoom baseline') }}
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 45
     steps:
@@ -31,22 +31,92 @@ jobs:
           git clean -ffdx
           if ((git rev-parse HEAD).Trim() -ne $env:GITHUB_SHA) { throw 'checkout SHA mismatch' }
 
-      - name: Apply demand-detail patch
-        shell: powershell
-        run: python tools/diag_apply_zoom_detail_patch.py
-
-      - name: Repair generated contract boundary
+      - name: Refine detail baseline and version
         shell: powershell
         run: |
           @'
           from pathlib import Path
-          path = Path('tools/test_zoom_detail_upgrade_contract.py')
-          text = path.read_text(encoding='utf-8')
-          old = "dispatch = function_body('    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom(')"
-          new = "dispatch_start = main.index('    void DispatchPendingFullUpgrade() {')\ndispatch = main[dispatch_start:dispatch_start + 2400]"
-          if old not in text:
-              raise SystemExit('generated dispatch boundary block not found')
-          path.write_text(text.replace(old, new, 1), encoding='utf-8')
+
+          main_path = Path('src/main.cpp')
+          text = main_path.read_text(encoding='utf-8-sig')
+
+          old_comment = '''// Wheel zoom must stay interactive even for 40-60 MP camera JPEGs. Exact 1:1
+          // remains available through SetActualSize; ordinary wheel zoom never starts a
+          // decode and only transforms the already-visible interactive proxy.
+          '''
+          new_comment = '''// Wheel zoom stays transform-first even for 40-60 MP camera JPEGs. A bounded
+          // first-paint proxy is promoted in the background only when visible pixel demand
+          // approaches its native resolution; interaction never waits for the decode.
+          '''
+          if old_comment not in text:
+              raise SystemExit('old wheel policy comment not found')
+          text = text.replace(old_comment, new_comment, 1)
+
+          marker = '''                if (result->image->displayProxy) {
+                      const bool improvesCurrent = currentImage_ && currentImage_->displayProxy &&
+          '''
+          replacement = '''                if (result->image->displayProxy) {
+                      const std::shared_ptr<DecodedImage> lightweightBrowseBaseline =
+                          (diskBaselineImage_ && diskBaselineImage_->displayProxy)
+                              ? diskBaselineImage_ : currentImage_;
+                      const bool improvesCurrent = currentImage_ && currentImage_->displayProxy &&
+          '''
+          if marker not in text:
+              raise SystemExit('bounded detail branch marker not found')
+          text = text.replace(marker, replacement, 1)
+
+          old_display = '''                        DisplayLoadedImage(result->image, &result->identity);
+                          RequestZoomDetailForTarget(zoomTarget_);
+          '''
+          new_display = '''                        DisplayLoadedImage(result->image, &result->identity);
+                          // Intermediate detail is transient current-view state. Keep the
+                          // original lightweight browsing proxy as the Fit/navigation baseline
+                          // instead of pinning each 2.5K/4K step in memory.
+                          if (lightweightBrowseBaseline && lightweightBrowseBaseline->displayProxy) {
+                              diskBaselineImage_ = lightweightBrowseBaseline;
+                          }
+                          RequestZoomDetailForTarget(zoomTarget_);
+          '''
+          if old_display not in text:
+              raise SystemExit('bounded detail display block not found')
+          text = text.replace(old_display, new_display, 1)
+
+          old_full_baseline = '''                const std::shared_ptr<DecodedImage> browsingBaselineBeforeDetail =
+                      replacingProxy ? currentImage_ : diskBaselineImage_;
+          '''
+          new_full_baseline = '''                const std::shared_ptr<DecodedImage> browsingBaselineBeforeDetail =
+                      (diskBaselineImage_ && diskBaselineImage_->displayProxy)
+                          ? diskBaselineImage_
+                          : (replacingProxy ? currentImage_ : diskBaselineImage_);
+          '''
+          if old_full_baseline not in text:
+              raise SystemExit('full detail baseline block not found')
+          text = text.replace(old_full_baseline, new_full_baseline, 1)
+          main_path.write_text(text, encoding='utf-8-sig')
+
+          test_path = Path('tools/test_zoom_detail_upgrade_contract.py')
+          test = test_path.read_text(encoding='utf-8')
+          anchor = "assert 'RequestZoomDetailForTarget(zoomTarget_);' in handler\n"
+          addition = "assert 'lightweightBrowseBaseline' in handler\nassert '(diskBaselineImage_ && diskBaselineImage_->displayProxy)' in handler\n"
+          if anchor not in test:
+              raise SystemExit('zoom contract handler anchor not found')
+          test = test.replace(anchor, anchor + addition, 1)
+          test_path.write_text(test, encoding='utf-8')
+
+          rc_path = Path('resources/app.rc')
+          rc = rc_path.read_text(encoding='utf-8-sig')
+          replacements = {
+              'FILEVERSION 4,5,167,0': 'FILEVERSION 4,5,168,0',
+              'PRODUCTVERSION 4,5,167,0': 'PRODUCTVERSION 4,5,168,0',
+              'VALUE "FileVersion", "4.5.167\\0"': 'VALUE "FileVersion", "4.5.168\\0"',
+              'VALUE "ProductVersion", "4.5.167\\0"': 'VALUE "ProductVersion", "4.5.168\\0"',
+          }
+          for old, new in replacements.items():
+              if old not in rc:
+                  raise SystemExit(f'version token not found: {old}')
+              rc = rc.replace(old, new, 1)
+          rc_path.write_text(rc, encoding='utf-8-sig')
+          print('REFINE_OK lightweight baseline + 4.5.168')
           '@ | python -
 
       - name: Targeted zoom contract
@@ -100,11 +170,11 @@ jobs:
           cmake --build build --target Qiewer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Commit validated product change
+      - name: Commit validated refinement
         shell: powershell
         run: |
-          git add src/main.cpp tools/test_zoom_detail_upgrade_contract.py
-          $status = git status --porcelain -- src/main.cpp tools/test_zoom_detail_upgrade_contract.py
-          if (-not $status) { throw 'validated patch produced no product/test diff' }
-          git -c user.name='Qiewer CI' -c user.email='qiewer-ci@users.noreply.github.com' commit -m 'fix: upgrade wheel zoom detail on demand'
+          git add src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc
+          $status = git status --porcelain -- src/main.cpp tools/test_zoom_detail_upgrade_contract.py resources/app.rc
+          if (-not $status) { throw 'validated refinement produced no diff' }
+          git -c user.name='Qiewer CI' -c user.email='qiewer-ci@users.noreply.github.com' commit -m 'perf: preserve lightweight zoom baseline'
           git push origin HEAD:fix/zoom-demand-detail-upgrade
