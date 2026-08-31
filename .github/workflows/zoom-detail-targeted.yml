@@ -42,10 +42,10 @@ jobs:
           from pathlib import Path
           path = Path('tools/test_zoom_detail_upgrade_contract.py')
           text = path.read_text(encoding='utf-8')
-          old = "'    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom('"
-          new = "'    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom(float x, float y) const {'"
+          old = "dispatch = function_body('    void DispatchPendingFullUpgrade() {',\n                         '    D2D1_POINT_2F ScreenToImagePointForZoom(')"
+          new = "dispatch_start = main.index('    void DispatchPendingFullUpgrade() {')\ndispatch = main[dispatch_start:dispatch_start + 2400]"
           if old not in text:
-              raise SystemExit('generated dispatch boundary not found')
+              raise SystemExit('generated dispatch boundary block not found')
           path.write_text(text.replace(old, new, 1), encoding='utf-8')
           '@ | python -
 
