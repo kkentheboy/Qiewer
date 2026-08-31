@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>

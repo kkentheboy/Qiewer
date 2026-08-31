@@ -1,4 +1,4 @@
-﻿#pragma code_page(65001)
+#pragma code_page(65001)
 #include <windows.h>
 
 1 ICON "Qiewer.ico"
