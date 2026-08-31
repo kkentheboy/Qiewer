@@ -15,7 +15,9 @@ settings = read("src/settings_persistence.cpp")
 settings_h = read("src/settings.h")
 main = read("src/main.cpp")
 release = read("build_release.bat")
+release_core = read("build_release_core.bat")
 installer = read("installer/Qiewer.iss")
+installer_core = read("installer/Qiewer_core.iss")
 
 assert 'set(QIEWER_VERSION "4.5.167")' in cmake
 assert '#define RESTORE_SDK_ABI_MAJOR 1u' in sdk
@@ -74,9 +76,39 @@ assert "restore_runtime_manifest.txt" in stage
 assert "restore_sdk_abi=1.1" in stage
 assert 'QIEWER_OPENCV_VERSION "4.13.0"' in cmake
 
-if "QIEWER_RESTORE_SDK_FORMAL_SHIPPING" in cmake:
-    assert "restore_sdk.dll" in cmake
-    assert "restore_sdk.dll" in release
-    assert "restore_sdk.dll" in installer
+# Formal shipping is mandatory: release and installer must fail closed if the
+# exact SDK runtime is not staged, while the historical complete build/package
+# flows remain intact behind thin wrappers.
+for required in [
+    "stage_restore_sdk_runtime.ps1",
+    "restore_sdk.dll",
+    "restore_runtime_manifest.txt",
+    "QIEWER_RESTORE_SDK_DLL",
+    "QIEWER_RESTORE_CASCADE_ROOT",
+    "build_release_core.bat",
+    "opencv_world4130.dll",
+    "haarcascade_frontalface_alt2.xml",
+    "haarcascade_eye.xml",
+]:
+    assert required in release, required
+
+for required in [
+    "restore_sdk.dll",
+    "restore_runtime_manifest.txt",
+    "restore-sdk-runtime",
+    "haarcascade_frontalface_alt2.xml",
+    "haarcascade_eye.xml",
+    'include "Qiewer_core.iss"',
+]:
+    assert required in installer, required
+
+# The retained core flows still own the established full Qiewer release and
+# installer semantics; the wrappers may only add Restore authority staging.
+assert "ctest" in release_core.lower()
+assert "installer\\Qiewer.iss" in release_core
+assert "opencv_world4130.dll" in release_core
+assert "haarcascade_frontalface_alt2.xml" in release_core
+assert "[Setup]" in installer_core and "[Files]" in installer_core
+assert "QiewerPdfWorker.exe" in installer_core
 
 print("qiewer formal restore sdk auto optimize contract OK")

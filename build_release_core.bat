@@ -1,1 +1,374 @@
-placeholder
+@echo off
+setlocal EnableExtensions
+cd /d "%~dp0"
+
+rem Keep installer version generated from the single CMake version source even in a clean tree.
+set "QIEWER_VERSION="
+for /f "tokens=2" %%V in ('findstr /B /C:"set(QIEWER_VERSION " CMakeLists.txt') do if not defined QIEWER_VERSION set "QIEWER_VERSION=%%V"
+if not defined QIEWER_VERSION (
+  echo [ERROR] QIEWER_VERSION was not found in CMakeLists.txt.
+  goto :failed
+)
+set "QIEWER_VERSION=%QIEWER_VERSION:"=%"
+set "QIEWER_VERSION=%QIEWER_VERSION:)=%"
+>"version.iss" echo #define QiewerVersion "%QIEWER_VERSION%"
+
+rem Run the cheap source regression guard before spending time on MSVC.
+set "PYTHON_EXE="
+for /f "delims=" %%I in ('where python.exe 2^>nul') do if not defined PYTHON_EXE set "PYTHON_EXE=%%I"
+if not defined PYTHON_EXE (
+  echo [ERROR] Python is required for release validation.
+  echo Install Python or make python.exe available on PATH.
+  goto :failed
+)
+"%PYTHON_EXE%" tools\validate_source.py
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+if errorlevel 1 goto :failed
+
+if not exist "_deps\pdfium\bin\pdfium.dll" (
+  echo [ERROR] PDFium runtime is missing.
+  echo [ERROR] Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1
+  goto :failed
+)
+
+set "VSROOT="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+
+if exist "%VSWHERE%" (
+  for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%I"
+)
+
+if not defined VSROOT if exist "%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" set "VSROOT=%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools"
+if not defined VSROOT if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" set "VSROOT=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
+
+if not defined VSROOT (
+  echo [ERROR] Visual Studio 2022 C++ Build Tools not found.
+  echo Open Visual Studio Installer and install Desktop development with C++.
+  if not defined FASTICC_NO_PAUSE pause
+  exit /b 1
+)
+
+call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
+if errorlevel 1 goto :vs_failed
+
+set "CMAKE_EXE="
+for /f "delims=" %%I in ('where cmake.exe 2^>nul') do if not defined CMAKE_EXE set "CMAKE_EXE=%%I"
+if not defined CMAKE_EXE if exist "%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" set "CMAKE_EXE=%VSROOT%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+
+if not defined CMAKE_EXE (
+  echo [ERROR] Visual Studio CMake component not found.
+  echo Open Visual Studio Installer, click Modify, and select C++ CMake tools for Windows.
+  if not defined FASTICC_NO_PAUSE pause
+  exit /b 1
+)
+
+set "ISCC_EXE="
+for /f "delims=" %%I in ('where ISCC.exe 2^>nul') do if not defined ISCC_EXE set "ISCC_EXE=%%I"
+if not defined ISCC_EXE if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+if not defined ISCC_EXE if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC_EXE=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+if not defined ISCC_EXE if exist "%LOCALAPPDATA%\Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe" set "ISCC_EXE=%LOCALAPPDATA%\Programs\Antigravity IDE\resources\app\node_modules\innosetup\bin\ISCC.exe"
+if not defined ISCC_EXE (
+  echo [ERROR] Inno Setup compiler not found.
+  echo Install Inno Setup 6 or add ISCC.exe to PATH.
+  if not defined FASTICC_NO_PAUSE pause
+  exit /b 1
+)
+
+for %%I in ("%CMAKE_EXE%") do set "CTEST_EXE=%%~dpIctest.exe"
+if not exist "%CTEST_EXE%" set "CTEST_EXE=ctest.exe"
+
+call :remove_dir_strict "build"
+if errorlevel 1 goto :failed
+call :remove_dir_strict "dist"
+if errorlevel 1 goto :failed
+mkdir build 2>nul
+if not exist build (
+  echo [ERROR] Could not create clean release build directory.
+  goto :failed
+)
+
+if not exist "_deps\libjpeg-turbo-install\include\jpeglib.h" goto :deps_missing
+if not exist "_deps\libjpeg-turbo-install\lib\jpeg-static.lib" goto :deps_missing
+if not exist "_deps\tinyexr-v1.0.13\tinyexr-1.0.13\tinyexr.h" goto :deps_missing
+if not exist "_deps\tinyexr-v1.0.13\tinyexr-1.0.13\deps\miniz\miniz.c" goto :deps_missing
+if not exist "_deps\libraw-0.22.2-win64\LibRaw-0.22.2\bin\libraw.dll" goto :deps_missing
+if not exist "_deps\zstd-1.5.7-win64\libzstd.dll" goto :deps_missing
+if not exist "_deps\opencv-4.13.0\opencv\build\include\opencv2\core.hpp" goto :deps_missing
+if not exist "_deps\opencv-4.13.0\opencv\build\x64\vc16\bin\opencv_world4130.dll" goto :deps_missing
+if not exist "_deps\opencv-4.13.0\opencv\sources\data\haarcascades\haarcascade_frontalface_alt2.xml" goto :deps_missing
+if not exist "_deps\opencv-4.13.0\opencv\sources\data\haarcascades\haarcascade_eye.xml" goto :deps_missing
+goto :core_deps_ready
+:deps_missing
+echo [ERROR] A pinned local dependency is missing or incomplete.
+echo [ERROR] Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1
+goto :failed
+:core_deps_ready
+echo [INFO] Using pinned local JPEG, TinyEXR, and LibRaw dependencies.
+echo [INFO] Using pinned local Zstandard dependency for Illustrator private-vector recovery.
+
+if not exist "external\QiewerAdvancedPreview\_deps\openexr-install\lib\cmake\OpenEXR\OpenEXRConfig.cmake" goto :preview_deps_missing
+if not exist "external\QiewerAdvancedPreview\third_party\ufbx\ufbx.c" goto :preview_deps_missing
+if not exist "external\QiewerAdvancedPreview\third_party\cgltf\cgltf.h" goto :preview_deps_missing
+goto :preview_deps_ready
+:preview_deps_missing
+echo [ERROR] AdvancedPreview dependencies are missing or incomplete.
+echo [ERROR] Run: powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1
+goto :failed
+:preview_deps_ready
+
+rem Use the x64 developer environment with the single-config NMake generator.
+rem This avoids the VS generator's HostX86 CompilerId/MSBuild deadlock while
+rem retaining the same MSVC compiler, linker, manifest, and release flags.
+"%CMAKE_EXE%" -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+if errorlevel 1 goto :failed
+set "QIEWER_EXE=build\Qiewer.exe"
+
+rem Build the /WX test targets and the thumbnail validation targets before
+rem running CTest.  CTest does not build missing test executables itself.
+for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorker QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
+  call :build_target %%T
+  if errorlevel 1 goto :failed
+)
+call :require_artifact "build\QiewerCoreTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerOcrTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerThumbnail.dll"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerCmykThumbnail.dll"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerAiPreviewHost.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerModelPreviewHost.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerThumbnailRegistrationProbe.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerThumbnailProviderProbe.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\external\QiewerAdvancedPreview\QiewerPreviewPbrTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\external\PsdQuickEdit\QiewerPsdQuickEditTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\external\AiElementEdit\QiewerAiElementEditTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorker.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorkerSmokeTests.exe"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorkerFacadeTests.exe"
+if errorlevel 1 goto :failed
+
+rem Compile the GUI before runtime CTest. This makes any remaining /WX or link
+rem failure surface in the same validation pass instead of after all tests finish.
+call :build_target Qiewer
+if errorlevel 1 goto :failed
+call :require_artifact "%QIEWER_EXE%"
+if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerPdfWorker.exe"
+if errorlevel 1 goto :failed
+
+pushd build
+"%CTEST_EXE%" --output-on-failure
+set "TEST_ERROR=%ERRORLEVEL%"
+popd
+if not "%TEST_ERROR%"=="0" goto :failed
+
+rem Only build the GUI after the portable core target is warning-clean.
+"%CMAKE_EXE%" --build build --target Qiewer
+if errorlevel 1 goto :failed
+call :require_artifact "%QIEWER_EXE%"
+if errorlevel 1 goto :failed
+
+call :require_artifact "build\pdfium.dll"
+if errorlevel 1 goto :failed
+call :require_artifact "build\libzstd.dll"
+if errorlevel 1 goto :failed
+call :require_artifact "build\opencv_world4130.dll"
+if errorlevel 1 goto :failed
+call :require_artifact "build\haarcascades\haarcascade_frontalface_alt2.xml"
+if errorlevel 1 goto :failed
+call :require_artifact "build\haarcascades\haarcascade_eye.xml"
+if errorlevel 1 goto :failed
+
+rem Build the Explorer thumbnail provider as a small, independent in-process DLL.
+"%CMAKE_EXE%" --build build --target QiewerThumbnail
+if errorlevel 1 goto :failed
+
+rem TaskDialogIndirect is ordinal 345 and requires ComCtl32 v6.  Verify the
+rem dependency made it into the EXE, otherwise Windows can compile/link the app
+rem successfully but fail before WinMain with "ordinal 345 not found".
+set "MT_EXE="
+for /f "delims=" %%I in ('where mt.exe 2^>nul') do if not defined MT_EXE set "MT_EXE=%%I"
+if not defined MT_EXE (
+  echo [ERROR] Windows Manifest Tool mt.exe not found; cannot verify embedded Common Controls v6 manifest.
+  goto :failed
+)
+"%MT_EXE%" -nologo -inputresource:"%QIEWER_EXE%";#1 -out:"build\Qiewer.embedded.manifest"
+if errorlevel 1 goto :failed
+findstr /c:"Microsoft.Windows.Common-Controls" "build\Qiewer.embedded.manifest" >nul
+if errorlevel 1 (
+  echo [ERROR] Qiewer.exe is missing Microsoft.Windows.Common-Controls v6 in its embedded manifest.
+  goto :failed
+)
+findstr /c:"6.0.0.0" "build\Qiewer.embedded.manifest" >nul
+if errorlevel 1 (
+  echo [ERROR] Qiewer.exe embedded manifest does not request Common Controls 6.0.0.0.
+  goto :failed
+)
+
+rem Actually start the linked GUI image once.  This catches loader failures such
+rem as STATUS_ORDINAL_NOT_FOUND even when Python is unavailable.
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+if errorlevel 1 goto :failed
+start /wait "" "%QIEWER_EXE%" --qiewer-loader-smoke
+if errorlevel 1 (
+  echo [ERROR] Qiewer.exe loader smoke test failed.
+  goto :failed
+)
+
+rem Exercise the real Windows WIC PNG worker, including Adam7/interlaced, 16-bit,
+rem indexed+tRNS, metadata preservation, CRC rejection, and unsafe-chunk refusal.
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" tools\test_png_worker.py "%QIEWER_EXE%"
+set "PNG_WORKER_ERROR=%ERRORLEVEL%"
+if not "%PNG_WORKER_ERROR%"=="0" goto :failed
+"%PYTHON_EXE%" tools\test_custom_png_worker.py "%QIEWER_EXE%"
+set "CUSTOM_PNG_ERROR=%ERRORLEVEL%"
+if not "%CUSTOM_PNG_ERROR%"=="0" goto :failed
+
+rem A short real-window pass catches failures that loader smoke cannot: image-open,
+rem folder navigation, async cancellation, and WM_CLOSE worker teardown.
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+if errorlevel 1 goto :failed
+"%PYTHON_EXE%" tools\test_gui_stress.py "%QIEWER_EXE%" 1200 2
+set "GUI_STRESS_ERROR=%ERRORLEVEL%"
+if not "%GUI_STRESS_ERROR%"=="0" goto :failed
+"%PYTHON_EXE%" tools\test_zoom_stress.py "%QIEWER_EXE%" 500
+set "ZOOM_STRESS_ERROR=%ERRORLEVEL%"
+if not "%ZOOM_STRESS_ERROR%"=="0" goto :failed
+
+mkdir dist 2>nul
+copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
+copy /y "build\QiewerPdfWorker.exe" "dist\QiewerPdfWorker.exe" >nul
+copy /y "build\libraw.dll" "dist\libraw.dll" >nul
+copy /y "build\pdfium.dll" "dist\pdfium.dll" >nul
+copy /y "build\libzstd.dll" "dist\libzstd.dll" >nul
+copy /y "build\opencv_world4130.dll" "dist\opencv_world4130.dll" >nul
+if not exist "dist\haarcascades" mkdir "dist\haarcascades" >nul 2>&1
+copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "dist\haarcascades\haarcascade_frontalface_alt2.xml" >nul
+copy /y "build\haarcascades\haarcascade_eye.xml" "dist\haarcascades\haarcascade_eye.xml" >nul
+copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
+copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
+copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
+copy /y "build\QiewerModelPreviewHost.exe" "dist\QiewerModelPreviewHost.exe" >nul
+copy /y "tools\register_open_with.bat" "dist\register_open_with.bat" >nul
+copy /y "tools\unregister_open_with.bat" "dist\unregister_open_with.bat" >nul
+
+if not exist "dist\Qiewer.exe" goto :failed
+if not exist "dist\QiewerPdfWorker.exe" goto :failed
+if not exist "dist\libraw.dll" goto :failed
+if not exist "dist\pdfium.dll" goto :failed
+if not exist "dist\libzstd.dll" goto :failed
+if not exist "dist\opencv_world4130.dll" goto :failed
+if not exist "dist\haarcascades\haarcascade_frontalface_alt2.xml" goto :failed
+if not exist "dist\haarcascades\haarcascade_eye.xml" goto :failed
+if not exist "dist\QiewerThumbnail.dll" goto :failed
+if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
+if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
+if not exist "dist\QiewerModelPreviewHost.exe" goto :failed
+
+rem Compile the installer from a private stage, not dist\. dist may contain a
+rem Qiewer.exe currently used for manual testing or DLLs temporarily held by
+rem Explorer/AV. The installer input must always come from this build.
+set "PACKAGE_STAGE=installer\_package_stage"
+if exist "%PACKAGE_STAGE%" rmdir /s /q "%PACKAGE_STAGE%" >nul 2>&1
+if exist "%PACKAGE_STAGE%" (
+  echo [ERROR] Previous package stage is still in use: %PACKAGE_STAGE%
+  goto :failed
+)
+mkdir "%PACKAGE_STAGE%" >nul 2>&1
+if errorlevel 1 goto :failed
+copy /y "%QIEWER_EXE%" "%PACKAGE_STAGE%\Qiewer.exe" >nul || goto :failed
+copy /y "build\QiewerPdfWorker.exe" "%PACKAGE_STAGE%\QiewerPdfWorker.exe" >nul || goto :failed
+copy /y "build\libraw.dll" "%PACKAGE_STAGE%\libraw.dll" >nul || goto :failed
+copy /y "build\pdfium.dll" "%PACKAGE_STAGE%\pdfium.dll" >nul || goto :failed
+copy /y "build\libzstd.dll" "%PACKAGE_STAGE%\libzstd.dll" >nul || goto :failed
+copy /y "build\opencv_world4130.dll" "%PACKAGE_STAGE%\opencv_world4130.dll" >nul || goto :failed
+mkdir "%PACKAGE_STAGE%\haarcascades" >nul 2>&1
+copy /y "build\haarcascades\haarcascade_frontalface_alt2.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_frontalface_alt2.xml" >nul || goto :failed
+copy /y "build\haarcascades\haarcascade_eye.xml" "%PACKAGE_STAGE%\haarcascades\haarcascade_eye.xml" >nul || goto :failed
+copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul || goto :failed
+copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
+copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed
+copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHost.exe" >nul || goto :failed
+
+rem Compile the installer from the private release stage.
+"%ISCC_EXE%" /Q installer\Qiewer.iss
+if errorlevel 1 (
+  echo [ERROR] Inno Setup packaging failed.
+  goto :failed
+)
+
+set "SETUP_EXE="
+for %%I in ("dist\Qiewer_Setup_*.exe") do if not defined SETUP_EXE set "SETUP_EXE=%%~fI"
+if not defined SETUP_EXE (
+  echo [ERROR] Installer was not generated.
+  goto :failed
+)
+
+echo.
+echo Build, core/OCR tests, and installer packaging succeeded:
+echo %~dp0dist\Qiewer.exe
+echo %SETUP_EXE%
+if not defined FASTICC_NO_OPEN start "" "%~dp0dist"
+if not defined FASTICC_NO_PAUSE pause
+exit /b 0
+
+:remove_dir_strict
+set "REMOVE_TARGET=%~1"
+if not exist "%REMOVE_TARGET%" exit /b 0
+set "QIEWER_REMOVE_PATH=%CD%\%REMOVE_TARGET%"
+set "QIEWER_RELEASE_EXE=%CD%\%REMOVE_TARGET%\Qiewer.exe"
+echo [INFO] Removing generated directory: %QIEWER_REMOVE_PATH%
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$ErrorActionPreference='Stop'; $dir=$env:QIEWER_REMOVE_PATH; $target=$env:QIEWER_RELEASE_EXE; " ^
+  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop } } catch {} }; " ^
+  "Start-Sleep -Milliseconds 150; " ^
+  "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
+if errorlevel 1 (
+  echo [ERROR] Failed to remove generated directory: %REMOVE_TARGET%
+  exit /b 1
+)
+if exist "%REMOVE_TARGET%" (
+  echo [ERROR] Generated directory still exists after cleanup: %REMOVE_TARGET%
+  exit /b 1
+)
+exit /b 0
+
+:vs_failed
+echo.
+echo [ERROR] Failed to initialize Visual Studio build environment.
+if not defined FASTICC_NO_PAUSE pause
+exit /b 1
+
+:failed
+echo.
+echo [ERROR] Build failed.
+if not defined FASTICC_NO_PAUSE pause
+exit /b 1
+
+:build_target
+echo [INFO] Building target %~1
+"%CMAKE_EXE%" --build build --target %~1
+set "TARGET_ERROR=%ERRORLEVEL%"
+if not "%TARGET_ERROR%"=="0" exit /b 1
+exit /b 0
+
+:require_artifact
+if exist "%~1" exit /b 0
+echo [ERROR] Required build artifact is missing: %~1
+exit /b 1
