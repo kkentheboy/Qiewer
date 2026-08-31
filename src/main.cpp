@@ -229,9 +229,9 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
     Collapsing,
     Expanding,
 };
-// Wheel zoom must stay interactive even for 40-60 MP camera JPEGs. Exact 1:1
-// remains available through SetActualSize; ordinary wheel zoom never starts a
-// decode and only transforms the already-visible interactive proxy.
+// Wheel zoom stays transform-first even for 40-60 MP camera JPEGs. A bounded
+// first-paint proxy is promoted in the background only when visible pixel demand
+// approaches its native resolution; interaction never waits for the decode.
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
 constexpr UINT kBrowseSettleDelayMs = 340;
@@ -26256,6 +26256,9 @@ private:
                 // our lightweight parser cannot fully decode. Never relabel that
                 // bounded fallback as Full or run a destructive edit against it.
                 if (result->image->displayProxy) {
+                    const std::shared_ptr<DecodedImage> lightweightBrowseBaseline =
+                        (diskBaselineImage_ && diskBaselineImage_->displayProxy)
+                            ? diskBaselineImage_ : currentImage_;
                     const bool improvesCurrent = currentImage_ && currentImage_->displayProxy &&
                         std::max(result->image->width, result->image->height) >
                         std::max(currentImage_->width, currentImage_->height);
@@ -26270,6 +26273,12 @@ private:
                             zoomAnchorImage_.y /= std::max(0.0001f, resolutionRatio);
                         }
                         DisplayLoadedImage(result->image, &result->identity);
+                        // Intermediate detail is transient current-view state. Keep the
+                        // original lightweight browsing proxy as the Fit/navigation baseline
+                        // instead of pinning each 2.5K/4K step in memory.
+                        if (lightweightBrowseBaseline && lightweightBrowseBaseline->displayProxy) {
+                            diskBaselineImage_ = lightweightBrowseBaseline;
+                        }
                         RequestZoomDetailForTarget(zoomTarget_);
                     }
                     UpdateTitle();
@@ -26285,7 +26294,9 @@ private:
                 // when the user leaves it unless an edit snapshot needs it.
                 const bool replacingProxy = currentImage_ && currentImage_->displayProxy;
                 const std::shared_ptr<DecodedImage> browsingBaselineBeforeDetail =
-                    replacingProxy ? currentImage_ : diskBaselineImage_;
+                    (diskBaselineImage_ && diskBaselineImage_->displayProxy)
+                        ? diskBaselineImage_
+                        : (replacingProxy ? currentImage_ : diskBaselineImage_);
                 if (!replacingProxy && currentImage_) return;
                 if (replacingProxy && !rawActualSizeRequest && !fitMode_ && currentImage_->width > 0u &&
                     result->image->width > 0u) {

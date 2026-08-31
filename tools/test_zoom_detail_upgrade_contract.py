@@ -33,6 +33,8 @@ handler = function_body('    void HandleAsyncImageReady(AsyncLoadResult* rawResu
                         '    bool SignalUiTerminalMessage(')
 assert 'deferredDetailUpgradeResult_ = std::move(result);' in handler
 assert 'RequestZoomDetailForTarget(zoomTarget_);' in handler
+assert 'lightweightBrowseBaseline' in handler
+assert '(diskBaselineImage_ && diskBaselineImage_->displayProxy)' in handler
 
 resume = function_body('    void ResumeSpeculativePrefetchAfterViewportInteraction() {',
                        '    void ArmViewportInteractionSettle(')
