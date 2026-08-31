@@ -1,0 +1,105 @@
+name: Restore SDK Auto Optimize Targeted Gate
+
+on:
+  push:
+    branches:
+      - feature/restore-sdk-auto-optimize
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qiewer-restore-sdk-auto-optimize
+  cancel-in-progress: true
+
+jobs:
+  targeted:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 20
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Seed OpenCV 4.13.0
+        shell: powershell
+        run: |
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $config = Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'
+          if (-not (Test-Path $config)) {
+            if (-not (Test-Path (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'))) {
+              throw 'Verified OpenCV 4.13.0 persistent cache is unavailable'
+            }
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+            if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+            robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+            if ($LASTEXITCODE -gt 7) { throw "OpenCV seed failed: $LASTEXITCODE" }
+          }
+          "OpenCV_DIR=$(Join-Path $target 'build\x64\vc16\lib')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Stage exact Restore SDK authority
+        shell: powershell
+        run: |
+          $runtime = Join-Path $PWD '_deps\restore-sdk-runtime'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File tools\stage_restore_sdk_runtime.ps1 -OutputDir $runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "QIEWER_RESTORE_SDK_DLL=$(Join-Path $runtime 'restore_sdk.dll')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "QIEWER_RESTORE_CASCADE_ROOT=$(Join-Path $runtime 'haarcascades')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $manifest = Get-Content -Raw (Join-Path $runtime 'restore_runtime_manifest.txt')
+          if (-not $manifest.Contains('restorecolor_authority_sha=f890af16dae6cee008c23e730e57a4d709ec0b2b')) { throw 'Restore authority manifest mismatch' }
+          if (-not $manifest.Contains('restore_sdk_abi=1.1')) { throw 'Restore ABI manifest mismatch' }
+
+      - name: Formal SDK static contract
+        shell: powershell
+        run: python tools/test_opencv_restore_v13_contract.py
+
+      - name: Build parity harness
+        shell: powershell
+        run: |
+          if (Test-Path out\restore-sdk-parity) { Remove-Item -Recurse -Force out\restore-sdk-parity }
+          cmake -S tools\restore_sdk_parity -B out\restore-sdk-parity -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release "-DOpenCV_DIR=$env:OpenCV_DIR"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build out\restore-sdk-parity --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Exact direct SDK parity and alpha contract
+        shell: powershell
+        run: |
+          $runtime = Split-Path $env:QIEWER_RESTORE_SDK_DLL -Parent
+          $env:PATH = "$runtime;$env:PATH"
+          & out\restore-sdk-parity\QiewerRestoreSdkParity.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Qiewer Auto consumers
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path out\qiewer-auto) { Remove-Item -Recurse -Force out\qiewer-auto }
+          cmake -S . -B out\qiewer-auto -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($target in @('QiewerCoreTests','QiewerEditHistoryTests')) {
+            cmake --build out\qiewer-auto --target $target --verbose
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run Auto consumer regressions
+        shell: powershell
+        run: |
+          $runtime = Split-Path $env:QIEWER_RESTORE_SDK_DLL -Parent
+          $env:PATH = "$runtime;$env:PATH"
+          & out\qiewer-auto\QiewerCoreTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & out\qiewer-auto\QiewerEditHistoryTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
