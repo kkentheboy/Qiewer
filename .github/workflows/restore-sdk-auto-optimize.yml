@@ -32,19 +32,42 @@ jobs:
       - name: Seed OpenCV 4.13.0
         shell: powershell
         run: |
-          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
-          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
-          $config = Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'
-          if (-not (Test-Path $config)) {
-            if (-not (Test-Path (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'))) {
-              throw 'Verified OpenCV 4.13.0 persistent cache is unavailable'
+          $version = '4.13.0'
+          $workRoot = Split-Path $env:RUNNER_TEMP -Parent
+          $runnerRoot = Split-Path $workRoot -Parent
+          $cacheRoot = Join-Path $runnerRoot '_deps\qiewer\opencv_prebuilt'
+          $cache = Join-Path $cacheRoot 'opencv'
+          $cacheConfig = Join-Path $cache 'build\x64\vc16\lib\OpenCVConfig.cmake'
+          $downloadRoot = Join-Path $cacheRoot '_downloads'
+          $archive = Join-Path $downloadRoot "opencv-$version-windows.exe"
+          if (-not (Test-Path $cacheConfig)) {
+            New-Item -ItemType Directory -Force -Path $cacheRoot,$downloadRoot | Out-Null
+            if (-not (Test-Path $archive)) {
+              $part = "$archive.part"
+              Remove-Item -Force $part -ErrorAction SilentlyContinue
+              curl.exe -L --fail --retry 3 --retry-all-errors --connect-timeout 20 --output $part "https://github.com/opencv/opencv/releases/download/$version/opencv-$version-windows.exe"
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path $part) -or (Get-Item $part).Length -lt 100MB) {
+                Remove-Item -Force $part -ErrorAction SilentlyContinue
+                throw 'OpenCV 4.13.0 download failed or archive is unexpectedly small'
+              }
+              Move-Item -Force $part $archive
             }
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-            if (Test-Path $target) { Remove-Item -Recurse -Force $target }
-            robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
-            if ($LASTEXITCODE -gt 7) { throw "OpenCV seed failed: $LASTEXITCODE" }
+            $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+            if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+            if (-not (Test-Path $sevenZip)) { throw '7-Zip is not available on this runner' }
+            if (Test-Path $cache) { Remove-Item -Recurse -Force $cache }
+            & $sevenZip x $archive "-o$cacheRoot" -y | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "OpenCV extraction failed with exit code $LASTEXITCODE" }
           }
-          "OpenCV_DIR=$(Join-Path $target 'build\x64\vc16\lib')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          if (-not (Test-Path $cacheConfig)) { throw "OpenCVConfig.cmake missing after preparation: $cacheConfig" }
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+          robocopy $cache $target /MIR /NFL /NDL /NJH /NJS /NP
+          if ($LASTEXITCODE -gt 7) { throw "OpenCV seed failed: $LASTEXITCODE" }
+          $config = Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'
+          if (-not (Test-Path $config)) { throw "Seeded OpenCVConfig.cmake missing: $config" }
+          "OpenCV_DIR=$(Split-Path -Parent $config)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Stage exact Restore SDK authority
         shell: powershell
