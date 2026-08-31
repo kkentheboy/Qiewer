@@ -39,12 +39,17 @@ jobs:
             'case\s+WM_CLOSE',
             'PostMessageW\(hwnd_,\s*WM_CLOSE',
             'DestroyWindow\(hwnd_\)',
-            'compareTransferCommitClosing_'
+            'compareTransferCommitClosing_',
+            'WM_APP\s*\+\s*28',
+            '0x801[cC]',
+            'initialImage',
+            'initial_image',
+            'startup.*image'
           )
           $lines = Get-Content -Path src/main.cpp
           $matches = @(Select-String -Path src/main.cpp -Pattern $patterns)
           if ($matches.Count -eq 0) {
-            Write-Host '[SOURCE_DIAG] no main-window visibility/close matches'
+            Write-Host '[SOURCE_DIAG] no main-window visibility/readiness matches'
             exit 0
           }
           $seen = @{}
