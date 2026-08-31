@@ -108,7 +108,7 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_core_archives.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1 -SkipPdfium
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path out\qiewer-auto) { Remove-Item -Recurse -Force out\qiewer-auto }
           cmake -S . -B out\qiewer-auto -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
