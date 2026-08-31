@@ -239,6 +239,12 @@ jobs:
         shell: powershell
         run: python tools/test_architecture_documentation_contract.py
 
+      - name: Final architecture acceptance contract
+        id: final_architecture
+        continue-on-error: true
+        shell: powershell
+        run: python tools/test_final_architecture_acceptance_contract.py
+
       - name: CTest
         id: ctest
         continue-on-error: true
@@ -246,7 +252,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure -C Release
 
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure'
         shell: powershell
         run: exit 1
 
