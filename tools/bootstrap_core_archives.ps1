@@ -5,6 +5,23 @@ $ProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $DepsRoot = Join-Path $ProjectRoot "_deps"
 New-Item -ItemType Directory -Force -Path $DepsRoot | Out-Null
 
+function Get-Sha256Lower([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
+}
+
 function Get-BoundedPinnedArchive(
     [string]$Url,
     [string]$Destination,
@@ -12,7 +29,7 @@ function Get-BoundedPinnedArchive(
     [int]$MaxSeconds = 180) {
     if (Test-Path -LiteralPath $Destination) {
         if (-not $Sha256) { return }
-        $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Lower $Destination
         if ($actual -eq $Sha256.ToLowerInvariant()) { return }
         Write-Warning "Discarding invalid cached archive: $Destination"
         Remove-Item -LiteralPath $Destination -Force
@@ -33,7 +50,7 @@ function Get-BoundedPinnedArchive(
         $exitCode = $LASTEXITCODE
         if ($exitCode -eq 0 -and (Test-Path -LiteralPath $partial)) {
             if ($Sha256) {
-                $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+                $actual = Get-Sha256Lower $partial
                 if ($actual -ne $Sha256.ToLowerInvariant()) {
                     Write-Warning "SHA256 mismatch for $partial (actual $actual)"
                     Remove-Item -LiteralPath $partial -Force
