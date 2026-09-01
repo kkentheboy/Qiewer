@@ -659,28 +659,17 @@ private:
 
     void ReleaseCommittedSurfaceOnly() noexcept {
         // The worker reuses one D3D11 device/context across scene generations.
-        // Clear the immediate-context bindings before dropping the last scene
-        // references, otherwise the runtime/driver may retain the previous
-        // generation after ReleaseScene and the worker's resource footprint can
-        // step upward during long navigation soaks.
-        if (sharedTexture_) {
-            Microsoft::WRL::ComPtr<ID3D11Device> device;
-            sharedTexture_->GetDevice(&device);
-            if (device) {
-                Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
-                device->GetImmediateContext(&context);
-                if (context) {
-                    context->ClearState();
-                    context->Flush();
-                }
-            }
-        }
+        // Synchronously retire context bindings and complete pending GPU work
+        // before dropping shared-surface and scene references, ensuring the
+        // driver and DXGI runtime reclaim allocations without memory growth.
+        session_.RetireGpuPipeline();
         sharedHandle_.Reset();
         sharedMutex_.Reset();
         sharedTexture_.Reset();
         sharedDescriptor_ = {};
         lease_ = {};
         hasEnvironment_ = false;
+        session_.RetireGpuPipeline();
     }
 
     void ReleaseScene() noexcept {

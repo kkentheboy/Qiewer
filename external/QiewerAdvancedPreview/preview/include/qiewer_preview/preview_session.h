@@ -155,6 +155,7 @@ public:
 
     void LeaveAdvanced(bool clearContent = true);
     void ClearForNavigation();
+    void RetireGpuPipeline() noexcept { renderer_.RetireGpuPipeline(); }
     bool ChangeShape(PreviewShape shape, std::wstring& error);
     void ApplyPbrPreviewState(const pbr::PreviewState& state) { pbrPreviewState_ = state; renderer_.ApplyPbrPreviewState(state); }
     const pbr::PreviewState& PbrPreviewState() const noexcept { return pbrPreviewState_; }
