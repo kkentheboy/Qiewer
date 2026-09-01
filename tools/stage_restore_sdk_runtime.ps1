@@ -31,11 +31,12 @@ if (-not $sourceRepo) {
     throw "Verified restorecolor source containing authority $AuthoritySha was not found. Set QIEWER_RESTORECOLOR_SOURCE to a local checkout containing that commit."
 }
 
-if (-not $env:OpenCV_DIR) {
-    $env:OpenCV_DIR = Join-Path $Root "_deps\opencv-4.13.0\opencv\build\x64\vc16\lib"
-}
+# Restore staging is part of Qiewer's pinned dependency chain. Never let an
+# inherited machine/user OpenCV_DIR redirect this exact-authority build away
+# from the OpenCV 4.13.0 package that Qiewer just bootstrapped and verified.
+$env:OpenCV_DIR = Join-Path $Root "_deps\opencv-4.13.0\opencv\build\x64\vc16\lib"
 if (-not (Test-Path (Join-Path $env:OpenCV_DIR "OpenCVConfig.cmake"))) {
-    throw "OpenCV_DIR must point to Qiewer's prepared OpenCV 4.13.0 package"
+    throw "Qiewer's prepared OpenCV 4.13.0 package is unavailable"
 }
 
 $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $Root "out\tmp" }
