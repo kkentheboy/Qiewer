@@ -15,12 +15,17 @@ def section(begin: str, end: str) -> str:
 assert 'EvaluateCurrentViewportUpgrade' not in MAIN
 assert 'kViewportUpgradeTimerId' not in MAIN
 
-# Wheel gesture must cancel detail, suspend speculative decode and demote Full.
+# Wheel gesture stays transform-first, suspends speculative prefetch, and may keep
+# one useful demand-driven detail decode alive. Full/proxy demotion remains an
+# explicit navigation/Fit boundary rather than happening on every wheel notch.
 zoom = section('void StartSmoothZoom(', 'void FinishSmoothZoomImmediately(')
-for token in ('CancelPendingFullUpgrade();', 'PauseSpeculativePrefetchForViewportInteraction();',
-              'DemoteCurrentDetailToInteractiveProxyForGesture();'):
+for token in ('PauseSpeculativePrefetchForViewportInteraction();',
+              'RequestZoomDetailForTarget(zoomTarget_);'):
     assert token in zoom, token
-assert 'ArmCurrentFullUpgrade' not in zoom
+for token in ('CancelPendingFullUpgrade();',
+              'DemoteCurrentDetailToInteractiveProxyForGesture();',
+              'ArmCurrentFullUpgrade'):
+    assert token not in zoom, token
 
 # Full source images must not evict the bounded normal browsing GPU proxy.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
@@ -107,4 +112,4 @@ capture = section('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')
 assert 'lostViewportPan' in capture
 assert 'ArmViewportInteractionSettle(80u);' in capture
 
-print('PASS: viewport interaction has no hidden heavy decode/upload path')
+print('PASS: viewport interaction keeps demand detail bounded and defers heavy upload')
