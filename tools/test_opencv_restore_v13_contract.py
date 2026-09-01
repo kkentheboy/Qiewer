@@ -9,7 +9,7 @@ settings=read('src/settings_persistence.cpp'); sh=read('src/settings.h'); main=r
 boot=read('tools/bootstrap_deps.ps1'); rel=read('build_release.bat'); vs=read('tools/vscode_build.bat'); iss=read('installer/Qiewer.iss')
 prov=read('tools/RESTORE_V13_PROVENANCE.txt')
 
-assert 'set(QIEWER_VERSION "4.5.167")' in cm
+assert 'set(QIEWER_VERSION "4.5.168")' in cm
 assert 'QIEWER_OPENCV_VERSION "4.13.0"' in cm
 for token in ['src/auto_optimize_restore_adapter.cpp','src/restore_engine.cpp','src/restore_skin_v13.cpp','opencv_world4130.dll','haarcascade_frontalface_alt2.xml','haarcascade_eye.xml']:
     assert token in cm, token
