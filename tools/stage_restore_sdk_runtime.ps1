@@ -8,6 +8,23 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $OutputDir) { $OutputDir = Join-Path $Root "_deps\restore-sdk-runtime" }
 $OutputDir = [System.IO.Path]::GetFullPath($OutputDir)
 
+function Get-Sha256Lower([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
+}
+
 $candidates = @()
 if ($RestoreSource) { $candidates += $RestoreSource }
 if ($env:QIEWER_RESTORECOLOR_SOURCE) { $candidates += $env:QIEWER_RESTORECOLOR_SOURCE }
@@ -84,7 +101,7 @@ foreach ($runtimeDll in $worldDlls) {
     Copy-Item -Force $runtimeDll.FullName (Join-Path $OutputDir $runtimeDll.Name)
 }
 
-$dllHash = (Get-FileHash -Algorithm SHA256 (Join-Path $OutputDir "restore_sdk.dll")).Hash.ToLowerInvariant()
+$dllHash = Get-Sha256Lower (Join-Path $OutputDir "restore_sdk.dll")
 $manifest = @(
     "restorecolor_authority_sha=$AuthoritySha",
     "restore_sdk_abi=1.1",
