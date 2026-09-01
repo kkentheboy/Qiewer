@@ -8,6 +8,23 @@ $ProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $DepsRoot = [IO.Path]::GetFullPath((Join-Path $ProjectRoot "_deps"))
 $WorkRoot = Join-Path $DepsRoot (".bootstrap-" + [Guid]::NewGuid().ToString("N"))
 
+function Get-Sha256Lower([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        }
+        finally {
+            $sha.Dispose()
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+}
+
 function Assert-ProjectDependencyPath([string]$Path) {
     $resolved = [IO.Path]::GetFullPath($Path)
     $prefix = $DepsRoot.TrimEnd('\') + '\'
@@ -33,7 +50,7 @@ function Get-PinnedArchive(
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination
     }
     if ($Sha256) {
-        $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Lower $Destination
         if ($actual -ne $Sha256.ToLowerInvariant()) {
             throw "SHA256 mismatch for $Destination (actual $actual)"
         }
@@ -45,7 +62,7 @@ function Get-PinnedLargeArchive(
     [string]$Destination,
     [string]$Sha256) {
     if (Test-Path -LiteralPath $Destination) {
-        $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+        $actual = Get-Sha256Lower $Destination
         if ($actual -eq $Sha256.ToLowerInvariant()) { return }
         Write-Warning "Discarding invalid cached archive: $Destination"
         Remove-Item -LiteralPath $Destination -Force
@@ -75,7 +92,7 @@ function Get-PinnedLargeArchive(
             if ($process.ExitCode -ne 0) {
                 throw "curl.exe failed with exit code $($process.ExitCode)"
             }
-            $actual = (Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actual = Get-Sha256Lower $partial
             if ($actual -ne $Sha256.ToLowerInvariant()) {
                 throw "SHA256 mismatch for $partial (actual $actual)"
             }
