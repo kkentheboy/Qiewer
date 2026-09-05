@@ -1,0 +1,36 @@
+name: Qiewer Task Phase 14 Instrument V2
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-instrument-v2.yml
+
+permissions:
+  contents: read
+
+jobs:
+  phase14-instrument-v2:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact instrumentation head preserving Release fixture
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+
+      - name: Guard exact checkout and preserved Release executable
+        shell: powershell
+        run: |
+          $actual=(git rev-parse HEAD).Trim()
+          if($actual -ne $env:GITHUB_SHA){throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual"}
+          if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved Release Qiewer.exe'}
+          Write-Host 'PHASE14_INSTRUMENT_V2_AUTHORITY=PASS'
+
+      - name: Run isolated Session1 runtime instrumentation V2
+        shell: powershell
+        run: |
+          & .\tools\internal\phase14_runtime_instrument_v2.ps1
+          if($LASTEXITCODE){exit $LASTEXITCODE}
