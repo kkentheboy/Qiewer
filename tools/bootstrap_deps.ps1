@@ -9,20 +9,20 @@ $DepsRoot = [IO.Path]::GetFullPath((Join-Path $ProjectRoot "_deps"))
 $WorkRoot = Join-Path $DepsRoot (".bootstrap-" + [Guid]::NewGuid().ToString("N"))
 
 function Get-Sha256Lower([string]$Path) {
-    $stream = [System.IO.File]::OpenRead($Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [System.IO.File]::OpenRead($Path)
         try {
             $bytes = $sha.ComputeHash($stream)
         }
         finally {
-            $sha.Dispose()
+            $stream.Dispose()
         }
     }
     finally {
-        $stream.Dispose()
+        $sha.Dispose()
     }
-    return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+    return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
 }
 
 function Assert-ProjectDependencyPath([string]$Path) {
@@ -296,5 +296,7 @@ try {
     Write-Host "[OK] Qiewer pinned dependencies are ready."
 }
 finally {
-    Remove-DependencyPath $WorkRoot
+    if (Test-Path -LiteralPath $WorkRoot) {
+        Remove-Item -LiteralPath $WorkRoot -Recurse -Force
+    }
 }

@@ -1,4 +1,5 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 cmake = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
@@ -9,7 +10,7 @@ thumb_h = (ROOT / 'src/thumbnail_registration.h').read_text(encoding='utf-8-sig'
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8-sig')
 provider = (ROOT / 'tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp').read_text(encoding='utf-8-sig')
 provider_versions = (ROOT / 'src/thumbnail_provider_versions.h').read_text(encoding='utf-8-sig')
-installer = (ROOT / 'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+installer = read_effective_installer(ROOT)
 integrated = (ROOT / 'installer/qiewer-cmyk-thumbnail.ps1').read_text(encoding='utf-8-sig')
 
 import re

@@ -1,9 +1,10 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 REG = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8")
 MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
-ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8")
+ISS = read_effective_installer(ROOT)
 
 required = (
     "CLSID_LocalThumbnailCache",

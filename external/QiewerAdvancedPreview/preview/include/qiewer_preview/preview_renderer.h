@@ -215,6 +215,7 @@ public:
 
     void ClearEnvironment();
     void ClearContent();
+    void RetireGpuPipeline() noexcept;
     void Render();
 
     void ResetView();

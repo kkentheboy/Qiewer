@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
+
 root=Path(__file__).resolve().parents[1]
 main=(root/'src/main.cpp').read_text(encoding='utf-8')
-installer=(root/'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+installer=read_effective_installer(root)
 cmake=(root/'CMakeLists.txt').read_text(encoding='utf-8')
 version=(root/'version.iss').read_text(encoding='utf-8-sig')
 setup=installer[installer.index('function InitializeSetup(): Boolean;'):installer.index('procedure InitializeWizard;')]

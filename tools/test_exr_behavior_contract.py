@@ -3,12 +3,13 @@
 
 from pathlib import Path
 import sys
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 RASTER = (ROOT / 'tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp').read_text(encoding='utf-8')
 VERSIONS = (ROOT / 'src/thumbnail_provider_versions.h').read_text(encoding='utf-8')
 CMAKELIST = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
-ISS = (ROOT / 'installer/Qiewer.iss').read_text(encoding='utf-8-sig')
+ISS = read_effective_installer(ROOT)
 PS1 = (ROOT / 'installer/qiewer-cmyk-thumbnail.ps1').read_text(encoding='utf-8-sig')
 MAIN = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
 

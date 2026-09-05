@@ -1,8 +1,9 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")
+ISS = read_effective_installer(ROOT)
 ASSOCIATIONS = (ROOT / "installer" / "qiewer-associations.ps1").read_text(
     encoding="utf-8-sig"
 )
