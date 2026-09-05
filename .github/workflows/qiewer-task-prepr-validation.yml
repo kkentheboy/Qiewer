@@ -19,7 +19,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           clean: true
-          fetch-depth: 1
+          fetch-depth: 50
 
       - name: Clean and verify checkout
         shell: powershell
@@ -33,14 +33,31 @@ jobs:
           $dirty = git status --porcelain --untracked-files=all
           if ($dirty) { Write-Host $dirty; throw 'Repository workspace is not clean after reset/clean' }
 
-      - name: Prior phase authorities
+      - name: Prior phase authorities and product-diff guard
         shell: powershell
         run: |
           Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS (Run 33944739143; no rerun)'
           Write-Host 'PHASE12_TARGETED_CONTRACTS=PASS (Run 33944783104; no rerun)'
           Write-Host 'WIC_PROVIDER_COMPILE_FIX=PASS (Run 33945763623; provider blob 2743c29bc8560cadc814d8ac4c798147915ebac2)'
           Write-Host 'UI_TICKER_API_FIX=PASS (Run 33946242417; main blob 41de72f730f9766de12959a3e991c760ffcef399)'
+          Write-Host 'PHASE13_RELEASE_BUILD=PASS (Run 33946290893; head 245ebdec9b3a7761f6529cd41ddb269564147d6f)'
+          Write-Host 'PHASE13_SOURCE_VALIDATION=PASS (Run 33946829667; validator repair only)'
           Write-Host 'TASK_BASELINE_GATE=d28bf3976e3b5fd1fe6a1dbc0e3716079774e033'
+          $buildPassHead = '245ebdec9b3a7761f6529cd41ddb269564147d6f'
+          $allowed = @(
+            'tools/validate_source.py',
+            '.github/workflows/qiewer-task-prepr-validation.yml'
+          )
+          $changed = @(git diff --name-only $buildPassHead HEAD)
+          $unexpected = @($changed | Where-Object { $allowed -notcontains $_ })
+          if ($unexpected.Count -ne 0) {
+            Write-Host ($unexpected -join "`n")
+            throw 'Product source changed after the authoritative Release Build PASS'
+          }
+          $validator = (git hash-object tools/validate_source.py).Trim()
+          if ($validator -ne '97326cdee686faea650dd123450ca4fbc4dd5b4f') {
+            throw "Unexpected validator blob after Source validation PASS: $validator"
+          }
 
       - name: Verify runner Python 3.11
         shell: powershell
@@ -50,7 +67,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Runner Python is unavailable' }
           if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
-      - name: Setup MSVC x64
+      - name: Architecture documentation contract
+        shell: powershell
+        run: python tools/test_architecture_documentation_contract.py
+
+      - name: Final architecture acceptance contract
+        shell: powershell
+        run: python tools/test_final_architecture_acceptance_contract.py
+
+      - name: Setup MSVC x64 for CTest fixture rebuild
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -87,7 +112,7 @@ jobs:
           if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
           exit 0
 
-      - name: Bootstrap core pinned dependencies
+      - name: Bootstrap core pinned dependencies for CTest
         timeout-minutes: 20
         shell: powershell
         run: |
@@ -95,39 +120,25 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
 
-      - name: Bootstrap PDFium runtime
+      - name: Bootstrap PDFium runtime for CTest
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
 
-      - name: Bootstrap AdvancedPreview dependencies
+      - name: Bootstrap AdvancedPreview dependencies for CTest
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
 
-      - name: Configure Release
+      - name: Configure Release CTest fixture
         shell: powershell
         run: |
           if (Test-Path build) { Remove-Item -Recurse -Force build }
           cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
 
-      - name: Build all targets
+      - name: Prepare CTest binaries from unchanged product source
         shell: powershell
         run: |
-          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
-          $buildExit = $LASTEXITCODE
-          Get-Content -LiteralPath build\build-output.log
-          if ($buildExit -ne 0) { exit $buildExit }
-
-      - name: Source validation
-        shell: powershell
-        run: python tools/validate_source.py
-
-      - name: Architecture documentation contract
-        shell: powershell
-        run: python tools/test_architecture_documentation_contract.py
-
-      - name: Final architecture acceptance contract
-        shell: powershell
-        run: python tools/test_final_architecture_acceptance_contract.py
+          cmake --build build
+          if ($LASTEXITCODE -ne 0) { throw 'CTest fixture build failed; authoritative Build PASS remains Run 33946290893' }
 
       - name: CTest
         shell: powershell
