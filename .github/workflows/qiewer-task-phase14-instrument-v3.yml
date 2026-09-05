@@ -1,0 +1,46 @@
+name: Qiewer Task Phase 14 Instrument V3
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-instrument-v3.yml
+
+permissions:
+  contents: read
+
+jobs:
+  phase14-instrument-v3:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact instrumentation head preserving Release fixture
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+      - name: Generate V3 from V2 and run isolated Session1 instrumentation
+        shell: powershell
+        run: |
+          $src = 'tools\internal\phase14_runtime_instrument_v2.ps1'
+          if(-not(Test-Path $src)){throw 'V2 instrumentation script missing'}
+          $dst = Join-Path $env:RUNNER_TEMP 'phase14_runtime_instrument_v3.ps1'
+          $text = Get-Content $src -Raw
+          $needle = "s=insert_after(s,'void DisplayLoadedImage(',"
+          if(-not $text.Contains($needle)){throw 'V2 insertion anchor missing'}
+          $extra = @'
+s=insert_after(s,'void DrawNavigationMetadataBand(',
+    'const float center = movingCenter + (boxCenter - movingCenter) * expansion;',
+    '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-state now=" + std::to_wstring(now) + L" elapsed=" + std::to_wstring(motionElapsed) + L" phase=" + std::to_wstring(phase) + L" expansion=" + std::to_wstring(expansion) + L" bandWidth=" + std::to_wstring(bandWidth) + L" center=" + std::to_wstring(center));')
+s=insert_after(s,'void Paint()',
+    'const D2D1_RECT_F paintRect = D2D1::RectF(',
+    '')
+'@
+          # Add draw-state only; avoid touching Paint because its RectF initializer spans lines.
+          $extra = ($extra -split "s=insert_after\(s,'void Paint\(\)'",2)[0]
+          $text = $text.Replace($needle, $extra + $needle)
+          $text = $text.Replace('$count -ne 4','$count -ne 5').Replace('expected 4 NAVDBG markers','expected 5 NAVDBG markers')
+          Set-Content $dst $text -Encoding UTF8
+          & $dst
+          if($LASTEXITCODE){exit $LASTEXITCODE}
