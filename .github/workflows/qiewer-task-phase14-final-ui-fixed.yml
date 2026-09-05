@@ -1,4 +1,3 @@
-# Phase 14 diagnostic: prove or reject screen-capture orange color mismatch without changing the acceptance gate.
 name: Qiewer Task Phase 14 Final UI Fixed
 
 on:
@@ -22,11 +21,29 @@ jobs:
           clean: false
           fetch-depth: 50
 
-      - name: Restore and rebuild exact product binary
+      - name: Build direct-brush A/B binary only
         shell: powershell
         run: |
           git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Fixed product source drifted'}
+          @'
+          from pathlib import Path
+          p=Path('src/main.cpp')
+          s=p.read_text(encoding='utf-8')
+          old='''        ID2D1SolidColorBrush* orange = GetCachedSolidColorBrush(
+            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));
+        if (!orange) return;'''
+          new='''        ID2D1SolidColorBrush* orange = nullptr;
+        renderTarget_->CreateSolidColorBrush(
+            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f), &orange);
+        if (!orange) return;'''
+          if s.count(old)!=1:
+              raise SystemExit(f'expected one navigation cached orange brush block, got {s.count(old)}')
+          p.write_text(s.replace(old,new),encoding='utf-8')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- src/main.cpp
+          if($LASTEXITCODE){exit $LASTEXITCODE}
           $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
           if(-not $vs){throw 'VS2022 BuildTools not found'}
@@ -34,7 +51,7 @@ jobs:
           $repo=(Get-Location).Path
           cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          Write-Host 'PHASE14_EXACT_PRODUCT_REBUILD=PASS'
+          Write-Host 'PHASE14_AB_DIRECT_BRUSH_BUILD=PASS'
 
       - name: Resolve interactive Explorer session
         shell: powershell
@@ -45,7 +62,7 @@ jobs:
           Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
           "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Execute broad warm-color diagnostic on unchanged UI motion semantics
+      - name: Execute original strict UI acceptance with proven readiness synchronization
         shell: powershell
         run: |
           @'
@@ -70,12 +87,6 @@ jobs:
                   raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
           if not out or not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out):
               raise SystemExit('UI-only acceptance body incomplete')
-          old='static bool Orange(int r,int g,int b){return r>=220&&g>=58&&g<=135&&b<=70&&(r-g)>=95&&(g-b)>=25;}'
-          new='static bool Orange(int r,int g,int b){return r>=150&&r>=g+35&&g>=b+10&&b<=150;}'
-          joined='\n'.join(out)+'\n'
-          if joined.count(old)!=1:
-              raise SystemExit(f'expected one strict orange matcher, got {joined.count(old)}')
-          out='\n'.join(out).replace(old,new).splitlines()
           matches=[]
           for j,line in enumerate(out[:-1]):
               if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)':
@@ -96,16 +107,15 @@ jobs:
               out[j+1],
           ]
           out[j:j+2]=replacement
-          Path('phase14_warm_diag.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
+          Path('phase14_direct_brush_ui.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          & .\phase14_warm_diag.ps1
+          & .\phase14_direct_brush_ui.ps1
           $code=$LASTEXITCODE
-          Remove-Item .\phase14_warm_diag.ps1 -Force -ErrorAction SilentlyContinue
+          Remove-Item .\phase14_direct_brush_ui.ps1 -Force -ErrorAction SilentlyContinue
           if($code){exit $code}
 
-      - name: Diagnostic summary only
+      - name: A/B summary
         shell: powershell
         run: |
-          Write-Host 'PHASE14_BROAD_WARM_DIAGNOSTIC=VISIBLE_MOVING_WARM_PIXELS'
-          Write-Host 'This is diagnostic evidence only; the original strict acceptance gate remains unchanged.'
+          Write-Host 'PHASE14_AB_DIRECT_BRUSH_UI=PASS original strict orange/motion thresholds unchanged'
