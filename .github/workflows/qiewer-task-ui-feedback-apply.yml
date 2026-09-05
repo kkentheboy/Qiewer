@@ -52,4 +52,4 @@ jobs:
           git push origin "HEAD:$branch"
           if ($LASTEXITCODE -ne 0) { throw 'UI feedback integration push failed' }
 
-# Retry after making only the transformation parser qualifier/format safe.
+# Retry after declaration-agnostic timestamp transform and contract scope correction.
