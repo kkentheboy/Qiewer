@@ -19,7 +19,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print targeted D2D contexts
+      - name: Print targeted D2D invalidation contexts
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -27,13 +27,19 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          terms=['GetCachedSolidColorBrush(', 'void InvalidateCurrentImageInfoArea()', 'void InvalidateUiFeedbackVisuals()', 'BeginPaint(hwnd_', 'PushAxisAlignedClip(']
+          terms=[
+              'InvalidateCurrentImageInfoArea();',
+              'InvalidateUiFeedbackVisuals();',
+              'void DrawNavigationMetadataBand(',
+              'BeginPaint(hwnd_',
+              'PopAxisAlignedClip()'
+          ]
           seen=[]
           for term in terms:
               hits=[i for i,l in enumerate(lines) if term in l]
               print(f'===== {term} HITS={len(hits)} =====')
               for i in hits:
-                  a=max(0,i-18); b=min(len(lines),i+34)
+                  a=max(0,i-24); b=min(len(lines),i+72)
                   key=(a,b)
                   if key in seen: continue
                   seen.append(key)
