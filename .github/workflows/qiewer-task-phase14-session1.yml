@@ -114,6 +114,7 @@ jobs:
 
           $source = Join-Path $root 'anonymous_probe.cpp'
           @'
+          #define NOMINMAX
           #include <windows.h>
           #include <objidl.h>
           #include <shlwapi.h>
@@ -163,7 +164,7 @@ jobs:
               if (SUCCEEDED(hr)) hr=initializer->Initialize(stream,STGM_READ|STGM_SHARE_DENY_NONE);
               if (SUCCEEDED(hr)) hr=provider->GetThumbnail(192u,&bitmap,&alpha);
               BITMAP bm{};
-              if (SUCCEEDED(hr) && bitmap && GetObjectW(bitmap,sizeof(bm),&bm)==sizeof(bm)) {
+              if (SUCCEEDED(hr) && bitmap && GetObjectW(bitmap,sizeof(bm),&bm)==static_cast<int>(sizeof(bm))) {
                   r.width=bm.bmWidth; r.height=std::abs(bm.bmHeight); r.minX=r.width; r.minY=r.height;
                   HDC dc=CreateCompatibleDC(nullptr); HGDIOBJ old=dc?SelectObject(dc,bitmap):nullptr;
                   if (dc && old) {
@@ -184,19 +185,23 @@ jobs:
 
           int wmain(int argc,wchar_t** argv) {
               if(argc!=6) return 64;
+              const HRESULT apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+              if(FAILED(apartment) && apartment!=RPC_E_CHANGED_MODE) return 65;
+              const bool uninitialize=apartment==S_OK || apartment==S_FALSE;
               const std::filesystem::path dll=argv[1];
               const wchar_t* names[4]={argv[2],argv[3],argv[4],argv[5]};
               const wchar_t* kinds[4]={L"PSD-wide",L"PSB-tall",L"CMYK-PSD",L"AI-wide"};
               for(int i=0;i<4;++i) {
                   Result r=RunOne(dll,names[i]);
                   std::wcout<<L"PHASE14_ANON "<<kinds[i]<<L" ok="<<r.ok<<L" size="<<r.width<<L"x"<<r.height<<L" badge="<<r.badge<<L" bounds="<<r.minX<<L","<<r.minY<<L"-"<<r.maxX<<L","<<r.maxY<<L"\n";
-                  if(!r.ok) return 10+i;
+                  if(!r.ok) { if(uninitialize) CoUninitialize(); return 10+i; }
                   if(i==2) {
                       const int red=GetRValue(r.center), green=GetGValue(r.center), blue=GetBValue(r.center);
                       std::wcout<<L"PHASE14_CMYK_CENTER rgb="<<red<<L","<<green<<L","<<blue<<L"\n";
-                      if(red<180 || red<=green+80 || red<=blue+80) return 20;
+                      if(red<180 || red<=green+80 || red<=blue+80) { if(uninitialize) CoUninitialize(); return 20; }
                   }
               }
+              if(uninitialize) CoUninitialize();
               std::wcout<<L"PHASE14_ANONYMOUS_STREAM_MATRIX=PASS\n";
               return 0;
           }
@@ -205,7 +210,7 @@ jobs:
           $vsdev = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
           if (-not (Test-Path -LiteralPath $vsdev)) { throw 'MSVC VsDevCmd is unavailable for the one-off anonymous stream harness' }
           $probe = Join-Path $root 'anonymous_probe.exe'
-          $compile = '"' + $vsdev + '" -arch=x64 >nul && cl /nologo /std:c++17 /EHsc /W4 /WX "' + $source + '" /Fe:"' + $probe + '" ole32.lib shlwapi.lib gdi32.lib'
+          $compile = '"' + $vsdev + '" -arch=x64 >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /DNOMINMAX "' + $source + '" /Fe:"' + $probe + '" ole32.lib shlwapi.lib gdi32.lib'
           & cmd.exe /d /s /c $compile
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $probe)) { throw 'Anonymous stream harness compile failed' }
           $dll = (Resolve-Path 'build\QiewerThumbnail.dll').Path
