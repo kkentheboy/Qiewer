@@ -6,6 +6,7 @@ on:
       - fix/explorer-thumbnail-ui-feedback-09105
     paths:
       - .github/workflows/qiewer-task-phase14-region-correlation.yml
+      - tools/internal/phase14_region_instrument.py
 
 permissions:
   contents: read
