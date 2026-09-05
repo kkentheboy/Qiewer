@@ -1,0 +1,55 @@
+name: Qiewer Task Provider Apply
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-provider-apply.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply-provider-patch:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact task head
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Apply verified provider patch and self-clean
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
+          $patch = 'tools/internal/provider_authority.patch'
+          $workflow = '.github/workflows/qiewer-task-provider-apply.yml'
+          $expectedBase = '14510d48fb5bf8015d4a90579ffe4bea8033e3b8'
+          $expectedTarget = '0bd2d49983cb21da127e212fbddc9e7f43228fc3'
+          $actualBase = (git hash-object thumbnail/QiewerThumbnail.cpp).Trim()
+          if ($actualBase -ne $expectedBase) {
+            throw "Provider base drift: expected $expectedBase, got $actualBase"
+          }
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Provider patch preflight failed' }
+          git apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Provider patch apply failed' }
+          $actualTarget = (git hash-object thumbnail/QiewerThumbnail.cpp).Trim()
+          if ($actualTarget -ne $expectedTarget) {
+            throw "Provider target mismatch: expected $expectedTarget, got $actualTarget"
+          }
+          python tools/test_explorer_thumbnail_color_badge_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'Explorer thumbnail color/badge targeted contract failed' }
+          Remove-Item -LiteralPath $patch -Force
+          Remove-Item -LiteralPath $workflow -Force
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- thumbnail/QiewerThumbnail.cpp tools/internal/provider_authority.patch .github/workflows/qiewer-task-provider-apply.yml
+          git commit -m 'fix: color-manage Explorer PSD and AI thumbnails'
+          if ($LASTEXITCODE -ne 0) { throw 'Provider integration commit failed' }
+          git push origin "HEAD:$branch"
+          if ($LASTEXITCODE -ne 0) { throw 'Provider integration push failed' }
