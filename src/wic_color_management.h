@@ -1,6 +1,6 @@
 #pragma once
 
-#include "icc_color.h"
+#include "icc_color_core.h"
 
 #include <windows.h>
 #include <wincodec.h>
@@ -10,7 +10,6 @@
 #include <vector>
 
 namespace fasticc {
-
 namespace wic_color_detail {
 
 template <typename T>
@@ -119,7 +118,7 @@ inline HRESULT CreateIccColorManagedPbgraSource(
     IWICBitmapSource** output) noexcept {
     if (!factory || !source || !output) return E_INVALIDARG;
     *output = nullptr;
-    if (!ValidateIccProfileBytes(iccProfile) || iccProfile.size() > UINT_MAX) {
+    if (!icc_core::ValidateProfileBytes(iccProfile) || iccProfile.size() > UINT_MAX) {
         return WINCODEC_ERR_BADIMAGE;
     }
 
