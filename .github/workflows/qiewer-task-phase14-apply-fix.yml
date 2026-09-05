@@ -20,30 +20,46 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Apply sized-layer invalidation and build Qiewer
+      - name: Apply navigation paint-clip presentation fix and build Qiewer
         shell: powershell
         run: |
           $actual=(git rev-parse HEAD).Trim()
           if($actual -ne $env:GITHUB_SHA){throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual"}
           $blob=(git hash-object src/main.cpp).Trim()
-          if($blob -ne '41de72f730f9766de12959a3e991c760ffcef399'){throw "Unexpected src/main.cpp blob $blob"}
+          if($blob -ne '57e38737bdefd9de445f7e07dfdf4ddbc2fa502b'){throw "Unexpected src/main.cpp blob $blob"}
           @'
           from pathlib import Path
           p=Path('src/main.cpp')
           s=p.read_text(encoding='utf-8')
-          old='renderTarget_->Resize(D2D1::SizeU(width, height));'
-          new='renderTarget_->Resize(D2D1::SizeU(width, height));\n                            SafeRelease(metadataHudLayer_);'
-          count=s.count(old)
-          if count != 3:
-              raise SystemExit(f'expected 3 render-target resize sites, got {count}')
-          s=s.replace(old,new)
+          old_push='''            renderTarget_->PushAxisAlignedClip(
+                paintRect, D2D1_ANTIALIAS_MODE_ALIASED);'''
+          new_push='''            // The HWND update region already comes from BeginPaint. During live navigation
+            // the metadata HUD is a retained D2D overlay whose pixels move inside that
+            // update cycle; applying a second rcPaint clip to the entire D2D pass can
+            // suppress those moving pixels before HwndRenderTarget presentation.
+            const bool clipToPaintRect = !navigationProcessFeedbackActive_;
+            if (clipToPaintRect) {
+                renderTarget_->PushAxisAlignedClip(
+                    paintRect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }'''
+          old_pop='''            renderTarget_->PopAxisAlignedClip();
+            hr = renderTarget_->EndDraw();'''
+          new_pop='''            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
+            hr = renderTarget_->EndDraw();'''
+          if s.count(old_push) != 1:
+              raise SystemExit(f'expected one outer paint clip push, got {s.count(old_push)}')
+          if s.count(old_pop) != 1:
+              raise SystemExit(f'expected one outer paint clip pop/EndDraw pair, got {s.count(old_pop)}')
+          s=s.replace(old_push,new_push,1).replace(old_pop,new_pop,1)
           p.write_text(s,encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
           git diff --check -- src/main.cpp
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          $resetCount=(Select-String -Path src/main.cpp -Pattern 'SafeRelease\(metadataHudLayer_\);' -AllMatches).Matches.Count
-          if($resetCount -ne 5){throw "Expected 5 metadataHudLayer releases including lifetime/error paths, got $resetCount"}
+          $clipGuard=(Select-String -Path src/main.cpp -SimpleMatch 'const bool clipToPaintRect = !navigationProcessFeedbackActive_;').Count
+          $conditionalPop=(Select-String -Path src/main.cpp -SimpleMatch 'if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();').Count
+          if($clipGuard -ne 1 -or $conditionalPop -ne 1){throw "Unexpected paint clip guard shape guard=$clipGuard pop=$conditionalPop"}
+          git diff -- src/main.cpp
           $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
           if(-not $vs){throw 'VS2022 BuildTools not found'}
@@ -52,8 +68,9 @@ jobs:
           $cmd='call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer'
           cmd.exe /d /s /c $cmd
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          $newBlob=(git hash-object src/main.cpp).Trim()
-          Write-Host "PHASE14_PRODUCT_MAIN_BLOB=$newBlob"
+          Write-Host "PHASE14_PRODUCT_MAIN_BLOB=$((git hash-object src/main.cpp).Trim())"
+          Write-Host 'PHASE14_PRODUCT_DIFF_CHECK=PASS'
+          Write-Host 'PHASE14_PRODUCT_INTERFACE_OLD_REF_SEARCH=N/A_NO_INTERFACE_CHANGE'
           Write-Host 'PHASE14_PRODUCT_BUILD=PASS'
       - name: Commit product fix only
         shell: powershell
@@ -61,5 +78,5 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- src/main.cpp
-          if(-not (git diff --cached --quiet)){git commit -m 'fix: recreate metadata HUD layer after resize'}
+          if(-not (git diff --cached --quiet)){git commit -m 'fix: present navigation metadata outside redundant paint clip'}
           git push origin HEAD:fix/explorer-thumbnail-ui-feedback-09105
