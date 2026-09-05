@@ -1,0 +1,46 @@
+name: Qiewer Task Phase 14 Trigger Final UI
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-trigger-final-ui.yml
+
+permissions:
+  contents: write
+
+jobs:
+  trigger-final-ui:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact product-fix head preserving Release build
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+      - name: Retarget final UI-only authority to fixed product blob
+        shell: powershell
+        run: |
+          $blob=(git hash-object src/main.cpp).Trim()
+          if($blob -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw "Unexpected fixed product blob $blob"}
+          @'
+          from pathlib import Path
+          p=Path('.github/workflows/qiewer-task-phase14-ui-only.yml')
+          s=p.read_text(encoding='utf-8')
+          old='41de72f730f9766de12959a3e991c760ffcef399'
+          new='2ec851934950dc7817aa7a74220ba19b1b0c960a'
+          if s.count(old) != 1:
+              raise SystemExit(f'expected one old product hash guard, got {s.count(old)}')
+          p.write_text(s.replace(old,new),encoding='utf-8')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- .github/workflows/qiewer-task-phase14-ui-only.yml
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- .github/workflows/qiewer-task-phase14-ui-only.yml
+          git commit -m 'test: run final Phase 14 UI acceptance on fixed build'
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git push origin HEAD:fix/explorer-thumbnail-ui-feedback-09105
