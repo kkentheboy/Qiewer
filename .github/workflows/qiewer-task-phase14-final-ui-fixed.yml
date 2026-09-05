@@ -42,6 +42,11 @@ jobs:
           b=s.index('        // Soft horizontal shoulders, saturated opaque centre.',a)
           replacement='        renderTarget_->PushAxisAlignedClip(backgroundRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);\n\n'
           s=s[:a]+replacement+s[b:]
+          old_box='        const float boxHeight = std::max(1.0f, backgroundRect.bottom - backgroundRect.top);'
+          new_box='        [[maybe_unused]] const float boxHeight = std::max(1.0f, backgroundRect.bottom - backgroundRect.top);'
+          if s.count(old_box)!=1:
+              raise SystemExit('navigation boxHeight declaration changed')
+          s=s.replace(old_box,new_box,1)
           old='        if (maskGeometry && metadataHudLayer_) renderTarget_->PopLayer();\n        else renderTarget_->PopAxisAlignedClip();\n        SafeRelease(maskGeometry);\n        SafeRelease(orange);'
           new='        renderTarget_->PopAxisAlignedClip();\n        SafeRelease(orange);'
           if s.count(old)!=1:
