@@ -1,0 +1,189 @@
+name: Qiewer Task Pre-PR Validation
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-prepr-validation.yml
+
+permissions:
+  contents: write
+
+jobs:
+  validate-task-head:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact task head
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Clean and verify checkout
+        shell: powershell
+        run: |
+          git reset --hard
+          git clean -ffdx
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "QIEWER_TASK_TARGET_SHA=$env:GITHUB_SHA"
+          Write-Host "QIEWER_TASK_CHECKOUT_SHA=$actual"
+          if ($actual -ne $env:GITHUB_SHA) { throw "Checkout SHA mismatch: expected $env:GITHUB_SHA, got $actual" }
+          $dirty = git status --porcelain --untracked-files=all
+          if ($dirty) { Write-Host $dirty; throw 'Repository workspace is not clean after reset/clean' }
+
+      - name: Phase 11 one-time old-reference search
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patterns = @(
+            'MustPreserveWindowsProgramOverlay',
+            'UsesQiewerBadgeAsProgramOverlayReplacement',
+            'IsBadgeRefreshExtension',
+            'AdvanceUiFeedbackAnimation'
+          )
+          foreach ($pattern in $patterns) {
+            $matches = @(git grep -n --fixed-strings -- $pattern -- src thumbnail installer 2>$null)
+            $exit = $LASTEXITCODE
+            if ($exit -eq 0 -and $matches.Count -gt 0) {
+              Write-Host "STALE_REFERENCE=$pattern"
+              $matches | ForEach-Object { Write-Host $_ }
+              throw "Stale product reference remains: $pattern"
+            }
+            if ($exit -ne 0 -and $exit -ne 1) { throw "git grep failed for $pattern with exit $exit" }
+          }
+          $legacyCmyk = @(git grep -n --fixed-strings -- 'std::min(255u, c + k)' -- thumbnail/QiewerThumbnail.cpp 2>$null)
+          $legacyExit = $LASTEXITCODE
+          if ($legacyExit -eq 0 -and $legacyCmyk.Count -gt 0) {
+            $legacyCmyk | ForEach-Object { Write-Host $_ }
+            throw 'Legacy additive CMYK primary path remains in Explorer provider'
+          }
+          if ($legacyExit -ne 0 -and $legacyExit -ne 1) { throw "CMYK old-reference grep failed with exit $legacyExit" }
+          Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS'
+
+      - name: Phase 12 remaining targeted contracts
+        shell: powershell
+        run: |
+          python tools/test_explorer_thumbnail_color_badge_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_installer_association_reconcile_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify runner Python 3.11
+        shell: powershell
+        run: |
+          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
+          python --version
+          if ($LASTEXITCODE -ne 0) { throw 'Runner Python is unavailable' }
+          if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            _deps
+            external/QiewerAdvancedPreview/_deps
+            external/QiewerAdvancedPreview/third_party/ufbx
+            external/QiewerAdvancedPreview/third_party/cgltf
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
+      - name: Seed OpenCV 4.13.0 from verified persistent cache
+        shell: powershell
+        run: |
+          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
+          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
+          $required = @(
+            (Join-Path $source 'build\include\opencv2\core.hpp'),
+            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
+            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
+            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
+          )
+          $cacheReady = $true
+          foreach ($path in $required) { if (-not (Test-Path -LiteralPath $path)) { $cacheReady = $false; break } }
+          if (-not $cacheReady) { Write-Host '[INFO] Persistent OpenCV cache unavailable; pinned bootstrap will install it.'; exit 0 }
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
+          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
+          $copyExit = $LASTEXITCODE
+          if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
+          exit 0
+
+      - name: Bootstrap core pinned dependencies
+        timeout-minutes: 20
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Bootstrap PDFium runtime
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
+
+      - name: Bootstrap AdvancedPreview dependencies
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
+
+      - name: Stage exact Restore SDK runtime
+        shell: powershell
+        run: |
+          $runtime = Join-Path $PWD '_deps\restore-sdk-runtime'
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools\stage_restore_sdk_runtime.ps1 -OutputDir $runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = Get-Content -Raw (Join-Path $runtime 'restore_runtime_manifest.txt')
+          if (-not $manifest.Contains('restorecolor_authority_sha=f890af16dae6cee008c23e730e57a4d709ec0b2b')) { throw 'Restore authority manifest mismatch' }
+          if (-not $manifest.Contains('restore_sdk_abi=1.1')) { throw 'Restore ABI manifest mismatch' }
+          "QIEWER_RESTORE_SDK_DLL=$(Join-Path $runtime 'restore_sdk.dll')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "QIEWER_RESTORE_CASCADE_ROOT=$(Join-Path $runtime 'haarcascades')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          $runtime | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure Release
+        shell: powershell
+        run: |
+          if (Test-Path build) { Remove-Item -Recurse -Force build }
+          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
+
+      - name: Build all targets
+        shell: powershell
+        run: |
+          cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
+          $buildExit = $LASTEXITCODE
+          Get-Content -LiteralPath build\build-output.log
+          if ($buildExit -ne 0) { exit $buildExit }
+
+      - name: Source validation
+        shell: powershell
+        run: python tools/validate_source.py
+
+      - name: Architecture documentation contract
+        shell: powershell
+        run: python tools/test_architecture_documentation_contract.py
+
+      - name: Final architecture acceptance contract
+        shell: powershell
+        run: python tools/test_final_architecture_acceptance_contract.py
+
+      - name: CTest
+        shell: powershell
+        run: ctest --test-dir build --output-on-failure -C Release
+
+      - name: Self-clean validation workflow
+        shell: powershell
+        run: |
+          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
+          $workflow = '.github/workflows/qiewer-task-prepr-validation.yml'
+          Remove-Item -LiteralPath $workflow -Force
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- $workflow
+          git commit -m 'chore: remove pre-PR validation workflow'
+          if ($LASTEXITCODE -ne 0) { throw 'Validation cleanup commit failed' }
+          git push origin "HEAD:$branch"
+          if ($LASTEXITCODE -ne 0) { throw 'Validation cleanup push failed' }
