@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect metadata HUD overlay avoidance geometry
+      - name: Inspect exact toolbar avoidance helper and panel geometry
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,25 +28,13 @@ jobs:
           @'
           from pathlib import Path
           s=Path('src/main.cpp').read_text(encoding='utf-8')
-          def body(marker):
-              start=s.find(marker)
-              if start<0:
-                  print('MISSING '+marker); return
-              b=s.find('{',start); depth=0; i=b; instr=False; esc=False; q=''
-              while i<len(s):
-                  c=s[i]
-                  if instr:
-                      if esc: esc=False
-                      elif c=='\\': esc=True
-                      elif c==q: instr=False
-                  elif c in ('\"',"'"): instr=True; q=c
-                  elif c=='{': depth+=1
-                  elif c=='}':
-                      depth-=1
-                      if depth==0:
-                          print('===== '+marker+' ====='); print(s[start:i+1]); return
-                  i+=1
-          for m in ['    D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(', '    D2D1_RECT_F ToolbarPanelRect() const {', '    RECT OverlaySafeViewportRect() const {']:
-              body(m)
+          lines=s.splitlines()
+          for token in ['KeepHudClearOfToolbar(', 'ToolbarPanelRect(']:
+              print('===== '+token+' =====')
+              hits=[i for i,l in enumerate(lines) if token in l]
+              print('HITS', [i+1 for i in hits])
+              for i in hits:
+                  for n in range(max(0,i-25),min(len(lines),i+55)):
+                      print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
