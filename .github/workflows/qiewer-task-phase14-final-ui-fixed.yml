@@ -31,13 +31,7 @@ jobs:
           p=Path('src/main.cpp')
           s=p.read_text(encoding='utf-8')
           old='        DrawNavigationMetadataBand(backgroundRect);'
-          new='''        DrawNavigationMetadataBand(backgroundRect);
-        if (navigationProcessFeedbackActive_) {
-            ID2D1SolidColorBrush* phase14DiagnosticBrush = nullptr;
-            renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.0f, 1.0f, 1.0f), &phase14DiagnosticBrush);
-            if (phase14DiagnosticBrush) renderTarget_->FillRectangle(backgroundRect, phase14DiagnosticBrush);
-            SafeRelease(phase14DiagnosticBrush);
-        }'''
+          new='        DrawNavigationMetadataBand(backgroundRect);\n        if (navigationProcessFeedbackActive_) {\n            ID2D1SolidColorBrush* phase14DiagnosticBrush = nullptr;\n            renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.0f, 1.0f, 1.0f), &phase14DiagnosticBrush);\n            if (phase14DiagnosticBrush) renderTarget_->FillRectangle(backgroundRect, phase14DiagnosticBrush);\n            SafeRelease(phase14DiagnosticBrush);\n        }'
           if s.count(old)!=1:
               raise SystemExit(f'expected one normal metadata band caller, got {s.count(old)}')
           p.write_text(s.replace(old,new),encoding='utf-8')
