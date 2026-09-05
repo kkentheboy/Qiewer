@@ -1,0 +1,43 @@
+name: Qiewer Task Phase 14 D2D Probe
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-d2d-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  phase14-d2d-probe:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+      - name: Print targeted D2D contexts
+        shell: powershell
+        run: |
+          git checkout -- src/main.cpp
+          if((git hash-object src/main.cpp).Trim() -ne '57e38737bdefd9de445f7e07dfdf4ddbc2fa502b'){throw 'main.cpp product drift'}
+          @'
+          from pathlib import Path
+          lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
+          terms=['GetCachedSolidColorBrush(', 'void InvalidateCurrentImageInfoArea()', 'void InvalidateUiFeedbackVisuals()', 'BeginPaint(hwnd_', 'PushAxisAlignedClip(']
+          seen=[]
+          for term in terms:
+              hits=[i for i,l in enumerate(lines) if term in l]
+              print(f'===== {term} HITS={len(hits)} =====')
+              for i in hits:
+                  a=max(0,i-18); b=min(len(lines),i+34)
+                  key=(a,b)
+                  if key in seen: continue
+                  seen.append(key)
+                  print(f'===== CONTEXT {a+1}-{b} =====')
+                  for n in range(a,b): print(f'{n+1}: {lines[n]}')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
