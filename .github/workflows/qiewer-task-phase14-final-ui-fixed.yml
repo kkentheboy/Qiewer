@@ -1,4 +1,4 @@
-name: Qiewer Task Phase 14 Caller Magenta Diagnostic
+name: Qiewer Task Phase 14 Strict Gate Correlation
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  phase14-caller-magenta:
+  phase14-strict-correlation:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 25
     steps:
@@ -21,20 +21,32 @@ jobs:
           clean: false
           fetch-depth: 50
 
-      - name: Build caller-level magenta diagnostic binary
+      - name: Build NAVDBG-instrumented product without changing rendering
         shell: powershell
         run: |
           git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Fixed product source drifted'}
           @'
           from pathlib import Path
-          p=Path('src/main.cpp')
-          s=p.read_text(encoding='utf-8')
-          old='        DrawNavigationMetadataBand(backgroundRect);'
-          new='        DrawNavigationMetadataBand(backgroundRect);\n        if (navigationProcessFeedbackActive_) {\n            ID2D1SolidColorBrush* phase14DiagnosticBrush = nullptr;\n            renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.0f, 1.0f, 1.0f), &phase14DiagnosticBrush);\n            if (phase14DiagnosticBrush) renderTarget_->FillRectangle(backgroundRect, phase14DiagnosticBrush);\n            SafeRelease(phase14DiagnosticBrush);\n        }'
-          if s.count(old)!=1:
-              raise SystemExit(f'expected one normal metadata band caller, got {s.count(old)}')
-          p.write_text(s.replace(old,new),encoding='utf-8')
+          p=Path('src/main.cpp'); s=p.read_text(encoding='utf-8')
+          def insert_after(text, fn, anchor, addition):
+              start=text.find(fn)
+              if start<0: raise SystemExit('missing function '+fn)
+              pos=text.find(anchor,start)
+              if pos<0: raise SystemExit('missing anchor '+anchor)
+              pos+=len(anchor); return text[:pos]+addition+text[pos:]
+          def insert_start(text, fn, addition):
+              start=text.find(fn)
+              if start<0: raise SystemExit('missing function '+fn)
+              brace=text.find('{',start)
+              if brace<0: raise SystemExit('missing brace '+fn)
+              return text[:brace+1]+addition+text[brace+1:]
+          s=insert_after(s,'void StartNavigationProcessFeedback(', 'navigationAwaitingNewFrame_ = true;', '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"start active=" + std::to_wstring(navigationProcessFeedbackActive_) + L" awaiting=" + std::to_wstring(navigationAwaitingNewFrame_) + L" dir=" + std::to_wstring(navigationProcessDirection_) + L" burst=" + std::to_wstring(navigationProcessBurst_) + L" started=" + std::to_wstring(navigationProcessFeedbackStartedAt_) + L" last=" + std::to_wstring(navigationProcessFeedbackLastAt_));')
+          s=insert_after(s,'void AdvanceUiFeedbackFrame(ULONGLONG nowMs)', 'const ULONGLONG feedbackNow = nowMs;', '\n        if (navigationProcessFeedbackActive_) fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"tick now=" + std::to_wstring(feedbackNow) + L" awaiting=" + std::to_wstring(navigationAwaitingNewFrame_) + L" opacity=" + std::to_wstring(NavigationMetadataBandOpacity()) + L" canAnimate=" + std::to_wstring(WindowCanAnimateUiFeedback()));')
+          s=insert_start(s,'void DrawNavigationMetadataBand(', '\n        if (navigationProcessFeedbackActive_) fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-enter now=" + std::to_wstring(GetTickCount64()) + L" awaiting=" + std::to_wstring(navigationAwaitingNewFrame_) + L" opacity=" + std::to_wstring(NavigationMetadataBandOpacity()) + L" rect=" + std::to_wstring(backgroundRect.left) + L"," + std::to_wstring(backgroundRect.top) + L"," + std::to_wstring(backgroundRect.right) + L"," + std::to_wstring(backgroundRect.bottom));')
+          s=insert_after(s,'void DrawNavigationMetadataBand(', 'const float center = movingCenter + (boxCenter - movingCenter) * expansion;', '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-state now=" + std::to_wstring(now) + L" elapsed=" + std::to_wstring(motionElapsed) + L" phase=" + std::to_wstring(phase) + L" expansion=" + std::to_wstring(expansion) + L" bandWidth=" + std::to_wstring(bandWidth) + L" center=" + std::to_wstring(center));')
+          s=insert_after(s,'void DisplayLoadedImage(', 'navigationAwaitingNewFrame_ = false;', '\n            fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"frame-commit active=" + std::to_wstring(navigationProcessFeedbackActive_) + L" started=" + std::to_wstring(navigationProcessFeedbackStartedAt_) + L" last=" + std::to_wstring(navigationProcessFeedbackLastAt_) + L" opacity=" + std::to_wstring(NavigationMetadataBandOpacity()));')
+          p.write_text(s,encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
           git diff --check -- src/main.cpp
@@ -42,82 +54,52 @@ jobs:
           $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
           if(-not $vs){throw 'VS2022 BuildTools not found'}
-          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-          $repo=(Get-Location).Path
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat';$repo=(Get-Location).Path
           cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          Write-Host 'PHASE14_CALLER_MAGENTA_BUILD=PASS'
+          Write-Host 'PHASE14_STRICT_CORRELATION_BUILD=PASS'
 
-      - name: Resolve interactive Explorer session
+      - name: Run original strict screen acceptance and always print NAVDBG
         shell: powershell
         run: |
-          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
-          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
-          $target=[int]$explorers[0].SessionId
-          Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
-          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Detect caller-level magenta in Session1
-        shell: powershell
-        run: |
+          Remove-Item "$env:LOCALAPPDATA\Qiewer\Logs\Qiewer.log" -Force -ErrorAction SilentlyContinue
           @'
           from pathlib import Path
           src=Path('.github/workflows/qiewer-task-phase14-ui-only.yml').read_text(encoding='utf-8').splitlines()
           name='      - name: Live fast-browse metadata-band animation in isolated Session1 SYSTEM identity'
-          try:
-              i=src.index(name)
-          except ValueError:
-              raise SystemExit('existing UI-only acceptance step missing')
-          if i+2>=len(src) or src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |':
-              raise SystemExit('existing UI-only acceptance step shape changed')
+          try: i=src.index(name)
+          except ValueError: raise SystemExit('existing UI-only acceptance step missing')
+          if i+2>=len(src) or src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |': raise SystemExit('existing UI-only acceptance step shape changed')
           out=[]
           for line in src[i+3:]:
-              if line.startswith('      - name: '):
-                  break
-              if line.startswith('          '):
-                  out.append(line[10:])
-              elif line.strip()=='':
-                  out.append('')
-              else:
-                  raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
-          body='\n'.join(out)+'\n'
-          old='static bool Orange(int r,int g,int b){return r>=220&&g>=58&&g<=135&&b<=70&&(r-g)>=95&&(g-b)>=25;}'
-          new='static bool Orange(int r,int g,int b){return r>=200&&b>=200&&g<=80;}'
-          if body.count(old)!=1:
-              raise SystemExit(f'expected one strict orange matcher, got {body.count(old)}')
-          body=body.replace(old,new)
-          old_wait='              Start-Sleep -Milliseconds 2200\n              $base=[N14]::CaptureBaseline($hwnd)'
-          if body.count(old_wait)!=1:
-              lines=body.splitlines()
-              matches=[]
-              for j,line in enumerate(lines[:-1]):
-                  if line.strip()=='Start-Sleep -Milliseconds 2200' and lines[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
-              if len(matches)!=1: raise SystemExit(f'expected one readiness wait/baseline pair, got {len(matches)}')
-              j=matches[0]; indent=lines[j][:len(lines[j])-len(lines[j].lstrip())]
-              repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",lines[j+1]]
-              lines[j:j+2]=repl; body='\n'.join(lines)+'\n'
-          else:
-              new_wait='              $readyLuma=255.0\n              for($ready=0;$ready -lt 40;$ready++){\n                Start-Sleep -Milliseconds 250\n                $readyLuma=[N14]::CenterLuma($hwnd)\n                if($readyLuma -lt 245.0){break}\n              }\n              L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)\n              if($readyLuma -ge 245.0){throw \'Initial fixture never became visibly ready\'}\n              $base=[N14]::CaptureBaseline($hwnd)'
-              body=body.replace(old_wait,new_wait)
-          replacements={
-            "if($active.Count -lt 3){throw 'No baseline-subtracted navigation orange band became visible'}":"if($active.Count -lt 3){throw 'Caller-level magenta did not become visible'}",
-            "if($sig.Count -lt 3){throw 'Navigation orange band remained pixel-identical across ticker frames'}":"$null=$sig.Count",
-            "if($cxRange -lt 2.0){throw 'Navigation orange band did not move horizontally across the metadata HUD'}":"$null=$cxRange",
-            "L 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS'":"L 'PHASE14_CALLER_MAGENTA_VISIBLE=PASS'"
-          }
-          for a,b in replacements.items():
-              if body.count(a)!=1: raise SystemExit(f'diagnostic assertion anchor changed: {a}')
-              body=body.replace(a,b)
-          Path('phase14_caller_magenta.ps1').write_text(body,encoding='utf-8-sig')
+              if line.startswith('      - name: '): break
+              if line.startswith('          '): out.append(line[10:])
+              elif line.strip()=='': out.append('')
+              else: raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
+          if not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out): raise SystemExit('strict acceptance body incomplete')
+          # Preserve the proven readiness synchronization only; all visual thresholds/cadence stay original.
+          matches=[]
+          for j,line in enumerate(out[:-1]):
+              if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
+          if len(matches)!=1: raise SystemExit(f'expected one readiness wait/baseline pair, got {len(matches)}')
+          j=matches[0]; indent=out[j][:len(out[j])-len(out[j].lstrip())]
+          repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",out[j+1]]
+          out[j:j+2]=repl
+          # Enable verbose diagnostics in the isolated Session1 child without changing product behavior.
+          envhits=[k for k,x in enumerate(out) if 'QIEWER_CONTROLLED_GUI_TEST_ROOT' in x]
+          if len(envhits)!=1: raise SystemExit(f'expected one controlled GUI env anchor, got {len(envhits)}')
+          k=envhits[0]; ind2=out[k][:len(out[k])-len(out[k].lstrip())]
+          out.insert(k+1,ind2+"$env:QIEWER_VERBOSE_DIAGNOSTICS='1'")
+          Path('phase14_strict_correlation.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          & .\phase14_caller_magenta.ps1
-          $code=$LASTEXITCODE
-          if(Test-Path .\phase14_caller_magenta.ps1){Remove-Item .\phase14_caller_magenta.ps1 -Force}
-          if($code){exit $code}
-
-      - name: Diagnostic summary
-        shell: powershell
-        run: |
-          Write-Host 'PHASE14_CALLER_MAGENTA_DIAGNOSTIC=PASS caller-level primitive reaches presented screen'
-          Write-Host 'Diagnostic only; original strict orange movement Gate remains unchanged.'
+          & .\phase14_strict_correlation.ps1
+          $gateCode=$LASTEXITCODE
+          Remove-Item .\phase14_strict_correlation.ps1 -Force -ErrorAction SilentlyContinue
+          $diag="$env:LOCALAPPDATA\Qiewer\Logs\Qiewer.log"
+          if(Test-Path $diag){
+            $nav=@(Get-Content $diag | Where-Object {$_ -like '*[NAVDBG]*'})
+            Write-Host "PHASE14_STRICT_NAVDBG_LINES=$($nav.Count)"
+            $nav | Select-Object -Last 260 | ForEach-Object {Write-Host $_}
+          } else {Write-Host 'PHASE14_STRICT_NAVDBG_LOG_MISSING'}
+          if($gateCode){exit $gateCode}
