@@ -20,16 +20,21 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Trace navigation paint clip and EndDraw HRESULT
+      - name: Trace exact five-key fast-browse burst
         shell: powershell
         run: |
           git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Unexpected Phase 14 product source'}
           $src = 'tools\internal\phase14_runtime_instrument_v2.ps1'
           if(-not(Test-Path $src)){throw 'V2 instrumentation script missing'}
-          $dst = Join-Path $env:RUNNER_TEMP 'phase14_runtime_instrument_enddraw.ps1'
+          $dst = Join-Path $env:RUNNER_TEMP 'phase14_runtime_instrument_burst.ps1'
           $text = Get-Content $src -Raw
           $text = $text.Replace("41de72f730f9766de12959a3e991c760ffcef399","2ec851934950dc7817aa7a74220ba19b1b0c960a")
+          $text = $text.Replace('for($i=0;$i-lt5;$i++)','for($i=0;$i-lt8;$i++)')
+          $oldMeasured = 'if(-not[N14I2]::Foreground($h)){throw ''foreground lost before measured nav''};$before=[N14I2]::Title($h);[N14I2]::Right();Start-Sleep -Milliseconds 1500;$after=[N14I2]::Title($h);L "INSTR2_MEASURED before=$before after=$after";if($after-eq$before){throw ''measured navigation did not commit''}'
+          $newMeasured = 'if(-not[N14I2]::Foreground($h)){throw ''foreground lost before measured nav''};$before=[N14I2]::Title($h);for($k=0;$k-lt5;$k++){[N14I2]::Right();Start-Sleep -Milliseconds 42};Start-Sleep -Milliseconds 900;$after=[N14I2]::Title($h);L "INSTR2_MEASURED_BURST before=$before after=$after";if($after-eq$before){throw ''measured burst navigation did not commit''}'
+          if(-not $text.Contains($oldMeasured)){throw 'Measured navigation anchor missing'}
+          $text = $text.Replace($oldMeasured,$newMeasured)
           $needle = "s=insert_after(s,'void DisplayLoadedImage(',"
           if(-not $text.Contains($needle)){throw 'V2 insertion anchor missing'}
           $extra = @'
