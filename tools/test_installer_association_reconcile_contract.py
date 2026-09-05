@@ -20,25 +20,39 @@ def function_body(source: str, name: str) -> str:
     raise AssertionError(f"unterminated {name}")
 
 
-assert re.search(r"ValidateSet\([^)]*Reconcile", SCRIPT, re.I | re.S), "installer must expose desired-state reconcile mode"
-reconcile_name = next(
-    (name for name in ("Reconcile-ManagedAssociations", "Reconcile-Associations") if re.search(rf"function\s+{re.escape(name)}\b", SCRIPT, re.I)),
-    None,
-)
-assert reconcile_name, "missing managed-association reconcile authority"
-reconcile = function_body(SCRIPT, reconcile_name)
+assert re.search(r"ValidateSet\([^)]*Reconcile", SCRIPT, re.I | re.S), "reconcile must be an explicit supported mode"
+reconcile = function_body(SCRIPT, "Reconcile-ManagedAssociations")
+extension_set = function_body(SCRIPT, "Get-ReconcileExtensionSet")
+unselected = function_body(SCRIPT, "Reconcile-UnselectedChoice")
+apply_choice = function_body(SCRIPT, "Apply-Choice")
 
-assert "AllRegisteredExtensions" in reconcile, "unchecked extensions must also be reconciled"
-assert "Extensions" in reconcile, "selected extensions remain the desired Qiewer set"
-assert re.search(r"Present", reconcile, re.I), "backup Present=0 must be representable"
-assert re.search(r"UserChoice", reconcile, re.I), "reconcile must reason about the current UserChoice"
-assert re.search(r"Remove-", reconcile, re.I), "current Qiewer with no desired association needs a remove path"
-assert re.search(r"backup", reconcile, re.I), "trusted backups must be restorable"
-assert re.search(r"Qiewer", reconcile, re.I), "only an existing Qiewer-owned choice may be rolled back"
+assert "Get-DesiredChoiceMap" in reconcile
+assert "Get-ReconcileExtensionSet" in reconcile
+assert "backupRoot" in extension_set
+assert "userChoiceRoot" in extension_set
+assert "Test-QiewerProgId" in extension_set
+assert "Get-CurrentChoice" in extension_set
+
+assert "Test-QiewerProgId" in unselected
+assert "Remove-UserChoice" in unselected
+assert "Get-BackupState" in unselected
+assert "Present" in unselected and "ProgId" in unselected
+assert "Set-FTA" in unselected
+
+assert "Save-PreviousChoice" in apply_choice
+assert "backupAlreadyExists" in apply_choice
+assert "Test-QiewerProgId" in apply_choice
+assert "return" in apply_choice
+
+assert "Capture-ReconcileState" in reconcile
+assert "Restore-ReconcileState" in reconcile
+assert re.search(r"for\s*\(\$index\s*=\s*\$changed\.Count\s*-\s*1", reconcile, re.I)
 
 for guessed in ("Photoshop", "Applications\\Photos", "MSEdge", "AppX"):
-    assert guessed not in reconcile
+    assert guessed not in reconcile + unselected
 
-assert re.search(r"Mode\s+Reconcile", SCRIPT, re.I), "installer-facing execution must use reconcile"
+tail = SCRIPT[SCRIPT.rfind("if ($Mode"):]
+assert "Reconcile-ManagedAssociations" in tail
+assert "foreach ($extension in (Get-ExtensionList $PsdExtensions))" not in tail
 
-print("PASS: managed extension associations reconcile selected/unselected desired state without overwriting third-party choices")
+print("PASS: association desired-state reconcile restores/removes only Qiewer-owned legacy choices and preserves explicit third-party defaults")
