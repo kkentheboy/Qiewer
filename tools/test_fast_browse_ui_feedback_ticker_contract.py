@@ -43,24 +43,32 @@ shared_clients = (
 for token in shared_clients:
     assert token in needs, f"{token} must participate in UiFeedbackNeedsTicks"
 
-# Start/re-arm is centralized. The high-resolution PlaybackTicker remains the
-# preferred wake source and the Win32 timer remains only its bounded fallback.
+# Start/re-arm is centralized. Bind the contract to the actual existing ticker
+# API/state names so a source transform cannot pass while being uncompilable.
 for token in (
     "UiFeedbackNeedsTicks()",
     "WindowCanAnimateUiFeedback()",
-    "DesiredUiFeedbackIntervalMs()",
-    "uiFeedbackTicker_",
+    "UiFeedbackTickIntervalMs()",
+    "uiFeedbackTicker_.Running()",
+    "uiFeedbackTimerArmed_",
+    "uiFeedbackLastAdvanceAt_",
     "kUiFeedbackTimerId",
     "SetTimer(",
 ):
     assert token in ensure, token
 assert "StopUiFeedbackTickerIfIdle()" in ensure
+assert "DesiredUiFeedbackIntervalMs" not in MAIN
+assert "lastUiFeedbackAdvanceMs_" not in MAIN
+assert "uiFeedbackTicker_.running()" not in MAIN
 
 # A client finishing must not globally stop another active client. Stop is
-# legal only after re-checking the complete shared demand authority.
+# legal only after re-checking the complete shared demand authority. Both the
+# high-resolution source and Win32 fallback must release their ownership state.
 assert "UiFeedbackNeedsTicks()" in stop_if_idle
 assert "WindowCanAnimateUiFeedback()" in stop_if_idle
 assert "uiFeedbackTicker_.Stop()" in stop_if_idle
+assert "uiFeedbackTimerArmed_" in stop_if_idle
+assert "uiFeedbackLastAdvanceAt_" in stop_if_idle
 assert "KillTimer(" in stop_if_idle
 assert re.search(r"UiFeedbackNeedsTicks\(\).*?return", stop_if_idle, re.S), \
     "StopUiFeedbackTickerIfIdle must retain the wake source while any client still needs ticks"
