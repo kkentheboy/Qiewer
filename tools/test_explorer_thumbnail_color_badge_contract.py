@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDER = (ROOT / "thumbnail/QiewerThumbnail.cpp").read_text(encoding="utf-8")
@@ -53,10 +54,13 @@ assert "icc_core::ConvertCmykToSrgbFallback" in composite_body
 assert "std::min(255u, c + k)" not in composite_body
 
 # Stable professional badges and anonymous-IStream format detection are
-# independent of Windows UserChoice/default-program state.
+# independent of Windows UserChoice/default-program state. Check executable
+# declarations/expressions only: explanatory comments may legitimately name
+# the Windows concepts being decoupled.
+badge_policy_code = re.sub(r"//.*?$|/\*.*?\*/", "", BADGE_POLICY, flags=re.M | re.S)
 for ext, label in ((".psd", "Ps"), (".psb", "Ps"), (".ai", "Ai")):
     assert ext in BADGE_POLICY.lower() and label in BADGE_POLICY
-assert "TypeOverlay" not in BADGE_POLICY and "ProgID" not in BADGE_POLICY
+assert "TypeOverlay" not in badge_policy_code and "ProgID" not in badge_policy_code
 assert "BakedBadgeLabelForFormatLabel" in PROVIDER
 assert "SniffThumbnailStreamFormat(stream)" in PROVIDER
 assert "ThumbnailFormatLabel" in PROVIDER
