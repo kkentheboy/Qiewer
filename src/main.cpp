@@ -23089,12 +23089,8 @@ void RefreshUiFeedbackTicker() {
                 static_cast<float>(paint.rcPaint.top),
                 static_cast<float>(paint.rcPaint.right),
                 static_cast<float>(paint.rcPaint.bottom));
-            // BeginPaint already owns the HWND update region. During live navigation, avoid
-            // applying a second rcPaint clip to the retained metadata HUD animation.
-            const bool clipToPaintRect = !navigationProcessFeedbackActive_;
-            if (clipToPaintRect) {
-                renderTarget_->PushAxisAlignedClip(paintRect, D2D1_ANTIALIAS_MODE_ALIASED);
-            }
+            renderTarget_->PushAxisAlignedClip(
+                paintRect, D2D1_ANTIALIAS_MODE_ALIASED);
             if (PreviewSurfacePresentationActiveOrPending() &&
                 !normalThumbnailBrowserState_.visible && !NormalThumbnailBrowserTransitionAnimating()) {
                 // Advanced and passive Preview2D share one D3D child. Establish the
@@ -23229,7 +23225,7 @@ void RefreshUiFeedbackTicker() {
                 DrawModeGuidanceOverlay();
                 DrawSequenceTimeline();
             }
-            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
+            renderTarget_->PopAxisAlignedClip();
             hr = renderTarget_->EndDraw();
             if (SUCCEEDED(hr) && firstDrawPending_ && currentImage_) {
                 const std::int64_t now = fasticc::QueryPerformanceTicks();
