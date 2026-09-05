@@ -8,6 +8,13 @@
 
 namespace fasticc::thumbnail_badge_policy {
 
+inline std::wstring Lowercase(std::wstring_view value) {
+    std::wstring normalized(value);
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+        [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+    return normalized;
+}
+
 inline std::wstring NormalizeExtension(std::wstring_view pathOrExtension) {
     const std::size_t slash = pathOrExtension.find_last_of(L"\\/");
     const std::size_t dot = pathOrExtension.find_last_of(L'.');
@@ -34,6 +41,14 @@ inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtensio
     if (extension == L".psd" || extension == L".psb") return L"Ps";
     if (extension == L".ai") return L"Ai";
     if (extension == L".pdf") return L"PDF";
+    return {};
+}
+
+inline std::wstring BakedBadgeLabelForFormatLabel(std::wstring_view formatLabel) {
+    const std::wstring normalized = Lowercase(formatLabel);
+    if (normalized == L"psd" || normalized == L"psb") return L"Ps";
+    if (normalized == L"ai") return L"Ai";
+    if (normalized == L"pdf") return L"PDF";
     return {};
 }
 
