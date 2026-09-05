@@ -13,31 +13,92 @@ permissions:
 jobs:
   phase14-d2d-probe:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           clean: false
           fetch-depth: 50
-      - name: Print post-HUD paint tail
+
+      - name: Build last-pixel presentation probe
         shell: powershell
         run: |
           git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'main.cpp product drift'}
           @'
           from pathlib import Path
-          lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          hits=[i for i,l in enumerate(lines) if 'DrawCurrentImageInfo(' in l]
-          print(f'===== DrawCurrentImageInfo HITS={len(hits)} =====')
-          for i in hits:
-              a=max(0,i-18); b=min(len(lines),i+80)
-              print(f'===== CONTEXT {a+1}-{b} =====')
-              for n in range(a,b): print(f'{n+1}: {lines[n]}')
-          hits=[i for i,l in enumerate(lines) if 'hr = renderTarget_->EndDraw();' in l]
-          print(f'===== EndDraw HITS={len(hits)} =====')
-          for i in hits:
-              a=max(0,i-45); b=min(len(lines),i+30)
-              print(f'===== CONTEXT {a+1}-{b} =====')
-              for n in range(a,b): print(f'{n+1}: {lines[n]}')
+          p=Path('src/main.cpp'); s=p.read_text(encoding='utf-8')
+          anchor='''            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
+            hr = renderTarget_->EndDraw();'''
+          probe='''            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
+            // Phase 14 diagnostic only: prove whether pixels issued at the final D2D
+            // command reach the Session1 screen capture. This source is never committed.
+            if (navigationProcessFeedbackActive_ &&
+                currentImageInfoHitRect_.right > currentImageInfoHitRect_.left &&
+                currentImageInfoHitRect_.bottom > currentImageInfoHitRect_.top) {
+                ID2D1SolidColorBrush* phase14PresentationProbeBrush = nullptr;
+                if (SUCCEEDED(renderTarget_->CreateSolidColorBrush(
+                        D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f),
+                        &phase14PresentationProbeBrush)) && phase14PresentationProbeBrush) {
+                    renderTarget_->FillRectangle(currentImageInfoHitRect_, phase14PresentationProbeBrush);
+                }
+                SafeRelease(phase14PresentationProbeBrush);
+            }
+            hr = renderTarget_->EndDraw();'''
+          if s.count(anchor)!=1: raise SystemExit(f'expected one final EndDraw anchor, got {s.count(anchor)}')
+          s=s.replace(anchor,probe,1)
+          p.write_text(s,encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- src/main.cpp
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'VS2022 BuildTools not found'}
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat';$repo=(Get-Location).Path
+          cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Write-Host 'PHASE14_FINAL_PIXEL_PROBE_BUILD=PASS'
+
+      - name: Resolve interactive Explorer session
+        shell: powershell
+        run: |
+          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
+          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
+          $target=[int]$explorers[0].SessionId
+          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "PHASE14_INTERACTIVE_SESSION=$target"
+
+      - name: Run unchanged strict screen sampler against final-pixel probe
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          src=Path('.github/workflows/qiewer-task-phase14-ui-only.yml').read_text(encoding='utf-8').splitlines()
+          name='      - name: Live fast-browse metadata-band animation in isolated Session1 SYSTEM identity'
+          try: i=src.index(name)
+          except ValueError: raise SystemExit('existing UI-only acceptance step missing')
+          if i+2>=len(src) or src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |': raise SystemExit('existing UI-only acceptance step shape changed')
+          out=[]
+          for line in src[i+3:]:
+              if line.startswith('      - name: '): break
+              if line.startswith('          '): out.append(line[10:])
+              elif line.strip()=='': out.append('')
+              else: raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
+          if not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out): raise SystemExit('strict acceptance body incomplete')
+          matches=[]
+          for j,line in enumerate(out[:-1]):
+              if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
+          if len(matches)!=1: raise SystemExit(f'expected one readiness wait/baseline pair, got {len(matches)}')
+          j=matches[0]; indent=out[j][:len(out[j])-len(out[j].lstrip())]
+          repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",out[j+1]]
+          out[j:j+2]=repl
+          Path('phase14_final_pixel_probe.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $probeCode=0
+          try { & .\phase14_final_pixel_probe.ps1; if($LASTEXITCODE){$probeCode=$LASTEXITCODE} }
+          catch { $probeCode=1; Write-Host ('PHASE14_FINAL_PIXEL_PROBE_CAUGHT=' + ($_ | Out-String)) }
+          Remove-Item .\phase14_final_pixel_probe.ps1 -Force -ErrorAction SilentlyContinue
+          if($probeCode){Write-Host 'PHASE14_FINAL_PIXEL_PROBE_SCREEN=NOT_CAPTURED';exit $probeCode}
+          Write-Host 'PHASE14_FINAL_PIXEL_PROBE_SCREEN=CAPTURED'
