@@ -59,6 +59,15 @@ jobs:
           if($LASTEXITCODE){exit $LASTEXITCODE}
           Write-Host 'PHASE14_STRICT_CORRELATION_BUILD=PASS'
 
+      - name: Resolve interactive Explorer session
+        shell: powershell
+        run: |
+          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
+          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
+          $target=[int]$explorers[0].SessionId
+          Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
+          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Run original strict screen acceptance and always print NAVDBG
         shell: powershell
         run: |
@@ -77,7 +86,6 @@ jobs:
               elif line.strip()=='': out.append('')
               else: raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
           if not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out): raise SystemExit('strict acceptance body incomplete')
-          # Preserve the proven readiness synchronization only; all visual thresholds/cadence stay original.
           matches=[]
           for j,line in enumerate(out[:-1]):
               if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
@@ -85,7 +93,6 @@ jobs:
           j=matches[0]; indent=out[j][:len(out[j])-len(out[j].lstrip())]
           repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",out[j+1]]
           out[j:j+2]=repl
-          # Enable verbose diagnostics in the isolated Session1 child without changing product behavior.
           envhits=[k for k,x in enumerate(out) if 'QIEWER_CONTROLLED_GUI_TEST_ROOT' in x]
           if len(envhits)!=1: raise SystemExit(f'expected one controlled GUI env anchor, got {len(envhits)}')
           k=envhits[0]; ind2=out[k][:len(out[k])-len(out[k].lstrip())]
