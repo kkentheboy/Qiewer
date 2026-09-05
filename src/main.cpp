@@ -10944,50 +10944,59 @@ private:
     }
 
     void StopUiFeedbackTickerIfIdle() {
-    if (!hwnd_) return;
-    if (!shuttingDown_ && UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) return;
-    uiFeedbackTicker_.Stop();
-    KillTimer(hwnd_, kUiFeedbackTimerId);
-    uiFeedbackTickerIntervalMs_ = 0u;
-    lastUiFeedbackAdvanceMs_ = 0ull;
-}
+        if (!hwnd_) return;
+        if (!shuttingDown_.load(std::memory_order_acquire) &&
+            UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
+            return;
+        }
+        uiFeedbackTicker_.Stop();
+        if (uiFeedbackTimerArmed_) {
+            KillTimer(hwnd_, kUiFeedbackTimerId);
+            uiFeedbackTimerArmed_ = false;
+        }
+        uiFeedbackTickerIntervalMs_ = 0u;
+        uiFeedbackLastAdvanceAt_ = 0u;
+    }
 
 void EnsureUiFeedbackTickerRunning() {
-    if (!hwnd_) return;
-    if (shuttingDown_) {
-        StopUiFeedbackTickerIfIdle();
-        return;
+        if (!hwnd_) return;
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            StopUiFeedbackTickerIfIdle();
+            return;
+        }
+        FinalizeExpiredNavigationFeedback();
+        if (!UiFeedbackNeedsTicks() || !WindowCanAnimateUiFeedback()) {
+            StopUiFeedbackTickerIfIdle();
+            return;
+        }
+        const UINT interval = UiFeedbackTickIntervalMs();
+        if ((uiFeedbackTicker_.Running() || uiFeedbackTimerArmed_) &&
+            uiFeedbackTickerIntervalMs_ != interval) {
+            uiFeedbackTicker_.Stop();
+            if (uiFeedbackTimerArmed_) {
+                KillTimer(hwnd_, kUiFeedbackTimerId);
+                uiFeedbackTimerArmed_ = false;
+            }
+        }
+        if (!uiFeedbackTicker_.Running() && !uiFeedbackTimerArmed_) {
+            if (!uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)) {
+                uiFeedbackTimerArmed_ =
+                    SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr) != 0u;
+            }
+            uiFeedbackTickerIntervalMs_ = interval;
+            uiFeedbackLastAdvanceAt_ = 0u;
+        }
     }
-    FinalizeExpiredNavigationFeedback();
-    if (!UiFeedbackNeedsTicks() || !WindowCanAnimateUiFeedback()) {
-        StopUiFeedbackTickerIfIdle();
-        return;
-    }
-    const UINT interval = DesiredUiFeedbackIntervalMs();
-    if (interval != uiFeedbackTickerIntervalMs_) {
-        uiFeedbackTicker_.Stop();
-        KillTimer(hwnd_, kUiFeedbackTimerId);
-        uiFeedbackTickerIntervalMs_ = interval;
-    }
-    if (uiFeedbackTicker_.running()) {
-        KillTimer(hwnd_, kUiFeedbackTimerId);
-        return;
-    }
-    if (uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)) {
-        KillTimer(hwnd_, kUiFeedbackTimerId);
-    } else {
-        SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr);
-    }
-}
 
 void RefreshUiFeedbackTicker() {
-    if (!hwnd_) return;
-    if (!shuttingDown_ && UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
-        EnsureUiFeedbackTickerRunning();
-    } else {
-        StopUiFeedbackTickerIfIdle();
+        if (!hwnd_) return;
+        if (!shuttingDown_.load(std::memory_order_acquire) &&
+            UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
+            EnsureUiFeedbackTickerRunning();
+        } else {
+            StopUiFeedbackTickerIfIdle();
+        }
     }
-}
 
     static float EaseInOutCubic(float t) noexcept {
         return t < 0.5f
