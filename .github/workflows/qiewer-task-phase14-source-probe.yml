@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect exact post-band metadata paint order
+      - name: Inspect fast-browse feedback state writes and callers
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,12 +28,16 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          hits=[i for i,l in enumerate(lines) if 'DrawNavigationMetadataBand(backgroundRect);' in l]
-          if len(hits)!=1:
-              raise SystemExit(f'expected one normal metadata band call, got {len(hits)}')
-          i=hits[0]
-          print(f'===== POST-BAND CONTEXT {i+1} =====')
-          for n in range(max(0,i-35),min(len(lines),i+125)):
-              print(f'{n+1}: {lines[n]}')
+          terms=['navigationProcessFeedbackActive_','StartNavigationProcessFeedback(','navigationProcessFeedbackStartedAt_','navigationProcessFeedbackLastAt_','navigationAwaitingNewFrame_']
+          seen=set()
+          for term in terms:
+              hits=[i for i,l in enumerate(lines) if term in l]
+              print(f'===== TERM {term} HITS={len(hits)} =====')
+              for i in hits:
+                  key=(max(0,i-7),min(len(lines),i+9))
+                  if key in seen: continue
+                  seen.add(key)
+                  print(f'--- context line {i+1} ---')
+                  for n in range(key[0],key[1]): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
