@@ -26,7 +26,7 @@ jobs:
         run: |
           $actual=(git rev-parse HEAD).Trim()
           if($actual -ne $env:GITHUB_SHA){throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual"}
-          if((git hash-object src/main.cpp).Trim() -ne '41de72f730f9766de12959a3e991c760ffcef399'){throw 'UI feedback product source drifted'}
+          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'UI feedback product source drifted'}
           if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved Release Qiewer.exe'}
           Write-Host 'PHASE14_UI_ONLY_AUTHORITY=PASS'
 
@@ -84,6 +84,7 @@ jobs:
           [StructLayout(LayoutKind.Sequential)] public struct INPUT14{public uint type;public INPUTUNION14 u;}
           public static class N14{
             [DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out R14 r);
+            [DllImport("user32.dll")]public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
             [DllImport("user32.dll")]public static extern bool ClientToScreen(IntPtr h,ref P14 p);
             [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
             [DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();
@@ -104,6 +105,13 @@ jobs:
             public static M14 CaptureDelta(IntPtr h){int sw,sh;using(var b=CaptureClient(h,out sw,out sh)){if(sw!=baseW||sh!=baseH)throw new Exception("client geometry changed");M14 m=new M14();m.MinX=sw;m.MinY=sh;m.MaxX=-1;m.MaxY=-1;var d=b.LockBits(new Rectangle(0,0,sw,sh),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);try{int n=Math.Abs(d.Stride)*sh;byte[]v=new byte[n];Marshal.Copy(d.Scan0,v,0,n);for(int y=0;y<sh;y+=2){int row=y*d.Stride;for(int x=0;x<sw;x+=2){int j=row+x*4;if(Orange(v[j+2],v[j+1],v[j])&&!baseline.Contains(y*sw+x)){m.Count++;m.SumX+=x;m.SumY+=y;m.Moment+=(long)x*x+(long)y*y;if(x<m.MinX)m.MinX=x;if(x>m.MaxX)m.MaxX=x;if(y<m.MinY)m.MinY=y;if(y>m.MaxY)m.MaxY=y;}}}}finally{b.UnlockBits(d);}return m;}}
           }
           "@ -ReferencedAssemblies $drawing
+
+            # Session1 SYSTEM PowerShell defaults to DPI_UNAWARE. The Qiewer HWND
+            # is 144 DPI on the 3840x2160 runner display, so virtualized client
+            # coordinates otherwise crop the lower/right third from CopyFromScreen.
+            $previousDpiContext=[N14]::SetThreadDpiAwarenessContext([IntPtr](-4))
+            if($previousDpiContext -eq [IntPtr]::Zero){throw 'Failed to set strict sampler Per-Monitor-V2 DPI awareness'}
+            L 'PHASE14_SCREEN_SAMPLER_DPI_AWARENESS=PER_MONITOR_V2'
 
             $images=@()
             for($i=0;$i -lt 8;$i++){
@@ -196,24 +204,3 @@ jobs:
         shell: powershell
         run: |
           Write-Host 'PHASE14_UI_AUTHORITY=PASS isolated SYSTEM Session1 + controlled settings + real SendInput + moving baseline-subtracted metadata band'
-
-      - name: Self-clean Phase 14 helper workflows after UI PASS
-        if: success()
-        shell: powershell
-        run: |
-          $paths=@(
-            '.github/workflows/qiewer-task-phase14-ui-only.yml',
-            '.github/workflows/qiewer-task-phase14-session1.yml',
-            '.github/workflows/qiewer-task-phase14-finish.yml'
-          )
-          $removed=$false
-          foreach($p in $paths){if(Test-Path $p){Remove-Item $p -Force;$removed=$true}}
-          if($removed){
-            git config user.name qiewer-task-bot
-            git config user.email qiewer-task-bot@users.noreply.github.com
-            git add -- $paths
-            git commit -m 'chore: remove Phase 14 helper workflows'
-            if($LASTEXITCODE){throw 'Phase14 helper cleanup commit failed'}
-            git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105'
-            if($LASTEXITCODE){throw 'Phase14 helper cleanup push failed'}
-          }
