@@ -20,37 +20,21 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print exact metadata-band expansion definition and references
+      - name: Print metadata-band call-site paint order
         shell: powershell
         run: |
           @'
           from pathlib import Path
-          import re
           s=Path('src/main.cpp').read_text(encoding='utf-8')
-          name='NavigationMetadataBandExpansion'
-          m=re.search(r'(?m)^\s*(?:bool|void|float|double|int|ULONGLONG|D2D1_RECT_F)\s+'+re.escape(name)+r'\s*\(',s)
-          if not m: raise SystemExit('missing definition '+name)
-          line=s.rfind('\n',0,m.start())+1
-          b=s.find('{',m.end())
-          depth=0;i=b;in_str=False;esc=False;quote=''
-          while i<len(s):
-              c=s[i]
-              if in_str:
-                  if esc: esc=False
-                  elif c=='\\': esc=True
-                  elif c==quote: in_str=False
-              elif c in ('\"', "'"): in_str=True;quote=c
-              elif c=='{': depth+=1
-              elif c=='}':
-                  depth-=1
-                  if depth==0:
-                      print('===== '+name+' =====')
-                      print(s[line:i+1])
-                      break
-              i+=1
-          print('===== REFERENCES =====')
-          for n,l in enumerate(s.splitlines(),1):
-              if name in l:
-                  print(f'{n}: {l}')
+          lines=s.splitlines()
+          hits=[i for i,l in enumerate(lines) if 'DrawNavigationMetadataBand(' in l]
+          print('CALL_HITS=', [i+1 for i in hits])
+          for i in hits:
+              if 'void DrawNavigationMetadataBand' in lines[i]:
+                  continue
+              a=max(0,i-80);b=min(len(lines),i+100)
+              print(f'===== CALL CONTEXT {i+1} =====')
+              for n in range(a,b):
+                  print(f'{n+1}: {lines[n]}')
           '@ | python -
           if($LASTEXITCODE){exit $LASTEXITCODE}
