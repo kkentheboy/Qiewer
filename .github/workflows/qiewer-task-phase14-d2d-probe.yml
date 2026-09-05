@@ -13,55 +13,19 @@ permissions:
 jobs:
   phase14-d2d-probe:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           clean: false
           fetch-depth: 50
 
-      - name: Build last-pixel presentation probe
+      - name: Guard unchanged Phase 14 product and preserved executable
         shell: powershell
         run: |
-          git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'main.cpp product drift'}
-          @'
-          from pathlib import Path
-          import re
-          p=Path('src/main.cpp'); s=p.read_text(encoding='utf-8')
-          pat=re.compile(r'(?m)^(?P<i>[ \t]*)if \(clipToPaintRect\) renderTarget_->PopAxisAlignedClip\(\);[ \t]*\r?\n(?P=i)hr\s*=\s*renderTarget_->EndDraw\(\);[ \t]*$')
-          hits=list(pat.finditer(s))
-          if len(hits)!=1: raise SystemExit(f'expected one final EndDraw pair, got {len(hits)}')
-          i=hits[0].group('i')
-          lines=[
-            i+'if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();',
-            i+'// Phase 14 diagnostic only: this source is never committed.',
-            i+'if (navigationProcessFeedbackActive_ &&',
-            i+'    currentImageInfoHitRect_.right > currentImageInfoHitRect_.left &&',
-            i+'    currentImageInfoHitRect_.bottom > currentImageInfoHitRect_.top) {',
-            i+'    ID2D1SolidColorBrush* phase14PresentationProbeBrush = nullptr;',
-            i+'    if (SUCCEEDED(renderTarget_->CreateSolidColorBrush(',
-            i+'            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f),',
-            i+'            &phase14PresentationProbeBrush)) && phase14PresentationProbeBrush) {',
-            i+'        renderTarget_->FillRectangle(currentImageInfoHitRect_, phase14PresentationProbeBrush);',
-            i+'    }',
-            i+'    SafeRelease(phase14PresentationProbeBrush);',
-            i+'}',
-            i+'hr = renderTarget_->EndDraw();'
-          ]
-          s=pat.sub(lambda _: '\n'.join(lines),s,count=1)
-          p.write_text(s,encoding='utf-8')
-          '@ | python -X utf8 -
-          if($LASTEXITCODE){exit $LASTEXITCODE}
-          git diff --check -- src/main.cpp
-          if($LASTEXITCODE){exit $LASTEXITCODE}
-          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
-          if(-not $vs){throw 'VS2022 BuildTools not found'}
-          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat';$repo=(Get-Location).Path
-          cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
-          if($LASTEXITCODE){exit $LASTEXITCODE}
-          Write-Host 'PHASE14_FINAL_PIXEL_PROBE_BUILD=PASS'
+          if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved Qiewer.exe'}
+          Write-Host 'PHASE14_DPI_DIAG_PRODUCT_GUARD=PASS'
 
       - name: Resolve interactive Explorer session
         shell: powershell
@@ -72,36 +36,104 @@ jobs:
           "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "PHASE14_INTERACTIVE_SESSION=$target"
 
-      - name: Run unchanged strict screen sampler against final-pixel probe
+      - name: Diagnose strict sampler DPI and capture geometry without changing acceptance
         shell: powershell
         run: |
           @'
           from pathlib import Path
+
           src=Path('.github/workflows/qiewer-task-phase14-ui-only.yml').read_text(encoding='utf-8').splitlines()
           name='      - name: Live fast-browse metadata-band animation in isolated Session1 SYSTEM identity'
-          try: i=src.index(name)
-          except ValueError: raise SystemExit('existing UI-only acceptance step missing')
-          if i+2>=len(src) or src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |': raise SystemExit('existing UI-only acceptance step shape changed')
+          try:
+              i=src.index(name)
+          except ValueError:
+              raise SystemExit('existing UI-only acceptance step missing')
+          if i+2>=len(src) or src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |':
+              raise SystemExit('existing UI-only acceptance step shape changed')
           out=[]
           for line in src[i+3:]:
-              if line.startswith('      - name: '): break
-              if line.startswith('          '): out.append(line[10:])
-              elif line.strip()=='': out.append('')
-              else: raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
-          if not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out): raise SystemExit('strict acceptance body incomplete')
-          matches=[]
-          for j,line in enumerate(out[:-1]):
-              if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
-          if len(matches)!=1: raise SystemExit(f'expected one readiness wait/baseline pair, got {len(matches)}')
-          j=matches[0]; indent=out[j][:len(out[j])-len(out[j].lstrip())]
-          repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",out[j+1]]
-          out[j:j+2]=repl
-          Path('phase14_final_pixel_probe.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
+              if line.startswith('      - name: '):
+                  break
+              if line.startswith('          '):
+                  out.append(line[10:])
+              elif line.strip()=='':
+                  out.append('')
+              else:
+                  raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
+          text='\n'.join(out)+'\n'
+          if 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' not in text:
+              raise SystemExit('strict acceptance body incomplete')
+
+          # Diagnostic-only additions. Do not set DPI awareness and do not alter
+          # the orange predicate, capture implementation, frame cadence or pass gates.
+          p='[DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out R14 r);'
+          if text.count(p)!=1:
+              raise SystemExit('GetClientRect diagnostic anchor changed')
+          text=text.replace(p,p+'\n'
+              '            [DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out R14 r);\n'
+              '            [DllImport("user32.dll")]public static extern uint GetDpiForWindow(IntPtr h);\n'
+              '            [DllImport("user32.dll")]public static extern IntPtr GetThreadDpiAwarenessContext();\n'
+              '            [DllImport("user32.dll")]public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);\n'
+              '            [DllImport("user32.dll")]public static extern IntPtr GetDC(IntPtr h);\n'
+              '            [DllImport("user32.dll")]public static extern int ReleaseDC(IntPtr h,IntPtr dc);\n'
+              '            [DllImport("gdi32.dll")]public static extern int GetDeviceCaps(IntPtr dc,int index);',1)
+
+          anchor="              if($hwnd -eq [IntPtr]::Zero){throw 'No Qiewer window'}"
+          if text.count(anchor)!=1:
+              raise SystemExit('Qiewer hwnd diagnostic anchor changed')
+          diag=r'''              $diagClient=New-Object R14
+              $diagWindow=New-Object R14
+              $diagOrigin=New-Object P14
+              if(-not [N14]::GetClientRect($hwnd,[ref]$diagClient)){throw 'diag GetClientRect failed'}
+              if(-not [N14]::GetWindowRect($hwnd,[ref]$diagWindow)){throw 'diag GetWindowRect failed'}
+              if(-not [N14]::ClientToScreen($hwnd,[ref]$diagOrigin)){throw 'diag ClientToScreen failed'}
+              $diagDpi=[N14]::GetDpiForWindow($hwnd)
+              $diagCtx=[N14]::GetThreadDpiAwarenessContext()
+              $diagAwareness=[N14]::GetAwarenessFromDpiAwarenessContext($diagCtx)
+              $diagDc=[N14]::GetDC([IntPtr]::Zero)
+              if($diagDc -eq [IntPtr]::Zero){throw 'diag GetDC failed'}
+              try {
+                $diagLogicalW=[N14]::GetDeviceCaps($diagDc,8)
+                $diagLogicalH=[N14]::GetDeviceCaps($diagDc,10)
+                $diagPhysicalW=[N14]::GetDeviceCaps($diagDc,118)
+                $diagPhysicalH=[N14]::GetDeviceCaps($diagDc,117)
+              } finally { $null=[N14]::ReleaseDC([IntPtr]::Zero,$diagDc) }
+              $diagClientW=$diagClient.Right-$diagClient.Left
+              $diagClientH=$diagClient.Bottom-$diagClient.Top
+              $diagSampleW=[Math]::Min(1200,$diagClientW)
+              $diagSampleH=[Math]::Max(1,[int][Math]::Round(([double]$diagClientH*$diagSampleW)/[Math]::Max(1,$diagClientW)))
+              $diagScaleX=if($diagLogicalW -gt 0){[double]$diagPhysicalW/[double]$diagLogicalW}else{0.0}
+              $diagScaleY=if($diagLogicalH -gt 0){[double]$diagPhysicalH/[double]$diagLogicalH}else{0.0}
+              L ("PHASE14_DIAG_SAMPLER_DPI_AWARENESS={0} hwndDpi={1}" -f $diagAwareness,$diagDpi)
+              L ("PHASE14_DIAG_DEVICE_LOGICAL={0}x{1} DEVICE_PHYSICAL={2}x{3} scale={4:N3}x{5:N3}" -f $diagLogicalW,$diagLogicalH,$diagPhysicalW,$diagPhysicalH,$diagScaleX,$diagScaleY)
+              L ("PHASE14_DIAG_WINDOW_RECT={0},{1},{2},{3}" -f $diagWindow.Left,$diagWindow.Top,$diagWindow.Right,$diagWindow.Bottom)
+              L ("PHASE14_DIAG_CLIENT_RECT={0},{1},{2},{3} size={4}x{5}" -f $diagClient.Left,$diagClient.Top,$diagClient.Right,$diagClient.Bottom,$diagClientW,$diagClientH)
+              L ("PHASE14_DIAG_CLIENT_ORIGIN_SCREEN={0},{1}" -f $diagOrigin.X,$diagOrigin.Y)
+              L ("PHASE14_DIAG_CAPTURE_SOURCE={0}x{1} DOWNSCALED={2}x{3}" -f $diagClientW,$diagClientH,$diagSampleW,$diagSampleH)'''
+          text=text.replace(anchor,anchor+'\n'+diag,1)
+
+          # Keep the previously proven readiness correction used by diagnostics;
+          # it does not modify the strict orange acceptance semantics.
+          old="              Start-Sleep -Milliseconds 2200\n              $base=[N14]::CaptureBaseline($hwnd)"
+          if text.count(old)!=1:
+              raise SystemExit('readiness diagnostic anchor changed')
+          new=r'''              $readyLuma=255.0
+              for($ready=0;$ready -lt 40;$ready++){
+                Start-Sleep -Milliseconds 250
+                $readyLuma=[N14]::CenterLuma($hwnd)
+                if($readyLuma -lt 245.0){break}
+              }
+              L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)
+              if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}
+              $base=[N14]::CaptureBaseline($hwnd)'''
+          text=text.replace(old,new,1)
+          Path('phase14_dpi_diag.ps1').write_text(text,encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          $probeCode=0
-          try { & .\phase14_final_pixel_probe.ps1; if($LASTEXITCODE){$probeCode=$LASTEXITCODE} }
-          catch { $probeCode=1; Write-Host ('PHASE14_FINAL_PIXEL_PROBE_CAUGHT=' + ($_ | Out-String)) }
-          Remove-Item .\phase14_final_pixel_probe.ps1 -Force -ErrorAction SilentlyContinue
-          if($probeCode){Write-Host 'PHASE14_FINAL_PIXEL_PROBE_SCREEN=NOT_CAPTURED';exit $probeCode}
-          Write-Host 'PHASE14_FINAL_PIXEL_PROBE_SCREEN=CAPTURED'
+
+          $diagCode=0
+          try { & .\phase14_dpi_diag.ps1; if($LASTEXITCODE){$diagCode=$LASTEXITCODE} }
+          catch { $diagCode=1; Write-Host ('PHASE14_DPI_DIAG_CAUGHT=' + ($_ | Out-String)) }
+          Remove-Item .\phase14_dpi_diag.ps1 -Force -ErrorAction SilentlyContinue
+          Write-Host "PHASE14_DPI_DIAG_STRICT_RESULT=$diagCode"
+          Write-Host 'PHASE14_DPI_DIAG_COMPLETE=PASS'
