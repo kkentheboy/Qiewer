@@ -1,7 +1,10 @@
 #include "embedded_preview_decode.h"
 #include "jpeg_icc_profile.h"
+#include "thumbnail_stream_format.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -79,6 +82,54 @@ std::vector<BYTE> MakeJpegWithIcc(
     return jpeg;
 }
 
+class MemoryStream final : public IStream {
+public:
+    explicit MemoryStream(std::vector<BYTE> bytes) : bytes_(std::move(bytes)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** object) override {
+        if (object) *object = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1u; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1u; }
+    HRESULT STDMETHODCALLTYPE Read(void* data, ULONG count, ULONG* read) override {
+        if (!data) return STG_E_INVALIDPOINTER;
+        const std::size_t remaining = position_ < bytes_.size() ? bytes_.size() - position_ : 0u;
+        const std::size_t actual = std::min<std::size_t>(remaining, count);
+        if (actual != 0u) std::memcpy(data, bytes_.data() + position_, actual);
+        position_ += actual;
+        if (read) *read = static_cast<ULONG>(actual);
+        return actual == count ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Seek(LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER* newPosition) override {
+        LONGLONG base = 0;
+        if (origin == STREAM_SEEK_SET) base = 0;
+        else if (origin == STREAM_SEEK_CUR) base = static_cast<LONGLONG>(position_);
+        else if (origin == STREAM_SEEK_END) base = static_cast<LONGLONG>(bytes_.size());
+        else return STG_E_INVALIDFUNCTION;
+        const LONGLONG next = base + move.QuadPart;
+        if (next < 0) return STG_E_INVALIDFUNCTION;
+        position_ = static_cast<std::size_t>(next);
+        if (newPosition) newPosition->QuadPart = static_cast<ULONGLONG>(position_);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE CopyTo(IStream*, ULARGE_INTEGER, ULARGE_INTEGER*, ULARGE_INTEGER*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Commit(DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Revert() override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Stat(STATSTG*, DWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Clone(IStream**) override { return E_NOTIMPL; }
+
+    std::size_t position() const noexcept { return position_; }
+
+private:
+    std::vector<BYTE> bytes_;
+    std::size_t position_ = 0u;
+};
+
 }  // namespace
 
 int main() {
@@ -134,6 +185,30 @@ int main() {
     CHECK(aiPreview.size() == 32u);
     CHECK(aiPreview[0] == 0xFFu && aiPreview[1] == 0xD8u &&
         aiPreview[30] == 0xFFu && aiPreview[31] == 0xD9u);
+
+    using fasticc::ThumbnailStreamFormat;
+    CHECK(fasticc::DetectThumbnailFormatFromPrefix(
+        {'8','B','P','S',0u,1u}) == ThumbnailStreamFormat::Psd);
+    CHECK(fasticc::DetectThumbnailFormatFromPrefix(
+        {'8','B','P','S',0u,2u}) == ThumbnailStreamFormat::Psb);
+    const std::string anonymousAi =
+        "%PDF-1.7\n<rdf:Description xmlns:illustrator=\"http://ns.adobe.com/illustrator/1.0/\">Adobe Illustrator</rdf:Description>";
+    CHECK(fasticc::DetectThumbnailFormatFromPrefix(
+        std::vector<BYTE>(anonymousAi.begin(), anonymousAi.end())) == ThumbnailStreamFormat::Ai);
+    const std::string anonymousPdf = "%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj";
+    CHECK(fasticc::DetectThumbnailFormatFromPrefix(
+        std::vector<BYTE>(anonymousPdf.begin(), anonymousPdf.end())) == ThumbnailStreamFormat::Pdf);
+    CHECK(fasticc::DetectThumbnailFormatFromPrefix({'N','O','P','E'}) == ThumbnailStreamFormat::Unknown);
+
+    MemoryStream stream({'8','B','P','S',0u,2u,0u,0u,0u,0u});
+    LARGE_INTEGER initial{};
+    initial.QuadPart = 7;
+    CHECK(stream.Seek(initial, STREAM_SEEK_SET, nullptr) == S_OK);
+    CHECK(stream.position() == 7u);
+    CHECK(fasticc::SniffThumbnailStreamFormat(&stream) == ThumbnailStreamFormat::Psb);
+    CHECK(stream.position() == 7u);
+    CHECK(std::wstring(fasticc::ThumbnailFormatLabel(ThumbnailStreamFormat::Psd)) == L"PSD");
+    CHECK(std::wstring(fasticc::ThumbnailFormatLabel(ThumbnailStreamFormat::Ai)) == L"AI");
 
     std::cout << "embedded preview decode tests passed\n";
     return 0;
