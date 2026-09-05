@@ -30,6 +30,39 @@ jobs:
           if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved fixed Release Qiewer.exe'}
           Write-Host 'PHASE14_FIXED_UI_ONLY_AUTHORITY=PASS'
 
+      - name: Build axis-clip A/B binary only
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          p=Path('src/main.cpp')
+          s=p.read_text(encoding='utf-8')
+          a=s.index('        ID2D1RoundedRectangleGeometry* maskGeometry = nullptr;')
+          b=s.index('        // Soft horizontal shoulders, saturated opaque centre.',a)
+          replacement='        renderTarget_->PushAxisAlignedClip(backgroundRect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);\n\n'
+          s=s[:a]+replacement+s[b:]
+          old='''        if (maskGeometry && metadataHudLayer_) renderTarget_->PopLayer();
+        else renderTarget_->PopAxisAlignedClip();
+        SafeRelease(maskGeometry);
+        SafeRelease(orange);'''
+          new='''        renderTarget_->PopAxisAlignedClip();
+        SafeRelease(orange);'''
+          if s.count(old)!=1:
+              raise SystemExit('navigation clip tail shape changed')
+          p.write_text(s.replace(old,new),encoding='utf-8')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- src/main.cpp
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'VS2022 BuildTools not found'}
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $repo=(Get-Location).Path
+          cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Write-Host 'PHASE14_AB_AXIS_CLIP_BUILD=PASS'
+
       - name: Resolve interactive Explorer session
         shell: powershell
         run: |
@@ -96,4 +129,4 @@ jobs:
       - name: Final Phase 14 UI authority summary
         shell: powershell
         run: |
-          Write-Host 'PHASE14_FINAL_UI_AUTHORITY=PASS isolated SYSTEM Session1 + controlled settings + initial-visible readiness + unchanged navigation/band thresholds'
+          Write-Host 'PHASE14_AB_AXIS_CLIP_UI=PASS isolated SYSTEM Session1 + controlled settings + initial-visible readiness + unchanged navigation/band thresholds'
