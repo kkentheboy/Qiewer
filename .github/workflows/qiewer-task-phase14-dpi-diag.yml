@@ -8,113 +8,125 @@ on:
       - .github/workflows/qiewer-task-phase14-dpi-diag.yml
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  phase14-dpi-diag:
+  phase14-dpi-fix:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           clean: false
           fetch-depth: 50
 
-      - name: Guard unchanged product and preserved executable
+      - name: Apply proven sampler DPI fix and rebuild clean product binary
         shell: powershell
         run: |
-          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'main.cpp product drift'}
-          if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved Qiewer.exe'}
-          Write-Host 'PHASE14_DPI_DIAG_PRODUCT_GUARD=PASS'
+          $ErrorActionPreference='Stop'
+          $branch='fix/explorer-thumbnail-ui-feedback-09105'
+          $gate='.github/workflows/qiewer-task-phase14-ui-only.yml'
 
-      - name: Resolve interactive Explorer session
-        shell: powershell
-        run: |
-          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
-          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
-          $target=[int]$explorers[0].SessionId
-          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "PHASE14_INTERACTIVE_SESSION=$target"
+          # Restore the real product source first. The previous final-pixel probe
+          # intentionally modified the runner worktree only and may have left a
+          # diagnostic executable in build/. Nothing from that probe may enter
+          # the formal Gate.
+          git checkout -- src/main.cpp
+          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){
+            throw 'main.cpp product drift before clean rebuild'
+          }
 
-      - name: Run strict sampler with diagnostic-only DPI logging
-        shell: powershell
-        run: |
           @'
           from pathlib import Path
-          import re
 
-          src=Path('.github/workflows/qiewer-task-phase14-ui-only.yml').read_text(encoding='utf-8').splitlines()
-          step='      - name: Live fast-browse metadata-band animation in isolated Session1 SYSTEM identity'
-          try: i=src.index(step)
-          except ValueError: raise SystemExit('strict acceptance step missing')
-          if src[i+1].strip()!='shell: powershell' or src[i+2].strip()!='run: |':
-              raise SystemExit('strict acceptance step shape changed')
-          out=[]
-          for line in src[i+3:]:
-              if line.startswith('      - name: '): break
-              if line.startswith('          '): out.append(line[10:])
-              elif line.strip()=='': out.append('')
-              else: raise SystemExit('unexpected strict step indentation: '+line)
-          text='\n'.join(out)+'\n'
-          if 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' not in text:
-              raise SystemExit('strict acceptance body incomplete')
+          path=Path('.github/workflows/qiewer-task-phase14-ui-only.yml')
+          before=path.read_text(encoding='utf-8')
+          after=before
+
+          old_hash='41de72f730f9766de12959a3e991c760ffcef399'
+          current_hash='525875a38045b7e2342856d834780a2293fc01a6'
+          if after.count(old_hash)!=1:
+              raise SystemExit(f'expected one stale product guard, got {after.count(old_hash)}')
+          after=after.replace(old_hash,current_hash,1)
 
           pinvoke='[DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out R14 r);'
-          if text.count(pinvoke)!=1: raise SystemExit('GetClientRect PInvoke anchor changed')
-          text=text.replace(pinvoke,pinvoke+'\n'
-              '  [DllImport("user32.dll")]public static extern bool GetWindowRect(IntPtr h,out R14 r);\n'
-              '  [DllImport("user32.dll")]public static extern uint GetDpiForWindow(IntPtr h);\n'
-              '  [DllImport("user32.dll")]public static extern IntPtr GetThreadDpiAwarenessContext();\n'
-              '  [DllImport("user32.dll")]public static extern int GetAwarenessFromDpiAwarenessContext(IntPtr value);\n'
-              '  [DllImport("user32.dll")]public static extern IntPtr GetDC(IntPtr h);\n'
-              '  [DllImport("user32.dll")]public static extern int ReleaseDC(IntPtr h,IntPtr dc);\n'
-              '  [DllImport("gdi32.dll")]public static extern int GetDeviceCaps(IntPtr dc,int index);',1)
+          dpi_decl='[DllImport("user32.dll")]public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);'
+          if after.count(pinvoke)!=1:
+              raise SystemExit(f'expected one GetClientRect declaration, got {after.count(pinvoke)}')
+          if dpi_decl in after:
+              raise SystemExit('sampler DPI declaration already present unexpectedly')
+          after=after.replace(pinvoke,pinvoke+'\n            '+dpi_decl,1)
 
-          pat=re.compile(r"(?m)^(?P<i>[ \t]*)if\(\$hwnd -eq \[IntPtr\]::Zero\)\{throw 'No Qiewer window'\}[ \t]*$")
-          hits=list(pat.finditer(text))
-          if len(hits)!=1: raise SystemExit(f'expected one hwnd guard, got {len(hits)}')
-          indent=hits[0].group('i')
-          diag_lines=[
-              '$diagClient=New-Object R14',
-              '$diagWindow=New-Object R14',
-              '$diagOrigin=New-Object P14',
-              "if(-not [N14]::GetClientRect($hwnd,[ref]$diagClient)){throw 'diag GetClientRect failed'}",
-              "if(-not [N14]::GetWindowRect($hwnd,[ref]$diagWindow)){throw 'diag GetWindowRect failed'}",
-              "if(-not [N14]::ClientToScreen($hwnd,[ref]$diagOrigin)){throw 'diag ClientToScreen failed'}",
-              '$diagDpi=[N14]::GetDpiForWindow($hwnd)',
-              '$diagCtx=[N14]::GetThreadDpiAwarenessContext()',
-              '$diagAwareness=[N14]::GetAwarenessFromDpiAwarenessContext($diagCtx)',
-              '$diagDc=[N14]::GetDC([IntPtr]::Zero)',
-              "if($diagDc -eq [IntPtr]::Zero){throw 'diag GetDC failed'}",
-              'try {',
-              '  $diagLogicalW=[N14]::GetDeviceCaps($diagDc,8)',
-              '  $diagLogicalH=[N14]::GetDeviceCaps($diagDc,10)',
-              '  $diagPhysicalW=[N14]::GetDeviceCaps($diagDc,118)',
-              '  $diagPhysicalH=[N14]::GetDeviceCaps($diagDc,117)',
-              '} finally { $null=[N14]::ReleaseDC([IntPtr]::Zero,$diagDc) }',
-              '$diagClientW=$diagClient.Right-$diagClient.Left',
-              '$diagClientH=$diagClient.Bottom-$diagClient.Top',
-              '$diagSampleW=[Math]::Min(1200,$diagClientW)',
-              '$diagSampleH=[Math]::Max(1,[int][Math]::Round(([double]$diagClientH*$diagSampleW)/[Math]::Max(1,$diagClientW)))',
-              '$diagScaleX=if($diagLogicalW -gt 0){[double]$diagPhysicalW/[double]$diagLogicalW}else{0.0}',
-              '$diagScaleY=if($diagLogicalH -gt 0){[double]$diagPhysicalH/[double]$diagLogicalH}else{0.0}',
-              'L ("PHASE14_DIAG_SAMPLER_DPI_AWARENESS={0} hwndDpi={1}" -f $diagAwareness,$diagDpi)',
-              'L ("PHASE14_DIAG_DEVICE_LOGICAL={0}x{1} DEVICE_PHYSICAL={2}x{3} scale={4:N3}x{5:N3}" -f $diagLogicalW,$diagLogicalH,$diagPhysicalW,$diagPhysicalH,$diagScaleX,$diagScaleY)',
-              'L ("PHASE14_DIAG_WINDOW_RECT={0},{1},{2},{3}" -f $diagWindow.Left,$diagWindow.Top,$diagWindow.Right,$diagWindow.Bottom)',
-              'L ("PHASE14_DIAG_CLIENT_RECT={0},{1},{2},{3} size={4}x{5}" -f $diagClient.Left,$diagClient.Top,$diagClient.Right,$diagClient.Bottom,$diagClientW,$diagClientH)',
-              'L ("PHASE14_DIAG_CLIENT_ORIGIN_SCREEN={0},{1}" -f $diagOrigin.X,$diagOrigin.Y)',
-              'L ("PHASE14_DIAG_CAPTURE_SOURCE={0}x{1} DOWNSCALED={2}x{3}" -f $diagClientW,$diagClientH,$diagSampleW,$diagSampleH)',
-          ]
-          replacement=hits[0].group(0)+'\n'+'\n'.join(indent+x for x in diag_lines)
-          text=pat.sub(lambda _: replacement,text,count=1)
-          Path('phase14_dpi_diag.ps1').write_text(text,encoding='utf-8-sig')
+          anchor='"@ -ReferencedAssemblies $drawing\n\n            $images=@()'
+          if after.count(anchor)!=1:
+              raise SystemExit(f'expected one sampler Add-Type close anchor, got {after.count(anchor)}')
+          dpi_block='''"@ -ReferencedAssemblies $drawing
+
+            # Screen geometry APIs and Graphics.CopyFromScreen must share the
+            # same physical-pixel coordinate space as the 150%-DPI Qiewer HWND.
+            # The Session1 SYSTEM PowerShell host defaults to DPI_UNAWARE, which
+            # virtualizes GetClientRect/ClientToScreen and clipped the lower/right
+            # 1/3 of the real 4K client from the strict visual sampler.
+            $previousDpiContext=[N14]::SetThreadDpiAwarenessContext([IntPtr](-4))
+            if($previousDpiContext -eq [IntPtr]::Zero){throw 'Failed to set strict sampler Per-Monitor-V2 DPI awareness'}
+            L 'PHASE14_SCREEN_SAMPLER_DPI_AWARENESS=PER_MONITOR_V2'
+
+            $images=@()'''
+          after=after.replace(anchor,dpi_block,1)
+
+          # Prove this transform changes only the current product hash guard and
+          # the sampler coordinate-space declaration/activation. Acceptance
+          # thresholds, orange predicate, burst timing and sample cadence stay byte-identical.
+          normalized=after
+          normalized=normalized.replace(current_hash,old_hash,1)
+          normalized=normalized.replace(pinvoke+'\n            '+dpi_decl,pinvoke,1)
+          normalized=normalized.replace(dpi_block,anchor,1)
+          if normalized!=before:
+              raise SystemExit('unexpected strict Gate content changed outside DPI fix/product guard')
+
+          for required in (
+              'r>=220&&g>=58&&g<=135&&b<=70&&(r-g)>=95&&(g-b)>=25',
+              'for($k=0;$k -lt 5;$k++)',
+              'for($f=0;$f -lt 28;$f++){Start-Sleep -Milliseconds 25;',
+              "if($active.Count -lt 3){throw 'No baseline-subtracted navigation orange band became visible'}",
+              "if($sig.Count -lt 3){throw 'Navigation orange band remained pixel-identical across ticker frames'}",
+              "if($cxRange -lt 2.0){throw 'Navigation orange band did not move horizontally across the metadata HUD'}",
+          ):
+              if required not in after:
+                  raise SystemExit('strict acceptance invariant missing: '+required)
+
+          path.write_text(after,encoding='utf-8',newline='\n')
+          print('PHASE14_DPI_FIX_TRANSFORM=PASS')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- $gate
+          if($LASTEXITCODE){exit $LASTEXITCODE}
 
-          $code=0
-          try { & .\phase14_dpi_diag.ps1; if($LASTEXITCODE){$code=$LASTEXITCODE} }
-          catch { $code=1; Write-Host ('PHASE14_DPI_DIAG_CAUGHT=' + ($_ | Out-String)) }
-          Remove-Item .\phase14_dpi_diag.ps1 -Force -ErrorAction SilentlyContinue
-          Write-Host "PHASE14_DPI_DIAG_STRICT_RESULT=$code"
-          # This workflow is diagnostic-only; a red strict result is expected here.
-          Write-Host 'PHASE14_DPI_DIAG_COMPLETE=PASS'
+          $changed=@(git diff --name-only)
+          if($changed.Count -ne 1 -or $changed[0] -ne $gate){
+            Write-Host ($changed -join "`n")
+            throw 'DPI fix changed files outside strict Gate workflow'
+          }
+
+          # Force recompilation of clean main.cpp so build/Qiewer.exe cannot be
+          # the earlier final-pixel instrumentation binary.
+          Remove-Item 'build\CMakeFiles\Qiewer.dir\src\main.cpp.obj' -Force -ErrorAction SilentlyContinue
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'VS2022 BuildTools not found'}
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat';$repo=(Get-Location).Path
+          cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){
+            throw 'product source changed during clean rebuild'
+          }
+          Write-Host 'PHASE14_CLEAN_PRODUCT_REBUILD=PASS'
+
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- $gate
+          git commit -m 'test: make Phase 14 screen sampler DPI aware'
+          if($LASTEXITCODE){throw 'Phase 14 DPI Gate fix commit failed'}
+          git push origin "HEAD:$branch"
+          if($LASTEXITCODE){throw 'Phase 14 DPI Gate fix push failed'}
+          Write-Host 'PHASE14_DPI_GATE_FIX_PUSH=PASS'
