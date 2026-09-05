@@ -7156,7 +7156,7 @@ private:
 
             case kMessageUiFeedbackTick:
                 if (uiFeedbackTicker_.Acknowledge(static_cast<std::uint64_t>(wParam))) {
-                    AdvanceUiFeedbackAnimation();
+                    AdvanceUiFeedbackFrame(GetTickCount64());
                 }
                 return 0;
 
@@ -8061,7 +8061,7 @@ private:
                     return 0;
                 }
                 if (wParam == kUiFeedbackTimerId) {
-                    AdvanceUiFeedbackAnimation();
+                    AdvanceUiFeedbackFrame(GetTickCount64());
                     return 0;
                 }
                 if (wParam == kModeGuidanceExpiryTimerId) {
@@ -10943,49 +10943,51 @@ private:
         InvalidateImagePresentation();
     }
 
-    void RefreshUiFeedbackTicker() {
-        if (shuttingDown_.load(std::memory_order_acquire)) {
-            uiFeedbackTicker_.Stop();
-            if (uiFeedbackTimerArmed_) {
-                KillTimer(hwnd_, kUiFeedbackTimerId);
-                uiFeedbackTimerArmed_ = false;
-            }
-            uiFeedbackTickerIntervalMs_ = 0u;
-            uiFeedbackLastAdvanceAt_ = 0u;
-            return;
-        }
-        // RefreshUiFeedbackTicker is called from more places than the animation
-        // tick itself. Retire an already-expired navigation epoch here as well,
-        // otherwise a late frame can stop the ticker before the cleanup tick runs.
-        FinalizeExpiredNavigationFeedback();
-        const bool shouldRun = UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback();
-        if (shouldRun) {
-            const UINT interval = UiFeedbackTickIntervalMs();
-            if ((uiFeedbackTicker_.Running() || uiFeedbackTimerArmed_) &&
-                uiFeedbackTickerIntervalMs_ != interval) {
-                uiFeedbackTicker_.Stop();
-                if (uiFeedbackTimerArmed_) {
-                    KillTimer(hwnd_, kUiFeedbackTimerId);
-                    uiFeedbackTimerArmed_ = false;
-                }
-            }
-            if (!uiFeedbackTicker_.Running() && !uiFeedbackTimerArmed_) {
-                if (!uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)) {
-                    uiFeedbackTimerArmed_ = SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr) != 0u;
-                }
-                uiFeedbackTickerIntervalMs_ = interval;
-                uiFeedbackLastAdvanceAt_ = 0u;
-            }
-        } else {
-            uiFeedbackTicker_.Stop();
-            if (uiFeedbackTimerArmed_) {
-                KillTimer(hwnd_, kUiFeedbackTimerId);
-                uiFeedbackTimerArmed_ = false;
-            }
-            uiFeedbackTickerIntervalMs_ = 0u;
-            uiFeedbackLastAdvanceAt_ = 0u;
-        }
+    void StopUiFeedbackTickerIfIdle() {
+    if (!hwnd_) return;
+    if (!shuttingDown_ && UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) return;
+    uiFeedbackTicker_.Stop();
+    KillTimer(hwnd_, kUiFeedbackTimerId);
+    uiFeedbackTickerIntervalMs_ = 0u;
+    lastUiFeedbackAdvanceMs_ = 0ull;
+}
+
+void EnsureUiFeedbackTickerRunning() {
+    if (!hwnd_) return;
+    if (shuttingDown_) {
+        StopUiFeedbackTickerIfIdle();
+        return;
     }
+    FinalizeExpiredNavigationFeedback();
+    if (!UiFeedbackNeedsTicks() || !WindowCanAnimateUiFeedback()) {
+        StopUiFeedbackTickerIfIdle();
+        return;
+    }
+    const UINT interval = DesiredUiFeedbackIntervalMs();
+    if (interval != uiFeedbackTickerIntervalMs_) {
+        uiFeedbackTicker_.Stop();
+        KillTimer(hwnd_, kUiFeedbackTimerId);
+        uiFeedbackTickerIntervalMs_ = interval;
+    }
+    if (uiFeedbackTicker_.running()) {
+        KillTimer(hwnd_, kUiFeedbackTimerId);
+        return;
+    }
+    if (uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)) {
+        KillTimer(hwnd_, kUiFeedbackTimerId);
+    } else {
+        SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr);
+    }
+}
+
+void RefreshUiFeedbackTicker() {
+    if (!hwnd_) return;
+    if (!shuttingDown_ && UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
+        EnsureUiFeedbackTickerRunning();
+    } else {
+        StopUiFeedbackTickerIfIdle();
+    }
+}
 
     static float EaseInOutCubic(float t) noexcept {
         return t < 0.5f
@@ -11566,8 +11568,8 @@ private:
         }
     }
 
-    void AdvanceUiFeedbackAnimation() {
-        const ULONGLONG feedbackNow = GetTickCount64();
+    void AdvanceUiFeedbackFrame(ULONGLONG nowMs) {
+        const ULONGLONG feedbackNow = nowMs;
         if (processingProgress_.active && processingProgress_.finishing &&
             feedbackNow >= processingProgress_.finishStartedAt &&
             feedbackNow - processingProgress_.finishStartedAt >= kProcessingProgressFinishDurationMs) {
