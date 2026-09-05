@@ -51,3 +51,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'UI feedback integration commit failed' }
           git push origin "HEAD:$branch"
           if ($LASTEXITCODE -ne 0) { throw 'UI feedback integration push failed' }
+
+# Retry after correcting only the multiline fallback-call precondition.
