@@ -19,7 +19,7 @@ release_core = read("build_release_core.bat")
 installer = read("installer/Qiewer.iss")
 installer_core = read("installer/Qiewer_core.iss")
 
-assert 'set(QIEWER_VERSION "4.5.167")' in cmake
+assert 'set(QIEWER_VERSION "4.5.168")' in cmake
 assert '#define RESTORE_SDK_ABI_MAJOR 1u' in sdk
 assert '#define RESTORE_SDK_ABI_MINOR 1u' in sdk
 assert "restore_context_process" in sdk and "restore_context_cancel" in sdk

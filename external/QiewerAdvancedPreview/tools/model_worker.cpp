@@ -426,6 +426,10 @@ private:
         if (!ReadPath(payload.pathChars, path)) return false;
 
         const std::uint64_t generation = header.generation.Value();
+        if (sharedTexture_ &&
+            (sharedDescriptor_.width != payload.width || sharedDescriptor_.height != payload.height)) {
+            ReleaseCommittedSurfaceOnly();
+        }
         session_.Resize(payload.width, payload.height);
         qiewer::preview::PreparedPreview prepared;
         std::wstring error;
@@ -441,7 +445,6 @@ private:
             return SendResult(header, Status::Ok, {});
         }
 
-        ReleaseCommittedSurfaceOnly();
         session_.ClearForNavigation();
         if (!session_.Commit(std::move(prepared), generation, path)) {
             return SendError(header, Status::LoadFailed, L"3D worker: model commit rejected.");
@@ -464,7 +467,6 @@ private:
             return SendError(header, Status::NoStagedModel, L"3D worker: staged model is unavailable or stale.");
         }
         const std::wstring path = stagedPath_;
-        ReleaseCommittedSurfaceOnly();
         session_.ClearForNavigation();
         if (!session_.Commit(std::move(*staged_), generation, path)) {
             staged_.reset();
@@ -572,11 +574,8 @@ private:
         sharedDescriptor_.handleType = fasticc::ipc::HandleType::DxgiNtHandle;
         ++resourceId_;
         if (resourceId_ == 0u) ++resourceId_;
-        ++leaseId_;
-        if (leaseId_ == 0u) ++leaseId_;
         lease_ = {};
         lease_.resourceId = resourceId_;
-        lease_.leaseId = leaseId_;
         lease_.byteSize = sharedDescriptor_.byteSize;
         lease_.handleType = fasticc::ipc::HandleType::DxgiNtHandle;
         return true;
@@ -599,6 +598,9 @@ private:
                 0u, FALSE, DUPLICATE_SAME_ACCESS) || !parentHandle) {
             return SendError(request, Status::HandleTransferFailed, L"3D worker: shared handle transfer failed.");
         }
+        ++leaseId_;
+        if (leaseId_ == 0u) ++leaseId_;
+        lease_.leaseId = leaseId_;
         lease_.handleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parentHandle));
         SurfaceReadyPayload payload{};
         payload.surface = sharedDescriptor_;
@@ -658,11 +660,11 @@ private:
     }
 
     void ReleaseCommittedSurfaceOnly() noexcept {
-        // The worker reuses one D3D11 device/context across scene generations.
-        // Synchronously retire context bindings and complete pending GPU work
-        // before dropping shared-surface and scene references, ensuring the
-        // driver and DXGI runtime reclaim allocations without memory growth.
-        session_.RetireGpuPipeline();
+    // The worker reuses one D3D11 device/context across scene generations.
+    // Synchronously retire context bindings and complete pending GPU work
+    // before dropping shared-surface and scene references, ensuring the
+    // driver and DXGI runtime reclaim allocations without memory growth.
+    session_.RetireGpuPipeline();
         sharedHandle_.Reset();
         sharedMutex_.Reset();
         sharedTexture_.Reset();
@@ -679,7 +681,8 @@ private:
         session_.ClearForNavigation();
         currentPath_.clear();
         currentGeneration_ = 0u;
-        ReleaseCommittedSurfaceOnly();
+        lease_.handleValue = 0u;
+        hasEnvironment_ = false;
     }
 
     HANDLE commandRead_ = nullptr;

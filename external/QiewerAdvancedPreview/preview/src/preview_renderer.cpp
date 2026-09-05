@@ -385,7 +385,15 @@ bool D3D11PreviewRenderer::PrepareModel(const ModelData&m,PreparedModel&out,std:
 bool D3D11PreviewRenderer::PrepareHdr(const HdrImageData&img,bool buildMips,PreparedImage&out,std::wstring&error) const{out={};if(!CreateHdrTexture(img,buildMips,out.texture,out.srv,error))return false;out.width=img.width;out.height=img.height;out.equirectangular=img.explicitEquirectangular;out.suggestedEquirectangular=img.suggestedEquirectangular;out.hdrImage=true;return true;}
 bool D3D11PreviewRenderer::PrepareLdrImage(const TextureImagePtr&img,PreparedImage&out,std::wstring&error) const{out={};if(!img||img->empty()){error=L"图片数据为空。";return false;}out.hdrImage=DdsPayloadIsHdr(img);out.srv=CreateLdrTexture(img,!out.hdrImage);if(!out.srv){error=L"创建 TGA/DDS GPU 纹理失败，格式可能不受当前 D3D11 路径支持。";return false;}ComPtr<ID3D11Resource>res;out.srv->GetResource(&res);if(res)res.As(&out.texture);out.width=img->width;out.height=img->height;return true;}
 
-void D3D11PreviewRenderer::ReleaseModelContent(){vb_.Reset();ib_.Reset();materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};}
+void D3D11PreviewRenderer::ReleaseModelContent(){
+    if(ctx_){
+        ID3D11Buffer* nullVertexBuffer=nullptr;
+        UINT zero=0u;
+        ctx_->IASetVertexBuffers(0u,1u,&nullVertexBuffer,&zero,&zero);
+        ctx_->IASetIndexBuffer(nullptr,DXGI_FORMAT_R32_UINT,0u);
+    }
+    vb_.Reset();ib_.Reset();materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};
+}
 void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;}
 
 void D3D11PreviewRenderer::CommitModel(PreparedModel&&m){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();vb_=std::move(m.vb);ib_=std::move(m.ib);submeshes_=std::move(m.submeshes);materials_=std::move(m.materials);boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;materialPreview_=m.materialPreview;mode_=Mode::Model;environmentEnabled_=true;ResetView();}
