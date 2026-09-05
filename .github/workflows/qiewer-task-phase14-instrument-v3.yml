@@ -30,16 +30,11 @@ jobs:
           $needle = "s=insert_after(s,'void DisplayLoadedImage(',"
           if(-not $text.Contains($needle)){throw 'V2 insertion anchor missing'}
           $extra = @'
-s=insert_after(s,'void DrawNavigationMetadataBand(',
-    'const float center = movingCenter + (boxCenter - movingCenter) * expansion;',
-    '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-state now=" + std::to_wstring(now) + L" elapsed=" + std::to_wstring(motionElapsed) + L" phase=" + std::to_wstring(phase) + L" expansion=" + std::to_wstring(expansion) + L" bandWidth=" + std::to_wstring(bandWidth) + L" center=" + std::to_wstring(center));')
-s=insert_after(s,'void Paint()',
-    'const D2D1_RECT_F paintRect = D2D1::RectF(',
-    '')
-'@
-          # Add draw-state only; avoid touching Paint because its RectF initializer spans lines.
-          $extra = ($extra -split "s=insert_after\(s,'void Paint\(\)'",2)[0]
-          $text = $text.Replace($needle, $extra + $needle)
+          s=insert_after(s,'void DrawNavigationMetadataBand(',
+              'const float center = movingCenter + (boxCenter - movingCenter) * expansion;',
+              '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-state now=" + std::to_wstring(now) + L" elapsed=" + std::to_wstring(motionElapsed) + L" phase=" + std::to_wstring(phase) + L" expansion=" + std::to_wstring(expansion) + L" bandWidth=" + std::to_wstring(bandWidth) + L" center=" + std::to_wstring(center));')
+          '@
+          $text = $text.Replace($needle, $extra + "`n" + $needle)
           $text = $text.Replace('$count -ne 4','$count -ne 5').Replace('expected 4 NAVDBG markers','expected 5 NAVDBG markers')
           Set-Content $dst $text -Encoding UTF8
           & $dst
