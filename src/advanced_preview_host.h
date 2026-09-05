@@ -25,6 +25,11 @@ class AdvancedPreviewHost {
 public:
     enum class CompletionKind : std::uint8_t { Probe, Browse2D, Advanced, Environment, Export };
 
+    struct ParentOverlayOcclusion {
+        RECT rect{};
+        int cornerRadiusPx = 0;
+    };
+
     struct Completion {
         CompletionKind kind = CompletionKind::Probe;
         std::wstring path;
@@ -71,10 +76,11 @@ public:
                                 const std::wstring& currentPath) const;
 
     void Resize(const RECT& viewport, bool allowGpuResize = true);
-    // The D3D swap-chain is a child HWND. Parent-painted floating toolbar chrome
-    // would otherwise be clipped by that child even when toolbar button HWNDs are
-    // above it. Exclude the toolbar footprint from the child region so the parent
-    // can paint the panel/snapshot atomically over 3D/HDR content.
+    // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise
+    // be hidden behind that child even when child-HWND controls are ordered above it.
+    // Exclude all parent-painted overlay footprints from the child region so parent
+    // D2D and child D3D compose into one visible surface.
+    void SetParentOverlayOcclusions(const std::vector<ParentOverlayOcclusion>& parentOverlays);
     void SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx = 0);
     void RefreshSurfaceVisibility();
     void HideSurface();
@@ -156,14 +162,10 @@ private:
     HWND surface_ = nullptr;
     bool surfaceReady_ = false;
     bool initialized_ = false;
-    // Keep the requested hole in owner-client coordinates. The applied window
-    // region is surface-local and must be rebuilt whenever the D3D child moves
-    // or resizes; otherwise SetWindowRgn keeps clipping against stale geometry.
-    RECT parentOverlayRequestedRect_{};
-    int parentOverlayRequestedRadiusPx_ = 0;
-    bool parentOverlayRequested_ = false;
-    RECT parentOverlayOcclusion_{};
-    int parentOverlayOcclusionRadiusPx_ = 0;
+    // Keep requested holes in owner-client coordinates. Applied holes are
+    // surface-local and are rebuilt whenever the D3D child moves or resizes.
+    std::vector<ParentOverlayOcclusion> parentOverlayRequested_;
+    std::vector<ParentOverlayOcclusion> parentOverlayApplied_;
     LONG parentOverlaySurfaceWidth_ = 0;
     LONG parentOverlaySurfaceHeight_ = 0;
     bool parentOverlayOcclusionActive_ = false;

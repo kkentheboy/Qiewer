@@ -22799,9 +22799,10 @@ void RefreshUiFeedbackTicker() {
 
     void DrawCurrentImageInfo(const D2D1_RECT_F&) {
         currentImageInfoHitRect_ = D2D1::RectF();
+        currentImageFormatBadgeRect_ = D2D1::RectF();
         if (!renderTarget_ || !imageInfoTextFormat_ ||
             workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
-            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) return;
+            SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         float infoOpacity = 1.0f;
         if (normalThumbnailBrowserState_.visible) {
             if (!normalThumbnailBrowserState_.closing) {
@@ -22824,9 +22825,9 @@ void RefreshUiFeedbackTicker() {
                 }
             }
         }
-        if (infoOpacity <= 0.001f) return;
+        if (infoOpacity <= 0.001f) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         const bool retainedDuringNavigation = navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty();
-        if (!currentImage_ && !retainedDuringNavigation) return;
+        if (!currentImage_ && !retainedDuringNavigation) { SyncAdvancedPreviewToolbarOcclusion(); return; }
 
         const std::wstring path = CurrentSourcePath();
         const bool transientSource = path.empty() && !transientSourceDisplayName_.empty();
@@ -22860,7 +22861,7 @@ void RefreshUiFeedbackTicker() {
             const auto outputDimensions = ResolveDisplayedOutputDimensions();
             const UINT width = outputDimensions.first;
             const UINT height = outputDimensions.second;
-            if (width == 0u || height == 0u) return;
+            if (width == 0u || height == 0u) { SyncAdvancedPreviewToolbarOcclusion(); return; }
 
             const std::uint64_t fileBytes = transientSource
                 ? transientSourceFileSize_ : currentSourceFileSize_;
@@ -22908,6 +22909,7 @@ void RefreshUiFeedbackTicker() {
             expandedText = text;
             formatLabel = lastMetadataHudFormat_;
         } else {
+            SyncAdvancedPreviewToolbarOcclusion();
             return;
         }
 
@@ -23011,6 +23013,8 @@ void RefreshUiFeedbackTicker() {
             combinedRect.left, combinedRect.top,
             formatBadgeRect.left - activeFormatGap, combinedRect.bottom) : combinedRect;
         currentImageInfoHitRect_ = backgroundRect;
+        currentImageFormatBadgeRect_ = hasFormatLabel ? formatBadgeRect : D2D1::RectF();
+        SyncAdvancedPreviewToolbarOcclusion();
 
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrush(
             D2D1::ColorF(0.76f, 0.76f, 0.76f, 0.42f * infoOpacity));
@@ -27098,29 +27102,42 @@ void RefreshUiFeedbackTicker() {
 
     void SyncAdvancedPreviewToolbarOcclusion() {
         if (!advancedPreviewHost_.SurfaceReady()) return;
-        if (!PreviewSurfacePresentationActiveOrPending() ||
-            toolbarSuppressedForLiveWindowResize_ || !startupControlsVisible_) {
-            advancedPreviewHost_.SetParentOverlayOcclusion(nullptr);
+        if (!PreviewSurfacePresentationActiveOrPending()) {
+            advancedPreviewHost_.SetParentOverlayOcclusions({});
             return;
         }
+
         RECT client{};
         GetClientRect(hwnd_, &client);
-        const D2D1_RECT_F panel = ToolbarPanelRect();
-        if (panel.right <= static_cast<float>(client.left) || panel.left >= static_cast<float>(client.right) ||
-            panel.bottom <= static_cast<float>(client.top) || panel.top >= static_cast<float>(client.bottom)) {
-            advancedPreviewHost_.SetParentOverlayOcclusion(nullptr);
-            return;
+        std::vector<fasticc::AdvancedPreviewHost::ParentOverlayOcclusion> occlusions;
+        const auto appendOcclusion = [&](const D2D1_RECT_F& rect, int cornerRadiusPx) {
+            if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+            RECT cut{
+                static_cast<LONG>(std::floor(rect.left)),
+                static_cast<LONG>(std::floor(rect.top)),
+                static_cast<LONG>(std::ceil(rect.right)),
+                static_cast<LONG>(std::ceil(rect.bottom))};
+            RECT clipped{};
+            if (IntersectRect(&clipped, &client, &cut) &&
+                clipped.right > clipped.left && clipped.bottom > clipped.top) {
+                occlusions.push_back(
+                    fasticc::AdvancedPreviewHost::ParentOverlayOcclusion{cut, std::max(0, cornerRadiusPx)});
+            }
+        };
+
+        if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_) {
+            appendOcclusion(ToolbarPanelRect(), Ui(static_cast<int>(kToolbarPanelRadius)));
         }
-        // The D3D child hole is the same rounded capsule the parent paints. Do not
-        // expand it with a rectangular bleed: the four square bleed corners expose
-        // the parent backdrop and are perceived as a black/gray toolbar border.
-        RECT cut{
-            static_cast<LONG>(std::floor(panel.left)),
-            static_cast<LONG>(std::floor(panel.top)),
-            static_cast<LONG>(std::ceil(panel.right)),
-            static_cast<LONG>(std::ceil(panel.bottom))};
-        advancedPreviewHost_.SetParentOverlayOcclusion(
-            &cut, Ui(static_cast<int>(kToolbarPanelRadius)));
+
+        const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
+            !IsCompareVisualMode() && !SequenceActive() && !IsChromaMode() &&
+            !pdfRuntime_.DocumentActive() &&
+            (currentImage_ || (navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty()));
+        if (metadataEligible) {
+            appendOcclusion(currentImageInfoHitRect_, Ui(5));
+            appendOcclusion(currentImageFormatBadgeRect_, Ui(5));
+        }
+        advancedPreviewHost_.SetParentOverlayOcclusions(occlusions);
     }
 
     void RevealToolbarForAdvancedPreview() {
@@ -46686,6 +46703,7 @@ private:
     ULONGLONG currentImageInfoExpansionStartedAt_ = 0u;
     std::wstring currentImageInfoExpandedPath_;
     D2D1_RECT_F currentImageInfoHitRect_{};
+    D2D1_RECT_F currentImageFormatBadgeRect_{};
     std::unordered_map<std::wstring, ThumbnailImageCacheEntry> thumbnailImageCache_;
     std::unordered_map<std::wstring, ThumbnailBitmapCacheEntry> thumbnailBitmaps_;
     std::unordered_map<std::wstring, std::wstring> thumbnailDisplayLabelCache_;
