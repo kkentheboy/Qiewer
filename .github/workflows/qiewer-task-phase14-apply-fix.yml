@@ -1,0 +1,65 @@
+name: Qiewer Task Phase 14 Apply Fix
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-apply-fix.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply-phase14-fix:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact task head preserving build fixture
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+      - name: Apply sized-layer invalidation and build Qiewer
+        shell: powershell
+        run: |
+          $actual=(git rev-parse HEAD).Trim()
+          if($actual -ne $env:GITHUB_SHA){throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual"}
+          $blob=(git hash-object src/main.cpp).Trim()
+          if($blob -ne '41de72f730f9766de12959a3e991c760ffcef399'){throw "Unexpected src/main.cpp blob $blob"}
+          @'
+          from pathlib import Path
+          p=Path('src/main.cpp')
+          s=p.read_text(encoding='utf-8')
+          old='renderTarget_->Resize(D2D1::SizeU(width, height));'
+          new='renderTarget_->Resize(D2D1::SizeU(width, height));\n                            SafeRelease(metadataHudLayer_);'
+          count=s.count(old)
+          if count != 3:
+              raise SystemExit(f'expected 3 render-target resize sites, got {count}')
+          s=s.replace(old,new)
+          p.write_text(s,encoding='utf-8')
+          '@ | python -X utf8 -
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git diff --check -- src/main.cpp
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $resetCount=(Select-String -Path src/main.cpp -Pattern 'SafeRelease\(metadataHudLayer_\);' -AllMatches).Matches.Count
+          if($resetCount -ne 5){throw "Expected 5 metadataHudLayer releases including lifetime/error paths, got $resetCount"}
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'VS2022 BuildTools not found'}
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $repo=(Get-Location).Path
+          $cmd='call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer'
+          cmd.exe /d /s /c $cmd
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          $newBlob=(git hash-object src/main.cpp).Trim()
+          Write-Host "PHASE14_PRODUCT_MAIN_BLOB=$newBlob"
+          Write-Host 'PHASE14_PRODUCT_BUILD=PASS'
+      - name: Commit product fix only
+        shell: powershell
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- src/main.cpp
+          if(-not (git diff --cached --quiet)){git commit -m 'fix: recreate metadata HUD layer after resize'}
+          git push origin HEAD:fix/explorer-thumbnail-ui-feedback-09105
