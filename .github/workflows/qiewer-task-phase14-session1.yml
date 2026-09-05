@@ -32,6 +32,7 @@ jobs:
             'tools/validate_source.py',
             'tools/test_installer_selected_default_associations_contract.py',
             'tools/test_thumbnail_takeover_preview_contract.py',
+            '.github/workflows/qiewer-task-prepr-validation.yml',
             '.github/workflows/qiewer-task-phase14-session1.yml'
           )
           $changed = @(git diff --name-only $buildPassHead HEAD)
