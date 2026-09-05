@@ -64,20 +64,27 @@ jobs:
                   raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
           if not out or not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out):
               raise SystemExit('UI-only acceptance body incomplete')
+          matches=[]
+          for j,line in enumerate(out[:-1]):
+              if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)':
+                  matches.append(j)
+          if len(matches)!=1:
+              raise SystemExit(f'expected one fixed readiness wait/baseline pair, got {len(matches)}')
+          j=matches[0]
+          indent=out[j][:len(out[j])-len(out[j].lstrip())]
+          replacement=[
+              indent+'$readyLuma=255.0',
+              indent+'for($ready=0;$ready -lt 40;$ready++){',
+              indent+'  Start-Sleep -Milliseconds 250',
+              indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',
+              indent+'  if($readyLuma -lt 245.0){break}',
+              indent+'}',
+              indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',
+              indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",
+              out[j+1],
+          ]
+          out[j:j+2]=replacement
           body='\n'.join(out)+'\n'
-          old='              Start-Sleep -Milliseconds 2200\n              $base=[N14]::CaptureBaseline($hwnd)'
-          new='''              $readyLuma=255.0
-              for($ready=0;$ready -lt 40;$ready++){
-                Start-Sleep -Milliseconds 250
-                $readyLuma=[N14]::CenterLuma($hwnd)
-                if($readyLuma -lt 245.0){break}
-              }
-              L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)
-              if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}
-              $base=[N14]::CaptureBaseline($hwnd)'''
-          if body.count(old)!=1:
-              raise SystemExit(f'expected one fixed 2200ms readiness wait, got {body.count(old)}')
-          body=body.replace(old,new)
           Path('phase14_final_ui_body.ps1').write_text(body,encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
