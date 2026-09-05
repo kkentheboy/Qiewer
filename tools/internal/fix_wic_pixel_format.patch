@@ -1,0 +1,13 @@
+diff --git a/thumbnail/QiewerThumbnail.cpp b/thumbnail/QiewerThumbnail.cpp
+index 0bd2d49..2743c29 100644
+--- a/thumbnail/QiewerThumbnail.cpp
++++ b/thumbnail/QiewerThumbnail.cpp
+@@ -1292,7 +1292,7 @@ bool ReadPsdDocumentIccResource(StreamReader& reader, std::uint32_t resourcesLen
+     return reader.Seek(resourcesEnd);
+ }
+ 
+-bool TransformPixelsWithDocumentIcc(IWICPixelFormatGUID sourceFormat,
++bool TransformPixelsWithDocumentIcc(REFWICPixelFormatGUID sourceFormat,
+     UINT width, UINT height, const std::vector<BYTE>& sourcePixels,
+     const std::vector<BYTE>& iccProfile, std::vector<BYTE>& output) {
+     output.clear();
