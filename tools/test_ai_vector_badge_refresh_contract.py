@@ -6,6 +6,7 @@ MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8", errors="replace")
 THUMB_H = (ROOT / "src" / "thumbnail_registration.h").read_text(encoding="utf-8", errors="replace")
 THUMB_CPP = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8", errors="replace")
 BADGE = (ROOT / "src" / "thumbnail_badge.h").read_text(encoding="utf-8", errors="replace")
+BADGE_POLICY = (ROOT / "src" / "thumbnail_badge_policy.h").read_text(encoding="utf-8", errors="replace")
 INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")
 CMYK_SCRIPT = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8", errors="replace")
 AI_RUNTIME_H = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runtime.h").read_text(encoding="utf-8", errors="replace")
@@ -62,22 +63,29 @@ need("Compose(pageToContainer," in AI_DOC and
      "Compose(pageTransform, element->containerToPage)" in AI_DOC,
      "nested object editing is not converted from page-space to container-space")
 
-# PDF/HDR small-mark repair: badge geometry must scale with the bitmap cache
-# bucket itself, and installer refresh must use Explorer's real current view size.
-need("static_cast<std::int64_t>(size) * 20ll" in BADGE and
-     "scaledFont, 10ll" in BADGE and "29)" not in BADGE[BADGE.index("scaledFont"):BADGE.index("HFONT font")],
-     "baked badge still has a fixed 29px ceiling across cache buckets")
+# Baked badges now use a shared, testable layout that is bounded by both actual
+# bitmap dimensions. The old longest-edge contract was the extreme-aspect bug.
+need("struct BadgeLayout" in BADGE and "CalculateBadgeLayout" in BADGE,
+     "shared badge layout authority is missing")
+need("std::min(bitmapWidth, bitmapHeight)" in BADGE and
+     "std::max(bitmapWidth, bitmapHeight)" not in BADGE,
+     "badge geometry still scales from the longest edge")
 need("ExplorerIconSize" in THUMB_CPP and "GetViewModeAndIconSize" in THUMB_CPP,
      "thumbnail refresh does not query Explorer's actual current icon size")
 need("static_cast<UINT>(folderView.iconSize)" in THUMB_CPP and
      "WTS_FORCEEXTRACTION | WTS_SCALETOREQUESTEDSIZE" in THUMB_CPP,
      "current-view refresh does not force the exact Explorer cache bucket")
-need("IsBadgeRefreshExtension" in THUMB_CPP and 'L".pdf"' in THUMB_CPP and 'L".hdr"' in THUMB_CPP,
-     "installer badge refresh is not restricted to PDF/HDR")
+need('#include "thumbnail_badge_policy.h"' in THUMB_CPP and
+     "thumbnail_badge_policy::ParticipatesInBadgeRefresh" in THUMB_CPP,
+     "provider/cache refresh is not using the shared BadgePolicy authority")
+need("IsBadgeRefreshExtension" not in THUMB_CPP,
+     "duplicate badge-refresh extension whitelist is still present")
+for extension in ('.psd', '.psb', '.ai', '.pdf', '.hdr'):
+    need(extension in BADGE_POLICY.lower(), f"BadgePolicy omitted {extension}")
 need("--thumbnail-cache-refresh-badges-current-view" in MAIN and
      "RefreshOpenExplorerBadgeThumbnails" in THUMB_H and
      "QueueCurrentViewBadgeThumbnailRefresh" in INSTALLER,
-     "size-aware PDF/HDR refresh is not connected from installer to Qiewer")
+     "size-aware badge refresh is not connected from installer to Qiewer")
 need('L"--thumbnail-cache-refresh-badges"' not in MAIN and
      "GetThumbnail(shellItem, 512" not in THUMB_CPP,
      "obsolete guessed-size badge refresh path is still present")
@@ -88,13 +96,17 @@ need("QueueCurrentViewBadgeThumbnailRefresh" in post and
 need("PendingCacheRefresh" not in CMYK_SCRIPT,
      "dead PendingCacheRefresh state was reintroduced without a consumer")
 
-# Windows default-app program badges are independent from Qiewer's baked format
-# badges and Thumbnail Handler ownership. Empty TypeOverlay is allowed only as
-# an owned fallback while no real UserChoice/extension default exists.
-need("ActualDefaultProgIdForExtension(extension).empty()" in THUMB_CPP and
+# PSD/PSB/AI use a stable baked format badge independently from default-app
+# state. Other existing formats keep their established default-aware overlay
+# behavior, so this TASK does not broaden into unrelated shell policy.
+need("thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)" in THUMB_CPP and
      "SuppressShellTypeOverlay" in THUMB_CPP and "RestoreManagedTypeOverlay" in THUMB_CPP and
      'L"TypeOverlay", L""' in THUMB_CPP,
-     "thumbnail takeover does not scope TypeOverlay suppression to no-default fallback")
+     "stable professional badge overlay ownership is not wired into registration")
+need("MustPreserveWindowsProgramOverlay" not in THUMB_CPP,
+     "PSD/PSB/AI still depend on the old default-program-overlay authority")
+need("ActualDefaultProgIdForExtension(extension).empty()" in THUMB_CPP,
+     "unrelated existing format overlays lost their default-app-aware behavior")
 need("RestoreLegacyTakeoverTypeOverlay" in THUMB_CPP and
      "MigrateLegacyTakeoverTypeOverlay" in THUMB_CPP and
      "DirectTypeOverlay" in THUMB_CPP and "SystemTypeOverlay" in THUMB_CPP,
@@ -149,14 +161,10 @@ for test_point in ((10.0, 100.0), (20.0, 120.0), (-3.0, 7.0)):
     need(max(abs(lhs[0] - rhs[0]), abs(lhs[1] - rhs[1])) < 1e-9,
          "nested Form page-space edit conjugation is mathematically wrong")
 
-# Preserve the established 256px visual size while keeping 512px cache entries
-# exactly scale-equivalent when Explorer downsamples them to 256px.
-def badge_font(size):
-    return max(10, (size * 20 + 128) // 256)
+# Extreme aspect-ratio geometry is covered by the dedicated badge-layout test;
+# this contract keeps the shared authority requirement without duplicating a
+# second numeric sizing model.
+need("CalculateBadgeLayout" in BADGE and "ParticipatesInBadgeRefresh" in BADGE_POLICY,
+     "shared badge layout/refresh authorities are not present")
 
-need(badge_font(256) == 20 and badge_font(512) == 40,
-     "badge scale no longer preserves the 256/512 ratio")
-need(abs(badge_font(512) / 2 - badge_font(256)) < 1e-9,
-     "512px cached badge would shrink after 2x downscale")
-
-print("PASS: AI nested-Form matrix math + PDF/HDR cache-stable badge repair contract")
+print("PASS: AI nested-Form matrix math + bounded shared badge/cache policy contract")

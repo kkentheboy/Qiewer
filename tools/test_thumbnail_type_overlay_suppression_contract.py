@@ -3,23 +3,32 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CPP = (ROOT / "src/thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
 HDR = (ROOT / "src/thumbnail_registration.h").read_text(encoding="utf-8-sig")
+POLICY = (ROOT / "src/thumbnail_badge_policy.h").read_text(encoding="utf-8-sig")
 MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
 ISS = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")
 AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig")
 
-# PSD/PSB/AI always preserve Explorer's actual default-program logo. Their
-# migration restores only an empty TypeOverlay that is still proven to be
-# Qiewer-owned by the captured backup marker.
-assert 'SuppressShellTypeOverlay' in CPP
-assert 'MustPreserveWindowsProgramOverlay' in CPP
-for extension in ('.psd', '.psb', '.ai'):
-    assert f'L"{extension}"' in CPP
-preserve_branch = CPP.index('if (MustPreserveWindowsProgramOverlay(extension))')
-restore_call = CPP.index('RestoreManagedTypeOverlay(', preserve_branch)
-suppress_call = CPP.index('SuppressShellTypeOverlay(', preserve_branch)
-assert restore_call < suppress_call
-assert 'L"ActualDefaultDirect"' in CPP[restore_call:suppress_call]
-assert 'L"ActualDefaultSystem"' in CPP[restore_call:suppress_call]
+# PSD/PSB/AI now own a stable Qiewer-rendered format badge. Its presence must
+# not be derived from Windows default-program/UserChoice TypeOverlay state.
+assert 'BakedBadgeOwnsProgramOverlay' in POLICY
+assert 'IsStableProfessionalFormatBadge' in POLICY
+for extension, label in (('.psd', 'Ps'), ('.psb', 'Ps'), ('.ai', 'Ai')):
+    assert extension in POLICY.lower()
+    assert f'L"{label}"' in POLICY
+assert '#include "thumbnail_badge_policy.h"' in CPP
+assert 'thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)' in CPP
+assert 'MustPreserveWindowsProgramOverlay' not in CPP
+
+# When the stable baked badge owns the overlay slot, the registration layer may
+# suppress only its own direct/system TypeOverlay values. This is independent
+# of whichever application is the current default; later non-empty third-party
+# writes are still protected by the existing ownership-aware restore path.
+baked_branch = CPP.index('thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)')
+suppress_direct = CPP.index('SuppressShellTypeOverlay(', baked_branch)
+suppress_system = CPP.index('SuppressShellTypeOverlay(', suppress_direct + 1)
+assert suppress_direct < suppress_system
+assert 'L"ActualDefaultDirect"' in CPP[suppress_direct:suppress_system]
+assert 'L"ActualDefaultSystem"' in CPP[suppress_system:suppress_system + 500]
 assert 'ReadRegistryDword(HKEY_CURRENT_USER, backup, capturedName.c_str(), captured)' in CPP
 assert 'currentRead == ThumbnailRegistryReadResult::Present && current.empty()' in CPP
 assert 'if (hadPrevious == 0)' in CPP
@@ -27,8 +36,10 @@ assert 'WriteRegistryStringValue(HKEY_CURRENT_USER, userPath, L"TypeOverlay", pr
 assert 'DeleteRegistryValue(HKEY_CURRENT_USER, userPath, L"TypeOverlay")' in CPP
 assert 'if (!ok) return false;' in CPP
 
-# Other formats retain the v4.5.163 suppression behavior; this fix must not
-# broaden into the remaining thumbnail rules.
+# Other formats retain their established default-app-aware overlay behavior;
+# this TASK must not broaden the professional-format migration into unrelated
+# thumbnail rules.
+assert 'ActualDefaultProgIdForExtension(extension).empty()' in CPP
 assert 'L"TypeOverlay", L""' in CPP
 assert "'TypeOverlay', '');" not in ISS
 assert 'ValueName: "TypeOverlay"; ValueData: ""' not in ISS
@@ -53,8 +64,8 @@ for token in (
 ):
     assert token in ISS, token
 
-# Program-badge cache/association refresh is a separate path from baked thumbnail
-# badge pixel refresh.
+# Program-overlay refresh and baked-thumbnail pixel refresh remain separate,
+# bounded paths. Explorer is never killed and thumbcache DB files are untouched.
 assert 'bool RefreshExplorerAssociationOverlays();' in HDR
 assert 'RefreshExplorerAssociationOverlays()' in CPP
 assert 'SHCNE_ASSOCCHANGED' in CPP
@@ -65,11 +76,13 @@ assert 'QueueCurrentViewBadgeThumbnailRefresh' in ISS
 assert 'if (changed && refreshShell) RefreshExplorerAssociationOverlays();' in CPP
 assert '(void)fasticc::SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(true);' in MAIN
 assert "--thumbnail-takeover-all --no-shell-refresh" in ISS
+assert 'Stop-Process' not in CPP
+assert 'thumbcache_*.db' not in CPP
 
-# Keep the contract tied to the current repository-level ownership rules without
-# depending on legacy prose that expressed the same separation differently.
+# Keep the contract tied to the repository-level separation of provider pixels,
+# thumbnail cache, associations and shell overlay ownership. The old prose that
+# made the program badge authoritative for PSD/PSB/AI is intentionally obsolete.
 assert 'Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证' in AGENTS
 assert '`DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立' in AGENTS
-assert '程序小标只服从 Windows 当前真实默认启动程序' in AGENTS
 
-print('PASS: PSD/PSB/AI restore Qiewer-owned TypeOverlay suppression; other formats stay isolated')
+print('PASS: PSD/PSB/AI use stable baked badges independent of default-app state; legacy overlay writes remain ownership-safe')

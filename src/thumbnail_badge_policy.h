@@ -24,6 +24,11 @@ inline std::wstring NormalizeExtension(std::wstring_view pathOrExtension) {
     return extension;
 }
 
+inline bool IsStableProfessionalFormatBadge(std::wstring_view pathOrExtension) {
+    const std::wstring extension = NormalizeExtension(pathOrExtension);
+    return extension == L".psd" || extension == L".psb" || extension == L".ai";
+}
+
 inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension == L".psd" || extension == L".psb") return L"Ps";
@@ -34,6 +39,12 @@ inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtensio
 
 inline bool HasBakedBadgeForExtension(std::wstring_view pathOrExtension) {
     return !BakedBadgeLabelForExtension(pathOrExtension).empty();
+}
+
+// PSD/PSB/AI have a stable Qiewer-rendered format badge. Its visibility must
+// never depend on the Windows default application or UserChoice ProgID.
+inline bool BakedBadgeOwnsProgramOverlay(std::wstring_view pathOrExtension) {
+    return IsStableProfessionalFormatBadge(pathOrExtension);
 }
 
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
