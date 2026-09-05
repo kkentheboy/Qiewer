@@ -19,7 +19,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print exact HUD compositing functions
+      - name: Print post-HUD paint tail
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -27,24 +27,17 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          def dump_function(signature):
-              start=next((i for i,l in enumerate(lines) if signature in l),None)
-              if start is None: raise SystemExit('missing '+signature)
-              depth=0; opened=False; end=None
-              for i in range(start,len(lines)):
-                  for ch in lines[i]:
-                      if ch=='{': depth+=1; opened=True
-                      elif ch=='}': depth-=1
-                  if opened and depth==0:
-                      end=i; break
-              if end is None: raise SystemExit('unterminated '+signature)
-              print(f'===== {signature} {start+1}-{end+1} =====')
-              for n in range(start,end+1): print(f'{n+1}: {lines[n]}')
-          dump_function('void DrawNavigationMetadataBand(')
-          dump_function('void DrawCurrentImageInfo(')
-          start=next(i for i,l in enumerate(lines) if 'BeginPaint(hwnd_' in l)
-          end=next(i for i in range(start,len(lines)) if 'EndPaint(hwnd_' in lines[i])
-          print(f'===== PAINT TAIL {start+1}-{end+1} =====')
-          for n in range(start,end+1): print(f'{n+1}: {lines[n]}')
+          hits=[i for i,l in enumerate(lines) if 'DrawCurrentImageInfo(' in l]
+          print(f'===== DrawCurrentImageInfo HITS={len(hits)} =====')
+          for i in hits:
+              a=max(0,i-18); b=min(len(lines),i+80)
+              print(f'===== CONTEXT {a+1}-{b} =====')
+              for n in range(a,b): print(f'{n+1}: {lines[n]}')
+          hits=[i for i,l in enumerate(lines) if 'hr = renderTarget_->EndDraw();' in l]
+          print(f'===== EndDraw HITS={len(hits)} =====')
+          for i in hits:
+              a=max(0,i-45); b=min(len(lines),i+30)
+              print(f'===== CONTEXT {a+1}-{b} =====')
+              for n in range(a,b): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
