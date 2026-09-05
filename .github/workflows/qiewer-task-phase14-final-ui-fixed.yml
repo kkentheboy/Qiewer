@@ -39,7 +39,7 @@ jobs:
           Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
           "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Execute exact existing UI-only Session1 acceptance body
+      - name: Execute corrected existing UI-only Session1 acceptance body
         shell: powershell
         run: |
           @'
@@ -64,7 +64,21 @@ jobs:
                   raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
           if not out or not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out):
               raise SystemExit('UI-only acceptance body incomplete')
-          Path('phase14_final_ui_body.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
+          body='\n'.join(out)+'\n'
+          old='              Start-Sleep -Milliseconds 2200\n              $base=[N14]::CaptureBaseline($hwnd)'
+          new='''              $readyLuma=255.0
+              for($ready=0;$ready -lt 40;$ready++){
+                Start-Sleep -Milliseconds 250
+                $readyLuma=[N14]::CenterLuma($hwnd)
+                if($readyLuma -lt 245.0){break}
+              }
+              L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)
+              if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}
+              $base=[N14]::CaptureBaseline($hwnd)'''
+          if body.count(old)!=1:
+              raise SystemExit(f'expected one fixed 2200ms readiness wait, got {body.count(old)}')
+          body=body.replace(old,new)
+          Path('phase14_final_ui_body.ps1').write_text(body,encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
           & .\phase14_final_ui_body.ps1
@@ -75,4 +89,4 @@ jobs:
       - name: Final Phase 14 UI authority summary
         shell: powershell
         run: |
-          Write-Host 'PHASE14_FINAL_UI_AUTHORITY=PASS exact existing isolated SYSTEM Session1 + controlled settings + real SendInput + moving baseline-subtracted metadata band'
+          Write-Host 'PHASE14_FINAL_UI_AUTHORITY=PASS isolated SYSTEM Session1 + controlled settings + initial-visible readiness + unchanged navigation/band thresholds'
