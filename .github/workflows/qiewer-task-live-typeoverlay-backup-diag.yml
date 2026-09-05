@@ -1,0 +1,55 @@
+name: Qiewer Task Live TypeOverlay Backup Diagnostic
+on:
+  push:
+    branches: [fix/explorer-thumbnail-ui-feedback-09105]
+    paths: [.github/workflows/qiewer-task-live-typeoverlay-backup-diag.yml]
+permissions:
+  contents: write
+jobs:
+  inspect:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 3
+      - name: Read live Session1 TypeOverlay backup evidence
+        shell: powershell
+        run: |
+          $e=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
+          if(-not $e.Count){throw 'No interactive Explorer session'}
+          $sid=[uint32]$e[0].SessionId
+          $root=Join-Path $env:PUBLIC ("Documents\QiewerOverlayBackup_"+$env:GITHUB_RUN_ID)
+          New-Item -ItemType Directory -Force -Path $root|Out-Null
+          $child=Join-Path $root 'r.ps1';$log=Join-Path $root 'r.log'
+          @'
+          param([string]$Log)
+          function V($k,$n){try{(Get-ItemProperty -LiteralPath $k -Name $n -ErrorAction Stop).$n}catch{$null}}
+          foreach($ext in '.psd','.psb','.ai'){
+            $b="Registry::HKEY_CURRENT_USER\Software\Qiewer\ThumbnailTakeoverBackup\$ext"
+            foreach($prefix in 'ActualDefaultDirect','ActualDefaultSystem'){
+              $c=V $b ($prefix+'Captured');$h=V $b ($prefix+'HadPrevious');$p=V $b ($prefix+'PreviousValue')
+              Add-Content $Log ("BACKUP ext=$ext prefix=$prefix captured=$c had=$h previous=$p") -Encoding UTF8
+            }
+            $d="Registry::HKEY_CURRENT_USER\Software\Classes\$ext"
+            $s="Registry::HKEY_CURRENT_USER\Software\Classes\SystemFileAssociations\$ext"
+            $dv=V $d 'TypeOverlay';$sv=V $s 'TypeOverlay'
+            $dp=Test-Path -LiteralPath $d;$sp=Test-Path -LiteralPath $s
+            Add-Content $Log ("CURRENT ext=$ext directKey=$dp directTypeOverlay=<$dv> systemKey=$sp systemTypeOverlay=<$sv>") -Encoding UTF8
+          }
+          '@|Set-Content $child -Encoding UTF8
+          Add-Type -TypeDefinition @'
+          using System;using System.ComponentModel;using System.Runtime.InteropServices;using System.Text;
+          public static class LOB{[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct SI{public int cb;public string a,b,c;public int d,e,f,g,h,i,j,k;public short l,m;public IntPtr n,o,p,q;}[StructLayout(LayoutKind.Sequential)]public struct PI{public IntPtr p,t;public uint pid,tid;}[DllImport("wtsapi32.dll",SetLastError=true)]static extern bool WTSQueryUserToken(uint s,out IntPtr t);[DllImport("advapi32.dll",SetLastError=true)]static extern bool DuplicateTokenEx(IntPtr e,uint a,IntPtr x,int l,int ty,out IntPtr t);[DllImport("userenv.dll",SetLastError=true)]static extern bool CreateEnvironmentBlock(out IntPtr e,IntPtr t,bool i);[DllImport("userenv.dll")]static extern bool DestroyEnvironmentBlock(IntPtr e);[DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)]static extern bool CreateProcessAsUser(IntPtr t,string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inh,uint fl,IntPtr env,string cwd,ref SI si,out PI pi);[DllImport("kernel32.dll")]static extern uint WaitForSingleObject(IntPtr h,uint ms);[DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);public static void Run(uint s,string app,string arg,string cwd){IntPtr u=IntPtr.Zero,t=IntPtr.Zero,e=IntPtr.Zero;PI pi=new PI();try{if(!WTSQueryUserToken(s,out u))throw new Win32Exception();if(!DuplicateTokenEx(u,0x02000000,IntPtr.Zero,2,1,out t))throw new Win32Exception();if(!CreateEnvironmentBlock(out e,t,false))throw new Win32Exception();SI si=new SI();si.cb=Marshal.SizeOf(typeof(SI));si.c="winsta0\\default";var cmd=new StringBuilder("\""+app+"\" "+arg);if(!CreateProcessAsUser(t,app,cmd,IntPtr.Zero,IntPtr.Zero,false,0x400,e,cwd,ref si,out pi))throw new Win32Exception();WaitForSingleObject(pi.p,60000);}finally{if(pi.t!=IntPtr.Zero)CloseHandle(pi.t);if(pi.p!=IntPtr.Zero)CloseHandle(pi.p);if(e!=IntPtr.Zero)DestroyEnvironmentBlock(e);if(t!=IntPtr.Zero)CloseHandle(t);if(u!=IntPtr.Zero)CloseHandle(u);}}}
+          '@
+          $ps="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          [LOB]::Run($sid,$ps,('-NoProfile -ExecutionPolicy Bypass -File "'+$child+'" -Log "'+$log+'"'),$root)
+          Get-Content $log
+          Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+      - name: Self-clean
+        if: always()
+        shell: powershell
+        run: |
+          $p='.github/workflows/qiewer-task-live-typeoverlay-backup-diag.yml'
+          if(Test-Path $p){Remove-Item $p -Force;git config user.name qiewer-task-bot;git config user.email qiewer-task-bot@users.noreply.github.com;git add -- $p;git commit -m 'chore: remove live TypeOverlay backup diagnostic';git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105'}
