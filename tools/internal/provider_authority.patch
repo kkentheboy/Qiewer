@@ -98,6 +98,7 @@ index 14510d4..0bd2d49 100644
 +    const std::uint64_t stride64 = static_cast<std::uint64_t>(width) * 4u;
 +    const std::uint64_t bytes64 = stride64 * height;
 +    if (stride64 > UINT_MAX || bytes64 > UINT_MAX || bytes64 != sourcePixels.size()) return false;
++
 +    IWICImagingFactory* factory = nullptr;
 +    IWICBitmap* sourceBitmap = nullptr;
 +    IWICBitmapSource* transformed = nullptr;
@@ -110,9 +111,16 @@ index 14510d4..0bd2d49 100644
 +                const_cast<BYTE*>(sourcePixels.data()), &sourceBitmap)) || !sourceBitmap) break;
 +        if (FAILED(fasticc::CreateIccColorManagedPbgraSource(
 +                factory, sourceBitmap, iccProfile, &transformed)) || !transformed) break;
-+        try { output.resize(static_cast<std::size_t>(bytes64)); } catch (...) { break; }
++        try {
++            output.resize(static_cast<std::size_t>(bytes64));
++        } catch (...) {
++            break;
++        }
 +        if (FAILED(transformed->CopyPixels(nullptr, static_cast<UINT>(stride64),
-+                static_cast<UINT>(bytes64), output.data()))) { output.clear(); break; }
++                static_cast<UINT>(bytes64), output.data()))) {
++            output.clear();
++            break;
++        }
 +        ok = true;
 +    } while (false);
 +    SafeRelease(transformed);
@@ -123,7 +131,9 @@ index 14510d4..0bd2d49 100644
 +
  bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BYTE>& pixels,
      UINT& outputWidth, UINT& outputHeight) {
+     pixels.clear();
 @@ -1267,8 +1366,10 @@ bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BY
+ 
      std::uint32_t colorModeLength = 0;
      std::uint32_t resourcesLength = 0;
 +    std::vector<BYTE> documentIccProfile;
@@ -131,6 +141,9 @@ index 14510d4..0bd2d49 100644
 -        resourcesLength > kMaxResourceSection || !reader.Skip(resourcesLength)) return false;
 +        resourcesLength > kMaxResourceSection ||
 +        !ReadPsdDocumentIccResource(reader, resourcesLength, documentIccProfile)) return false;
+     std::uint64_t layerMaskLength = 0;
+     if (version == 1u) {
+         std::uint32_t length = 0;
 @@ -1408,7 +1509,10 @@ bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BY
                          if (channel == 0u) pixels[pixel * 4u + 2u] = sample;
                          else if (channel == 1u) pixels[pixel * 4u + 1u] = sample;
@@ -140,11 +153,18 @@ index 14510d4..0bd2d49 100644
 +                            pixels[pixel * 4u + 3u] = sample;
 +                            if (!alpha.empty()) alpha[pixel] = sample;
 +                        }
+                     } else if (colorMode == 1u) {
+                         if (channel == 0u) pixels[pixel * 4u] = pixels[pixel * 4u + 1u] = pixels[pixel * 4u + 2u] = sample;
+                         else if (channel == 1u) pixels[pixel * 4u + 3u] = sample;
 @@ -1420,16 +1524,37 @@ bool DecodePsdComposite(StreamReader& reader, UINT requestedEdge, std::vector<BY
+             }
+         }
      }
 +    if (colorMode == 3u && fasticc::icc_core::IsRgbProfile(documentIccProfile)) {
 +        std::vector<BYTE> rgbSource = pixels;
-+        for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) rgbSource[pixel * 4u + 3u] = 255u;
++        for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) {
++            rgbSource[pixel * 4u + 3u] = 255u;
++        }
 +        std::vector<BYTE> transformed;
 +        if (TransformPixelsWithDocumentIcc(GUID_WICPixelFormat32bppBGRA,
 +                outputWidth, outputHeight, rgbSource, documentIccProfile, transformed)) {
@@ -152,6 +172,8 @@ index 14510d4..0bd2d49 100644
 +            if (!alpha.empty()) fasticc::icc_core::ApplyAlphaPlaneToPbgra(alpha, pixels);
 +            return true;
 +        }
++        // A malformed/unsupported transform is metadata failure, not image failure.
++        // Keep the decoded RGB composite as the fail-soft fallback.
 +        return true;
 +    }
      if (colorMode == 4u) {
@@ -172,28 +194,106 @@ index 14510d4..0bd2d49 100644
 +            if (!alpha.empty()) fasticc::icc_core::ApplyAlphaPlaneToPbgra(alpha, pixels);
 +            return true;
 +        }
-+        if (FAILED(fasticc::icc_core::ConvertCmykToSrgbFallback(outputWidth, outputHeight, cmyk, pixels))) return false;
++        if (FAILED(fasticc::icc_core::ConvertCmykToSrgbFallback(
++                outputWidth, outputHeight, cmyk, pixels))) return false;
 +        if (!alpha.empty()) {
-+            for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) pixels[pixel * 4u + 3u] = alpha[pixel];
++            for (std::size_t pixel = 0u; pixel < outputPixels; ++pixel) {
++                pixels[pixel * 4u + 3u] = alpha[pixel];
++            }
          }
      }
+     return true;
 @@ -1976,6 +2101,12 @@ bool DrawModelFormatBadge(HBITMAP* bitmap, const std::wstring& formatLabel) noex
      return bitmap && *bitmap && fasticc::thumbnail_badge::Draw(*bitmap, formatLabel);
  }
+ 
 +bool DrawStableProviderFormatBadge(HBITMAP* bitmap, const std::wstring& formatLabel) noexcept {
-+    const std::wstring label = fasticc::thumbnail_badge_policy::BakedBadgeLabelForFormatLabel(formatLabel);
++    const std::wstring label =
++        fasticc::thumbnail_badge_policy::BakedBadgeLabelForFormatLabel(formatLabel);
 +    return label.empty() || DrawModelFormatBadge(bitmap, label);
 +}
++
+ HBITMAP CreateRenderedModelThumbnail(const std::wstring& sourcePath, UINT requestedEdge,
+     const std::wstring& formatLabel) noexcept {
+     if (sourcePath.empty() || !IsQiewerModelThumbnailExtension(formatLabel)) return nullptr;
 @@ -2160,6 +2291,10 @@ public:
+                     CoTaskMemFree(stat.pwcsName);
+                 }
+             }
 +            if (formatLabel_.empty()) {
-+                formatLabel_ = fasticc::ThumbnailFormatLabel(fasticc::SniffThumbnailStreamFormat(stream));
++                formatLabel_ = fasticc::ThumbnailFormatLabel(
++                    fasticc::SniffThumbnailStreamFormat(stream));
 +            }
              stream_ = stream;
-@@ -2209,13 +2344,19 @@ public:
--            if (ExtractPsdPreview(reader, preview) && DecodeJpegBytes(preview, cx, bitmap)) return S_OK;
-+            if (ExtractPsdPreview(reader, preview) && DecodeJpegBytes(preview, cx, bitmap)) {
-+                (void)DrawStableProviderFormatBadge(bitmap, formatLabel_); return S_OK;
-+            }
-@@ -2230,6 +2371,7 @@ public:
+             stream_->AddRef();
+             return S_OK;
+@@ -2190,7 +2325,7 @@ public:
+             if (!filePath_.empty() && !stream_) {
+                 if (_wcsicmp(formatLabel_.c_str(), L"PDF") == 0) {
+                     if (RenderPdfFirstPageWithWindowsDataPdf(filePath_, cx, std::nullopt, bitmap) && *bitmap) {
+-                        DrawModelFormatBadge(bitmap, L"PDF");
 +                        (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
                          return S_OK;
+                     }
+                     return WINCODEC_ERR_BADIMAGE;
+@@ -2209,13 +2344,19 @@ public:
+             }
+             const std::uint64_t originalPosition = reader.position();
+             std::vector<BYTE> preview;
+-            if (ExtractPsdPreview(reader, preview) && DecodeJpegBytes(preview, cx, bitmap)) return S_OK;
++            if (ExtractPsdPreview(reader, preview) && DecodeJpegBytes(preview, cx, bitmap)) {
++                (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
++                return S_OK;
++            }
+             reader.Seek(originalPosition);
+             std::vector<BYTE> pixels;
+             UINT width = 0;
+             UINT height = 0;
+             if (DecodePsdComposite(reader, cx, pixels, width, height) &&
+-                CreateBgraBitmap(pixels, width, height, bitmap)) return S_OK;
++                CreateBgraBitmap(pixels, width, height, bitmap)) {
++                (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
++                return S_OK;
++            }
+             // Illustrator files commonly embed an XMP JPEG preview generated by
+             // Illustrator itself. It represents the complete artwork view and is more
+             // reliable than ArtBox/CropBox metadata for files whose artwork sits partly
+@@ -2230,6 +2371,7 @@ public:
+                         DecodeJpegBytes(aiXmpPreview, cx, bitmap) && *bitmap &&
+                         BitmapHasVisibleContent(*bitmap)) {
+                         AppendAiDiagnostic(L"xmp-preview", L"used embedded Illustrator XMP thumbnail");
++                        (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
+                         return S_OK;
+                     }
+                     if (*bitmap) {
+@@ -2253,21 +2395,25 @@ public:
+                 // for those, use the isolated Illustrator preview host with the PDF
+                 // artboard ratio instead of returning a blank or 3x3-cropped thumbnail.
+                 if (DecodeAiPdfThumbnail(reader, cx, bitmap)) {
+-                    if (isExplicitPdf && *bitmap) {
+-                        DrawModelFormatBadge(bitmap, L"PDF");
+-                    }
++                    (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
+                     return S_OK;
+                 }
+                 if (!isExplicitPdf) {
+                     reader.Seek(0);
+-                    if (DecodeAiNativePreview(reader, cx, bitmap)) return S_OK;
++                    if (DecodeAiNativePreview(reader, cx, bitmap)) {
++                        (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
++                        return S_OK;
++                    }
+                 }
+                 return WINCODEC_ERR_BADIMAGE;
+             }
+             reader.Seek(0);
+             if (!isExplicitPdf && IsAiStream(reader)) {
+                 reader.Seek(0);
+-                if (DecodeAiNativePreview(reader, cx, bitmap)) return S_OK;
++                if (DecodeAiNativePreview(reader, cx, bitmap)) {
++                    (void)DrawStableProviderFormatBadge(bitmap, formatLabel_);
++                    return S_OK;
++                }
+             }
+             return WINCODEC_ERR_BADIMAGE;
+         } catch (...) {
