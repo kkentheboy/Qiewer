@@ -1,0 +1,330 @@
+name: Qiewer Task Phase 14 Session1
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-session1.yml
+
+permissions:
+  contents: write
+
+jobs:
+  phase14-session1:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout exact Phase 14 head preserving Release fixture
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+
+      - name: Guard product authority and Release binaries
+        shell: powershell
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "PHASE14_HEAD=$actual"
+          if ($actual -ne $env:GITHUB_SHA) { throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual" }
+          $buildPassHead = '245ebdec9b3a7761f6529cd41ddb269564147d6f'
+          $allowed = @(
+            'tools/validate_source.py',
+            'tools/test_installer_selected_default_associations_contract.py',
+            'tools/test_thumbnail_takeover_preview_contract.py',
+            '.github/workflows/qiewer-task-phase14-session1.yml'
+          )
+          $changed = @(git diff --name-only $buildPassHead HEAD)
+          $unexpected = @($changed | Where-Object { $allowed -notcontains $_ })
+          if ($unexpected.Count -ne 0) {
+            Write-Host ($unexpected -join "`n")
+            throw 'Product source changed after authoritative Phase 13 Release Build PASS'
+          }
+          if ((git hash-object src/main.cpp).Trim() -ne '41de72f730f9766de12959a3e991c760ffcef399') {
+            throw 'UI feedback product source drifted after authoritative compile PASS'
+          }
+          foreach ($path in @(
+            'build\Qiewer.exe',
+            'build\QiewerThumbnail.dll',
+            'build\QiewerThumbnailProviderProbe.exe'
+          )) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing preserved Release binary: $path" }
+          }
+          Write-Host 'PHASE14_RELEASE_FIXTURE_REUSED=PASS'
+
+      - name: Verify interactive Windows Session 1 and Explorer presence
+        shell: powershell
+        run: |
+          $runner = Get-Process -Id $PID
+          $session = [int]$runner.SessionId
+          Write-Host "PHASE14_RUNNER_SESSION=$session"
+          if ($session -le 0) { throw "Phase 14 requires an interactive Windows session; got $session" }
+          $explorer = @(Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { [int]$_.SessionId -eq $session })
+          if ($explorer.Count -eq 0) { throw "Explorer is not running in runner Session $session" }
+          Write-Host "PHASE14_EXPLORER_SAME_SESSION=PASS pid=$($explorer[0].Id)"
+
+      - name: Anonymous IStream PSD PSB AI runtime matrix
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'QiewerPhase14AnonymousStream'
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $generator = Join-Path $env:RUNNER_TEMP 'qiewer_phase14_fixtures.py'
+          @'
+          import pathlib, struct, sys
+
+          root = pathlib.Path(sys.argv[1])
+          root.mkdir(parents=True, exist_ok=True)
+
+          def be16(v): return struct.pack('>H', v)
+          def be32(v): return struct.pack('>I', v)
+          def be64(v): return struct.pack('>Q', v)
+
+          def psd(path, version, width, height, mode=3, values=(80, 120, 160)):
+              channels = len(values)
+              out = bytearray(b'8BPS')
+              out += be16(version) + b'\0' * 6 + be16(channels)
+              out += be32(height) + be32(width) + be16(8) + be16(mode)
+              out += be32(0)                 # color mode data
+              out += be32(0)                 # image resources
+              out += be32(0) if version == 1 else be64(0)  # layer/mask
+              out += be16(0)                 # raw planar compression
+              pixels = width * height
+              for value in values:
+                  out += bytes([value]) * pixels
+              pathlib.Path(path).write_bytes(out)
+
+          def pdf_ai(path, width=640, height=80):
+              header = b'%PDF-1.4\n% Adobe Illustrator\n'
+              stream = b'0.45 g 0 0 %d %d re f\n' % (width, height)
+              objects = [
+                  b'<< /Type /Catalog /Pages 2 0 R >>',
+                  b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+                  b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << >> /Contents 4 0 R /AIPrivateData << >> >>' % (width, height),
+                  b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'endstream',
+              ]
+              data = bytearray(header)
+              offsets = [0]
+              for i, obj in enumerate(objects, 1):
+                  offsets.append(len(data))
+                  data += f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n'
+              xref = len(data)
+              data += b'xref\n0 5\n0000000000 65535 f \n'
+              for off in offsets[1:]:
+                  data += f'{off:010d} 00000 n \n'.encode()
+              data += b'trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n' + str(xref).encode() + b'\n%%EOF\n'
+              pathlib.Path(path).write_bytes(data)
+
+          psd(root / 'wide.psd', 1, 512, 32)
+          psd(root / 'tall.psb', 2, 32, 512)
+          psd(root / 'cmyk.psd', 1, 128, 64, 4, (0, 255, 255, 0))
+          pdf_ai(root / 'wide.ai')
+          '@ | Set-Content -LiteralPath $generator -Encoding UTF8
+          python $generator $root
+          if ($LASTEXITCODE -ne 0) { throw 'Phase 14 fixture generation failed' }
+
+          $probe = (Resolve-Path 'build\QiewerThumbnailProviderProbe.exe').Path
+          $cases = @(
+            @{ Input='wide.psd'; Output='wide_psd.bmp'; Kind='PSD' },
+            @{ Input='tall.psb'; Output='tall_psb.bmp'; Kind='PSB' },
+            @{ Input='cmyk.psd'; Output='cmyk_psd.bmp'; Kind='CMYK PSD' },
+            @{ Input='wide.ai'; Output='wide_ai.bmp'; Kind='AI' }
+          )
+          foreach ($case in $cases) {
+            $input = Join-Path $root $case.Input
+            $output = Join-Path $root $case.Output
+            & $probe --shell-stream-thumbnail $input $output 192
+            if ($LASTEXITCODE -ne 0) { throw "$($case.Kind) anonymous IStream provider probe failed" }
+            if (-not (Test-Path -LiteralPath $output)) { throw "$($case.Kind) provider produced no bitmap" }
+          }
+
+          Add-Type -AssemblyName System.Drawing
+          function Assert-BakedBlueBadge([string]$path, [string]$kind) {
+            $bmp = [System.Drawing.Bitmap]::FromFile($path)
+            try {
+              $count = 0; $minX = $bmp.Width; $minY = $bmp.Height; $maxX = -1; $maxY = -1
+              for ($y = 0; $y -lt $bmp.Height; $y++) {
+                for ($x = 0; $x -lt $bmp.Width; $x++) {
+                  $p = $bmp.GetPixel($x, $y)
+                  if ($p.R -eq 47 -and $p.G -eq 128 -and $p.B -eq 237) {
+                    $count++
+                    if ($x -lt $minX) { $minX = $x }; if ($x -gt $maxX) { $maxX = $x }
+                    if ($y -lt $minY) { $minY = $y }; if ($y -gt $maxY) { $maxY = $y }
+                  }
+                }
+              }
+              Write-Host "PHASE14_BADGE $kind size=$($bmp.Width)x$($bmp.Height) blue=$count bounds=$minX,$minY-$maxX,$maxY"
+              if ($count -lt 6) { throw "$kind baked Ps/Ai badge fill is missing" }
+              if ($minX -le 0 -or $minY -le 0 -or $maxX -ge ($bmp.Width - 1) -or $maxY -ge ($bmp.Height - 1)) {
+                throw "$kind baked badge is clipped against an extreme-aspect bitmap edge"
+              }
+            } finally { $bmp.Dispose() }
+          }
+          Assert-BakedBlueBadge (Join-Path $root 'wide_psd.bmp') 'PSD-wide'
+          Assert-BakedBlueBadge (Join-Path $root 'tall_psb.bmp') 'PSB-tall'
+          Assert-BakedBlueBadge (Join-Path $root 'wide_ai.bmp') 'AI-wide'
+
+          $cmyk = [System.Drawing.Bitmap]::FromFile((Join-Path $root 'cmyk_psd.bmp'))
+          try {
+            $center = $cmyk.GetPixel([int]($cmyk.Width / 2), [int]($cmyk.Height / 2))
+            Write-Host "PHASE14_CMYK_CENTER rgb=$($center.R),$($center.G),$($center.B)"
+            if ($center.R -lt 180 -or $center.R -le ($center.G + 80) -or $center.R -le ($center.B + 80)) {
+              throw 'CMYK PSD runtime fallback is not red-dominant for C=0 M=255 Y=255 K=0'
+            }
+          } finally { $cmyk.Dispose() }
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $generator -Force -ErrorAction SilentlyContinue
+          Write-Host 'PHASE14_ANONYMOUS_STREAM_MATRIX=PASS'
+
+      - name: Live fast-browse orange feedback animation
+        shell: powershell
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Drawing;
+          using System.Drawing.Imaging;
+          using System.Runtime.InteropServices;
+          namespace QiewerPhase14 {
+            public struct RECT { public int Left, Top, Right, Bottom; }
+            public struct Metric {
+              public int Count;
+              public long SumX;
+              public long SumY;
+              public long Moment;
+              public int Width;
+              public int Height;
+            }
+            public static class Native {
+              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+              [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+              [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int command);
+              [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+              public static Metric CaptureOrange(IntPtr hwnd) {
+                RECT r; if (!GetWindowRect(hwnd, out r)) throw new InvalidOperationException("GetWindowRect failed");
+                int w = Math.Max(1, r.Right-r.Left), h = Math.Max(1, r.Bottom-r.Top);
+                int sw = Math.Min(960, w), sh = Math.Max(1, (int)Math.Round((double)h * sw / w));
+                using (var source = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                using (var g = Graphics.FromImage(source)) {
+                  g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, h));
+                  using (var small = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
+                  using (var sg = Graphics.FromImage(small)) {
+                    sg.DrawImage(source, new Rectangle(0,0,sw,sh));
+                    var data = small.LockBits(new Rectangle(0,0,sw,sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    try {
+                      int bytesCount = Math.Abs(data.Stride) * sh;
+                      byte[] bytes = new byte[bytesCount];
+                      Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+                      Metric m = new Metric { Width = sw, Height = sh };
+                      for (int y=0; y<sh; y+=2) {
+                        int row = y * data.Stride;
+                        for (int x=0; x<sw; x+=2) {
+                          int i = row + x*4;
+                          int b=bytes[i], gr=bytes[i+1], red=bytes[i+2];
+                          if (red >= 180 && gr >= 65 && gr <= 220 && b <= 145 && red-gr >= 25 && gr-b >= 8) {
+                            m.Count++; m.SumX += x; m.SumY += y; m.Moment += (long)x*x + (long)y*y;
+                          }
+                        }
+                      }
+                      return m;
+                    } finally { small.UnlockBits(data); }
+                  }
+                }
+              }
+            }
+          }
+          '@ -ReferencedAssemblies System.Drawing
+
+          $runnerSession = [int](Get-Process -Id $PID).SessionId
+          $existing = @(Get-Process Qiewer -ErrorAction SilentlyContinue | Where-Object { [int]$_.SessionId -eq $runnerSession })
+          if ($existing.Count -ne 0) { throw 'Refusing to hijack an already-running Qiewer instance in the interactive runner session' }
+
+          $root = Join-Path $env:RUNNER_TEMP 'QiewerPhase14FastBrowse'
+          Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $images = New-Object System.Collections.Generic.List[string]
+          for ($index = 0; $index -lt 8; $index++) {
+            $path = Join-Path $root ('frame_{0:D2}.jpg' -f $index)
+            $bmp = New-Object System.Drawing.Bitmap 7200,4800,([System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+              $base = 70 + $index * 12
+              $g.Clear([System.Drawing.Color]::FromArgb($base,$base,$base))
+              for ($x = 0; $x -lt 7200; $x += 160) {
+                $v = 55 + (($x / 160 + $index * 7) % 150)
+                $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb($v,$v,$v))
+                try { $g.FillRectangle($brush, $x, 0, 80, 4800) } finally { $brush.Dispose() }
+              }
+            } finally { $g.Dispose() }
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            $bmp.Dispose()
+            $images.Add($path)
+          }
+
+          $proc = $null
+          try {
+            $exe = (Resolve-Path 'build\Qiewer.exe').Path
+            $proc = Start-Process -FilePath $exe -ArgumentList ('"' + $images[0] + '"') -PassThru
+            for ($wait = 0; $wait -lt 100; $wait++) {
+              Start-Sleep -Milliseconds 100
+              if ($proc.HasExited) { throw "Qiewer exited before the live test, code=$($proc.ExitCode)" }
+              $proc.Refresh()
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { break }
+            }
+            $hwnd = $proc.MainWindowHandle
+            if ($hwnd -eq [IntPtr]::Zero) { throw 'Qiewer did not expose a main window in Session 1' }
+            if ([int]$proc.SessionId -ne $runnerSession) { throw 'Qiewer launched outside the runner interactive session' }
+            [QiewerPhase14.Native]::ShowWindow($hwnd, 9) | Out-Null
+            [QiewerPhase14.Native]::SetForegroundWindow($hwnd) | Out-Null
+            Start-Sleep -Milliseconds 300
+
+            $metrics = New-Object System.Collections.Generic.List[object]
+            for ($frame = 0; $frame -lt 42; $frame++) {
+              if ($frame -gt 0) {
+                [QiewerPhase14.Native]::PostMessage($hwnd, 0x0100, [IntPtr]0x27, [IntPtr]::Zero) | Out-Null
+                [QiewerPhase14.Native]::PostMessage($hwnd, 0x0101, [IntPtr]0x27, [IntPtr]::Zero) | Out-Null
+              }
+              Start-Sleep -Milliseconds 32
+              $m = [QiewerPhase14.Native]::CaptureOrange($hwnd)
+              $metrics.Add($m)
+            }
+            $active = @($metrics | Where-Object { $_.Count -ge 4 })
+            $signatures = @($active | ForEach-Object { "$($_.Count):$($_.SumX):$($_.SumY):$($_.Moment)" } | Select-Object -Unique)
+            $counts = @($active | ForEach-Object { $_.Count })
+            $moments = @($active | ForEach-Object { $_.Moment })
+            $countRange = if ($counts.Count) { ($counts | Measure-Object -Maximum).Maximum - ($counts | Measure-Object -Minimum).Minimum } else { 0 }
+            $momentRange = if ($moments.Count) { ($moments | Measure-Object -Maximum).Maximum - ($moments | Measure-Object -Minimum).Minimum } else { 0 }
+            Write-Host "PHASE14_UI_ORANGE activeFrames=$($active.Count) uniqueFrames=$($signatures.Count) countRange=$countRange momentRange=$momentRange"
+            if ($active.Count -lt 3) { throw 'No sustained orange fast-browse feedback was visible in the live Session 1 window' }
+            if ($signatures.Count -lt 3 -or ($countRange -le 0 -and $momentRange -le 50)) {
+              throw 'Orange fast-browse feedback was visible but did not animate across captured frames'
+            }
+            Write-Host 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS'
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              try { $null = $proc.CloseMainWindow() } catch {}
+              try { if (-not $proc.WaitForExit(2000)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
+            }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Phase 14 authority summary
+        shell: powershell
+        run: |
+          Write-Host 'PHASE14_SESSION1_MATRIX=PASS'
+          Write-Host 'No Windows file association was modified.'
+          Write-Host 'Explorer was not terminated and thumbcache databases were not deleted.'
+
+      - name: Self-clean Phase 14 workflow
+        shell: powershell
+        run: |
+          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
+          $workflow = '.github/workflows/qiewer-task-phase14-session1.yml'
+          Remove-Item -LiteralPath $workflow -Force
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- $workflow
+          git commit -m 'chore: remove Phase 14 Session1 workflow'
+          if ($LASTEXITCODE -ne 0) { throw 'Phase 14 cleanup commit failed' }
+          git push origin "HEAD:$branch"
+          if ($LASTEXITCODE -ne 0) { throw 'Phase 14 cleanup push failed' }
