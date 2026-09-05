@@ -1,0 +1,148 @@
+name: Qiewer PR23 Main Sync
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-pr23-main-sync.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync-main:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout task branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/explorer-thumbnail-ui-feedback-09105
+          fetch-depth: 0
+          clean: true
+
+      - name: Merge main and resolve only known validation conflicts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+
+          git merge --no-commit --no-ff origin/main
+          $mergeExit = $LASTEXITCODE
+          if ($mergeExit -ne 0 -and $mergeExit -ne 1) { throw "git merge failed with exit $mergeExit" }
+
+          $expected = @(
+            'tools/test_ai_vector_badge_refresh_contract.py',
+            'tools/test_installer_selected_default_associations_contract.py',
+            'tools/test_thumbnail_badge_aspect_ratio_contract.py',
+            'tools/test_thumbnail_type_overlay_suppression_contract.py',
+            'tools/validate_source.py'
+          )
+          $unmerged = @(git diff --name-only --diff-filter=U)
+          $unexpected = @($unmerged | Where-Object { $_ -notin $expected })
+          if ($unexpected.Count -gt 0) {
+            Write-Host 'Unexpected merge conflicts:'
+            $unexpected | ForEach-Object { Write-Host $_ }
+            throw 'Unexpected merge conflict set'
+          }
+
+          foreach ($path in $expected[0..3]) {
+            if ($path -in $unmerged) { git checkout --ours -- $path }
+          }
+          if ('tools/validate_source.py' -in $unmerged) {
+            git checkout --theirs -- tools/validate_source.py
+          }
+
+          @'
+from pathlib import Path
+
+root = Path('.')
+
+configs = {
+    'tools/test_ai_vector_badge_refresh_contract.py': (
+        'INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")',
+        'INSTALLER = read_effective_installer(ROOT)',
+    ),
+    'tools/test_installer_selected_default_associations_contract.py': (
+        'ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")',
+        'ISS = read_effective_installer(ROOT)',
+    ),
+    'tools/test_thumbnail_badge_aspect_ratio_contract.py': (
+        'INSTALLER = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
+        'INSTALLER = read_effective_installer(ROOT)',
+    ),
+    'tools/test_thumbnail_type_overlay_suppression_contract.py': (
+        'ISS = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
+        'ISS = read_effective_installer(ROOT)',
+    ),
+}
+
+for relative, (old_loader, new_loader) in configs.items():
+    path = root / relative
+    text = path.read_text(encoding='utf-8')
+    import_line = 'from contract_effective_sources import read_effective_installer\n'
+    if import_line not in text:
+        anchor = 'from pathlib import Path\n'
+        if anchor not in text:
+            raise SystemExit(f'missing import anchor: {relative}')
+        text = text.replace(anchor, anchor + import_line, 1)
+    if old_loader not in text:
+        raise SystemExit(f'missing installer loader anchor: {relative}')
+    text = text.replace(old_loader, new_loader, 1)
+    path.write_text(text, encoding='utf-8', newline='\n')
+
+impl = root / 'tools/validate_source_contract_impl.py'
+text = impl.read_text(encoding='utf-8')
+old = '    assert "Restore-SessionChoice" in default_associations\n'
+new = '''    assert "Reconcile-ManagedAssociations" in default_associations
+    assert "Capture-ReconcileState" in default_associations
+    assert "Restore-ReconcileState" in default_associations
+    assert "Set-ExactChoice" in default_associations
+    assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
+    assert "Restore-ReconcileState $changed[$index]" in default_associations
+    assert "Reconcile-UnselectedChoice" in default_associations
+    assert "Restore-Choice" in default_associations
+'''
+if old not in text:
+    raise SystemExit('missing validate_source reconcile anchor')
+impl.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
+'@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item -LiteralPath '.github/workflows/qiewer-task-pr23-main-sync.yml' -Force
+          git add -A
+
+          $remaining = @(git diff --name-only --diff-filter=U)
+          if ($remaining.Count -gt 0) {
+            Write-Host 'Unresolved conflicts:'
+            $remaining | ForEach-Object { Write-Host $_ }
+            throw 'Known conflicts were not fully resolved'
+          }
+          git diff --cached --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Validate conflict-resolution contracts
+        shell: powershell
+        run: |
+          python tools/test_ai_vector_badge_refresh_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_installer_selected_default_associations_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_thumbnail_badge_aspect_ratio_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test_thumbnail_type_overlay_suppression_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/validate_source.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Commit and push synchronized task branch
+        shell: powershell
+        run: |
+          git status --short
+          git commit -m "Merge main into Explorer thumbnail UI feedback fix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin HEAD:fix/explorer-thumbnail-ui-feedback-09105
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
