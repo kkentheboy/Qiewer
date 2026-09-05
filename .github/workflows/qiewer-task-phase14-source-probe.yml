@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect fast-browse feedback state writes and callers
+      - name: Locate feedback reset owner and Navigate ordering
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,16 +28,8 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          terms=['navigationProcessFeedbackActive_','StartNavigationProcessFeedback(','navigationProcessFeedbackStartedAt_','navigationProcessFeedbackLastAt_','navigationAwaitingNewFrame_']
-          seen=set()
-          for term in terms:
-              hits=[i for i,l in enumerate(lines) if term in l]
-              print(f'===== TERM {term} HITS={len(hits)} =====')
-              for i in hits:
-                  key=(max(0,i-7),min(len(lines),i+9))
-                  if key in seen: continue
-                  seen.add(key)
-                  print(f'--- context line {i+1} ---')
-                  for n in range(key[0],key[1]): print(f'{n+1}: {lines[n]}')
+          for a,b,title in [(11270,11410,'RESET OWNER'),(29440,29505,'NORMAL NAVIGATE')]:
+              print('===== '+title+' =====')
+              for n in range(a-1,b): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
