@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect normal Navigate admission and load gating
+      - name: Inspect Preview2D child composition and HUD paint order
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,7 +28,25 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          print('===== NORMAL NAVIGATE ADMISSION =====')
-          for n in range(29370,29487): print(f'{n+1}: {lines[n]}')
+          needles=['PreviewSurfacePresentationActiveOrPending','DrawCurrentImageInfo(','DrawNavigationMetadataBand(','SetWindowPos(','ShowWindow(']
+          chosen=[]
+          for i,l in enumerate(lines):
+              low=l.lower()
+              if 'previewsurfacepresentationactiveorpending' in low or 'drawcurrentimageinfo(' in low:
+                  chosen.append(i)
+              elif ('setwindowpos(' in low or 'showwindow(' in low) and ('preview' in low or 'hwnd' in low):
+                  # keep only contexts that mention preview within nearby lines
+                  lo=max(0,i-5); hi=min(len(lines),i+6)
+                  if any('preview' in lines[n].lower() for n in range(lo,hi)): chosen.append(i)
+          # de-duplicate overlapping windows
+          windows=[]
+          for i in chosen:
+              a=max(0,i-18); b=min(len(lines),i+30)
+              if windows and a<=windows[-1][1]: windows[-1]=(windows[-1][0],max(windows[-1][1],b))
+              else: windows.append((a,b))
+          print(f'PHASE14_COMPOSITION_WINDOWS={len(windows)}')
+          for a,b in windows:
+              print(f'===== CONTEXT {a+1}-{b} =====')
+              for n in range(a,b): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
