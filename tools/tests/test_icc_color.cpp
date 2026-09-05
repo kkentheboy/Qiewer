@@ -4,10 +4,29 @@
 #include <vector>
 
 #define CHECK(condition) do { if (!(condition)) { \
-    std::fprintf(stderr, "CHECK failed at line %d\\n", __LINE__); return __LINE__; \
+    std::fprintf(stderr, "CHECK failed at line %d\n", __LINE__); return __LINE__; \
 } } while (false)
 
 namespace {
+
+void AppendU16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8u));
+    bytes.push_back(static_cast<std::uint8_t>(value));
+}
+
+void AppendU32(std::vector<std::uint8_t>& bytes, std::uint32_t value) {
+    bytes.push_back(static_cast<std::uint8_t>(value >> 24u));
+    bytes.push_back(static_cast<std::uint8_t>(value >> 16u));
+    bytes.push_back(static_cast<std::uint8_t>(value >> 8u));
+    bytes.push_back(static_cast<std::uint8_t>(value));
+}
+
+void WriteU32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value >> 24u);
+    bytes[offset + 1u] = static_cast<std::uint8_t>(value >> 16u);
+    bytes[offset + 2u] = static_cast<std::uint8_t>(value >> 8u);
+    bytes[offset + 3u] = static_cast<std::uint8_t>(value);
+}
 
 std::vector<std::uint8_t> ValidProfile(char c0, char c1, char c2, char c3) {
     std::vector<std::uint8_t> bytes(132u, 0u);
@@ -19,6 +38,30 @@ std::vector<std::uint8_t> ValidProfile(char c0, char c1, char c2, char c3) {
     return bytes;
 }
 
+std::vector<std::uint8_t> PsdWithIcc(
+    const std::vector<std::uint8_t>& profile,
+    std::uint16_t version = 1u,
+    std::uint16_t resourceId = 1039u) {
+    std::vector<std::uint8_t> bytes(26u, 0u);
+    bytes[0] = '8'; bytes[1] = 'B'; bytes[2] = 'P'; bytes[3] = 'S';
+    bytes[4] = static_cast<std::uint8_t>(version >> 8u);
+    bytes[5] = static_cast<std::uint8_t>(version);
+    AppendU32(bytes, 0u);
+    const std::size_t resourceLengthOffset = bytes.size();
+    AppendU32(bytes, 0u);
+    const std::size_t resourceStart = bytes.size();
+    bytes.insert(bytes.end(), {'8', 'B', 'I', 'M'});
+    AppendU16(bytes, resourceId);
+    bytes.push_back(0u);
+    bytes.push_back(0u);
+    AppendU32(bytes, static_cast<std::uint32_t>(profile.size()));
+    bytes.insert(bytes.end(), profile.begin(), profile.end());
+    if ((profile.size() & 1u) != 0u) bytes.push_back(0u);
+    WriteU32(bytes, resourceLengthOffset,
+        static_cast<std::uint32_t>(bytes.size() - resourceStart));
+    return bytes;
+}
+
 }  // namespace
 
 int main() {
@@ -27,8 +70,10 @@ int main() {
     CHECK(ValidateIccProfileBytes(rgb));
     CHECK(ClassifyIccProfileColorSpace(rgb) == IccProfileColorSpace::Rgb);
     CHECK(IsIccProfileRgb(rgb) && !IsIccProfileCmyk(rgb));
+
     const auto cmyk = ValidProfile('C', 'M', 'Y', 'K');
     CHECK(IsIccProfileCmyk(cmyk));
+
     auto invalid = rgb;
     invalid[39] = 'x';
     CHECK(!ValidateIccProfileBytes(invalid));
@@ -39,6 +84,21 @@ int main() {
     invalid[128] = 0u; invalid[129] = 0u; invalid[130] = 0x10u; invalid[131] = 1u;
     CHECK(!ValidateIccProfileBytes(invalid));
     CHECK(ReadIccBigEndian32(rgb.data()) == 132u);
+
+    std::vector<std::uint8_t> extracted;
+    CHECK(ExtractPsdDocumentIccProfile(PsdWithIcc(rgb), extracted));
+    CHECK(extracted == rgb);
+    CHECK(ExtractPsdDocumentIccProfile(PsdWithIcc(cmyk), extracted));
+    CHECK(extracted == cmyk);
+    CHECK(ExtractPsdDocumentIccProfile(PsdWithIcc(rgb, 2u), extracted));
+    CHECK(extracted == rgb);
+
+    auto malformedProfile = rgb;
+    malformedProfile[36] = 'x';
+    CHECK(!ExtractPsdDocumentIccProfile(PsdWithIcc(malformedProfile), extracted));
+    CHECK(extracted.empty());
+    CHECK(!ExtractPsdDocumentIccProfile(PsdWithIcc(rgb, 1u, 1036u), extracted));
+    CHECK(extracted.empty());
 
     const std::vector<std::uint8_t> cmykPixels = {
         0u, 0u, 0u, 0u,

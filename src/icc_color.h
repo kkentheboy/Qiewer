@@ -24,8 +24,12 @@ IccProfileColorSpace ClassifyIccProfileColorSpace(const std::vector<std::uint8_t
 bool IsIccProfileRgb(const std::vector<std::uint8_t>& bytes) noexcept;
 bool IsIccProfileCmyk(const std::vector<std::uint8_t>& bytes) noexcept;
 
+bool ExtractPsdDocumentIccProfile(
+    const std::vector<std::uint8_t>& psdBytes,
+    std::vector<std::uint8_t>& iccProfile) noexcept;
+
 // Converts conventional non-premultiplied CMYK bytes to Qiewer's BGRA sRGB
-// fallback representation when no valid CMYK ICC transform is available.
+// fallback representation only when no valid CMYK ICC transform is available.
 HRESULT ConvertCmykToSrgbFallback(
     UINT width,
     UINT height,

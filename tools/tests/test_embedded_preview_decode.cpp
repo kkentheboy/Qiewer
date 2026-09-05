@@ -1,7 +1,9 @@
 #include "embedded_preview_decode.h"
+#include "jpeg_icc_profile.h"
 
 #include <cstdlib>
 #include <iostream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -48,6 +50,35 @@ std::vector<BYTE> MakePsdWithThumbnail() {
     return bytes;
 }
 
+std::vector<BYTE> MakeProfile(char c0, char c1, char c2, char c3) {
+    std::vector<BYTE> bytes(132u, 0u);
+    bytes[3] = 132u;
+    bytes[16] = static_cast<BYTE>(c0); bytes[17] = static_cast<BYTE>(c1);
+    bytes[18] = static_cast<BYTE>(c2); bytes[19] = static_cast<BYTE>(c3);
+    bytes[20] = 'X'; bytes[21] = 'Y'; bytes[22] = 'Z'; bytes[23] = ' ';
+    bytes[36] = 'a'; bytes[37] = 'c'; bytes[38] = 's'; bytes[39] = 'p';
+    return bytes;
+}
+
+std::vector<BYTE> MakeJpegWithIcc(
+    const std::vector<BYTE>& profile,
+    BYTE sequence = 1u,
+    BYTE count = 1u) {
+    std::vector<BYTE> jpeg = {0xFFu, 0xD8u, 0xFFu, 0xE2u};
+    const std::size_t payloadBytes = 14u + profile.size();
+    const std::size_t segmentLength = payloadBytes + 2u;
+    jpeg.push_back(static_cast<BYTE>(segmentLength >> 8u));
+    jpeg.push_back(static_cast<BYTE>(segmentLength));
+    const char signature[] = "ICC_PROFILE";
+    jpeg.insert(jpeg.end(), signature, signature + 11u);
+    jpeg.push_back(0u);
+    jpeg.push_back(sequence);
+    jpeg.push_back(count);
+    jpeg.insert(jpeg.end(), profile.begin(), profile.end());
+    jpeg.insert(jpeg.end(), {0xFFu, 0xDAu, 0x00u, 0x02u, 0x55u, 0xFFu, 0xD9u});
+    return jpeg;
+}
+
 }  // namespace
 
 int main() {
@@ -82,6 +113,28 @@ int main() {
     CHECK(fasticc::StripAllJpegIccBlocks(withIcc, stripped));
     CHECK(stripped.size() < withIcc.size());
     CHECK(!fasticc::StripAllJpegIccBlocks({0xFFu, 0xD8u, 0xFFu, 0xD9u}, stripped));
+
+    const auto rgbProfile = MakeProfile('R', 'G', 'B', ' ');
+    std::vector<BYTE> extractedIcc;
+    CHECK(fasticc::ExtractJpegIccProfileBytes(MakeJpegWithIcc(rgbProfile), extractedIcc));
+    CHECK(extractedIcc == rgbProfile);
+    CHECK(!fasticc::ExtractJpegIccProfileBytes(
+        {0xFFu, 0xD8u, 0xFFu, 0xDAu, 0x00u, 0x02u, 0xFFu, 0xD9u}, extractedIcc));
+    CHECK(extractedIcc.empty());
+    CHECK(!fasticc::ExtractJpegIccProfileBytes(MakeJpegWithIcc(rgbProfile, 1u, 2u), extractedIcc));
+    CHECK(extractedIcc.empty());
+
+    const std::string aiXmp =
+        "%PDF-1.7\n<x:xmpmeta><xmpGImg:image>"
+        "/9gRERERERERERERERERERERERERERERERERERER/9k="
+        "</xmpGImg:image></x:xmpmeta>";
+    std::vector<BYTE> aiBytes(aiXmp.begin(), aiXmp.end());
+    std::vector<BYTE> aiPreview;
+    CHECK(fasticc::ExtractAiXmpThumbnail(aiBytes, aiPreview));
+    CHECK(aiPreview.size() == 32u);
+    CHECK(aiPreview[0] == 0xFFu && aiPreview[1] == 0xD8u &&
+        aiPreview[30] == 0xFFu && aiPreview[31] == 0xD9u);
+
     std::cout << "embedded preview decode tests passed\n";
     return 0;
 }
