@@ -1,4 +1,4 @@
-name: Qiewer Task Phase 14 Source Probe
+name: Qiewer Task Phase 14 Product Fix
 
 on:
   push:
@@ -8,29 +8,363 @@ on:
       - .github/workflows/qiewer-task-phase14-source-probe.yml
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  phase14-source-probe:
+  phase14-product-fix:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
-      - name: Checkout exact probe head
+      - name: Checkout exact fix head preserving Release fixture
         uses: actions/checkout@v4
         with:
           clean: false
           fetch-depth: 50
-      - name: Print complete DrawCurrentImageInfo function
+
+      - name: Apply multi-hole parent overlay composition fix
         shell: powershell
         run: |
-          git checkout -- src/main.cpp
-          if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Unexpected product source in source probe'}
+          git checkout -- src/main.cpp src/advanced_preview_host.h src/advanced_preview_host.cpp
+          if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'main.cpp product drift before Phase 14 fix'}
+          if((git hash-object src/advanced_preview_host.h).Trim() -ne 'a860ac48d584ad58dd227c5973fe56627687fb84'){throw 'advanced_preview_host.h product drift before Phase 14 fix'}
+          if((git hash-object src/advanced_preview_host.cpp).Trim() -ne 'd915d45515d9d05570945ea3b2ad1d92a908014d'){throw 'advanced_preview_host.cpp product drift before Phase 14 fix'}
           @'
           from pathlib import Path
-          lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          start=next(i for i,l in enumerate(lines) if 'void DrawCurrentImageInfo(' in l)
-          end=next(i for i in range(start+1,len(lines)) if lines[i].startswith('    void Paint()'))
-          print(f'PHASE14_DRAW_INFO_RANGE={start+1}-{end}')
-          for n in range(start,end): print(f'{n+1}: {lines[n]}')
+
+          def replace_once(text, old, new, label):
+              count=text.count(old)
+              if count != 1:
+                  raise SystemExit(f'{label}: expected 1 anchor, got {count}')
+              return text.replace(old,new,1)
+
+          # AdvancedPreviewHost public/private contract: keep the existing single-hole
+          # API as a wrapper, while making the region authority capable of multiple holes.
+          hp=Path('src/advanced_preview_host.h')
+          h=hp.read_text(encoding='utf-8')
+          h=replace_once(h,
+          '''    struct Completion {
+              CompletionKind kind = CompletionKind::Probe;''',
+          '''    struct ParentOverlayOcclusion {
+              RECT rect{};
+              int cornerRadiusPx = 0;
+          };
+
+              struct Completion {
+              CompletionKind kind = CompletionKind::Probe;''',
+          'header public occlusion struct')
+          h=replace_once(h,
+          '''    // The D3D swap-chain is a child HWND. Parent-painted floating toolbar chrome
+              // would otherwise be clipped by that child even when toolbar button HWNDs are
+              // above it. Exclude the toolbar footprint from the child region so the parent
+              // can paint the panel/snapshot atomically over 3D/HDR content.
+              void SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx = 0);''',
+          '''    // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise
+              // be hidden behind that child even when child-HWND controls are ordered above it.
+              // Exclude every parent-painted overlay footprint from the child region so parent
+              // D2D and child D3D compose into one visible surface.
+              void SetParentOverlayOcclusions(const std::vector<ParentOverlayOcclusion>& parentOverlays);
+              void SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx = 0);''',
+          'header public API')
+          h=replace_once(h,
+          '''    // Keep the requested hole in owner-client coordinates. The applied window
+              // region is surface-local and must be rebuilt whenever the D3D child moves
+              // or resizes; otherwise SetWindowRgn keeps clipping against stale geometry.
+              RECT parentOverlayRequestedRect_{};
+              int parentOverlayRequestedRadiusPx_ = 0;
+              bool parentOverlayRequested_ = false;
+              RECT parentOverlayOcclusion_{};
+              int parentOverlayOcclusionRadiusPx_ = 0;
+              LONG parentOverlaySurfaceWidth_ = 0;
+              LONG parentOverlaySurfaceHeight_ = 0;
+              bool parentOverlayOcclusionActive_ = false;''',
+          '''    // Keep requested holes in owner-client coordinates. Applied holes are
+              // surface-local and are rebuilt whenever the D3D child moves or resizes.
+              std::vector<ParentOverlayOcclusion> parentOverlayRequested_;
+              std::vector<ParentOverlayOcclusion> parentOverlayApplied_;
+              LONG parentOverlaySurfaceWidth_ = 0;
+              LONG parentOverlaySurfaceHeight_ = 0;
+              bool parentOverlayOcclusionActive_ = false;''',
+          'header private state')
+          hp.write_text(h,encoding='utf-8')
+
+          cp=Path('src/advanced_preview_host.cpp')
+          c=cp.read_text(encoding='utf-8')
+          c=replace_once(c,
+          '''    parentOverlayRequestedRect_ = RECT{};
+              parentOverlayRequestedRadiusPx_ = 0;
+              parentOverlayRequested_ = false;
+              parentOverlayOcclusion_ = RECT{};
+              parentOverlayOcclusionRadiusPx_ = 0;
+              parentOverlaySurfaceWidth_ = 0;
+              parentOverlaySurfaceHeight_ = 0;
+              parentOverlayOcclusionActive_ = false;''',
+          '''    parentOverlayRequested_.clear();
+              parentOverlayApplied_.clear();
+              parentOverlaySurfaceWidth_ = 0;
+              parentOverlaySurfaceHeight_ = 0;
+              parentOverlayOcclusionActive_ = false;''',
+          'host shutdown state')
+          block_start=c.find('void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion()')
+          block_end=c.find('void AdvancedPreviewHost::RefreshSurfaceVisibility()', block_start)
+          if block_start < 0 or block_end < 0:
+              raise SystemExit('host occlusion implementation block missing')
+          new_block=r'''void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
+              if (parentOverlayOcclusionActive_ && surface_ && IsWindow(surface_)) {
+                  SetWindowRgn(surface_, nullptr, TRUE);
+              }
+              parentOverlayOcclusionActive_ = false;
+              parentOverlayApplied_.clear();
+              parentOverlaySurfaceWidth_ = 0;
+              parentOverlaySurfaceHeight_ = 0;
+          }
+
+          void AdvancedPreviewHost::ApplyParentOverlayOcclusion() {
+              if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
+              if (parentOverlayRequested_.empty()) {
+                  ResetAppliedParentOverlayOcclusion();
+                  return;
+              }
+
+              RECT surfaceScreen{};
+              if (!GetWindowRect(surface_, &surfaceScreen)) {
+                  ResetAppliedParentOverlayOcclusion();
+                  return;
+              }
+              POINT surfaceOrigin{surfaceScreen.left, surfaceScreen.top};
+              if (!ScreenToClient(owner_, &surfaceOrigin)) {
+                  ResetAppliedParentOverlayOcclusion();
+                  return;
+              }
+
+              RECT client{};
+              if (!GetClientRect(surface_, &client)) {
+                  ResetAppliedParentOverlayOcclusion();
+                  return;
+              }
+
+              std::vector<ParentOverlayOcclusion> effective;
+              effective.reserve(parentOverlayRequested_.size());
+              for (const ParentOverlayOcclusion& requested : parentOverlayRequested_) {
+                  RECT cut{
+                      requested.rect.left - surfaceOrigin.x,
+                      requested.rect.top - surfaceOrigin.y,
+                      requested.rect.right - surfaceOrigin.x,
+                      requested.rect.bottom - surfaceOrigin.y};
+                  RECT clipped{};
+                  if (!IntersectRect(&clipped, &client, &cut) ||
+                      clipped.right <= clipped.left || clipped.bottom <= clipped.top) continue;
+                  effective.push_back(ParentOverlayOcclusion{cut, std::max(0, requested.cornerRadiusPx)});
+              }
+              if (effective.empty()) {
+                  // Preserve owner-coordinate requests; a later resize/move can make them
+                  // intersect again, at which point Resize() rebuilds the child region.
+                  ResetAppliedParentOverlayOcclusion();
+                  return;
+              }
+
+              const LONG surfaceWidth = client.right - client.left;
+              const LONG surfaceHeight = client.bottom - client.top;
+              bool sameApplied = parentOverlayOcclusionActive_ &&
+                  parentOverlaySurfaceWidth_ == surfaceWidth && parentOverlaySurfaceHeight_ == surfaceHeight &&
+                  parentOverlayApplied_.size() == effective.size();
+              if (sameApplied) {
+                  for (std::size_t i = 0; i < effective.size(); ++i) {
+                      if (!EqualRect(&parentOverlayApplied_[i].rect, &effective[i].rect) ||
+                          parentOverlayApplied_[i].cornerRadiusPx != effective[i].cornerRadiusPx) {
+                          sameApplied = false;
+                          break;
+                      }
+                  }
+              }
+              if (sameApplied) return;
+
+              HRGN visible = CreateRectRgn(client.left, client.top, client.right, client.bottom);
+              if (!visible) return;
+              for (const ParentOverlayOcclusion& overlay : effective) {
+                  const int radius = overlay.cornerRadiusPx;
+                  HRGN hole = radius > 0
+                      ? CreateRoundRectRgn(overlay.rect.left, overlay.rect.top, overlay.rect.right, overlay.rect.bottom,
+                                           radius * 2, radius * 2)
+                      : CreateRectRgn(overlay.rect.left, overlay.rect.top, overlay.rect.right, overlay.rect.bottom);
+                  if (!hole) {
+                      DeleteObject(visible);
+                      return;
+                  }
+                  const int combined = CombineRgn(visible, visible, hole, RGN_DIFF);
+                  DeleteObject(hole);
+                  if (combined == ERROR) {
+                      DeleteObject(visible);
+                      return;
+                  }
+              }
+              // On success Windows owns `visible`; on failure we still own it.
+              if (SetWindowRgn(surface_, visible, TRUE) == 0) {
+                  DeleteObject(visible);
+                  return;
+              }
+              parentOverlayApplied_ = std::move(effective);
+              parentOverlaySurfaceWidth_ = surfaceWidth;
+              parentOverlaySurfaceHeight_ = surfaceHeight;
+              parentOverlayOcclusionActive_ = true;
+          }
+
+          void AdvancedPreviewHost::SetParentOverlayOcclusions(
+              const std::vector<ParentOverlayOcclusion>& parentOverlays) {
+              parentOverlayRequested_.clear();
+              parentOverlayRequested_.reserve(parentOverlays.size());
+              for (const ParentOverlayOcclusion& overlay : parentOverlays) {
+                  if (overlay.rect.right <= overlay.rect.left || overlay.rect.bottom <= overlay.rect.top) continue;
+                  parentOverlayRequested_.push_back(
+                      ParentOverlayOcclusion{overlay.rect, std::max(0, overlay.cornerRadiusPx)});
+              }
+              ApplyParentOverlayOcclusion();
+          }
+
+          void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx) {
+              if (!parentRect || parentRect->right <= parentRect->left || parentRect->bottom <= parentRect->top) {
+                  SetParentOverlayOcclusions({});
+                  return;
+              }
+              SetParentOverlayOcclusions({ParentOverlayOcclusion{*parentRect, std::max(0, cornerRadiusPx)}});
+          }
+
+          '''
+          c=c[:block_start]+new_block+c[block_end:]
+          cp.write_text(c,encoding='utf-8')
+
+          mp=Path('src/main.cpp')
+          m=mp.read_text(encoding='utf-8')
+          m=replace_once(m,
+              '    D2D1_RECT_F currentImageInfoHitRect_{};',
+              '    D2D1_RECT_F currentImageInfoHitRect_{};\n    D2D1_RECT_F currentImageFormatBadgeRect_{};',
+              'main metadata rect member')
+
+          sync_start=m.find('    void SyncAdvancedPreviewToolbarOcclusion() {')
+          sync_end=m.find('    void RevealToolbarForAdvancedPreview() {', sync_start)
+          if sync_start < 0 or sync_end < 0:
+              raise SystemExit('SyncAdvancedPreviewToolbarOcclusion function boundaries missing')
+          new_sync=r'''    void SyncAdvancedPreviewToolbarOcclusion() {
+              if (!advancedPreviewHost_.SurfaceReady()) return;
+              if (!PreviewSurfacePresentationActiveOrPending()) {
+                  advancedPreviewHost_.SetParentOverlayOcclusions({});
+                  return;
+              }
+
+              RECT client{};
+              GetClientRect(hwnd_, &client);
+              std::vector<fasticc::AdvancedPreviewHost::ParentOverlayOcclusion> occlusions;
+              const auto appendOcclusion = [&](const D2D1_RECT_F& rect, int cornerRadiusPx) {
+                  if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+                  RECT cut{
+                      static_cast<LONG>(std::floor(rect.left)),
+                      static_cast<LONG>(std::floor(rect.top)),
+                      static_cast<LONG>(std::ceil(rect.right)),
+                      static_cast<LONG>(std::ceil(rect.bottom))};
+                  RECT clipped{};
+                  if (IntersectRect(&clipped, &client, &cut) &&
+                      clipped.right > clipped.left && clipped.bottom > clipped.top) {
+                      occlusions.push_back(
+                          fasticc::AdvancedPreviewHost::ParentOverlayOcclusion{cut, std::max(0, cornerRadiusPx)});
+                  }
+              };
+
+              if (!toolbarSuppressedForLiveWindowResize_ && startupControlsVisible_) {
+                  const D2D1_RECT_F panel = ToolbarPanelRect();
+                  appendOcclusion(panel, Ui(static_cast<int>(kToolbarPanelRadius)));
+              }
+
+              const bool metadataEligible = workspaceMode_ == WorkspaceMode::Normal &&
+                  !IsCompareVisualMode() && !SequenceActive() && !IsChromaMode() &&
+                  !pdfRuntime_.DocumentActive() &&
+                  (currentImage_ || (navigationProcessFeedbackActive_ && !lastMetadataHudText_.empty()));
+              if (metadataEligible) {
+                  appendOcclusion(currentImageInfoHitRect_, Ui(5));
+                  appendOcclusion(currentImageFormatBadgeRect_, Ui(5));
+              }
+              advancedPreviewHost_.SetParentOverlayOcclusions(occlusions);
+          }
+
+          '''
+          m=m[:sync_start]+new_sync+m[sync_end:]
+
+          draw_start=m.find('    void DrawCurrentImageInfo(')
+          draw_end=m.find('    void Paint() {', draw_start)
+          if draw_start < 0 or draw_end < 0:
+              raise SystemExit('DrawCurrentImageInfo boundaries missing')
+          draw=m[draw_start:draw_end]
+          draw=replace_once(draw,
+          '''        currentImageInfoHitRect_ = D2D1::RectF();
+              if (!renderTarget_ || !imageInfoTextFormat_ ||
+                  workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+                  SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) return;''',
+          '''        currentImageInfoHitRect_ = D2D1::RectF();
+              currentImageFormatBadgeRect_ = D2D1::RectF();
+              if (!renderTarget_ || !imageInfoTextFormat_ ||
+                  workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
+                  SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) {
+                  SyncAdvancedPreviewToolbarOcclusion();
+                  return;
+              }''',
+          'DrawCurrentImageInfo initial guard')
+          for old,new,label in [
+              ('        if (infoOpacity <= 0.001f) return;',
+               '        if (infoOpacity <= 0.001f) { SyncAdvancedPreviewToolbarOcclusion(); return; }',
+               'DrawCurrentImageInfo opacity guard'),
+              ('        if (!currentImage_ && !retainedDuringNavigation) return;',
+               '        if (!currentImage_ && !retainedDuringNavigation) { SyncAdvancedPreviewToolbarOcclusion(); return; }',
+               'DrawCurrentImageInfo image guard'),
+              ('            if (width == 0u || height == 0u) return;',
+               '            if (width == 0u || height == 0u) { SyncAdvancedPreviewToolbarOcclusion(); return; }',
+               'DrawCurrentImageInfo dimension guard'),
+              ('        } else {\n            return;\n        }',
+               '        } else {\n            SyncAdvancedPreviewToolbarOcclusion();\n            return;\n        }',
+               'DrawCurrentImageInfo fallback guard')]:
+              draw=replace_once(draw,old,new,label)
+          draw=replace_once(draw,
+              '        currentImageInfoHitRect_ = backgroundRect;',
+              '        currentImageInfoHitRect_ = backgroundRect;\n        currentImageFormatBadgeRect_ = hasFormatLabel ? formatBadgeRect : D2D1::RectF();\n        SyncAdvancedPreviewToolbarOcclusion();',
+              'DrawCurrentImageInfo final geometry sync')
+          m=m[:draw_start]+draw+m[draw_end:]
+          mp.write_text(m,encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
+
+          git diff --check -- src/main.cpp src/advanced_preview_host.h src/advanced_preview_host.cpp
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Write-Host '===== PHASE14 OCCLUSION API REFERENCES ====='
+          git grep -n 'SetParentOverlayOcclusion' -- src
+          if($LASTEXITCODE -gt 1){exit $LASTEXITCODE}
+          $externalOld=@(git grep -n 'SetParentOverlayOcclusion(' -- src ':!src/advanced_preview_host.h' ':!src/advanced_preview_host.cpp')
+          if($externalOld.Count -ne 0){throw "Stale external single-hole API reference remains: $($externalOld -join '; ')"}
+          $multi=@(git grep -n 'SetParentOverlayOcclusions' -- src)
+          if($multi.Count -lt 4){throw "Expected multi-hole API references missing: $($multi.Count)"}
+          Write-Host 'PHASE14_OCCLUSION_REFERENCE_CHECK=PASS'
+
+      - name: Build affected Qiewer target
+        shell: powershell
+        run: |
+          $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if(-not(Test-Path $vswhere)){throw 'vswhere missing'}
+          $vs=(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if(-not $vs){throw 'VS2022 BuildTools not found'}
+          $vcvars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $repo=(Get-Location).Path
+          cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Write-Host 'PHASE14_PRODUCT_BUILD=PASS'
+
+      - name: Commit and push product fix
+        shell: powershell
+        run: |
+          git add -- src/main.cpp src/advanced_preview_host.h src/advanced_preview_host.cpp
+          $staged=(git diff --cached --name-only)
+          if(-not $staged){throw 'No product fix staged'}
+          Write-Host '===== STAGED PRODUCT FILES ====='
+          $staged | ForEach-Object {Write-Host $_}
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'fix: expose metadata HUD above Preview2D surface'
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          git push origin HEAD:fix/explorer-thumbnail-ui-feedback-09105
+          if($LASTEXITCODE){exit $LASTEXITCODE}
+          Write-Host "PHASE14_PRODUCT_FIX_COMMIT=$(git rev-parse HEAD)"
