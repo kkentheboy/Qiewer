@@ -89,9 +89,10 @@ jobs:
                   if anchor not in text:
                       raise SystemExit(f'missing import anchor: {relative}')
                   text = text.replace(anchor, anchor + import_line, 1)
-              if old_loader not in text:
-                  raise SystemExit(f'missing installer loader anchor: {relative}')
-              text = text.replace(old_loader, new_loader, 1)
+              if new_loader not in text:
+                  if old_loader not in text:
+                      raise SystemExit(f'missing installer loader authority: {relative}')
+                  text = text.replace(old_loader, new_loader, 1)
               path.write_text(text, encoding='utf-8', newline='\n')
 
           impl = root / 'tools/validate_source_contract_impl.py'
