@@ -93,20 +93,20 @@ advance_start, advance_end, old_advance = function_span(
     text, r"\bvoid\s+AdvanceUiFeedbackAnimation\s*\(\s*\)")
 new_advance, header_count = re.subn(
     r"\bAdvanceUiFeedbackAnimation\s*\(\s*\)",
-    "AdvanceUiFeedbackFrame(ULONGLONG now)",
+    "AdvanceUiFeedbackFrame(ULONGLONG nowMs)",
     old_advance,
     count=1,
 )
 if header_count != 1:
     raise RuntimeError(f"expected one AdvanceUiFeedbackAnimation definition header, got {header_count}")
 new_advance, clock_count = re.subn(
-    r"\bconst\s+ULONGLONG\s+now\s*=\s*GetTickCount64\s*\(\s*\)\s*;",
-    "",
+    r"\bGetTickCount64\s*\(\s*\)",
+    "nowMs",
     new_advance,
     count=1,
 )
 if clock_count != 1:
-    raise RuntimeError(f"expected one frame-local GetTickCount64 initializer, got {clock_count}")
+    raise RuntimeError(f"expected at least one frame-local GetTickCount64 source, got {clock_count}")
 text = text[:advance_start] + new_advance + text[advance_end:]
 
 old_call = "AdvanceUiFeedbackAnimation();"
@@ -120,7 +120,7 @@ if "AdvanceUiFeedbackAnimation" in text:
 for required in (
     "void EnsureUiFeedbackTickerRunning()",
     "void StopUiFeedbackTickerIfIdle()",
-    "AdvanceUiFeedbackFrame(ULONGLONG now)",
+    "AdvanceUiFeedbackFrame(ULONGLONG nowMs)",
     "processingProgress_.active",
     "toolbarAutoHideAnimating_",
     "rightLoopSelectionVeilFading_",
