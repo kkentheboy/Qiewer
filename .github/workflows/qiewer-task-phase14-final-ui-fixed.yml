@@ -30,13 +30,8 @@ jobs:
           from pathlib import Path
           p=Path('src/main.cpp')
           s=p.read_text(encoding='utf-8')
-          old='''        ID2D1SolidColorBrush* orange = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));
-        if (!orange) return;'''
-          new='''        ID2D1SolidColorBrush* orange = nullptr;
-        renderTarget_->CreateSolidColorBrush(
-            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f), &orange);
-        if (!orange) return;'''
+          old='        ID2D1SolidColorBrush* orange = GetCachedSolidColorBrush(\n            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));\n        if (!orange) return;'
+          new='        ID2D1SolidColorBrush* orange = nullptr;\n        renderTarget_->CreateSolidColorBrush(\n            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f), &orange);\n        if (!orange) return;'
           if s.count(old)!=1:
               raise SystemExit(f'expected one navigation cached orange brush block, got {s.count(old)}')
           p.write_text(s.replace(old,new),encoding='utf-8')
