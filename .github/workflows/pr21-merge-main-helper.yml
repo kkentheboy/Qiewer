@@ -55,14 +55,12 @@ jobs:
             done <<< "$conflicts"
           fi
 
-          # Keep PR21 implementations for Restore/bootstrap and GPU retirement.
           git checkout HEAD -- \
             external/QiewerAdvancedPreview/preview/src/preview_renderer.cpp \
             tools/bootstrap_core_archives.ps1 \
             tools/bootstrap_deps.ps1 \
             tools/test_opencv_restore_v13_contract.py
 
-          # Keep PR22 surface-reuse/lease authority, then restore PR21 retirement barrier.
           git checkout "$main_sha" -- external/QiewerAdvancedPreview/tools/model_worker.cpp
 
           python - <<'PY'
@@ -86,31 +84,24 @@ jobs:
 
           worker = Path('external/QiewerAdvancedPreview/tools/model_worker.cpp')
           text = worker.read_text(encoding='utf-8-sig')
-          old = '''    void ReleaseCommittedSurfaceOnly() noexcept {
-              sharedHandle_.Reset();
-              sharedMutex_.Reset();
-              sharedTexture_.Reset();
-              sharedDescriptor_ = {};
-              lease_ = {};
-              hasEnvironment_ = false;
-          }'''
-          new = '''    void ReleaseCommittedSurfaceOnly() noexcept {
+          head = '    void ReleaseCommittedSurfaceOnly() noexcept {\n'
+          tail = '        hasEnvironment_ = false;\n    }\n\n    void ReleaseScene() noexcept {'
+          if head not in text or tail not in text:
+              raise SystemExit('ReleaseCommittedSurfaceOnly merge anchors missing')
+          prologue = '''    void ReleaseCommittedSurfaceOnly() noexcept {
               // The worker reuses one D3D11 device/context across scene generations.
               // Synchronously retire context bindings and complete pending GPU work
               // before dropping shared-surface and scene references, ensuring the
               // driver and DXGI runtime reclaim allocations without memory growth.
               session_.RetireGpuPipeline();
-              sharedHandle_.Reset();
-              sharedMutex_.Reset();
-              sharedTexture_.Reset();
-              sharedDescriptor_ = {};
-              lease_ = {};
-              hasEnvironment_ = false;
-              session_.RetireGpuPipeline();
-          }'''
-          if old not in text:
-              raise SystemExit('ReleaseCommittedSurfaceOnly merge anchor missing')
-          worker.write_text(text.replace(old, new, 1), encoding='utf-8')
+          '''
+          text = text.replace(head, prologue, 1)
+          text = text.replace(
+              tail,
+              '        hasEnvironment_ = false;\n        session_.RetireGpuPipeline();\n    }\n\n    void ReleaseScene() noexcept {',
+              1,
+          )
+          worker.write_text(text, encoding='utf-8')
 
           contract = Path('tools/test_opencv_restore_v13_contract.py')
           text = contract.read_text(encoding='utf-8-sig')
