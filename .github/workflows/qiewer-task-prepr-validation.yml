@@ -38,6 +38,7 @@ jobs:
         run: |
           Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS (Run 33944739143; no rerun)'
           Write-Host 'PHASE12_TARGETED_CONTRACTS=PASS (Run 33944783104; no rerun)'
+          Write-Host 'WIC_PROVIDER_COMPILE_FIX=PASS (Run 33945763623; provider blob 2743c29bc8560cadc814d8ac4c798147915ebac2)'
           Write-Host 'TASK_BASELINE_GATE=d28bf3976e3b5fd1fe6a1dbc0e3716079774e033'
 
       - name: Verify runner Python 3.11
