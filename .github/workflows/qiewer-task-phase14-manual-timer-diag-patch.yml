@@ -1,0 +1,74 @@
+name: Qiewer Task Phase 14 Manual Timer Diagnostic Patch
+on:
+  push:
+    branches: [fix/explorer-thumbnail-ui-feedback-09105]
+    paths: [.github/workflows/qiewer-task-phase14-manual-timer-diag-patch.yml]
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 3
+      - name: Patch UI-only verifier with non-accepting WM_TIMER diagnostic
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          p=Path('.github/workflows/qiewer-task-phase14-ui-only.yml')
+          s=p.read_text(encoding='utf-8')
+          old='''            [DllImport("user32.dll")]public static extern IntPtr GetForegroundWindow();'''
+          new=old+'''\n            [DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,UIntPtr w,IntPtr l);'''
+          if old not in s or 'PHASE14_MANUAL_TIMER_DIAG' in s: raise SystemExit('C# insertion anchor missing or already patched')
+          s=s.replace(old,new,1)
+          old2='''              if($active.Count -lt 3){throw 'No baseline-subtracted navigation orange band became visible'}
+              if($sig.Count -lt 3){throw 'Navigation orange band remained pixel-identical across ticker frames'}
+              if($cxRange -lt 2.0){throw 'Navigation orange band did not move horizontally across the metadata HUD'}
+              L 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' '''.rstrip()
+          new2='''              $nativePass=($active.Count -ge 3 -and $sig.Count -ge 3 -and $cxRange -ge 2.0)
+              if(-not $nativePass){
+                L 'PHASE14_NATIVE_TICKER_DIAG=FAIL; probing existing WM_TIMER fallback handler only'
+                Start-Sleep -Milliseconds 700
+                $base=[N14]::CaptureBaseline($hwnd)
+                if([N14]::GetForegroundWindow() -ne $hwnd -and -not [N14]::ForceForeground($hwnd)){throw 'Lost Qiewer foreground before manual timer probe'}
+                [N14]::SendRight()
+                $ims=@()
+                for($f=0;$f -lt 28;$f++){
+                  $null=[N14]::PostMessage($hwnd,0x0113,[UIntPtr]111,[IntPtr]::Zero)
+                  Start-Sleep -Milliseconds 25
+                  $ims+=[N14]::CaptureDelta($hwnd)
+                }
+                $ia=@($ims|Where-Object{$_.Count -ge 3})
+                $is=@($ia|ForEach-Object{"$($_.Count):$($_.SumX):$($_.SumY):$($_.Moment):$($_.MinX):$($_.MaxX)"}|Select-Object -Unique)
+                $ic=@($ia|ForEach-Object{[double]$_.SumX/[double]$_.Count})
+                $ir=if($ic.Count){($ic|Measure-Object -Maximum).Maximum-($ic|Measure-Object -Minimum).Minimum}else{0.0}
+                L ("PHASE14_MANUAL_TIMER_DIAG activeFrames={0} uniqueFrames={1} centroidXRange={2:N2}" -f $ia.Count,$is.Count,$ir)
+                if($ia.Count -ge 3 -and $is.Count -ge 3 -and $ir -ge 2.0){L 'PHASE14_MANUAL_TIMER_DIAG=PASS'}else{L 'PHASE14_MANUAL_TIMER_DIAG=FAIL'}
+                throw 'Native UI ticker acceptance still failed; manual timer result is diagnostic only'
+              }
+              L 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' '''.rstrip()
+          if old2 not in s: raise SystemExit('acceptance anchor missing')
+          s=s.replace(old2,new2,1)
+          p.write_text(s,encoding='utf-8')
+          '@ | python -
+          git diff --check
+          if($LASTEXITCODE){throw 'diagnostic patch diff invalid'}
+          git config user.name qiewer-task-bot
+          git config user.email qiewer-task-bot@users.noreply.github.com
+          git add -- .github/workflows/qiewer-task-phase14-ui-only.yml
+          git commit -m 'test: distinguish UI ticker from repaint path'
+          if($LASTEXITCODE){throw 'diagnostic verifier commit failed'}
+          git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105'
+          if($LASTEXITCODE){throw 'diagnostic verifier push failed'}
+      - name: Self-clean patch helper
+        if: always()
+        shell: powershell
+        run: |
+          git fetch origin fix/explorer-thumbnail-ui-feedback-09105
+          git reset --hard origin/fix/explorer-thumbnail-ui-feedback-09105
+          $p='.github/workflows/qiewer-task-phase14-manual-timer-diag-patch.yml'
+          if(Test-Path $p){Remove-Item $p -Force;git config user.name qiewer-task-bot;git config user.email qiewer-task-bot@users.noreply.github.com;git add -- $p;git commit -m 'chore: remove Phase 14 manual timer patch helper';if($LASTEXITCODE){throw 'cleanup commit failed'};git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105';if($LASTEXITCODE){throw 'cleanup push failed'}}
