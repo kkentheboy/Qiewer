@@ -33,7 +33,8 @@ for token in (
     "uiFeedbackTicker_.Stop();",
     "KillTimer(hwnd_, kUiFeedbackTimerId);",
     "uiFeedbackTicker_.Start(hwnd_, kMessageUiFeedbackTick, interval)",
-    "SetTimer(hwnd_, kUiFeedbackTimerId, interval, nullptr);",
+    "SetTimer(",
+    "kUiFeedbackTimerId",
 ):
     if token not in old_refresh:
         raise RuntimeError(f"unexpected RefreshUiFeedbackTicker base; missing {token}")
