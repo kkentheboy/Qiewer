@@ -1,0 +1,28 @@
+name: Qiewer Task Phase 14 Success Tail Diagnostic
+on:
+  push:
+    branches: [fix/explorer-thumbnail-ui-feedback-09105]
+    paths: ['.github/workflows/qiewer-task-phase14-success-tail-diag.yml']
+permissions:
+  contents: write
+jobs:
+  diagnose:
+    runs-on: [self-hosted, Windows, X64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 3
+      - name: Print exact successful commit tail
+        shell: powershell
+        run: |
+          @'
+          from pathlib import Path
+          lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
+          for n in range(26339,26431): print(f'{n+1:06d}: {lines[n]}')
+          '@ | python -
+      - name: Self-clean
+        if: always()
+        shell: powershell
+        run: |
+          $p='.github/workflows/qiewer-task-phase14-success-tail-diag.yml';if(Test-Path $p){Remove-Item $p -Force;git config user.name qiewer-task-bot;git config user.email qiewer-task-bot@users.noreply.github.com;git add -- $p;git commit -m 'chore: remove Phase 14 success-tail diagnostic';if($LASTEXITCODE){throw 'cleanup commit failed'};git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105';if($LASTEXITCODE){throw 'cleanup push failed'}}
