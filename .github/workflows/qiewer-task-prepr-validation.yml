@@ -11,38 +11,22 @@ permissions:
   contents: write
 
 jobs:
-  validate-task-head:
+  diagnose-failed-ctest:
     runs-on: [self-hosted, Windows, X64]
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
-      - name: Checkout exact task head
+      - name: Checkout exact diagnostic head preserving failed CTest fixture
         uses: actions/checkout@v4
         with:
-          clean: true
+          clean: false
           fetch-depth: 50
 
-      - name: Clean and verify checkout
+      - name: Verify product source unchanged since authoritative Release Build
         shell: powershell
         run: |
-          git reset --hard
-          git clean -ffdx
           $actual = (git rev-parse HEAD).Trim()
-          Write-Host "QIEWER_TASK_TARGET_SHA=$env:GITHUB_SHA"
-          Write-Host "QIEWER_TASK_CHECKOUT_SHA=$actual"
+          Write-Host "QIEWER_CTEST_DIAGNOSTIC_SHA=$actual"
           if ($actual -ne $env:GITHUB_SHA) { throw "Checkout SHA mismatch: expected $env:GITHUB_SHA, got $actual" }
-          $dirty = git status --porcelain --untracked-files=all
-          if ($dirty) { Write-Host $dirty; throw 'Repository workspace is not clean after reset/clean' }
-
-      - name: Prior phase authorities and product-diff guard
-        shell: powershell
-        run: |
-          Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS (Run 33944739143; no rerun)'
-          Write-Host 'PHASE12_TARGETED_CONTRACTS=PASS (Run 33944783104; no rerun)'
-          Write-Host 'WIC_PROVIDER_COMPILE_FIX=PASS (Run 33945763623; provider blob 2743c29bc8560cadc814d8ac4c798147915ebac2)'
-          Write-Host 'UI_TICKER_API_FIX=PASS (Run 33946242417; main blob 41de72f730f9766de12959a3e991c760ffcef399)'
-          Write-Host 'PHASE13_RELEASE_BUILD=PASS (Run 33946290893; head 245ebdec9b3a7761f6529cd41ddb269564147d6f)'
-          Write-Host 'PHASE13_SOURCE_VALIDATION=PASS (Run 33946829667; validator repair only)'
-          Write-Host 'TASK_BASELINE_GATE=d28bf3976e3b5fd1fe6a1dbc0e3716079774e033'
           $buildPassHead = '245ebdec9b3a7761f6529cd41ddb269564147d6f'
           $allowed = @(
             'tools/validate_source.py',
@@ -52,108 +36,31 @@ jobs:
           $unexpected = @($changed | Where-Object { $allowed -notcontains $_ })
           if ($unexpected.Count -ne 0) {
             Write-Host ($unexpected -join "`n")
-            throw 'Product source changed after the authoritative Release Build PASS'
+            throw 'Product source changed after authoritative Release Build PASS'
           }
           $validator = (git hash-object tools/validate_source.py).Trim()
           if ($validator -ne '97326cdee686faea650dd123450ca4fbc4dd5b4f') {
-            throw "Unexpected validator blob after Source validation PASS: $validator"
+            throw "Unexpected validator blob: $validator"
           }
 
-      - name: Verify runner Python 3.11
+      - name: Read authoritative failed-test list
         shell: powershell
         run: |
-          $version = (python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')").Trim()
-          python --version
-          if ($LASTEXITCODE -ne 0) { throw 'Runner Python is unavailable' }
-          if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
+          $failed = 'build\Testing\Temporary\LastTestsFailed.log'
+          $cache = 'build\CMakeCache.txt'
+          if (-not (Test-Path -LiteralPath $cache)) { throw 'Authoritative failed CTest fixture is no longer present on the self-hosted runner' }
+          if (-not (Test-Path -LiteralPath $failed)) { throw 'LastTestsFailed.log from Run 33946892157 is unavailable' }
+          Write-Host '=== AUTHORITATIVE CTEST FAILURES BEGIN ==='
+          Get-Content -LiteralPath $failed
+          Write-Host '=== AUTHORITATIVE CTEST FAILURES END ==='
 
-      - name: Architecture documentation contract
-        shell: powershell
-        run: python tools/test_architecture_documentation_contract.py
-
-      - name: Final architecture acceptance contract
-        shell: powershell
-        run: python tools/test_final_architecture_acceptance_contract.py
-
-      - name: Setup MSVC x64 for CTest fixture rebuild
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Cache pinned dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            _deps
-            external/QiewerAdvancedPreview/_deps
-            external/QiewerAdvancedPreview/third_party/ufbx
-            external/QiewerAdvancedPreview/third_party/cgltf
-          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
-
-      - name: Seed OpenCV 4.13.0 from verified persistent cache
+      - name: Rerun only authoritative failed CTest cases
         shell: powershell
         run: |
-          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
-          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
-          $required = @(
-            (Join-Path $source 'build\include\opencv2\core.hpp'),
-            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
-            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
-            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
-            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
-          )
-          $cacheReady = $true
-          foreach ($path in $required) { if (-not (Test-Path -LiteralPath $path)) { $cacheReady = $false; break } }
-          if (-not $cacheReady) { Write-Host '[INFO] Persistent OpenCV cache unavailable; pinned bootstrap will install it.'; exit 0 }
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
-          $copyExit = $LASTEXITCODE
-          if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
-          exit 0
-
-      - name: Bootstrap core pinned dependencies for CTest
-        timeout-minutes: 20
-        shell: powershell
-        run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
-
-      - name: Bootstrap PDFium runtime for CTest
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/setup_pdfium_runtime.ps1
-
-      - name: Bootstrap AdvancedPreview dependencies for CTest
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File external/QiewerAdvancedPreview/tools/prepare_deps.ps1
-
-      - name: Configure Release CTest fixture
-        shell: powershell
-        run: |
-          if (Test-Path build) { Remove-Item -Recurse -Force build }
-          cmake -S . -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DFASTICC_FETCH_LIBJPEG_TURBO=OFF -DQIEWER_FETCH_LIBRAW=OFF -DQIEWER_FETCH_TINYEXR=OFF
-
-      - name: Prepare CTest binaries from unchanged product source
-        shell: powershell
-        run: |
-          cmake --build build
-          if ($LASTEXITCODE -ne 0) { throw 'CTest fixture build failed; authoritative Build PASS remains Run 33946290893' }
-
-      - name: CTest
-        shell: powershell
-        run: ctest --test-dir build --output-on-failure -C Release
-
-      - name: Self-clean validation workflow
-        shell: powershell
-        run: |
-          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
-          $workflow = '.github/workflows/qiewer-task-prepr-validation.yml'
-          Remove-Item -LiteralPath $workflow -Force
-          git config user.name 'qiewer-task-bot'
-          git config user.email 'qiewer-task-bot@users.noreply.github.com'
-          git add -- $workflow
-          git commit -m 'chore: remove pre-PR validation workflow'
-          if ($LASTEXITCODE -ne 0) { throw 'Validation cleanup commit failed' }
-          git push origin "HEAD:$branch"
-          if ($LASTEXITCODE -ne 0) { throw 'Validation cleanup push failed' }
+          $log = Join-Path $env:RUNNER_TEMP 'qiewer-ctest-rerun-failed.log'
+          & ctest --test-dir build --rerun-failed --output-on-failure -C Release *> $log
+          $code = $LASTEXITCODE
+          Write-Host '=== FAILED-ONLY CTEST OUTPUT BEGIN ==='
+          Get-Content -LiteralPath $log
+          Write-Host '=== FAILED-ONLY CTEST OUTPUT END ==='
+          if ($code -ne 0) { exit $code }
