@@ -408,7 +408,21 @@ void D3D11PreviewRenderer::RetireGpuPipeline() noexcept {
         D3D11_QUERY_DESC qd{};
         qd.Query = D3D11_QUERY_EVENT;
         ComPtr<ID3D11Query> query;
-        if (SUCCEEDED(device_->CreateQuery(&qd, &query)) && query) {
+        if (!hostSurface_) {
+            static thread_local ID3D11Device* workerQueryDevice = nullptr;
+            static thread_local ComPtr<ID3D11Query> workerQuery;
+            if (workerQueryDevice != device_.Get()) {
+                workerQuery.Reset();
+                workerQueryDevice = device_.Get();
+            }
+            if (!workerQuery) {
+                device_->CreateQuery(&qd, &workerQuery);
+            }
+            query = workerQuery;
+        } else {
+            device_->CreateQuery(&qd, &query);
+        }
+        if (query) {
             ctx_->End(query.Get());
             ctx_->Flush();
             while (ctx_->GetData(query.Get(), nullptr, 0u, 0u) == S_FALSE) {
