@@ -20,21 +20,20 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect exact toolbar avoidance helper and panel geometry
+      - name: Inspect exact post-band metadata paint order
         shell: powershell
         run: |
           git checkout -- src/main.cpp
           if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Unexpected product source in source probe'}
           @'
           from pathlib import Path
-          s=Path('src/main.cpp').read_text(encoding='utf-8')
-          lines=s.splitlines()
-          for token in ['KeepHudClearOfToolbar(', 'ToolbarPanelRect(']:
-              print('===== '+token+' =====')
-              hits=[i for i,l in enumerate(lines) if token in l]
-              print('HITS', [i+1 for i in hits])
-              for i in hits:
-                  for n in range(max(0,i-25),min(len(lines),i+55)):
-                      print(f'{n+1}: {lines[n]}')
+          lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
+          hits=[i for i,l in enumerate(lines) if 'DrawNavigationMetadataBand(backgroundRect);' in l]
+          if len(hits)!=1:
+              raise SystemExit(f'expected one normal metadata band call, got {len(hits)}')
+          i=hits[0]
+          print(f'===== POST-BAND CONTEXT {i+1} =====')
+          for n in range(max(0,i-35),min(len(lines),i+125)):
+              print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
