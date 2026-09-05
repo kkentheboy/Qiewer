@@ -19,31 +19,32 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print targeted D2D invalidation contexts
+      - name: Print exact HUD compositing functions
         shell: powershell
         run: |
           git checkout -- src/main.cpp
-          if((git hash-object src/main.cpp).Trim() -ne '57e38737bdefd9de445f7e07dfdf4ddbc2fa502b'){throw 'main.cpp product drift'}
+          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'main.cpp product drift'}
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          terms=[
-              'InvalidateCurrentImageInfoArea();',
-              'InvalidateUiFeedbackVisuals();',
-              'void DrawNavigationMetadataBand(',
-              'BeginPaint(hwnd_',
-              'PopAxisAlignedClip()'
-          ]
-          seen=[]
-          for term in terms:
-              hits=[i for i,l in enumerate(lines) if term in l]
-              print(f'===== {term} HITS={len(hits)} =====')
-              for i in hits:
-                  a=max(0,i-24); b=min(len(lines),i+72)
-                  key=(a,b)
-                  if key in seen: continue
-                  seen.append(key)
-                  print(f'===== CONTEXT {a+1}-{b} =====')
-                  for n in range(a,b): print(f'{n+1}: {lines[n]}')
+          def dump_function(signature):
+              start=next((i for i,l in enumerate(lines) if signature in l),None)
+              if start is None: raise SystemExit('missing '+signature)
+              depth=0; opened=False; end=None
+              for i in range(start,len(lines)):
+                  for ch in lines[i]:
+                      if ch=='{': depth+=1; opened=True
+                      elif ch=='}': depth-=1
+                  if opened and depth==0:
+                      end=i; break
+              if end is None: raise SystemExit('unterminated '+signature)
+              print(f'===== {signature} {start+1}-{end+1} =====')
+              for n in range(start,end+1): print(f'{n+1}: {lines[n]}')
+          dump_function('void DrawNavigationMetadataBand(')
+          dump_function('void DrawCurrentImageInfo(')
+          start=next(i for i,l in enumerate(lines) if 'BeginPaint(hwnd_' in l)
+          end=next(i for i in range(start,len(lines)) if 'EndPaint(hwnd_' in lines[i])
+          print(f'===== PAINT TAIL {start+1}-{end+1} =====')
+          for n in range(start,end+1): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
