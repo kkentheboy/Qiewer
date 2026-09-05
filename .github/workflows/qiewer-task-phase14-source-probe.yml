@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Confirm ordinary-image Browse2D activation and completion path
+      - name: Print complete DrawCurrentImageInfo function
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,17 +28,9 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          terms=['RequestBrowse2D(', 'Browse2DActive()', 'CompletionKind::Browse2D', 'advancedPreviewBrowsePending_']
-          windows=[]
-          for term in terms:
-              hits=[i for i,l in enumerate(lines) if term in l]
-              print(f'===== {term} HITS={len(hits)} =====')
-              for i in hits:
-                  a=max(0,i-22); b=min(len(lines),i+34)
-                  if windows and a<=windows[-1][1]: windows[-1]=(windows[-1][0],max(windows[-1][1],b))
-                  else: windows.append((a,b))
-          for a,b in windows:
-              print(f'===== CONTEXT {a+1}-{b} =====')
-              for n in range(a,b): print(f'{n+1}: {lines[n]}')
+          start=next(i for i,l in enumerate(lines) if 'void DrawCurrentImageInfo(' in l)
+          end=next(i for i in range(start+1,len(lines)) if lines[i].startswith('    void Paint()'))
+          print(f'PHASE14_DRAW_INFO_RANGE={start+1}-{end}')
+          for n in range(start,end): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
