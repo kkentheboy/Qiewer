@@ -20,6 +20,15 @@ jobs:
           clean: false
           fetch-depth: 50
 
+      - name: Resolve interactive Explorer session
+        shell: powershell
+        run: |
+          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
+          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
+          $target=[int]$explorers[0].SessionId
+          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "PHASE14_INTERACTIVE_SESSION=$target"
+
       - name: Rebuild pre-clip product and run unchanged strict acceptance
         shell: powershell
         run: |
