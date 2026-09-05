@@ -7475,6 +7475,7 @@ private:
                         const D2D1_SIZE_U current = renderTarget_->GetPixelSize();
                         if (current.width != width || current.height != height) {
                             renderTarget_->Resize(D2D1::SizeU(width, height));
+                            SafeRelease(metadataHudLayer_);
                         }
                     }
                     if (PsdQuickEditActive()) {
@@ -7529,6 +7530,7 @@ private:
                 const UINT height = HIWORD(lParam);
                 if (renderTarget_ && width > 0u && height > 0u) {
                     renderTarget_->Resize(D2D1::SizeU(width, height));
+                            SafeRelease(metadataHudLayer_);
                 }
                 LayoutToolbarButtons();
                 if (pdfRuntime_.PageSelectionActive()) ClampPdfGalleryScrollRowToCurrentMetrics();
@@ -7617,6 +7619,7 @@ private:
                         const D2D1_SIZE_U current = renderTarget_->GetPixelSize();
                         if (current.width != width || current.height != height) {
                             renderTarget_->Resize(D2D1::SizeU(width, height));
+                            SafeRelease(metadataHudLayer_);
                         }
                     }
                 }
