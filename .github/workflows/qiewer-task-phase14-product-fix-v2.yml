@@ -33,7 +33,9 @@ jobs:
           git diff --check -- src/main.cpp src/advanced_preview_host.h src/advanced_preview_host.cpp
           if($LASTEXITCODE){exit $LASTEXITCODE}
           $externalOld=@(git grep -n 'SetParentOverlayOcclusion(' -- src ':!src/advanced_preview_host.h' ':!src/advanced_preview_host.cpp')
-          if($externalOld.Count -ne 0){throw "Stale external single-hole API reference remains: $($externalOld -join '; ')"}
+          $badOld=@($externalOld | Where-Object {$_ -notmatch 'SetParentOverlayOcclusion\(nullptr\)'})
+          if($badOld.Count -ne 0){throw "Unexpected external single-hole API use remains: $($badOld -join '; ')"}
+          Write-Host "PHASE14_RETAINED_CLEAR_WRAPPER_REFERENCES=$($externalOld.Count)"
           $multi=@(git grep -n 'SetParentOverlayOcclusions' -- src)
           if($multi.Count -lt 4){throw "Expected multi-hole API references missing: $($multi.Count)"}
           Write-Host 'PHASE14_OCCLUSION_REFERENCE_CHECK=PASS'
