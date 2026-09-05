@@ -20,22 +20,28 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Generate V3 from V2 and run isolated Session1 instrumentation
+      - name: Compare navigation HUD rect with actual WM_PAINT clip
         shell: powershell
         run: |
+          git checkout -- src/main.cpp
+          if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Unexpected Phase 14 product source'}
           $src = 'tools\internal\phase14_runtime_instrument_v2.ps1'
           if(-not(Test-Path $src)){throw 'V2 instrumentation script missing'}
-          $dst = Join-Path $env:RUNNER_TEMP 'phase14_runtime_instrument_v3.ps1'
+          $dst = Join-Path $env:RUNNER_TEMP 'phase14_runtime_instrument_clip.ps1'
           $text = Get-Content $src -Raw
+          $text = $text.Replace("41de72f730f9766de12959a3e991c760ffcef399","2ec851934950dc7817aa7a74220ba19b1b0c960a")
           $needle = "s=insert_after(s,'void DisplayLoadedImage(',"
           if(-not $text.Contains($needle)){throw 'V2 insertion anchor missing'}
           $extra = @'
           s=insert_after(s,'void DrawNavigationMetadataBand(',
               'const float center = movingCenter + (boxCenter - movingCenter) * expansion;',
               '\n        fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"draw-state now=" + std::to_wstring(now) + L" elapsed=" + std::to_wstring(motionElapsed) + L" phase=" + std::to_wstring(phase) + L" expansion=" + std::to_wstring(expansion) + L" bandWidth=" + std::to_wstring(bandWidth) + L" center=" + std::to_wstring(center));')
+          s=insert_after(s,'void Paint() {',
+              'BeginPaint(hwnd_, &paint);',
+              '\n        if (navigationProcessFeedbackActive_) fasticc::AppendDiagnosticLogVerbose(L"NAVDBG", L"paint-clip rc=" + std::to_wstring(paint.rcPaint.left) + L"," + std::to_wstring(paint.rcPaint.top) + L"," + std::to_wstring(paint.rcPaint.right) + L"," + std::to_wstring(paint.rcPaint.bottom));')
           '@
           $text = $text.Replace($needle, $extra + "`n" + $needle)
-          $text = $text.Replace('$count -ne 4','$count -ne 5').Replace('expected 4 NAVDBG markers','expected 5 NAVDBG markers')
+          $text = $text.Replace('$count -ne 4','$count -ne 6').Replace('expected 4 NAVDBG markers','expected 6 NAVDBG markers')
           Set-Content $dst $text -Encoding UTF8
           & $dst
           if($LASTEXITCODE){exit $LASTEXITCODE}
