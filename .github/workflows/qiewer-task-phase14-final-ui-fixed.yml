@@ -25,7 +25,7 @@ jobs:
         shell: powershell
         run: |
           git checkout -- src/main.cpp
-          if((git hash-object src/main.cpp).Trim() -ne '2ec851934950dc7817aa7a74220ba19b1b0c960a'){throw 'Fixed product source drifted'}
+          if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'Fixed product source drifted'}
           @'
           from pathlib import Path
           p=Path('src/main.cpp'); s=p.read_text(encoding='utf-8')
