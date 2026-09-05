@@ -2755,7 +2755,14 @@ def _validate_shell_installer_upgrade_contract():
     assert "Association verification failed" in default_associations
     assert "UserChoiceBackup" in default_associations
     assert "StartsWith('Qiewer.'" in default_associations
-    assert "Restore-SessionChoice" in default_associations
+    assert "Reconcile-ManagedAssociations" in default_associations
+    assert "Capture-ReconcileState" in default_associations
+    assert "Restore-ReconcileState" in default_associations
+    assert "Set-ExactChoice" in default_associations
+    assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
+    assert "Restore-ReconcileState $changed[$index]" in default_associations
+    assert "Reconcile-UnselectedChoice" in default_associations
+    assert "Restore-Choice" in default_associations
     assert 'RestoreAllPreviousAssociations' not in installer
     assert "'Software\\Qiewer\\Capabilities\\FileAssociations', Ext, ProgId" in installer
     assert "'Software\\Classes\\' + Ext + '\\OpenWithProgids'" in installer
