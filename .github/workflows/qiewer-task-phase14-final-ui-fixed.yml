@@ -1,4 +1,4 @@
-name: Qiewer Task Phase 14 Final UI Fixed
+name: Qiewer Task Phase 14 Caller Magenta Diagnostic
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  phase14-final-ui:
+  phase14-caller-magenta:
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 25
     steps:
@@ -21,7 +21,7 @@ jobs:
           clean: false
           fetch-depth: 50
 
-      - name: Build direct-brush A/B binary only
+      - name: Build caller-level magenta diagnostic binary
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -30,10 +30,16 @@ jobs:
           from pathlib import Path
           p=Path('src/main.cpp')
           s=p.read_text(encoding='utf-8')
-          old='        ID2D1SolidColorBrush* orange = GetCachedSolidColorBrush(\n            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));\n        if (!orange) return;'
-          new='        ID2D1SolidColorBrush* orange = nullptr;\n        renderTarget_->CreateSolidColorBrush(\n            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f), &orange);\n        if (!orange) return;'
+          old='        DrawNavigationMetadataBand(backgroundRect);'
+          new='''        DrawNavigationMetadataBand(backgroundRect);
+        if (navigationProcessFeedbackActive_) {
+            ID2D1SolidColorBrush* phase14DiagnosticBrush = nullptr;
+            renderTarget_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 0.0f, 1.0f, 1.0f), &phase14DiagnosticBrush);
+            if (phase14DiagnosticBrush) renderTarget_->FillRectangle(backgroundRect, phase14DiagnosticBrush);
+            SafeRelease(phase14DiagnosticBrush);
+        }'''
           if s.count(old)!=1:
-              raise SystemExit(f'expected one navigation cached orange brush block, got {s.count(old)}')
+              raise SystemExit(f'expected one normal metadata band caller, got {s.count(old)}')
           p.write_text(s.replace(old,new),encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
@@ -46,7 +52,7 @@ jobs:
           $repo=(Get-Location).Path
           cmd.exe /d /s /c ('call "'+$vcvars+'" >nul && cmake --build "'+(Join-Path $repo 'build')+'" --target Qiewer')
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          Write-Host 'PHASE14_AB_DIRECT_BRUSH_BUILD=PASS'
+          Write-Host 'PHASE14_CALLER_MAGENTA_BUILD=PASS'
 
       - name: Resolve interactive Explorer session
         shell: powershell
@@ -57,7 +63,7 @@ jobs:
           Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
           "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Execute original strict UI acceptance with proven readiness synchronization
+      - name: Detect caller-level magenta in Session1
         shell: powershell
         run: |
           @'
@@ -80,37 +86,44 @@ jobs:
                   out.append('')
               else:
                   raise SystemExit('unexpected indentation in UI-only acceptance body: '+line)
-          if not out or not any('PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' in x for x in out):
-              raise SystemExit('UI-only acceptance body incomplete')
-          matches=[]
-          for j,line in enumerate(out[:-1]):
-              if line.strip()=='Start-Sleep -Milliseconds 2200' and out[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)':
-                  matches.append(j)
-          if len(matches)!=1:
-              raise SystemExit(f'expected one fixed readiness wait/baseline pair, got {len(matches)}')
-          j=matches[0]
-          indent=out[j][:len(out[j])-len(out[j].lstrip())]
-          replacement=[
-              indent+'$readyLuma=255.0',
-              indent+'for($ready=0;$ready -lt 40;$ready++){',
-              indent+'  Start-Sleep -Milliseconds 250',
-              indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',
-              indent+'  if($readyLuma -lt 245.0){break}',
-              indent+'}',
-              indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',
-              indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",
-              out[j+1],
-          ]
-          out[j:j+2]=replacement
-          Path('phase14_direct_brush_ui.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
+          body='\n'.join(out)+'\n'
+          old='static bool Orange(int r,int g,int b){return r>=220&&g>=58&&g<=135&&b<=70&&(r-g)>=95&&(g-b)>=25;}'
+          new='static bool Orange(int r,int g,int b){return r>=200&&b>=200&&g<=80;}'
+          if body.count(old)!=1:
+              raise SystemExit(f'expected one strict orange matcher, got {body.count(old)}')
+          body=body.replace(old,new)
+          old_wait='              Start-Sleep -Milliseconds 2200\n              $base=[N14]::CaptureBaseline($hwnd)'
+          if body.count(old_wait)!=1:
+              lines=body.splitlines()
+              matches=[]
+              for j,line in enumerate(lines[:-1]):
+                  if line.strip()=='Start-Sleep -Milliseconds 2200' and lines[j+1].strip()=='$base=[N14]::CaptureBaseline($hwnd)': matches.append(j)
+              if len(matches)!=1: raise SystemExit(f'expected one readiness wait/baseline pair, got {len(matches)}')
+              j=matches[0]; indent=lines[j][:len(lines[j])-len(lines[j].lstrip())]
+              repl=[indent+'$readyLuma=255.0',indent+'for($ready=0;$ready -lt 40;$ready++){',indent+'  Start-Sleep -Milliseconds 250',indent+'  $readyLuma=[N14]::CenterLuma($hwnd)',indent+'  if($readyLuma -lt 245.0){break}',indent+'}',indent+'L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)',indent+"if($readyLuma -ge 245.0){throw 'Initial fixture never became visibly ready'}",lines[j+1]]
+              lines[j:j+2]=repl; body='\n'.join(lines)+'\n'
+          else:
+              new_wait='              $readyLuma=255.0\n              for($ready=0;$ready -lt 40;$ready++){\n                Start-Sleep -Milliseconds 250\n                $readyLuma=[N14]::CenterLuma($hwnd)\n                if($readyLuma -lt 245.0){break}\n              }\n              L ("PHASE14_INITIAL_READY_LUMA={0:N2}" -f $readyLuma)\n              if($readyLuma -ge 245.0){throw \'Initial fixture never became visibly ready\'}\n              $base=[N14]::CaptureBaseline($hwnd)'
+              body=body.replace(old_wait,new_wait)
+          replacements={
+            "if($active.Count -lt 3){throw 'No baseline-subtracted navigation orange band became visible'}":"if($active.Count -lt 3){throw 'Caller-level magenta did not become visible'}",
+            "if($sig.Count -lt 3){throw 'Navigation orange band remained pixel-identical across ticker frames'}":"$null=$sig.Count",
+            "if($cxRange -lt 2.0){throw 'Navigation orange band did not move horizontally across the metadata HUD'}":"$null=$cxRange",
+            "L 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS'":"L 'PHASE14_CALLER_MAGENTA_VISIBLE=PASS'"
+          }
+          for a,b in replacements.items():
+              if body.count(a)!=1: raise SystemExit(f'diagnostic assertion anchor changed: {a}')
+              body=body.replace(a,b)
+          Path('phase14_caller_magenta.ps1').write_text(body,encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          & .\phase14_direct_brush_ui.ps1
+          & .\phase14_caller_magenta.ps1
           $code=$LASTEXITCODE
-          Remove-Item .\phase14_direct_brush_ui.ps1 -Force -ErrorAction SilentlyContinue
+          if(Test-Path .\phase14_caller_magenta.ps1){Remove-Item .\phase14_caller_magenta.ps1 -Force}
           if($code){exit $code}
 
-      - name: A/B summary
+      - name: Diagnostic summary
         shell: powershell
         run: |
-          Write-Host 'PHASE14_AB_DIRECT_BRUSH_UI=PASS original strict orange/motion thresholds unchanged'
+          Write-Host 'PHASE14_CALLER_MAGENTA_DIAGNOSTIC=PASS caller-level primitive reaches presented screen'
+          Write-Host 'Diagnostic only; original strict orange movement Gate remains unchanged.'
