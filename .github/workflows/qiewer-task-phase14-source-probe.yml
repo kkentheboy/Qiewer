@@ -20,21 +20,30 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print metadata-band call-site paint order
+      - name: Print metadata HUD invalidation authority
         shell: powershell
         run: |
           @'
           from pathlib import Path
+          import re
           s=Path('src/main.cpp').read_text(encoding='utf-8')
-          lines=s.splitlines()
-          hits=[i for i,l in enumerate(lines) if 'DrawNavigationMetadataBand(' in l]
-          print('CALL_HITS=', [i+1 for i in hits])
-          for i in hits:
-              if 'void DrawNavigationMetadataBand' in lines[i]:
-                  continue
-              a=max(0,i-80);b=min(len(lines),i+100)
-              print(f'===== CALL CONTEXT {i+1} =====')
-              for n in range(a,b):
-                  print(f'{n+1}: {lines[n]}')
+          for name in ['InvalidateCurrentImageInfoArea','CurrentImageInfoExpansionProgress','DrawCurrentImageInfo']:
+              m=re.search(r'(?m)^\s*(?:bool|void|float|double|int|ULONGLONG|D2D1_RECT_F|RECT)\s+'+re.escape(name)+r'\s*\(',s)
+              if not m:
+                  print('MISSING',name);continue
+              line=s.rfind('\n',0,m.start())+1;b=s.find('{',m.end());depth=0;i=b;instr=False;esc=False;q=''
+              while i<len(s):
+                  c=s[i]
+                  if instr:
+                      if esc: esc=False
+                      elif c=='\\': esc=True
+                      elif c==q: instr=False
+                  elif c in ('\"',"'"): instr=True;q=c
+                  elif c=='{': depth+=1
+                  elif c=='}':
+                      depth-=1
+                      if depth==0:
+                          print('===== '+name+' =====');print(s[line:i+1]);break
+                  i+=1
           '@ | python -
           if($LASTEXITCODE){exit $LASTEXITCODE}
