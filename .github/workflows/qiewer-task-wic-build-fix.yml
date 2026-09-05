@@ -1,0 +1,59 @@
+name: Qiewer Task WIC Build Fix
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-wic-build-fix.yml
+      - tools/internal/fix_wic_pixel_format.patch
+
+permissions:
+  contents: write
+
+jobs:
+  apply-build-fix:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Apply exact fix, compile provider, and self-clean
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
+          $patch = 'tools/internal/fix_wic_pixel_format.patch'
+          $workflow = '.github/workflows/qiewer-task-wic-build-fix.yml'
+          $provider = 'thumbnail/QiewerThumbnail.cpp'
+          $expectedBase = '0bd2d49983cb21da127e212fbddc9e7f43228fc3'
+          $expectedTarget = '2743c29bc8560cadc814d8ac4c798147915ebac2'
+          $actualBase = (git hash-object $provider).Trim()
+          if ($actualBase -ne $expectedBase) { throw "Provider base drift: expected $expectedBase, got $actualBase" }
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'WIC build fix patch preflight failed' }
+          git apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'WIC build fix patch apply failed' }
+          $actualTarget = (git hash-object $provider).Trim()
+          if ($actualTarget -ne $expectedTarget) { throw "Provider target mismatch: expected $expectedTarget, got $actualTarget" }
+          if (git grep -n 'IWICPixelFormatGUID' -- ':!tools/internal/fix_wic_pixel_format.patch') { throw 'Stale IWICPixelFormatGUID reference remains' }
+          $object = Join-Path $env:RUNNER_TEMP 'QiewerThumbnail-wic-fix.obj'
+          cl /nologo /std:c++17 /W4 /WX /permissive- /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_WIN32_WINNT=0x0A00 /c $provider /Fo:$object
+          if ($LASTEXITCODE -ne 0) { throw 'QiewerThumbnail compile validation failed' }
+          python tools/test_explorer_thumbnail_color_badge_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'Explorer thumbnail color/badge contract failed' }
+          Remove-Item -LiteralPath $patch -Force
+          Remove-Item -LiteralPath $workflow -Force
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -A -- $provider $patch $workflow
+          git commit -m 'fix: use the WIC pixel format GUID type in thumbnail ICC transform'
+          if ($LASTEXITCODE -ne 0) { throw 'WIC build fix commit failed' }
+          git push origin "HEAD:$branch"
+          if ($LASTEXITCODE -ne 0) { throw 'WIC build fix push failed' }
