@@ -25,49 +25,85 @@ def function_body(source: str, name: str) -> str:
 needs = function_body(MAIN, "UiFeedbackNeedsTicks")
 ensure = function_body(MAIN, "EnsureUiFeedbackTickerRunning")
 stop_if_idle = function_body(MAIN, "StopUiFeedbackTickerIfIdle")
+refresh = function_body(MAIN, "RefreshUiFeedbackTicker")
 advance = function_body(MAIN, "AdvanceUiFeedbackFrame")
 
+# This existing predicate is the only client-demand authority. Keep the real
+# current client names locked so a later refactor cannot silently lose one.
 shared_clients = (
-    "processingIndicatorActive_",
-    "processingIndicatorFinishing_",
-    "toolbarAnimator_",
-    "rightLoopAnimationActive_",
-    "edgeComparePreviewAnimating_",
-    "edgeCompareCommitFadeActive_",
+    "processingProgress_.active",
+    "toolbarAutoHideAnimating_",
+    "rightLoopSelectionVeilFading_",
     "temporaryGroupAnimationActive_",
     "temporaryGroupGapAnimationActive_",
+    "edgeComparePreviewAnimating_",
+    "edgeCompareCommitFadeActive_",
+    "NavigationFeedbackNeedsTicks()",
 )
 for token in shared_clients:
-    assert token in needs, f"{token} must participate in the sole shared ticker demand authority"
+    assert token in needs, f"{token} must participate in UiFeedbackNeedsTicks"
 
-assert "UiFeedbackNeedsTicks()" in ensure
-assert "sharedHighResolutionUiTicker_" in ensure
-assert "SetTimer(" in ensure, "Win32 timer must remain the bounded fallback wake source"
-assert "UiFeedbackNeedsTicks()" in stop_if_idle
-assert "sharedHighResolutionUiTicker_.Stop()" in stop_if_idle
-assert "KillTimer(" in stop_if_idle
-
+# Start/re-arm is centralized. The high-resolution PlaybackTicker remains the
+# preferred wake source and the Win32 timer remains only its bounded fallback.
 for token in (
-    "processingIndicatorActive_",
-    "processingIndicatorFinishing_",
-    "toolbarAnimator_",
-    "TickRightLoopAnimation",
-    "TickEdgeCompareAnimations",
-    "TickTemporaryGroupAnimation",
+    "UiFeedbackNeedsTicks()",
+    "WindowCanAnimateUiFeedback()",
+    "DesiredUiFeedbackIntervalMs()",
+    "uiFeedbackTicker_",
+    "kUiFeedbackTimerId",
+    "SetTimer(",
 ):
-    assert token in advance, f"{token} must advance through the single frame dispatcher"
-assert "StopUiFeedbackTickerIfIdle()" in advance or "EnsureUiFeedbackTickerRunning()" in advance
+    assert token in ensure, token
+assert "StopUiFeedbackTickerIfIdle()" in ensure
 
-assert MAIN.count("AdvanceUiFeedbackFrame(") >= 3, "definition + high-res + Win32 fallback dispatch required"
+# A client finishing must not globally stop another active client. Stop is
+# legal only after re-checking the complete shared demand authority.
+assert "UiFeedbackNeedsTicks()" in stop_if_idle
+assert "WindowCanAnimateUiFeedback()" in stop_if_idle
+assert "uiFeedbackTicker_.Stop()" in stop_if_idle
+assert "KillTimer(" in stop_if_idle
+assert re.search(r"UiFeedbackNeedsTicks\(\).*?return", stop_if_idle, re.S), \
+    "StopUiFeedbackTickerIfIdle must retain the wake source while any client still needs ticks"
 
-processing = function_body(MAIN, "SetProcessingIndicatorActive")
-assert "EnsureUiFeedbackTickerRunning()" in processing or "StopUiFeedbackTickerIfIdle()" in processing
-assert "sharedHighResolutionUiTicker_.Stop()" not in processing
-assert "KillTimer(" not in processing
+# Compatibility call sites may keep RefreshUiFeedbackTicker, but it delegates
+# ownership instead of directly killing a shared wake source.
+assert "EnsureUiFeedbackTickerRunning()" in refresh
+assert "StopUiFeedbackTickerIfIdle()" in refresh
+assert "uiFeedbackTicker_.Stop()" not in refresh
+assert "KillTimer(" not in refresh
 
+# Both wake paths feed one frame dispatcher with an explicit timestamp.
+assert re.search(r"AdvanceUiFeedbackFrame\s*\(\s*ULONGLONG\s+\w+\s*\)", MAIN)
+assert MAIN.count("AdvanceUiFeedbackFrame(") >= 3, \
+    "definition + high-resolution dispatch + Win32 fallback dispatch required"
+assert MAIN.count("AdvanceUiFeedbackAnimation();") == 0
+assert MAIN.count("AdvanceUiFeedbackFrame(GetTickCount64());") >= 2
+for token in (
+    "processingProgress_",
+    "toolbarAutoHideAnimating_",
+    "rightLoopSelectionVeilFading_",
+    "temporaryGroupAnimationActive_",
+    "edgeComparePreviewAnimating_",
+):
+    assert token in advance, f"{token} must advance through the shared frame dispatcher"
+assert "RefreshUiFeedbackTicker()" in advance or "StopUiFeedbackTickerIfIdle()" in advance
+
+# Processing completion is a finishing animation, not immediate loss of ticker
+# ownership; cancelling may refresh demand but cannot directly kill the ticker.
+end_processing = function_body(MAIN, "EndProcessingProgress")
+cancel_processing = function_body(MAIN, "CancelProcessingProgress")
+assert "processingProgress_.finishing = true" in end_processing
+assert "RefreshUiFeedbackTicker()" in end_processing or "EnsureUiFeedbackTickerRunning()" in end_processing
+for body in (end_processing, cancel_processing):
+    assert "uiFeedbackTicker_.Stop()" not in body
+    assert "KillTimer(" not in body
+
+# Async navigation generation guards remain intact; this work must not weaken
+# stale-success/stale-failure rejection while fixing only UI wake ownership.
 assert "IsAsyncCommitCurrent(" in MAIN
 assert "IsAsyncFailureCurrent(" in MAIN
 
+# GIF/APNG/sequence playback keeps its independent scheduler architecture.
 playback = PLAYBACK_H + "\n" + PLAYBACK_CPP
 assert "PlaybackTickerScheduler" in playback
 assert "UiFeedback" not in playback
