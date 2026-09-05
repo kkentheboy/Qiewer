@@ -31,6 +31,13 @@ inline std::wstring NormalizeExtension(std::wstring_view pathOrExtension) {
     return extension;
 }
 
+template <std::size_t N>
+inline bool ContainsExtension(
+    const std::array<std::wstring_view, N>& extensions,
+    const std::wstring& extension) noexcept {
+    return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
+}
+
 inline bool IsStableProfessionalFormatBadge(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     return extension == L".psd" || extension == L".psb" || extension == L".ai";
@@ -62,18 +69,43 @@ inline bool BakedBadgeOwnsProgramOverlay(std::wstring_view pathOrExtension) {
     return IsStableProfessionalFormatBadge(pathOrExtension);
 }
 
+// Preserve the pre-existing default-app-aware TypeOverlay behavior for formats
+// that already used a Qiewer-rendered badge as a conditional program-overlay
+// replacement. This list intentionally does not include PSD/PSB/AI: those are
+// governed by BakedBadgeOwnsProgramOverlay above.
+inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrExtension) {
+    const std::wstring extension = NormalizeExtension(pathOrExtension);
+    if (extension.empty()) return false;
+    static constexpr std::array<std::wstring_view, 43> kExtensions = {
+        L".pdf", L".gif", L".svg", L".webp", L".ico", L".exr", L".hdr", L".pic",
+        L".fbx", L".obj", L".stl", L".glb", L".gltf",
+        L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
+        L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
+        L".mos", L".mrw", L".nef", L".nrw", L".orf", L".pef", L".raf", L".raw",
+        L".rw2", L".rwl", L".sr2", L".srf", L".srw", L".x3f",
+    };
+    return ContainsExtension(kExtensions, extension);
+}
+
+// One cache-refresh authority for every format whose Qiewer thumbnail pixels
+// contain a format badge. The exact Explorer view bucket is still chosen by
+// thumbnail_registration.cpp; this policy owns only format participation.
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 22> kBadgeExtensions = {
+    static constexpr std::array<std::wstring_view, 54> kBadgeExtensions = {
         L".psd", L".psb", L".ai", L".pdf",
-        L".gif", L".apng", L".webp",
+        L".gif", L".apng", L".svg", L".webp", L".ico",
         L".hdr", L".exr", L".pic",
         L".fbx", L".obj", L".stl", L".glb", L".gltf", L".blend",
         L".3ds", L".dae", L".ply",
         L".avif", L".jxl", L".heic",
+        L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
+        L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
+        L".mos", L".mrw", L".nef", L".nrw", L".orf", L".pef", L".raf", L".raw",
+        L".rw2", L".rwl", L".sr2", L".srf", L".srw", L".x3f",
     };
-    return std::find(kBadgeExtensions.begin(), kBadgeExtensions.end(), extension) != kBadgeExtensions.end();
+    return ContainsExtension(kBadgeExtensions, extension);
 }
 
 }  // namespace fasticc::thumbnail_badge_policy
