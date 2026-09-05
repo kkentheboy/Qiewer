@@ -7,13 +7,14 @@ text = raw.decode("utf-8")
 newline = "\r\n" if raw.count(b"\r\n") > raw.count(b"\n") // 2 else "\n"
 
 
-def function_span(source: str, signature: str) -> tuple[int, int, str]:
-    start = source.find(signature)
-    if start < 0:
-        raise RuntimeError(f"missing signature: {signature}")
-    brace = source.find("{", start + len(signature))
+def function_span(source: str, signature_pattern: str) -> tuple[int, int, str]:
+    match = re.search(signature_pattern, source, re.S)
+    if not match:
+        raise RuntimeError(f"missing signature pattern: {signature_pattern}")
+    start = match.start()
+    brace = source.find("{", match.end())
     if brace < 0:
-        raise RuntimeError(f"missing opening brace: {signature}")
+        raise RuntimeError(f"missing opening brace: {signature_pattern}")
     depth = 0
     for index in range(brace, len(source)):
         if source[index] == "{":
@@ -22,11 +23,11 @@ def function_span(source: str, signature: str) -> tuple[int, int, str]:
             depth -= 1
             if depth == 0:
                 return start, index + 1, source[start:index + 1]
-    raise RuntimeError(f"unterminated function: {signature}")
+    raise RuntimeError(f"unterminated function: {signature_pattern}")
 
 
-refresh_signature = "void RefreshUiFeedbackTicker()"
-refresh_start, refresh_end, old_refresh = function_span(text, refresh_signature)
+refresh_start, refresh_end, old_refresh = function_span(
+    text, r"\bvoid\s+RefreshUiFeedbackTicker\s*\(\s*\)")
 for token in (
     "FinalizeExpiredNavigationFeedback();",
     "UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()",
@@ -86,18 +87,27 @@ replacement_lines = [
     "    }",
     "}",
 ]
-replacement = newline.join(replacement_lines)
-text = text[:refresh_start] + replacement + text[refresh_end:]
+text = text[:refresh_start] + newline.join(replacement_lines) + text[refresh_end:]
 
-advance_pattern = re.compile(
-    r"void\s+AdvanceUiFeedbackAnimation\s*\(\s*\)\s*\{\s*"
-    r"const\s+ULONGLONG\s+now\s*=\s*GetTickCount64\s*\(\s*\)\s*;",
-    re.S,
+advance_start, advance_end, old_advance = function_span(
+    text, r"\bvoid\s+AdvanceUiFeedbackAnimation\s*\(\s*\)")
+new_advance, header_count = re.subn(
+    r"\bAdvanceUiFeedbackAnimation\s*\(\s*\)",
+    "AdvanceUiFeedbackFrame(ULONGLONG now)",
+    old_advance,
+    count=1,
 )
-text, definition_count = advance_pattern.subn(
-    "void AdvanceUiFeedbackFrame(ULONGLONG now) {", text, count=1)
-if definition_count != 1:
-    raise RuntimeError(f"expected one AdvanceUiFeedbackAnimation definition, got {definition_count}")
+if header_count != 1:
+    raise RuntimeError(f"expected one AdvanceUiFeedbackAnimation definition header, got {header_count}")
+new_advance, clock_count = re.subn(
+    r"\bconst\s+ULONGLONG\s+now\s*=\s*GetTickCount64\s*\(\s*\)\s*;",
+    "",
+    new_advance,
+    count=1,
+)
+if clock_count != 1:
+    raise RuntimeError(f"expected one frame-local GetTickCount64 initializer, got {clock_count}")
+text = text[:advance_start] + new_advance + text[advance_end:]
 
 old_call = "AdvanceUiFeedbackAnimation();"
 call_count = text.count(old_call)
@@ -110,7 +120,7 @@ if "AdvanceUiFeedbackAnimation" in text:
 for required in (
     "void EnsureUiFeedbackTickerRunning()",
     "void StopUiFeedbackTickerIfIdle()",
-    "void AdvanceUiFeedbackFrame(ULONGLONG now)",
+    "AdvanceUiFeedbackFrame(ULONGLONG now)",
     "processingProgress_.active",
     "toolbarAutoHideAnimating_",
     "rightLoopSelectionVeilFading_",
