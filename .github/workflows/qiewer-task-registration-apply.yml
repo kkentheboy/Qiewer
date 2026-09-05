@@ -1,0 +1,61 @@
+name: Qiewer Task Registration Apply
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-registration-apply.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply-registration-patch:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact task head
+        uses: actions/checkout@v4
+        with:
+          clean: true
+          fetch-depth: 1
+
+      - name: Apply registration BadgePolicy patch and self-clean
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $branch = 'fix/explorer-thumbnail-ui-feedback-09105'
+          $patch = 'tools/internal/registration_authority.patch'
+          $workflow = '.github/workflows/qiewer-task-registration-apply.yml'
+          $expectedBase = 'b6cf349de73976d42cb23f5f52977e1048908107'
+          $actualBase = (git hash-object src/thumbnail_registration.cpp).Trim()
+          if ($actualBase -ne $expectedBase) {
+            throw "Registration base drift: expected $expectedBase, got $actualBase"
+          }
+          git apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Registration patch preflight failed' }
+          git apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Registration patch apply failed' }
+          if ((git hash-object src/thumbnail_registration.cpp).Trim() -eq $expectedBase) {
+            throw 'Registration patch produced no source change'
+          }
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Registration diff check failed' }
+          python tools/test_thumbnail_type_overlay_suppression_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'TypeOverlay targeted contract failed' }
+          python tools/test_ai_vector_badge_refresh_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'AI/badge refresh targeted contract failed' }
+          python tools/test_open_explorer_thumbnail_refresh_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'Explorer refresh targeted contract failed' }
+          python tools/test_thumbnail_badge_aspect_ratio_contract.py
+          if ($LASTEXITCODE -ne 0) { throw 'Badge layout targeted contract failed' }
+          Remove-Item -LiteralPath $patch -Force
+          Remove-Item -LiteralPath $workflow -Force
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- src/thumbnail_registration.cpp tools/internal/registration_authority.patch .github/workflows/qiewer-task-registration-apply.yml
+          git commit -m 'fix: unify Explorer badge overlay and refresh policy'
+          if ($LASTEXITCODE -ne 0) { throw 'Registration integration commit failed' }
+          git push origin "HEAD:$branch"
+          if ($LASTEXITCODE -ne 0) { throw 'Registration integration push failed' }
