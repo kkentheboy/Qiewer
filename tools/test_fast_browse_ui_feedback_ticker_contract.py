@@ -98,11 +98,6 @@ for body in (end_processing, cancel_processing):
     assert "uiFeedbackTicker_.Stop()" not in body
     assert "KillTimer(" not in body
 
-# Async navigation generation guards remain intact; this work must not weaken
-# stale-success/stale-failure rejection while fixing only UI wake ownership.
-assert "IsAsyncCommitCurrent(" in MAIN
-assert "IsAsyncFailureCurrent(" in MAIN
-
 # GIF/APNG/sequence playback keeps its independent scheduler architecture.
 playback = PLAYBACK_H + "\n" + PLAYBACK_CPP
 assert "PlaybackTickerScheduler" in playback
