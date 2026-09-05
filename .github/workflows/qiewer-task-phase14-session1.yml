@@ -210,7 +210,7 @@ jobs:
           $vsdev = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat'
           if (-not (Test-Path -LiteralPath $vsdev)) { throw 'MSVC VsDevCmd is unavailable for the one-off anonymous stream harness' }
           $probe = Join-Path $root 'anonymous_probe.exe'
-          $compile = '"' + $vsdev + '" -arch=x64 >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /DNOMINMAX "' + $source + '" /Fe:"' + $probe + '" ole32.lib shlwapi.lib gdi32.lib'
+          $compile = '"' + $vsdev + '" -arch=x64 >nul && cl /nologo /std:c++17 /EHsc /W4 /WX "' + $source + '" /Fe:"' + $probe + '" ole32.lib shlwapi.lib gdi32.lib'
           & cmd.exe /d /s /c $compile
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $probe)) { throw 'Anonymous stream harness compile failed' }
           $dll = (Resolve-Path 'build\QiewerThumbnail.dll').Path
