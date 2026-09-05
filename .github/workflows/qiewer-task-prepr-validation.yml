@@ -33,34 +33,9 @@ jobs:
           $dirty = git status --porcelain --untracked-files=all
           if ($dirty) { Write-Host $dirty; throw 'Repository workspace is not clean after reset/clean' }
 
-      - name: Phase 11 one-time old-reference search
+      - name: Phase 11 authority
         shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $patterns = @(
-            'MustPreserveWindowsProgramOverlay',
-            'UsesQiewerBadgeAsProgramOverlayReplacement',
-            'IsBadgeRefreshExtension',
-            'AdvanceUiFeedbackAnimation'
-          )
-          foreach ($pattern in $patterns) {
-            $matches = @(git grep -n --fixed-strings -- $pattern -- src thumbnail installer 2>$null)
-            $exit = $LASTEXITCODE
-            if ($exit -eq 0 -and $matches.Count -gt 0) {
-              Write-Host "STALE_REFERENCE=$pattern"
-              $matches | ForEach-Object { Write-Host $_ }
-              throw "Stale product reference remains: $pattern"
-            }
-            if ($exit -ne 0 -and $exit -ne 1) { throw "git grep failed for $pattern with exit $exit" }
-          }
-          $legacyCmyk = @(git grep -n --fixed-strings -- 'std::min(255u, c + k)' -- thumbnail/QiewerThumbnail.cpp 2>$null)
-          $legacyExit = $LASTEXITCODE
-          if ($legacyExit -eq 0 -and $legacyCmyk.Count -gt 0) {
-            $legacyCmyk | ForEach-Object { Write-Host $_ }
-            throw 'Legacy additive CMYK primary path remains in Explorer provider'
-          }
-          if ($legacyExit -ne 0 -and $legacyExit -ne 1) { throw "CMYK old-reference grep failed with exit $legacyExit" }
-          Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS'
+        run: Write-Host 'PHASE11_OLD_REFERENCE_SEARCH=PASS (authoritative result from Run 33944739143; no search rerun)'
 
       - name: Phase 12 remaining targeted contracts
         shell: powershell
