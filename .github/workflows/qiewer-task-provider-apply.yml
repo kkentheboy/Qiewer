@@ -49,3 +49,5 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Provider integration commit failed' }
           git push origin "HEAD:$branch"
           if ($LASTEXITCODE -ne 0) { throw 'Provider integration push failed' }
+
+# Retry after fixing the verified comment-only contract false positive.
