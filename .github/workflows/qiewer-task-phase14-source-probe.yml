@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect Preview2D child composition and HUD paint order
+      - name: Confirm ordinary-image Browse2D activation and completion path
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,23 +28,15 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          needles=['PreviewSurfacePresentationActiveOrPending','DrawCurrentImageInfo(','DrawNavigationMetadataBand(','SetWindowPos(','ShowWindow(']
-          chosen=[]
-          for i,l in enumerate(lines):
-              low=l.lower()
-              if 'previewsurfacepresentationactiveorpending' in low or 'drawcurrentimageinfo(' in low:
-                  chosen.append(i)
-              elif ('setwindowpos(' in low or 'showwindow(' in low) and ('preview' in low or 'hwnd' in low):
-                  # keep only contexts that mention preview within nearby lines
-                  lo=max(0,i-5); hi=min(len(lines),i+6)
-                  if any('preview' in lines[n].lower() for n in range(lo,hi)): chosen.append(i)
-          # de-duplicate overlapping windows
+          terms=['RequestBrowse2D(', 'Browse2DActive()', 'CompletionKind::Browse2D', 'advancedPreviewBrowsePending_']
           windows=[]
-          for i in chosen:
-              a=max(0,i-18); b=min(len(lines),i+30)
-              if windows and a<=windows[-1][1]: windows[-1]=(windows[-1][0],max(windows[-1][1],b))
-              else: windows.append((a,b))
-          print(f'PHASE14_COMPOSITION_WINDOWS={len(windows)}')
+          for term in terms:
+              hits=[i for i,l in enumerate(lines) if term in l]
+              print(f'===== {term} HITS={len(hits)} =====')
+              for i in hits:
+                  a=max(0,i-22); b=min(len(lines),i+34)
+                  if windows and a<=windows[-1][1]: windows[-1]=(windows[-1][0],max(windows[-1][1],b))
+                  else: windows.append((a,b))
           for a,b in windows:
               print(f'===== CONTEXT {a+1}-{b} =====')
               for n in range(a,b): print(f'{n+1}: {lines[n]}')
