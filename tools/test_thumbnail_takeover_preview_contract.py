@@ -1,8 +1,8 @@
 """Static release gate for the thumbnail takeover fixes.
 
-This deliberately inspects source only.  It is safe to run on a developer
+This deliberately inspects source only. It is safe to run on a developer
 machine: it neither loads a COM server nor asks the Windows shell for a
-thumbnail.  Runtime verification remains the responsibility of the existing
+thumbnail. Runtime verification remains the responsibility of the existing
 isolated probe host after a build is available.
 """
 
@@ -32,22 +32,37 @@ def function_body(source: str, signature: str, next_signature: str) -> str:
     return source[start:end] if start >= 0 and end >= 0 else ""
 
 
-# One shared layout implementation prevents different right-bottom label sizes
-# between models, GIF, EXR and HDR.
+# One shared bounded layout implementation prevents different right-bottom
+# label sizes and clipping on extreme portrait/landscape thumbnails.
 need("namespace fasticc::thumbnail_badge" in BADGE, "shared thumbnail badge helper is missing")
+need("struct BadgeLayout" in BADGE, "shared badge layout authority is missing")
+need("inline BadgeLayout CalculateBadgeLayout(" in BADGE,
+     "badge geometry is not owned by CalculateBadgeLayout")
 need("inline bool Draw(HBITMAP bitmap, const std::wstring& label)" in BADGE,
      "badge helper does not own drawing")
 for label in ("GIF", "EXR", "HDR"):
     need(f'L"{label}"' in BADGE, f"shared badge palette has no {label} label")
-for token in ("const int size = std::max(bitmapWidth, bitmapHeight)",
-              "scaledFont",
-              "const int padX = std::max(2, size / 56)",
-              "const int padY = std::max(1, size / 96)",
-              "const int margin = std::max(2, size / 24)",
-              "ColorForLabel(label)",
-              "CreateRoundRectRgn",
-              "FillRgn(dc, fillRegion, fill)"):
-    need(token in BADGE, f"shared badge geometry changed or is duplicated: {token}")
+layout = function_body(BADGE, "inline BadgeLayout CalculateBadgeLayout(", "inline bool Draw(")
+for token in (
+    "const int availableSize = std::min(bitmapWidth, bitmapHeight)",
+    "const int maxWidth = std::max(1, bitmapWidth - margin * 2)",
+    "const int maxHeight = std::max(1, bitmapHeight - margin * 2)",
+    "const int width = std::min(desiredWidth, maxWidth)",
+    "const int height = std::min(desiredHeight, maxHeight)",
+    "layout.left",
+    "layout.top",
+    "layout.right",
+    "layout.bottom",
+    "layout.cornerRadius",
+):
+    need(token in layout, f"bounded shared badge geometry regressed: {token}")
+need("std::max(bitmapWidth, bitmapHeight)" not in layout,
+     "badge layout must not scale from the longest edge")
+draw = function_body(BADGE, "inline bool Draw(", "}  // namespace fasticc::thumbnail_badge")
+need("CalculateBadgeLayout(" in draw, "badge drawing bypasses the tested layout authority")
+need("ColorForLabel(label)" in draw, "shared badge palette is bypassed")
+need("CreateRoundRectRgn" in draw and "FillRgn(dc, fillRegion, fill)" in draw,
+     "shared rounded badge rendering regressed")
 need("CreatePen" not in BADGE and "Rectangle(dc" not in BADGE,
      "shared badge unexpectedly draws a border")
 need('#include "../src/thumbnail_badge.h"' in SHELL,
@@ -72,9 +87,9 @@ need("RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType)" in raster_dis
      "ordinary formats no longer preserve Windows Photo fallback")
 
 # CMYK TIFF must calculate a requested-cx sized CMYK source before ICC/fallback
-# conversion.  This prevents a large TIFF from taking a separate (and inverted)
-# high-resolution path.  Both ICC and deterministic fallback must remain.
-tiff = function_body(RASTER, "HRESULT RenderCmykTiffThumbnail(IStream* sourceStream", 
+# conversion. This prevents a large TIFF from taking a separate (and inverted)
+# high-resolution path. Both ICC and deterministic fallback must remain.
+tiff = function_body(RASTER, "HRESULT RenderCmykTiffThumbnail(IStream* sourceStream",
                      "HRESULT RenderCmykTiffThumbnail(const std::vector<BYTE>&")
 need(bool(tiff), "stream CMYK TIFF renderer is missing")
 for token in ("ComputeOutputSize(width, height, requestedEdge, outputWidth, outputHeight)",
@@ -85,7 +100,7 @@ for token in ("ComputeOutputSize(width, height, requestedEdge, outputWidth, outp
 need(tiff.find("SampleCmykPixels(") < tiff.find("ConvertIccCmykToSrgb("),
      "CMYK TIFF ICC conversion occurs before requested-cx scaling")
 
-# FBX stream input is a separate Explorer-like path.  Keep magic detection and
+# FBX stream input is a separate Explorer-like path. Keep magic detection and
 # temporary-file host rendering so texture-less files retain a neutral fallback
 # instead of inheriting a black material background.
 stream_detect = function_body(SHELL, "std::wstring DetectModelStreamFormat", "bool RunModelPreviewHost")
