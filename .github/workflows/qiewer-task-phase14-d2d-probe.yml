@@ -27,26 +27,29 @@ jobs:
           if((git hash-object src/main.cpp).Trim() -ne '525875a38045b7e2342856d834780a2293fc01a6'){throw 'main.cpp product drift'}
           @'
           from pathlib import Path
+          import re
           p=Path('src/main.cpp'); s=p.read_text(encoding='utf-8')
-          anchor='''            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
-            hr = renderTarget_->EndDraw();'''
-          probe='''            if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();
-            // Phase 14 diagnostic only: prove whether pixels issued at the final D2D
-            // command reach the Session1 screen capture. This source is never committed.
-            if (navigationProcessFeedbackActive_ &&
-                currentImageInfoHitRect_.right > currentImageInfoHitRect_.left &&
-                currentImageInfoHitRect_.bottom > currentImageInfoHitRect_.top) {
-                ID2D1SolidColorBrush* phase14PresentationProbeBrush = nullptr;
-                if (SUCCEEDED(renderTarget_->CreateSolidColorBrush(
-                        D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f),
-                        &phase14PresentationProbeBrush)) && phase14PresentationProbeBrush) {
-                    renderTarget_->FillRectangle(currentImageInfoHitRect_, phase14PresentationProbeBrush);
-                }
-                SafeRelease(phase14PresentationProbeBrush);
-            }
-            hr = renderTarget_->EndDraw();'''
-          if s.count(anchor)!=1: raise SystemExit(f'expected one final EndDraw anchor, got {s.count(anchor)}')
-          s=s.replace(anchor,probe,1)
+          pat=re.compile(r'(?m)^(?P<i>[ \t]*)if \(clipToPaintRect\) renderTarget_->PopAxisAlignedClip\(\);[ \t]*\r?\n(?P=i)hr\s*=\s*renderTarget_->EndDraw\(\);[ \t]*$')
+          hits=list(pat.finditer(s))
+          if len(hits)!=1: raise SystemExit(f'expected one final EndDraw pair, got {len(hits)}')
+          i=hits[0].group('i')
+          lines=[
+            i+'if (clipToPaintRect) renderTarget_->PopAxisAlignedClip();',
+            i+'// Phase 14 diagnostic only: this source is never committed.',
+            i+'if (navigationProcessFeedbackActive_ &&',
+            i+'    currentImageInfoHitRect_.right > currentImageInfoHitRect_.left &&',
+            i+'    currentImageInfoHitRect_.bottom > currentImageInfoHitRect_.top) {',
+            i+'    ID2D1SolidColorBrush* phase14PresentationProbeBrush = nullptr;',
+            i+'    if (SUCCEEDED(renderTarget_->CreateSolidColorBrush(',
+            i+'            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f),',
+            i+'            &phase14PresentationProbeBrush)) && phase14PresentationProbeBrush) {',
+            i+'        renderTarget_->FillRectangle(currentImageInfoHitRect_, phase14PresentationProbeBrush);',
+            i+'    }',
+            i+'    SafeRelease(phase14PresentationProbeBrush);',
+            i+'}',
+            i+'hr = renderTarget_->EndDraw();'
+          ]
+          s=pat.sub(lambda _: '\n'.join(lines),s,count=1)
           p.write_text(s,encoding='utf-8')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
