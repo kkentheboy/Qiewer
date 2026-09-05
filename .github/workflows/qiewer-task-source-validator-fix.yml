@@ -18,14 +18,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           clean: true
-          fetch-depth: 2
+          fetch-depth: 3
 
       - name: Verify exact validator authority
         shell: powershell
         run: |
-          $expectedParent = '245ebdec9b3a7761f6529cd41ddb269564147d6f'
-          $actualParent = (git rev-parse HEAD^).Trim()
-          if ($actualParent -ne $expectedParent) { throw "Task head drift: expected parent $expectedParent, got $actualParent" }
+          $expectedBase = '245ebdec9b3a7761f6529cd41ddb269564147d6f'
+          $changed = @(git diff --name-only $expectedBase HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/qiewer-task-source-validator-fix.yml') {
+            Write-Host ($changed -join "`n")
+            throw 'Unexpected task-head drift while repairing validator'
+          }
           $validator = (git hash-object tools/validate_source.py).Trim()
           $associations = (git hash-object installer/qiewer-associations.ps1).Trim()
           if ($validator -ne '8c1a0457efc69d68456b135ebfe22d0885a867a8') { throw "Validator drift: $validator" }
@@ -39,19 +42,21 @@ jobs:
           path = Path('tools/validate_source.py')
           text = path.read_text(encoding='utf-8')
           old = '    assert "Restore-SessionChoice" in default_associations\n'
-          new = '''    assert "Reconcile-ManagedAssociations" in default_associations
-          assert "Capture-ReconcileState" in default_associations
-          assert "Restore-ReconcileState" in default_associations
-          assert "Set-ExactChoice" in default_associations
-          assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
-          assert "Restore-ReconcileState $changed[$index]" in default_associations
-          assert "Reconcile-UnselectedChoice" in default_associations
-          assert "Restore-Choice" in default_associations
-          '''
+          new = (
+              '    assert "Reconcile-ManagedAssociations" in default_associations\n'
+              '    assert "Capture-ReconcileState" in default_associations\n'
+              '    assert "Restore-ReconcileState" in default_associations\n'
+              '    assert "Set-ExactChoice" in default_associations\n'
+              '    assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations\n'
+              '    assert "Restore-ReconcileState $changed[$index]" in default_associations\n'
+              '    assert "Reconcile-UnselectedChoice" in default_associations\n'
+              '    assert "Restore-Choice" in default_associations\n'
+          )
           if text.count(old) != 1:
               raise SystemExit('obsolete validator guard occurrence count is not exactly one')
           path.write_text(text.replace(old, new), encoding='utf-8')
           '@ | python -
+          python -m py_compile tools/validate_source.py
 
       - name: Run complete source validation
         shell: powershell
