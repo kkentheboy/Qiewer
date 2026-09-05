@@ -100,13 +100,22 @@ jobs:
           Path('phase14_strict_correlation.ps1').write_text('\n'.join(out)+'\n',encoding='utf-8-sig')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
-          & .\phase14_strict_correlation.ps1
-          $gateCode=$LASTEXITCODE
+          $gateCode=0
+          $gateError=$null
+          try {
+            & .\phase14_strict_correlation.ps1
+            if($LASTEXITCODE){$gateCode=$LASTEXITCODE}
+          } catch {
+            $gateCode=1
+            $gateError=$_
+            Write-Host ('PHASE14_STRICT_GATE_CAUGHT=' + ($_ | Out-String))
+          }
           Remove-Item .\phase14_strict_correlation.ps1 -Force -ErrorAction SilentlyContinue
           $diag="$env:LOCALAPPDATA\Qiewer\Logs\Qiewer.log"
           if(Test-Path $diag){
-            $nav=@(Get-Content $diag | Where-Object {$_ -like '*[NAVDBG]*'})
+            $nav=@(Get-Content $diag | Where-Object {$_ -match '\[NAVDBG\]'})
             Write-Host "PHASE14_STRICT_NAVDBG_LINES=$($nav.Count)"
-            $nav | Select-Object -Last 260 | ForEach-Object {Write-Host $_}
+            $nav | Select-Object -Last 320 | ForEach-Object {Write-Host $_}
           } else {Write-Host 'PHASE14_STRICT_NAVDBG_LOG_MISSING'}
+          if($gateError){Write-Host 'PHASE14_STRICT_GATE_RESULT=FAIL_WITH_NAVDBG_CAPTURED'}
           if($gateCode){exit $gateCode}
