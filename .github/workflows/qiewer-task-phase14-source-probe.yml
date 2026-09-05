@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Locate feedback reset owner and Navigate ordering
+      - name: Trace ResetEditSession and SnapAllUiMotionToFinal call chain
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,8 +28,11 @@ jobs:
           @'
           from pathlib import Path
           lines=Path('src/main.cpp').read_text(encoding='utf-8').splitlines()
-          for a,b,title in [(11270,11410,'RESET OWNER'),(29440,29505,'NORMAL NAVIGATE')]:
-              print('===== '+title+' =====')
-              for n in range(a-1,b): print(f'{n+1}: {lines[n]}')
+          for term in ['ResetEditSession(', 'SnapAllUiMotionToFinal(']:
+              hits=[i for i,l in enumerate(lines) if term in l]
+              print(f'===== {term} HITS={len(hits)} =====')
+              for i in hits:
+                  print(f'--- context {i+1} ---')
+                  for n in range(max(0,i-18),min(len(lines),i+30)): print(f'{n+1}: {lines[n]}')
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
