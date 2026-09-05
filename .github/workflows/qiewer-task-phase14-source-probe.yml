@@ -20,46 +20,37 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Print exact UI feedback definitions
+      - name: Print exact metadata-band expansion definition and references
         shell: powershell
         run: |
           @'
           from pathlib import Path
           import re
           s=Path('src/main.cpp').read_text(encoding='utf-8')
-          names=[
-            'NavigationMetadataBandOpacity',
-            'NavigationFeedbackVisualsExpired',
-            'NavigationFeedbackNeedsTicks',
-            'DrawNavigationMetadataBand',
-            'StartNavigationProcessFeedback',
-            'AdvanceUiFeedbackFrame',
-            'InvalidateUiFeedbackVisuals',
-            'UiFeedbackNeedsTicks',
-          ]
-          def body(name):
-              m=re.search(r'(?m)^\s*(?:bool|void|float|double|int|ULONGLONG|D2D1_RECT_F)\s+'+re.escape(name)+r'\s*\(',s)
-              if not m: raise SystemExit('missing definition '+name)
-              line=s.rfind('\n',0,m.start())+1
-              b=s.find('{',m.end())
-              if b<0: raise SystemExit('missing brace '+name)
-              depth=0; i=b; in_str=False; esc=False; quote=''
-              while i<len(s):
-                  c=s[i]
-                  if in_str:
-                      if esc: esc=False
-                      elif c=='\\': esc=True
-                      elif c==quote: in_str=False
-                  elif c in ('\"', "'"):
-                      in_str=True; quote=c
-                  elif c=='{': depth+=1
-                  elif c=='}':
-                      depth-=1
-                      if depth==0: return s[line:i+1]
-                  i+=1
-              raise SystemExit('unterminated '+name)
-          for n in names:
-              print('\n===== '+n+' =====')
-              print(body(n))
+          name='NavigationMetadataBandExpansion'
+          m=re.search(r'(?m)^\s*(?:bool|void|float|double|int|ULONGLONG|D2D1_RECT_F)\s+'+re.escape(name)+r'\s*\(',s)
+          if not m: raise SystemExit('missing definition '+name)
+          line=s.rfind('\n',0,m.start())+1
+          b=s.find('{',m.end())
+          depth=0;i=b;in_str=False;esc=False;quote=''
+          while i<len(s):
+              c=s[i]
+              if in_str:
+                  if esc: esc=False
+                  elif c=='\\': esc=True
+                  elif c==quote: in_str=False
+              elif c in ('\"', "'"): in_str=True;quote=c
+              elif c=='{': depth+=1
+              elif c=='}':
+                  depth-=1
+                  if depth==0:
+                      print('===== '+name+' =====')
+                      print(s[line:i+1])
+                      break
+              i+=1
+          print('===== REFERENCES =====')
+          for n,l in enumerate(s.splitlines(),1):
+              if name in l:
+                  print(f'{n}: {l}')
           '@ | python -
           if($LASTEXITCODE){exit $LASTEXITCODE}
