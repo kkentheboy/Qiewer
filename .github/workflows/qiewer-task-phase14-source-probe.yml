@@ -20,7 +20,7 @@ jobs:
         with:
           clean: false
           fetch-depth: 50
-      - name: Inspect exact metadata HUD geometry and toolbar paint order
+      - name: Inspect metadata HUD overlay avoidance geometry
         shell: powershell
         run: |
           git checkout -- src/main.cpp
@@ -28,15 +28,10 @@ jobs:
           @'
           from pathlib import Path
           s=Path('src/main.cpp').read_text(encoding='utf-8')
-          lines=s.splitlines()
-          print('===== HUD GEOMETRY 22900-23060 =====')
-          for n in range(22899, min(len(lines),23060)):
-              print(f'{n+1}: {lines[n]}')
-          marker='    void DrawToolbarBackground() {'
-          start=s.find(marker)
-          if start<0:
-              print('MISSING DrawToolbarBackground')
-          else:
+          def body(marker):
+              start=s.find(marker)
+              if start<0:
+                  print('MISSING '+marker); return
               b=s.find('{',start); depth=0; i=b; instr=False; esc=False; q=''
               while i<len(s):
                   c=s[i]
@@ -49,8 +44,9 @@ jobs:
                   elif c=='}':
                       depth-=1
                       if depth==0:
-                          print('===== DrawToolbarBackground =====')
-                          print(s[start:i+1]); break
+                          print('===== '+marker+' ====='); print(s[start:i+1]); return
                   i+=1
+          for m in ['    D2D1_RECT_F KeepMetadataHudClearOfPersistentOverlays(', '    D2D1_RECT_F ToolbarPanelRect() const {', '    RECT OverlaySafeViewportRect() const {']:
+              body(m)
           '@ | python -X utf8 -
           if($LASTEXITCODE){exit $LASTEXITCODE}
