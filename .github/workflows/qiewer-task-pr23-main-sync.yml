@@ -57,59 +57,59 @@ jobs:
           }
 
           @'
-from pathlib import Path
+          from pathlib import Path
 
-root = Path('.')
+          root = Path('.')
 
-configs = {
-    'tools/test_ai_vector_badge_refresh_contract.py': (
-        'INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")',
-        'INSTALLER = read_effective_installer(ROOT)',
-    ),
-    'tools/test_installer_selected_default_associations_contract.py': (
-        'ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")',
-        'ISS = read_effective_installer(ROOT)',
-    ),
-    'tools/test_thumbnail_badge_aspect_ratio_contract.py': (
-        'INSTALLER = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
-        'INSTALLER = read_effective_installer(ROOT)',
-    ),
-    'tools/test_thumbnail_type_overlay_suppression_contract.py': (
-        'ISS = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
-        'ISS = read_effective_installer(ROOT)',
-    ),
-}
+          configs = {
+              'tools/test_ai_vector_badge_refresh_contract.py': (
+                  'INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")',
+                  'INSTALLER = read_effective_installer(ROOT)',
+              ),
+              'tools/test_installer_selected_default_associations_contract.py': (
+                  'ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")',
+                  'ISS = read_effective_installer(ROOT)',
+              ),
+              'tools/test_thumbnail_badge_aspect_ratio_contract.py': (
+                  'INSTALLER = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
+                  'INSTALLER = read_effective_installer(ROOT)',
+              ),
+              'tools/test_thumbnail_type_overlay_suppression_contract.py': (
+                  'ISS = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")',
+                  'ISS = read_effective_installer(ROOT)',
+              ),
+          }
 
-for relative, (old_loader, new_loader) in configs.items():
-    path = root / relative
-    text = path.read_text(encoding='utf-8')
-    import_line = 'from contract_effective_sources import read_effective_installer\n'
-    if import_line not in text:
-        anchor = 'from pathlib import Path\n'
-        if anchor not in text:
-            raise SystemExit(f'missing import anchor: {relative}')
-        text = text.replace(anchor, anchor + import_line, 1)
-    if old_loader not in text:
-        raise SystemExit(f'missing installer loader anchor: {relative}')
-    text = text.replace(old_loader, new_loader, 1)
-    path.write_text(text, encoding='utf-8', newline='\n')
+          for relative, (old_loader, new_loader) in configs.items():
+              path = root / relative
+              text = path.read_text(encoding='utf-8')
+              import_line = 'from contract_effective_sources import read_effective_installer\n'
+              if import_line not in text:
+                  anchor = 'from pathlib import Path\n'
+                  if anchor not in text:
+                      raise SystemExit(f'missing import anchor: {relative}')
+                  text = text.replace(anchor, anchor + import_line, 1)
+              if old_loader not in text:
+                  raise SystemExit(f'missing installer loader anchor: {relative}')
+              text = text.replace(old_loader, new_loader, 1)
+              path.write_text(text, encoding='utf-8', newline='\n')
 
-impl = root / 'tools/validate_source_contract_impl.py'
-text = impl.read_text(encoding='utf-8')
-old = '    assert "Restore-SessionChoice" in default_associations\n'
-new = '''    assert "Reconcile-ManagedAssociations" in default_associations
-    assert "Capture-ReconcileState" in default_associations
-    assert "Restore-ReconcileState" in default_associations
-    assert "Set-ExactChoice" in default_associations
-    assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
-    assert "Restore-ReconcileState $changed[$index]" in default_associations
-    assert "Reconcile-UnselectedChoice" in default_associations
-    assert "Restore-Choice" in default_associations
-'''
-if old not in text:
-    raise SystemExit('missing validate_source reconcile anchor')
-impl.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
-'@ | python -
+          impl = root / 'tools/validate_source_contract_impl.py'
+          text = impl.read_text(encoding='utf-8')
+          old = '    assert "Restore-SessionChoice" in default_associations\n'
+          new = '''    assert "Reconcile-ManagedAssociations" in default_associations
+              assert "Capture-ReconcileState" in default_associations
+              assert "Restore-ReconcileState" in default_associations
+              assert "Set-ExactChoice" in default_associations
+              assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in default_associations
+              assert "Restore-ReconcileState $changed[$index]" in default_associations
+              assert "Reconcile-UnselectedChoice" in default_associations
+              assert "Restore-Choice" in default_associations
+          '''
+          if old not in text:
+              raise SystemExit('missing validate_source reconcile anchor')
+          impl.write_text(text.replace(old, new, 1), encoding='utf-8', newline='\n')
+          '@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Remove-Item -LiteralPath '.github/workflows/qiewer-task-pr23-main-sync.yml' -Force
