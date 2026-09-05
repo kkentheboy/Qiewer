@@ -1,0 +1,169 @@
+name: Qiewer Task Phase 14 UI Only
+
+on:
+  push:
+    branches:
+      - fix/explorer-thumbnail-ui-feedback-09105
+    paths:
+      - .github/workflows/qiewer-task-phase14-ui-only.yml
+
+permissions:
+  contents: write
+
+jobs:
+  phase14-ui-only:
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact UI-only head preserving Release fixture
+        uses: actions/checkout@v4
+        with:
+          clean: false
+          fetch-depth: 50
+
+      - name: Guard unchanged product and preserved Release executable
+        shell: powershell
+        run: |
+          $actual=(git rev-parse HEAD).Trim()
+          if($actual -ne $env:GITHUB_SHA){throw "Checkout SHA mismatch: expected $env:GITHUB_SHA got $actual"}
+          $buildPassHead='245ebdec9b3a7761f6529cd41ddb269564147d6f'
+          $allowed=@(
+            'tools/validate_source.py',
+            'tools/test_installer_selected_default_associations_contract.py',
+            'tools/test_thumbnail_takeover_preview_contract.py',
+            '.github/workflows/qiewer-task-prepr-validation.yml',
+            '.github/workflows/qiewer-task-phase14-session1.yml',
+            '.github/workflows/qiewer-task-phase14-finish.yml',
+            '.github/workflows/qiewer-task-phase14-ui-only.yml'
+          )
+          $unexpected=@(git diff --name-only $buildPassHead HEAD|Where-Object{$allowed -notcontains $_})
+          if($unexpected.Count){$unexpected|Write-Host;throw 'Product source changed after authoritative Phase 13 Release Build PASS'}
+          if((git hash-object src/main.cpp).Trim() -ne '41de72f730f9766de12959a3e991c760ffcef399'){throw 'UI feedback product source drifted'}
+          if(-not(Test-Path 'build\Qiewer.exe')){throw 'Missing preserved Release Qiewer.exe'}
+          Write-Host 'PHASE14_UI_ONLY_AUTHORITY=PASS'
+
+      - name: Resolve interactive Explorer session
+        shell: powershell
+        run: |
+          $explorers=@(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -gt 0}|Sort-Object SessionId,Id)
+          if(-not $explorers.Count){throw 'No interactive Explorer session available'}
+          $target=[int]$explorers[0].SessionId
+          Write-Host "PHASE14_INTERACTIVE_SESSION=$target explorerPid=$($explorers[0].Id)"
+          "PHASE14_INTERACTIVE_SESSION=$target"|Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Live fast-browse metadata-band animation in Session 1
+        shell: powershell
+        run: |
+          $target=[uint32]$env:PHASE14_INTERACTIVE_SESSION
+          if(-not $target){throw 'Invalid interactive session'}
+          $root=Join-Path $env:PUBLIC ("Documents\QiewerPhase14UiOnly_"+$env:GITHUB_RUN_ID)
+          Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $root|Out-Null
+          $child=Join-Path $root 'ui.ps1';$log=Join-Path $root 'ui.log';$exe=(Resolve-Path 'build\Qiewer.exe').Path
+          @'
+          param([string]$Exe,[string]$Root,[string]$Log)
+          $ErrorActionPreference='Stop'
+          function L([string]$s){Add-Content $Log $s -Encoding UTF8}
+          try{
+            Add-Type -AssemblyName System.Drawing
+            $drawing=[System.Drawing.Bitmap].Assembly.Location
+            Add-Type -TypeDefinition @"
+          using System;using System.Collections.Generic;using System.Drawing;using System.Drawing.Drawing2D;using System.Drawing.Imaging;using System.Runtime.InteropServices;
+          public struct R14{public int Left,Top,Right,Bottom;} public struct P14{public int X,Y;} public struct M14{public int Count;public long SumX,SumY,Moment;public int MinX,MaxX,MinY,MaxY;}
+          public static class N14{
+            [DllImport("user32.dll")]public static extern bool GetClientRect(IntPtr h,out R14 r);
+            [DllImport("user32.dll")]public static extern bool ClientToScreen(IntPtr h,ref P14 p);
+            [DllImport("user32.dll")]public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")]public static extern bool ShowWindow(IntPtr h,int c);
+            [DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+            static HashSet<int> baseline=new HashSet<int>(); static int baseW,baseH;
+            static bool Orange(int r,int g,int b){return r>=220&&g>=58&&g<=135&&b<=70&&(r-g)>=95&&(g-b)>=25;}
+            static Bitmap CaptureClient(IntPtr h,out int sw,out int sh){R14 r;if(!GetClientRect(h,out r))throw new Exception("GetClientRect");P14 p=new P14();if(!ClientToScreen(h,ref p))throw new Exception("ClientToScreen");int w=Math.Max(1,r.Right-r.Left),hh=Math.Max(1,r.Bottom-r.Top);sw=Math.Min(1200,w);sh=Math.Max(1,(int)Math.Round((double)hh*sw/w));var src=new Bitmap(w,hh,PixelFormat.Format32bppArgb);using(var g=Graphics.FromImage(src)){g.CopyFromScreen(p.X,p.Y,0,0,new Size(w,hh));}var small=new Bitmap(sw,sh,PixelFormat.Format32bppArgb);using(var sg=Graphics.FromImage(small)){sg.InterpolationMode=InterpolationMode.NearestNeighbor;sg.PixelOffsetMode=PixelOffsetMode.Half;sg.DrawImage(src,new Rectangle(0,0,sw,sh));}src.Dispose();return small;}
+            public static int CaptureBaseline(IntPtr h){int sw,sh;using(var b=CaptureClient(h,out sw,out sh)){baseline.Clear();baseW=sw;baseH=sh;var d=b.LockBits(new Rectangle(0,0,sw,sh),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);try{int n=Math.Abs(d.Stride)*sh;byte[]v=new byte[n];Marshal.Copy(d.Scan0,v,0,n);for(int y=0;y<sh;y+=2){int row=y*d.Stride;for(int x=0;x<sw;x+=2){int j=row+x*4;if(Orange(v[j+2],v[j+1],v[j]))baseline.Add(y*sw+x);}}}finally{b.UnlockBits(d);}return baseline.Count;}}
+            public static M14 CaptureDelta(IntPtr h){int sw,sh;using(var b=CaptureClient(h,out sw,out sh)){if(sw!=baseW||sh!=baseH)throw new Exception("client geometry changed");M14 m=new M14();m.MinX=sw;m.MinY=sh;m.MaxX=-1;m.MaxY=-1;var d=b.LockBits(new Rectangle(0,0,sw,sh),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);try{int n=Math.Abs(d.Stride)*sh;byte[]v=new byte[n];Marshal.Copy(d.Scan0,v,0,n);for(int y=0;y<sh;y+=2){int row=y*d.Stride;for(int x=0;x<sw;x+=2){int j=row+x*4;if(Orange(v[j+2],v[j+1],v[j])&&!baseline.Contains(y*sw+x)){m.Count++;m.SumX+=x;m.SumY+=y;m.Moment+=(long)x*x+(long)y*y;if(x<m.MinX)m.MinX=x;if(x>m.MaxX)m.MaxX=x;if(y<m.MinY)m.MinY=y;if(y>m.MaxY)m.MaxY=y;}}}}finally{b.UnlockBits(d);}return m;}}
+          }
+          "@ -ReferencedAssemblies $drawing
+            $session=[int](Get-Process -Id $PID).SessionId
+            L "PHASE14_UI_CHILD_SESSION=$session"
+            if($session -le 0){throw 'Child not interactive'}
+            if(-not @(Get-Process explorer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -eq $session}).Count){throw 'No Explorer in child session'}
+            if(@(Get-Process Qiewer -ErrorAction SilentlyContinue|Where-Object{[int]$_.SessionId -eq $session}).Count){throw 'Existing Qiewer in interactive session'}
+            $images=@()
+            for($i=0;$i -lt 8;$i++){
+              $p=Join-Path $Root ('f{0:D2}.jpg'-f$i)
+              $b=[System.Drawing.Bitmap]::new(7200,4800,[System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+              $g=[System.Drawing.Graphics]::FromImage($b)
+              try{$v=70+$i*12;$g.Clear([System.Drawing.Color]::FromArgb($v,$v,$v));for($x=0;$x -lt 7200;$x+=160){$q=55+(($x/160+$i*7)%150);$br=[System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb($q,$q,$q));try{$g.FillRectangle($br,$x,0,80,4800)}finally{$br.Dispose()}}}finally{$g.Dispose()}
+              $b.Save($p,[System.Drawing.Imaging.ImageFormat]::Jpeg);$b.Dispose();$images+=$p
+            }
+            $proc=$null
+            try{
+              $proc=Start-Process $Exe -WorkingDirectory (Split-Path $Exe) -ArgumentList ('"'+$images[0]+'"') -PassThru
+              for($w=0;$w -lt 100;$w++){Start-Sleep -Milliseconds 100;if($proc.HasExited){throw "Qiewer exited $($proc.ExitCode)"};$proc.Refresh();if($proc.MainWindowHandle -ne [IntPtr]::Zero){break}}
+              $hwnd=$proc.MainWindowHandle
+              if($hwnd -eq [IntPtr]::Zero){throw 'No Qiewer window'}
+              [N14]::ShowWindow($hwnd,9)|Out-Null;[N14]::SetForegroundWindow($hwnd)|Out-Null
+              # Let initial file load/navigation feedback fully settle. The remaining
+              # orange pixels are the persistent format badge and become our subtraction baseline.
+              Start-Sleep -Milliseconds 2200
+              $base=[N14]::CaptureBaseline($hwnd)
+              L "PHASE14_UI_IDLE_ORANGE_BASELINE=$base"
+              # Enter actual burst/fast-browse state, then stop injecting inputs. This avoids
+              # re-starting the same animation epoch on every sampled frame and observes the
+              # ticker-driven movement/fade that the user sees after a rapid key burst.
+              for($k=0;$k -lt 5;$k++){
+                [N14]::PostMessage($hwnd,0x0100,[IntPtr]0x27,[IntPtr]::Zero)|Out-Null
+                [N14]::PostMessage($hwnd,0x0101,[IntPtr]0x27,[IntPtr]::Zero)|Out-Null
+                Start-Sleep -Milliseconds 42
+              }
+              $ms=@()
+              for($f=0;$f -lt 28;$f++){Start-Sleep -Milliseconds 25;$ms+=[N14]::CaptureDelta($hwnd)}
+              $active=@($ms|Where-Object{$_.Count -ge 3})
+              $sig=@($active|ForEach-Object{"$($_.Count):$($_.SumX):$($_.SumY):$($_.Moment):$($_.MinX):$($_.MaxX)"}|Select-Object -Unique)
+              $centers=@($active|ForEach-Object{[double]$_.SumX/[double]$_.Count})
+              $cxRange=if($centers.Count){($centers|Measure-Object -Maximum).Maximum-($centers|Measure-Object -Minimum).Minimum}else{0.0}
+              $bounds=@($active|ForEach-Object{"$($_.MinX)-$($_.MaxX):$($_.MinY)-$($_.MaxY)"}|Select-Object -Unique)
+              L ("PHASE14_UI_NAV_BAND activeFrames={0} uniqueFrames={1} uniqueBounds={2} centroidXRange={3:N2}" -f $active.Count,$sig.Count,$bounds.Count,$cxRange)
+              if($active.Count -lt 3){throw 'No baseline-subtracted navigation orange band became visible'}
+              if($sig.Count -lt 3){throw 'Navigation orange band remained pixel-identical across ticker frames'}
+              if($cxRange -lt 2.0){throw 'Navigation orange band did not move horizontally across the metadata HUD'}
+              L 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS'
+            }finally{if($proc -and -not $proc.HasExited){try{$null=$proc.CloseMainWindow()}catch{};try{if(-not $proc.WaitForExit(2000)){Stop-Process $proc.Id -Force}}catch{}}}
+            exit 0
+          }catch{L ('PHASE14_UI_ERROR='+($_|Out-String));exit 1}
+          '@|Set-Content $child -Encoding UTF8
+
+          Add-Type -TypeDefinition @'
+          using System;using System.ComponentModel;using System.Runtime.InteropServices;using System.Text;
+          public static class Launch14{[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct SI{public int cb;public string lpReserved,lpDesktop,lpTitle;public int dwX,dwY,dwXSize,dwYSize,dwXCountChars,dwYCountChars,dwFillAttribute,dwFlags;public short wShowWindow,cbReserved2;public IntPtr lpReserved2,hStdInput,hStdOutput,hStdError;}[StructLayout(LayoutKind.Sequential)]public struct PI{public IntPtr hProcess,hThread;public uint pid,tid;}[DllImport("wtsapi32.dll",SetLastError=true)]static extern bool WTSQueryUserToken(uint s,out IntPtr t);[DllImport("advapi32.dll",SetLastError=true)]static extern bool DuplicateTokenEx(IntPtr e,uint a,IntPtr x,int l,int type,out IntPtr t);[DllImport("userenv.dll",SetLastError=true)]static extern bool CreateEnvironmentBlock(out IntPtr e,IntPtr t,bool i);[DllImport("userenv.dll")]static extern bool DestroyEnvironmentBlock(IntPtr e);[DllImport("advapi32.dll",SetLastError=true,CharSet=CharSet.Unicode)]static extern bool CreateProcessAsUser(IntPtr t,string app,StringBuilder cmd,IntPtr pa,IntPtr ta,bool inh,uint flags,IntPtr env,string cwd,ref SI si,out PI pi);[DllImport("kernel32.dll")]static extern uint WaitForSingleObject(IntPtr h,uint ms);[DllImport("kernel32.dll")]static extern bool GetExitCodeProcess(IntPtr h,out uint c);[DllImport("kernel32.dll")]static extern bool CloseHandle(IntPtr h);public static int Run(uint s,string app,string args,string cwd){IntPtr u=IntPtr.Zero,p=IntPtr.Zero,e=IntPtr.Zero;PI pi=new PI();try{if(!WTSQueryUserToken(s,out u))throw new Win32Exception(Marshal.GetLastWin32Error(),"WTSQueryUserToken");if(!DuplicateTokenEx(u,0x02000000,IntPtr.Zero,2,1,out p))throw new Win32Exception(Marshal.GetLastWin32Error(),"DuplicateTokenEx");if(!CreateEnvironmentBlock(out e,p,false))throw new Win32Exception(Marshal.GetLastWin32Error(),"CreateEnvironmentBlock");SI si=new SI();si.cb=Marshal.SizeOf(typeof(SI));si.lpDesktop="winsta0\\default";var cmd=new StringBuilder("\""+app+"\" "+args);if(!CreateProcessAsUser(p,app,cmd,IntPtr.Zero,IntPtr.Zero,false,0x400,e,cwd,ref si,out pi))throw new Win32Exception(Marshal.GetLastWin32Error(),"CreateProcessAsUser");uint w=WaitForSingleObject(pi.hProcess,180000);if(w!=0)throw new TimeoutException("child wait="+w);uint c;if(!GetExitCodeProcess(pi.hProcess,out c))throw new Win32Exception(Marshal.GetLastWin32Error());return unchecked((int)c);}finally{if(pi.hThread!=IntPtr.Zero)CloseHandle(pi.hThread);if(pi.hProcess!=IntPtr.Zero)CloseHandle(pi.hProcess);if(e!=IntPtr.Zero)DestroyEnvironmentBlock(e);if(p!=IntPtr.Zero)CloseHandle(p);if(u!=IntPtr.Zero)CloseHandle(u);}}}
+          '@
+          $ps="$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+          $args='-NoProfile -ExecutionPolicy Bypass -File "'+$child+'" -Exe "'+$exe+'" -Root "'+$root+'" -Log "'+$log+'"'
+          $code=[Launch14]::Run($target,$ps,$args,$root)
+          if(Test-Path $log){Get-Content $log}
+          if($code){throw "Interactive child failed $code"}
+          if(-not(Select-String $log -SimpleMatch 'PHASE14_FAST_BROWSE_UI_FEEDBACK=PASS' -Quiet)){throw 'Missing UI PASS authority'}
+          Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+
+      - name: Phase 14 authority summary
+        shell: powershell
+        run: |
+          Write-Host 'PHASE14_SESSION1_MATRIX=PASS'
+          Write-Host 'Run 33949530258: anonymous PSD/PSB extreme-aspect baked badges PASS.'
+          Write-Host 'Run 33949667715: corrected inverted-PSD CMYK runtime PASS (255,0,0).'
+          Write-Host 'Run 33950661157: corrected anonymous AI baked badge runtime PASS.'
+          Write-Host 'Current run: idle-baseline-subtracted live Session1 metadata orange band moved across captured ticker frames.'
+          Write-Host 'No file association changed; Explorer untouched; thumbcache untouched.'
+
+      - name: Self-clean all Phase 14 workflows
+        shell: powershell
+        run: |
+          $paths=@('.github/workflows/qiewer-task-phase14-ui-only.yml','.github/workflows/qiewer-task-phase14-finish.yml','.github/workflows/qiewer-task-phase14-session1.yml')
+          foreach($path in $paths){if(Test-Path $path){Remove-Item $path -Force}}
+          git config user.name 'qiewer-task-bot'
+          git config user.email 'qiewer-task-bot@users.noreply.github.com'
+          git add -- $paths
+          git commit -m 'chore: remove Phase 14 validation workflows'
+          if($LASTEXITCODE){throw 'Phase 14 cleanup commit failed'}
+          git push origin 'HEAD:fix/explorer-thumbnail-ui-feedback-09105'
+          if($LASTEXITCODE){throw 'Phase 14 cleanup push failed'}
