@@ -660,12 +660,18 @@ private:
     }
 
     void ReleaseCommittedSurfaceOnly() noexcept {
+    // The worker reuses one D3D11 device/context across scene generations.
+    // Synchronously retire context bindings and complete pending GPU work
+    // before dropping shared-surface and scene references, ensuring the
+    // driver and DXGI runtime reclaim allocations without memory growth.
+    session_.RetireGpuPipeline();
         sharedHandle_.Reset();
         sharedMutex_.Reset();
         sharedTexture_.Reset();
         sharedDescriptor_ = {};
         lease_ = {};
         hasEnvironment_ = false;
+        session_.RetireGpuPipeline();
     }
 
     void ReleaseScene() noexcept {

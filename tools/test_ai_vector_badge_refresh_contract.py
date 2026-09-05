@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8", errors="replace")
@@ -7,7 +8,7 @@ THUMB_H = (ROOT / "src" / "thumbnail_registration.h").read_text(encoding="utf-8"
 THUMB_CPP = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8", errors="replace")
 BADGE = (ROOT / "src" / "thumbnail_badge.h").read_text(encoding="utf-8", errors="replace")
 BADGE_POLICY = (ROOT / "src" / "thumbnail_badge_policy.h").read_text(encoding="utf-8", errors="replace")
-INSTALLER = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8", errors="replace")
+INSTALLER = read_effective_installer(ROOT)
 CMYK_SCRIPT = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8", errors="replace")
 AI_RUNTIME_H = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runtime.h").read_text(encoding="utf-8", errors="replace")
 AI_RUNTIME_CPP = (ROOT / "external" / "AiElementEdit" / "src" / "ai_pdfium_runtime.cpp").read_text(encoding="utf-8", errors="replace")

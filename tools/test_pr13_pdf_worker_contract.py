@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
+from contract_effective_sources import read_effective_installer, read_effective_release
+
 root = Path(__file__).resolve().parents[1]
 cmake = (root / "external/AiElementEdit/CMakeLists.txt").read_text(encoding="utf-8")
 protocol = (root / "src/ipc/pdf_worker_protocol.h").read_text(encoding="utf-8")
@@ -9,8 +11,8 @@ proxy = (root / "src/pdf_document_worker_proxy.cpp").read_text(encoding="utf-8")
 text_proxy = (root / "src/pdf_text_search_worker_proxy.cpp").read_text(encoding="utf-8")
 runtime = (root / "src/pdf_session_runtime.h").read_text(encoding="utf-8")
 vscode_build = (root / "tools/vscode_build.bat").read_text(encoding="utf-8")
-release_build = (root / "build_release.bat").read_text(encoding="utf-8")
-installer = (root / "installer/Qiewer.iss").read_text(encoding="utf-8")
+release_build = read_effective_release(root)
+installer = read_effective_installer(root)
 for token in ("pageIndex_", "zoom_", "fit_", "pageRequestGeneration_"):
     assert token in runtime, f"PdfSessionRuntime authority token missing: {token}"
 assert "PdfWorkerClient" not in runtime

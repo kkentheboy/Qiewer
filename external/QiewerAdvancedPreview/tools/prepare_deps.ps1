@@ -20,13 +20,23 @@ function Get-Dep([string]$Url, [string]$Dest) {
     if (Test-Path -LiteralPath $Dest) { return }
     $dir = Split-Path -Parent $Dest
     if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    Write-Host "[INFO] Downloading $Dest"
-    try {
-        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Dest
-    } catch {
+
+    $lastError = $null
+    for ($attempt = 1; $attempt -le 3; ++$attempt) {
         if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
-        throw "Failed to download $Url`n$($_.Exception.Message)"
+        Write-Host "[INFO] Downloading $Dest (attempt $attempt/3)"
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Dest
+            return
+        } catch {
+            $lastError = $_.Exception.Message
+            if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue }
+            if ($attempt -lt 3) {
+                Start-Sleep -Seconds (2 * $attempt)
+            }
+        }
     }
+    throw "Failed to download $Url after 3 attempts`n$lastError"
 }
 
 function Get-ArchiveProject([string]$Url, [string]$ArchiveName, [string]$Destination, [string]$ExpectedFile) {
@@ -42,15 +52,28 @@ function Get-ArchiveProject([string]$Url, [string]$ArchiveName, [string]$Destina
 
         $repo = $githubArchive.Groups['repo'].Value
         $tag = $githubArchive.Groups['tag'].Value
-        Write-Host "[WARN] GitHub archive download failed; cloning the same tag from github.com instead: $repo@$tag"
-        if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force }
+        Write-Host "[WARN] GitHub archive download failed after bounded retries; cloning the same tag from github.com instead: $repo@$tag"
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
-        & git clone --quiet --depth 1 --branch $tag --single-branch "https://github.com/$repo.git" $Destination
-        $cloneExit = $LASTEXITCODE
-        if ($cloneExit -ne 0) {
+
+        $cloneSucceeded = $false
+        for ($attempt = 1; $attempt -le 3; ++$attempt) {
             if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
-            throw "Fallback clone failed for $repo@$tag with exit code $cloneExit"
+            Write-Host "[INFO] Fallback clone $repo@$tag (attempt $attempt/3)"
+            & git clone --quiet --depth 1 --branch $tag --single-branch "https://github.com/$repo.git" $Destination
+            $cloneExit = $LASTEXITCODE
+            if ($cloneExit -eq 0) {
+                $cloneSucceeded = $true
+                break
+            }
+            if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }
+            if ($attempt -lt 3) {
+                Start-Sleep -Seconds (2 * $attempt)
+            }
         }
+        if (-not $cloneSucceeded) {
+            throw "Fallback clone failed for $repo@$tag after 3 attempts (last exit code $cloneExit)"
+        }
+
         $resolvedTag = (& git -C $Destination describe --tags --exact-match 2>$null).Trim()
         if ($LASTEXITCODE -ne 0 -or $resolvedTag -ne $tag) {
             if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Recurse -Force -ErrorAction SilentlyContinue }

@@ -1,4 +1,4 @@
-﻿#include <qiewer_preview/preview_renderer.h>
+#include <qiewer_preview/preview_renderer.h>
 #include <DirectXMath.h>
 #include <DirectXPackedVector.h>
 #include <d3dcompiler.h>
@@ -409,7 +409,50 @@ void D3D11PreviewRenderer::ApplyPbrPreviewState(const pbr::PreviewState& state) 
 
 bool D3D11PreviewRenderer::SetGeometry(const ModelData&m,std::wstring&error){ComPtr<ID3D11Buffer> vb,ib;if(!CreateGeometryBuffers(m,vb,ib,error))return false;ReleaseImageContent();vb_=std::move(vb);ib_=std::move(ib);submeshes_=m.submeshes;boundsMin_=m.boundsMin;boundsMax_=m.boundsMax;mode_=Mode::Model;FitModel();return true;}
 void D3D11PreviewRenderer::ClearEnvironment(){envSRV_.Reset();envTexture_.Reset();envWidth_=envHeight_=0;}
-void D3D11PreviewRenderer::ClearContent(){ClearEnvironment();ReleaseModelContent();ReleaseImageContent();mode_=Mode::Empty;wireframe_=false;environmentEnabled_=true;materialPreview_=false;}
+void D3D11PreviewRenderer::RetireGpuPipeline() noexcept {
+    if (!ctx_) return;
+    ctx_->ClearState();
+    if (device_) {
+        D3D11_QUERY_DESC qd{};
+        qd.Query = D3D11_QUERY_EVENT;
+        ComPtr<ID3D11Query> query;
+        if (!hostSurface_) {
+            static thread_local ID3D11Device* workerQueryDevice = nullptr;
+            static thread_local ComPtr<ID3D11Query> workerQuery;
+            if (workerQueryDevice != device_.Get()) {
+                workerQuery.Reset();
+                workerQueryDevice = device_.Get();
+            }
+            if (!workerQuery) {
+                device_->CreateQuery(&qd, &workerQuery);
+            }
+            query = workerQuery;
+        } else {
+            device_->CreateQuery(&qd, &query);
+        }
+        if (query) {
+            ctx_->End(query.Get());
+            ctx_->Flush();
+            while (ctx_->GetData(query.Get(), nullptr, 0u, 0u) == S_FALSE) {
+                YieldProcessor();
+            }
+            return;
+        }
+    }
+    ctx_->Flush();
+}
+
+void D3D11PreviewRenderer::ClearContent(){
+    RetireGpuPipeline();
+    ClearEnvironment();
+    ReleaseModelContent();
+    ReleaseImageContent();
+    RetireGpuPipeline();
+    mode_=Mode::Empty;
+    wireframe_=false;
+    environmentEnabled_=true;
+    materialPreview_=false;
+}
 
 ID3D11SamplerState* D3D11PreviewRenderer::MaterialSampler(const TextureSamplingData&s) const{const size_t f=(size_t)s.filter,u=(size_t)s.wrapU,v=(size_t)s.wrapV;const size_t ix=std::min<size_t>(17,f*9+u*3+v);return materialSamplers_[ix].Get();}
 

@@ -1,11 +1,12 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 CPP = (ROOT / "src/thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
 HDR = (ROOT / "src/thumbnail_registration.h").read_text(encoding="utf-8-sig")
 POLICY = (ROOT / "src/thumbnail_badge_policy.h").read_text(encoding="utf-8-sig")
 MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
-ISS = (ROOT / "installer/Qiewer.iss").read_text(encoding="utf-8-sig")
+ISS = read_effective_installer(ROOT)
 AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig")
 
 # PSD/PSB/AI now own a stable Qiewer-rendered format badge. Its presence must

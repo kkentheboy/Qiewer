@@ -1,7 +1,9 @@
 from pathlib import Path
 import re, sys
+from contract_effective_sources import read_effective_installer
+
 root=Path(__file__).resolve().parents[1]
-text=(root/'installer'/'Qiewer.iss').read_text(encoding='utf-8-sig')
+text=read_effective_installer(root)
 lines=[ln for ln in text.splitlines() if r'\shell\QiewerCompare\DropTarget"' in ln and 'Root: HKLM;' in ln]
 if not lines:
     print('FAIL: no QiewerCompare DropTarget registry entries')

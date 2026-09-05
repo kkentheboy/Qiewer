@@ -1,10 +1,11 @@
 from pathlib import Path
+from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
-REG = (ROOT / "src" / "thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
-SHELL = (ROOT / "thumbnail" / "QiewerThumbnail.cpp").read_text(encoding="utf-8-sig")
+REG = (ROOT / "src/thumbnail_registration.cpp").read_text(encoding="utf-8-sig")
+SHELL = (ROOT / "thumbnail/QiewerThumbnail.cpp").read_text(encoding="utf-8-sig")
 RASTER = (ROOT / "tools" / "cmyk_thumbnail_fix" / "QiewerCmykThumbnail.cpp").read_text(encoding="utf-8-sig")
-ISS = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8-sig")
+ISS = read_effective_installer(ROOT)
 RASTER_INSTALL = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8-sig")
 USER_CLEANUP = (ROOT / "installer" / "qiewer-shell-user-cleanup.ps1").read_text(encoding="utf-8-sig")
 
