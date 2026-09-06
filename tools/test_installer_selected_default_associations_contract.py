@@ -37,20 +37,42 @@ assert uninstall.index("RestoreUserChoiceAssociations") < uninstall.index(
     "RegDeleteKeyIncludingSubkeys(HKLM, 'Software\\Qiewer')"
 )
 
-# The PowerShell action must prove the UserChoice write, roll back a partial
-# apply, and preserve a newer third-party choice during upgrades/uninstall.
+# Apply is now a compatibility alias for one desired-state reconcile authority.
+# The authority must cover both selected and historically Qiewer-owned unchecked
+# extensions, preserve newer third-party choices, and roll back partial changes
+# to the exact pre-transaction choice/backup state.
 for token in (
-    "Set-FTA -ProgId $ProgId -Extension $Extension -NoRefresh",
-    "Association verification failed",
-    "Association restore verification failed",
+    "[ValidateSet('Apply', 'Reconcile', 'Restore')]",
+    "Get-DesiredChoiceMap",
+    "Get-ReconcileExtensionSet",
+    "Reconcile-ManagedAssociations",
+    "Capture-ReconcileState",
+    "Restore-ReconcileState",
+    "Set-ExactChoice",
+    "Reconcile-UnselectedChoice",
     "UserChoiceBackup",
-    "Restore-SessionChoice",
     "Repair-LegacyBackup",
     "Test-QiewerProgId",
-    "Upgrades must preserve that newer choice",
+    "Association verification failed",
+    "Association restore verification failed",
+    "Association removal verification failed",
+    "Restore-Choice",
 ):
     assert token in ASSOCIATIONS, token
 
+assert "foreach ($extension in $extensions)" in ASSOCIATIONS
+assert "$desired.ContainsKey($extension)" in ASSOCIATIONS
+assert "$current.Present -and (Test-QiewerProgId $current.ProgId)" in ASSOCIATIONS
+assert "for ($index = $changed.Count - 1; $index -ge 0; $index--)" in ASSOCIATIONS
+assert "Restore-ReconcileState $changed[$index]" in ASSOCIATIONS
+assert "Apply is retained as an installer compatibility alias" in ASSOCIATIONS
+
+# Never invent a replacement default app when Qiewer is unchecked. Only an
+# exact trusted backup may be restored; otherwise an existing Qiewer UserChoice
+# is removed and unrelated third-party choices stay untouched.
+for guessed in ("Photoshop", "Applications\\Photos", "MSEdge", "AppX"):
+    assert guessed not in ASSOCIATIONS
+
 assert "catch {\n    # Non-fatal if protected" not in ASSOCIATIONS
 
-print("PASS: selected installer formats become verified Windows UserChoice defaults")
+print("PASS: selected installer formats reconcile verified UserChoice defaults with exact rollback and third-party preservation")

@@ -83,11 +83,8 @@ void AdvancedPreviewHost::Shutdown() noexcept {
     if (surface_ && IsWindow(surface_)) DestroyWindow(surface_);
     surface_ = nullptr;
     surfaceReady_ = false;
-    parentOverlayRequestedRect_ = RECT{};
-    parentOverlayRequestedRadiusPx_ = 0;
-    parentOverlayRequested_ = false;
-    parentOverlayOcclusion_ = RECT{};
-    parentOverlayOcclusionRadiusPx_ = 0;
+    parentOverlayRequested_.clear();
+    parentOverlayApplied_.clear();
     parentOverlaySurfaceWidth_ = 0;
     parentOverlaySurfaceHeight_ = 0;
     parentOverlayOcclusionActive_ = false;
@@ -388,18 +385,18 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
 }
 
 void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
-    if (!parentOverlayOcclusionActive_) return;
-    if (surface_ && IsWindow(surface_)) SetWindowRgn(surface_, nullptr, TRUE);
+    if (parentOverlayOcclusionActive_ && surface_ && IsWindow(surface_)) {
+        SetWindowRgn(surface_, nullptr, TRUE);
+    }
     parentOverlayOcclusionActive_ = false;
-    parentOverlayOcclusion_ = RECT{};
-    parentOverlayOcclusionRadiusPx_ = 0;
+    parentOverlayApplied_.clear();
     parentOverlaySurfaceWidth_ = 0;
     parentOverlaySurfaceHeight_ = 0;
 }
 
 void AdvancedPreviewHost::ApplyParentOverlayOcclusion() {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
-    if (!parentOverlayRequested_) {
+    if (parentOverlayRequested_.empty()) {
         ResetAppliedParentOverlayOcclusion();
         return;
     }
@@ -420,67 +417,88 @@ void AdvancedPreviewHost::ApplyParentOverlayOcclusion() {
         ResetAppliedParentOverlayOcclusion();
         return;
     }
-    RECT cut{
-        parentOverlayRequestedRect_.left - surfaceOrigin.x,
-        parentOverlayRequestedRect_.top - surfaceOrigin.y,
-        parentOverlayRequestedRect_.right - surfaceOrigin.x,
-        parentOverlayRequestedRect_.bottom - surfaceOrigin.y};
-    RECT clipped{};
-    if (!IntersectRect(&clipped, &client, &cut) ||
-        clipped.right <= clipped.left || clipped.bottom <= clipped.top) {
-        // Keep the owner-coordinate request. A later resize/move can make it
-        // intersect again, at which point Resize() will rebuild the region.
+
+    std::vector<ParentOverlayOcclusion> effective;
+    effective.reserve(parentOverlayRequested_.size());
+    for (const ParentOverlayOcclusion& requested : parentOverlayRequested_) {
+        RECT cut{
+            requested.rect.left - surfaceOrigin.x,
+            requested.rect.top - surfaceOrigin.y,
+            requested.rect.right - surfaceOrigin.x,
+            requested.rect.bottom - surfaceOrigin.y};
+        RECT clipped{};
+        if (!IntersectRect(&clipped, &client, &cut) ||
+            clipped.right <= clipped.left || clipped.bottom <= clipped.top) continue;
+        effective.push_back(ParentOverlayOcclusion{cut, std::max(0, requested.cornerRadiusPx)});
+    }
+    if (effective.empty()) {
         ResetAppliedParentOverlayOcclusion();
         return;
     }
 
     const LONG surfaceWidth = client.right - client.left;
     const LONG surfaceHeight = client.bottom - client.top;
-    const int cornerRadiusPx = std::max(0, parentOverlayRequestedRadiusPx_);
-    if (parentOverlayOcclusionActive_ && EqualRect(&parentOverlayOcclusion_, &clipped) &&
-        parentOverlayOcclusionRadiusPx_ == cornerRadiusPx &&
-        parentOverlaySurfaceWidth_ == surfaceWidth && parentOverlaySurfaceHeight_ == surfaceHeight) return;
+    bool sameApplied = parentOverlayOcclusionActive_ &&
+        parentOverlaySurfaceWidth_ == surfaceWidth && parentOverlaySurfaceHeight_ == surfaceHeight &&
+        parentOverlayApplied_.size() == effective.size();
+    if (sameApplied) {
+        for (std::size_t i = 0; i < effective.size(); ++i) {
+            if (!EqualRect(&parentOverlayApplied_[i].rect, &effective[i].rect) ||
+                parentOverlayApplied_[i].cornerRadiusPx != effective[i].cornerRadiusPx) {
+                sameApplied = false;
+                break;
+            }
+        }
+    }
+    if (sameApplied) return;
 
     HRGN visible = CreateRectRgn(client.left, client.top, client.right, client.bottom);
-    // Build the hole from the original (unclipped) toolbar rectangle. During
-    // hide/show animation the rounded panel can move partially outside the child;
-    // clipping the rectangle first would move its corner arcs and expose wedges.
-    HRGN hole = cornerRadiusPx > 0
-        ? CreateRoundRectRgn(cut.left, cut.top, cut.right, cut.bottom,
-                             cornerRadiusPx * 2, cornerRadiusPx * 2)
-        : CreateRectRgn(cut.left, cut.top, cut.right, cut.bottom);
-    if (!visible || !hole) {
-        if (visible) DeleteObject(visible);
-        if (hole) DeleteObject(hole);
-        return;
+    if (!visible) return;
+    for (const ParentOverlayOcclusion& overlay : effective) {
+        const int radius = overlay.cornerRadiusPx;
+        HRGN hole = radius > 0
+            ? CreateRoundRectRgn(overlay.rect.left, overlay.rect.top, overlay.rect.right, overlay.rect.bottom,
+                                 radius * 2, radius * 2)
+            : CreateRectRgn(overlay.rect.left, overlay.rect.top, overlay.rect.right, overlay.rect.bottom);
+        if (!hole) {
+            DeleteObject(visible);
+            return;
+        }
+        const int combined = CombineRgn(visible, visible, hole, RGN_DIFF);
+        DeleteObject(hole);
+        if (combined == ERROR) {
+            DeleteObject(visible);
+            return;
+        }
     }
-    CombineRgn(visible, visible, hole, RGN_DIFF);
-    DeleteObject(hole);
-    // On success Windows owns `visible`; on failure we still own it.
     if (SetWindowRgn(surface_, visible, TRUE) == 0) {
         DeleteObject(visible);
         return;
     }
-    parentOverlayOcclusion_ = clipped;
-    parentOverlayOcclusionRadiusPx_ = cornerRadiusPx;
+    parentOverlayApplied_ = std::move(effective);
     parentOverlaySurfaceWidth_ = surfaceWidth;
     parentOverlaySurfaceHeight_ = surfaceHeight;
     parentOverlayOcclusionActive_ = true;
 }
 
+void AdvancedPreviewHost::SetParentOverlayOcclusions(
+    const std::vector<ParentOverlayOcclusion>& parentOverlays) {
+    parentOverlayRequested_.clear();
+    parentOverlayRequested_.reserve(parentOverlays.size());
+    for (const ParentOverlayOcclusion& overlay : parentOverlays) {
+        if (overlay.rect.right <= overlay.rect.left || overlay.rect.bottom <= overlay.rect.top) continue;
+        parentOverlayRequested_.push_back(
+            ParentOverlayOcclusion{overlay.rect, std::max(0, overlay.cornerRadiusPx)});
+    }
+    ApplyParentOverlayOcclusion();
+}
+
 void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx) {
     if (!parentRect || parentRect->right <= parentRect->left || parentRect->bottom <= parentRect->top) {
-        parentOverlayRequestedRect_ = RECT{};
-        parentOverlayRequestedRadiusPx_ = 0;
-        parentOverlayRequested_ = false;
-        ResetAppliedParentOverlayOcclusion();
+        SetParentOverlayOcclusions({});
         return;
     }
-
-    parentOverlayRequestedRect_ = *parentRect;
-    parentOverlayRequestedRadiusPx_ = std::max(0, cornerRadiusPx);
-    parentOverlayRequested_ = true;
-    ApplyParentOverlayOcclusion();
+    SetParentOverlayOcclusions({ParentOverlayOcclusion{*parentRect, std::max(0, cornerRadiusPx)}});
 }
 
 void AdvancedPreviewHost::RefreshSurfaceVisibility() {
