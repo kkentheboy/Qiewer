@@ -416,14 +416,20 @@ int wmain() {
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t windowSamples[3]{0u, 0u, 0u};
     DWORD firstHandleLow = std::numeric_limits<DWORD>::max();
+    DWORD firstHandleHigh = 0u;
     DWORD laterHandleMin[2]{
         std::numeric_limits<DWORD>::max(), std::numeric_limits<DWORD>::max()};
+    DWORD laterHandleMax[2]{0u, 0u};
+    std::uint64_t firstPrivateLow = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t firstPrivateHigh = 0u;
+    std::uint64_t firstVideoLow = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t firstVideoHigh = 0u;
     std::uint64_t laterPrivateMin[2]{
         std::numeric_limits<std::uint64_t>::max(), std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t laterPrivateMax[2]{0u, 0u};
     std::uint64_t laterVideoMin[2]{
         std::numeric_limits<std::uint64_t>::max(), std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t laterVideoMax[2]{0u, 0u};
 
     while (std::chrono::steady_clock::now() - started < kRequiredSoakDuration) {
         if (!Check(RunCycle(client, consumer, model, workerPid, generation++, error),
@@ -444,13 +450,19 @@ int wmain() {
         ++windowSamples[window];
         if (window == 0u) {
             firstHandleLow = std::min(firstHandleLow, sample.handles);
+            firstHandleHigh = std::max(firstHandleHigh, sample.handles);
+            firstPrivateLow = std::min(firstPrivateLow, sample.privateCommitBytes);
             firstPrivateHigh = std::max(firstPrivateHigh, sample.privateCommitBytes);
+            firstVideoLow = std::min(firstVideoLow, sample.dedicatedVideoBytes);
             firstVideoHigh = std::max(firstVideoHigh, sample.dedicatedVideoBytes);
         } else {
             const std::size_t index = window - 1u;
             laterHandleMin[index] = std::min(laterHandleMin[index], sample.handles);
+            laterHandleMax[index] = std::max(laterHandleMax[index], sample.handles);
             laterPrivateMin[index] = std::min(laterPrivateMin[index], sample.privateCommitBytes);
+            laterPrivateMax[index] = std::max(laterPrivateMax[index], sample.privateCommitBytes);
             laterVideoMin[index] = std::min(laterVideoMin[index], sample.dedicatedVideoBytes);
+            laterVideoMax[index] = std::max(laterVideoMax[index], sample.dedicatedVideoBytes);
         }
     }
 
@@ -465,6 +477,21 @@ int wmain() {
         return 1;
     }
 
+    std::cerr << "3D worker resource windows:\n"
+              << "  window-1 samples=" << windowSamples[0]
+              << " handles[min,max]=[" << firstHandleLow << ',' << firstHandleHigh << ']'
+              << " private[min,max]=[" << firstPrivateLow << ',' << firstPrivateHigh << ']'
+              << " vram[min,max]=[" << firstVideoLow << ',' << firstVideoHigh << "]\n";
+    for (std::size_t index = 0u; index < 2u; ++index) {
+        std::cerr << "  window-" << (index + 2u)
+                  << " samples=" << windowSamples[index + 1u]
+                  << " handles[min,max]=[" << laterHandleMin[index] << ',' << laterHandleMax[index] << ']'
+                  << " private[min,max]=[" << laterPrivateMin[index] << ',' << laterPrivateMax[index] << ']'
+                  << " vram[min,max]=[" << laterVideoMin[index] << ',' << laterVideoMax[index] << "]\n";
+    }
+
+    bool resourceContractOk = true;
+
     // Handle counts may transiently move while D3D/runtime cleanup retires, but
     // every later five-minute window must return to the exact lowest warmed
     // handle count observed in the first window. There is no +N tolerance: if a
@@ -472,10 +499,10 @@ int wmain() {
     for (std::size_t index = 0u; index < 2u; ++index) {
         if (!Check(laterHandleMin[index] <= firstHandleLow,
                    "3D worker handles show sustained growth")) {
-            std::cerr << "  first-low=" << firstHandleLow
+            std::cerr << "  window=" << (index + 2u)
+                      << " first-low=" << firstHandleLow
                       << " later-min=" << laterHandleMin[index] << '\n';
-            CloseHandle(workerProcess);
-            return 1;
+            resourceContractOk = false;
         }
     }
 
@@ -487,17 +514,17 @@ int wmain() {
     for (std::size_t index = 0u; index < 2u; ++index) {
         if (!Check(laterPrivateMin[index] <= firstPrivateHigh,
                    "3D worker private commit shows sustained growth")) {
-            std::cerr << "  first-high=" << firstPrivateHigh
+            std::cerr << "  window=" << (index + 2u)
+                      << " first-high=" << firstPrivateHigh
                       << " later-min=" << laterPrivateMin[index] << '\n';
-            CloseHandle(workerProcess);
-            return 1;
+            resourceContractOk = false;
         }
         if (!Check(laterVideoMin[index] <= firstVideoHigh,
                    "3D worker dedicated VRAM shows sustained growth")) {
-            std::cerr << "  first-high=" << firstVideoHigh
+            std::cerr << "  window=" << (index + 2u)
+                      << " first-high=" << firstVideoHigh
                       << " later-min=" << laterVideoMin[index] << '\n';
-            CloseHandle(workerProcess);
-            return 1;
+            resourceContractOk = false;
         }
     }
 
@@ -508,6 +535,8 @@ int wmain() {
         return 1;
     }
     CloseHandle(workerProcess);
+
+    if (!resourceContractOk) return 1;
 
     std::cout << "Qiewer model worker 15-minute resource soak: PASS\n"
               << "  handles-low=" << firstHandleLow

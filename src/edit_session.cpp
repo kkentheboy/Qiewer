@@ -28,8 +28,17 @@ bool AutoPlanEqual(const AutoOptimizePlan& a, const AutoOptimizePlan& b) noexcep
         if (!NearlyEqual(a.densityBoost, b.densityBoost) ||
             !NearlyEqual(a.densityStart, b.densityStart) ||
             !NearlyEqual(a.densityZero, b.densityZero)) return false;
-        if (a.polyWbActive != b.polyWbActive || a.polyCoef != b.polyCoef) return false;
+        if (a.sceneActive != b.sceneActive ||
+            !NearlyEqual(a.sceneCoverage, b.sceneCoverage) ||
+            !NearlyEqual(a.sceneStrength, b.sceneStrength)) return false;
+        if (a.polyWbActive != b.polyWbActive || a.polyCoef != b.polyCoef ||
+            a.linearGainsActive != b.linearGainsActive || a.linearGains != b.linearGains) return false;
         if (!NearlyEqual(a.wbMix, b.wbMix)) return false;
+        if (a.chromaNrActive != b.chromaNrActive ||
+            !NearlyEqual(a.chromaNrStrength, b.chromaNrStrength) ||
+            !NearlyEqual(a.chromaNoiseP90, b.chromaNoiseP90) ||
+            !NearlyEqual(a.guideLumaNoiseP90, b.guideLumaNoiseP90) ||
+            !NearlyEqual(a.guideDarkFraction, b.guideDarkFraction)) return false;
     }
     return a.shadowAb == b.shadowAb && a.midtoneAb == b.midtoneAb &&
         a.highlightAb == b.highlightAb && NearlyEqual(a.blackPoint, b.blackPoint) &&
