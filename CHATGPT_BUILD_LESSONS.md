@@ -104,3 +104,18 @@
 - Source Validation `PASS`
 - Full CTest `98/98 PASS`
 - 该结果来自 PR00 最终候选源码，不是未转换原始源码。
+
+## 已踩坑 07：Windows 内存 Soak 测试将单个物理页提交（4 KiB）误判为持续内存泄漏
+
+**实际发生：PR24 / Main Gate Run 34027769294**
+
+- 3D Worker 在 15 分钟长时循环下，句柄与专用显存 0 增长，但 Windows 虚拟内存私有提交（`PrivateUsage`）因堆分配器（LFH）/ 驱动内部线程池在首个 5 分钟后提交了 1 个物理页（4096 字节 = 4 KiB），触发了 0 字节容差断言 `laterPrivateMin <= firstPrivateHigh`。
+- 随后 10 分钟内存完全平稳未再增长任何字节，但测试仍判定为“持续增长”。
+
+**以后必须这样做：**
+
+1. Windows `PrivateUsage` 属于虚拟内存提交指标，最小粒度为系统页面大小（4096 字节 / 4 KiB）；长时运行下堆/驱动激活 LFH 桶或工作线程会引起单页级别的系统提交，此类提交不会被自动释放回系统。
+2. 判定“持续增长（sustained growth）”必须考量：
+   - 允许单个 OS 物理页（`sysInfo.dwPageSize`）级别的分配器定型容差。
+   - 检验后续稳定窗口之间是否发生单调递增（例如 window 3 > window 2）；若跨窗口未增长则说明系统已完全进入稳态，并非内存泄漏。
+3. Worker 侧在场景重置/释放阶段主动调用 `RetireGpuPipeline()` 刷新延迟驱动资源，并调用 `HeapCompact(GetProcessHeap(), 0)` 回收空闲堆段。

@@ -639,6 +639,7 @@ std::wstring RequestedRasterBadgeLabel(const std::wstring& extensionLabel,
     if (kind == RasterKind::Svg) return L"SVG";
     if (kind == RasterKind::Png) return L"PNG";
     if (kind == RasterKind::Bmp) return L"BMP";
+    if (kind == RasterKind::Tiff) return L"TIF";
     if (kind == RasterKind::Heic) return L"HEIC";
     if (kind == RasterKind::Avif) return L"AVIF";
     if (kind == RasterKind::Jxr) return L"JXR";

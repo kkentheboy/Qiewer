@@ -19,8 +19,8 @@ assert _m and f'#define QiewerVersion "{_m.group(1)}"' in version
 
 assert 'VERSION "1.19.0"' in cmake
 assert 'thumbnail_versions::kRasterProvider' in provider
-assert 'kRasterProvider[] = L"1.23.0"' in provider_versions
-assert '#define CmykThumbnailCacheRevision "23"' in installer
+assert 'kRasterProvider[] = L"1.24.0"' in provider_versions
+assert '#define CmykThumbnailCacheRevision "24"' in installer
 assert '754A66FE-D13E-445B-BA7E-579086FF282B' in provider
 assert '941ABA94-C031-4E50-8A82-438105714A7A' in integrated
 
