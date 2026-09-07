@@ -746,6 +746,12 @@ bool RestoreManagedTypeOverlay(const std::wstring& extension, const wchar_t* pre
     return ok;
 }
 
+bool IsQiewerDefaultProgId(const std::wstring& progId) {
+    if (progId.empty()) return false;
+    return _wcsnicmp(progId.c_str(), L"Qiewer.", 7) == 0 ||
+           _wcsicmp(progId.c_str(), L"Qiewer") == 0;
+}
+
 bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
     bool* changed = nullptr) {
     const std::wstring directPath = std::wstring(L"Software\\Classes\\") + extension;
@@ -753,12 +759,13 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
         std::wstring(L"Software\\Classes\\SystemFileAssociations\\") + extension;
     bool directChanged = false;
     bool systemChanged = false;
-    // PSD/PSB/AI render their own stable format badge. While Qiewer's
-    // thumbnail handler owns the format, that baked badge owns the program
-    // overlay slot independently of the Windows default application. The
-    // suppression helper remains ownership-aware and never overwrites a later
-    // non-empty third-party TypeOverlay value.
-    if (thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)) {
+
+    const std::wstring actualDefault = ActualDefaultProgIdForExtension(extension);
+
+    // Rule 1: Under NO circumstances use Qiewer's own application logo as a Shell
+    // corner overlay. When Qiewer is the default application, suppress TypeOverlay
+    // so the bottom-right corner remains clean.
+    if (IsQiewerDefaultProgId(actualDefault)) {
         const bool direct = SuppressShellTypeOverlay(
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = SuppressShellTypeOverlay(
@@ -767,28 +774,36 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
         return direct && system;
     }
 
-    bool ok = true;
-    if (thumbnail_badge_policy::UsesDefaultAwareProgramOverlayReplacement(extension)) {
-        // Qiewer's baked format badge may replace the Shell program overlay only
-        // while Windows has no actual default application for the extension.
-        // OpenWithProgids is intentionally ignored by ActualDefaultProgIdForExtension.
-        if (ActualDefaultProgIdForExtension(extension).empty()) {
+    // Rule 2: If a third-party application is the default application (e.g. Photoshop
+    // for PSD/AI/EXR, Acrobat for PDF, etc.), restore and preserve the native
+    // third-party TypeOverlay corner badge.
+    if (!actualDefault.empty()) {
+        if (extension == L".hdr" || extension == L".pic") {
             const bool direct = SuppressShellTypeOverlay(
                 extension, L"ActualDefaultDirect", directPath, &directChanged);
             const bool system = SuppressShellTypeOverlay(
                 extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-            ok = direct && system;
-        } else {
-            const bool direct = RestoreManagedTypeOverlay(
-                extension, L"ActualDefaultDirect", directPath, &directChanged);
-            const bool system = RestoreManagedTypeOverlay(
-                extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-            ok = direct && system;
+            if (changed && (directChanged || systemChanged)) *changed = true;
+            return direct && system;
         }
+        const bool direct = RestoreManagedTypeOverlay(
+            extension, L"ActualDefaultDirect", directPath, &directChanged);
+        const bool system = RestoreManagedTypeOverlay(
+            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+        if (changed && (directChanged || systemChanged)) *changed = true;
+        return direct && system;
+    }
+
+    // Rule 3: When no default application exists.
+    bool ok = true;
+    if (thumbnail_badge_policy::UsesDefaultAwareProgramOverlayReplacement(extension) ||
+        extension == L".hdr" || extension == L".pic") {
+        const bool direct = SuppressShellTypeOverlay(
+            extension, L"ActualDefaultDirect", directPath, &directChanged);
+        const bool system = SuppressShellTypeOverlay(
+            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+        ok = direct && system;
     } else {
-        // Older badge builds suppressed every Qiewer-managed format. Formats
-        // without an explicit Qiewer badge must go back to Windows' normal
-        // program-overlay behavior.
         const bool direct = RestoreManagedTypeOverlay(
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = RestoreManagedTypeOverlay(
@@ -1430,19 +1445,12 @@ bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell) {
     bool ok = true;
     bool changed = false;
     for (const wchar_t* extension : kAllSupportedThumbnailExtensions) {
-        const bool stableBadgeOwnsOverlay =
-            thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension);
         std::wstring observed;
         if (QueryTakeoverState(extension, ExpectedHandlerForExtension(extension), observed) !=
             ThumbnailTakeoverState::Owned) {
-            // If Qiewer no longer owns a professional thumbnail handler, undo
-            // only Qiewer's captured empty TypeOverlay state. Never hide the
-            // Windows/default-app overlay when no Qiewer badge is being drawn.
-            if (stableBadgeOwnsOverlay) {
-                bool extensionChanged = false;
-                ok = RestoreActualDefaultOverlayState(extension, &extensionChanged) && ok;
-                changed = changed || extensionChanged;
-            }
+            bool extensionChanged = false;
+            ok = RestoreActualDefaultOverlayState(extension, &extensionChanged) && ok;
+            changed = changed || extensionChanged;
             continue;
         }
         bool extensionChanged = false;

@@ -9,23 +9,19 @@ MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
 ISS = read_effective_installer(ROOT)
 AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig")
 
-# PSD/PSB/AI now own a stable Qiewer-rendered format badge. Its presence must
-# not be derived from Windows default-program/UserChoice TypeOverlay state.
+# PSD/PSB/AI and EXR preserve Windows native program overlays (e.g. Photoshop)
+# and never own the overlay slot. Qiewer suppresses TypeOverlay when Qiewer is
+# the default application to ensure Qiewer's own logo is NEVER used as a corner badge.
 assert 'BakedBadgeOwnsProgramOverlay' in POLICY
 assert 'IsStableProfessionalFormatBadge' in POLICY
-for extension, label in (('.psd', 'Ps'), ('.psb', 'Ps'), ('.ai', 'Ai')):
-    assert extension in POLICY.lower()
-    assert f'L"{label}"' in POLICY
+assert 'IsQiewerDefaultProgId' in CPP
 assert '#include "thumbnail_badge_policy.h"' in CPP
-assert 'thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)' in CPP
 assert 'MustPreserveWindowsProgramOverlay' not in CPP
 
-# When the stable baked badge owns the overlay slot, the registration layer may
-# suppress only its own direct/system TypeOverlay values. This is independent
-# of whichever application is the current default; later non-empty third-party
-# writes are still protected by the existing ownership-aware restore path.
-baked_branch = CPP.index('thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)')
-suppress_direct = CPP.index('SuppressShellTypeOverlay(', baked_branch)
+# When Qiewer is default, it suppresses TypeOverlay. When third-party is default,
+# it restores and preserves the third-party program overlay.
+qiewer_default_branch = CPP.index('if (IsQiewerDefaultProgId(actualDefault)) {')
+suppress_direct = CPP.index('SuppressShellTypeOverlay(', qiewer_default_branch)
 suppress_system = CPP.index('SuppressShellTypeOverlay(', suppress_direct + 1)
 assert suppress_direct < suppress_system
 assert 'L"ActualDefaultDirect"' in CPP[suppress_direct:suppress_system]
@@ -40,7 +36,8 @@ assert 'if (!ok) return false;' in CPP
 # Other formats retain their established default-app-aware overlay behavior;
 # this TASK must not broaden the professional-format migration into unrelated
 # thumbnail rules.
-assert 'ActualDefaultProgIdForExtension(extension).empty()' in CPP
+assert 'ActualDefaultProgIdForExtension(extension)' in CPP
+assert 'actualDefault.empty()' in CPP
 assert 'L"TypeOverlay", L""' in CPP
 assert "'TypeOverlay', '');" not in ISS
 assert 'ValueName: "TypeOverlay"; ValueData: ""' not in ISS

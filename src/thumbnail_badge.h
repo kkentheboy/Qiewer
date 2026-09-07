@@ -80,11 +80,11 @@ inline COLORREF ColorForLabel(const std::wstring& label) noexcept {
 
 inline int CalculateBadgeFontHeight(int bitmapWidth, int bitmapHeight) noexcept {
     if (bitmapWidth <= 0 || bitmapHeight <= 0) return 0;
-    const int availableSize = std::min(bitmapWidth, bitmapHeight);
+    const int referenceSize = std::max(bitmapWidth, bitmapHeight);
     const std::int64_t scaledFont =
-        (static_cast<std::int64_t>(availableSize) * 20ll + 128ll) / 256ll;
+        (static_cast<std::int64_t>(referenceSize) * 23ll + 128ll) / 256ll;
     return static_cast<int>(std::clamp<std::int64_t>(
-        scaledFont, 8ll, std::max<std::int64_t>(8ll, availableSize)));
+        scaledFont, 9ll, std::max<std::int64_t>(9ll, referenceSize)));
 }
 
 inline BadgeLayout CalculateBadgeLayout(
@@ -98,8 +98,8 @@ inline BadgeLayout CalculateBadgeLayout(
 
     const int availableSize = std::min(bitmapWidth, bitmapHeight);
     const int margin = std::clamp(availableSize / 24, 1, std::max(1, availableSize / 4));
-    const int padX = std::max(2, availableSize / 56);
-    const int padY = std::max(1, availableSize / 96);
+    const int padX = std::max(3, fontHeight / 4);
+    const int padY = std::max(2, fontHeight / 6);
 
     const int maxWidth = std::max(1, bitmapWidth - margin * 2);
     const int maxHeight = std::max(1, bitmapHeight - margin * 2);

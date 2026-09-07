@@ -738,7 +738,7 @@ var
   DocumentFormatsLabel: TNewStaticText;
   CommonTaskChecks: array[0..9] of TNewCheckBox;
   ModelTaskCheck: TNewCheckBox;
-  ProfessionalTaskChecks: array[0..2] of TNewCheckBox;
+  ProfessionalTaskChecks: array[0..3] of TNewCheckBox;
   HdrTaskCheck: TNewCheckBox;
   DocumentTaskCheck: TNewCheckBox;
 
@@ -882,7 +882,7 @@ begin
   HdrFormatsLabel.SetBounds(LeftInner,
     HdrLabelTop, InnerWidth, ScaleY(18));
 
-  HdrTaskCheck := CreateFormatCheckBox('EXR / HDR / PIC', LeftInner,
+  HdrTaskCheck := CreateFormatCheckBox('HDR / PIC', LeftInner,
     HdrLabelTop + ScaleY(24), InnerWidth, True);
 
   ProfessionalFormatsLabel := TNewStaticText.Create(WizardForm);
@@ -895,10 +895,12 @@ begin
     CheckTop, InnerWidth, False);
   ProfessionalTaskChecks[1] := CreateFormatCheckBox('AI', RightInner,
     CheckTop + CheckRowGap, InnerWidth, False);
-  ProfessionalTaskChecks[2] := CreateFormatCheckBox(
-    'RAW（3FR、ARW、CR2、CR3、DNG、NEF…）', RightInner,
+  ProfessionalTaskChecks[2] := CreateFormatCheckBox('EXR', RightInner,
     CheckTop + CheckRowGap * 2, InnerWidth, False);
-  DocumentLabelTop := CheckTop + CheckRowGap * 3 + ScaleY(10);
+  ProfessionalTaskChecks[3] := CreateFormatCheckBox(
+    'RAW（3FR、ARW、CR2、CR3、DNG、NEF…）', RightInner,
+    CheckTop + CheckRowGap * 3, InnerWidth, False);
+  DocumentLabelTop := CheckTop + CheckRowGap * 4 + ScaleY(10);
   DocumentSeparator := TBevel.Create(WizardForm);
   DocumentSeparator.Parent := WizardForm.SelectTasksPage;
   DocumentSeparator.Shape := bsTopLine;
@@ -1171,7 +1173,8 @@ begin
     RegisterCapability('.psb', PsdProgIdName);
   end;
   if ProfessionalTaskChecks[1].Checked then RegisterCapability('.ai', AiProgIdName);
-  if ProfessionalTaskChecks[2].Checked then begin
+  if ProfessionalTaskChecks[2].Checked then RegisterCapability('.exr', ExrProgIdName);
+  if ProfessionalTaskChecks[3].Checked then begin
     RegisterCapability('.3fr', ImageProgIdName);
     RegisterCapability('.ari', ImageProgIdName);
     RegisterCapability('.arw', ImageProgIdName);
@@ -1211,7 +1214,6 @@ begin
     RegisterCapability('.gltf', GltfProgIdName);
   end;
   if HdrTaskCheck.Checked then begin
-    RegisterCapability('.exr', ExrProgIdName);
     RegisterCapability('.hdr', HdrProgIdName);
     RegisterCapability('.pic', PicProgIdName);
   end;
@@ -1477,7 +1479,8 @@ begin
 
   if ProfessionalTaskChecks[0].Checked then PsdExtensions := '.psd,.psb';
   if ProfessionalTaskChecks[1].Checked then AiExtensions := '.ai';
-  if ProfessionalTaskChecks[2].Checked then begin
+  if ProfessionalTaskChecks[2].Checked then ExrExtensions := '.exr';
+  if ProfessionalTaskChecks[3].Checked then begin
     if ImageExtensions <> '' then
       ImageExtensions := ImageExtensions + ',';
     ImageExtensions := ImageExtensions +
@@ -1492,7 +1495,6 @@ begin
     GltfExtensions := '.gltf';
   end;
   if HdrTaskCheck.Checked then begin
-    ExrExtensions := '.exr';
     HdrExtensions := '.hdr';
     PicExtensions := '.pic';
   end;
