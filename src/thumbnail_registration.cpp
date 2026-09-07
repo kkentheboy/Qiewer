@@ -181,7 +181,7 @@ std::vector<BYTE> BuildProviderSelfTestAiXmp() {
     const std::vector<BYTE> jpeg = BuildProviderSelfTestJpeg();
     if (jpeg.empty()) return {};
     const std::string base64 = Base64Encode(jpeg);
-    std::string payload = "%PDF-1.4\n";
+    std::string payload = "%PDF-1.4\n%%Creator: Adobe Illustrator\n";
     payload += "<x:xmpmeta><rdf:RDF><rdf:Description><xmp:Thumbnails><rdf:Alt>";
     payload += "<rdf:li><xmpGImg:width>256</xmpGImg:width><xmpGImg:height>256</xmpGImg:height>";
     payload += "<xmpGImg:format>JPEG</xmpGImg:format><xmpGImg:image>";
