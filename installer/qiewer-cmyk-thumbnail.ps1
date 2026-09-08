@@ -2,8 +2,8 @@ param(
     [ValidateSet('Install', 'Uninstall')]
     [string]$Mode = 'Install',
     [string]$DllPath = '',
-    [string]$ProviderVersion = '1.24.0',
-    [int]$CacheRevision = 24
+    [string]$ProviderVersion = '1.25.0',
+    [int]$CacheRevision = 25
 )
 
 $ErrorActionPreference = 'Stop'

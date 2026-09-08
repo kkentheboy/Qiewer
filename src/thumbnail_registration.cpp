@@ -1706,6 +1706,50 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
         dispatch->Release();
     }
 
+    PWSTR desktopPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktopPath)) && desktopPath) {
+        std::wstring desktopFolder(desktopPath);
+        CoTaskMemFree(desktopPath);
+        if (!desktopFolder.empty()) {
+            int desktopIconSize = 0;
+            VARIANT vEmpty{};
+            VariantInit(&vEmpty);
+            long desktopHwnd = 0;
+            IDispatch* desktopDispatch = nullptr;
+            if (SUCCEEDED(windows->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &desktopHwnd,
+                    SWFO_NEEDDISPATCH, &desktopDispatch)) && desktopDispatch) {
+                IWebBrowser2* desktopBrowser = nullptr;
+                if (SUCCEEDED(desktopDispatch->QueryInterface(IID_PPV_ARGS(&desktopBrowser))) && desktopBrowser) {
+                    desktopIconSize = ExplorerIconSize(desktopBrowser);
+                    desktopBrowser->Release();
+                }
+                desktopDispatch->Release();
+            }
+            if (desktopIconSize <= 0) {
+                DWORD regIconSize = 0;
+                DWORD sizeBytes = sizeof(regIconSize);
+                if (RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\Shell\\Bags\\1\\Desktop",
+                        L"IconSize", RRF_RT_REG_DWORD, nullptr, &regIconSize, &sizeBytes) == ERROR_SUCCESS &&
+                    regIconSize > 0 && regIconSize <= 4096) {
+                    desktopIconSize = static_cast<int>(regIconSize);
+                }
+            }
+            if (desktopIconSize <= 0) {
+                desktopIconSize = 48;
+            }
+            const auto duplicate = std::find_if(folders.begin(), folders.end(),
+                [&](const ExplorerFolderView& existing) {
+                    return _wcsicmp(existing.folder.c_str(), desktopFolder.c_str()) == 0;
+                });
+            if (duplicate == folders.end()) {
+                folders.push_back({std::move(desktopFolder), desktopIconSize});
+            } else if (desktopIconSize > 0 && duplicate->iconSize <= 0) {
+                duplicate->iconSize = desktopIconSize;
+            }
+        }
+    }
+
     bool refreshedAny = false;
     for (const auto& folderView : folders) {
         std::error_code error;

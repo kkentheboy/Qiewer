@@ -17,8 +17,8 @@ assert current in provider and current in thumb and current in integrated
 assert legacy_110 in integrated
 assert previous in thumb and previous in integrated
 assert 'thumbnail_versions::kRasterProvider' in provider
-assert 'kRasterProvider[] = L"1.24.0"' in provider_versions
-assert '#define CmykThumbnailCacheRevision "24"' in installer
+assert 'kRasterProvider[] = L"1.25.0"' in provider_versions
+assert '#define CmykThumbnailCacheRevision "25"' in installer
 
 # Photoshop Adobe APP14 transform 2 / YCCK must normalize the four output
 # components before the normal CMYK ICC/fallback path. Do not regress this to

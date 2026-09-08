@@ -52,7 +52,6 @@ inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtensio
     if (extension == L".webp") return L"WEBP";
     if (extension == L".svg") return L"SVG";
     if (extension == L".ico") return L"ICO";
-    if (extension == L".png") return L"PNG";
     if (extension == L".bmp" || extension == L".dib" || extension == L".rle") return L"BMP";
     if (extension == L".tif" || extension == L".tiff") return L"TIF";
     if (extension == L".heic" || extension == L".heif") return L"HEIC";
@@ -76,7 +75,6 @@ inline std::wstring BakedBadgeLabelForFormatLabel(std::wstring_view formatLabel)
     if (normalized == L"webp") return L"WEBP";
     if (normalized == L"svg") return L"SVG";
     if (normalized == L"ico") return L"ICO";
-    if (normalized == L"png") return L"PNG";
     if (normalized == L"bmp" || normalized == L"dib" || normalized == L"rle") return L"BMP";
     if (normalized == L"tif" || normalized == L"tiff") return L"TIF";
     if (normalized == L"heic" || normalized == L"heif") return L"HEIC";
@@ -122,7 +120,8 @@ inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrEx
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 61> kBadgeExtensions = {
+    static constexpr std::array<std::wstring_view, 64> kBadgeExtensions = {
+        L".psd", L".psb", L".ai",
         L".pdf",
         L".gif", L".apng", L".svg", L".webp", L".ico",
         L".hdr", L".exr", L".pic",

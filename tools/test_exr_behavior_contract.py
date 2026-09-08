@@ -21,13 +21,13 @@ assert 'AddRequestedRasterBadge' in RASTER, "shared raster badge application is 
 for label in ('GIF', 'EXR', 'HDR'):
     assert f'L"{label}"' in RASTER, f"{label} format badge must remain"
 
-# 2. Version synchronization: provider 1.24.0 and cache revision 24.
-assert 'kRasterProvider[] = L"1.24.0";' in VERSIONS, "kRasterProvider version is stale"
+# 2. Version synchronization: provider 1.25.0 and cache revision 25.
+assert 'kRasterProvider[] = L"1.25.0";' in VERSIONS, "kRasterProvider version is stale"
 assert 'VERSION "1.19.0"' in CMAKELIST, "CMake target VERSION for QiewerCmykThumbnail not updated"
-assert '#define CmykThumbnailProviderVersion "1.24.0"' in ISS, "Inno Setup CmykThumbnailProviderVersion not updated"
-assert '#define CmykThumbnailCacheRevision "24"' in ISS, "Inno Setup CmykThumbnailCacheRevision not updated"
-assert "[string]$ProviderVersion = '1.24.0'" in PS1, "PowerShell script ProviderVersion not updated"
-assert '[int]$CacheRevision = 24' in PS1, "PowerShell script CacheRevision not updated"
+assert '#define CmykThumbnailProviderVersion "1.25.0"' in ISS, "Inno Setup CmykThumbnailProviderVersion not updated"
+assert '#define CmykThumbnailCacheRevision "25"' in ISS, "Inno Setup CmykThumbnailCacheRevision not updated"
+assert "[string]$ProviderVersion = '1.25.0'" in PS1, "PowerShell script ProviderVersion not updated"
+assert '[int]$CacheRevision = 25' in PS1, "PowerShell script CacheRevision not updated"
 
 # 3. Main viewer: EXR must not auto-enter HDR 360 mode
 dispatch = MAIN[MAIN.index('void DispatchDeferredAdvancedPreviewBrowse'):MAIN.index('struct PdfGalleryItemLayout')]
@@ -35,4 +35,4 @@ assert 'HasExtension(path, {L".hdr", L".pic"})' in dispatch, "autoHdr360 must on
 assert 'HasExtension(path, {L".exr"' not in dispatch, "EXR must not be in autoHdr360"
 assert 'advancedPreviewHost_.RequestBrowse2D(path, generation);' in dispatch, "EXR must route to 2D browse mode"
 
-print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.24.0, 2D open mode)")
+print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.25.0, 2D open mode)")

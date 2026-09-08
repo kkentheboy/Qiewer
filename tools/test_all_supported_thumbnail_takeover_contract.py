@@ -35,10 +35,10 @@ assert 'UsesShellThumbnailProvider' in CPP
 assert 'allSupportedOwnedCount' in HDR and 'allSupportedBindingCount' in HDR
 assert '--thumbnail-takeover-all --no-shell-refresh' in ISS
 assert 'TypeOverlay' not in CPP[CPP.index('bool ForceTakeoverPath'):CPP.index('bool RestoreTakeoverPath')]
-assert 'kRasterProvider[] = L"1.24.0"' in VERS
+assert 'kRasterProvider[] = L"1.25.0"' in VERS
 assert 'VERSION "1.19.0"' in CMAKE
-assert '#define CmykThumbnailProviderVersion "1.24.0"' in ISS
-assert '#define CmykThumbnailCacheRevision "24"' in ISS
-assert "[string]$ProviderVersion = '1.24.0'" in PS1
-assert '[int]$CacheRevision = 24' in PS1
+assert '#define CmykThumbnailProviderVersion "1.25.0"' in ISS
+assert '#define CmykThumbnailCacheRevision "25"' in ISS
+assert "[string]$ProviderVersion = '1.25.0'" in PS1
+assert '[int]$CacheRevision = 25' in PS1
 print('PASS: exact 64-format Qiewer browse set owns thumbnail routes; retired formats restore only; overlay stays independent')

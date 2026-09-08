@@ -623,7 +623,6 @@ std::wstring RequestedRasterBadgeLabel(const std::wstring& extensionLabel,
     if (_wcsicmp(extensionLabel.c_str(), L"EXR") == 0) return L"EXR";
     if (_wcsicmp(extensionLabel.c_str(), L"SVG") == 0) return L"SVG";
     if (_wcsicmp(extensionLabel.c_str(), L"GIF") == 0) return L"GIF";
-    if (_wcsicmp(extensionLabel.c_str(), L"PNG") == 0) return L"PNG";
     if (_wcsicmp(extensionLabel.c_str(), L"BMP") == 0 || _wcsicmp(extensionLabel.c_str(), L"DIB") == 0 ||
         _wcsicmp(extensionLabel.c_str(), L"RLE") == 0) return L"BMP";
     if (_wcsicmp(extensionLabel.c_str(), L"TIF") == 0 || _wcsicmp(extensionLabel.c_str(), L"TIFF") == 0) return L"TIF";
@@ -637,7 +636,6 @@ std::wstring RequestedRasterBadgeLabel(const std::wstring& extensionLabel,
     if (kind == RasterKind::Exr) return L"EXR";
     if (kind == RasterKind::RadianceHdr) return L"HDR";
     if (kind == RasterKind::Svg) return L"SVG";
-    if (kind == RasterKind::Png) return L"PNG";
     if (kind == RasterKind::Bmp) return L"BMP";
     if (kind == RasterKind::Tiff) return L"TIF";
     if (kind == RasterKind::Heic) return L"HEIC";

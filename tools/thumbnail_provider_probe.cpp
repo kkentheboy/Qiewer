@@ -1,6 +1,7 @@
-﻿#include "thumbnail_registration.h"
+#include "thumbnail_registration.h"
 
 #include "thumbnail_badge.h"
+#include "thumbnail_badge_policy.h"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -1218,8 +1219,10 @@ bool RunRasterStreamThumbnailProbe(const std::filesystem::path& fixture,
         }
         if (dc) DeleteDC(dc);
     }
+    const bool expectsBadge = fasticc::thumbnail_badge_policy::HasBakedBadgeForExtension(fixture.extension().wstring());
+    const bool badgeOk = expectsBadge ? opaqueBadge : !opaqueBadge;
     const bool thumbnail = SUCCEEDED(createHr) && SUCCEEDED(initHr) && SUCCEEDED(thumbHr) &&
-        bitmap && opaqueBadge;
+        bitmap && badgeOk;
     const bool saved = output.empty() || (thumbnail && WriteProviderBitmap(output, bitmap));
     std::wcout << L"Raster IInitializeWithStream thumbnail: " <<
         (thumbnail ? L"passed" : L"failed") << L" (create=0x" << std::hex <<

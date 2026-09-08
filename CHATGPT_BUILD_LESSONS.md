@@ -119,3 +119,16 @@
    - 允许单个 OS 物理页（`sysInfo.dwPageSize`）级别的分配器定型容差。
    - 检验后续稳定窗口之间是否发生单调递增（例如 window 3 > window 2）；若跨窗口未增长则说明系统已完全进入稳态，并非内存泄漏。
 3. Worker 侧在场景重置/释放阶段主动调用 `RetireGpuPipeline()` 刷新延迟驱动资源，并调用 `HeapCompact(GetProcessHeap(), 0)` 回收空闲堆段。
+
+## 已踩坑 08：PNG 内置小标污染任务栏/PWA应用图标；移除小标未纳入刷新导致缓存残留
+
+**实际发生：缩略图反馈 09105**
+
+- Qiewer 接管系统 `.png` 缩略图后加盖了蓝色 "PNG" 格式小标。在 Windows 中，PWA（如 ChatGPT 网页版快捷方式）或 Electron 应用将其窗口与任务栏图标存储为本地 PNG 图像，Windows Shell 请求其缩略图生成任务栏与 Alt+Tab 预览时，导致应用原生 Logo 像素被直接盖上了 "PNG" 蓝色小标。
+- 历史版本曾开启 PSD/PSB/AI 画面小标并在用户 Explorer 本地缓存数据库（`thumbcache_*.db`）中生成了带标位图。源码移除小标时，若将这些格式从 `ParticipatesInBadgeRefresh` 中排除，且刷新机制未显式覆盖用户桌面目录（`FOLDERID_Desktop`），则本地未修改的老文件将一直直接读取历史带标缓存。
+
+**以后必须这样做：**
+
+1. PNG 与 JPG 作为通用图像、系统快捷方式及 PWA 软件图标的核心载体，严禁加盖任何内置格式小标，必须保持 100% 纯净直出。
+2. 任何格式取消内置小标时，必须继续保留在 `ParticipatesInBadgeRefresh` 中，并同步递增 Provider 版本与缓存修订号。
+3. `RefreshOpenExplorerThumbnails` 必须显式探测并纳入用户桌面目录（`FOLDERID_Desktop`），以实际桌面图标规格强制执行 `WTS_FORCEEXTRACTION` 刷新。

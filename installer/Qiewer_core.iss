@@ -27,8 +27,8 @@
 #define CompareDropClsidInno "{{442C9D47-882F-4106-8CC1-8B0CA58D22F8}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
-#define CmykThumbnailProviderVersion "1.24.0"
-#define CmykThumbnailCacheRevision "24"
+#define CmykThumbnailProviderVersion "1.25.0"
+#define CmykThumbnailCacheRevision "25"
 #define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + ".dll"
 
 [Setup]

@@ -32,10 +32,11 @@
      - 画面小标：**有（青蓝 EXR 标）**。
      - 默认启动：**否**（归为 PSD 一类，交由 Photoshop 等专业软件处理）。
      - 右下角角标：**放行 Photoshop 原生角标**（若关联 PS 则显示 Ps 角标，绝无 Qiewer Logo）。
-3. **普通位图与特种位图 (.png / .bmp / .tif / .tiff / .heic / .avif / .jxr)**：
+3. **普通位图与特种位图 (.bmp / .tif / .tiff / .heic / .avif / .jxr)**：
    - 画面小标：**新增蓝色格式小标**。
    - 默认启动：**是**。
    - 右下角角标：**无角标**（清空自身角标，绝无 Qiewer Logo；卸载时还原）。
+   - **PNG 专属契约（绝对无小标）**：`.png` 作为通用位图、UI 资产、透明贴图及 Windows 系统快捷方式 / PWA / Web App 软件图标的最主要格式，**坚决取消画面小标，保持 100% 纯净直出**。若给 PNG 加内置格式小标，会导致 Windows 任务栏（如 ChatGPT PWA 应用图标）、开始菜单、Alt+Tab 任务切换器中的软件原生 Logo 像素被严重污染印上 "PNG" 蓝标。
 4. **文档 (PDF)**：
    - 画面小标：**有（红色 PDF 标）**。
    - 默认启动：**否**。
@@ -65,7 +66,7 @@
 | 12 | 相机 RAW | `.arw` / `.srf` / `.sr2` (索尼) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
 | 13 | 相机 RAW | `.dng` (数码负片) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
 | 14 | 相机 RAW | 其余 21 种 RAW | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 15 | **静态位图** | `.png` | **有 (蓝色 PNG 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
+| 15 | **静态位图** | `.png` | **无** (纯净画面，免任务栏/PWA应用图标污染) | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
 | 16 | 静态位图 | `.bmp` / `.dib` / `.rle` | **有 (蓝色 BMP 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
 | 17 | 静态位图 | `.tif` / `.tiff` | **有 (蓝色 TIF 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
 | 18 | 静态位图 | `.heic` / `.heif` | **有 (蓝色 HEIC 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
@@ -92,3 +93,15 @@ Windows 内置的 Shell Thumbnail 提供者（基于 GDI / WIC 基础实现）�
    - 结合目标 sRGB 色彩空间，使用 WIC / LittleCMS 色彩引擎进行感知意图（Perceptual）色彩转换。
 3. **工业安全回退 (Safe Fallback)**：
    - 若图像未嵌入 ICC，优先探测系统安装的标准印刷 ICC 文件，无则使用内建的标准 SWOP 工业曲线转换，确保预览效果与 Photoshop 保持一致。
+
+---
+
+## 5. 缩略图缓存失效与视图刷新契约
+
+1. **历史小标缓存失效权威 (`ParticipatesInBadgeRefresh`)**：
+   - 当某一格式由“有小标”变更为“取消小标”（如历史上的 PSD、PSB、AI，以及最新的 PNG）时，**必须依然保留在 `ParticipatesInBadgeRefresh` 集合中**。
+   - 否则，更新或安装程序在执行视图刷新时会跳过这些无标格式，导致 Windows Explorer 本地持久化数据库 (`thumbcache_*.db`) 中残留的老版本小标位图永远无法被淘汰重绘。
+2. **桌面视图强制覆盖**：
+   - `RefreshOpenExplorerThumbnails` 在遍历打开的资源管理器窗口之外，**必须显式探测并纳入用户桌面目录 (`FOLDERID_Desktop`)**，并以真实桌面图标规格强制执行 `WTS_FORCEEXTRACTION` 刷新。
+3. **版本化与缓存修订递增**：
+   - Provider 输出内容（如小标移除、色彩管理演进）变动时，必须同步提升 `CmykThumbnailProviderVersion` 与 `CmykThumbnailCacheRevision`，迫使 Shell 重新向新版本 Provider 请求解码。
