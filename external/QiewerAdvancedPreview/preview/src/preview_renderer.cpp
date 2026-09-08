@@ -393,6 +393,7 @@ void D3D11PreviewRenderer::ReleaseModelContent(){
         ctx_->IASetIndexBuffer(nullptr,DXGI_FORMAT_R32_UINT,0u);
     }
     vb_.Reset();ib_.Reset();materials_.clear();submeshes_.clear();boundsMin_={};boundsMax_={};
+    materials_.shrink_to_fit();submeshes_.shrink_to_fit();
 }
 void D3D11PreviewRenderer::ReleaseImageContent(){imageSRV_.Reset();imageTexture_.Reset();imageWidth_=imageHeight_=0;image360_=false;imageSuggested360_=false;imageHdr_=true;}
 

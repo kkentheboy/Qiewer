@@ -59,6 +59,7 @@ struct LayerRecord {
     std::string blendMode = "norm";
     float opacity = 1.0f;
     std::uint8_t clipping = 0;
+    std::uint32_t protectionFlags = 0;
     bool pixelMask = false;
     bool vectorMask = false;
     bool layerEffects = false;

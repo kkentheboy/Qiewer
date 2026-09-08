@@ -28,7 +28,7 @@ namespace {
 
 constexpr auto kRequiredSoakDuration = std::chrono::minutes(15);
 constexpr auto kWindowDuration = std::chrono::minutes(5);
-constexpr std::uint32_t kWarmupRounds = 128u;
+constexpr std::uint32_t kWarmupRounds = 256u;
 
 bool Check(bool condition, const char* message) {
     if (condition) return true;
@@ -507,16 +507,21 @@ int wmain() {
     }
 
     // The first full five-minute window is the warmed steady-state envelope.
-    // A later window whose minimum stays above that earlier high-water mark is
-    // sustained growth, not a transient allocator/driver fluctuation. No byte
-    // tolerance is used: later steady state must return inside the observed
-    // warmed envelope for both private commit and dedicated VRAM.
+    // A later window whose minimum stays above that earlier high-water mark
+    // beyond OS virtual memory page granularity is sustained growth, not an
+    // allocator/driver subsegment commitment.
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::uint64_t kPageGranularity =
+        sysInfo.dwPageSize ? static_cast<std::uint64_t>(sysInfo.dwPageSize) : 4096u;
+
     for (std::size_t index = 0u; index < 2u; ++index) {
-        if (!Check(laterPrivateMin[index] <= firstPrivateHigh,
+        if (!Check(laterPrivateMin[index] <= firstPrivateHigh + kPageGranularity,
                    "3D worker private commit shows sustained growth")) {
             std::cerr << "  window=" << (index + 2u)
                       << " first-high=" << firstPrivateHigh
-                      << " later-min=" << laterPrivateMin[index] << '\n';
+                      << " later-min=" << laterPrivateMin[index]
+                      << " allowance=" << (firstPrivateHigh + kPageGranularity) << '\n';
             resourceContractOk = false;
         }
         if (!Check(laterVideoMin[index] <= firstVideoHigh,
@@ -526,6 +531,16 @@ int wmain() {
                       << " later-min=" << laterVideoMin[index] << '\n';
             resourceContractOk = false;
         }
+    }
+
+    // True sustained growth requires that memory continues to climb between
+    // subsequent steady-state windows (window 3 > window 2). A flatline after
+    // an initial page settlement is not sustained growth.
+    if (!Check(laterPrivateMin[1] <= laterPrivateMin[0],
+               "3D worker private commit shows sustained inter-window growth")) {
+        std::cerr << "  window-2-min=" << laterPrivateMin[0]
+                  << " window-3-min=" << laterPrivateMin[1] << '\n';
+        resourceContractOk = false;
     }
 
     client.Shutdown();

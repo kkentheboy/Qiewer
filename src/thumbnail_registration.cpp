@@ -1651,20 +1651,23 @@ bool IsQiewerManagedThumbnailExtension(const std::wstring& extension) {
         }) != kAllSupportedThumbnailExtensions.end();
 }
 
-bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
+bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly, bool forceExtraction = true) {
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninitialize = SUCCEEDED(apartment);
     if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
 
     IThumbnailCache* cache = nullptr;
     IShellWindows* windows = nullptr;
-    HRESULT result = CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&cache));
+    HRESULT result = S_OK;
+    if (forceExtraction) {
+        result = CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&cache));
+    }
     if (SUCCEEDED(result)) {
         result = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
             IID_PPV_ARGS(&windows));
     }
-    if (FAILED(result) || !cache || !windows) {
+    if (FAILED(result) || (forceExtraction && !cache) || !windows) {
         if (windows) windows->Release();
         if (cache) cache->Release();
         if (uninitialize) CoUninitialize();
@@ -1772,7 +1775,7 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
             // only invalidate the visible item and let Explorer request the size
             // appropriate for its own view/DPI.
             bool extracted = false;
-            if (folderView.iconSize > 0) {
+            if (forceExtraction && folderView.iconSize > 0 && cache) {
                 IShellItem* shellItem = nullptr;
                 if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
                         IID_PPV_ARGS(&shellItem))) && shellItem) {
@@ -1790,12 +1793,12 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
             }
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                 path.c_str(), nullptr);
-            refreshedAny = extracted || refreshedAny || folderView.iconSize == 0;
+            refreshedAny = extracted || refreshedAny || folderView.iconSize == 0 || !forceExtraction;
         }
     }
 
     windows->Release();
-    cache->Release();
+    if (cache) cache->Release();
     if (uninitialize) CoUninitialize();
     return refreshedAny || folders.empty();
 }
@@ -1813,9 +1816,9 @@ bool RefreshOpenExplorerBadgeThumbnails() {
 bool RefreshExplorerAssociationOverlays() {
     // Default-app/TypeOverlay changes belong to Shell association/icon state, not
     // thumbnail pixels. Notify associations, then invalidate managed files only
-    // in Explorer folders that are currently open.
+    // in Explorer folders that are currently open without forcing thumbnail extraction.
     RefreshThumbnailCache();
-    return RefreshOpenExplorerThumbnails(false);
+    return RefreshOpenExplorerThumbnails(false, false);
 }
 
 std::wstring ThumbnailProviderStatusText(const ThumbnailProviderStatus& status) {

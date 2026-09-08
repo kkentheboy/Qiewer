@@ -4,19 +4,37 @@
 using namespace fasticc;
 int main(){
     bool ok=true; EditSession s; s.Begin(4000,3000);
-    auto h=s.History(); ok &= h.size()==1 && h[0].label==L"原始状态" && s.CurrentHistoryIndex()==0 && !s.CanUndo();
+    ok &= s.CurrentHistoryNodeId() == 1u && s.StateVersion() >= 1u;
+    auto h=s.History(); ok &= h.size()==1 && h[0].label==L"原始状态" && h[0].historyNodeId == 1u && s.CurrentHistoryIndex()==0 && !s.CanUndo();
+    const auto v0 = s.StateVersion();
     s.State().color.exposureEv=0.5f; ok &= s.Checkpoint(L"曝光 +0.50");
+    ok &= s.CurrentHistoryNodeId() == 2u && s.StateVersion() > v0;
     s.State().crop.enabled=true; s.State().crop.left=.1f; s.State().crop.right=.9f; ok &= s.Checkpoint(L"裁剪");
+    ok &= s.CurrentHistoryNodeId() == 3u;
     s.State().annotation.revision=1; ok &= s.Checkpoint(L"打码");
-    h=s.History(); ok &= h.size()==4 && s.CurrentHistoryIndex()==3 && h[1].label==L"曝光 +0.50" && h[3].label==L"打码";
-    ok &= s.JumpToHistory(1); ok &= s.CurrentHistoryIndex()==1 && s.State().color.exposureEv==0.5f && !s.State().crop.enabled && s.CanRedo();
-    ok &= s.Redo(); ok &= s.CurrentHistoryIndex()==2 && s.State().crop.enabled;
-    ok &= s.Undo(); ok &= s.CurrentHistoryIndex()==1;
+    ok &= s.CurrentHistoryNodeId() == 4u;
+    h=s.History(); ok &= h.size()==4 && s.CurrentHistoryIndex()==3 && h[1].label==L"曝光 +0.50" && h[1].historyNodeId == 2u && h[3].label==L"打码" && h[3].historyNodeId == 4u;
+    const auto vBeforeJump = s.StateVersion();
+    ok &= s.JumpToHistory(1); ok &= s.CurrentHistoryIndex()==1 && s.CurrentHistoryNodeId() == 2u && s.StateVersion() > vBeforeJump && s.State().color.exposureEv==0.5f && !s.State().crop.enabled && s.CanRedo();
+    ok &= s.Redo(); ok &= s.CurrentHistoryIndex()==2 && s.CurrentHistoryNodeId() == 3u && s.State().crop.enabled;
+    ok &= s.Undo(); ok &= s.CurrentHistoryIndex()==1 && s.CurrentHistoryNodeId() == 2u;
     // New edit from old node must discard redo branch.
     s.State().color.contrast=20.0f; ok &= s.Checkpoint(L"对比度 +20");
-    h=s.History(); ok &= h.size()==3 && s.CurrentHistoryIndex()==2 && !s.CanRedo() && h.back().label==L"对比度 +20";
+    h=s.History(); ok &= h.size()==3 && s.CurrentHistoryIndex()==2 && !s.CanRedo() && h.back().label==L"对比度 +20" && h.back().historyNodeId == 5u;
     // Repeated identical checkpoint should not create garbage.
     ok &= !s.Checkpoint(L"重复"); ok &= s.History().size()==3;
+
+    // Mask content identity verification:
+    MaskState m1;
+    m1.MutableAlpha(32, 32);
+    ok &= m1.ContentId() != 0u;
+    MaskState m2 = m1;
+    ok &= MaskStateEqual(m1, m2);
+    m2.MutableAlpha(32, 32);
+    ok &= m2.ContentId() != m1.ContentId();
+    ok &= !MaskStateEqual(m1, m2);
+    m2.Reset();
+    ok &= m2.ContentId() == 0u;
 
     // Restore SDK plan fields that affect rendered pixels must all participate in
     // EditSessionState equality. Otherwise a real plan change can be dropped as

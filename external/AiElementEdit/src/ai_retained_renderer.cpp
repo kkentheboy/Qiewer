@@ -154,11 +154,13 @@ bool AiElementDocument::SetFillColors(std::uint32_t pageIndex,
 
 bool AiElementDocument::TransformElements(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
     double a, double b, double c, double d, double e, double f) {
-    EnsureRetainedScene();
-    if (retainedScene_) retainedScene_->MarkObjectsDirty(pageIndex, ids);
     const bool changed = TransformElementsPdfiumLegacy(pageIndex, ids, a, b, c, d, e, f);
     if (!changed) return false;
-    if (retainedScene_ && pageIndex < snapshot_.pages.size()) retainedScene_->SyncPage(snapshot_.pages[pageIndex]);
+    EnsureRetainedScene();
+    if (retainedScene_) {
+        retainedScene_->MarkObjectsDirty(pageIndex, ids);
+        if (pageIndex < snapshot_.pages.size()) retainedScene_->SyncPage(snapshot_.pages[pageIndex]);
+    }
     return true;
 }
 

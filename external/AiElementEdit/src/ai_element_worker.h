@@ -22,6 +22,17 @@ constexpr UINT kMessageAiOpenReady = WM_APP + 201;
 constexpr UINT kMessageAiPreviewReady = WM_APP + 202;
 constexpr UINT kMessageAiExportReady = WM_APP + 203;
 constexpr UINT kMessageAiIndexReady = WM_APP + 204;
+constexpr UINT kMessageAiTransformReady = WM_APP + 205;
+
+struct AiTransformResult {
+    std::uint64_t sessionGeneration = 0;
+    std::uint64_t transactionGeneration = 0;
+    std::uint32_t pageIndex = 0;
+    bool success = false;
+    std::wstring error;
+    std::vector<std::uint64_t> roots;
+    double a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0;
+};
 
 struct AiOpenResult {
     std::uint64_t sessionGeneration = 0;
@@ -75,8 +86,12 @@ public:
     void SetAdjustment(std::uint32_t pageIndex, std::uint64_t id, const AiElementAdjustment& adjustment);
     void SetFillColor(std::uint32_t pageIndex, std::uint64_t id, const AiColorRgba8& color);
     void SetFillColors(std::uint32_t pageIndex, std::vector<std::pair<std::uint64_t, AiColorRgba8>> colors);
-    void TransformElements(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        double a, double b, double c, double d, double e, double f);
+    void TransformElements(std::uint64_t transactionGeneration, std::uint32_t pageIndex,
+        std::vector<std::uint64_t> ids, double a, double b, double c, double d, double e, double f);
+    void TransformElements(std::uint32_t pageIndex,
+        std::vector<std::uint64_t> ids, double a, double b, double c, double d, double e, double f) {
+        TransformElements(0u, pageIndex, std::move(ids), a, b, c, d, e, f);
+    }
     void CancelPreview();
     std::uint64_t RequestPreview(std::uint32_t pageIndex, const AiRectF& workspaceBounds,
         std::uint32_t pagePixelWidth,
@@ -102,6 +117,7 @@ private:
     void PostPreview(std::unique_ptr<AiPreviewResult> result);
     void PostExport(std::unique_ptr<AiExportResult> result);
     void PostIndex(std::unique_ptr<AiIndexResult> result);
+    void PostTransform(std::unique_ptr<AiTransformResult> result);
     void StartElementIndex(const std::wstring& path);
     std::wstring ElementFileStem(std::uint32_t pageIndex, std::uint64_t id) const;
     static std::wstring SanitizeFileStem(std::wstring value);

@@ -3162,7 +3162,11 @@ Document Document::load(const std::filesystem::path& path) {
                 }
                 if (b.key == "luni") rec.unicode_name_utf8 = decodeLuni(b.data);
                 if (b.key == "TySh") rec.text_block_index = rec.blocks.size();
+                if (b.key == "lspf" && b.data.size() >= 4) rec.protection_flags = be32(b.data, 0);
                 rec.blocks.push_back(std::move(b));
+            }
+            if (rec.flags & 0x01u) {
+                rec.protection_flags |= 0x01u;
             }
             rec.extra_tail = slice(bytes, p, extraEnd);
             p = extraEnd;
@@ -3269,6 +3273,7 @@ Document Document::load(const std::filesystem::path& path) {
         st.info.blend_mode = layer.blend_mode;
         st.info.opacity = layer.opacity;
         st.info.clipping = layer.clipping;
+        st.info.protection_flags = layer.protection_flags;
         for (int16_t id : layer.channel_ids) {
             if (id == -2 || id == -3) st.info.has_pixel_mask = true;
             if (id != -1 && id != 0 && id != 1 && id != 2) st.info.has_extra_channels = true;
@@ -3342,6 +3347,7 @@ Document Document::load(const std::filesystem::path& path) {
         st.info.clipping = layer.clipping;
         st.info.stack_index = i;
         st.info.visible = (layer.flags & 0x02u) == 0;
+        st.info.protection_flags = layer.protection_flags;
 
         bool groupDivider = false;
         for (const auto& block : layer.blocks) {
@@ -3495,6 +3501,7 @@ LayerRecordInfo Document::layerRecordInfo(std::size_t index) const {
     out.visible = (layer.flags & 0x02u) == 0;
     out.text_index = layer.public_text_index;
     out.image_index = layer.public_image_index;
+    out.protection_flags = layer.protection_flags;
 
     for (const auto& block : layer.blocks) {
         if ((block.key == "lsct" || block.key == "lsdk") && block.data.size() >= 4) {

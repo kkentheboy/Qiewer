@@ -442,6 +442,7 @@ if(WIN32)
             /DELAYLOAD:winhttp.dll
             /DELAYLOAD:bcrypt.dll
             /DELAYLOAD:crypt32.dll
+            /DELAYLOAD:D3DCOMPILER_47.dll
             $<$<BOOL:${QIEWER_OPENCV_ENABLED}>:/DELAYLOAD:opencv_world4130.dll>
             $<$<CONFIG:Release>:/LTCG>
             $<$<CONFIG:Release>:/OPT:REF>
@@ -1112,6 +1113,7 @@ add_test(NAME QiewerSequenceRuntimeStateTests COMMAND QiewerSequenceRuntimeState
 add_executable(QiewerEditWorkspaceRuntimeTests
     tools/tests/test_edit_workspace_runtime.cpp
     src/edit_workspace_runtime.cpp
+    src/file_identity.cpp
         src/qiewer_document.h
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
@@ -1372,6 +1374,7 @@ add_test(NAME QiewerSequenceSessionRuntimeTests COMMAND QiewerSequenceSessionRun
 add_executable(QiewerEditWorkspaceSessionStateTests
     tools/tests/test_edit_workspace_session_state.cpp
     src/edit_workspace_runtime.cpp
+    src/file_identity.cpp
         src/qiewer_document.h
         src/qiewer_layer.h
         src/qiewer_layer_tree.h

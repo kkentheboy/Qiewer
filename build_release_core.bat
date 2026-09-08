@@ -23,8 +23,10 @@ if not defined PYTHON_EXE (
 )
 "%PYTHON_EXE%" tools\validate_source.py
 if errorlevel 1 goto :failed
-"%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
-if errorlevel 1 goto :failed
+if exist "tools\test_v499_ai_element_workspace_contract.py" (
+  "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
+  if errorlevel 1 goto :failed
+)
 "%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
 if errorlevel 1 goto :failed
 

@@ -75,4 +75,40 @@ for guessed in ("Photoshop", "Applications\\Photos", "MSEdge", "AppX"):
 
 assert "catch {\n    # Non-fatal if protected" not in ASSOCIATIONS
 
+# Post-install auto-launch contract: installer must not auto-launch Qiewer upon completion
+assert "DisableFinishedPage=yes" in ISS
+assert "ssDone" not in post_install
+assert "--post-install-default-apps" not in post_install
+main_text = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
+settings_text = (ROOT / "src/settings.cpp").read_text(encoding="utf-8")
+assert "--post-install-default-apps" in main_text
+assert "SetPostInstallDefaultApps" in main_text
+assert "postInstallDefaultApps_" in main_text
+assert "ms-settings:defaultapps?registeredAppMachine=Qiewer" in settings_text
+
+# Ready-page format summary and post-install feedback contract
+assert "function UpdateReadyMemo" in ISS
+assert "关联默认打开格式：" in ISS
+assert "SetInstallProgressStatus" in ISS
+assert "正在配置默认打开程序..." in ISS
+assert "正在注册缩略图服务组件..." in ISS
+assert "正在配置缩略图接管策略..." in ISS
+assert "正在刷新系统视图与角标缓存..." in ISS
+
+# Classes root association and rollback contract
+assert "Get-CurrentClassChoice" in ASSOCIATIONS
+assert "Set-ClassChoice" in ASSOCIATIONS
+assert "ClassPresent" in ASSOCIATIONS
+assert "ClassProgId" in ASSOCIATIONS
+
+# Existing matching associations short-circuit pre-check contract
+assert "$currentChoice = Get-CurrentChoice $Extension" in ASSOCIATIONS
+assert "$currentClass = Get-CurrentClassChoice $Extension" in ASSOCIATIONS
+assert "$currentChoice.ProgId.Equals($ProgId" in ASSOCIATIONS
+assert "$currentClass.ProgId.Equals($ProgId" in ASSOCIATIONS
+
+# UserChoiceLatest cleanup contract for Windows 11 24H2/25H2
+assert "DeleteCurrentUserTree" in ASSOCIATIONS
+assert "UserChoiceLatest" in ASSOCIATIONS
+
 print("PASS: selected installer formats reconcile verified UserChoice defaults with exact rollback and third-party preservation")

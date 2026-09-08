@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "auto_optimize.h"
 #include "edit_recipe.h"
@@ -56,10 +56,13 @@ struct MaskState {
     std::shared_ptr<std::vector<std::uint8_t>> alpha;
     std::uint64_t revision = 0u;
 
+    std::uint64_t contentId = 0u;
+
     bool IsIdentity() const noexcept;
     const std::vector<std::uint8_t>* Alpha() const noexcept;
     std::vector<std::uint8_t>& MutableAlpha(std::uint32_t newWidth, std::uint32_t newHeight);
     void Reset() noexcept;
+    std::uint64_t ContentId() const noexcept { return contentId; }
 };
 
 struct CropTransformState {
@@ -112,16 +115,33 @@ public:
     struct HistoryItem {
         std::wstring label;
         std::uint64_t revision = 0u;
+        std::uint64_t historyNodeId = 0u;
     };
 
     void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight);
-    void Reset() noexcept;
+    void Reset() noexcept {
+        active_ = false;
+        sourceWidth_ = sourceHeight_ = 0u;
+        state_ = {};
+        savedState_ = {};
+        undo_.clear();
+        redo_.clear();
+        revision_ = savedRevision_ = 0u;
+        lastHistoryLabel_.clear();
+        currentHistoryNodeId_ = 0u;
+        nextHistoryNodeId_ = 1u;
+        stateVersion_ = 0u;
+    }
 
     bool Active() const noexcept { return active_; }
     std::uint32_t SourceWidth() const noexcept { return sourceWidth_; }
     std::uint32_t SourceHeight() const noexcept { return sourceHeight_; }
 
-    EditSessionState& State() noexcept { return state_; }
+    EditSessionState& MutableState() noexcept {
+        ++stateVersion_;
+        return state_;
+    }
+    EditSessionState& State() noexcept { return MutableState(); }
     const EditSessionState& State() const noexcept { return state_; }
 
     bool Checkpoint(const std::wstring& label = {});
@@ -140,12 +160,16 @@ public:
     std::uint64_t Revision() const noexcept { return revision_; }
     std::uint64_t SavedRevision() const noexcept { return savedRevision_; }
     const std::wstring& LastHistoryLabel() const noexcept { return lastHistoryLabel_; }
+    std::uint64_t CurrentHistoryNodeId() const noexcept { return currentHistoryNodeId_; }
+    std::uint64_t CurrentHistoryStateVersion() const noexcept { return stateVersion_; }
+    std::uint64_t StateVersion() const noexcept { return stateVersion_; }
 
 private:
     struct HistoryEntry {
         EditSessionState state;
         std::wstring label;
         std::uint64_t revision = 0u;
+        std::uint64_t historyNodeId = 0u;
     };
 
     bool active_ = false;
@@ -158,12 +182,16 @@ private:
     std::uint64_t revision_ = 0u;
     std::uint64_t savedRevision_ = 0u;
     std::wstring lastHistoryLabel_;
+    std::uint64_t currentHistoryNodeId_ = 0u;
+    std::uint64_t nextHistoryNodeId_ = 1u;
+    std::uint64_t stateVersion_ = 0u;
 };
 
 // Temporary source-compatibility name only. This is the same type and same
 // storage, not a second writable authority.
 using EditSession = DocumentSession;
 
+bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept;
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept;
 
 struct EditSessionRenderOptions {

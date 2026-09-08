@@ -134,6 +134,15 @@ struct HistoryEntry {
     AffineTransform transform{};
 };
 
+struct PendingTransformTransaction {
+    std::uint64_t transactionGeneration = 0;
+    std::uint32_t pageIndex = 0;
+    std::vector<std::uint64_t> roots;
+    std::vector<TransformBoundsChange> changes;
+    AffineTransform transform{};
+    bool isHistoryStep = false;
+};
+
 struct HitGrid {
     static constexpr int kColumns = 48;
     static constexpr int kRows = 48;
@@ -196,6 +205,8 @@ struct WorkspaceState {
     AffineTransform liveTransform{};
     std::vector<std::uint64_t> transformRootIds;
     std::vector<TransformBoundsChange> transformBoundsChanges;
+    std::uint64_t transformTransactionGeneration = 0;
+    std::optional<PendingTransformTransaction> pendingTransformTransaction;
     AiColorRgba8 targetColor{};
     bool syncingColorText = false;
     bool colorApplyPending = false;
@@ -1703,6 +1714,7 @@ void RestoreTransformBounds(WorkspaceState& s) {
 }
 
 bool BeginTransformDrag(WorkspaceState& s, POINT p, TransformDragKind kind) {
+    if (s.pendingTransformTransaction.has_value()) return false;
     if (!s.supportsTransform || s.selection.empty() || kind == TransformDragKind::None) return false;
     float pageX=0.0f, pageY=0.0f;
     if (!ClientToPagePoint(s,p,pageX,pageY)) return false;
@@ -1770,56 +1782,109 @@ void EndTransformDrag(WorkspaceState& s, bool commit) {
     if (s.transformDragKind == TransformDragKind::None) return;
     // Clear the drag state before ReleaseCapture(): WM_CAPTURECHANGED is delivered
     // synchronously and must not treat our normal mouse-up as an external cancel.
-    s.transformDragKind=TransformDragKind::None;
-    if (GetCapture()==s.hwnd) ReleaseCapture();
-    const AffineTransform transform=s.liveTransform;
-    const auto roots=s.transformRootIds;
-    auto changes=s.transformBoundsChanges;
-    if (!commit || IsIdentityTransform(transform)) {
-        RestoreTransformBounds(s);
-    } else {
-        HistoryEntry entry;
-        entry.kind=HistoryEntry::Kind::Transform;
-        entry.pageIndex=s.pageIndex;
-        entry.transformRootIds=roots;
-        entry.transformBoundsChanges=changes;
-        entry.transform=transform;
-        PushHistory(s,std::move(entry));
-        if (s.worker) s.worker->TransformElements(s.pageIndex,roots,
-            transform.a,transform.b,transform.c,transform.d,transform.e,transform.f);
-        RebuildHitGridForPage(s,s.pageIndex);
-        RequestPreview(s);
-        SetStatus(s,L"已更新对象位置 / 尺寸");
-    }
+    s.transformDragKind = TransformDragKind::None;
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+    const AffineTransform transform = s.liveTransform;
+    const auto roots = s.transformRootIds;
+    auto changes = s.transformBoundsChanges;
     s.transformRootIds.clear();
     s.transformBoundsChanges.clear();
-    s.liveTransform={};
+    s.liveTransform = {};
+
+    if (!commit || IsIdentityTransform(transform)) {
+        RestoreTransformBounds(s);
+        InvalidateCanvasOnly(s);
+        return;
+    }
+
+    const std::uint64_t tx = ++s.transformTransactionGeneration;
+    PendingTransformTransaction pending;
+    pending.transactionGeneration = tx;
+    pending.pageIndex = s.pageIndex;
+    pending.roots = roots;
+    pending.changes = std::move(changes);
+    pending.transform = transform;
+    pending.isHistoryStep = true;
+    s.pendingTransformTransaction = std::move(pending);
+
+    if (s.worker) {
+        s.worker->TransformElements(tx, s.pageIndex, roots,
+            transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+    } else {
+        RestoreTransformBounds(s);
+        s.pendingTransformTransaction.reset();
+        SetStatus(s, L"工作线程不可用");
+    }
     InvalidateCanvasOnly(s);
 }
 
 void NudgeSelection(WorkspaceState& s, double dx, double dy) {
+    if (s.pendingTransformTransaction.has_value()) return;
     if (!s.supportsTransform || s.selection.empty()) return;
-    s.transformRootIds=NormalizeTransformRoots(s,s.selection);
+    s.transformRootIds = NormalizeTransformRoots(s, s.selection);
     if (s.transformRootIds.empty()) return;
     CaptureTransformBounds(s);
     AffineTransform transform{};
-    transform.e=dx; transform.f=dy;
-    ApplyLiveTransformBounds(s,transform);
-    auto roots=s.transformRootIds;
-    auto changes=s.transformBoundsChanges;
-    HistoryEntry entry;
-    entry.kind=HistoryEntry::Kind::Transform;
-    entry.pageIndex=s.pageIndex;
-    entry.transformRootIds=roots;
-    entry.transformBoundsChanges=changes;
-    entry.transform=transform;
-    PushHistory(s,std::move(entry));
-    if (s.worker) s.worker->TransformElements(s.pageIndex,roots,1.0,0.0,0.0,1.0,dx,dy);
-    RebuildHitGridForPage(s,s.pageIndex);
+    transform.e = dx; transform.f = dy;
+    ApplyLiveTransformBounds(s, transform);
+    auto roots = s.transformRootIds;
+    auto changes = s.transformBoundsChanges;
     s.transformRootIds.clear();
     s.transformBoundsChanges.clear();
-    RequestPreview(s);
+
+    const std::uint64_t tx = ++s.transformTransactionGeneration;
+    PendingTransformTransaction pending;
+    pending.transactionGeneration = tx;
+    pending.pageIndex = s.pageIndex;
+    pending.roots = roots;
+    pending.changes = std::move(changes);
+    pending.transform = transform;
+    pending.isHistoryStep = true;
+    s.pendingTransformTransaction = std::move(pending);
+
+    if (s.worker) {
+        s.worker->TransformElements(tx, s.pageIndex, roots, 1.0, 0.0, 0.0, 1.0, dx, dy);
+    } else {
+        RestoreTransformBounds(s);
+        s.pendingTransformTransaction.reset();
+        SetStatus(s, L"工作线程不可用");
+    }
     InvalidateCanvasOnly(s);
+}
+
+void HandleTransformResult(WorkspaceState& s, const detail::AiTransformResult& result) {
+    if (result.sessionGeneration != s.generation) return;
+    if (!s.pendingTransformTransaction.has_value()) return;
+    if (s.pendingTransformTransaction->transactionGeneration != result.transactionGeneration) return;
+
+    auto pending = std::move(*s.pendingTransformTransaction);
+    s.pendingTransformTransaction.reset();
+
+    if (result.success) {
+        if (pending.isHistoryStep) {
+            HistoryEntry entry;
+            entry.kind = HistoryEntry::Kind::Transform;
+            entry.pageIndex = pending.pageIndex;
+            entry.transformRootIds = std::move(pending.roots);
+            entry.transformBoundsChanges = std::move(pending.changes);
+            entry.transform = pending.transform;
+            PushHistory(s, std::move(entry));
+        }
+        RebuildHitGridForPage(s, s.pageIndex);
+        RequestPreview(s);
+        SetStatus(s, L"已更新对象位置 / 尺寸");
+        UpdateButtons(s);
+    } else {
+        // Rollback model bounds to pre-transform state!
+        for (const auto& change : pending.changes) {
+            if (auto* element = FindElement(s, change.id)) {
+                element->bounds = change.before;
+            }
+        }
+        RebuildHitGridForPage(s, s.pageIndex);
+        SetStatus(s, result.error.empty() ? L"对象变换失败" : result.error);
+        InvalidateCanvasOnly(s);
+    }
 }
 
 bool PointOverPanel(const WorkspaceState& s, POINT p) noexcept {
@@ -2399,12 +2464,29 @@ void ApplyHistoryEntry(WorkspaceState& s, const HistoryEntry& entry, bool forwar
         const auto inverse = InverseTransform(entry.transform);
         if (!forward && !inverse) return;
         const AffineTransform transform = forward ? entry.transform : *inverse;
+        std::vector<TransformBoundsChange> rollbackChanges;
+        rollbackChanges.reserve(entry.transformBoundsChanges.size());
         for (const auto& change : entry.transformBoundsChanges) {
-            if (auto* e = FindElement(s,change.id)) e->bounds = forward ? change.after : change.before;
+            const AiRectF current = forward ? change.before : change.after;
+            const AiRectF target = forward ? change.after : change.before;
+            if (auto* e = FindElement(s, change.id)) e->bounds = target;
+            rollbackChanges.push_back(TransformBoundsChange{change.id, current, target});
         }
-        s.worker->TransformElements(s.pageIndex,entry.transformRootIds,
-            transform.a,transform.b,transform.c,transform.d,transform.e,transform.f);
-        RebuildHitGridForPage(s,s.pageIndex);
+        const std::uint64_t tx = ++s.transformTransactionGeneration;
+        PendingTransformTransaction pending;
+        pending.transactionGeneration = tx;
+        pending.pageIndex = s.pageIndex;
+        pending.roots = entry.transformRootIds;
+        pending.changes = std::move(rollbackChanges);
+        pending.transform = transform;
+        pending.isHistoryStep = false;
+        s.pendingTransformTransaction = std::move(pending);
+
+        if (s.worker) {
+            s.worker->TransformElements(tx, s.pageIndex, entry.transformRootIds,
+                transform.a, transform.b, transform.c, transform.d, transform.e, transform.f);
+        }
+        RebuildHitGridForPage(s, s.pageIndex);
     }
     if (previousPage != s.pageIndex) BuildTree(s);
     else if (entry.kind == HistoryEntry::Kind::FillColorBatch) {
@@ -2459,7 +2541,7 @@ void ToggleTreeVisibility(WorkspaceState& s, HTREEITEM item) {
 
 void DrainPostedWorkerResults(HWND hwnd) {
     MSG msg{};
-    while (PeekMessageW(&msg, hwnd, detail::kMessageAiOpenReady, detail::kMessageAiIndexReady, PM_REMOVE)) {
+    while (PeekMessageW(&msg, hwnd, detail::kMessageAiOpenReady, detail::kMessageAiTransformReady, PM_REMOVE)) {
         if (msg.message == detail::kMessageAiOpenReady) {
             delete reinterpret_cast<detail::AiOpenResult*>(msg.lParam);
         } else if (msg.message == detail::kMessageAiPreviewReady) {
@@ -2468,6 +2550,8 @@ void DrainPostedWorkerResults(HWND hwnd) {
             delete reinterpret_cast<detail::AiExportResult*>(msg.lParam);
         } else if (msg.message == detail::kMessageAiIndexReady) {
             delete reinterpret_cast<detail::AiIndexResult*>(msg.lParam);
+        } else if (msg.message == detail::kMessageAiTransformReady) {
+            delete reinterpret_cast<detail::AiTransformResult*>(msg.lParam);
         }
     }
 }
@@ -3136,6 +3220,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             } else {
                 SetStatus(*s, L"已导出 " + std::to_wstring(result->paths.size()) + L" 个文件");
             }
+            return 0;
+        }
+        case detail::kMessageAiTransformReady: {
+            std::unique_ptr<detail::AiTransformResult> result(reinterpret_cast<detail::AiTransformResult*>(lParam));
+            if (!result || result->sessionGeneration != s->generation) return 0;
+            HandleTransformResult(*s, *result);
             return 0;
         }
         case WM_KEYDOWN: {

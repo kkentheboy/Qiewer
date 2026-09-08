@@ -38,6 +38,7 @@ struct TextLayerInfo {
     std::string blend_mode = "norm";
     uint8_t opacity = 255;
     uint8_t clipping = 0;
+    uint32_t protection_flags = 0;
 };
 
 
@@ -74,6 +75,7 @@ struct LayerRecordInfo {
     bool adjustment_or_fill = false;
     bool smart_object = false;
     bool image_replace_supported = false;
+    uint32_t protection_flags = 0;
 };
 
 struct ImageLayerInfo {
@@ -106,6 +108,7 @@ struct ImageLayerInfo {
     std::string blend_mode = "norm";
     uint8_t opacity = 255;
     uint8_t clipping = 0;
+    uint32_t protection_flags = 0;
     std::string unsupported_reason;
 };
 
@@ -311,6 +314,7 @@ private:
         uint8_t opacity = 255;
         uint8_t clipping = 0;
         uint8_t flags = 0;
+        uint32_t protection_flags = 0;
         std::optional<std::size_t> text_block_index;
         std::optional<std::size_t> public_text_index;
         std::optional<std::size_t> public_image_index;

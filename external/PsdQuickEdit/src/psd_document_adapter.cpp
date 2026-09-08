@@ -94,6 +94,7 @@ fasticc::QiewerLayer ConvertLayer(const LayerRecord& source) {
     if (source.vectorMask) AppendMetadata(layer.metadata, L"psd.vector_mask", L"1");
     if (source.layerEffects) AppendMetadata(layer.metadata, L"psd.layer_effects", L"1");
     if (source.imageReplaceSupported) AppendMetadata(layer.metadata, L"psd.image_replace_supported", L"1");
+    if (source.protectionFlags != 0) AppendMetadata(layer.metadata, L"psd.protection_flags", std::to_wstring(source.protectionFlags));
     if (source.smartObjectEmbedded) AppendMetadata(layer.metadata, L"psd.smart_object.embedded", L"1");
     if (source.smartObjectExternal) AppendMetadata(layer.metadata, L"psd.smart_object.external", L"1");
     if (!source.smartObjectId.empty()) {

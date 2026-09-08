@@ -220,7 +220,7 @@ std::vector<uint8_t> makeRasterPsd16(){
     return b;
 }
 
-std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false){
+std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, bool smart=false, uint32_t lockFlags=0){
     std::vector<uint8_t> rec;
     a32(rec,5); a32(rec,6); a32(rec,static_cast<uint32_t>(5+h)); a32(rec,static_cast<uint32_t>(6+w));
     a16(rec,4);
@@ -235,15 +235,20 @@ std::vector<uint8_t> makePlainRasterLayerRecord(const char* name, int w, int h, 
     for(std::size_t i=0;i<nameLen;++i) extra.push_back(static_cast<uint8_t>(name[i]));
     while(extra.size()%4) extra.push_back(0);
     if(smart) block(extra,"SoLd",std::vector<uint8_t>{1,2,3,4},2);
+    if(lockFlags!=0){
+        std::vector<uint8_t> lspfData;
+        a32(lspfData, lockFlags);
+        block(extra,"lspf",lspfData,2);
+    }
     a32(rec,static_cast<uint32_t>(extra.size())); rec.insert(rec.end(),extra.begin(),extra.end());
     return rec;
 }
-std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false){
+std::vector<uint8_t> makePlainRasterPsd(bool smart=false, bool mergedRle=false, uint32_t lockFlags=0){
     constexpr int w=4,h=3;
     std::vector<uint8_t> b;
     str(b,"8BPS"); a16(b,1); for(int i=0;i<6;++i)b.push_back(0); a16(b,4); a32(b,20); a32(b,20); a16(b,8); a16(b,3);
     a32(b,0); a32(b,0);
-    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart);
+    auto rec=makePlainRasterLayerRecord("Photo",w,h,smart,lockFlags);
     std::vector<uint8_t> li; a16(li,1); li.insert(li.end(),rec.begin(),rec.end());
     for(int c=0;c<4;++c){
         a16(li,0);
@@ -506,10 +511,17 @@ int main(){
     auto smartRaster=smartDoc.imageLayerRaster(0);
     assert(smartRaster && smartRaster->width==4 && smartRaster->height==3);
 
+    auto lockIn=std::filesystem::temp_directory_path()/"psd_image_lock_in.psd";
+    write(lockIn,makePlainRasterPsd(false,false,4u));
+    auto lockDoc=psdtext::Document::load(lockIn);
+    assert(lockDoc.imageLayerCount()==1);
+    assert(lockDoc.imageLayer(0).protection_flags==4u);
+    assert(lockDoc.layerRecordInfo(0).protection_flags==4u);
+
     std::filesystem::remove(in); std::filesystem::remove(out); std::filesystem::remove(out2); std::filesystem::remove(previewOut); std::filesystem::remove(transactionOut);
     std::filesystem::remove(rin); std::filesystem::remove(rout);
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
-    std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn);
+    std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
     std::cout << "psd_text_core v37 text + image-preview-module regression self-test OK\n";
     return 0;
 }

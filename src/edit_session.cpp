@@ -1,12 +1,15 @@
 #include "edit_session.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 
 namespace fasticc {
 namespace {
+
+std::atomic<std::uint64_t> g_nextMaskContentId{1u};
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -85,13 +88,6 @@ bool AnnotationStateEqual(const AnnotationState& a, const AnnotationState& b) no
         if (!AnnotationObjectEqual(a.objects[i], b.objects[i])) return false;
     }
     return true;
-}
-
-bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
-    if (a.width != b.width || a.height != b.height || a.revision != b.revision) return false;
-    if (a.alpha == b.alpha) return true;
-    if (!a.alpha || !b.alpha) return !a.alpha && !b.alpha;
-    return *a.alpha == *b.alpha;
 }
 
 void CopyMetadata(const DecodedImage& source, DecodedImage& target) {
@@ -376,6 +372,7 @@ std::vector<std::uint8_t>& MaskState::MutableAlpha(std::uint32_t newWidth, std::
         alpha = std::make_shared<std::vector<std::uint8_t>>(*alpha);
     }
     ++revision;
+    contentId = g_nextMaskContentId.fetch_add(1u, std::memory_order_relaxed);
     return *alpha;
 }
 
@@ -383,6 +380,7 @@ void MaskState::Reset() noexcept {
     width = height = 0u;
     alpha.reset();
     ++revision;
+    contentId = 0u;
 }
 
 bool CropTransformState::IsIdentity() const noexcept {
@@ -418,6 +416,14 @@ bool AnnotationState::Remove(std::uint64_t id) {
     return true;
 }
 
+bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
+    if (a.width != b.width || a.height != b.height || a.revision != b.revision) return false;
+    if (a.contentId != b.contentId) return false;
+    if (a.alpha == b.alpha) return true;
+    if (!a.alpha || !b.alpha) return !a.alpha && !b.alpha;
+    return true;
+}
+
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept {
     return AutoStateEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
@@ -435,25 +441,20 @@ void EditSession::Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
     revision_ = 0u;
     savedRevision_ = 0u;
     lastHistoryLabel_.clear();
+    nextHistoryNodeId_ = 1u;
+    currentHistoryNodeId_ = nextHistoryNodeId_++;
+    stateVersion_ = 1u;
     undo_.push_back(HistoryEntry{state_, L"原始状态", revision_});
-}
-
-void EditSession::Reset() noexcept {
-    active_ = false;
-    sourceWidth_ = sourceHeight_ = 0u;
-    state_ = {};
-    savedState_ = {};
-    undo_.clear();
-    redo_.clear();
-    revision_ = savedRevision_ = 0u;
-    lastHistoryLabel_.clear();
+    undo_.back().historyNodeId = currentHistoryNodeId_;
 }
 
 bool EditSession::Checkpoint(const std::wstring& label) {
     if (!active_) return false;
     if (!undo_.empty() && EditSessionStateEqual(undo_.back().state, state_)) return false;
     ++revision_;
-    undo_.push_back(HistoryEntry{state_, label, revision_});
+    ++stateVersion_;
+    currentHistoryNodeId_ = nextHistoryNodeId_++;
+    undo_.push_back(HistoryEntry{state_, label, revision_, currentHistoryNodeId_});
     constexpr std::size_t kHistoryLimit = 160u;
     if (undo_.size() > kHistoryLimit) undo_.erase(undo_.begin() + 1u);
     redo_.clear();
@@ -470,7 +471,9 @@ bool EditSession::Undo() {
     undo_.pop_back();
     state_ = undo_.back().state;
     revision_ = undo_.back().revision;
+    currentHistoryNodeId_ = undo_.back().historyNodeId;
     lastHistoryLabel_ = undo_.back().label;
+    ++stateVersion_;
     return true;
 }
 
@@ -480,18 +483,22 @@ bool EditSession::Redo() {
     redo_.pop_back();
     state_ = entry.state;
     revision_ = entry.revision;
+    currentHistoryNodeId_ = entry.historyNodeId;
     lastHistoryLabel_ = entry.label;
     undo_.push_back(std::move(entry));
+    ++stateVersion_;
     return true;
 }
 
 std::vector<EditSession::HistoryItem> EditSession::History() const {
     std::vector<HistoryItem> result;
     result.reserve(undo_.size() + redo_.size());
-    for (const HistoryEntry& entry : undo_) result.push_back({entry.label, entry.revision});
+    for (const HistoryEntry& entry : undo_) {
+        result.push_back({entry.label, entry.revision, entry.historyNodeId});
+    }
     // redo_ is a stack: its back is the immediately next chronological state.
     for (auto it = redo_.rbegin(); it != redo_.rend(); ++it) {
-        result.push_back({it->label, it->revision});
+        result.push_back({it->label, it->revision, it->historyNodeId});
     }
     return result;
 }
@@ -502,12 +509,28 @@ std::size_t EditSession::CurrentHistoryIndex() const noexcept {
 
 bool EditSession::JumpToHistory(std::size_t index) {
     if (!active_ || index >= undo_.size() + redo_.size()) return false;
-    while (CurrentHistoryIndex() > index) {
-        if (!Undo()) return false;
+    const std::size_t currentIndex = CurrentHistoryIndex();
+    if (currentIndex == index) return true;
+    if (currentIndex > index) {
+        const std::size_t count = currentIndex - index;
+        redo_.reserve(redo_.size() + count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            redo_.push_back(std::move(undo_.back()));
+            undo_.pop_back();
+        }
+    } else {
+        const std::size_t count = index - currentIndex;
+        undo_.reserve(undo_.size() + count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            undo_.push_back(std::move(redo_.back()));
+            redo_.pop_back();
+        }
     }
-    while (CurrentHistoryIndex() < index) {
-        if (!Redo()) return false;
-    }
+    state_ = undo_.back().state;
+    revision_ = undo_.back().revision;
+    currentHistoryNodeId_ = undo_.back().historyNodeId;
+    lastHistoryLabel_ = undo_.back().label;
+    ++stateVersion_;
     return true;
 }
 

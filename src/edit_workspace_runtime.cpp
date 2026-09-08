@@ -11,6 +11,8 @@ void EditWorkspaceRuntime::BeginWorkspace(
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
     CancelPrepare();
+    ClearRenderedPreviewCache();
+    contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
     originalPreview_ = std::move(originalPreview);
     sourcePath_ = std::move(sourcePath);
     sourceIdentity_ = std::move(sourceIdentity);
@@ -38,8 +40,11 @@ void EditWorkspaceRuntime::BeginWorkspace(
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
     CancelPrepare();
+    ClearRenderedPreviewCache();
+    contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
     active_ = false;
     document_.Reset();
+    session_.Reset();
     originalPreview_.reset();
     sourceIdentity_ = {};
     sourcePath_.clear();
@@ -133,6 +138,139 @@ void EditWorkspaceRuntime::SetWindowAlive(bool alive) {
 
 void EditWorkspaceRuntime::SetClosing(bool closing) {
     prepareGate_.SetClosing(closing);
+}
+
+RenderedPreviewCacheKey EditWorkspaceRuntime::MakePreviewKey(std::uint32_t stageOrVariant) const {
+    RenderedPreviewCacheKey key;
+    key.documentId = document_.Id();
+    key.historyNodeId = session_.CurrentHistoryNodeId();
+    key.stateVersion = session_.StateVersion();
+    key.stageOrVariant = stageOrVariant;
+    key.maskContentId = session_.State().mask.ContentId();
+    key.contextEpoch = contextEpoch_.load(std::memory_order_acquire);
+    return key;
+}
+
+RenderedPreviewCacheKey EditWorkspaceRuntime::MakePreviewKey(const EditSessionRenderOptions& options) const {
+    return MakePreviewKey(options.applyCropTransform ? 1u : 0u);
+}
+
+std::shared_ptr<DecodedImage> EditWorkspaceRuntime::LookupRenderedPreview(const RenderedPreviewCacheKey& key) {
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    const auto it = previewCache_.find(key);
+    if (it == previewCache_.end()) return nullptr;
+    it->second.lastUse = ++previewCacheUseCounter_;
+    return it->second.image;
+}
+
+void EditWorkspaceRuntime::StoreRenderedPreview(
+    const RenderedPreviewCacheKey& key,
+    std::shared_ptr<DecodedImage> image) {
+    if (!image) return;
+    const std::size_t imageBytes = ImageByteSize(image);
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    const auto it = previewCache_.find(key);
+    if (it != previewCache_.end()) {
+        previewCacheBytes_ = previewCacheBytes_ >= it->second.byteSize
+            ? previewCacheBytes_ - it->second.byteSize : 0u;
+        it->second.image = std::move(image);
+        it->second.byteSize = imageBytes;
+        it->second.lastUse = ++previewCacheUseCounter_;
+        previewCacheBytes_ += imageBytes;
+    } else {
+        RenderedPreviewCacheEntry entry;
+        entry.key = key;
+        entry.image = std::move(image);
+        entry.byteSize = imageBytes;
+        entry.lastUse = ++previewCacheUseCounter_;
+        previewCacheBytes_ += imageBytes;
+        previewCache_.emplace(key, std::move(entry));
+    }
+    while (previewCacheBytes_ > previewCacheBudget_ && previewCache_.size() > 1u) {
+        auto oldest = previewCache_.begin();
+        for (auto iter = previewCache_.begin(); iter != previewCache_.end(); ++iter) {
+            if (iter->second.lastUse < oldest->second.lastUse) {
+                oldest = iter;
+            }
+        }
+        previewCacheBytes_ = previewCacheBytes_ >= oldest->second.byteSize
+            ? previewCacheBytes_ - oldest->second.byteSize : 0u;
+        previewCache_.erase(oldest);
+    }
+}
+
+void EditWorkspaceRuntime::ClearRenderedPreviewCache() {
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    previewCache_.clear();
+    previewCacheBytes_ = 0u;
+}
+
+void EditWorkspaceRuntime::TrimRenderedPreviewCache(std::size_t targetBudgetBytes) {
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    while (previewCacheBytes_ > targetBudgetBytes && !previewCache_.empty()) {
+        auto oldest = previewCache_.begin();
+        for (auto iter = previewCache_.begin(); iter != previewCache_.end(); ++iter) {
+            if (iter->second.lastUse < oldest->second.lastUse) {
+                oldest = iter;
+            }
+        }
+        previewCacheBytes_ = previewCacheBytes_ >= oldest->second.byteSize
+            ? previewCacheBytes_ - oldest->second.byteSize : 0u;
+        previewCache_.erase(oldest);
+    }
+}
+
+std::size_t EditWorkspaceRuntime::RenderedPreviewCacheBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(previewCacheMutex_);
+    return previewCacheBytes_;
+}
+
+bool EditWorkspaceRuntime::IsPreviewCurrent(
+    std::uint64_t generation,
+    std::uint64_t contextEpoch,
+    const FileIdentityRecord& sourceIdentity,
+    DocumentId docId,
+    std::uint64_t stateVersion) const noexcept {
+    if (!active_) return false;
+    if (generation != previewGeneration_.load(std::memory_order_acquire)) return false;
+    if (contextEpoch != contextEpoch_.load(std::memory_order_acquire)) return false;
+    if (sourceIdentity.valid != sourceIdentity_.valid) return false;
+    if (sourceIdentity.valid && !SameFileIdentity(sourceIdentity, sourceIdentity_)) return false;
+    if (docId != document_.Id()) return false;
+    if (stateVersion != session_.StateVersion()) return false;
+    return true;
+}
+
+std::wstring EditWorkspaceRuntime::MakeGpuPreviewKey(const EditSessionRenderOptions& options) const {
+    return MakeGpuPreviewKey(
+        document_.Id(),
+        session_.CurrentHistoryNodeId(),
+        session_.StateVersion(),
+        options.applyCropTransform ? 1u : 0u,
+        session_.State().mask.ContentId(),
+        contextEpoch_.load(std::memory_order_acquire));
+}
+
+std::wstring EditWorkspaceRuntime::MakeGpuPreviewKey(
+    DocumentId docId,
+    std::uint64_t historyNodeId,
+    std::uint64_t stateVersion,
+    std::uint32_t stageOrVariant,
+    std::uint64_t maskContentId,
+    std::uint64_t contextEpoch) {
+    return L"edit-preview://" +
+        std::to_wstring(docId.value) +
+        L"/node/" + std::to_wstring(historyNodeId) +
+        L"/v/" + std::to_wstring(stateVersion) +
+        L"/stage/" + std::to_wstring(stageOrVariant) +
+        L"/mask/" + std::to_wstring(maskContentId) +
+        L"/epoch/" + std::to_wstring(contextEpoch);
+}
+
+bool EditWorkspaceRuntime::IsGpuPreviewKey(const std::wstring& key) noexcept {
+    constexpr wchar_t kPrefix[] = L"edit-preview://";
+    constexpr std::size_t kPrefixLen = 15u;
+    return key.size() >= kPrefixLen && key.compare(0, kPrefixLen, kPrefix) == 0;
 }
 
 }  // namespace fasticc
