@@ -1,9 +1,11 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 read = lambda path: (ROOT / path).read_text(encoding="utf-8-sig")
 
 cmake = read("CMakeLists.txt")
+version_iss = read("version.iss")
 adapter = read("src/auto_optimize_restore_adapter.cpp")
 runtime = read("src/restore_engine.cpp")
 runtime_h = read("src/restore_engine.h")
@@ -19,7 +21,10 @@ release_core = read("build_release_core.bat")
 installer = read("installer/Qiewer.iss")
 installer_core = read("installer/Qiewer_core.iss")
 
-assert 'set(QIEWER_VERSION "4.5.168")' in cmake
+version_match = re.search(r'#define\s+QiewerVersion\s+"([0-9]+\.[0-9]+\.[0-9]+)"', version_iss)
+assert version_match, "version.iss QiewerVersion missing"
+product_version = version_match.group(1)
+assert f'set(QIEWER_VERSION "{product_version}")' in cmake
 assert '#define RESTORE_SDK_ABI_MAJOR 1u' in sdk
 assert '#define RESTORE_SDK_ABI_MINOR 1u' in sdk
 assert "restore_context_process" in sdk and "restore_context_cancel" in sdk
