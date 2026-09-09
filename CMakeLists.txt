@@ -848,6 +848,15 @@ else()
     target_compile_options(QiewerCoreTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerCoreTests COMMAND QiewerCoreTests)
+if(WIN32)
+    # Restore-linked tests must resolve the already staged, authority-owned
+    # runtime instead of depending on the caller's ambient PATH.
+    set_tests_properties(QiewerCoreTests PROPERTIES
+        ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+        ENVIRONMENT
+            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+endif()
 
 add_executable(QiewerPathUtilsTests
     tools/tests/test_path_utils.cpp
@@ -1441,6 +1450,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerSplitGeometryTests
     QiewerSplitDetectorTests
     QiewerEditHistoryTests
+    QiewerDocumentTests
     QiewerCompareSessionRuntimeTests
     QiewerPdfSessionRuntimeTests
     QiewerSequenceSessionRuntimeTests
@@ -1494,6 +1504,9 @@ add_custom_target(QiewerReleaseValidationTargets
     DEPENDS ${QIEWER_RELEASE_VALIDATION_TARGETS})
 
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerReleaseValidationTargetCoverageContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_release_validation_target_coverage.py)
+
     add_test(NAME QiewerPr07QiewerDocumentContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)
 
