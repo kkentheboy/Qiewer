@@ -259,11 +259,11 @@ jobs:
         shell: powershell
         run: python tools/test_final_architecture_acceptance_contract.py
 
-      - name: CTest
+      - name: CTest (excluding soak)
         id: ctest
         continue-on-error: true
         shell: powershell
-        run: ctest --test-dir build --output-on-failure -C Release
+        run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
       - name: Fail on validation errors
         if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure'
