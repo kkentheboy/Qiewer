@@ -5,22 +5,23 @@
 
 ## Architecture First
 - `docs/QIEWER_ARCHITECTURE_STANDARD.md` 是当前仓库最高架构标准；长期架构修改必须以 Final HEAD 代码事实和该标准为准。
+- `docs/README.md` 是当前文档导航入口；`docs/history/` 只保存历史证据，不得覆盖 Current Authority。
 - 修改 Runtime / Cache / Surface / Document / Color / Worker 前，先读对应的 `docs/QIEWER_OWNERSHIP_MATRIX.md`、`QIEWER_DATA_AND_COLOR_CONTRACT.md`、`QIEWER_RESOURCE_AND_ASYNC_RULES.md`、`QIEWER_DOCUMENT_MODEL.md`、`QIEWER_PROCESS_BOUNDARY.md`、`QIEWER_DEVELOPMENT_RULES.md`。
 - 禁止建立第二 writable authority、Global Decode Scheduler 或 Global CacheManager；Worker 不自动成为 Session Owner；Generation 只能由原 Runtime/Session authority 递增/失效。
-- 架构代码变化必须同步更新受影响的 current docs；`PHASE0_10_*` 等 Historical/Superseded 文档不得当作当前标准。
+- 架构代码变化必须同步更新受影响的 current docs；`docs/history/` 及明确标记 Historical/Superseded 的文档不得当作当前标准。
 - 子目录 `AGENTS.md` 可以增加更具体规则，但不得覆盖本文件的 Architecture、Thumbnail 或 Shell 安全边界。
 
 ## Repository Structure / Framework Discipline
 - 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。
 - 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。
 - Production helper 只执行、适配或传输，不反向拥有 UI、Session、History、Generation 或 Persistent state；Service 执行，Runtime/Session 决策，ViewerApp 只组合。
-- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；正式 fixture 放 `tools/tests/fixtures/<subsystem>/`，运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。
+- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；共享正式 fixture 放 `tools/test_assets/`，子模块独有 fixture 可放对应模块的 `tests/fixtures/`；运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。
 - patch、日志、截图、临时输出、人工对比图不得提交到仓库根目录。
 - 新 subsystem 若需要新增超过 2–3 个 production 文件，先确认目录归属与唯一 owner；不得继续把 root、`src/main.cpp` 或 `tools/` 平铺成第二套组织结构。
-- Current docs 只保留仍约束代码的规则；计划/审计完成后必须标记 Historical/Superseded，不得继续作为当前实现 Authority。
+- Current docs 只保留仍约束代码的规则；计划/审计完成后移入 `docs/history/`（视为 Historical/Superseded）或明确标记 Historical/Superseded，不得继续作为当前实现 Authority。
 
 ## 接管、续跑与 GitHub 长任务
-- 本批首次接管时才读取当前 TASK、根目录 `AGENTS.md`、`CHATGPT_BUILD_LESSONS.md`、相关 workflow 和必要文件；内容未变化时，后续 turn、超时恢复或用户说“继续”不得重新读取、重扫仓库或重跑已 PASS 项。
+- 本批首次接管时才读取当前 TASK、根目录 `AGENTS.md`、`docs/BUILD_AND_CI_LESSONS.md`、相关 workflow 和必要文件；内容未变化时，后续 turn、超时恢复或用户说“继续”不得重新读取、重扫仓库或重跑已 PASS 项。
 - 续跑直接复用已确认的 Branch/HEAD、Commit、PR/Run、已 PASS Gate、失败日志和下一执行点；只有外部状态可能变化时才检查对应 PR/Run。
 - GitHub 为唯一代码源；当前工作单元开始后，以其工作分支 HEAD 为基线，不直接修改 `main`。按 TASK 顺序执行，当前项完成并合并后才进入下一项。
 - 采用批量闭环：一次读取完整错误/日志，按根因统一做最小修复；接口变化后全仓搜索旧引用；开发阶段只跑必要 targeted contract/test。
@@ -31,8 +32,8 @@
 - 关键状态变化时更新现有 GitHub PR/进度记录中的最小 checkpoint：Branch/HEAD、Commit/Run、已 PASS、当前阻塞/根因、下一执行点。不要建立第二套状态系统。
 - 中途汇报最多 3–5 行，只写本轮新增事实、当前结果/Run、阻塞（如有）和下一执行点；发送后继续执行。
 
-## CHATGPT_BUILD_LESSONS
-- 只记录已经确认、以后可复用的失败模式和根因；不要把一次性状态写进去。
+## Build / CI Lessons
+- `docs/BUILD_AND_CI_LESSONS.md` 只记录已经确认、以后可复用的失败模式和根因；不要把一次性状态写进去。
 
 ## 缩略图视觉契约
 - 现有 3D 模型格式小标是所有格式小标的唯一视觉基准；所有格式必须复用 `src/thumbnail_badge.h`，禁止 Provider 各自复制样式。
