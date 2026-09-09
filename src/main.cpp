@@ -5307,6 +5307,8 @@ HRESULT DecodePdfCompatibleAiThumbnail(
     if (tempLength == 0u || tempLength >= std::size(tempDirectory)) return HRESULT_FROM_WIN32(GetLastError());
     const std::wstring tempPath = std::wstring(tempDirectory) + L"Qiewer_ai_" +
         CreateUniqueTempToken() + L".pdf";
+    std::wstring nativeTempPath;
+    bool nativePdfWritten = false;
     {
         std::ifstream input(std::filesystem::path(aiPath), std::ios::binary);
         std::ofstream temp(std::filesystem::path(tempPath), std::ios::binary | std::ios::trunc);
@@ -5363,24 +5365,33 @@ HRESULT DecodePdfCompatibleAiThumbnail(
         qiewer::aiedit::AiNativePdfResult nativePdf;
         std::wstring nativeError;
         if (qiewer::aiedit::BuildNativeIllustratorPdf(aiPath, nativePdf, nativeError, true) && nativePdf.Valid()) {
-            std::ofstream nativeTemp(std::filesystem::path(tempPath), std::ios::binary | std::ios::trunc);
-            if (nativeTemp) {
-                nativeTemp.write(reinterpret_cast<const char*>(nativePdf.pdfBytes.data()),
-                    static_cast<std::streamsize>(nativePdf.pdfBytes.size()));
-                nativeTemp.flush();
+            nativeTempPath = std::wstring(tempDirectory) + L"Qiewer_ai_native_" +
+                CreateUniqueTempToken() + L".pdf";
+            {
+                std::ofstream nativeTemp(std::filesystem::path(nativeTempPath), std::ios::binary | std::ios::trunc);
                 if (nativeTemp) {
-                    pdfError.clear();
-                    rendered = fasticc::RenderPdfPagePreview(
-                        tempPath, 0u, maximumEdge == 0u ? 4096u : maximumEdge, output, pdfError, cancelPtr);
+                    nativeTemp.write(reinterpret_cast<const char*>(nativePdf.pdfBytes.data()),
+                        static_cast<std::streamsize>(nativePdf.pdfBytes.size()));
+                    nativeTemp.flush();
+                    nativePdfWritten = static_cast<bool>(nativeTemp);
                 }
+            }
+            // Render only after the native-PDF output stream has closed. The PDF
+            // worker may otherwise observe a partial file or contend with the
+            // original extracted PDF's path.
+            if (nativePdfWritten) {
+                pdfError.clear();
+                rendered = fasticc::RenderPdfPagePreview(
+                    nativeTempPath, 0u, maximumEdge == 0u ? 4096u : maximumEdge, output, pdfError, cancelPtr);
             }
         }
     }
     if (!rendered || !output || !ImageHasVisibleContent(*output)) {
         output.reset();
-        DecodeShellThumbnail(factory, tempPath, monitorProfilePath, output,
+        DecodeShellThumbnail(factory, nativePdfWritten ? nativeTempPath : tempPath, monitorProfilePath, output,
             maximumEdge, sequenceProxy, shouldCancel);
     }
+    if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());
     DeleteFileW(tempPath.c_str());
     if (output) {
         output->displayProxy = true;
@@ -46211,14 +46222,17 @@ void StartCustomCompression() {
             L"decode begin edge=" + std::to_wstring(requestedEdge) +
             L" timeout=" + std::to_wstring(timeout) + L" path=" + path);
         fasticc::RawWorkerResult raw;
+        const bool orfPath = ToLower(std::filesystem::path(path).extension().wstring()) == L".orf";
+        UINT embeddedPreviewEdge = 0u;
         // Embedded JPEG extraction is plain file parsing and is safe in-process.
         // Do it before spawning any helper process; in the common RAW case this
         // eliminates both CreateProcess/pipe overhead and resident vendor-codec
         // memory. Only a foreground miss is allowed to enter the isolated Shell
         // fallback. Background prefetch fails fast instead.
         if (!(shouldCancel && shouldCancel()) &&
-            fasticc::ExtractEmbeddedRawPreview(path, requestedEdge, raw.encodedPreview, shouldCancel) &&
-            !raw.encodedPreview.empty()) {
+            fasticc::ExtractEmbeddedRawPreview(
+                path, requestedEdge, raw.encodedPreview, shouldCancel, &embeddedPreviewEdge) &&
+            !raw.encodedPreview.empty() && (!orfPath || embeddedPreviewEdge >= requestedEdge)) {
             raw.result = S_OK;
         } else if (shouldCancel && shouldCancel()) {
             raw.cancelled = true;
@@ -46229,7 +46243,7 @@ void StartCustomCompression() {
             raw = fasticc::DecodeRawPreviewIsolated(
                 path,
                 timeout,
-                true,
+                !orfPath,
                 requestedEdge,
                 rawCacheBytes_.load(),
                 false,

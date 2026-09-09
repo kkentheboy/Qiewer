@@ -29,7 +29,8 @@ bool ExtractEmbeddedRawPreview(
     const std::wstring& sourcePath,
     UINT requestedEdge,
     std::vector<BYTE>& encodedPreview,
-    const std::function<bool()>& shouldCancel = {});
+    const std::function<bool()>& shouldCancel = {},
+    UINT* actualEdge = nullptr);
 RawWorkerResult DecodeRawPreviewIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,

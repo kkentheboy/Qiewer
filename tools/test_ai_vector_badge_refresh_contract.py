@@ -82,6 +82,17 @@ need("IsBadgeRefreshExtension" not in THUMB_CPP,
      "duplicate badge-refresh extension whitelist is still present")
 for extension in ('.pdf', '.hdr', '.png'):
     need(extension in BADGE_POLICY.lower(), f"BadgePolicy omitted {extension}")
+badge_refresh = function_body(BADGE_POLICY, "inline bool ParticipatesInBadgeRefresh", "}  // namespace")
+need('L".psd", L".psb"' in badge_refresh and 'L".ai"' not in badge_refresh,
+     "AI must not force Explorer badge refresh while PSD/PSB retain their existing policy")
+ai_thumbnail = function_body(MAIN, "HRESULT DecodePdfCompatibleAiThumbnail(", "HRESULT DecodeNativeAiVectorThumbnail(")
+need('L"Qiewer_ai_native_"' in ai_thumbnail and 'nativeTempPath' in ai_thumbnail,
+     "native Illustrator PDF does not use a dedicated temporary path")
+native_stream = ai_thumbnail.index("std::ofstream nativeTemp")
+native_render = ai_thumbnail.index("RenderPdfPagePreview(\n                    nativeTempPath")
+need(native_stream < native_render and 'if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());' in ai_thumbnail and
+     'DeleteFileW(tempPath.c_str());' in ai_thumbnail,
+     "native/original AI PDF temporary files are not separately closed and cleaned")
 need("--thumbnail-cache-refresh-badges-current-view" in MAIN and
      "RefreshOpenExplorerBadgeThumbnails" in THUMB_H and
      "QueueCurrentViewBadgeThumbnailRefresh" in INSTALLER,

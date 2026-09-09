@@ -24,6 +24,7 @@ $ErrorActionPreference = 'Stop'
 
 $backupRoot = 'HKCU:\Software\Qiewer\Installer\UserChoiceBackup'
 $userChoiceRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+$reconcileStateValue = 'ReconciledDesiredChoices'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -199,6 +200,50 @@ function Get-DesiredChoiceMap {
   return $desired
 }
 
+function Convert-DesiredChoiceMapToState([hashtable]$Desired) {
+  # This is deliberately readable rather than a hash: it is only a Qiewer-owned
+  # cache hint. A missing, malformed, or different value always falls back to
+  # the complete reconciliation below.
+  $entries = @($Desired.Keys | Sort-Object | ForEach-Object {
+    $_ + '=' + [string]$Desired[$_]
+  })
+  if ($entries.Count -eq 0) { return '(none)' }
+  return ($entries -join ';')
+}
+
+function Test-ReconcileFastPath([hashtable]$Desired) {
+  # A successful full reconciliation records the precise desired set. On the
+  # next unchanged upgrade, checking only that set is sufficient: any changed
+  # selection, changed default, old installer state, or absent marker uses the
+  # full scan so unchecked associations still restore exactly as before.
+  if (-not (Test-Path -LiteralPath $backupRoot)) { return $false }
+  $state = (Get-ItemProperty -LiteralPath $backupRoot -ErrorAction SilentlyContinue).$reconcileStateValue
+  if ([string]::IsNullOrWhiteSpace([string]$state) -or
+      -not ([string]$state).Equals((Convert-DesiredChoiceMapToState $Desired),
+        [System.StringComparison]::Ordinal)) {
+    return $false
+  }
+  foreach ($extension in $Desired.Keys) {
+    $choice = Get-CurrentChoice $extension
+    $classChoice = Get-CurrentClassChoice $extension
+    $progId = [string]$Desired[$extension]
+    if (-not $choice.Present -or
+        -not $choice.ProgId.Equals($progId, [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $classChoice.Present -or
+        -not $classChoice.ProgId.Equals($progId, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Save-ReconcileFastPathState([hashtable]$Desired) {
+  if (-not (Test-Path -LiteralPath $backupRoot)) {
+    New-Item -Path $backupRoot -Force | Out-Null
+  }
+  Set-ItemProperty -LiteralPath $backupRoot -Name $reconcileStateValue -Value (Convert-DesiredChoiceMapToState $Desired) -Type String
+}
+
 function Get-ReconcileExtensionSet([hashtable]$Desired) {
   $extensions = @{}
   foreach ($extension in $Desired.Keys) { $extensions[[string]$extension] = $true }
@@ -347,6 +392,9 @@ function Reconcile-UnselectedChoice([string]$Extension) {
 
 function Reconcile-ManagedAssociations {
   $desired = Get-DesiredChoiceMap
+  if (Test-ReconcileFastPath $desired) {
+    return
+  }
   $extensions = Get-ReconcileExtensionSet $desired
   $changed = New-Object 'System.Collections.Generic.List[object]'
   try {
@@ -354,6 +402,15 @@ function Reconcile-ManagedAssociations {
       $current = Get-CurrentChoice $extension
       if ($desired.ContainsKey($extension)) {
         $targetProgId = [string]$desired[$extension]
+        $currentClass = Get-CurrentClassChoice $extension
+        # Avoid a second Capture/Apply read pair for each already-correct
+        # selected format during the first upgrade that has no fast-path state.
+        if ($current.Present -and
+            $current.ProgId.Equals($targetProgId, [System.StringComparison]::OrdinalIgnoreCase) -and
+            $currentClass.Present -and
+            $currentClass.ProgId.Equals($targetProgId, [System.StringComparison]::OrdinalIgnoreCase)) {
+          continue
+        }
         $backupAlreadyExists = Test-Path -LiteralPath (Get-BackupKey $extension)
         if (-not $Force -and $backupAlreadyExists -and $current.Present -and
             -not (Test-QiewerProgId $current.ProgId)) {
@@ -373,6 +430,7 @@ function Reconcile-ManagedAssociations {
     }
     throw $reconcileError
   }
+  Save-ReconcileFastPathState $desired
 }
 
 function Restore-Choice([string]$BackupKey) {

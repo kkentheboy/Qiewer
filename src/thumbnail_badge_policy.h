@@ -120,8 +120,8 @@ inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrEx
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 64> kBadgeExtensions = {
-        L".psd", L".psb", L".ai",
+    static constexpr std::array<std::wstring_view, 63> kBadgeExtensions = {
+        L".psd", L".psb",
         L".pdf",
         L".gif", L".apng", L".svg", L".webp", L".ico",
         L".hdr", L".exr", L".pic",

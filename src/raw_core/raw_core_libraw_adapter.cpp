@@ -169,9 +169,20 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
     meta.leftMargin = sizes.left_margin;
     meta.cfaFilters = idata.filters;
     meta.whiteLevel = static_cast<float>(color.maximum);
+    std::array<float, 4> cameraMultipliers{};
+    for (std::size_t channel = 0; channel < 4u; ++channel) {
+        cameraMultipliers[channel] = color.cam_mul[channel];
+    }
+    // Panasonic RW2 can omit G2 while providing a valid G1. Copy G1 before
+    // generic metadata fallback so RawCore's dual-green normalization does not
+    // average the real green coefficient with an invented 1.0f.
+    if ((!std::isfinite(cameraMultipliers[3]) || cameraMultipliers[3] <= 0.0f) &&
+        std::isfinite(cameraMultipliers[1]) && cameraMultipliers[1] > 0.0f) {
+        cameraMultipliers[3] = cameraMultipliers[1];
+    }
     for (std::size_t channel = 0; channel < 4u; ++channel) {
         meta.blackLevel[channel] = static_cast<float>(color.black + color.cblack[channel]);
-        const float camera = color.cam_mul[channel];
+        const float camera = cameraMultipliers[channel];
         const float fallback = color.pre_mul[channel];
         meta.cameraWhiteBalance[channel] = std::isfinite(camera) && camera > 0.0f
             ? camera
