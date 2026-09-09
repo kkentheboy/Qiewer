@@ -70,45 +70,28 @@ jobs:
           }
 
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $agentsB64 = 'IyMgUmVwb3NpdG9yeSBTdHJ1Y3R1cmUgLyBGcmFtZXdvcmsgRGlzY2lwbGluZQotIOaWsOWKn+iDveS8mOWFiOaJqeWxleeOsOaciSBSdW50aW1lIC8gU2Vzc2lvbiAvIFNlcnZpY2UgLyBQb2xpY3nvvJvmnKror4HmmI7njrDmnIkgb3duZXIg5peg5rOV5om/6L295YmN77yM56aB5q2i5paw5bu656ys5LqM5aWXIE1hbmFnZXIgLyBDb250cm9sbGVyIC8gQ2FjaGUgLyBSdW50aW1l44CCCi0g5ZCM5LiA6KeE5YiZ5Y+q6IO95pyJ5LiA5LiqIEF1dGhvcml0eeOAguagvOW8j+WIl+ihqOOAgWJhZGdlIHBvbGljeeOAgXJlbGVhc2UgdGFyZ2V0IGxpc3TjgIFpbnN0YWxsZXIgZWZmZWN0aXZlIHNvdXJjZeOAgVJlc3RvcmUgYXV0aG9yaXR5IOetieS4jeW+l+WcqOWkmuS4quaWh+S7tuWQhOe7tOaKpOS4gOS7vSB3aGl0ZWxpc3TvvJvmtL7nlJ/liJfooajlv4XpobvnlLHljZXkuIAgQXV0aG9yaXR5IOeUn+aIkOaIlueUseWlkee6pua1i+ivlemqjOivgeWQjOatpeOAggotIFByb2R1Y3Rpb24gaGVscGVyIOWPquaJp+ihjOOAgemAgumFjeaIluS8oOi+k++8jOS4jeWPjeWQkeaLpeaciSBVSeOAgVNlc3Npb27jgIFIaXN0b3J544CBR2VuZXJhdGlvbiDmiJYgUGVyc2lzdGVudCBzdGF0Ze+8m1NlcnZpY2Ug5omn6KGM77yMUnVudGltZS9TZXNzaW9uIOWGs+etlu+8jFZpZXdlckFwcCDlj6rnu4TlkIjjgIIKLSDku5PlupPmoLnnm67lvZXlj6rmlL7lhaXlj6PnuqcgYnVpbGQvY29uZmlnL3ZlcnNpb24vUkVBRE1FL0FHRU5UUyDmlofku7bvvJvmraPlvI8gZml4dHVyZSDmlL4gYHRvb2xzL3Rlc3RzL2ZpeHR1cmVzLzxzdWJzeXN0ZW0+L2DvvIzov5DooYznlJ/miJDnianmlL4gYHRlc3RfYXJ0aWZhY3RzL2DjgIFgb3V0L2Ag5oiW5LiT55SoIGlnbm9yZWQg55uu5b2V44CCCi0gcGF0Y2jjgIHml6Xlv5fjgIHmiKrlm77jgIHkuLTml7bovpPlh7rjgIHkurrlt6Xlr7nmr5Tlm77kuI3lvpfmj5DkuqTliLDku5PlupPmoLnnm67lvZXjgIIKLSDmlrAgc3Vic3lzdGVtIOiLpemcgOimgeaWsOWinui2hei/hyAy4oCTMyDkuKogcHJvZHVjdGlvbiDmlofku7bvvIzlhYjnoa7orqTnm67lvZXlvZLlsZ7kuI7llK/kuIAgb3duZXLvvJvkuI3lvpfnu6fnu63mioogcm9vdOOAgWBzcmMvbWFpbi5jcHBgIOaIliBgdG9vbHMvYCDlubPpk7rmiJDnrKzkuozlpZfnu4Tnu4fnu5PmnoTjgIIKLSBDdXJyZW50IGRvY3Mg5Y+q5L+d55WZ5LuN57qm5p2f5Luj56CB55qE6KeE5YiZ77yb6K6h5YiSL+WuoeiuoeWujOaIkOWQjuW/hemhu+agh+iusCBIaXN0b3JpY2FsL1N1cGVyc2VkZWTvvIzkuI3lvpfnu6fnu63kvZzkuLrlvZPliY3lrp7njrAgQXV0aG9yaXR544CCCgo='
+          $devB64 = 'MjYuICoqUHJlZmVyIGV4dGVuc2lvbiBvdmVyIHBhcmFsbGVsIGZyYW1ld29ya3MuKiogTmV3IHdvcmsgZXh0ZW5kcyB0aGUgZXhpc3RpbmcgUnVudGltZSAvIFNlc3Npb24gLyBTZXJ2aWNlIC8gUG9saWN5IG93bmVyIHVubGVzcyBhIGRlZGljYXRlZCBhcmNoaXRlY3R1cmUgR2F0ZSBwcm92ZXMgdGhlIGN1cnJlbnQgb3duZXIgY2Fubm90IGNhcnJ5IHRoZSByZXNwb25zaWJpbGl0eS4KMjcuICoqT25lIHBvbGljeSwgb25lIGF1dGhvcml0eS4qKiBGb3JtYXQgbGlzdHMsIGJhZGdlIHBhcnRpY2lwYXRpb24sIHJlbGVhc2UtdmFsaWRhdGlvbiB0YXJnZXRzLCBpbnN0YWxsZXIgZWZmZWN0aXZlIHNvdXJjZXMgYW5kIFJlc3RvcmUgYXV0aG9yaXR5IGlkZW50aWZpZXJzIG11c3Qgbm90IGJlIGluZGVwZW5kZW50bHkgZHVwbGljYXRlZC4gRGVyaXZlZCBsaXN0cyBhcmUgZ2VuZXJhdGVkIG9yIGNvbnRyYWN0LWNoZWNrZWQgYWdhaW5zdCB0aGUgYXV0aG9yaXR5LgoyOC4gKipIZWxwZXJzIG5ldmVyIGJlY29tZSBzdGF0ZSBvd25lcnMgYnkgY29udmVuaWVuY2UuKiogQSBoZWxwZXIvc2VydmljZS9hZGFwdGVyIG1heSBleGVjdXRlLCBjb252ZXJ0LCBjYWNoZSBvciB0cmFuc3BvcnQsIGJ1dCBtYXkgbm90IGFjcXVpcmUgVUkvc2Vzc2lvbi9oaXN0b3J5L2dlbmVyYXRpb24vcGVyc2lzdGVudCBvd25lcnNoaXAgbWVyZWx5IGJlY2F1c2UgdGhlIGNhbGwgcGF0aCBpcyBjb252ZW5pZW50LgoyOS4gKipSZXBvc2l0b3J5IHJvb3Qgc3RheXMgZW50cnktb25seS4qKiBUZXN0IGZpeHR1cmVzIGxpdmUgdW5kZXIgYHRvb2xzL3Rlc3RzL2ZpeHR1cmVzLzxzdWJzeXN0ZW0+L2A7IHJ1bnRpbWUvdGVzdCBvdXRwdXRzIGxpdmUgaW4gaWdub3JlZCBvdXRwdXQgZGlyZWN0b3JpZXMuIFBhdGNoZXMsIGxvZ3MsIHNjcmVlbnNob3RzIGFuZCBhZC1ob2MgY29tcGFyaXNvbiBpbWFnZXMgYXJlIG5vdCBzb3VyY2Utcm9vdCBhc3NldHMuCjMwLiAqKk5ldyBzdWJzeXN0ZW0gZmlsZXMgcmVxdWlyZSBhbiBvd25lciBhbmQgYSBob21lLioqIEJlZm9yZSBhZGRpbmcgbW9yZSB0aGFuIGEgZmV3IHByb2R1Y3Rpb24gZmlsZXMsIGlkZW50aWZ5IHRoZSBleGlzdGluZyBvd25lciBhbmQgc3Vic3lzdGVtIGRpcmVjdG9yeTsgZG8gbm90IGdyb3cgYSBzZWNvbmQgZmxhdCBmcmFtZXdvcmsgaW4gcm9vdCwgYHNyYy9tYWluLmNwcGAsIG9yIGB0b29scy9gLgozMS4gKipDb21wbGV0ZWQgcGxhbnMgc3RvcCBiZWluZyBjdXJyZW50IGF1dGhvcml0eS4qKiBGaW5pc2hlZCBtaWdyYXRpb24vYXVkaXQvcGxhbiBkb2N1bWVudHMgYXJlIG1hcmtlZCBIaXN0b3JpY2FsL1N1cGVyc2VkZWQ7IG9ubHkgY3VycmVudCBhcmNoaXRlY3R1cmUvY29udHJhY3QgZG9jdW1lbnRzIG1heSBkZWZpbmUgb25nb2luZyBiZWhhdmlvci4KCg=='
 
           $agentsPath = Join-Path $PWD 'AGENTS.md'
           $agents = [System.IO.File]::ReadAllText($agentsPath)
-          if ($agents.Contains('## Repository Structure / Framework Discipline')) {
-            throw 'AGENTS.md already contains Repository Structure / Framework Discipline; refusing duplicate insertion'
-          }
-          $agentsMarker = '## 接管、续跑与 GitHub 长任务'
-          if (-not $agents.Contains($agentsMarker)) { throw 'AGENTS insertion marker missing' }
-          $agentsSection = @(
-            '## Repository Structure / Framework Discipline',
-            '- 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。',
-            '- 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。',
-            '- Production helper 只执行、适配或传输，不反向拥有 UI、Session、History、Generation 或 Persistent state；Service 执行，Runtime/Session 决策，ViewerApp 只组合。',
-            '- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；正式 fixture 放 `tools/tests/fixtures/<subsystem>/`，运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。',
-            '- patch、日志、截图、临时输出、人工对比图不得提交到仓库根目录。',
-            '- 新 subsystem 若需要新增超过 2–3 个 production 文件，先确认目录归属与唯一 owner；不得继续把 root、`src/main.cpp` 或 `tools/` 平铺成第二套组织结构。',
-            '- Current docs 只保留仍约束代码的规则；计划/审计完成后必须标记 Historical/Superseded，不得继续作为当前实现 Authority。',
-            ''
-          ) -join "`n"
-          $agents = $agents.Replace($agentsMarker, $agentsSection + "`n" + $agentsMarker)
+          if ($agents.Contains('## Repository Structure / Framework Discipline')) { throw 'AGENTS section already exists' }
+          $archPos = $agents.IndexOf('## Architecture First')
+          if ($archPos -lt 0) { throw 'Architecture First marker missing' }
+          $nextHeading = $agents.IndexOf("`n## ", $archPos + 1)
+          if ($nextHeading -lt 0) { throw 'Next AGENTS heading missing' }
+          $agentsSection = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($agentsB64))
+          $agents = $agents.Insert($nextHeading + 1, $agentsSection)
           [System.IO.File]::WriteAllText($agentsPath, $agents, $utf8NoBom)
 
           $devRulesPath = Join-Path $PWD 'docs\QIEWER_DEVELOPMENT_RULES.md'
           $devRules = [System.IO.File]::ReadAllText($devRulesPath)
-          if ($devRules.Contains('26. **Prefer extension over parallel frameworks.**')) {
-            throw 'QIEWER_DEVELOPMENT_RULES.md already contains Phase5 rules; refusing duplicate insertion'
-          }
+          if ($devRules.Contains('26. **Prefer extension over parallel frameworks.**')) { throw 'Development rules already exist' }
           $devMarker = '## Dependency status at PR14 baseline'
-          if (-not $devRules.Contains($devMarker)) { throw 'Development Rules insertion marker missing' }
-          $devSection = @(
-            '26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.',
-            '27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.',
-            '28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.',
-            '29. **Repository root stays entry-only.** Test fixtures live under `tools/tests/fixtures/<subsystem>/`; runtime/test outputs live in ignored output directories. Patches, logs, screenshots and ad-hoc comparison images are not source-root assets.',
-            '30. **New subsystem files require an owner and a home.** Before adding more than a few production files, identify the existing owner and subsystem directory; do not grow a second flat framework in root, `src/main.cpp`, or `tools/`.',
-            '31. **Completed plans stop being current authority.** Finished migration/audit/plan documents are marked Historical/Superseded; only current architecture/contract documents may define ongoing behavior.',
-            ''
-          ) -join "`n"
-          $devRules = $devRules.Replace($devMarker, $devSection + "`n" + $devMarker)
+          $devPos = $devRules.IndexOf($devMarker)
+          if ($devPos -lt 0) { throw 'Development Rules marker missing' }
+          $devSection = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($devB64))
+          $devRules = $devRules.Insert($devPos, $devSection)
           [System.IO.File]::WriteAllText($devRulesPath, $devRules, $utf8NoBom)
 
           foreach ($f in $rawArtifacts) {
