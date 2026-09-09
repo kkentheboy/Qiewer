@@ -21,7 +21,7 @@ if not defined PYTHON_EXE (
   echo Install Python or make python.exe available on PATH.
   goto :failed
 )
-"%PYTHON_EXE%" tools\validate_source.py
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
 if errorlevel 1 goto :failed
 if exist "tools\test_v499_ai_element_workspace_contract.py" (
   "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
@@ -171,7 +171,7 @@ call :require_artifact "build\QiewerPdfWorker.exe"
 if errorlevel 1 goto :failed
 
 pushd build
-"%CTEST_EXE%" --output-on-failure
+"%CTEST_EXE%" --output-on-failure -LE soak
 set "TEST_ERROR=%ERRORLEVEL%"
 popd
 if not "%TEST_ERROR%"=="0" goto :failed
@@ -248,6 +248,10 @@ if not "%GUI_STRESS_ERROR%"=="0" goto :failed
 set "ZOOM_STRESS_ERROR=%ERRORLEVEL%"
 if not "%ZOOM_STRESS_ERROR%"=="0" goto :failed
 
+rem G5 long stability is scope-fingerprinted; unchanged 3D scope reuses prior PASS evidence.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Soak -BuildDir build
+if errorlevel 1 goto :failed
+
 mkdir dist 2>nul
 copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
 copy /y "build\QiewerPdfWorker.exe" "dist\QiewerPdfWorker.exe" >nul
@@ -262,8 +266,6 @@ copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
 copy /y "build\QiewerModelPreviewHost.exe" "dist\QiewerModelPreviewHost.exe" >nul
-copy /y "tools\register_open_with.bat" "dist\register_open_with.bat" >nul
-copy /y "tools\unregister_open_with.bat" "dist\unregister_open_with.bat" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed

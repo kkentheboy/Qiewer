@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "authority": "tools/run_validation.ps1",
+  "modes": {
+    "Preflight": "G0 cheap source/reference/syntax checks",
+    "Auto": "Classify changed files and run only required fast gates",
+    "Full": "G0 + build validation targets + CTest excluding soak",
+    "Soak": "Fingerprint-gated long stability tests only",
+    "Fingerprint": "Print current long-gate scope fingerprint"
+  },
+  "groups": {
+    "docs": ["AGENTS.md", "docs/**", "README.md"],
+    "validation": ["build_release.bat", "build_release_core.bat", "tools/run_validation.ps1", "tools/validation_policy.json", "tools/run_windows_validation.bat", "tools/test_*.py", "tools/validate_source*.py", ".github/workflows/**"],
+    "png": ["src/png_*", "src/custom_compression*", "src/compression_runtime*", "tools/test_png_worker.py"],
+    "thumbnail": ["thumbnail/**", "src/thumbnail_*", "tools/*thumbnail*", "src/image_format_policy.*"],
+    "restore": ["src/restore_*", "src/auto_optimize*", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
+    "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
+    "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
+    "installer": ["installer/**", "tools/qiewer-associations.ps1", "version.iss"],
+    "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "CMakeLists.txt"]
+  },
+  "soak": {
+    "label": "soak",
+    "evidence_path": "out/validation/soak-evidence.json",
+    "scope": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.cpp", "src/advanced_preview_host.h", "tools/model_preview_host.cpp", "CMakeLists.txt"],
+    "ignore_version_only_in": ["CMakeLists.txt"]
+  }
+}

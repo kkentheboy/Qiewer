@@ -55,6 +55,12 @@
 - 未经用户明确授权并再次确认具体命令/目标/影响，禁止修改 HKLM、HKCR、Program Files 或 Windows 目录。
 - 常规修改和生成物限制在项目目录及其构建/输出目录。
 
+## 验证分级 Authority
+- `tools/validation_policy.json` 是验证分类的机器 Authority，`tools/run_validation.ps1` 是统一执行入口；不得在 workflow / BAT 中再维护第二套独立分类表。
+- 所有改动先跑 G0 Preflight；普通完整 CTest 必须排除 `soak` 标签。长稳态测试只在对应 scope fingerprint 变化、显式强制或缺少有效 PASS 证据时执行。
+- 已 PASS 的长 Gate 可在 scope 未变化时复用；修文档、PNG/Release 脚本、Installer 或其它无关模块不得机械重跑 15 分钟 3D soak。
+- Release 脚本引用的 `tools/*.py|ps1|bat` 必须在任何编译前完成存在性和 Python syntax 校验，禁止运行十几分钟后才发现失效入口。
+
 ## 验证与交付
 - 共享小标、注册路由、Provider 版本或缓存修订号变化时必须新增/更新契约测试。
 - 使用真实 EXR、HDR、AI 及其他受影响样本做独立宿主验证，不能只测合成样本。
