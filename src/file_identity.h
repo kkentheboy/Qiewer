@@ -19,6 +19,9 @@ struct FileIdentityRecord {
     DWORD volumeSerialNumber = 0u;
     std::uint64_t fileIndex = 0u;
     std::int64_t changeTime = 0;
+    // Populated when the filesystem cannot provide a stable file id. It is
+    // part of the fallback identity together with size and last-write time.
+    std::wstring normalizedPath;
     bool hasStableFileId = false;
     bool hasChangeTime = false;
     bool valid = false;

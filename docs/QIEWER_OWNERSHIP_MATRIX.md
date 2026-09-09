@@ -34,6 +34,22 @@ Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A ro
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
 
+Restore-specific lifecycle clarification:
+
+- `ViewerApp` owns the `RestoreExecutionService` and `RestoreArtifactCache`
+  instances; neither is process-global and the adapter never constructs a
+  fallback service.
+- The workspace/request owner owns request id, generation invalidation,
+  cancellation, and `CanCommit`; a completed SDK call is discarded when that
+  check fails.
+- `RestoreArtifactCache` owns its immutable artifact entries, LRU reclaim,
+  byte accounting, and cache-miss boundary. Reclaim removes old entries only;
+  it cannot change the pixels represented by an artifact id that still exists.
+- `ViewerApp` shuts down the Restore service after caller workers have joined.
+  A cache miss may fall back to a fresh Restore computation, which may receive
+  a new runtime artifact id without changing semantic history or render
+  identity.
+
 ## Rules
 
 1. Only the Current owner/writer may mutate the state in its row.

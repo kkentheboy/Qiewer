@@ -28,6 +28,9 @@ def function_body(source: str, name: str) -> str:
 assert "struct BadgeLayout" in BADGE
 layout = function_body(BADGE, "CalculateBadgeLayout")
 assert "bitmapWidth" in layout and "bitmapHeight" in layout
+font = function_body(BADGE, "CalculateBadgeFontHeight")
+assert "std::min(bitmapWidth, bitmapHeight)" in font, "badge font scale must use the short edge"
+assert "std::max(bitmapWidth, bitmapHeight)" not in font, "badge font scale must not use the long edge"
 for edge in ("left", "top", "right", "bottom"):
     assert edge in layout, f"badge layout must bound {edge}"
 

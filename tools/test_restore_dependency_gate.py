@@ -33,10 +33,14 @@ if "restoreExecutionService_" not in main:
     failures.append("ViewerApp does not own RestoreExecutionService")
 if "RestoreExecutionService& service" not in adapter:
     failures.append("adapter does not receive an explicit RestoreExecutionService")
+if re.search(r"RestoreExecutionService\s+scopedService|new\s+RestoreExecutionService|static\s+RestoreExecutionService", adapter):
+    failures.append("production Restore adapter constructs a hidden/scoped service")
 if "src/restore_artifact_cache.cpp" not in cmake:
     failures.append("RestoreArtifactCache is not part of the configured build")
 if "RestoreDiagnostics" not in edit_session_h or "restoreArtifact" not in edit_session_h:
     failures.append("edit state lacks explicit artifact/diagnostics boundary")
+if "QiewerReleaseValidationTargets" not in cmake:
+    failures.append("Release validation target aggregate is missing")
 
 if failures:
     for failure in failures:

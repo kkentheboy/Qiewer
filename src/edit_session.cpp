@@ -99,11 +99,7 @@ bool AutoPlanEqual(const AutoOptimizePlan& a, const AutoOptimizePlan& b) noexcep
 }
 
 AutoOptimizeIntent EffectiveIntent(const AutoOptimizeState& state) noexcept {
-    const bool explicitIntent = state.intent.enabled ||
-        !NearlyEqual(state.intent.correctionStrength, 1.0f) ||
-        !NearlyEqual(state.intent.saturationStrength, 1.0f) ||
-        !NearlyEqual(state.intent.denoiseStrength, 1.0f);
-    if (explicitIntent) return state.intent;
+    if (state.intentValid) return state.intent;
     return AutoOptimizeIntent{
         state.enabled,
         state.strength,
@@ -133,7 +129,7 @@ bool AutoStateIntentEqual(const AutoOptimizeState& a, const AutoOptimizeState& b
             ? a.restoreArtifact : a.plan.restoreArtifact;
         const RestoreArtifactRef& bb = b.restoreArtifact.Valid()
             ? b.restoreArtifact : b.plan.restoreArtifact;
-        if (aa.Valid() || bb.Valid()) return aa == bb;
+        if (aa.Valid() || bb.Valid()) return RestoreArtifactSemanticEqual(aa, bb);
         return true;
     }
 
@@ -428,6 +424,14 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
 
 } // namespace
 
+bool RestoreArtifactSemanticEqual(
+    const RestoreArtifactRef& left,
+    const RestoreArtifactRef& right) noexcept {
+    return left.sourceRevision == right.sourceRevision &&
+        left.engineVersion == right.engineVersion &&
+        left.renderSignature == right.renderSignature;
+}
+
 AutoOptimizeRenderKey BuildAutoOptimizeRenderKey(
     const AutoOptimizeState& state,
     std::uint64_t sourceRevision) noexcept {
@@ -442,7 +446,6 @@ AutoOptimizeRenderKey BuildAutoOptimizeRenderKey(
     const RestoreArtifactRef artifact = state.restoreArtifact.Valid()
         ? state.restoreArtifact : state.plan.restoreArtifact;
     if (artifact.Valid()) {
-        signature.Add(artifact.artifactId);
         signature.Add(artifact.engineVersion);
         signature.Add(artifact.renderSignature);
     }
@@ -672,7 +675,8 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const EditSessionState& state,
     const EditSessionRenderOptions& options,
     const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    RestoreExecutionService* restoreService) {
     if (errorMessage) errorMessage->clear();
     std::shared_ptr<DecodedImage> current = CloneImage(original);
     if (!current) return {};
@@ -684,7 +688,7 @@ std::shared_ptr<DecodedImage> RenderEditSession(
             *current, state.autoOptimize.plan,
             std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
             std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
-            shouldCancel, false);
+            shouldCancel, false, restoreService);
         if (!current) {
             if (errorMessage) *errorMessage = L"无法生成自动优化状态。";
             return {};

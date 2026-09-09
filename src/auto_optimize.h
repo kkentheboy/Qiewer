@@ -40,6 +40,12 @@ struct RestoreArtifactRef {
     bool operator!=(const RestoreArtifactRef& other) const noexcept { return !(*this == other); }
 };
 
+// Artifact ids identify an in-process cache entry only. These fields are the
+// semantic identity used by history, persistence, and render-key decisions.
+bool RestoreArtifactSemanticEqual(
+    const RestoreArtifactRef& left,
+    const RestoreArtifactRef& right) noexcept;
+
 // Runtime provenance/debug output.  This deliberately is not part of the
 // editable intent or render identity.  New SDK diagnostics belong here first;
 // they are promoted to intent only when they become true SDK inputs.

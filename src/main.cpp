@@ -10716,6 +10716,7 @@ private:
                 autoOptimizeStrength_ / 100.0f,
                 autoOptimizeColorStrength_ / 100.0f,
                 autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.intentValid = true;
             autoState.restoreArtifact = autoOptimizePlan_.restoreArtifact;
         }
         autoOptimizeBusy_ = false;
@@ -10850,6 +10851,7 @@ private:
                 autoOptimizeStrength_ / 100.0f,
                 autoOptimizeColorStrength_ / 100.0f,
                 autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.intentValid = true;
             autoState.strength = autoOptimizeStrength_ / 100.0f;
             autoState.luminanceStrength = autoOptimizeLuminanceStrength_ / 100.0f;
             autoState.colorStrength = autoOptimizeColorStrength_ / 100.0f;
@@ -16985,7 +16987,8 @@ void RefreshUiFeedbackTicker() {
                                                 if (!recipeSnapshot.Empty()) {
                                                     std::wstring recipeError;
                                                     auto rendered = fasticc::ApplyEditRecipe(
-                                                        *fullSource, recipeSnapshot, cancelled, &recipeError);
+                                                        *fullSource, recipeSnapshot, cancelled, &recipeError,
+                                                        &restoreExecutionService_);
                                                     if (rendered) {
                                                         fullSource = std::move(rendered);
                                                     } else if (!cancelled()) {
@@ -17394,6 +17397,7 @@ void RefreshUiFeedbackTicker() {
                     auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
                     state.enabled = state.planValid;
                     state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
+                    state.intentValid = true;
                     state.restoreArtifact = {};
                     state.restoreDiagnostics = {};
                     state.strength = 0.80f;
@@ -34333,12 +34337,9 @@ void RefreshUiFeedbackTicker() {
                 stateSnapshot.color.IsIdentity() && stateSnapshot.mask.IsIdentity() &&
                 stateSnapshot.crop.IsIdentity() && stateSnapshot.annotation.Empty();
             if (restoreOnly) {
-                const auto artifactKey = fasticc::RestoreArtifactCache::MakeKey(
-                    CurrentRestoreSourceIdentity(), editWorkspaceRuntime_.Recipe().revision,
-                    stateSnapshot.autoOptimize.restoreArtifact.engineVersion,
-                    1.0f, 1.0f, 1.0f);
-                const auto artifact = restoreArtifactCache_.Find(artifactKey);
-                if (artifact && artifact->ref == stateSnapshot.autoOptimize.restoreArtifact) {
+                const auto artifact = restoreArtifactCache_.Find(
+                    stateSnapshot.autoOptimize.restoreArtifact);
+                if (artifact) {
                     const float master = std::clamp(stateSnapshot.autoOptimize.strength, 0.0f, 1.0f);
                     preview = fasticc::ComposeAutoOptimizeComponents(
                         *editWorkspaceRuntime_.OriginalPreview(), *artifact->luminance,
@@ -34350,7 +34351,8 @@ void RefreshUiFeedbackTicker() {
             }
             std::wstring error;
             if (!preview) preview = fasticc::RenderEditSession(
-                *editWorkspaceRuntime_.OriginalPreview(), stateSnapshot, options, {}, &error);
+                *editWorkspaceRuntime_.OriginalPreview(), stateSnapshot, options, {}, &error,
+                &restoreExecutionService_);
             if (!preview) {
                 if (!error.empty()) ShowToast(error);
                 return false;
@@ -34401,6 +34403,7 @@ void RefreshUiFeedbackTicker() {
         autoState.planValid = true;
         autoState.enabled = true;
         autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f};
+        autoState.intentValid = true;
         autoState.restoreArtifact = plan.restoreArtifact;
         autoState.restoreDiagnostics = plan.restoreDiagnostics;
         autoState.strength = 0.80f;
@@ -38773,10 +38776,12 @@ void RefreshUiFeedbackTicker() {
                                 renderOptions.applyCropTransform = true;
                                 renderOptions.applyAnnotations = true;
                                 result->rendered = fasticc::RenderEditSession(
-                                    *renderSource, result->editSessionState, renderOptions, cancelled, &result->error);
+                                    *renderSource, result->editSessionState, renderOptions, cancelled, &result->error,
+                                    &restoreExecutionService_);
                             } else {
                                 result->rendered = fasticc::ApplyEditRecipe(
-                                    *renderSource, result->recipe, cancelled, &result->error);
+                                    *renderSource, result->recipe, cancelled, &result->error,
+                                    &restoreExecutionService_);
                             }
                         }
                     } else {
@@ -39871,6 +39876,7 @@ void RefreshUiFeedbackTicker() {
                 autoOptimizeStrength_ / 100.0f,
                 autoOptimizeColorStrength_ / 100.0f,
                 autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.intentValid = true;
             autoState.restoreArtifact = artifactRef;
             autoState.restoreDiagnostics = result->restoreDiagnostics;
         }
@@ -42316,7 +42322,8 @@ void RefreshUiFeedbackTicker() {
                                 result->result = E_FAIL;
                             } else if (!recipe.Empty()) {
                                 result->image = fasticc::ApplyEditRecipe(
-                                    *fullSource, recipe, cancelled, &result->error);
+                                    *fullSource, recipe, cancelled, &result->error,
+                                    &restoreExecutionService_);
                             } else {
                                 result->image = std::move(fullSource);
                             }
@@ -46975,7 +46982,8 @@ void StartCustomCompression() {
                             if (SUCCEEDED(hr) && source && !cancelled()) {
                                 std::wstring error;
                                 result->image = fasticc::ApplyEditRecipe(
-                                    *source, recipe, cancelled, &error);
+                                    *source, recipe, cancelled, &error,
+                                    &restoreExecutionService_);
                                 if (!result->image) {
                                     if (!error.empty()) {
                                         fasticc::AppendDiagnosticLog(L"EDIT_UPGRADE", error);

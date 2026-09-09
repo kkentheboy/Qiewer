@@ -80,7 +80,9 @@ inline COLORREF ColorForLabel(const std::wstring& label) noexcept {
 
 inline int CalculateBadgeFontHeight(int bitmapWidth, int bitmapHeight) noexcept {
     if (bitmapWidth <= 0 || bitmapHeight <= 0) return 0;
-    const int referenceSize = std::max(bitmapWidth, bitmapHeight);
+    // The short edge is the stable visual scale. Using the long edge makes a
+    // badge consume almost the entire height on panoramic thumbnails.
+    const int referenceSize = std::min(bitmapWidth, bitmapHeight);
     const std::int64_t scaledFont =
         (static_cast<std::int64_t>(referenceSize) * 23ll + 128ll) / 256ll;
     return static_cast<int>(std::clamp<std::int64_t>(

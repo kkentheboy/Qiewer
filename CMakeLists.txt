@@ -1286,6 +1286,23 @@ endif()
 add_test(NAME QiewerEditHistoryTests COMMAND QiewerEditHistoryTests)
 
 if(WIN32)
+    add_executable(QiewerThumbnailBadgeTests
+        tools/tests/test_thumbnail_badge.cpp)
+    target_compile_features(QiewerThumbnailBadgeTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerThumbnailBadgeTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerThumbnailBadgeTests PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        set_property(TARGET QiewerThumbnailBadgeTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerThumbnailBadgeTests PRIVATE
+            /W4 /WX /permissive- /utf-8 /UNDEBUG)
+    endif()
+    add_test(NAME QiewerThumbnailBadgeTests COMMAND QiewerThumbnailBadgeTests)
+endif()
+
+if(WIN32)
     add_executable(QiewerOcrTests
         tools/tests/test_ocr.cpp
         src/ocr/tencent_ocr_auth.cpp
@@ -1439,6 +1456,42 @@ foreach(qiewer_test_target IN LISTS QIEWER_CPP_TEST_TARGETS)
         target_compile_definitions(${qiewer_test_target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
 endforeach()
+
+# Single CMake authority for every executable that CTest may launch. Release
+# packaging depends on this aggregate so adding a test cannot silently leave
+# its executable unbuilt and turn into a misleading CTest "Not Run" result.
+set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
+    ${QIEWER_CPP_TEST_TARGETS}
+    QiewerRawCoreTests
+    QiewerRawCudaDriverTests
+    QiewerThumbnailBadgeTests
+    QiewerThumbnail
+    QiewerCmykThumbnail
+    QiewerAiPreviewHost
+    QiewerModelPreviewHost
+    QiewerThumbnailRegistrationProbe
+    QiewerThumbnailProviderProbe
+    QiewerPdfWorker
+    QiewerRecipeSaveRuntimeTests
+    QiewerOcrTests
+    QiewerPreviewPbrTests
+    QiewerModelWorkerTests
+    QiewerModelWorkerHostCrashTests
+    QiewerModelWorkerSoakTests
+    QiewerPsdQuickEditTests
+    QiewerPsdBackendBoundaryTests
+    QiewerAiElementEditTests
+    QiewerAiRetainedSceneTests
+    QiewerPdfWorkerSmokeTests
+    QiewerPdfWorkerFacadeTests)
+set(QIEWER_RELEASE_VALIDATION_TARGETS)
+foreach(qiewer_validation_target IN LISTS QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES)
+    if(TARGET ${qiewer_validation_target})
+        list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS ${qiewer_validation_target})
+    endif()
+endforeach()
+add_custom_target(QiewerReleaseValidationTargets
+    DEPENDS ${QIEWER_RELEASE_VALIDATION_TARGETS})
 
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test(NAME QiewerPr07QiewerDocumentContract

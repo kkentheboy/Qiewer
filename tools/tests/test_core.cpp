@@ -10,6 +10,7 @@
 #include "../../src/preview_proxy.h"
 #include "../../src/edit_recipe.h"
 #include "../../src/edit_session.h"
+#include "../../src/restore_engine.h"
 #include "../../src/thread_pool.h"
 #include "../../src/sequence_runtime.h"
 #include "../../src/split_detector.h"
@@ -862,6 +863,7 @@ void TestChromaKey() {
 
 void TestAutoOptimize() {
     using namespace fasticc;
+    RestoreExecutionService restoreService;
     DecodedImage image = MakeGradientImage(96, 64);
     image.fromRawPreview = true;
     image.fromPsdPreview = true;
@@ -883,9 +885,9 @@ void TestAutoOptimize() {
 
     CHECK(!ApplyAutoOptimize(
         image, optimize, 1.0f, []() { return true; }));
-    const auto output = ApplyAutoOptimize(image, optimize, 1.0f);
+    const auto output = ApplyAutoOptimize(image, optimize, 1.0f, {}, true, &restoreService);
     CHECK(output && output->srgbPixels.size() == image.srgbPixels.size());
-    const auto halfIntegrated = ApplyAutoOptimize(image, optimize, 0.5f, {}, false);
+    const auto halfIntegrated = ApplyAutoOptimize(image, optimize, 0.5f, {}, false, &restoreService);
     const auto halfReference = BlendImages(image, *output, 0.5f, false);
     CHECK(halfIntegrated && halfReference);
     CHECK(halfIntegrated->srgbPixels.size() == halfReference->srgbPixels.size());
@@ -925,7 +927,8 @@ void TestAutoOptimize() {
     translucent.displayPixels = translucent.srgbPixels;
     AutoOptimizePlan translucentPlan;
     CHECK(BuildAutoOptimizePlan(translucent, translucentPlan));
-    const auto translucentOutput = ApplyAutoOptimize(translucent, translucentPlan, 1.0f);
+    const auto translucentOutput = ApplyAutoOptimize(
+        translucent, translucentPlan, 1.0f, {}, true, &restoreService);
     CHECK(translucentOutput);
     for (std::size_t offset = 0; offset < translucentOutput->srgbPixels.size(); offset += 4u) {
         const BYTE alpha = translucentOutput->srgbPixels[offset + 3];
@@ -1015,7 +1018,8 @@ void TestAutoOptimize() {
     AutoOptimizePlan castPlan;
     CHECK(BuildAutoOptimizePlan(castImage, castPlan));
     CHECK(castPlan.restoreEngineActive);
-    const auto castRestored = ApplyAutoOptimize(castImage, castPlan, 1.0f);
+    const auto castRestored = ApplyAutoOptimize(
+        castImage, castPlan, 1.0f, {}, true, &restoreService);
     CHECK(castRestored != nullptr);
 }
 
@@ -2206,6 +2210,7 @@ void TestOklchBlackWhitePreview() {
 
 void TestSplitAutoOptimizeAndInvert() {
     using namespace fasticc;
+    RestoreExecutionService restoreService;
     DecodedImage source = MakeGradientImage(64u, 48u);
     AutoOptimizePlan plan;
     plan.whiteBalanceApplied = true;
@@ -2221,8 +2226,8 @@ void TestSplitAutoOptimizeAndInvert() {
     CHECK(source.srgbPixels.size() == 64u * 48u * 4u);
     CHECK(BuildAutoOptimizePlan(source, plan));
 
-    auto lum = ApplyAutoOptimizeSplit(source, plan, 1.0f, 0.0f, {}, false);
-    auto color = ApplyAutoOptimizeSplit(source, plan, 0.0f, 1.0f, {}, false);
+    auto lum = ApplyAutoOptimizeSplit(source, plan, 1.0f, 0.0f, {}, false, &restoreService);
+    auto color = ApplyAutoOptimizeSplit(source, plan, 0.0f, 1.0f, {}, false, &restoreService);
     CHECK(lum != nullptr);
     CHECK(color != nullptr);
     CHECK(lum->srgbPixels != source.srgbPixels);
@@ -2231,7 +2236,7 @@ void TestSplitAutoOptimizeAndInvert() {
 
     std::shared_ptr<DecodedImage> combinedLum;
     std::shared_ptr<DecodedImage> combinedColor;
-    CHECK(BuildAutoOptimizeComponents(source, plan, combinedLum, combinedColor, {}, false));
+    CHECK(BuildAutoOptimizeComponents(source, plan, combinedLum, combinedColor, {}, false, &restoreService));
     CHECK(combinedLum != nullptr && combinedColor != nullptr);
     CHECK(combinedLum->displayPixels.empty());
     CHECK(combinedColor->displayPixels.empty());

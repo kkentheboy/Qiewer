@@ -128,12 +128,10 @@ rem retaining the same MSVC compiler, linker, manifest, and release flags.
 if errorlevel 1 goto :failed
 set "QIEWER_EXE=build\Qiewer.exe"
 
-rem Build the /WX test targets and the thumbnail validation targets before
-rem running CTest.  CTest does not build missing test executables itself.
-for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorker QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
-  call :build_target %%T
-  if errorlevel 1 goto :failed
-)
+rem Build every C++ test executable through the CMake target authority before
+rem running CTest. CTest does not build missing test executables itself.
+call :build_target QiewerReleaseValidationTargets
+if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerCoreTests.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerOcrTests.exe"

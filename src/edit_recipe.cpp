@@ -593,7 +593,8 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const DecodedImage& source,
     const EditRecipe& recipe,
     const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    RestoreExecutionService* restoreService) {
     if (errorMessage) errorMessage->clear();
     if (recipe.operations.empty()) return std::make_shared<DecodedImage>(source);
     const DecodedImage* current = &source;
@@ -628,7 +629,8 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
             case EditOperationKind::AutoOptimize:
                 next = ApplyAutoOptimizeSplit(*current, operation.autoPlan,
                     std::clamp(operation.luminanceStrength, 0.0f, 1.0f),
-                    std::clamp(operation.colorStrength, 0.0f, 1.0f), shouldCancel, false);
+                    std::clamp(operation.colorStrength, 0.0f, 1.0f), shouldCancel, false,
+                    restoreService);
                 break;
             case EditOperationKind::Crop:
                 next = CropImage(*current, operation, shouldCancel);

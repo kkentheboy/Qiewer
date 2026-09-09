@@ -1,7 +1,10 @@
 #include "edit_session.h"
 #include "restore_artifact_cache.h"
+#include <atomic>
 #include <iostream>
 #include <string>
+#include <thread>
+#include <vector>
 using namespace fasticc;
 int main(){
     bool ok=true; EditSession s; s.Begin(4000,3000);
@@ -129,6 +132,124 @@ int main(){
     const auto equivalentArtifactKey = RestoreArtifactCache::MakeKey(11u, 7u, 1u, 0.50004f, 0.80004f, 0.90004f);
     const auto artifactHit = artifactCache.Find(equivalentArtifactKey);
     ok &= artifactHit && artifactHit->ref == artifactRef && artifactHit->luminance == artifactLum;
+
+    // Runtime ids are not semantic identity. Different ids with the same
+    // revision/engine/signature must remain history- and render-equivalent.
+    const RestoreArtifactRef semanticA{17u, 7u, 1u, 99u};
+    const RestoreArtifactRef semanticB{18u, 7u, 1u, 99u};
+    const RestoreArtifactRef semanticSignatureChange{18u, 7u, 1u, 100u};
+    const RestoreArtifactRef semanticEngineChange{18u, 7u, 2u, 99u};
+    ok &= RestoreArtifactSemanticEqual(semanticA, semanticB);
+    ok &= !RestoreArtifactSemanticEqual(semanticA, semanticSignatureChange);
+    ok &= !RestoreArtifactSemanticEqual(semanticA, semanticEngineChange);
+    EditSessionState semanticStateA{};
+    EditSessionState semanticStateB{};
+    semanticStateA.autoOptimize.enabled = semanticStateB.autoOptimize.enabled = true;
+    semanticStateA.autoOptimize.planValid = semanticStateB.autoOptimize.planValid = true;
+    semanticStateA.autoOptimize.plan.restoreEngineActive = semanticStateB.autoOptimize.plan.restoreEngineActive = true;
+    semanticStateA.autoOptimize.restoreArtifact = semanticA;
+    semanticStateB.autoOptimize.restoreArtifact = semanticB;
+    ok &= HistoryEquivalent(semanticStateA, semanticStateB);
+    ok &= PersistentEquivalent(semanticStateA, semanticStateB);
+    semanticStateB.autoOptimize.restoreArtifact = semanticSignatureChange;
+    ok &= !HistoryEquivalent(semanticStateA, semanticStateB);
+
+    AutoOptimizeState renderA{};
+    AutoOptimizeState renderB{};
+    renderA.enabled = renderB.enabled = true;
+    renderA.planValid = renderB.planValid = true;
+    renderA.plan.restoreEngineActive = renderB.plan.restoreEngineActive = true;
+    renderA.restoreArtifact = semanticA;
+    renderB.restoreArtifact = semanticB;
+    ok &= BuildAutoOptimizeRenderKey(renderA, 7u) == BuildAutoOptimizeRenderKey(renderB, 7u);
+
+    // Explicit intent remains authoritative even when every value equals its
+    // neutral default; it must not fall back to the legacy scalar view.
+    EditSessionState explicitIntent{};
+    explicitIntent.autoOptimize.intentValid = true;
+    explicitIntent.autoOptimize.intent = AutoOptimizeIntent{false, 1.0f, 1.0f, 1.0f};
+    explicitIntent.autoOptimize.enabled = true;
+    explicitIntent.autoOptimize.strength = 0.5f;
+    EditSessionState legacyIntent = explicitIntent;
+    legacyIntent.autoOptimize.intentValid = false;
+    ok &= !HistoryEquivalent(explicitIntent, legacyIntent);
+
+    // Same semantic key is immutable, while a different key gets a new
+    // runtime id. Find(ref) also rejects a matching id with wrong semantics.
+    artifactCache.Clear();
+    auto firstLum = std::make_shared<DecodedImage>();
+    auto firstColor = std::make_shared<DecodedImage>();
+    firstLum->srgbPixels = {1u, 2u, 3u, 4u};
+    firstColor->srgbPixels = {5u, 6u, 7u, 8u};
+    const auto immutableRef = artifactCache.Store(artifactKey, firstLum, firstColor);
+    auto replacementLum = std::make_shared<DecodedImage>();
+    auto replacementColor = std::make_shared<DecodedImage>();
+    replacementLum->srgbPixels = {9u, 9u, 9u, 9u};
+    replacementColor->srgbPixels = {10u, 10u, 10u, 10u};
+    ok &= artifactCache.Store(artifactKey, replacementLum, replacementColor).artifactId == immutableRef.artifactId;
+    const auto immutableHit = artifactCache.Find(immutableRef);
+    ok &= immutableHit && immutableHit->luminance->srgbPixels == firstLum->srgbPixels;
+    ok &= !artifactCache.Find(RestoreArtifactRef{immutableRef.artifactId, 999u, immutableRef.engineVersion, immutableRef.renderSignature});
+    const auto secondKey = RestoreArtifactCache::MakeKey(12u, 7u, 1u, 0.5f, 0.8f, 0.9f);
+    const auto secondRef = artifactCache.Store(secondKey, firstLum, firstColor);
+    ok &= secondRef.Valid() && secondRef.artifactId != immutableRef.artifactId;
+    artifactCache.SetBudgetBytes(8u);
+    ok &= artifactCache.UsageBytes() <= 8u && artifactCache.Size() == 1u;
+    artifactCache.Clear();
+    ok &= !artifactCache.Find(secondRef);
+    const auto afterClearRef = artifactCache.Store(artifactKey, firstLum, firstColor);
+    ok &= afterClearRef.Valid() && afterClearRef.artifactId != immutableRef.artifactId;
+
+    // LRU ordering is based on successful Find/Store use, not unordered-map
+    // iteration. Touch A, then trim three entries to two: B is the victim.
+    artifactCache.Clear();
+    artifactCache.SetBudgetBytes(1024u * 1024u);
+    const auto keyA = RestoreArtifactCache::MakeKey(101u, 1u, 1u, 1.0f, 1.0f, 1.0f);
+    const auto keyB = RestoreArtifactCache::MakeKey(102u, 1u, 1u, 1.0f, 1.0f, 1.0f);
+    const auto keyC = RestoreArtifactCache::MakeKey(103u, 1u, 1u, 1.0f, 1.0f, 1.0f);
+    const auto refA = artifactCache.Store(keyA, firstLum, firstColor);
+    const auto refB = artifactCache.Store(keyB, firstLum, firstColor);
+    const auto refC = artifactCache.Store(keyC, firstLum, firstColor);
+    ok &= static_cast<bool>(artifactCache.Find(keyA));
+    artifactCache.Trim(2u);
+    ok &= artifactCache.Find(refA) && artifactCache.Find(refC) && !artifactCache.Find(refB);
+
+    // Internal locking must make mixed operations safe and leave accounting
+    // consistent. The test intentionally uses independent keys per worker.
+    artifactCache.Clear();
+    artifactCache.SetBudgetBytes(1024u * 1024u);
+    std::atomic<bool> concurrentOk{true};
+    std::vector<std::thread> workers;
+    for (std::uint64_t worker = 0u; worker < 4u; ++worker) {
+        workers.emplace_back([&artifactCache, &concurrentOk, worker]() {
+            for (std::uint64_t item = 0u; item < 32u; ++item) {
+                const auto key = RestoreArtifactCache::MakeKey(
+                    1000u + worker * 100u + item, 2u, 1u, 1.0f, 1.0f, 1.0f);
+                auto luminance = std::make_shared<DecodedImage>();
+                auto color = std::make_shared<DecodedImage>();
+                luminance->srgbPixels.resize(16u, 1u);
+                color->srgbPixels.resize(16u, 2u);
+                const auto ref = artifactCache.Store(key, std::move(luminance), std::move(color));
+                if (!ref.Valid() || !artifactCache.Find(ref)) concurrentOk.store(false);
+                if ((item & 7u) == 0u) artifactCache.TrimToBytes(1024u * 1024u);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    ok &= concurrentOk.load() && artifactCache.UsageBytes() <= artifactCache.BudgetBytes();
+
+    // A single artifact larger than the soft budget remains available; a
+    // repeated Store of the same key must not evict and immediately recompute it.
+    artifactCache.Clear();
+    artifactCache.SetBudgetBytes(8u);
+    auto oversizedLum = std::make_shared<DecodedImage>();
+    auto oversizedColor = std::make_shared<DecodedImage>();
+    oversizedLum->srgbPixels.resize(16u, 3u);
+    oversizedColor->srgbPixels.resize(16u, 4u);
+    const auto oversizedRef = artifactCache.Store(keyA, oversizedLum, oversizedColor);
+    ok &= oversizedRef.Valid() && artifactCache.Size() == 1u && artifactCache.UsageBytes() > 8u;
+    ok &= artifactCache.Store(keyA, firstLum, firstColor).artifactId == oversizedRef.artifactId;
+    ok &= artifactCache.Find(oversizedRef) != nullptr;
 
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;
 }

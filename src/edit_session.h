@@ -28,6 +28,7 @@ struct AutoOptimizeState {
     // Explicit semantic payloads introduced during the compatibility
     // migration. The scalar fields below remain the legacy UI view until all
     // callers have moved to intent/artifact refs.
+    bool intentValid = false;
     AutoOptimizeIntent intent{};
     RestoreArtifactRef restoreArtifact{};
     RestoreDiagnostics restoreDiagnostics{};
@@ -218,7 +219,8 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const EditSessionState& state,
     const EditSessionRenderOptions& options = {},
     const std::function<bool()>& shouldCancel = {},
-    std::wstring* errorMessage = nullptr);
+    std::wstring* errorMessage = nullptr,
+    RestoreExecutionService* restoreService = nullptr);
 
 RedactPoint MapRenderedPointToOriginal(
     float renderedU,

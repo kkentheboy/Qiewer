@@ -280,8 +280,11 @@ bool BuildAutoOptimizePlan(const DecodedImage& source, AutoOptimizePlan& plan, c
 
 bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizePlan& plan, std::shared_ptr<DecodedImage>& luminanceOptimized, std::shared_ptr<DecodedImage>& colorOptimized, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, RestoreDiagnostics* restoreDiagnostics) {
     luminanceOptimized.reset(); colorOptimized.reset(); if (!plan.restoreEngineActive) return false;
-    RestoreExecutionService scopedService;
-    RestoreExecutionService& service = restoreService ? *restoreService : scopedService;
+    // Restore SDK execution must come from the composition owner. A missing
+    // service is a caller contract error, never a reason to create a scoped
+    // or process-local fallback context.
+    if (!restoreService) return false;
+    RestoreExecutionService& service = *restoreService;
     RestoreRun run; const RestoreSdkRunStatus status = RunRestore(source, service, shouldCancel, run);
     if (status == RestoreSdkRunStatus::Cancelled) return false;
     if (status != RestoreSdkRunStatus::Success) {

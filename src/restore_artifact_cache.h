@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace fasticc {
@@ -24,8 +25,8 @@ struct RestoreArtifactKey {
 
 struct RestoreArtifact {
     RestoreArtifactRef ref{};
-    std::shared_ptr<DecodedImage> luminance;
-    std::shared_ptr<DecodedImage> color;
+    std::shared_ptr<const DecodedImage> luminance;
+    std::shared_ptr<const DecodedImage> color;
 };
 
 class RestoreArtifactCache final {
@@ -44,13 +45,18 @@ public:
         std::uint32_t inputColorContractVersion = 1u) noexcept;
 
     std::shared_ptr<const RestoreArtifact> Find(const RestoreArtifactKey& key) const;
+    std::shared_ptr<const RestoreArtifact> Find(const RestoreArtifactRef& ref) const;
     RestoreArtifactRef Store(
         const RestoreArtifactKey& key,
         std::shared_ptr<DecodedImage> luminance,
         std::shared_ptr<DecodedImage> color);
     void Clear() noexcept;
     void Trim(std::size_t maximumEntries = 8u) noexcept;
-    std::size_t Size() const noexcept { return entries_.size(); }
+    std::size_t TrimToBytes(std::size_t maximumBytes) noexcept;
+    std::size_t UsageBytes() const noexcept;
+    std::size_t BudgetBytes() const noexcept;
+    void SetBudgetBytes(std::size_t budgetBytes) noexcept;
+    std::size_t Size() const noexcept;
 
 private:
     struct KeyHash {
@@ -58,12 +64,19 @@ private:
     };
     struct Entry {
         RestoreArtifact artifact;
+        std::size_t byteSize = 0u;
         std::uint64_t lastUse = 0u;
     };
 
-    std::unordered_map<RestoreArtifactKey, Entry, KeyHash> entries_;
+    std::size_t TrimToBytesLocked(std::size_t maximumBytes) noexcept;
+
+    mutable std::mutex mutex_;
+    mutable std::unordered_map<std::uint64_t, Entry> artifactsById_;
+    std::unordered_map<RestoreArtifactKey, std::uint64_t, KeyHash> idByKey_;
+    std::size_t usageBytes_ = 0u;
+    std::size_t budgetBytes_ = 128u * 1024u * 1024u;
     std::uint64_t nextArtifactId_ = 1u;
-    std::uint64_t useCounter_ = 0u;
+    mutable std::uint64_t useCounter_ = 0u;
 };
 
 } // namespace fasticc

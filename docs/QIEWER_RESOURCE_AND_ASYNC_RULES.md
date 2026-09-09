@@ -90,6 +90,21 @@ Workers do not own current file, page, zoom, selection, tool, mode, document dir
 
 For 3D, `AdvancedPreviewHost` remains path/generation/mode/presentation authority. For ordinary PDF, `PdfSessionRuntime` remains page/zoom/selection/generation authority. RAW worker executes RawCore but does not become Viewer authority.
 
+## 7.1 Restore artifact memory and cache-miss boundary
+
+`ViewerApp` owns the `RestoreArtifactCache` instance. The cache is internally
+thread-safe, counts luminance and color pixel buffers, and applies a bounded
+LRU budget. It stores immutable artifact payloads: storing the same semantic
+key returns the existing artifact and never replaces its pixels. A `Find` by
+artifact reference validates the artifact id and semantic revision/engine/
+signature before returning it.
+
+Eviction is allowed to create a cache miss. The owning render path may then
+recompute through the composition-owned `RestoreExecutionService`; the new
+runtime id is not a history, dirty-state, or render-key input. This is a
+bounded-RAM guarantee, not a claim that an evicted artifact is permanently
+available for pixel-perfect replay.
+
 ## 8. ResourceLease and handles
 
 IPC surface transport uses explicit `ResourceId`/`LeaseId`, descriptor and transferred handle. Rules:
