@@ -11,6 +11,8 @@ void EditWorkspaceRuntime::BeginWorkspace(
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
     CancelPrepare();
+    closing_.store(false, std::memory_order_release);
+    CancelRestoreRequest();
     ClearRenderedPreviewCache();
     contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
     originalPreview_ = std::move(originalPreview);
@@ -40,6 +42,8 @@ void EditWorkspaceRuntime::BeginWorkspace(
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
     CancelPrepare();
+    CancelRestoreRequest();
+    closing_.store(true, std::memory_order_release);
     ClearRenderedPreviewCache();
     contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
     active_ = false;
@@ -138,6 +142,37 @@ void EditWorkspaceRuntime::SetWindowAlive(bool alive) {
 
 void EditWorkspaceRuntime::SetClosing(bool closing) {
     prepareGate_.SetClosing(closing);
+    closing_.store(closing, std::memory_order_release);
+    if (closing) CancelRestoreRequest();
+}
+
+EditWorkspaceRuntime::RestoreRequestToken EditWorkspaceRuntime::BeginRestoreRequest(
+    std::uint64_t sourceRevision) noexcept {
+    const std::uint64_t generation = restoreGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    const std::uint64_t requestId = activeRestoreRequestId_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    activeRestoreSourceRevision_.store(sourceRevision, std::memory_order_release);
+    return RestoreRequestToken{requestId, generation, sourceRevision};
+}
+
+void EditWorkspaceRuntime::CancelRestoreRequest() noexcept {
+    restoreGeneration_.fetch_add(1u, std::memory_order_acq_rel);
+    activeRestoreRequestId_.store(0u, std::memory_order_release);
+    activeRestoreSourceRevision_.store(0u, std::memory_order_release);
+}
+
+bool EditWorkspaceRuntime::IsRestoreRequestCurrent(
+    const RestoreRequestToken& token) const noexcept {
+    return active_ && !closing_.load(std::memory_order_acquire) && token.Valid() &&
+        token.generation == restoreGeneration_.load(std::memory_order_acquire) &&
+        token.requestId == activeRestoreRequestId_.load(std::memory_order_acquire) &&
+        token.sourceRevision == activeRestoreSourceRevision_.load(std::memory_order_acquire);
+}
+
+bool EditWorkspaceRuntime::CanCommitRestore(
+    const RestoreRequestToken& token,
+    const std::wstring& sourcePath) const noexcept {
+    if (!IsRestoreRequestCurrent(token)) return false;
+    return sourcePath_ == sourcePath && token.sourceRevision == recipe_.revision;
 }
 
 RenderedPreviewCacheKey EditWorkspaceRuntime::MakePreviewKey(std::uint32_t stageOrVariant) const {

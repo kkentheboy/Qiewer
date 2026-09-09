@@ -60,6 +60,16 @@ struct RenderedPreviewCacheEntry {
 // DocumentSession. PSD/AI editor internals remain separate until their own PRs.
 class EditWorkspaceRuntime {
 public:
+    struct RestoreRequestToken {
+        std::uint64_t requestId = 0u;
+        std::uint64_t generation = 0u;
+        std::uint64_t sourceRevision = 0u;
+
+        bool Valid() const noexcept {
+            return requestId != 0u && generation != 0u;
+        }
+    };
+
     void BeginWorkspace(
         std::shared_ptr<DecodedImage> originalPreview,
         std::wstring sourcePath,
@@ -128,6 +138,13 @@ public:
     void SetWindowAlive(bool alive);
     void SetClosing(bool closing);
 
+    RestoreRequestToken BeginRestoreRequest(std::uint64_t sourceRevision) noexcept;
+    void CancelRestoreRequest() noexcept;
+    bool IsRestoreRequestCurrent(const RestoreRequestToken& token) const noexcept;
+    bool CanCommitRestore(
+        const RestoreRequestToken& token,
+        const std::wstring& sourcePath) const noexcept;
+
     static std::size_t ImageByteSize(const std::shared_ptr<DecodedImage>& image) noexcept {
         if (!image) return 0u;
         return image->srgbPixels.size() + image->displayPixels.size();
@@ -189,6 +206,10 @@ private:
     std::uint64_t previewCacheUseCounter_ = 0u;
     std::atomic<std::uint64_t> previewGeneration_{0u};
     std::atomic<std::uint64_t> contextEpoch_{1u};
+    std::atomic<std::uint64_t> restoreGeneration_{0u};
+    std::atomic<std::uint64_t> activeRestoreRequestId_{0u};
+    std::atomic<std::uint64_t> activeRestoreSourceRevision_{0u};
+    std::atomic_bool closing_{false};
 };
 
 }  // namespace fasticc

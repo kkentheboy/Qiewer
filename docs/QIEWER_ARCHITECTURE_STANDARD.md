@@ -89,6 +89,11 @@ See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
 `DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
 
+Restore SDK execution is owned by an explicit `RestoreExecutionService` held by
+the Viewer composition root. The service may serialize SDK calls internally,
+but it must not be a process-global hidden singleton or a second edit/session
+authority.
+
 PSD and AI adapters can populate normalized `QiewerDocument` shadow/content representations without taking edit/session/save authority. Unsupported objects keep provenance/fallback rather than being silently flattened into a second model.
 
 See `docs/QIEWER_DOCUMENT_MODEL.md`.

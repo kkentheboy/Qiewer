@@ -169,6 +169,7 @@ for pattern in (
          f'ungated hard dependency in root CMake: {pattern}')
 need(14, 'Normal configure/build is intentionally offline' in CMAKE,
      'normal-build offline dependency contract missing')
+require_contract(14, 'tools/test_restore_dependency_gate.py')
 
 # 15. Ordinary JPG/PNG stay on the direct raster path, not Document/OIIO/IPC.
 raster_files = '\n'.join(read(rel) for rel in (

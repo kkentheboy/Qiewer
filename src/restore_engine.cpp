@@ -212,6 +212,7 @@ private:
         trimCaches_ = nullptr;
     }
 
+public:
     void Shutdown() noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         ShutdownUnlocked();
@@ -237,17 +238,42 @@ private:
 #endif
 };
 
-RestoreSdkRuntime& Runtime() {
-    static RestoreSdkRuntime runtime;
-    return runtime;
-}
-
 } // namespace
 
-RestoreSdkRunStatus ProcessRestoreSdkBgr8(const cv::Mat& inputBgr8, cv::Mat& outputBgr8, RestoreSdkDiagnostics& diagnostics, const std::function<bool()>& shouldCancel) {
-    return Runtime().Process(inputBgr8, outputBgr8, diagnostics, shouldCancel);
+class RestoreExecutionService::Impl final {
+public:
+    RestoreSdkRuntime runtime;
+};
+
+RestoreExecutionService::RestoreExecutionService()
+    : impl_(std::make_unique<Impl>()) {}
+
+RestoreExecutionService::~RestoreExecutionService() = default;
+
+RestoreSdkRunStatus RestoreExecutionService::Process(
+    const cv::Mat& inputBgr8,
+    cv::Mat& outputBgr8,
+    RestoreSdkDiagnostics& diagnostics,
+    const std::function<bool()>& shouldCancel) {
+    return impl_ ? impl_->runtime.Process(inputBgr8, outputBgr8, diagnostics, shouldCancel)
+                 : RestoreSdkRunStatus::Unavailable;
 }
 
-void TrimRestoreSdkCaches() noexcept { Runtime().Trim(); }
+void RestoreExecutionService::Trim() noexcept {
+    if (impl_) impl_->runtime.Trim();
+}
+
+void RestoreExecutionService::Shutdown() noexcept {
+    if (impl_) impl_->runtime.Shutdown();
+}
+
+RestoreSdkRunStatus ProcessRestoreSdkBgr8(
+    RestoreExecutionService& service,
+    const cv::Mat& inputBgr8,
+    cv::Mat& outputBgr8,
+    RestoreSdkDiagnostics& diagnostics,
+    const std::function<bool()>& shouldCancel) {
+    return service.Process(inputBgr8, outputBgr8, diagnostics, shouldCancel);
+}
 
 } // namespace fasticc

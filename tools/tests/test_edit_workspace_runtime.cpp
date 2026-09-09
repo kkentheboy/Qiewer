@@ -22,6 +22,25 @@ int main() {
     Check(runtime.SourcePath() == L"source.png", "workspace should own source path");
     Check(!runtime.SaveBusy(), "new workspace should not be saving");
 
+    const auto restoreRequest = runtime.BeginRestoreRequest(0u);
+    Check(runtime.IsRestoreRequestCurrent(restoreRequest),
+          "workspace should own the active Restore request");
+    Check(runtime.CanCommitRestore(restoreRequest, L"source.png"),
+          "current Restore request should match its source");
+    const auto sourceRevisionRequest = runtime.BeginRestoreRequest(41u);
+    Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"other.png"),
+          "Restore request must reject a different source path");
+    Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"source.png"),
+          "Restore request should reject a stale source revision");
+    const auto newerRestoreRequest = runtime.BeginRestoreRequest(0u);
+    Check(!runtime.IsRestoreRequestCurrent(restoreRequest),
+          "new Restore request must invalidate the old request");
+    Check(runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "new Restore request should become current");
+    runtime.CancelRestoreRequest();
+    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "explicit Restore cancellation must invalidate the active request");
+
     const auto first = runtime.BeginPrepare(L"A");
     Check(runtime.PrepareBusy(), "begin prepare should own busy state");
     Check(runtime.PrepareGeneration() == first.generation, "prepare generation should be owned by runtime");
@@ -71,6 +90,8 @@ int main() {
     const auto closing = runtime.BeginPrepare(L"C");
     runtime.SetClosing(true);
     Check(!runtime.CanCommitPrepare(closing), "closing must block prepare commit");
+    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "closing must invalidate Restore request commit");
 
     runtime.SetClosing(false);
     runtime.SetWindowAlive(false);

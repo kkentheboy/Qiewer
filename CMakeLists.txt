@@ -347,6 +347,7 @@ if(WIN32)
         src/preview_proxy.cpp
         src/edit_recipe.cpp
         src/edit_session.cpp
+        src/restore_artifact_cache.cpp
         src/diagnostics.cpp
         src/thumbnail_registration.cpp
         src/thumbnail_handler_state.cpp
@@ -813,6 +814,7 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/preview_proxy.cpp
     src/edit_recipe.cpp
     src/edit_session.cpp
+    src/restore_artifact_cache.cpp
     src/browse_runtime.cpp
     src/compare_family.cpp
     src/split_detector.cpp
@@ -1257,6 +1259,7 @@ add_test(NAME QiewerSplitDetectorTests COMMAND QiewerSplitDetectorTests)
 add_executable(QiewerEditHistoryTests
     tools/tests/test_edit_history.cpp
     src/edit_session.cpp
+    src/restore_artifact_cache.cpp
     ${QIEWER_AUTO_OPTIMIZE_SOURCE}
     ${QIEWER_RESTORE_ENGINE_SOURCE}
     src/edit_recipe.cpp

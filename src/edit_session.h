@@ -25,6 +25,12 @@ struct AutoOptimizeState {
     bool enabled = false;
     bool planValid = false;
     AutoOptimizePlan plan{};
+    // Explicit semantic payloads introduced during the compatibility
+    // migration. The scalar fields below remain the legacy UI view until all
+    // callers have moved to intent/artifact refs.
+    AutoOptimizeIntent intent{};
+    RestoreArtifactRef restoreArtifact{};
+    RestoreDiagnostics restoreDiagnostics{};
     float strength = 0.80f;
     float luminanceStrength = 0.80f;
     float colorStrength = 0.80f;
@@ -192,6 +198,13 @@ private:
 using EditSession = DocumentSession;
 
 bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept;
+// These are deliberately separate semantic seams.  History deduplication and
+// saved-state/dirty comparison happen to share the same state payload today,
+// but must not be coupled through an implementation-named general equality.
+bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept;
+bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept;
+// Source compatibility for callers outside the current tree. New history and
+// persistence code must use the explicit semantic comparator above.
 bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept;
 
 struct EditSessionRenderOptions {

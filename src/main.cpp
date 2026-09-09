@@ -54,6 +54,8 @@
 #include "playback_ticker.h"
 #include "save_policy.h"
 #include "auto_optimize.h"
+#include "restore_engine.h"
+#include "restore_artifact_cache.h"
 #include "animation_runtime.h"
 #include "apng_runtime.h"
 #include "editor_integration.h"
@@ -830,9 +832,12 @@ struct MonitorColorRefreshRequest {
 
 
 struct AutoOptimizeAsyncResult {
+    uint64_t requestId = 0;
     uint64_t generation = 0;
+    uint64_t sourceRevision = 0;
     std::wstring path;
     fasticc::AutoOptimizePlan plan;
+    fasticc::RestoreDiagnostics restoreDiagnostics;
     std::shared_ptr<DecodedImage> source;
     std::shared_ptr<DecodedImage> recipeBase;
     std::shared_ptr<DecodedImage> previewSource;
@@ -1592,6 +1597,7 @@ struct AutoOptimizeCacheEntry {
     int luminanceStrength = 100;
     int colorStrength = 100;
     fasticc::AutoOptimizePlan plan{};
+    fasticc::AutoOptimizeRenderKey renderKey{};
     std::shared_ptr<DecodedImage> previewSource;
     std::shared_ptr<DecodedImage> luminanceOptimized;
     std::shared_ptr<DecodedImage> colorOptimized;
@@ -6215,7 +6221,7 @@ public:
             pdfRuntime_.Async(), compareSession_.Async(), temporaryGroupRuntime_, editWorkspaceRuntime_);
         advancedPreviewHost_.RequestStop();
         CancelOcr();
-        ++autoOptimizeGeneration_;
+        editWorkspaceRuntime_.CancelRestoreRequest();
         editWorkspaceRuntime_.NextRecipePreviewGeneration();
         ++clipboardGeneration_;
         folderBrowse_.NextInitialPathGeneration();
@@ -6261,6 +6267,7 @@ public:
             if (worker.joinable()) worker.join();
         }
         auxiliaryThreads_.clear();
+        restoreExecutionService_.Shutdown();
         // All Qiewer-owned callers that may wait on pool futures have stopped.
         // Shut the shared pool down while the shutdown watchdog is still active;
         // otherwise a blocked running task can leave an invisible zombie process
@@ -9065,7 +9072,7 @@ private:
                 ++autoCompareIpcGeneration_;
                 CancelOcr();
                 ArmShutdownWatchdog();
-                ++autoOptimizeGeneration_;
+                editWorkspaceRuntime_.CancelRestoreRequest();
                 compareSession_.InvalidateAllGenerations();
                 ++compressionGeneration_;
                 ++chromaGeneration_;
@@ -10573,10 +10580,34 @@ private:
         }
     }
 
+    fasticc::AutoOptimizeRenderKey CurrentAutoOptimizeRenderKey() const noexcept {
+        fasticc::AutoOptimizeState state;
+        // The legacy UI owns these values until the planned state-model
+        // migration. Keep the cache seam explicit without making diagnostics
+        // part of render identity.
+        state.enabled = true;
+        state.planValid = true;
+        state.plan = autoOptimizePlan_;
+        state.strength = static_cast<float>(autoOptimizeStrength_) / 100.0f;
+        state.luminanceStrength = static_cast<float>(autoOptimizeLuminanceStrength_) / 100.0f;
+        state.colorStrength = static_cast<float>(autoOptimizeColorStrength_) / 100.0f;
+        return fasticc::BuildAutoOptimizeRenderKey(
+            state, editWorkspaceRuntime_.Recipe().revision);
+    }
+
+    std::uint64_t CurrentRestoreSourceIdentity() const noexcept {
+        const FileIdentityRecord& identity = editWorkspaceRuntime_.Active()
+            ? editWorkspaceRuntime_.SourceIdentity() : displayedSourceIdentity_;
+        const std::string fingerprint = FileIdentityFingerprintString(identity);
+        if (!fingerprint.empty()) return static_cast<std::uint64_t>(std::hash<std::string>{}(fingerprint));
+        return static_cast<std::uint64_t>(std::hash<std::wstring>{}(CurrentSourcePath()));
+    }
+
     AutoOptimizeCacheEntry* FindAutoOptimizeCacheEntry(
         const std::wstring& path,
         const FileIdentityRecord& identity,
         UINT previewEdge) {
+        const auto renderKey = CurrentAutoOptimizeRenderKey();
         for (auto it = autoOptimizeCache_.begin(); it != autoOptimizeCache_.end();) {
             if (SamePath(it->path, path) && !SameFileIdentity(it->identity, identity)) {
                 it = autoOptimizeCache_.erase(it);
@@ -10587,7 +10618,8 @@ private:
                 it->recipeRevision == editWorkspaceRuntime_.Recipe().revision &&
                 it->previewEdge == previewEdge &&
                 it->baseDirty == dirty_ &&
-                it->imageMatchesSource == currentImageMatchesSource_) {
+                it->imageMatchesSource == currentImageMatchesSource_ &&
+                it->renderKey == renderKey) {
                 it->lastUse = ++autoOptimizeCacheUseCounter_;
                 return &*it;
             }
@@ -10609,13 +10641,15 @@ private:
         if (!identity.valid) return;
         const UINT previewEdge = std::max<UINT>(1u,
             std::max(autoOptimizeSource_->width, autoOptimizeSource_->height));
+        const auto renderKey = CurrentAutoOptimizeRenderKey();
         AutoOptimizeCacheEntry* target = nullptr;
         for (auto& entry : autoOptimizeCache_) {
             if (SamePath(entry.path, path) && SameFileIdentity(entry.identity, identity) &&
                 entry.monitorProfilePath == monitorProfilePath_ &&
                 entry.recipeRevision == editWorkspaceRuntime_.Recipe().revision && entry.previewEdge == previewEdge &&
                 entry.baseDirty == autoOptimizeBaseDirty_ &&
-                entry.imageMatchesSource == currentImageMatchesSource_) {
+                entry.imageMatchesSource == currentImageMatchesSource_ &&
+                entry.renderKey == renderKey) {
                 target = &entry;
                 break;
             }
@@ -10635,6 +10669,7 @@ private:
         target->luminanceStrength = autoOptimizeLuminanceStrength_;
         target->colorStrength = autoOptimizeColorStrength_;
         target->plan = autoOptimizePlan_;
+        target->renderKey = renderKey;
         target->previewSource = autoOptimizeSource_;
         target->luminanceOptimized = autoOptimizeLuminanceFull_;
         target->colorOptimized = autoOptimizeColorFull_;
@@ -10671,6 +10706,18 @@ private:
         autoOptimizeLuminanceStrength_ = cached->luminanceStrength;
         autoOptimizeColorStrength_ = cached->colorStrength;
         autoOptimizeEnabled_ = true;
+        if (editWorkspaceRuntime_.Active()) {
+            auto& autoState = editWorkspaceRuntime_.Session().State().autoOptimize;
+            autoState.plan = autoOptimizePlan_;
+            autoState.planValid = true;
+            autoState.enabled = true;
+            autoState.intent = fasticc::AutoOptimizeIntent{
+                true,
+                autoOptimizeStrength_ / 100.0f,
+                autoOptimizeColorStrength_ / 100.0f,
+                autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.restoreArtifact = autoOptimizePlan_.restoreArtifact;
+        }
         autoOptimizeBusy_ = false;
         strengthPopupVisible_ = false;
 
@@ -10794,6 +10841,18 @@ private:
             oldColor == autoOptimizeColorStrength_) {
             if (updateTitle) UpdateTitle();
             return;
+        }
+        if (editWorkspaceRuntime_.Active()) {
+            auto& autoState = editWorkspaceRuntime_.Session().State().autoOptimize;
+            autoState.enabled = true;
+            autoState.intent = fasticc::AutoOptimizeIntent{
+                true,
+                autoOptimizeStrength_ / 100.0f,
+                autoOptimizeColorStrength_ / 100.0f,
+                autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.strength = autoOptimizeStrength_ / 100.0f;
+            autoState.luminanceStrength = autoOptimizeLuminanceStrength_ / 100.0f;
+            autoState.colorStrength = autoOptimizeColorStrength_ / 100.0f;
         }
         dirty_ = autoOptimizeBaseDirty_ || autoOptimizeLuminanceStrength_ > 0 || autoOptimizeColorStrength_ > 0;
         if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
@@ -17334,6 +17393,9 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
                     auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
                     state.enabled = state.planValid;
+                    state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
+                    state.restoreArtifact = {};
+                    state.restoreDiagnostics = {};
                     state.strength = 0.80f;
                     state.luminanceStrength = 1.0f;
                     state.colorStrength = 1.0f;
@@ -34259,8 +34321,36 @@ void RefreshUiFeedbackTicker() {
         // 2. CPU Preview cache check / Miss render
         std::shared_ptr<DecodedImage> preview = editWorkspaceRuntime_.LookupRenderedPreview(previewKey);
         if (!preview) {
+            const auto stateSnapshot = static_cast<const fasticc::EditWorkspaceRuntime&>(
+                editWorkspaceRuntime_).Session().State();
+            // Undo/Redo of a Restore-only state first resolves the immutable
+            // artifact. This avoids asking the SDK to analyse the same source
+            // again and keeps a history revisit pixel-stable.
+            const bool restoreOnly = stateSnapshot.autoOptimize.enabled &&
+                stateSnapshot.autoOptimize.planValid &&
+                stateSnapshot.autoOptimize.plan.restoreEngineActive &&
+                stateSnapshot.autoOptimize.restoreArtifact.Valid() &&
+                stateSnapshot.color.IsIdentity() && stateSnapshot.mask.IsIdentity() &&
+                stateSnapshot.crop.IsIdentity() && stateSnapshot.annotation.Empty();
+            if (restoreOnly) {
+                const auto artifactKey = fasticc::RestoreArtifactCache::MakeKey(
+                    CurrentRestoreSourceIdentity(), editWorkspaceRuntime_.Recipe().revision,
+                    stateSnapshot.autoOptimize.restoreArtifact.engineVersion,
+                    1.0f, 1.0f, 1.0f);
+                const auto artifact = restoreArtifactCache_.Find(artifactKey);
+                if (artifact && artifact->ref == stateSnapshot.autoOptimize.restoreArtifact) {
+                    const float master = std::clamp(stateSnapshot.autoOptimize.strength, 0.0f, 1.0f);
+                    preview = fasticc::ComposeAutoOptimizeComponents(
+                        *editWorkspaceRuntime_.OriginalPreview(), *artifact->luminance,
+                        *artifact->color,
+                        std::clamp(stateSnapshot.autoOptimize.luminanceStrength, 0.0f, 1.0f) * master,
+                        std::clamp(stateSnapshot.autoOptimize.colorStrength, 0.0f, 1.0f) * master,
+                        false);
+                }
+            }
             std::wstring error;
-            preview = fasticc::RenderEditSession(*editWorkspaceRuntime_.OriginalPreview(), editWorkspaceRuntime_.Session().State(), options, {}, &error);
+            if (!preview) preview = fasticc::RenderEditSession(
+                *editWorkspaceRuntime_.OriginalPreview(), stateSnapshot, options, {}, &error);
             if (!preview) {
                 if (!error.empty()) ShowToast(error);
                 return false;
@@ -34310,6 +34400,9 @@ void RefreshUiFeedbackTicker() {
         autoState.plan = plan;
         autoState.planValid = true;
         autoState.enabled = true;
+        autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f};
+        autoState.restoreArtifact = plan.restoreArtifact;
+        autoState.restoreDiagnostics = plan.restoreDiagnostics;
         autoState.strength = 0.80f;
         autoState.luminanceStrength = 1.0f;
         autoState.colorStrength = 1.0f;
@@ -37285,7 +37378,7 @@ void RefreshUiFeedbackTicker() {
         chromaSessionHistory_.clear();
         chromaPendingPreview_.reset();
         SafeRelease(chromaPreviewBitmap_);
-        ++autoOptimizeGeneration_;
+        editWorkspaceRuntime_.CancelRestoreRequest();
         editWorkspaceRuntime_.NextRecipePreviewGeneration();
         ++clipboardGeneration_;
         clipboardCopyBusy_ = false;
@@ -39660,7 +39753,8 @@ void RefreshUiFeedbackTicker() {
         autoOptimizeComposite_.reset();
         ClearAutoOptimizeDragPreview();
         SafeRelease(autoOptimizeBitmap_);
-        const uint64_t generation = ++autoOptimizeGeneration_;
+        const auto restoreRequest = editWorkspaceRuntime_.BeginRestoreRequest(
+            editWorkspaceRuntime_.Recipe().revision);
         const std::wstring path = CurrentSourcePath();
         const std::shared_ptr<DecodedImage> source = currentImage_;
         const std::shared_ptr<DecodedImage> recipeBase = editWorkspaceRuntime_.RecipeSourceImage() ? editWorkspaceRuntime_.RecipeSourceImage() : currentImage_;
@@ -39672,15 +39766,18 @@ void RefreshUiFeedbackTicker() {
         try {
             auto pending = std::make_unique<AutoOptimizeAsyncResult>();
             auxiliaryThreads_.emplace_back(
-                [this, generation, path, source, recipeBase, previewEdge, result = std::move(pending)]() mutable {
+                [this, restoreRequest, path, source, recipeBase, previewEdge, result = std::move(pending)]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Interactive);
-                    result->generation = generation;
+                    result->requestId = restoreRequest.requestId;
+                    result->generation = restoreRequest.generation;
+                    result->sourceRevision = restoreRequest.sourceRevision;
                     result->path = path;
                     result->source = source;
                     result->recipeBase = recipeBase;
-                    const auto cancelled = [this, generation]() {
-                        return shuttingDown_.load() || autoOptimizeGeneration_.load() != generation;
+                    const auto cancelled = [this, restoreRequest]() {
+                        return shuttingDown_.load() ||
+                            !editWorkspaceRuntime_.IsRestoreRequestCurrent(restoreRequest);
                     };
                     try {
                         result->previewSource = fasticc::BuildPreviewProxy(*source, previewEdge, cancelled, false);
@@ -39688,7 +39785,8 @@ void RefreshUiFeedbackTicker() {
                                 *result->previewSource, result->plan, cancelled) && !cancelled()) {
                             fasticc::BuildAutoOptimizeComponents(
                                 *result->previewSource, result->plan,
-                                result->luminanceOptimized, result->colorOptimized, cancelled, false);
+                                result->luminanceOptimized, result->colorOptimized, cancelled, false,
+                                &restoreExecutionService_, &result->restoreDiagnostics);
                         }
                     } catch (const std::bad_alloc&) {
                         result->error = L"内存不足，无法生成自动优化结果。";
@@ -39726,8 +39824,10 @@ void RefreshUiFeedbackTicker() {
         // Matching Restore replacement hook: call EndProcessingProgress() only when the
         // measured processing task has actually returned; failure/cancel uses CancelProcessingProgress().
         std::unique_ptr<AutoOptimizeAsyncResult> result(rawResult);
-        if (!result || result->generation != autoOptimizeGeneration_.load() ||
-            !SamePath(result->path, CurrentSourcePath())) return;
+        if (!result || !editWorkspaceRuntime_.CanCommitRestore(
+                fasticc::EditWorkspaceRuntime::RestoreRequestToken{
+                    result->requestId, result->generation, result->sourceRevision},
+                result->path) || !SamePath(result->path, CurrentSourcePath())) return;
         autoOptimizeBusy_ = false;
         autoOptimizeGeneratingFull_.store(false);
         loadStatusOverlayText_.clear();
@@ -39753,7 +39853,27 @@ void RefreshUiFeedbackTicker() {
         autoOptimizeFull_ = result->luminanceOptimized;
         autoOptimizeLuminanceFull_ = result->luminanceOptimized;
         autoOptimizeColorFull_ = result->colorOptimized;
+        result->plan.restoreDiagnostics = result->restoreDiagnostics;
         autoOptimizePlan_ = result->plan;
+        const auto artifactKey = fasticc::RestoreArtifactCache::MakeKey(
+            CurrentRestoreSourceIdentity(), result->sourceRevision, 1u,
+            1.0f, 1.0f, 1.0f);
+        const auto artifactRef = restoreArtifactCache_.Store(
+            artifactKey, result->luminanceOptimized, result->colorOptimized);
+        autoOptimizePlan_.restoreArtifact = artifactRef;
+        if (editWorkspaceRuntime_.Active()) {
+            auto& autoState = editWorkspaceRuntime_.Session().State().autoOptimize;
+            autoState.plan = autoOptimizePlan_;
+            autoState.planValid = true;
+            autoState.enabled = true;
+            autoState.intent = fasticc::AutoOptimizeIntent{
+                true,
+                autoOptimizeStrength_ / 100.0f,
+                autoOptimizeColorStrength_ / 100.0f,
+                autoOptimizeLuminanceStrength_ / 100.0f};
+            autoState.restoreArtifact = artifactRef;
+            autoState.restoreDiagnostics = result->restoreDiagnostics;
+        }
         autoOptimizeEnabled_ = true;
         // Keep the full source immutable; only the bounded proxy participates in
         // interactive blending and display.
@@ -48404,7 +48524,6 @@ private:
     bool shutdownWatchdogStop_ = false;
     std::atomic_bool cacheClearBusy_{false};
     ProcessingProgressState processingProgress_{};
-    std::atomic<uint64_t> autoOptimizeGeneration_{0};
     bool autoOptimizeEnabled_ = false;
     bool autoOptimizeBusy_ = false;
     bool holdOriginalView_ = false;
@@ -48421,6 +48540,8 @@ private:
     std::shared_ptr<DecodedImage> autoOptimizeDragLuminance_;
     std::shared_ptr<DecodedImage> autoOptimizeDragColor_;
     fasticc::AutoOptimizePlan autoOptimizePlan_{};
+    fasticc::RestoreExecutionService restoreExecutionService_{};
+    fasticc::RestoreArtifactCache restoreArtifactCache_{};
     std::shared_ptr<DecodedImage> autoOptimizeInputImage_;
     std::shared_ptr<DecodedImage> autoOptimizeSource_;
     std::shared_ptr<DecodedImage> autoOptimizeFull_;
