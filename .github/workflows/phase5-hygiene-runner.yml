@@ -26,7 +26,6 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $expectedBranch = 'feature/offline-semantic-migration'
           $actualHead = (git rev-parse HEAD).Trim()
           Write-Host "PHASE5_START_HEAD=$actualHead"
           Write-Host "PHASE5_RUNNER=$env:RUNNER_NAME"
@@ -79,18 +78,18 @@ jobs:
           }
           $agentsMarker = '## 接管、续跑与 GitHub 长任务'
           if (-not $agents.Contains($agentsMarker)) { throw 'AGENTS insertion marker missing' }
-          $agentsSection = @'
-## Repository Structure / Framework Discipline
-- 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。
-- 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。
-- Production helper 只执行、适配或传输，不反向拥有 UI、Session、History、Generation 或 Persistent state；Service 执行，Runtime/Session 决策，ViewerApp 只组合。
-- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；正式 fixture 放 `tools/tests/fixtures/<subsystem>/`，运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。
-- patch、日志、截图、临时输出、人工对比图不得提交到仓库根目录。
-- 新 subsystem 若需要新增超过 2–3 个 production 文件，先确认目录归属与唯一 owner；不得继续把 root、`src/main.cpp` 或 `tools/` 平铺成第二套组织结构。
-- Current docs 只保留仍约束代码的规则；计划/审计完成后必须标记 Historical/Superseded，不得继续作为当前实现 Authority。
-
-'@
-          $agents = $agents.Replace($agentsMarker, $agentsSection + $agentsMarker)
+          $agentsSection = @(
+            '## Repository Structure / Framework Discipline',
+            '- 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。',
+            '- 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。',
+            '- Production helper 只执行、适配或传输，不反向拥有 UI、Session、History、Generation 或 Persistent state；Service 执行，Runtime/Session 决策，ViewerApp 只组合。',
+            '- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；正式 fixture 放 `tools/tests/fixtures/<subsystem>/`，运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。',
+            '- patch、日志、截图、临时输出、人工对比图不得提交到仓库根目录。',
+            '- 新 subsystem 若需要新增超过 2–3 个 production 文件，先确认目录归属与唯一 owner；不得继续把 root、`src/main.cpp` 或 `tools/` 平铺成第二套组织结构。',
+            '- Current docs 只保留仍约束代码的规则；计划/审计完成后必须标记 Historical/Superseded，不得继续作为当前实现 Authority。',
+            ''
+          ) -join "`n"
+          $agents = $agents.Replace($agentsMarker, $agentsSection + "`n" + $agentsMarker)
           [System.IO.File]::WriteAllText($agentsPath, $agents, $utf8NoBom)
 
           $devRulesPath = Join-Path $PWD 'docs\QIEWER_DEVELOPMENT_RULES.md'
@@ -100,16 +99,16 @@ jobs:
           }
           $devMarker = '## Dependency status at PR14 baseline'
           if (-not $devRules.Contains($devMarker)) { throw 'Development Rules insertion marker missing' }
-          $devSection = @'
-26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.
-27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.
-28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.
-29. **Repository root stays entry-only.** Test fixtures live under `tools/tests/fixtures/<subsystem>/`; runtime/test outputs live in ignored output directories. Patches, logs, screenshots and ad-hoc comparison images are not source-root assets.
-30. **New subsystem files require an owner and a home.** Before adding more than a few production files, identify the existing owner and subsystem directory; do not grow a second flat framework in root, `src/main.cpp`, or `tools/`.
-31. **Completed plans stop being current authority.** Finished migration/audit/plan documents are marked Historical/Superseded; only current architecture/contract documents may define ongoing behavior.
-
-'@
-          $devRules = $devRules.Replace($devMarker, $devSection + $devMarker)
+          $devSection = @(
+            '26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.',
+            '27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.',
+            '28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.',
+            '29. **Repository root stays entry-only.** Test fixtures live under `tools/tests/fixtures/<subsystem>/`; runtime/test outputs live in ignored output directories. Patches, logs, screenshots and ad-hoc comparison images are not source-root assets.',
+            '30. **New subsystem files require an owner and a home.** Before adding more than a few production files, identify the existing owner and subsystem directory; do not grow a second flat framework in root, `src/main.cpp`, or `tools/`.',
+            '31. **Completed plans stop being current authority.** Finished migration/audit/plan documents are marked Historical/Superseded; only current architecture/contract documents may define ongoing behavior.',
+            ''
+          ) -join "`n"
+          $devRules = $devRules.Replace($devMarker, $devSection + "`n" + $devMarker)
           [System.IO.File]::WriteAllText($devRulesPath, $devRules, $utf8NoBom)
 
           foreach ($f in $rawArtifacts) {
@@ -119,7 +118,6 @@ jobs:
 
           Write-Host "`n===== ROOT FILES AFTER CLEANUP ====="
           Get-ChildItem -File | Sort-Object Name | Select-Object Name,Length | Format-Table -AutoSize | Out-Host
-
           Write-Host "`n===== DIFF STAT ====="
           git diff --stat | Out-Host
           git diff --check
@@ -142,21 +140,16 @@ jobs:
         run: |
           git config user.name 'Qiewer Self-Hosted Runner'
           git config user.email 'qiewer-runner@users.noreply.github.com'
-
           git rm -- .github/workflows/phase5-hygiene-runner.yml
           if ($LASTEXITCODE -ne 0) { throw 'Failed to stage temporary workflow removal' }
-
           git add AGENTS.md docs/QIEWER_DEVELOPMENT_RULES.md
           git add -u
-
           Write-Host '===== STAGED FILES ====='
           git diff --cached --name-status | Out-Host
           git diff --cached --check
           if ($LASTEXITCODE -ne 0) { throw 'git diff --cached --check failed' }
-
           git commit -m 'chore: tighten repository structure and remove debug artifacts'
           if ($LASTEXITCODE -ne 0) { throw 'Phase5 commit failed' }
-
           $newHead = (git rev-parse HEAD).Trim()
           Write-Host "PHASE5_RESULT_HEAD=$newHead"
           git push origin HEAD:feature/offline-semantic-migration
