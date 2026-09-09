@@ -83,8 +83,11 @@ need("IsBadgeRefreshExtension" not in THUMB_CPP,
 for extension in ('.pdf', '.hdr', '.png'):
     need(extension in BADGE_POLICY.lower(), f"BadgePolicy omitted {extension}")
 badge_refresh = function_body(BADGE_POLICY, "inline bool ParticipatesInBadgeRefresh", "}  // namespace")
-need('L".psd", L".psb"' in badge_refresh and 'L".ai"' not in badge_refresh,
-     "AI must not force Explorer badge refresh while PSD/PSB retain their existing policy")
+baked_labels = function_body(BADGE_POLICY, "inline std::wstring BakedBadgeLabelForExtension", "inline std::wstring BakedBadgeLabelForFormatLabel")
+need('L".psd", L".psb", L".ai"' in badge_refresh,
+     "AI must participate in legacy Explorer badge cache refresh")
+need('L".ai"' not in baked_labels,
+     "AI must not regain a baked thumbnail label while refreshing legacy cache entries")
 ai_thumbnail = function_body(MAIN, "HRESULT DecodePdfCompatibleAiThumbnail(", "HRESULT DecodeNativeAiVectorThumbnail(")
 need('L"Qiewer_ai_native_"' in ai_thumbnail and 'nativeTempPath' in ai_thumbnail,
      "native Illustrator PDF does not use a dedicated temporary path")

@@ -171,7 +171,8 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     float colorStrength,
     const std::function<bool()>& shouldCancel = {},
     bool produceDisplayPixels = true,
-    RestoreExecutionService* restoreService = nullptr);
+    RestoreExecutionService* restoreService = nullptr,
+    std::wstring* errorMessage = nullptr);
 bool BuildAutoOptimizeComponents(
     const DecodedImage& source,
     const AutoOptimizePlan& plan,
@@ -194,7 +195,8 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimize(
     float strength,
     const std::function<bool()>& shouldCancel = {},
     bool produceDisplayPixels = true,
-    RestoreExecutionService* restoreService = nullptr);
+    RestoreExecutionService* restoreService = nullptr,
+    std::wstring* errorMessage = nullptr);
 std::shared_ptr<DecodedImage> BlendImages(
     const DecodedImage& original,
     const DecodedImage& optimized,

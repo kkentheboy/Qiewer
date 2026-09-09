@@ -24,6 +24,16 @@ foreach ($required in @(
     }
 }
 
+$manifestText = Get-Content -LiteralPath $manifest -Raw
+$manifestEntries = $manifestText -split "`r?`n"
+foreach ($requiredEntry in @(
+        "restorecolor_authority_sha=f890af16dae6cee008c23e730e57a4d709ec0b2b",
+        "restore_sdk_abi=1.1")) {
+    if ($manifestEntries -cnotcontains $requiredEntry) {
+        throw "Restore runtime authority mismatch: expected '$requiredEntry' in $manifest"
+    }
+}
+
 $env:QIEWER_RESTORE_SDK_DLL = $dll
 $env:QIEWER_RESTORE_CASCADE_ROOT = $cascade
 $env:PATH = "$runtime;$env:PATH"

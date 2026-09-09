@@ -1461,7 +1461,8 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     float colorStrength,
     const std::function<bool()>& shouldCancel,
     bool produceDisplayPixels,
-    RestoreExecutionService*) {
+    RestoreExecutionService*,
+    std::wstring*) {
     if (shouldCancel && shouldCancel()) return nullptr;
     const auto& input = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
     const std::size_t expected = static_cast<std::size_t>(source.width) * source.height * 4u;
@@ -1837,9 +1838,10 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimize(
     float strength,
     const std::function<bool()>& shouldCancel,
     bool produceDisplayPixels,
-    RestoreExecutionService* restoreService) {
+    RestoreExecutionService* restoreService,
+    std::wstring* errorMessage) {
     return ApplyAutoOptimizeSplit(
-        source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService);
+        source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService, errorMessage);
 }
 
 std::shared_ptr<DecodedImage> BlendImages(

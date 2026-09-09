@@ -695,9 +695,11 @@ std::shared_ptr<DecodedImage> RenderEditSession(
             *current, state.autoOptimize.plan,
             std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
             std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
-            shouldCancel, false, restoreService);
+            shouldCancel, false, restoreService, errorMessage);
         if (!current) {
-            if (errorMessage) *errorMessage = L"无法生成自动优化状态。";
+            if (errorMessage && errorMessage->empty()) {
+                *errorMessage = L"无法生成自动优化状态。";
+            }
             return {};
         }
     }

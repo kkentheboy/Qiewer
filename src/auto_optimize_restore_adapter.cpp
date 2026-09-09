@@ -306,14 +306,21 @@ bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizeP
 std::shared_ptr<DecodedImage> ComposeAutoOptimizeComponents(const DecodedImage& original, const DecodedImage& luminanceOptimized, const DecodedImage& colorOptimized, float luminanceStrength, float colorStrength, bool produceDisplayPixels) {
     return ComposeLab(original, luminanceOptimized, colorOptimized, luminanceStrength, colorStrength, produceDisplayPixels);
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(const DecodedImage& source, const AutoOptimizePlan& plan, float luminanceStrength, float colorStrength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService) {
+std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(const DecodedImage& source, const AutoOptimizePlan& plan, float luminanceStrength, float colorStrength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
+    if (!plan.restoreEngineActive) return nullptr;
+    if (!restoreService) {
+        if (errorMessage) {
+            *errorMessage = L"Restore 自动优化需要由 ViewerApp 持有的 RestoreExecutionService。";
+        }
+        return nullptr;
+    }
     std::shared_ptr<DecodedImage> luminance, color;
     if (!BuildAutoOptimizeComponents(source, plan, luminance, color, shouldCancel, produceDisplayPixels, restoreService)) return nullptr;
     if (shouldCancel && shouldCancel()) return nullptr;
     return ComposeLab(source, *luminance, *color, luminanceStrength, colorStrength, produceDisplayPixels);
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimize(const DecodedImage& source, const AutoOptimizePlan& plan, float strength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService) {
-    return ApplyAutoOptimizeSplit(source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService);
+std::shared_ptr<DecodedImage> ApplyAutoOptimize(const DecodedImage& source, const AutoOptimizePlan& plan, float strength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
+    return ApplyAutoOptimizeSplit(source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService, errorMessage);
 }
 std::shared_ptr<DecodedImage> BlendImages(const DecodedImage& original, const DecodedImage& optimized, float strength, bool produceDisplayPixels) {
     if (original.width != optimized.width || original.height != optimized.height) return nullptr;

@@ -5,6 +5,15 @@
 #include <cassert>
 
 int main() {
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(256, 256) == 23);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(320, 180) == 29);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(180, 320) == 29);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(1024, 100) == 25);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(100, 1024) == 25);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(512, 64) == 16);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(64, 512) == 16);
+    assert(fasticc::thumbnail_badge::CalculateBadgeFontHeight(8, 512) == 8);
+
     constexpr std::array<std::pair<int, int>, 7> sizes{{
         {256, 256}, {320, 180}, {180, 320}, {1024, 100},
         {100, 1024}, {512, 64}, {64, 512}}};

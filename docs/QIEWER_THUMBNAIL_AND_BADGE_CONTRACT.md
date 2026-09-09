@@ -100,7 +100,7 @@ Windows 内置的 Shell Thumbnail 提供者（基于 GDI / WIC 基础实现）�
 
 1. **历史小标缓存失效权威 (`ParticipatesInBadgeRefresh`)**：
    - 当某一格式由“有小标”变更为“取消小标”（如历史上的 PSD、PSB，以及最新的 PNG）时，**必须依然保留在 `ParticipatesInBadgeRefresh` 集合中**。
-   - `.ai` 是例外：AI 主视口的 PDF-compatible native recovery 不得被 Explorer 强制提取的低清缩略图覆盖，因此 `.ai` 不参与该刷新集合；这不改变 PSD/PSB/PNG 的历史缓存清理职责。
+   - `.ai` 的新缩略图仍不得绘制 baked `Ai` label，但 `.ai` 必须参与该刷新集合，以淘汰旧 Provider 留下的 baked `Ai` 缓存位图；这不改变 AI native/PDF-compatible 解码权威，也不改变 PSD/PSB/PNG 的历史缓存清理职责。
    - 否则，更新或安装程序在执行视图刷新时会跳过这些无标格式，导致 Windows Explorer 本地持久化数据库 (`thumbcache_*.db`) 中残留的老版本小标位图永远无法被淘汰重绘。
 2. **桌面视图强制覆盖**：
    - `RefreshOpenExplorerThumbnails` 在遍历打开的资源管理器窗口之外，**必须显式探测并纳入用户桌面目录 (`FOLDERID_Desktop`)**，并以真实桌面图标规格强制执行 `WTS_FORCEEXTRACTION` 刷新。

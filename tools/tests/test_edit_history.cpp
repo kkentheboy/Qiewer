@@ -177,6 +177,39 @@ int main(){
     renderB.restoreArtifact = semanticColorContractChange;
     ok &= BuildAutoOptimizeRenderKey(renderA, 7u) != BuildAutoOptimizeRenderKey(renderB, 7u);
 
+    // Restore execution is composition-owned: a Restore plan with no service
+    // is an explicit caller-contract failure, while legacy plans preserve
+    // their existing no-service behavior.
+    DecodedImage restoreSource;
+    restoreSource.width = 4u;
+    restoreSource.height = 4u;
+    restoreSource.srgbPixels.assign(64u, 127u);
+    for (std::size_t offset = 3u; offset < restoreSource.srgbPixels.size(); offset += 4u) {
+        restoreSource.srgbPixels[offset] = 255u;
+    }
+    AutoOptimizePlan restoreActivePlan;
+    restoreActivePlan.restoreEngineActive = true;
+    std::wstring restoreError;
+    ok &= !ApplyAutoOptimizeSplit(
+        restoreSource, restoreActivePlan, 1.0f, 1.0f, {}, false, nullptr, &restoreError);
+    ok &= restoreError == L"Restore 自动优化需要由 ViewerApp 持有的 RestoreExecutionService。";
+    EditSession restoreNullService;
+    restoreNullService.Begin(4u, 4u);
+    restoreNullService.State().autoOptimize.enabled = true;
+    restoreNullService.State().autoOptimize.planValid = true;
+    restoreNullService.State().autoOptimize.plan.restoreEngineActive = true;
+    restoreError.clear();
+    ok &= !RenderEditSession(
+        restoreSource, restoreNullService.State(), {}, {}, &restoreError, nullptr);
+    ok &= restoreError == L"Restore 自动优化需要由 ViewerApp 持有的 RestoreExecutionService。";
+    EditSession legacyNullService;
+    legacyNullService.Begin(4u, 4u);
+    legacyNullService.State().color.exposureEv = 0.25f;
+    restoreError.clear();
+    ok &= RenderEditSession(
+        restoreSource, legacyNullService.State(), {}, {}, &restoreError, nullptr) != nullptr;
+    ok &= restoreError.empty();
+
     // Explicit intent remains authoritative even when every value equals its
     // neutral default; it must not fall back to the legacy scalar view.
     EditSessionState explicitIntent{};

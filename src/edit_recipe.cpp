@@ -630,7 +630,7 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
                 next = ApplyAutoOptimizeSplit(*current, operation.autoPlan,
                     std::clamp(operation.luminanceStrength, 0.0f, 1.0f),
                     std::clamp(operation.colorStrength, 0.0f, 1.0f), shouldCancel, false,
-                    restoreService);
+                    restoreService, errorMessage);
                 break;
             case EditOperationKind::Crop:
                 next = CropImage(*current, operation, shouldCancel);

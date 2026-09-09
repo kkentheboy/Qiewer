@@ -76,7 +76,7 @@ finally {
 }
 Remove-Item -Recurse -Force $authoritySource,$authorityBuild -ErrorAction SilentlyContinue
 
-& git clone --quiet --no-local --no-checkout $sourceRepo $authoritySource
+& git clone --quiet --no-checkout --no-hardlinks $sourceRepo $authoritySource
 $cloneExit = $LASTEXITCODE
 if ($cloneExit -ne 0) {
     throw "Failed to clone verified restorecolor source; source='$sourceRepo'; destination='$authoritySource'; exit=$cloneExit"

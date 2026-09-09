@@ -115,13 +115,14 @@ inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrEx
     return ContainsExtension(kExtensions, extension);
 }
 
-// One cache-refresh authority for every format whose Qiewer thumbnail pixels
-// contain a format badge.
+// One cache-refresh authority for formats whose older cached thumbnails may
+// contain a Qiewer badge. AI is included to flush the retired baked "Ai"
+// pixels even though new AI thumbnails deliberately have no baked label.
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 63> kBadgeExtensions = {
-        L".psd", L".psb",
+    static constexpr std::array<std::wstring_view, 64> kBadgeExtensions = {
+        L".psd", L".psb", L".ai",
         L".pdf",
         L".gif", L".apng", L".svg", L".webp", L".ico",
         L".hdr", L".exr", L".pic",

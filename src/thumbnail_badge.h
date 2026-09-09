@@ -80,13 +80,19 @@ inline COLORREF ColorForLabel(const std::wstring& label) noexcept {
 
 inline int CalculateBadgeFontHeight(int bitmapWidth, int bitmapHeight) noexcept {
     if (bitmapWidth <= 0 || bitmapHeight <= 0) return 0;
-    // The short edge is the stable visual scale. Using the long edge makes a
-    // badge consume almost the entire height on panoramic thumbnails.
-    const int referenceSize = std::min(bitmapWidth, bitmapHeight);
+    const int longEdge = std::max(bitmapWidth, bitmapHeight);
+    const int shortEdge = std::min(bitmapWidth, bitmapHeight);
+    if (shortEdge < 9) return shortEdge;
+
+    // Preserve the established long-edge scale for ordinary thumbnails, then
+    // cap only pathological aspect ratios against their short edge.
+    const std::int64_t legacyFont =
+        (static_cast<std::int64_t>(longEdge) * 23ll + 128ll) / 256ll;
+    const std::int64_t shortEdgeCap = std::max<std::int64_t>(9ll, shortEdge / 4);
     const std::int64_t scaledFont =
-        (static_cast<std::int64_t>(referenceSize) * 23ll + 128ll) / 256ll;
+        std::min(legacyFont, shortEdgeCap);
     return static_cast<int>(std::clamp<std::int64_t>(
-        scaledFont, 9ll, std::max<std::int64_t>(9ll, referenceSize)));
+        scaledFont, 9ll, shortEdge));
 }
 
 inline BadgeLayout CalculateBadgeLayout(
