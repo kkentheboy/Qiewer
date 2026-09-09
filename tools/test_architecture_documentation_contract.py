@@ -32,17 +32,31 @@ def require(text: str, tokens: list[str], label: str) -> None:
 def main() -> int:
     docs = {path: read(path) for path in CURRENT_DOCS}
     agents = read("AGENTS.md")
+    docs_index = read("docs/README.md")
 
     require(
         agents,
         [
             "Architecture First",
             "docs/QIEWER_ARCHITECTURE_STANDARD.md",
+            "docs/README.md",
+            "docs/history/",
             "缩略图视觉契约",
             "Shell 集成规则",
             "[self-hosted, Windows, X64]",
         ],
         "AGENTS.md",
+    )
+    require(
+        docs_index,
+        [
+            "Current Authority",
+            "Historical evidence",
+            "docs/history/",
+            "QIEWER_ARCHITECTURE_STANDARD.md",
+            "WINDOWS_REAL_ACCEPTANCE.md",
+        ],
+        "docs/README.md",
     )
 
     architecture = docs["docs/QIEWER_ARCHITECTURE_STANDARD.md"]
@@ -164,8 +178,8 @@ def main() -> int:
     )
 
     for historical in (
-        "docs/PHASE0_10_FINAL_AUDIT.md",
-        "docs/PHASE0_10_MIGRATION_LEDGER.md",
+        "docs/history/PHASE0_10_FINAL_AUDIT.md",
+        "docs/history/PHASE0_10_MIGRATION_LEDGER.md",
     ):
         text = read(historical)
         require(text, ["Historical", "Superseded"], historical)
