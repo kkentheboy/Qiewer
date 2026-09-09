@@ -1293,6 +1293,15 @@ else()
     target_compile_options(QiewerEditHistoryTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerEditHistoryTests COMMAND QiewerEditHistoryTests)
+if(WIN32)
+    # This target exercises the same Restore adapter as QiewerCoreTests.
+    # Keep its CTest loader context independent of the caller's ambient PATH.
+    set_tests_properties(QiewerEditHistoryTests PROPERTIES
+        ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+        ENVIRONMENT
+            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+endif()
 
 if(WIN32)
     add_executable(QiewerThumbnailBadgeTests
