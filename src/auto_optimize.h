@@ -27,15 +27,24 @@ struct AutoOptimizeIntent {
 };
 
 struct RestoreArtifactRef {
+    // Runtime cache identity only. It is never history/persistent/render
+    // semantic equality by itself.
     std::uint64_t artifactId = 0u;
+
+    // Complete Restore output identity. These fields travel with a history or
+    // persisted reference so a cache hit cannot cross source/color contracts.
+    std::uint64_t sourceIdentity = 0u;
     std::uint64_t sourceRevision = 0u;
     std::uint32_t engineVersion = 0u;
+    std::uint32_t inputColorContractVersion = 1u;
     std::uint64_t renderSignature = 0u;
 
     bool Valid() const noexcept { return artifactId != 0u; }
     bool operator==(const RestoreArtifactRef& other) const noexcept {
-        return artifactId == other.artifactId && sourceRevision == other.sourceRevision &&
-            engineVersion == other.engineVersion && renderSignature == other.renderSignature;
+        return artifactId == other.artifactId && sourceIdentity == other.sourceIdentity &&
+            sourceRevision == other.sourceRevision && engineVersion == other.engineVersion &&
+            inputColorContractVersion == other.inputColorContractVersion &&
+            renderSignature == other.renderSignature;
     }
     bool operator!=(const RestoreArtifactRef& other) const noexcept { return !(*this == other); }
 };

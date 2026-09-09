@@ -427,8 +427,12 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
 bool RestoreArtifactSemanticEqual(
     const RestoreArtifactRef& left,
     const RestoreArtifactRef& right) noexcept {
-    return left.sourceRevision == right.sourceRevision &&
+    if (left.Valid() != right.Valid()) return false;
+    if (!left.Valid()) return true;
+    return left.sourceIdentity == right.sourceIdentity &&
+        left.sourceRevision == right.sourceRevision &&
         left.engineVersion == right.engineVersion &&
+        left.inputColorContractVersion == right.inputColorContractVersion &&
         left.renderSignature == right.renderSignature;
 }
 
@@ -446,7 +450,10 @@ AutoOptimizeRenderKey BuildAutoOptimizeRenderKey(
     const RestoreArtifactRef artifact = state.restoreArtifact.Valid()
         ? state.restoreArtifact : state.plan.restoreArtifact;
     if (artifact.Valid()) {
+        signature.Add(artifact.sourceIdentity);
+        signature.Add(artifact.sourceRevision);
         signature.Add(artifact.engineVersion);
+        signature.Add(artifact.inputColorContractVersion);
         signature.Add(artifact.renderSignature);
     }
     return AutoOptimizeRenderKey{sourceRevision, signature.Finish()};

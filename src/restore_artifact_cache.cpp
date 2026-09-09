@@ -52,6 +52,52 @@ std::size_t RestoreArtifactCache::KeyHash::operator()(
 
 namespace {
 
+class Fnv1a64 final {
+public:
+    void AddByte(std::uint8_t value) noexcept {
+        value_ ^= value;
+        value_ *= 1099511628211ull;
+    }
+
+    void AddU64(std::uint64_t value) noexcept {
+        for (unsigned int shift = 0u; shift < 64u; shift += 8u) {
+            AddByte(static_cast<std::uint8_t>(value >> shift));
+        }
+    }
+
+    void AddBytes(const std::vector<BYTE>& bytes) noexcept {
+        AddU64(static_cast<std::uint64_t>(bytes.size()));
+        for (const BYTE value : bytes) AddByte(value);
+    }
+
+    std::uint64_t Finish() const noexcept { return value_; }
+
+private:
+    std::uint64_t value_ = 1469598103934665603ull;
+};
+
+bool HasAnimationPayload(const DecodedImage& image) noexcept {
+    return !image.animationSrgbFrames.empty() || !image.animationDisplayFrames.empty() ||
+        !image.animationDelaysMs.empty();
+}
+
+std::uint64_t DecodedImageFingerprint(const std::shared_ptr<DecodedImage>& image) noexcept {
+    if (!image) return 0u;
+    Fnv1a64 fingerprint;
+    fingerprint.AddU64(image->width);
+    fingerprint.AddU64(image->height);
+    fingerprint.AddU64(image->sourceWidth);
+    fingerprint.AddU64(image->sourceHeight);
+    fingerprint.AddBytes(image->srgbPixels);
+    fingerprint.AddBytes(image->displayPixels);
+    return fingerprint.Finish();
+}
+
+std::shared_ptr<const DecodedImage> FreezeDecodedImage(
+    const std::shared_ptr<DecodedImage>& source) {
+    return source ? std::make_shared<const DecodedImage>(*source) : nullptr;
+}
+
 std::size_t DecodedImageByteSize(
     const std::shared_ptr<const DecodedImage>& image) noexcept {
     if (!image) return 0u;
@@ -93,36 +139,65 @@ std::shared_ptr<const RestoreArtifact> RestoreArtifactCache::Find(
 RestoreArtifactRef RestoreArtifactCache::Store(
     const RestoreArtifactKey& key,
     std::shared_ptr<DecodedImage> luminance,
-    std::shared_ptr<DecodedImage> color) {
-    if (!luminance || !color) return {};
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto existingKey = idByKey_.find(key);
-    if (existingKey != idByKey_.end()) {
+    std::shared_ptr<DecodedImage> color,
+    bool* determinismMismatch) {
+    if (determinismMismatch) *determinismMismatch = false;
+    // Restore artifacts are static-image payloads. Animation frames belong to
+    // the sequence owner and cannot be silently omitted from this cache.
+    if (!luminance || !color || HasAnimationPayload(*luminance) || HasAnimationPayload(*color)) return {};
+
+    const std::uint64_t luminanceFingerprint = DecodedImageFingerprint(luminance);
+    const std::uint64_t colorFingerprint = DecodedImageFingerprint(color);
+    const auto findExisting = [&]() -> RestoreArtifactRef {
+        const auto existingKey = idByKey_.find(key);
+        if (existingKey == idByKey_.end()) return {};
         const auto existing = artifactsById_.find(existingKey->second);
-        if (existing != artifactsById_.end()) {
-            // A semantic key is canonical. Never replace the pixels behind an
-            // existing artifact id; a differing SDK result is diagnostic input
-            // for a future determinism check, not an overwrite permission.
-            existing->second.lastUse = ++useCounter_;
-            return existing->second.artifact.ref;
+        if (existing == artifactsById_.end()) {
+            idByKey_.erase(existingKey);
+            return {};
         }
-        idByKey_.erase(existingKey);
+        if (determinismMismatch &&
+            (existing->second.luminanceFingerprint != luminanceFingerprint ||
+             existing->second.colorFingerprint != colorFingerprint)) {
+            *determinismMismatch = true;
+        }
+        // A semantic key is canonical. Never replace pixels behind a live id.
+        existing->second.lastUse = ++useCounter_;
+        return existing->second.artifact.ref;
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (const auto existing = findExisting(); existing.Valid()) return existing;
     }
+
+    // Copy outside the cache lock: a large artifact must not block Find/Trim.
+    const auto frozenLuminance = FreezeDecodedImage(luminance);
+    const auto frozenColor = luminance.get() == color.get()
+        ? frozenLuminance : FreezeDecodedImage(color);
+    if (!frozenLuminance || !frozenColor) return {};
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (const auto existing = findExisting(); existing.Valid()) return existing;
 
     Entry entry;
     entry.artifact.ref = RestoreArtifactRef{
         nextArtifactId_++,
+        key.sourceIdentity,
         key.sourceRevision,
         key.engineVersion,
+        key.inputColorContractVersion,
         0u};
     entry.artifact.ref.renderSignature =
         (static_cast<std::uint64_t>(key.correctionStrengthQ) << 32u) ^
         (static_cast<std::uint64_t>(key.saturationStrengthQ) << 16u) ^
         static_cast<std::uint64_t>(key.denoiseStrengthQ);
-    entry.artifact.luminance = std::move(luminance);
-    entry.artifact.color = std::move(color);
+    entry.artifact.luminance = frozenLuminance;
+    entry.artifact.color = frozenColor;
     entry.byteSize = RestoreArtifactByteSize(entry.artifact.luminance, entry.artifact.color);
     entry.lastUse = ++useCounter_;
+    entry.luminanceFingerprint = luminanceFingerprint;
+    entry.colorFingerprint = colorFingerprint;
     const auto artifactId = entry.artifact.ref.artifactId;
     usageBytes_ += entry.byteSize;
     idByKey_.emplace(key, artifactId);

@@ -49,7 +49,8 @@ public:
     RestoreArtifactRef Store(
         const RestoreArtifactKey& key,
         std::shared_ptr<DecodedImage> luminance,
-        std::shared_ptr<DecodedImage> color);
+        std::shared_ptr<DecodedImage> color,
+        bool* determinismMismatch = nullptr);
     void Clear() noexcept;
     void Trim(std::size_t maximumEntries = 8u) noexcept;
     std::size_t TrimToBytes(std::size_t maximumBytes) noexcept;
@@ -66,6 +67,8 @@ private:
         RestoreArtifact artifact;
         std::size_t byteSize = 0u;
         std::uint64_t lastUse = 0u;
+        std::uint64_t luminanceFingerprint = 0u;
+        std::uint64_t colorFingerprint = 0u;
     };
 
     std::size_t TrimToBytesLocked(std::size_t maximumBytes) noexcept;

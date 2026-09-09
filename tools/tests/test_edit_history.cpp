@@ -83,10 +83,10 @@ int main(){
     expectIntentChange(L"saturation strength", [](AutoOptimizeState& s){ s.colorStrength-=0.10f; });
     expectIntentChange(L"denoise strength", [](AutoOptimizeState& s){ s.luminanceStrength-=0.10f; });
 
-    restore.State().autoOptimize.restoreArtifact = RestoreArtifactRef{17u, 7u, 1u, 99u};
+    restore.State().autoOptimize.restoreArtifact = RestoreArtifactRef{17u, 11u, 7u, 1u, 1u, 99u};
     ok &= restore.Checkpoint(L"Restore artifact A");
     restore.MarkSaved();
-    restore.State().autoOptimize.restoreArtifact = RestoreArtifactRef{18u, 7u, 1u, 100u};
+    restore.State().autoOptimize.restoreArtifact = RestoreArtifactRef{18u, 11u, 7u, 1u, 1u, 100u};
     ok &= restore.Checkpoint(L"Restore artifact B") && restore.HasUnsavedChanges();
 
     // The legacy path does use its plan as renderer input, so its plan changes
@@ -131,17 +131,24 @@ int main(){
     ok &= artifactRef.Valid() && artifactCache.Size() == 1u;
     const auto equivalentArtifactKey = RestoreArtifactCache::MakeKey(11u, 7u, 1u, 0.50004f, 0.80004f, 0.90004f);
     const auto artifactHit = artifactCache.Find(equivalentArtifactKey);
-    ok &= artifactHit && artifactHit->ref == artifactRef && artifactHit->luminance == artifactLum;
+    ok &= artifactHit && artifactHit->ref == artifactRef && artifactHit->luminance != artifactLum;
 
     // Runtime ids are not semantic identity. Different ids with the same
-    // revision/engine/signature must remain history- and render-equivalent.
-    const RestoreArtifactRef semanticA{17u, 7u, 1u, 99u};
-    const RestoreArtifactRef semanticB{18u, 7u, 1u, 99u};
-    const RestoreArtifactRef semanticSignatureChange{18u, 7u, 1u, 100u};
-    const RestoreArtifactRef semanticEngineChange{18u, 7u, 2u, 99u};
+    // source/revision/engine/color-contract/signature must remain history- and
+    // render-equivalent even when the runtime ids differ.
+    const RestoreArtifactRef semanticA{17u, 11u, 7u, 1u, 1u, 99u};
+    const RestoreArtifactRef semanticB{18u, 11u, 7u, 1u, 1u, 99u};
+    const RestoreArtifactRef semanticSourceChange{18u, 12u, 7u, 1u, 1u, 99u};
+    const RestoreArtifactRef semanticSignatureChange{18u, 11u, 7u, 1u, 1u, 100u};
+    const RestoreArtifactRef semanticEngineChange{18u, 11u, 7u, 2u, 1u, 99u};
+    const RestoreArtifactRef semanticColorContractChange{18u, 11u, 7u, 1u, 2u, 99u};
     ok &= RestoreArtifactSemanticEqual(semanticA, semanticB);
+    ok &= !RestoreArtifactSemanticEqual(semanticA, semanticSourceChange);
     ok &= !RestoreArtifactSemanticEqual(semanticA, semanticSignatureChange);
     ok &= !RestoreArtifactSemanticEqual(semanticA, semanticEngineChange);
+    ok &= !RestoreArtifactSemanticEqual(semanticA, semanticColorContractChange);
+    ok &= !RestoreArtifactSemanticEqual(semanticA, RestoreArtifactRef{});
+    ok &= RestoreArtifactSemanticEqual(RestoreArtifactRef{}, RestoreArtifactRef{});
     EditSessionState semanticStateA{};
     EditSessionState semanticStateB{};
     semanticStateA.autoOptimize.enabled = semanticStateB.autoOptimize.enabled = true;
@@ -151,6 +158,9 @@ int main(){
     semanticStateB.autoOptimize.restoreArtifact = semanticB;
     ok &= HistoryEquivalent(semanticStateA, semanticStateB);
     ok &= PersistentEquivalent(semanticStateA, semanticStateB);
+    semanticStateB.autoOptimize.restoreArtifact = semanticSourceChange;
+    ok &= !HistoryEquivalent(semanticStateA, semanticStateB);
+    ok &= !PersistentEquivalent(semanticStateA, semanticStateB);
     semanticStateB.autoOptimize.restoreArtifact = semanticSignatureChange;
     ok &= !HistoryEquivalent(semanticStateA, semanticStateB);
 
@@ -162,6 +172,10 @@ int main(){
     renderA.restoreArtifact = semanticA;
     renderB.restoreArtifact = semanticB;
     ok &= BuildAutoOptimizeRenderKey(renderA, 7u) == BuildAutoOptimizeRenderKey(renderB, 7u);
+    renderB.restoreArtifact = semanticSourceChange;
+    ok &= BuildAutoOptimizeRenderKey(renderA, 7u) != BuildAutoOptimizeRenderKey(renderB, 7u);
+    renderB.restoreArtifact = semanticColorContractChange;
+    ok &= BuildAutoOptimizeRenderKey(renderA, 7u) != BuildAutoOptimizeRenderKey(renderB, 7u);
 
     // Explicit intent remains authoritative even when every value equals its
     // neutral default; it must not fall back to the legacy scalar view.
@@ -182,14 +196,37 @@ int main(){
     firstLum->srgbPixels = {1u, 2u, 3u, 4u};
     firstColor->srgbPixels = {5u, 6u, 7u, 8u};
     const auto immutableRef = artifactCache.Store(artifactKey, firstLum, firstColor);
+    firstLum->srgbPixels[0] = 99u;
+    firstColor->srgbPixels[0] = 88u;
+    const auto frozenHit = artifactCache.Find(immutableRef);
+    ok &= frozenHit && frozenHit->luminance != firstLum && frozenHit->color != firstColor &&
+        frozenHit->luminance->srgbPixels[0] == 1u && frozenHit->color->srgbPixels[0] == 5u;
+    auto matchingLum = std::make_shared<DecodedImage>();
+    auto matchingColor = std::make_shared<DecodedImage>();
+    matchingLum->srgbPixels = {1u, 2u, 3u, 4u};
+    matchingColor->srgbPixels = {5u, 6u, 7u, 8u};
+    bool matchingDeterminismMismatch = true;
+    ok &= artifactCache.Store(artifactKey, matchingLum, matchingColor,
+        &matchingDeterminismMismatch).artifactId == immutableRef.artifactId;
+    ok &= !matchingDeterminismMismatch;
     auto replacementLum = std::make_shared<DecodedImage>();
     auto replacementColor = std::make_shared<DecodedImage>();
     replacementLum->srgbPixels = {9u, 9u, 9u, 9u};
     replacementColor->srgbPixels = {10u, 10u, 10u, 10u};
-    ok &= artifactCache.Store(artifactKey, replacementLum, replacementColor).artifactId == immutableRef.artifactId;
+    bool determinismMismatch = false;
+    ok &= artifactCache.Store(artifactKey, replacementLum, replacementColor, &determinismMismatch).artifactId == immutableRef.artifactId;
+    ok &= determinismMismatch;
     const auto immutableHit = artifactCache.Find(immutableRef);
-    ok &= immutableHit && immutableHit->luminance->srgbPixels == firstLum->srgbPixels;
-    ok &= !artifactCache.Find(RestoreArtifactRef{immutableRef.artifactId, 999u, immutableRef.engineVersion, immutableRef.renderSignature});
+    ok &= immutableHit && immutableHit->luminance->srgbPixels[0] == 1u &&
+        immutableHit->color->srgbPixels[0] == 5u;
+    ok &= !artifactCache.Find(RestoreArtifactRef{
+        immutableRef.artifactId, immutableRef.sourceIdentity, 999u,
+        immutableRef.engineVersion, immutableRef.inputColorContractVersion,
+        immutableRef.renderSignature});
+    auto animatedLum = std::make_shared<DecodedImage>();
+    auto animatedColor = std::make_shared<DecodedImage>();
+    animatedLum->animationSrgbFrames = {{1u, 2u, 3u, 4u}};
+    ok &= !artifactCache.Store(artifactKey, animatedLum, animatedColor).Valid();
     const auto secondKey = RestoreArtifactCache::MakeKey(12u, 7u, 1u, 0.5f, 0.8f, 0.9f);
     const auto secondRef = artifactCache.Store(secondKey, firstLum, firstColor);
     ok &= secondRef.Valid() && secondRef.artifactId != immutableRef.artifactId;

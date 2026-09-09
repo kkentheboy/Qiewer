@@ -94,10 +94,13 @@ For 3D, `AdvancedPreviewHost` remains path/generation/mode/presentation authorit
 
 `ViewerApp` owns the `RestoreArtifactCache` instance. The cache is internally
 thread-safe, counts luminance and color pixel buffers, and applies a bounded
-LRU budget. It stores immutable artifact payloads: storing the same semantic
-key returns the existing artifact and never replaces its pixels. A `Find` by
-artifact reference validates the artifact id and semantic revision/engine/
-signature before returning it.
+LRU budget. It deep-copies static image payloads before storing immutable
+artifact entries: storing the same semantic key returns the existing artifact
+and never replaces its pixels. A same-key pixel fingerprint mismatch is logged
+as `RESTORE_DETERMINISM_MISMATCH` while retaining the canonical entry. A `Find`
+by artifact reference validates the artifact id and semantic source identity,
+revision, engine, input color-contract version, and signature before returning
+it.
 
 Eviction is allowed to create a cache miss. The owning render path may then
 recompute through the composition-owned `RestoreExecutionService`; the new

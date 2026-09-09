@@ -42,9 +42,10 @@ Restore-specific lifecycle clarification:
 - The workspace/request owner owns request id, generation invalidation,
   cancellation, and `CanCommit`; a completed SDK call is discarded when that
   check fails.
-- `RestoreArtifactCache` owns its immutable artifact entries, LRU reclaim,
-  byte accounting, and cache-miss boundary. Reclaim removes old entries only;
-  it cannot change the pixels represented by an artifact id that still exists.
+- `RestoreArtifactCache` owns its immutable, deep-copied static-image entries,
+  LRU reclaim, byte accounting, and cache-miss boundary. Reclaim removes old
+  entries only; it cannot change the pixels represented by an artifact id that
+  still exists, including after a same-key determinism mismatch.
 - `ViewerApp` shuts down the Restore service after caller workers have joined.
   A cache miss may fall back to a fresh Restore computation, which may receive
   a new runtime artifact id without changing semantic history or render

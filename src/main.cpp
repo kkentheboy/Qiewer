@@ -39863,8 +39863,15 @@ void RefreshUiFeedbackTicker() {
         const auto artifactKey = fasticc::RestoreArtifactCache::MakeKey(
             CurrentRestoreSourceIdentity(), result->sourceRevision, 1u,
             1.0f, 1.0f, 1.0f);
+        bool restoreDeterminismMismatch = false;
         const auto artifactRef = restoreArtifactCache_.Store(
-            artifactKey, result->luminanceOptimized, result->colorOptimized);
+            artifactKey, result->luminanceOptimized, result->colorOptimized,
+            &restoreDeterminismMismatch);
+        if (restoreDeterminismMismatch) {
+            fasticc::AppendDiagnosticLog(
+                L"RESTORE_DETERMINISM_MISMATCH",
+                L"same semantic Restore artifact key produced different pixels; retained canonical artifact");
+        }
         autoOptimizePlan_.restoreArtifact = artifactRef;
         if (editWorkspaceRuntime_.Active()) {
             auto& autoState = editWorkspaceRuntime_.Session().State().autoOptimize;

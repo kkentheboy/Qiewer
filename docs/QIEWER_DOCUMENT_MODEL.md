@@ -45,9 +45,11 @@ Auto Optimize now exposes explicit migration boundaries for `AutoOptimizeIntent`
 `RestoreArtifactRef`, and `RestoreDiagnostics`. The old `AutoOptimizePlan`
 fields remain as a compatibility view for legacy/parity callers, but Restore
 diagnostics are sidecar metadata and the artifact reference is the deterministic
-Undo/Redo identity. `RestoreArtifactCache` canonicalizes strength inputs before
-storing component images, so a history revisit can reuse the same artifact
-without treating a new SDK analysis as the authority.
+Undo/Redo identity. Its semantic fields are source identity/revision, engine,
+input color-contract version, and Restore render signature; its runtime artifact
+id is excluded from semantic equality. `RestoreArtifactCache` canonicalizes
+strength inputs before storing component images, so a history revisit can reuse
+the same artifact without treating a new SDK analysis as the authority.
 
 Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
