@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.168")
+set(QIEWER_VERSION "4.5.169")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -347,6 +347,7 @@ if(WIN32)
         src/preview_proxy.cpp
         src/edit_recipe.cpp
         src/edit_session.cpp
+        src/restore_artifact_cache.cpp
         src/diagnostics.cpp
         src/thumbnail_registration.cpp
         src/thumbnail_handler_state.cpp
@@ -442,6 +443,7 @@ if(WIN32)
             /DELAYLOAD:winhttp.dll
             /DELAYLOAD:bcrypt.dll
             /DELAYLOAD:crypt32.dll
+            /DELAYLOAD:D3DCOMPILER_47.dll
             $<$<BOOL:${QIEWER_OPENCV_ENABLED}>:/DELAYLOAD:opencv_world4130.dll>
             $<$<CONFIG:Release>:/LTCG>
             $<$<CONFIG:Release>:/OPT:REF>
@@ -812,6 +814,7 @@ add_executable(QiewerCoreTests    tools/tests/test_core.cpp
     src/preview_proxy.cpp
     src/edit_recipe.cpp
     src/edit_session.cpp
+    src/restore_artifact_cache.cpp
     src/browse_runtime.cpp
     src/compare_family.cpp
     src/split_detector.cpp
@@ -845,6 +848,15 @@ else()
     target_compile_options(QiewerCoreTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerCoreTests COMMAND QiewerCoreTests)
+if(WIN32)
+    # Restore-linked tests must resolve the already staged, authority-owned
+    # runtime instead of depending on the caller's ambient PATH.
+    set_tests_properties(QiewerCoreTests PROPERTIES
+        ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+        ENVIRONMENT
+            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+endif()
 
 add_executable(QiewerPathUtilsTests
     tools/tests/test_path_utils.cpp
@@ -1112,6 +1124,7 @@ add_test(NAME QiewerSequenceRuntimeStateTests COMMAND QiewerSequenceRuntimeState
 add_executable(QiewerEditWorkspaceRuntimeTests
     tools/tests/test_edit_workspace_runtime.cpp
     src/edit_workspace_runtime.cpp
+    src/file_identity.cpp
         src/qiewer_document.h
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
@@ -1255,6 +1268,7 @@ add_test(NAME QiewerSplitDetectorTests COMMAND QiewerSplitDetectorTests)
 add_executable(QiewerEditHistoryTests
     tools/tests/test_edit_history.cpp
     src/edit_session.cpp
+    src/restore_artifact_cache.cpp
     ${QIEWER_AUTO_OPTIMIZE_SOURCE}
     ${QIEWER_RESTORE_ENGINE_SOURCE}
     src/edit_recipe.cpp
@@ -1279,6 +1293,32 @@ else()
     target_compile_options(QiewerEditHistoryTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerEditHistoryTests COMMAND QiewerEditHistoryTests)
+if(WIN32)
+    # This target exercises the same Restore adapter as QiewerCoreTests.
+    # Keep its CTest loader context independent of the caller's ambient PATH.
+    set_tests_properties(QiewerEditHistoryTests PROPERTIES
+        ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+        ENVIRONMENT
+            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+endif()
+
+if(WIN32)
+    add_executable(QiewerThumbnailBadgeTests
+        tools/tests/test_thumbnail_badge.cpp)
+    target_compile_features(QiewerThumbnailBadgeTests PRIVATE cxx_std_17)
+    target_include_directories(QiewerThumbnailBadgeTests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(QiewerThumbnailBadgeTests PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        set_property(TARGET QiewerThumbnailBadgeTests PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+        target_compile_options(QiewerThumbnailBadgeTests PRIVATE
+            /W4 /WX /permissive- /utf-8 /UNDEBUG)
+    endif()
+    add_test(NAME QiewerThumbnailBadgeTests COMMAND QiewerThumbnailBadgeTests)
+endif()
 
 if(WIN32)
     add_executable(QiewerOcrTests
@@ -1372,6 +1412,7 @@ add_test(NAME QiewerSequenceSessionRuntimeTests COMMAND QiewerSequenceSessionRun
 add_executable(QiewerEditWorkspaceSessionStateTests
     tools/tests/test_edit_workspace_session_state.cpp
     src/edit_workspace_runtime.cpp
+    src/file_identity.cpp
         src/qiewer_document.h
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
@@ -1418,6 +1459,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerSplitGeometryTests
     QiewerSplitDetectorTests
     QiewerEditHistoryTests
+    QiewerDocumentTests
     QiewerCompareSessionRuntimeTests
     QiewerPdfSessionRuntimeTests
     QiewerSequenceSessionRuntimeTests
@@ -1434,7 +1476,46 @@ foreach(qiewer_test_target IN LISTS QIEWER_CPP_TEST_TARGETS)
     endif()
 endforeach()
 
+# Single CMake authority for every executable that CTest may launch. Release
+# packaging depends on this aggregate so adding a test cannot silently leave
+# its executable unbuilt and turn into a misleading CTest "Not Run" result.
+set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
+    ${QIEWER_CPP_TEST_TARGETS}
+    QiewerRawCoreTests
+    QiewerRawCudaDriverTests
+    QiewerThumbnailBadgeTests
+    QiewerThumbnail
+    QiewerCmykThumbnail
+    QiewerAiPreviewHost
+    QiewerModelPreviewHost
+    QiewerThumbnailRegistrationProbe
+    QiewerThumbnailProviderProbe
+    QiewerPdfWorker
+    QiewerRecipeSaveRuntimeTests
+    QiewerOcrTests
+    QiewerPreviewPbrTests
+    QiewerModelWorkerTests
+    QiewerModelWorkerHostCrashTests
+    QiewerModelWorkerSoakTests
+    QiewerPsdQuickEditTests
+    QiewerPsdBackendBoundaryTests
+    QiewerAiElementEditTests
+    QiewerAiRetainedSceneTests
+    QiewerPdfWorkerSmokeTests
+    QiewerPdfWorkerFacadeTests)
+set(QIEWER_RELEASE_VALIDATION_TARGETS)
+foreach(qiewer_validation_target IN LISTS QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES)
+    if(TARGET ${qiewer_validation_target})
+        list(APPEND QIEWER_RELEASE_VALIDATION_TARGETS ${qiewer_validation_target})
+    endif()
+endforeach()
+add_custom_target(QiewerReleaseValidationTargets
+    DEPENDS ${QIEWER_RELEASE_VALIDATION_TARGETS})
+
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
+    add_test(NAME QiewerReleaseValidationTargetCoverageContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_release_validation_target_coverage.py)
+
     add_test(NAME QiewerPr07QiewerDocumentContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr07_qiewer_document_contract.py)
 

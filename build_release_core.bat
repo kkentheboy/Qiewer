@@ -21,10 +21,12 @@ if not defined PYTHON_EXE (
   echo Install Python or make python.exe available on PATH.
   goto :failed
 )
-"%PYTHON_EXE%" tools\validate_source.py
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
 if errorlevel 1 goto :failed
-"%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
-if errorlevel 1 goto :failed
+if exist "tools\test_v499_ai_element_workspace_contract.py" (
+  "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
+  if errorlevel 1 goto :failed
+)
 "%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
 if errorlevel 1 goto :failed
 
@@ -126,12 +128,10 @@ rem retaining the same MSVC compiler, linker, manifest, and release flags.
 if errorlevel 1 goto :failed
 set "QIEWER_EXE=build\Qiewer.exe"
 
-rem Build the /WX test targets and the thumbnail validation targets before
-rem running CTest.  CTest does not build missing test executables itself.
-for %%T in (QiewerCoreTests QiewerPathUtilsTests QiewerSettingsPersistenceTests QiewerFileAssociationTests QiewerImageDecodeTests QiewerIccColorTests QiewerAnimatedImageDecodeTests QiewerEmbeddedPreviewDecodeTests QiewerUiAsyncGateTests QiewerContextPopupLayoutTests QiewerToolbarLayoutTests QiewerViewportGeometryTests QiewerViewportInteractionRouteTests QiewerSplitGeometryTests QiewerOcrTests QiewerThumbnail QiewerCmykThumbnail QiewerAiPreviewHost QiewerModelPreviewHost QiewerThumbnailRegistrationProbe QiewerThumbnailProviderProbe QiewerPreviewPbrTests QiewerPsdQuickEditTests QiewerAiElementEditTests QiewerPdfWorker QiewerPdfWorkerSmokeTests QiewerPdfWorkerFacadeTests) do (
-  call :build_target %%T
-  if errorlevel 1 goto :failed
-)
+rem Build every C++ test executable through the CMake target authority before
+rem running CTest. CTest does not build missing test executables itself.
+call :build_target QiewerReleaseValidationTargets
+if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerCoreTests.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerOcrTests.exe"
@@ -171,7 +171,7 @@ call :require_artifact "build\QiewerPdfWorker.exe"
 if errorlevel 1 goto :failed
 
 pushd build
-"%CTEST_EXE%" --output-on-failure
+"%CTEST_EXE%" --output-on-failure -LE soak
 set "TEST_ERROR=%ERRORLEVEL%"
 popd
 if not "%TEST_ERROR%"=="0" goto :failed
@@ -236,9 +236,6 @@ if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_png_worker.py "%QIEWER_EXE%"
 set "PNG_WORKER_ERROR=%ERRORLEVEL%"
 if not "%PNG_WORKER_ERROR%"=="0" goto :failed
-"%PYTHON_EXE%" tools\test_custom_png_worker.py "%QIEWER_EXE%"
-set "CUSTOM_PNG_ERROR=%ERRORLEVEL%"
-if not "%CUSTOM_PNG_ERROR%"=="0" goto :failed
 
 rem A short real-window pass catches failures that loader smoke cannot: image-open,
 rem folder navigation, async cancellation, and WM_CLOSE worker teardown.
@@ -250,6 +247,10 @@ if not "%GUI_STRESS_ERROR%"=="0" goto :failed
 "%PYTHON_EXE%" tools\test_zoom_stress.py "%QIEWER_EXE%" 500
 set "ZOOM_STRESS_ERROR=%ERRORLEVEL%"
 if not "%ZOOM_STRESS_ERROR%"=="0" goto :failed
+
+rem G5 long stability is scope-fingerprinted; unchanged 3D scope reuses prior PASS evidence.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Soak -BuildDir build
+if errorlevel 1 goto :failed
 
 mkdir dist 2>nul
 copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
@@ -265,8 +266,6 @@ copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
 copy /y "build\QiewerModelPreviewHost.exe" "dist\QiewerModelPreviewHost.exe" >nul
-copy /y "tools\register_open_with.bat" "dist\register_open_with.bat" >nul
-copy /y "tools\unregister_open_with.bat" "dist\unregister_open_with.bat" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed

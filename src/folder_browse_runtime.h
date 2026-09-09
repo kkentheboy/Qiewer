@@ -36,6 +36,8 @@ struct InitialPathResolveRequest {
     UiAsyncTicket ticket;
     std::wstring requestedPath;
     bool preferRasterCompanion = true;
+    std::wstring monitorProfilePath;
+    UINT maximumEdge = 0u;
 };
 
 // Owns folder discovery / refresh and initial-path resolution state. ViewerApp

@@ -76,6 +76,14 @@ def gray_alpha_pixel(x: int, y: int) -> bytes:
     return bytes(((x * 13 + y * 7) & 255, (x * 5 + y * 11) & 255))
 
 
+def make_stress_rgba_rows(width: int, height: int) -> bytes:
+    # Efficiently build a multi-megapixel, highly compressible RGBA corpus
+    # without creating millions of temporary Python pixel objects.
+    row_a = bytes((32, 96, 180, 255)) * width
+    row_b = bytes((33, 96, 180, 255)) * width
+    return b"".join(b"\x00" + (row_a if (y & 1) == 0 else row_b) for y in range(height))
+
+
 def write_png(path: Path, *, width: int, height: int, bit_depth: int, color_type: int,
               rows: bytes, interlace: int = 0, palette: bytes | None = None,
               trns: bytes | None = None, extra_chunks: list[tuple[bytes, bytes]] | None = None,
@@ -179,9 +187,10 @@ def run_worker(exe: Path, source: Path, output: Path, *, expect_success: bool,
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: test_png_worker.py <Qiewer.exe>")
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "--stress"):
+        print("usage: test_png_worker.py <Qiewer.exe> [--stress]")
         return 2
+    stress = len(sys.argv) == 3
     exe = Path(sys.argv[1]).resolve()
     if not exe.is_file():
         print(f"[ERROR] Qiewer executable not found: {exe}")
@@ -243,6 +252,16 @@ def main() -> int:
         run_worker(
             exe, unoptimized, root / "unoptimized_out.png",
             expect_success=True, expect_smaller=True)
+
+        if stress:
+            stress_png = root / "stress_rgba_6mp.png"
+            write_png(
+                stress_png, width=3000, height=2000, bit_depth=8, color_type=6,
+                rows=make_stress_rgba_rows(3000, 2000), compression_level=0,
+                extra_chunks=[(b"tEXt", b"Comment\x00multi-megapixel-stress")])
+            run_worker(
+                exe, stress_png, root / "stress_rgba_6mp_out.png",
+                expect_success=True, expect_smaller=True)
 
         unsafe = root / "unsafe_unknown.png"
         write_png(unsafe, width=16, height=16, bit_depth=8, color_type=6,

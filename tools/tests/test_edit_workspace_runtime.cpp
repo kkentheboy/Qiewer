@@ -22,6 +22,25 @@ int main() {
     Check(runtime.SourcePath() == L"source.png", "workspace should own source path");
     Check(!runtime.SaveBusy(), "new workspace should not be saving");
 
+    const auto restoreRequest = runtime.BeginRestoreRequest(0u);
+    Check(runtime.IsRestoreRequestCurrent(restoreRequest),
+          "workspace should own the active Restore request");
+    Check(runtime.CanCommitRestore(restoreRequest, L"source.png"),
+          "current Restore request should match its source");
+    const auto sourceRevisionRequest = runtime.BeginRestoreRequest(41u);
+    Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"other.png"),
+          "Restore request must reject a different source path");
+    Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"source.png"),
+          "Restore request should reject a stale source revision");
+    const auto newerRestoreRequest = runtime.BeginRestoreRequest(0u);
+    Check(!runtime.IsRestoreRequestCurrent(restoreRequest),
+          "new Restore request must invalidate the old request");
+    Check(runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "new Restore request should become current");
+    runtime.CancelRestoreRequest();
+    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "explicit Restore cancellation must invalidate the active request");
+
     const auto first = runtime.BeginPrepare(L"A");
     Check(runtime.PrepareBusy(), "begin prepare should own busy state");
     Check(runtime.PrepareGeneration() == first.generation, "prepare generation should be owned by runtime");
@@ -71,12 +90,80 @@ int main() {
     const auto closing = runtime.BeginPrepare(L"C");
     runtime.SetClosing(true);
     Check(!runtime.CanCommitPrepare(closing), "closing must block prepare commit");
+    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "closing must invalidate Restore request commit");
 
     runtime.SetClosing(false);
     runtime.SetWindowAlive(false);
     const auto deadWindow = runtime.BeginPrepare(L"D");
     Check(!runtime.CanCommitPrepare(deadWindow), "dead window must block prepare commit");
 
+    // UNIT D tests
+    // 1. Preview LRU Cache & byte budget
+    runtime.SetWindowAlive(true);
+    runtime.BeginWorkspace(nullptr, L"doc.png", {});
+    runtime.SetRenderedPreviewCacheBudget(1000); // 1000 bytes budget
+
+    auto img1 = std::make_shared<fasticc::DecodedImage>();
+    img1->srgbPixels.resize(400); // 400 bytes
+
+    auto img2 = std::make_shared<fasticc::DecodedImage>();
+    img2->srgbPixels.resize(400); // 400 bytes
+
+    auto img3 = std::make_shared<fasticc::DecodedImage>();
+    img3->srgbPixels.resize(400); // 400 bytes
+
+    auto key1 = runtime.MakePreviewKey(0);
+    runtime.StoreRenderedPreview(key1, img1);
+    Check(runtime.RenderedPreviewCacheBytes() == 400, "cache bytes should be 400");
+    Check(runtime.LookupRenderedPreview(key1) == img1, "should lookup img1");
+
+    auto key2 = runtime.MakePreviewKey(1);
+    runtime.StoreRenderedPreview(key2, img2);
+    Check(runtime.RenderedPreviewCacheBytes() == 800, "cache bytes should be 800");
+
+    // Access key1 so key2 becomes LRU candidate
+    Check(runtime.LookupRenderedPreview(key1) == img1, "should lookup img1 again");
+
+    // Storing key3 (400 bytes) will exceed 1000 budget (800+400 = 1200 > 1000) -> key2 should be evicted!
+    auto key3 = runtime.MakePreviewKey(2);
+    runtime.StoreRenderedPreview(key3, img3);
+    Check(runtime.RenderedPreviewCacheBytes() <= 1000, "cache bytes should not exceed budget");
+    Check(runtime.LookupRenderedPreview(key1) != nullptr, "key1 should still be present");
+    Check(runtime.LookupRenderedPreview(key2) == nullptr, "key2 should have been evicted by LRU");
+    Check(runtime.LookupRenderedPreview(key3) != nullptr, "key3 should be present");
+
+    // 2. Async authority & IsPreviewCurrent
+    const auto currentGen = runtime.NextPreviewGeneration();
+    const auto currentEpoch = runtime.ContextEpoch();
+    const auto currentIdentity = runtime.SourceIdentity();
+    const auto currentDocId = runtime.Document().Id();
+    const auto currentStateVer = runtime.Session().StateVersion();
+
+    Check(runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId, currentStateVer),
+          "exact match should be current");
+    Check(!runtime.IsPreviewCurrent(currentGen - 1, currentEpoch, currentIdentity, currentDocId, currentStateVer),
+          "stale generation should not be current");
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch - 1, currentIdentity, currentDocId, currentStateVer),
+          "stale context epoch should not be current");
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, fasticc::DocumentId{currentDocId.value + 1u}, currentStateVer),
+          "mismatched docId should not be current");
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId, currentStateVer + 1),
+          "mismatched stateVersion should not be current");
+
+    // 3. GPU key formatting and parsing
+    std::wstring gpuKey = runtime.MakeGpuPreviewKey(fasticc::EditSessionRenderOptions{});
+    Check(fasticc::EditWorkspaceRuntime::IsGpuPreviewKey(gpuKey), "MakeGpuPreviewKey output should be recognized by IsGpuPreviewKey");
+    Check(gpuKey.rfind(L"edit-preview://", 0) == 0, "GPU preview key must use edit-preview:// namespace");
+    Check(!fasticc::EditWorkspaceRuntime::IsGpuPreviewKey(L"file:///test.png"), "normal URI should not be GPU preview key");
+
+    // 4. Reset clears cache and advances context epoch
+    const auto epochBefore = runtime.ContextEpoch();
+    runtime.ResetWorkspace();
+    Check(runtime.RenderedPreviewCacheBytes() == 0, "reset workspace must clear preview cache");
+    Check(runtime.ContextEpoch() > epochBefore, "reset workspace must advance context epoch");
+
     std::cout << "PASS: edit workspace behavior runtime\n";
     return 0;
 }
+

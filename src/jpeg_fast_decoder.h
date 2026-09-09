@@ -23,10 +23,13 @@ struct FastJpegDecodeResult {
     // 255 = full ink) so the caller can apply the embedded CMYK ICC profile.
     // RGB-family JPEGs continue to use bgraPixels.
     bool cmyk = false;
+    bool progressiveDraft = false;
     std::vector<BYTE> bgraPixels;
     std::vector<BYTE> cmykPixels;
     std::vector<BYTE> iccProfile;
 };
+
+using ProgressivePreviewCallback = std::function<void(FastJpegDecodeResult&& draft)>;
 
 bool FastJpegDecoderAvailable() noexcept;
 
@@ -37,12 +40,28 @@ bool DecodeJpegFast(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage = nullptr);
 
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft);
+
 bool DecodeJpegFastMemory(
     const std::vector<BYTE>& encodedJpeg,
     UINT maximumEdge,
     const std::function<bool()>& shouldCancel,
     FastJpegDecodeResult& output,
     std::wstring* errorMessage = nullptr);
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft);
 
 struct FastJpegEncodeOptions {
     int quality = 92;

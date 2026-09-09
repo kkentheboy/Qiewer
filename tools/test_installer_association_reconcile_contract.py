@@ -23,6 +23,7 @@ def function_body(source: str, name: str) -> str:
 assert re.search(r"ValidateSet\([^)]*Reconcile", SCRIPT, re.I | re.S), "reconcile must be an explicit supported mode"
 reconcile = function_body(SCRIPT, "Reconcile-ManagedAssociations")
 extension_set = function_body(SCRIPT, "Get-ReconcileExtensionSet")
+fast_path = function_body(SCRIPT, "Test-ReconcileFastPath")
 unselected = function_body(SCRIPT, "Reconcile-UnselectedChoice")
 apply_choice = function_body(SCRIPT, "Apply-Choice")
 
@@ -32,6 +33,20 @@ assert "backupRoot" in extension_set
 assert "userChoiceRoot" in extension_set
 assert "Test-QiewerProgId" in extension_set
 assert "Get-CurrentChoice" in extension_set
+
+# A completed, unchanged selection may skip the expensive full hive scan, but
+# only after checking every selected UserChoice and user-class default. Any
+# changed selection/default or old state must retain the full reconcile path.
+assert "ReconciledDesiredChoices" in SCRIPT
+assert "Convert-DesiredChoiceMapToState" in fast_path
+assert "return '(none)'" in SCRIPT
+assert "Get-CurrentChoice" in fast_path
+assert "Get-CurrentClassChoice" in fast_path
+assert "Test-ReconcileFastPath $desired" in reconcile
+assert reconcile.index("Test-ReconcileFastPath $desired") < reconcile.index("Get-ReconcileExtensionSet $desired")
+assert "Save-ReconcileFastPathState $desired" in reconcile
+assert "$currentClass = Get-CurrentClassChoice $extension" in reconcile
+assert reconcile.index("$currentClass = Get-CurrentClassChoice $extension") < reconcile.index("Capture-ReconcileState $extension")
 
 assert "Test-QiewerProgId" in unselected
 assert "Remove-UserChoice" in unselected

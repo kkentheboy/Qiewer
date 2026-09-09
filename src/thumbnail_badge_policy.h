@@ -38,24 +38,53 @@ inline bool ContainsExtension(
     return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
 }
 
-inline bool IsStableProfessionalFormatBadge(std::wstring_view pathOrExtension) {
-    const std::wstring extension = NormalizeExtension(pathOrExtension);
-    return extension == L".psd" || extension == L".psb" || extension == L".ai";
+inline bool IsStableProfessionalFormatBadge(std::wstring_view /*pathOrExtension*/) {
+    return false;
 }
 
 inline std::wstring BakedBadgeLabelForExtension(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
-    if (extension == L".psd" || extension == L".psb") return L"Ps";
-    if (extension == L".ai") return L"Ai";
     if (extension == L".pdf") return L"PDF";
+    if (extension == L".exr") return L"EXR";
+    if (extension == L".hdr") return L"HDR";
+    if (extension == L".pic") return L"PIC";
+    if (extension == L".gif") return L"GIF";
+    if (extension == L".webp") return L"WEBP";
+    if (extension == L".svg") return L"SVG";
+    if (extension == L".ico") return L"ICO";
+    if (extension == L".bmp" || extension == L".dib" || extension == L".rle") return L"BMP";
+    if (extension == L".tif" || extension == L".tiff") return L"TIF";
+    if (extension == L".heic" || extension == L".heif") return L"HEIC";
+    if (extension == L".avif") return L"AVIF";
+    if (extension == L".jxr" || extension == L".wdp" || extension == L".hdp") return L"JXR";
+    if (extension == L".fbx") return L"FBX";
+    if (extension == L".obj") return L"OBJ";
+    if (extension == L".stl") return L"STL";
+    if (extension == L".glb") return L"GLB";
+    if (extension == L".gltf") return L"GLTF";
     return {};
 }
 
 inline std::wstring BakedBadgeLabelForFormatLabel(std::wstring_view formatLabel) {
     const std::wstring normalized = Lowercase(formatLabel);
-    if (normalized == L"psd" || normalized == L"psb") return L"Ps";
-    if (normalized == L"ai") return L"Ai";
     if (normalized == L"pdf") return L"PDF";
+    if (normalized == L"exr") return L"EXR";
+    if (normalized == L"hdr") return L"HDR";
+    if (normalized == L"pic") return L"PIC";
+    if (normalized == L"gif") return L"GIF";
+    if (normalized == L"webp") return L"WEBP";
+    if (normalized == L"svg") return L"SVG";
+    if (normalized == L"ico") return L"ICO";
+    if (normalized == L"bmp" || normalized == L"dib" || normalized == L"rle") return L"BMP";
+    if (normalized == L"tif" || normalized == L"tiff") return L"TIF";
+    if (normalized == L"heic" || normalized == L"heif") return L"HEIC";
+    if (normalized == L"avif") return L"AVIF";
+    if (normalized == L"jxr" || normalized == L"wdp" || normalized == L"hdp") return L"JXR";
+    if (normalized == L"fbx") return L"FBX";
+    if (normalized == L"obj") return L"OBJ";
+    if (normalized == L"stl") return L"STL";
+    if (normalized == L"glb") return L"GLB";
+    if (normalized == L"gltf") return L"GLTF";
     return {};
 }
 
@@ -63,21 +92,20 @@ inline bool HasBakedBadgeForExtension(std::wstring_view pathOrExtension) {
     return !BakedBadgeLabelForExtension(pathOrExtension).empty();
 }
 
-// PSD/PSB/AI have a stable Qiewer-rendered format badge. Its visibility must
-// never depend on the Windows default application or UserChoice ProgID.
-inline bool BakedBadgeOwnsProgramOverlay(std::wstring_view pathOrExtension) {
-    return IsStableProfessionalFormatBadge(pathOrExtension);
+// Professional formats (PSD/PSB/AI) and EXR preserve Windows native program
+// overlays (e.g. Photoshop / Illustrator) and never own the program overlay slot.
+inline bool BakedBadgeOwnsProgramOverlay(std::wstring_view /*pathOrExtension*/) {
+    return false;
 }
 
-// Preserve the pre-existing default-app-aware TypeOverlay behavior for formats
-// that already used a Qiewer-rendered badge as a conditional program-overlay
-// replacement. This list intentionally does not include PSD/PSB/AI: those are
-// governed by BakedBadgeOwnsProgramOverlay above.
+// Preserve the default-app-aware TypeOverlay behavior for formats with baked badges.
 inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 43> kExtensions = {
+    static constexpr std::array<std::wstring_view, 55> kExtensions = {
         L".pdf", L".gif", L".svg", L".webp", L".ico", L".exr", L".hdr", L".pic",
+        L".png", L".bmp", L".dib", L".rle", L".tif", L".tiff", L".heic", L".heif",
+        L".avif", L".jxr", L".wdp", L".hdp",
         L".fbx", L".obj", L".stl", L".glb", L".gltf",
         L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
         L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
@@ -87,19 +115,21 @@ inline bool UsesDefaultAwareProgramOverlayReplacement(std::wstring_view pathOrEx
     return ContainsExtension(kExtensions, extension);
 }
 
-// One cache-refresh authority for every format whose Qiewer thumbnail pixels
-// contain a format badge. The exact Explorer view bucket is still chosen by
-// thumbnail_registration.cpp; this policy owns only format participation.
+// One cache-refresh authority for formats whose older cached thumbnails may
+// contain a Qiewer badge. AI is included to flush the retired baked "Ai"
+// pixels even though new AI thumbnails deliberately have no baked label.
 inline bool ParticipatesInBadgeRefresh(std::wstring_view pathOrExtension) {
     const std::wstring extension = NormalizeExtension(pathOrExtension);
     if (extension.empty()) return false;
-    static constexpr std::array<std::wstring_view, 54> kBadgeExtensions = {
-        L".psd", L".psb", L".ai", L".pdf",
+    static constexpr std::array<std::wstring_view, 64> kBadgeExtensions = {
+        L".psd", L".psb", L".ai",
+        L".pdf",
         L".gif", L".apng", L".svg", L".webp", L".ico",
         L".hdr", L".exr", L".pic",
+        L".png", L".bmp", L".dib", L".rle", L".tif", L".tiff", L".heic", L".heif",
+        L".avif", L".jxl", L".jxr", L".wdp", L".hdp",
         L".fbx", L".obj", L".stl", L".glb", L".gltf", L".blend",
         L".3ds", L".dae", L".ply",
-        L".avif", L".jxl", L".heic",
         L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
         L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
         L".mos", L".mrw", L".nef", L".nrw", L".orf", L".pef", L".raf", L".raw",

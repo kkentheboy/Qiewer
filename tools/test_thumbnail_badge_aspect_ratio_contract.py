@@ -28,8 +28,10 @@ def function_body(source: str, name: str) -> str:
 assert "struct BadgeLayout" in BADGE
 layout = function_body(BADGE, "CalculateBadgeLayout")
 assert "bitmapWidth" in layout and "bitmapHeight" in layout
-assert "std::min(bitmapWidth, bitmapHeight)" in layout or "std::min(bitmapHeight, bitmapWidth)" in layout
-assert "std::max(bitmapWidth, bitmapHeight)" not in layout
+font = function_body(BADGE, "CalculateBadgeFontHeight")
+for required in ("longEdge", "shortEdge", "legacyFont", "shortEdgeCap",
+                 "std::min(legacyFont, shortEdgeCap)"):
+    assert required in font, f"badge font formula is missing {required}"
 for edge in ("left", "top", "right", "bottom"):
     assert edge in layout, f"badge layout must bound {edge}"
 
@@ -43,8 +45,8 @@ assert '#include "../../src/thumbnail_badge.h"' in RASTER
 assert '#include "../src/thumbnail_badge.h"' in SHELL
 for label in ('L"GIF"', 'L"HDR"'):
     assert label in RASTER
-assert 'kRasterProvider[] = L"1.23.0"' in VERSIONS
-assert '#define CmykThumbnailProviderVersion "1.23.0"' in INSTALLER
-assert '#define CmykThumbnailCacheRevision "23"' in INSTALLER
+assert 'kRasterProvider[] = L"1.25.0"' in VERSIONS
+assert '#define CmykThumbnailProviderVersion "1.25.0"' in INSTALLER
+assert '#define CmykThumbnailCacheRevision "25"' in INSTALLER
 
 print("PASS: shared format badges use available-width/height bounded layout and preserve existing styling")

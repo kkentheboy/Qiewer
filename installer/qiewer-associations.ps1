@@ -15,7 +15,8 @@ param(
   [string]$GltfExtensions = '',
   [string]$HdrExtensions = '',
   [string]$ExrExtensions = '',
-  [string]$PicExtensions = ''
+  [string]$PicExtensions = '',
+  [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +24,7 @@ $ErrorActionPreference = 'Stop'
 
 $backupRoot = 'HKCU:\Software\Qiewer\Installer\UserChoiceBackup'
 $userChoiceRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts'
+$reconcileStateValue = 'ReconciledDesiredChoices'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -34,8 +36,18 @@ namespace Qiewer.Associations {
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern int RegDeleteKey(UIntPtr hKey, string subKey);
 
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern int RegDeleteTree(UIntPtr hKey, string subKey);
+
     public static void DeleteCurrentUserKey(string subKey) {
       int result = RegDeleteKey((UIntPtr)0x80000001u, subKey);
+      if (result != 0 && result != 2) {
+        throw new Win32Exception(result);
+      }
+    }
+
+    public static void DeleteCurrentUserTree(string subKey) {
+      int result = RegDeleteTree((UIntPtr)0x80000001u, subKey);
       if (result != 0 && result != 2) {
         throw new Win32Exception(result);
       }
@@ -58,7 +70,38 @@ function Test-QiewerProgId([string]$ProgId) {
     $ProgId.StartsWith('Qiewer.', [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Get-CurrentClassChoice([string]$Extension) {
+  $classKey = "HKCU:\Software\Classes\$Extension"
+  if (Test-Path -LiteralPath $classKey) {
+    $val = (Get-ItemProperty -LiteralPath $classKey -ErrorAction SilentlyContinue).'(default)'
+    if ($null -ne $val -and -not [string]::IsNullOrWhiteSpace([string]$val)) {
+      return [pscustomobject]@{ Present = $true; ProgId = [string]$val }
+    }
+  }
+  return [pscustomobject]@{ Present = $false; ProgId = '' }
+}
+
+function Set-ClassChoice([string]$Extension, [bool]$Present, [string]$ProgId) {
+  $classKey = "HKCU:\Software\Classes\$Extension"
+  if ($Present) {
+    if ([string]::IsNullOrWhiteSpace($ProgId)) { throw "Cannot restore empty ProgId for class $Extension" }
+    if (-not (Test-Path -LiteralPath $classKey)) { New-Item -Path $classKey -Force | Out-Null }
+    Set-ItemProperty -LiteralPath $classKey -Name '(default)' -Value $ProgId
+  } else {
+    if (Test-Path -LiteralPath $classKey) {
+      Remove-ItemProperty -LiteralPath $classKey -Name '(default)' -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Get-CurrentChoice([string]$Extension) {
+  $uclProgKey = Join-Path (Join-Path $userChoiceRoot $Extension) 'UserChoiceLatest\ProgId'
+  if (Test-Path -LiteralPath $uclProgKey) {
+    $ucl = Get-ItemProperty -LiteralPath $uclProgKey -ErrorAction SilentlyContinue
+    if ($null -ne $ucl -and -not [string]::IsNullOrWhiteSpace([string]$ucl.ProgId)) {
+      return [pscustomobject]@{ Present = $true; ProgId = [string]$ucl.ProgId }
+    }
+  }
   $choiceKey = Join-Path (Join-Path $userChoiceRoot $Extension) 'UserChoice'
   $choice = Get-ItemProperty -LiteralPath $choiceKey -ErrorAction SilentlyContinue
   if ($null -ne $choice -and -not [string]::IsNullOrWhiteSpace([string]$choice.ProgId)) {
@@ -70,14 +113,17 @@ function Get-CurrentChoice([string]$Extension) {
 function Get-BackupState([string]$Extension) {
   $backupKey = Get-BackupKey $Extension
   if (-not (Test-Path -LiteralPath $backupKey)) {
-    return [pscustomobject]@{ Exists = $false; Present = $false; ProgId = '' }
+    return [pscustomobject]@{ Exists = $false; Present = $false; ProgId = ''; ClassPresent = $false; ClassProgId = '' }
   }
   $backup = Get-ItemProperty -LiteralPath $backupKey
   $present = [int]$backup.Present -eq 1
+  $classPresent = $backup.PSObject.Properties['ClassPresent'] -and [int]$backup.ClassPresent -eq 1
   return [pscustomobject]@{
     Exists = $true
     Present = $present
     ProgId = if ($present) { [string]$backup.ProgId } else { '' }
+    ClassPresent = $classPresent
+    ClassProgId = if ($classPresent) { [string]$backup.ClassProgId } else { '' }
   }
 }
 
@@ -92,6 +138,13 @@ function Save-PreviousChoice([string]$Extension) {
   } else {
     Set-ItemProperty -LiteralPath $backupKey -Name Present -Value 0 -Type DWord
   }
+  $prevClass = Get-CurrentClassChoice $Extension
+  if ($prevClass.Present -and -not (Test-QiewerProgId $prevClass.ProgId)) {
+    Set-ItemProperty -LiteralPath $backupKey -Name ClassPresent -Value 1 -Type DWord
+    Set-ItemProperty -LiteralPath $backupKey -Name ClassProgId -Value $prevClass.ProgId -Type String
+  } else {
+    Set-ItemProperty -LiteralPath $backupKey -Name ClassPresent -Value 0 -Type DWord
+  }
   return $true
 }
 
@@ -103,11 +156,18 @@ function Repair-LegacyBackup([string]$Extension) {
     Set-ItemProperty -LiteralPath $backupKey -Name Present -Value 0 -Type DWord
     Remove-ItemProperty -LiteralPath $backupKey -Name ProgId -ErrorAction SilentlyContinue
   }
+  if ($backup.PSObject.Properties['ClassPresent'] -and [int]$backup.ClassPresent -eq 1 -and
+      (Test-QiewerProgId ([string]$backup.ClassProgId))) {
+    Set-ItemProperty -LiteralPath $backupKey -Name ClassPresent -Value 0 -Type DWord
+    Remove-ItemProperty -LiteralPath $backupKey -Name ClassProgId -ErrorAction SilentlyContinue
+  }
 }
 
 function Remove-UserChoice([string]$Extension) {
   $relativeKey = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoice"
   [Qiewer.Associations.RegistryChoice]::DeleteCurrentUserKey($relativeKey)
+  $latestKey = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoiceLatest"
+  [Qiewer.Associations.RegistryChoice]::DeleteCurrentUserTree($latestKey)
 }
 
 function Set-ExactChoice([string]$Extension, [bool]$Present, [string]$ProgId) {
@@ -124,7 +184,11 @@ function Get-DesiredChoiceMap {
   foreach ($extension in (Get-ExtensionList $ImageExtensions)) { $desired[$extension] = 'Qiewer.Image' }
   foreach ($extension in (Get-ExtensionList $PsdExtensions)) { $desired[$extension] = 'Qiewer.PSD' }
   foreach ($extension in (Get-ExtensionList $AiExtensions)) { $desired[$extension] = 'Qiewer.AI' }
-  foreach ($extension in (Get-ExtensionList $PdfExtensions)) { $desired[$extension] = 'Qiewer.PDF' }
+  foreach ($extension in (Get-ExtensionList $PdfExtensions)) {
+    # Windows 10/11 UCPD (User Choice Protection Driver) kernel-protects .pdf to safeguard Edge;
+    # programmatic UserChoice writes to .pdf are blocked with Access Denied (Win32 error 5).
+    if ($extension -ne '.pdf') { $desired[$extension] = 'Qiewer.PDF' }
+  }
   foreach ($extension in (Get-ExtensionList $FbxExtensions)) { $desired[$extension] = 'Qiewer.FBX' }
   foreach ($extension in (Get-ExtensionList $ObjExtensions)) { $desired[$extension] = 'Qiewer.OBJ' }
   foreach ($extension in (Get-ExtensionList $StlExtensions)) { $desired[$extension] = 'Qiewer.STL' }
@@ -134,6 +198,50 @@ function Get-DesiredChoiceMap {
   foreach ($extension in (Get-ExtensionList $ExrExtensions)) { $desired[$extension] = 'Qiewer.EXR' }
   foreach ($extension in (Get-ExtensionList $PicExtensions)) { $desired[$extension] = 'Qiewer.PIC' }
   return $desired
+}
+
+function Convert-DesiredChoiceMapToState([hashtable]$Desired) {
+  # This is deliberately readable rather than a hash: it is only a Qiewer-owned
+  # cache hint. A missing, malformed, or different value always falls back to
+  # the complete reconciliation below.
+  $entries = @($Desired.Keys | Sort-Object | ForEach-Object {
+    $_ + '=' + [string]$Desired[$_]
+  })
+  if ($entries.Count -eq 0) { return '(none)' }
+  return ($entries -join ';')
+}
+
+function Test-ReconcileFastPath([hashtable]$Desired) {
+  # A successful full reconciliation records the precise desired set. On the
+  # next unchanged upgrade, checking only that set is sufficient: any changed
+  # selection, changed default, old installer state, or absent marker uses the
+  # full scan so unchecked associations still restore exactly as before.
+  if (-not (Test-Path -LiteralPath $backupRoot)) { return $false }
+  $state = (Get-ItemProperty -LiteralPath $backupRoot -ErrorAction SilentlyContinue).$reconcileStateValue
+  if ([string]::IsNullOrWhiteSpace([string]$state) -or
+      -not ([string]$state).Equals((Convert-DesiredChoiceMapToState $Desired),
+        [System.StringComparison]::Ordinal)) {
+    return $false
+  }
+  foreach ($extension in $Desired.Keys) {
+    $choice = Get-CurrentChoice $extension
+    $classChoice = Get-CurrentClassChoice $extension
+    $progId = [string]$Desired[$extension]
+    if (-not $choice.Present -or
+        -not $choice.ProgId.Equals($progId, [System.StringComparison]::OrdinalIgnoreCase) -or
+        -not $classChoice.Present -or
+        -not $classChoice.ProgId.Equals($progId, [System.StringComparison]::OrdinalIgnoreCase)) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Save-ReconcileFastPathState([hashtable]$Desired) {
+  if (-not (Test-Path -LiteralPath $backupRoot)) {
+    New-Item -Path $backupRoot -Force | Out-Null
+  }
+  Set-ItemProperty -LiteralPath $backupRoot -Name $reconcileStateValue -Value (Convert-DesiredChoiceMapToState $Desired) -Type String
 }
 
 function Get-ReconcileExtensionSet([hashtable]$Desired) {
@@ -156,19 +264,35 @@ function Get-ReconcileExtensionSet([hashtable]$Desired) {
       }
     }
   }
+
+  if (Test-Path -LiteralPath 'HKCU:\Software\Classes') {
+    foreach ($classExtKey in @(Get-ChildItem -LiteralPath 'HKCU:\Software\Classes' -ErrorAction SilentlyContinue)) {
+      $extension = [string]$classExtKey.PSChildName
+      if (-not $extension.StartsWith('.')) { continue }
+      $currentClass = Get-CurrentClassChoice $extension
+      if ($currentClass.Present -and (Test-QiewerProgId $currentClass.ProgId)) {
+        $extensions[$extension.ToLowerInvariant()] = $true
+      }
+    }
+  }
   return @($extensions.Keys)
 }
 
 function Capture-ReconcileState([string]$Extension) {
   $choice = Get-CurrentChoice $Extension
+  $classChoice = Get-CurrentClassChoice $Extension
   $backup = Get-BackupState $Extension
   return [pscustomobject]@{
     Extension = $Extension
     ChoicePresent = $choice.Present
     ChoiceProgId = $choice.ProgId
+    ClassChoicePresent = $classChoice.Present
+    ClassChoiceProgId = $classChoice.ProgId
     BackupExists = $backup.Exists
     BackupPresent = $backup.Present
     BackupProgId = $backup.ProgId
+    BackupClassPresent = $backup.ClassPresent
+    BackupClassProgId = $backup.ClassProgId
   }
 }
 
@@ -181,24 +305,44 @@ function Restore-BackupState($Record) {
   if ($Record.BackupPresent -and -not [string]::IsNullOrWhiteSpace([string]$Record.BackupProgId)) {
     Set-ItemProperty -LiteralPath $backupKey -Name ProgId -Value ([string]$Record.BackupProgId) -Type String
   }
+  if ($Record.PSObject.Properties['BackupClassPresent']) {
+    Set-ItemProperty -LiteralPath $backupKey -Name ClassPresent -Value ($(if ($Record.BackupClassPresent) { 1 } else { 0 })) -Type DWord
+    if ($Record.BackupClassPresent -and -not [string]::IsNullOrWhiteSpace([string]$Record.BackupClassProgId)) {
+      Set-ItemProperty -LiteralPath $backupKey -Name ClassProgId -Value ([string]$Record.BackupClassProgId) -Type String
+    }
+  }
 }
 
 function Restore-ReconcileState($Record) {
   Set-ExactChoice $Record.Extension $Record.ChoicePresent ([string]$Record.ChoiceProgId)
+  if ($Record.PSObject.Properties['ClassChoicePresent']) {
+    Set-ClassChoice $Record.Extension $Record.ClassChoicePresent ([string]$Record.ClassChoiceProgId)
+  }
   Restore-BackupState $Record
 }
 
 function Apply-Choice([string]$Extension, [string]$ProgId) {
-  $sessionPrevious = Get-CurrentChoice $Extension
+  $currentChoice = Get-CurrentChoice $Extension
+  $currentClass = Get-CurrentClassChoice $Extension
+  if ($currentChoice.Present -and
+      $currentChoice.ProgId.Equals($ProgId, [System.StringComparison]::OrdinalIgnoreCase) -and
+      $currentClass.Present -and
+      $currentClass.ProgId.Equals($ProgId, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return
+  }
+  $sessionPrevious = $currentChoice
   $backupAlreadyExists = Test-Path -LiteralPath (Get-BackupKey $Extension)
   Repair-LegacyBackup $Extension
-  if ($backupAlreadyExists -and $sessionPrevious.Present -and
+  if (-not $Force -and $backupAlreadyExists -and $sessionPrevious.Present -and
       -not (Test-QiewerProgId $sessionPrevious.ProgId)) {
     # The user changed the default application after an earlier Qiewer install.
     # A later upgrade must never take that explicit third-party choice back.
     return
   }
   Save-PreviousChoice $Extension | Out-Null
+  Set-ClassChoice $Extension $true $ProgId
+  $latestKey = "Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$Extension\UserChoiceLatest"
+  [Qiewer.Associations.RegistryChoice]::DeleteCurrentUserTree($latestKey)
   Set-FTA -ProgId $ProgId -Extension $Extension -NoRefresh | Out-Null
   $actual = Get-CurrentChoice $Extension
   if (-not $actual.Present -or
@@ -209,7 +353,9 @@ function Apply-Choice([string]$Extension, [string]$ProgId) {
 
 function Reconcile-UnselectedChoice([string]$Extension) {
   $current = Get-CurrentChoice $Extension
-  if (-not $current.Present -or -not (Test-QiewerProgId $current.ProgId)) {
+  $currentClass = Get-CurrentClassChoice $Extension
+  if ((-not $current.Present -or -not (Test-QiewerProgId $current.ProgId)) -and
+      (-not $currentClass.Present -or -not (Test-QiewerProgId $currentClass.ProgId))) {
     # Present third-party choices and already-unassociated extensions are outside
     # Qiewer's authority and are deliberately left untouched.
     return
@@ -232,11 +378,23 @@ function Reconcile-UnselectedChoice([string]$Extension) {
       throw "Association removal verification failed: $Extension"
     }
   }
+
+  if ($backup.Exists -and $backup.ClassPresent -and
+      -not (Test-QiewerProgId $backup.ClassProgId) -and
+      -not [string]::IsNullOrWhiteSpace($backup.ClassProgId)) {
+    Set-ClassChoice $Extension $true $backup.ClassProgId
+  } else {
+    Set-ClassChoice $Extension $false ''
+  }
+
   Remove-Item -LiteralPath (Get-BackupKey $Extension) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 function Reconcile-ManagedAssociations {
   $desired = Get-DesiredChoiceMap
+  if (Test-ReconcileFastPath $desired) {
+    return
+  }
   $extensions = Get-ReconcileExtensionSet $desired
   $changed = New-Object 'System.Collections.Generic.List[object]'
   try {
@@ -244,8 +402,17 @@ function Reconcile-ManagedAssociations {
       $current = Get-CurrentChoice $extension
       if ($desired.ContainsKey($extension)) {
         $targetProgId = [string]$desired[$extension]
+        $currentClass = Get-CurrentClassChoice $extension
+        # Avoid a second Capture/Apply read pair for each already-correct
+        # selected format during the first upgrade that has no fast-path state.
+        if ($current.Present -and
+            $current.ProgId.Equals($targetProgId, [System.StringComparison]::OrdinalIgnoreCase) -and
+            $currentClass.Present -and
+            $currentClass.ProgId.Equals($targetProgId, [System.StringComparison]::OrdinalIgnoreCase)) {
+          continue
+        }
         $backupAlreadyExists = Test-Path -LiteralPath (Get-BackupKey $extension)
-        if ($backupAlreadyExists -and $current.Present -and
+        if (-not $Force -and $backupAlreadyExists -and $current.Present -and
             -not (Test-QiewerProgId $current.ProgId)) {
           continue
         }
@@ -263,12 +430,14 @@ function Reconcile-ManagedAssociations {
     }
     throw $reconcileError
   }
+  Save-ReconcileFastPathState $desired
 }
 
 function Restore-Choice([string]$BackupKey) {
   $extension = '.' + (Split-Path -Leaf $BackupKey)
   $backup = Get-ItemProperty -LiteralPath $BackupKey
   $current = Get-CurrentChoice $extension
+  $currentClass = Get-CurrentClassChoice $extension
   if ($current.Present -and (Test-QiewerProgId $current.ProgId)) {
     if ([int]$backup.Present -eq 1 -and
         -not (Test-QiewerProgId ([string]$backup.ProgId)) -and
@@ -284,6 +453,15 @@ function Restore-Choice([string]$BackupKey) {
       if ((Get-CurrentChoice $extension).Present) {
         throw "Association removal verification failed: $extension"
       }
+    }
+  }
+  if ($currentClass.Present -and (Test-QiewerProgId $currentClass.ProgId)) {
+    if ($backup.PSObject.Properties['ClassPresent'] -and [int]$backup.ClassPresent -eq 1 -and
+        -not (Test-QiewerProgId ([string]$backup.ClassProgId)) -and
+        -not [string]::IsNullOrWhiteSpace([string]$backup.ClassProgId)) {
+      Set-ClassChoice $extension $true ([string]$backup.ClassProgId)
+    } else {
+      Set-ClassChoice $extension $false ''
     }
   }
   Remove-Item -LiteralPath $BackupKey -Recurse -Force

@@ -30,6 +30,27 @@ It owns:
 - revision and saved revision;
 - dirty/unsaved comparison.
 
+History deduplication and dirty comparison have separate semantic seams
+(`HistoryEquivalent` and `PersistentEquivalent`). Restore SDK analysis,
+diagnostics, timing, and provenance are runtime metadata rather than edit or
+saved-recipe authority, so they do not by themselves create an Undo entry or
+make a document dirty.
+
+Render reuse has a third seam: `AutoOptimizeRenderKey` combines the owning
+source revision with user/render inputs and engine identity. It deliberately
+excludes Restore diagnostics and must not be inferred from history or dirty
+equality.
+
+Auto Optimize now exposes explicit migration boundaries for `AutoOptimizeIntent`,
+`RestoreArtifactRef`, and `RestoreDiagnostics`. The old `AutoOptimizePlan`
+fields remain as a compatibility view for legacy/parity callers, but Restore
+diagnostics are sidecar metadata and the artifact reference is the deterministic
+Undo/Redo identity. Its semantic fields are source identity/revision, engine,
+input color-contract version, and Restore render signature; its runtime artifact
+id is excluded from semantic equality. `RestoreArtifactCache` canonicalizes
+strength inputs before storing component images, so a history revisit can reuse
+the same artifact without treating a new SDK analysis as the authority.
+
 Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
 ## 3. EditWorkspaceRuntime

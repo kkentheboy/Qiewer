@@ -1,12 +1,16 @@
 #include "edit_session.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace fasticc {
 namespace {
+
+std::atomic<std::uint64_t> g_nextMaskContentId{1u};
 
 constexpr float kPi = 3.14159265358979323846f;
 
@@ -20,39 +24,117 @@ bool NearlyEqual(double a, double b, double epsilon = 1e-9) noexcept {
     return std::fabs(a - b) <= epsilon;
 }
 
+class RenderSignatureBuilder final {
+public:
+    void AddBytes(const void* data, std::size_t size) noexcept {
+        const auto* bytes = static_cast<const std::uint8_t*>(data);
+        for (std::size_t i = 0u; i < size; ++i) {
+            hash_ ^= bytes[i];
+            hash_ *= 1099511628211ull;
+        }
+    }
+
+    template <typename T>
+    void Add(const T& value) noexcept {
+        AddBytes(&value, sizeof(value));
+    }
+
+    void AddText(std::string_view value) noexcept {
+        const std::uint64_t size = static_cast<std::uint64_t>(value.size());
+        Add(size);
+        AddBytes(value.data(), value.size());
+    }
+
+    void AddFloat(float value) noexcept {
+        const auto quantized = static_cast<std::int64_t>(std::llround(
+            static_cast<double>(value) * 1000000.0));
+        Add(quantized);
+    }
+
+    std::uint64_t Finish() const noexcept { return hash_; }
+
+private:
+    std::uint64_t hash_ = 1469598103934665603ull;
+};
+
+void AddLegacyAutoOptimizeRenderInputs(
+    RenderSignatureBuilder& signature,
+    const AutoOptimizePlan& plan) noexcept {
+    for (const float value : plan.shadowAb) signature.AddFloat(value);
+    for (const float value : plan.midtoneAb) signature.AddFloat(value);
+    for (const float value : plan.highlightAb) signature.AddFloat(value);
+    signature.AddFloat(plan.blackPoint);
+    signature.AddFloat(plan.whitePoint);
+    signature.AddFloat(plan.shadowStrength);
+    signature.AddFloat(plan.highlightStrength);
+    signature.Add(plan.whiteBalanceApplied);
+    signature.Add(plan.levelsApplied);
+}
+
+void AddAutoOptimizeRenderInputs(
+    RenderSignatureBuilder& signature,
+    const AutoOptimizePlan& plan) noexcept {
+    signature.Add(plan.restoreEngineActive);
+    if (plan.restoreEngineActive) {
+        // Restore currently renders from source + SDK engine version. The
+        // legacy analyzer fields below are provenance only and are excluded.
+        constexpr std::uint32_t kRestoreEngineVersion = 1u;
+        signature.Add(kRestoreEngineVersion);
+        signature.AddText(plan.mode);
+        return;
+    }
+    AddLegacyAutoOptimizeRenderInputs(signature, plan);
+}
+
 bool AutoPlanEqual(const AutoOptimizePlan& a, const AutoOptimizePlan& b) noexcept {
     if (a.restoreEngineActive != b.restoreEngineActive) return false;
-    if (a.restoreEngineActive) {
-        if (a.mode != b.mode || a.colorBranch != b.colorBranch) return false;
-        if (a.toneLut != b.toneLut || a.abLutsDa != b.abLutsDa || a.abLutsDb != b.abLutsDb) return false;
-        if (!NearlyEqual(a.densityBoost, b.densityBoost) ||
-            !NearlyEqual(a.densityStart, b.densityStart) ||
-            !NearlyEqual(a.densityZero, b.densityZero)) return false;
-        if (a.sceneActive != b.sceneActive ||
-            !NearlyEqual(a.sceneCoverage, b.sceneCoverage) ||
-            !NearlyEqual(a.sceneStrength, b.sceneStrength)) return false;
-        if (a.polyWbActive != b.polyWbActive || a.polyCoef != b.polyCoef ||
-            a.linearGainsActive != b.linearGainsActive || a.linearGains != b.linearGains) return false;
-        if (!NearlyEqual(a.wbMix, b.wbMix)) return false;
-        if (a.chromaNrActive != b.chromaNrActive ||
-            !NearlyEqual(a.chromaNrStrength, b.chromaNrStrength) ||
-            !NearlyEqual(a.chromaNoiseP90, b.chromaNoiseP90) ||
-            !NearlyEqual(a.guideLumaNoiseP90, b.guideLumaNoiseP90) ||
-            !NearlyEqual(a.guideDarkFraction, b.guideDarkFraction)) return false;
-    }
+    // Restore analysis/provenance is intentionally not compared here. The
+    // legacy comparator remains only for the non-Restore renderer.
+    if (a.restoreEngineActive) return a.mode == b.mode;
     return a.shadowAb == b.shadowAb && a.midtoneAb == b.midtoneAb &&
         a.highlightAb == b.highlightAb && NearlyEqual(a.blackPoint, b.blackPoint) &&
         NearlyEqual(a.whitePoint, b.whitePoint) && NearlyEqual(a.shadowStrength, b.shadowStrength) &&
         NearlyEqual(a.highlightStrength, b.highlightStrength) &&
-        NearlyEqual(a.whiteBalanceConfidence, b.whiteBalanceConfidence) &&
-        NearlyEqual(a.levelsConfidence, b.levelsConfidence) &&
         a.whiteBalanceApplied == b.whiteBalanceApplied && a.levelsApplied == b.levelsApplied;
 }
 
-bool AutoStateEqual(const AutoOptimizeState& a, const AutoOptimizeState& b) noexcept {
-    return a.enabled == b.enabled && a.planValid == b.planValid &&
-        NearlyEqual(a.strength, b.strength) && NearlyEqual(a.luminanceStrength, b.luminanceStrength) &&
-        NearlyEqual(a.colorStrength, b.colorStrength) && (!a.planValid || AutoPlanEqual(a.plan, b.plan));
+AutoOptimizeIntent EffectiveIntent(const AutoOptimizeState& state) noexcept {
+    if (state.intentValid) return state.intent;
+    return AutoOptimizeIntent{
+        state.enabled,
+        state.strength,
+        state.colorStrength,
+        state.luminanceStrength};
+}
+
+bool AutoStateIntentEqual(const AutoOptimizeState& a, const AutoOptimizeState& b) noexcept {
+    const AutoOptimizeIntent ai = EffectiveIntent(a);
+    const AutoOptimizeIntent bi = EffectiveIntent(b);
+    if (ai.enabled != bi.enabled || a.planValid != b.planValid ||
+        !NearlyEqual(ai.correctionStrength, bi.correctionStrength) ||
+        !NearlyEqual(ai.denoiseStrength, bi.denoiseStrength) ||
+        !NearlyEqual(ai.saturationStrength, bi.saturationStrength)) {
+        return false;
+    }
+    if (!a.planValid) return true;
+
+    // Restore is an artifact-producing SDK call. Its analysis/provenance
+    // fields are not replay inputs: rendering calls RunRestore again instead
+    // of applying this plan. They therefore cannot create a user history step
+    // or make a saved recipe dirty. The engine selection itself does affect
+    // the rendering path and remains part of the persisted edit intent.
+    if (a.plan.restoreEngineActive != b.plan.restoreEngineActive) return false;
+    if (a.plan.restoreEngineActive) {
+        const RestoreArtifactRef& aa = a.restoreArtifact.Valid()
+            ? a.restoreArtifact : a.plan.restoreArtifact;
+        const RestoreArtifactRef& bb = b.restoreArtifact.Valid()
+            ? b.restoreArtifact : b.plan.restoreArtifact;
+        if (aa.Valid() || bb.Valid()) return RestoreArtifactSemanticEqual(aa, bb);
+        return true;
+    }
+
+    // The non-Restore compatibility renderer still consumes its legacy plan.
+    return AutoPlanEqual(a.plan, b.plan);
 }
 
 bool ColorStateEqual(const ColorAdjustmentState& a, const ColorAdjustmentState& b) noexcept {
@@ -85,13 +167,6 @@ bool AnnotationStateEqual(const AnnotationState& a, const AnnotationState& b) no
         if (!AnnotationObjectEqual(a.objects[i], b.objects[i])) return false;
     }
     return true;
-}
-
-bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
-    if (a.width != b.width || a.height != b.height || a.revision != b.revision) return false;
-    if (a.alpha == b.alpha) return true;
-    if (!a.alpha || !b.alpha) return !a.alpha && !b.alpha;
-    return *a.alpha == *b.alpha;
 }
 
 void CopyMetadata(const DecodedImage& source, DecodedImage& target) {
@@ -349,6 +424,41 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
 
 } // namespace
 
+bool RestoreArtifactSemanticEqual(
+    const RestoreArtifactRef& left,
+    const RestoreArtifactRef& right) noexcept {
+    if (left.Valid() != right.Valid()) return false;
+    if (!left.Valid()) return true;
+    return left.sourceIdentity == right.sourceIdentity &&
+        left.sourceRevision == right.sourceRevision &&
+        left.engineVersion == right.engineVersion &&
+        left.inputColorContractVersion == right.inputColorContractVersion &&
+        left.renderSignature == right.renderSignature;
+}
+
+AutoOptimizeRenderKey BuildAutoOptimizeRenderKey(
+    const AutoOptimizeState& state,
+    std::uint64_t sourceRevision) noexcept {
+    RenderSignatureBuilder signature;
+    const AutoOptimizeIntent intent = EffectiveIntent(state);
+    signature.Add(intent.enabled);
+    signature.Add(state.planValid);
+    signature.Add(QuantizeStrength(intent.correctionStrength));
+    signature.Add(QuantizeStrength(intent.denoiseStrength));
+    signature.Add(QuantizeStrength(intent.saturationStrength));
+    if (state.planValid) AddAutoOptimizeRenderInputs(signature, state.plan);
+    const RestoreArtifactRef artifact = state.restoreArtifact.Valid()
+        ? state.restoreArtifact : state.plan.restoreArtifact;
+    if (artifact.Valid()) {
+        signature.Add(artifact.sourceIdentity);
+        signature.Add(artifact.sourceRevision);
+        signature.Add(artifact.engineVersion);
+        signature.Add(artifact.inputColorContractVersion);
+        signature.Add(artifact.renderSignature);
+    }
+    return AutoOptimizeRenderKey{sourceRevision, signature.Finish()};
+}
+
 bool ColorAdjustmentState::IsIdentity() const noexcept {
     return NearlyEqual(exposureEv, 0.0f) && NearlyEqual(contrast, 0.0f) &&
         NearlyEqual(highlights, 0.0f) && NearlyEqual(shadows, 0.0f) &&
@@ -376,6 +486,7 @@ std::vector<std::uint8_t>& MaskState::MutableAlpha(std::uint32_t newWidth, std::
         alpha = std::make_shared<std::vector<std::uint8_t>>(*alpha);
     }
     ++revision;
+    contentId = g_nextMaskContentId.fetch_add(1u, std::memory_order_relaxed);
     return *alpha;
 }
 
@@ -383,6 +494,7 @@ void MaskState::Reset() noexcept {
     width = height = 0u;
     alpha.reset();
     ++revision;
+    contentId = 0u;
 }
 
 bool CropTransformState::IsIdentity() const noexcept {
@@ -418,10 +530,31 @@ bool AnnotationState::Remove(std::uint64_t id) {
     return true;
 }
 
-bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept {
-    return AutoStateEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
+    if (a.width != b.width || a.height != b.height || a.revision != b.revision) return false;
+    if (a.contentId != b.contentId) return false;
+    if (a.alpha == b.alpha) return true;
+    if (!a.alpha || !b.alpha) return !a.alpha && !b.alpha;
+    return true;
+}
+
+bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
+    return AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
         AnnotationStateEqual(a.annotation, b.annotation);
+}
+
+bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
+    // Keep a dedicated persistence seam even though the currently persisted
+    // raster recipe has the same editable payload as history. Restore
+    // diagnostics remain runtime provenance, not saved recipe content.
+    return AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+        MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
+        AnnotationStateEqual(a.annotation, b.annotation);
+}
+
+bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b) noexcept {
+    return PersistentEquivalent(a, b);
 }
 
 void EditSession::Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
@@ -435,25 +568,20 @@ void EditSession::Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
     revision_ = 0u;
     savedRevision_ = 0u;
     lastHistoryLabel_.clear();
+    nextHistoryNodeId_ = 1u;
+    currentHistoryNodeId_ = nextHistoryNodeId_++;
+    stateVersion_ = 1u;
     undo_.push_back(HistoryEntry{state_, L"原始状态", revision_});
-}
-
-void EditSession::Reset() noexcept {
-    active_ = false;
-    sourceWidth_ = sourceHeight_ = 0u;
-    state_ = {};
-    savedState_ = {};
-    undo_.clear();
-    redo_.clear();
-    revision_ = savedRevision_ = 0u;
-    lastHistoryLabel_.clear();
+    undo_.back().historyNodeId = currentHistoryNodeId_;
 }
 
 bool EditSession::Checkpoint(const std::wstring& label) {
     if (!active_) return false;
-    if (!undo_.empty() && EditSessionStateEqual(undo_.back().state, state_)) return false;
+    if (!undo_.empty() && HistoryEquivalent(undo_.back().state, state_)) return false;
     ++revision_;
-    undo_.push_back(HistoryEntry{state_, label, revision_});
+    ++stateVersion_;
+    currentHistoryNodeId_ = nextHistoryNodeId_++;
+    undo_.push_back(HistoryEntry{state_, label, revision_, currentHistoryNodeId_});
     constexpr std::size_t kHistoryLimit = 160u;
     if (undo_.size() > kHistoryLimit) undo_.erase(undo_.begin() + 1u);
     redo_.clear();
@@ -470,7 +598,9 @@ bool EditSession::Undo() {
     undo_.pop_back();
     state_ = undo_.back().state;
     revision_ = undo_.back().revision;
+    currentHistoryNodeId_ = undo_.back().historyNodeId;
     lastHistoryLabel_ = undo_.back().label;
+    ++stateVersion_;
     return true;
 }
 
@@ -480,18 +610,22 @@ bool EditSession::Redo() {
     redo_.pop_back();
     state_ = entry.state;
     revision_ = entry.revision;
+    currentHistoryNodeId_ = entry.historyNodeId;
     lastHistoryLabel_ = entry.label;
     undo_.push_back(std::move(entry));
+    ++stateVersion_;
     return true;
 }
 
 std::vector<EditSession::HistoryItem> EditSession::History() const {
     std::vector<HistoryItem> result;
     result.reserve(undo_.size() + redo_.size());
-    for (const HistoryEntry& entry : undo_) result.push_back({entry.label, entry.revision});
+    for (const HistoryEntry& entry : undo_) {
+        result.push_back({entry.label, entry.revision, entry.historyNodeId});
+    }
     // redo_ is a stack: its back is the immediately next chronological state.
     for (auto it = redo_.rbegin(); it != redo_.rend(); ++it) {
-        result.push_back({it->label, it->revision});
+        result.push_back({it->label, it->revision, it->historyNodeId});
     }
     return result;
 }
@@ -502,12 +636,28 @@ std::size_t EditSession::CurrentHistoryIndex() const noexcept {
 
 bool EditSession::JumpToHistory(std::size_t index) {
     if (!active_ || index >= undo_.size() + redo_.size()) return false;
-    while (CurrentHistoryIndex() > index) {
-        if (!Undo()) return false;
+    const std::size_t currentIndex = CurrentHistoryIndex();
+    if (currentIndex == index) return true;
+    if (currentIndex > index) {
+        const std::size_t count = currentIndex - index;
+        redo_.reserve(redo_.size() + count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            redo_.push_back(std::move(undo_.back()));
+            undo_.pop_back();
+        }
+    } else {
+        const std::size_t count = index - currentIndex;
+        undo_.reserve(undo_.size() + count);
+        for (std::size_t i = 0u; i < count; ++i) {
+            undo_.push_back(std::move(redo_.back()));
+            redo_.pop_back();
+        }
     }
-    while (CurrentHistoryIndex() < index) {
-        if (!Redo()) return false;
-    }
+    state_ = undo_.back().state;
+    revision_ = undo_.back().revision;
+    currentHistoryNodeId_ = undo_.back().historyNodeId;
+    lastHistoryLabel_ = undo_.back().label;
+    ++stateVersion_;
     return true;
 }
 
@@ -524,7 +674,7 @@ void EditSession::MarkSavedState(const EditSessionState& state, std::uint64_t re
 }
 
 bool EditSession::HasUnsavedChanges() const {
-    return active_ && !EditSessionStateEqual(state_, savedState_);
+    return active_ && !PersistentEquivalent(state_, savedState_);
 }
 
 std::shared_ptr<DecodedImage> RenderEditSession(
@@ -532,20 +682,24 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const EditSessionState& state,
     const EditSessionRenderOptions& options,
     const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    RestoreExecutionService* restoreService) {
     if (errorMessage) errorMessage->clear();
     std::shared_ptr<DecodedImage> current = CloneImage(original);
     if (!current) return {};
 
-    if (state.autoOptimize.enabled && state.autoOptimize.planValid) {
-        const float master = std::clamp(state.autoOptimize.strength, 0.0f, 1.0f);
+    const AutoOptimizeIntent autoIntent = EffectiveIntent(state.autoOptimize);
+    if (autoIntent.enabled && state.autoOptimize.planValid) {
+        const float master = std::clamp(autoIntent.correctionStrength, 0.0f, 1.0f);
         current = ApplyAutoOptimizeSplit(
             *current, state.autoOptimize.plan,
-            std::clamp(state.autoOptimize.luminanceStrength, 0.0f, 1.0f) * master,
-            std::clamp(state.autoOptimize.colorStrength, 0.0f, 1.0f) * master,
-            shouldCancel, false);
+            std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
+            std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
+            shouldCancel, false, restoreService, errorMessage);
         if (!current) {
-            if (errorMessage) *errorMessage = L"无法生成自动优化状态。";
+            if (errorMessage && errorMessage->empty()) {
+                *errorMessage = L"无法生成自动优化状态。";
+            }
             return {};
         }
     }

@@ -14,6 +14,7 @@ Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A ro
 | ordinary PDF parse/render/text backend work | PDF worker using `PdfDocumentSession` | worker backend state only | `PdfWorkerClient` | **none**; request carries Host generation | Host request/token; transport reset on failure | worker-local render cache/quota | `PdfWorkerClient` | Worker |
 | raster edit workspace lifecycle | `EditWorkspaceRuntime` | `EditWorkspaceRuntime` | ViewerApp/edit UI | workspace/runtime generation as defined by existing path | `EditWorkspaceRuntime` | preview resources owned by workspace/runtime | `EditWorkspaceRuntime` | Host |
 | document selection/history/Undo/Redo/dirty/revision | `DocumentSession` | `DocumentSession` | edit UI/render/save | session revision/generation semantics | workspace/session owner | history owned by `DocumentSession` | `EditWorkspaceRuntime` | Host |
+| Restore SDK execution context | `RestoreExecutionService` owned by `ViewerApp` | `RestoreExecutionService` | Auto Optimize adapter | request generation remains with the caller | owning ViewerApp/workspace path | `RestoreArtifactCache` owned by ViewerApp; SDK context has no business cache | `ViewerApp` after caller workers join | Host |
 | persistent document canvas/object tree/resources/metadata | `QiewerDocument` | document import/adaptation/content mutation only | DocumentSession/render adapters | `contentRevision`; not async generation | none | referenced resources stay with their resource owner | containing document/workspace | Host |
 | recipe save queue/pending/failure snapshots | `RecipeSaveRuntime` | `RecipeSaveRuntime` | edit UI/lifecycle | `RecipeSaveRuntime` | `RecipeSaveRuntime` | save queue only | `RecipeSaveRuntime` | Host |
 | folder scan/fingerprint state | `FolderBrowseRuntime` | `FolderBrowseRuntime` | ViewerApp | owner-local generation/ticket | owner | owner-local scan state | `FolderBrowseRuntime` | Host |
@@ -32,6 +33,23 @@ Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A ro
 | heavy 3D scene/render execution | model worker through `ModelWorkerPreviewBridge` | model worker scene only | bridge/host | **none**; receives Host generation | Host resets/releases worker; transport reset | worker scene/texture resources | `ModelWorkerClient` / `AdvancedPreviewHost` | Worker |
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
+
+Restore-specific lifecycle clarification:
+
+- `ViewerApp` owns the `RestoreExecutionService` and `RestoreArtifactCache`
+  instances; neither is process-global and the adapter never constructs a
+  fallback service.
+- The workspace/request owner owns request id, generation invalidation,
+  cancellation, and `CanCommit`; a completed SDK call is discarded when that
+  check fails.
+- `RestoreArtifactCache` owns its immutable, deep-copied static-image entries,
+  LRU reclaim, byte accounting, and cache-miss boundary. Reclaim removes old
+  entries only; it cannot change the pixels represented by an artifact id that
+  still exists, including after a same-key determinism mismatch.
+- `ViewerApp` shuts down the Restore service after caller workers have joined.
+  A cache miss may fall back to a fresh Restore computation, which may receive
+  a new runtime artifact id without changing semantic history or render
+  identity.
 
 ## Rules
 

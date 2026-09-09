@@ -5,8 +5,8 @@
 101 CURSOR "sampler.cur"
 
 1 VERSIONINFO
- FILEVERSION 4,5,168,0
- PRODUCTVERSION 4,5,168,0
+ FILEVERSION 4,5,169,0
+ PRODUCTVERSION 4,5,169,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -23,12 +23,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Qiewer\0"
             VALUE "FileDescription", "Qiewer 图片查看器\0"
-            VALUE "FileVersion", "4.5.168\0"
+            VALUE "FileVersion", "4.5.169\0"
             VALUE "InternalName", "Qiewer\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Qiewer\0"
             VALUE "OriginalFilename", "Qiewer.exe\0"
             VALUE "ProductName", "Qiewer\0"
-            VALUE "ProductVersion", "4.5.168\0"
+            VALUE "ProductVersion", "4.5.169\0"
         END
     END
     BLOCK "VarFileInfo"

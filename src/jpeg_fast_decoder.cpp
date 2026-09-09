@@ -1,4 +1,4 @@
-﻿#include "jpeg_fast_decoder.h"
+#include "jpeg_fast_decoder.h"
 #include "performance_metrics.h"
 
 #include <algorithm>
@@ -359,7 +359,8 @@ bool DecodeOpenedJpeg(
     JpegErrorManager& errors,
     UINT maximumEdge,
     const std::function<bool()>& shouldCancel,
-    FastJpegDecodeResult& output) {
+    FastJpegDecodeResult& output,
+    const ProgressivePreviewCallback& onProgressiveDraft = {}) {
     ScopedPerformanceStage timing(PerformanceStage::JpegDecode);
     jpeg_save_markers(&info, JPEG_APP0 + 1, 0xFFFFu);
     jpeg_save_markers(&info, JPEG_APP0 + 2, 0xFFFFu);
@@ -412,6 +413,13 @@ bool DecodeOpenedJpeg(
     }
     info.do_fancy_upsampling = TRUE;
     info.do_block_smoothing = TRUE;
+
+    const bool isProgressive = jpeg_has_multiple_scans(&info) != FALSE;
+    const bool useProgressiveStreaming = isProgressive && static_cast<bool>(onProgressiveDraft);
+    if (useProgressiveStreaming) {
+        info.buffered_image = TRUE;
+    }
+
     if (!jpeg_start_decompress(&info)) return false;
 
     const UINT decodedWidth = info.output_width;
@@ -455,6 +463,154 @@ bool DecodeOpenedJpeg(
     };
 
     const std::size_t fourChannelStride = static_cast<std::size_t>(decodedWidth) * 4u;
+    if (useProgressiveStreaming) {
+        while (info.input_scan_number == 0 || !jpeg_input_complete(&info)) {
+            if (shouldCancel && shouldCancel()) {
+                output.cancelled = true;
+                jpeg_abort_decompress(&info);
+                releaseUnrotated();
+                return false;
+            }
+            const int status = jpeg_consume_input(&info);
+            if (status == JPEG_SCAN_COMPLETED || status == JPEG_REACHED_EOI || info.input_scan_number > 1) {
+                break;
+            }
+        }
+
+        if (info.input_scan_number >= 1 && jpeg_start_output(&info, info.input_scan_number)) {
+            std::vector<BYTE> draftBuffer;
+            try { draftBuffer.resize(unrotatedBytes); } catch (...) { draftBuffer.clear(); }
+            if (!draftBuffer.empty()) {
+                bool draftFailed = false;
+                if (sourceIsCmyk) {
+                    while (info.output_scanline < info.output_height) {
+                        if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                            output.cancelled = true;
+                            jpeg_finish_output(&info);
+                            jpeg_abort_decompress(&info);
+                            releaseUnrotated();
+                            return false;
+                        }
+                        const UINT y = info.output_scanline;
+                        JSAMPROW row = draftBuffer.data() + static_cast<std::size_t>(y) * fourChannelStride;
+                        if (jpeg_read_scanlines(&info, &row, 1u) != 1u) {
+                            draftFailed = true;
+                            break;
+                        }
+                        if (adobeInvertedCmyk) {
+                            for (UINT x = 0u; x < decodedWidth; ++x) {
+                                BYTE* pixel = row + static_cast<std::size_t>(x) * 4u;
+                                pixel[0] = static_cast<BYTE>(255u - pixel[0]);
+                                pixel[1] = static_cast<BYTE>(255u - pixel[1]);
+                                pixel[2] = static_cast<BYTE>(255u - pixel[2]);
+                                pixel[3] = static_cast<BYTE>(255u - pixel[3]);
+                            }
+                        }
+                    }
+                } else {
+#if defined(JCS_EXTENSIONS)
+                    while (info.output_scanline < info.output_height) {
+                        if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                            output.cancelled = true;
+                            jpeg_finish_output(&info);
+                            jpeg_abort_decompress(&info);
+                            releaseUnrotated();
+                            return false;
+                        }
+                        JSAMPROW row = draftBuffer.data() +
+                            static_cast<std::size_t>(info.output_scanline) * fourChannelStride;
+                        if (jpeg_read_scanlines(&info, &row, 1u) != 1u) {
+                            draftFailed = true;
+                            break;
+                        }
+                    }
+#else
+                    BYTE* draftRgb = static_cast<BYTE*>(std::malloc(static_cast<std::size_t>(decodedWidth) * 3u));
+                    if (draftRgb) {
+                        while (info.output_scanline < info.output_height) {
+                            if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
+                                output.cancelled = true;
+                                std::free(draftRgb);
+                                jpeg_finish_output(&info);
+                                jpeg_abort_decompress(&info);
+                                releaseUnrotated();
+                                return false;
+                            }
+                            JSAMPROW row = draftRgb;
+                            const UINT y = info.output_scanline;
+                            if (jpeg_read_scanlines(&info, &row, 1u) != 1u) {
+                                draftFailed = true;
+                                break;
+                            }
+                            BYTE* dst = draftBuffer.data() + static_cast<std::size_t>(y) * decodedWidth * 4u;
+                            for (UINT x = 0u; x < decodedWidth; ++x) {
+                                dst[x * 4u + 0u] = draftRgb[x * 3u + 2u];
+                                dst[x * 4u + 1u] = draftRgb[x * 3u + 1u];
+                                dst[x * 4u + 2u] = draftRgb[x * 3u + 0u];
+                                dst[x * 4u + 3u] = 255u;
+                            }
+                        }
+                        std::free(draftRgb);
+                    } else {
+                        draftFailed = true;
+                    }
+#endif
+                }
+                jpeg_finish_output(&info);
+
+                if (!draftFailed && info.output_scanline == info.output_height &&
+                    !(shouldCancel && shouldCancel())) {
+                    FastJpegDecodeResult draftResult{};
+                    draftResult.width = decodedWidth;
+                    draftResult.height = decodedHeight;
+                    draftResult.sourceWidth = output.sourceWidth;
+                    draftResult.sourceHeight = output.sourceHeight;
+                    draftResult.orientation = orientation;
+                    draftResult.exifRgbColorSpace = output.exifRgbColorSpace;
+                    draftResult.cmyk = sourceIsCmyk;
+                    draftResult.iccProfile = output.iccProfile;
+                    draftResult.usedLibjpeg = true;
+                    draftResult.progressiveDraft = true;
+
+                    if (directOutput) {
+                        if (sourceIsCmyk) draftResult.cmykPixels = std::move(draftBuffer);
+                        else draftResult.bgraPixels = std::move(draftBuffer);
+                        onProgressiveDraft(std::move(draftResult));
+                    } else {
+                        bool draftOrientOk = false;
+                        if (sourceIsCmyk) {
+                            draftOrientOk = OrientPixels(draftBuffer.data(), decodedWidth, decodedHeight, orientation,
+                                draftResult.cmykPixels, draftResult.width, draftResult.height, shouldCancel);
+                        } else {
+                            draftOrientOk = OrientPixels(draftBuffer.data(), decodedWidth, decodedHeight, orientation,
+                                draftResult.bgraPixels, draftResult.width, draftResult.height, shouldCancel);
+                        }
+                        if (draftOrientOk && !(shouldCancel && shouldCancel())) {
+                            onProgressiveDraft(std::move(draftResult));
+                        }
+                    }
+                }
+            }
+        }
+
+        while (!jpeg_input_complete(&info)) {
+            if (shouldCancel && shouldCancel()) {
+                output.cancelled = true;
+                jpeg_abort_decompress(&info);
+                releaseUnrotated();
+                return false;
+            }
+            const int status = jpeg_consume_input(&info);
+            if (status == JPEG_REACHED_EOI) break;
+        }
+
+        if (!jpeg_start_output(&info, info.input_scan_number)) {
+            jpeg_abort_decompress(&info);
+            releaseUnrotated();
+            return false;
+        }
+    }
+
     if (sourceIsCmyk) {
         while (info.output_scanline < info.output_height) {
             if ((info.output_scanline & 15u) == 0u && shouldCancel && shouldCancel()) {
@@ -523,9 +679,13 @@ bool DecodeOpenedJpeg(
     }
 
     if (info.output_scanline != info.output_height) {
+        if (useProgressiveStreaming) jpeg_finish_output(&info);
         jpeg_abort_decompress(&info);
         releaseUnrotated();
         return false;
+    }
+    if (useProgressiveStreaming) {
+        jpeg_finish_output(&info);
     }
     jpeg_finish_decompress(&info);
     if (directOutput) {
@@ -667,9 +827,19 @@ bool DecodeJpegFast(
     const std::function<bool()>& shouldCancel,
     FastJpegDecodeResult& output,
     std::wstring* errorMessage) {
+    return DecodeJpegFast(path, maximumEdge, shouldCancel, output, errorMessage, {});
+}
+
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
-    (void)path; (void)maximumEdge; (void)shouldCancel;
+    (void)path; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -708,7 +878,7 @@ bool DecodeJpegFast(
     }
     jpeg_create_decompress(&info);
     jpeg_stdio_src(&info, file);
-    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output);
+    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output, onProgressiveDraft);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
     return ok;
@@ -721,9 +891,19 @@ bool DecodeJpegFastMemory(
     const std::function<bool()>& shouldCancel,
     FastJpegDecodeResult& output,
     std::wstring* errorMessage) {
+    return DecodeJpegFastMemory(encodedJpeg, maximumEdge, shouldCancel, output, errorMessage, {});
+}
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
-    (void)encodedJpeg; (void)maximumEdge; (void)shouldCancel;
+    (void)encodedJpeg; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -753,7 +933,7 @@ bool DecodeJpegFastMemory(
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, const_cast<unsigned char*>(encodedJpeg.data()),
         static_cast<unsigned long>(encodedJpeg.size()));
-    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output);
+    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output, onProgressiveDraft);
     jpeg_destroy_decompress(&info);
     return ok;
 #endif

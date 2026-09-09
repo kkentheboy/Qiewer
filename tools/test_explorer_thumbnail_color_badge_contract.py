@@ -58,8 +58,10 @@ assert "std::min(255u, c + k)" not in composite_body
 # declarations/expressions only: explanatory comments may legitimately name
 # the Windows concepts being decoupled.
 badge_policy_code = re.sub(r"//.*?$|/\*.*?\*/", "", BADGE_POLICY, flags=re.M | re.S)
-for ext, label in ((".psd", "Ps"), (".psb", "Ps"), (".ai", "Ai")):
+for ext, label in ((".pdf", "PDF"), (".exr", "EXR"), (".hdr", "HDR"), (".tif", "TIF")):
     assert ext in BADGE_POLICY.lower() and label in BADGE_POLICY
+assert ".png" in BADGE_POLICY.lower()
+assert 'extension == L".png"' not in BADGE_POLICY
 assert "TypeOverlay" not in badge_policy_code and "ProgID" not in badge_policy_code
 assert "BakedBadgeLabelForFormatLabel" in PROVIDER
 assert "SniffThumbnailStreamFormat(stream)" in PROVIDER
@@ -67,4 +69,4 @@ assert "ThumbnailFormatLabel" in PROVIDER
 assert "kMaximumThumbnailFormatSniffBytes = 64u * 1024u" in STREAM_FORMAT
 assert "STREAM_SEEK_CUR" in STREAM_FORMAT and "STREAM_SEEK_SET" in STREAM_FORMAT
 
-print("PASS: Explorer provider uses shared ICC/WIC authority, preview-first PSD flow, stable Ps/Ai badges, and bounded anonymous-stream sniff")
+print("PASS: Explorer provider uses shared ICC/WIC authority, preview-first PSD flow, stable badges, and bounded anonymous-stream sniff")

@@ -51,6 +51,16 @@ bool IsImageExtension(const std::wstring& path) {
     });
 }
 
+bool IsFastPathPredecodeFormat(const std::wstring& path) {
+    return HasExtension(path, {
+        L".bmp", L".dib",
+        L".jpg", L".jpeg", L".jpe", L".jfif",
+        L".png", L".gif",
+        L".webp",
+        L".tif", L".tiff"
+    });
+}
+
 bool IsBrowseableFileExtension(const std::wstring& path) {
     return IsImageExtension(path) || qiewer::integration::ShouldIncludeInBrowse(path);
 }

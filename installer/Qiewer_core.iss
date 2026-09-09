@@ -27,8 +27,8 @@
 #define CompareDropClsidInno "{{442C9D47-882F-4106-8CC1-8B0CA58D22F8}"
 #define PackageStageDir "_package_stage"
 #define ShellProviderFileName "QiewerThumbnail_" + GetMD5OfFile(PackageStageDir + "\QiewerThumbnail.dll") + ".dll"
-#define CmykThumbnailProviderVersion "1.23.0"
-#define CmykThumbnailCacheRevision "23"
+#define CmykThumbnailProviderVersion "1.25.0"
+#define CmykThumbnailCacheRevision "25"
 #define CmykThumbnailFileName "QiewerImageThumbnail_" + CmykThumbnailProviderVersion + ".dll"
 
 [Setup]
@@ -64,6 +64,7 @@ CloseApplications=yes
 CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerModelPreviewHost.exe,QiewerPdfWorker.exe
 RestartApplications=no
 RestartIfNeededByRun=no
+DisableFinishedPage=yes
 
 [Files]
 Source: "{#PackageStageDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -738,7 +739,7 @@ var
   DocumentFormatsLabel: TNewStaticText;
   CommonTaskChecks: array[0..9] of TNewCheckBox;
   ModelTaskCheck: TNewCheckBox;
-  ProfessionalTaskChecks: array[0..2] of TNewCheckBox;
+  ProfessionalTaskChecks: array[0..3] of TNewCheckBox;
   HdrTaskCheck: TNewCheckBox;
   DocumentTaskCheck: TNewCheckBox;
 
@@ -882,7 +883,7 @@ begin
   HdrFormatsLabel.SetBounds(LeftInner,
     HdrLabelTop, InnerWidth, ScaleY(18));
 
-  HdrTaskCheck := CreateFormatCheckBox('EXR / HDR / PIC', LeftInner,
+  HdrTaskCheck := CreateFormatCheckBox('HDR / PIC', LeftInner,
     HdrLabelTop + ScaleY(24), InnerWidth, True);
 
   ProfessionalFormatsLabel := TNewStaticText.Create(WizardForm);
@@ -895,10 +896,12 @@ begin
     CheckTop, InnerWidth, False);
   ProfessionalTaskChecks[1] := CreateFormatCheckBox('AI', RightInner,
     CheckTop + CheckRowGap, InnerWidth, False);
-  ProfessionalTaskChecks[2] := CreateFormatCheckBox(
-    'RAW（3FR、ARW、CR2、CR3、DNG、NEF…）', RightInner,
+  ProfessionalTaskChecks[2] := CreateFormatCheckBox('EXR', RightInner,
     CheckTop + CheckRowGap * 2, InnerWidth, False);
-  DocumentLabelTop := CheckTop + CheckRowGap * 3 + ScaleY(10);
+  ProfessionalTaskChecks[3] := CreateFormatCheckBox(
+    'RAW（3FR、ARW、CR2、CR3、DNG、NEF…）', RightInner,
+    CheckTop + CheckRowGap * 3, InnerWidth, False);
+  DocumentLabelTop := CheckTop + CheckRowGap * 4 + ScaleY(10);
   DocumentSeparator := TBevel.Create(WizardForm);
   DocumentSeparator.Parent := WizardForm.SelectTasksPage;
   DocumentSeparator.Shape := bsTopLine;
@@ -914,6 +917,54 @@ begin
   DocumentTaskCheck := CreateFormatCheckBox(
     'PDF（浏览 / OCR / 发送 Photoshop）', RightInner,
     DocumentLabelTop + ScaleY(24), InnerWidth, False);
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
+  MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  S: String;
+  FormatList: String;
+begin
+  FormatList := '';
+  if CommonTaskChecks[0].Checked then FormatList := FormatList + Space + 'JPG / JPEG（含 JPE、JFIF）' + NewLine;
+  if CommonTaskChecks[1].Checked then FormatList := FormatList + Space + 'PNG' + NewLine;
+  if CommonTaskChecks[2].Checked then FormatList := FormatList + Space + 'WEBP' + NewLine;
+  if CommonTaskChecks[3].Checked then FormatList := FormatList + Space + 'BMP（含 DIB、RLE）' + NewLine;
+  if CommonTaskChecks[4].Checked then FormatList := FormatList + Space + 'GIF' + NewLine;
+  if CommonTaskChecks[5].Checked then FormatList := FormatList + Space + 'TIFF（含 TIF）' + NewLine;
+  if CommonTaskChecks[6].Checked then FormatList := FormatList + Space + 'HEIC / HEIF' + NewLine;
+  if CommonTaskChecks[7].Checked then FormatList := FormatList + Space + 'AVIF' + NewLine;
+  if CommonTaskChecks[8].Checked then FormatList := FormatList + Space + 'JXR / WDP / HDP' + NewLine;
+  if CommonTaskChecks[9].Checked then FormatList := FormatList + Space + 'ICO / SVG' + NewLine;
+
+  if ModelTaskCheck.Checked then
+    FormatList := FormatList + Space + '3D 模型（FBX / OBJ / STL / GLB / GLTF）' + NewLine;
+
+  if HdrTaskCheck.Checked then
+    FormatList := FormatList + Space + '高动态图像（HDR / PIC）' + NewLine;
+
+  if ProfessionalTaskChecks[0].Checked then
+    FormatList := FormatList + Space + 'PSD / PSB' + NewLine;
+  if ProfessionalTaskChecks[1].Checked then
+    FormatList := FormatList + Space + 'AI' + NewLine;
+  if ProfessionalTaskChecks[2].Checked then
+    FormatList := FormatList + Space + 'EXR' + NewLine;
+  if ProfessionalTaskChecks[3].Checked then
+    FormatList := FormatList + Space + 'RAW 相机原始图像（3FR、ARW、CR2、CR3、DNG、NEF、RAF、RW2…）' + NewLine;
+
+  if DocumentTaskCheck.Checked then
+    FormatList := FormatList + Space + 'PDF' + NewLine;
+
+  if FormatList = '' then
+    FormatList := Space + '未选择关联任何文件格式' + NewLine;
+
+  S := '';
+  if MemoDirInfo <> '' then
+    S := S + MemoDirInfo + NewLine + NewLine;
+  if MemoGroupInfo <> '' then
+    S := S + MemoGroupInfo + NewLine + NewLine;
+  S := S + '关联默认打开格式：' + NewLine + FormatList;
+  Result := S;
 end;
 
 procedure RegisterCapability(const Ext: String; const ProgId: String);
@@ -1171,7 +1222,8 @@ begin
     RegisterCapability('.psb', PsdProgIdName);
   end;
   if ProfessionalTaskChecks[1].Checked then RegisterCapability('.ai', AiProgIdName);
-  if ProfessionalTaskChecks[2].Checked then begin
+  if ProfessionalTaskChecks[2].Checked then RegisterCapability('.exr', ExrProgIdName);
+  if ProfessionalTaskChecks[3].Checked then begin
     RegisterCapability('.3fr', ImageProgIdName);
     RegisterCapability('.ari', ImageProgIdName);
     RegisterCapability('.arw', ImageProgIdName);
@@ -1211,7 +1263,6 @@ begin
     RegisterCapability('.gltf', GltfProgIdName);
   end;
   if HdrTaskCheck.Checked then begin
-    RegisterCapability('.exr', ExrProgIdName);
     RegisterCapability('.hdr', HdrProgIdName);
     RegisterCapability('.pic', PicProgIdName);
   end;
@@ -1477,13 +1528,20 @@ begin
 
   if ProfessionalTaskChecks[0].Checked then PsdExtensions := '.psd,.psb';
   if ProfessionalTaskChecks[1].Checked then AiExtensions := '.ai';
-  if ProfessionalTaskChecks[2].Checked then begin
+  if ProfessionalTaskChecks[2].Checked then ExrExtensions := '.exr';
+  if ProfessionalTaskChecks[3].Checked then begin
     if ImageExtensions <> '' then
       ImageExtensions := ImageExtensions + ',';
     ImageExtensions := ImageExtensions +
       '.3fr,.ari,.arw,.bay,.cr2,.cr3,.crw,.dcr,.dng,.erf,.fff,.gpr,.iiq,.k25,.kdc,.mef,.mos,.mrw,.nef,.nrw,.orf,.pef,.raf,.raw,.rw2,.rwl,.sr2,.srf,.srw,.x3f';
   end;
-  if DocumentTaskCheck.Checked then PdfExtensions := '.pdf';
+  // PDF is kernel-protected by Windows 10/11 UCPD (User Choice Protection Driver)
+  // to safeguard Microsoft Edge. Programmatic UserChoice writes for .pdf fail
+  // with Access Denied (error 5) from UCPD.sys. Qiewer registers PDF capabilities
+  // in ConfigureSelectedCapabilities, but must not pass .pdf to Set-FTA.
+  if DocumentTaskCheck.Checked then begin
+    Log('[INFO] PDF capabilities registered; skipping Set-FTA UserChoice hack for .pdf due to Windows UCPD protection.');
+  end;
   if ModelTaskCheck.Checked then begin
     FbxExtensions := '.fbx';
     ObjExtensions := '.obj';
@@ -1492,7 +1550,6 @@ begin
     GltfExtensions := '.gltf';
   end;
   if HdrTaskCheck.Checked then begin
-    ExrExtensions := '.exr';
     HdrExtensions := '.hdr';
     PicExtensions := '.pic';
   end;
@@ -1509,6 +1566,7 @@ begin
   AppendAssociationParameter(Parameters, 'HdrExtensions', HdrExtensions);
   AppendAssociationParameter(Parameters, 'ExrExtensions', ExrExtensions);
   AppendAssociationParameter(Parameters, 'PicExtensions', PicExtensions);
+  Parameters := Parameters + ' -Force';
   Result := RunUserChoiceAssociationAction('Apply', Parameters);
 end;
 
@@ -1746,15 +1804,31 @@ begin
   CleanupOneProviderPattern('QiewerImageThumbnail_*.dll', '{#CmykThumbnailFileName}');
 end;
 
+procedure SetInstallProgressStatus(const Status, Detail: String; PositionPercent: Integer);
+begin
+  WizardForm.StatusLabel.Visible := True;
+  WizardForm.FilenameLabel.Visible := True;
+  WizardForm.StatusLabel.Caption := Status;
+  WizardForm.FilenameLabel.Caption := Detail;
+  if (PositionPercent > 0) and (WizardForm.ProgressGauge.Max > 0) then begin
+    WizardForm.ProgressGauge.Position := (WizardForm.ProgressGauge.Max * PositionPercent) div 100;
+  end;
+  WizardForm.StatusLabel.Repaint;
+  WizardForm.FilenameLabel.Repaint;
+  WizardForm.ProgressGauge.Repaint;
+  WizardForm.Update;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    SetInstallProgressStatus('正在配置默认打开程序...', '请稍候，正在向系统注册所选格式关联能力', 82);
     ConfigureSelectedCapabilities;
+    SetInstallProgressStatus('正在应用文件格式关联...', '请稍候，正在将选中格式设为 Qiewer 默认打开', 86);
     if not ApplySelectedUserChoiceAssociations then begin
-      MsgBox('默认打开程序设置失败。' + #13#10 +
-        '安装已停止；未能将所选格式全部设为 Qiewer。', mbError, MB_OK);
-      Abort;
+      Log('[WARNING] Could not apply all UserChoice associations automatically; continuing setup.');
     end;
+    SetInstallProgressStatus('正在注册缩略图服务组件...', '正在向系统注册 Qiewer Shell COM 扩展组件', 90);
     if not InstallThumbnailProvider then Abort;
     if not InstallCmykThumbnailProvider then Abort;
     // Force only the managed thumbnail formats (JPG and TIFF are families). The
@@ -1762,6 +1836,7 @@ begin
     // default-app and file-icon registry state remain outside this path.
     // Registry writes above already notify Shell. Avoid another synchronous
     // association refresh while Setup is finishing.
+    SetInstallProgressStatus('正在配置缩略图接管策略...', '正在同步格式缩略图与系统缓存', 94);
     if not RunQiewerThumbnailCommand('--thumbnail-takeover-all --no-shell-refresh',
         'managed thumbnail takeover') then begin
       MsgBox('缩略图接管失败，安装已停止。', mbError, MB_OK);
@@ -1769,6 +1844,7 @@ begin
     end;
     // TypeOverlay/default-app badges and baked thumbnail-format badges are
     // separate Shell layers and therefore get separate targeted refreshes.
+    SetInstallProgressStatus('正在刷新系统视图与角标缓存...', '正在向 Windows Explorer 发送更新通知', 97);
     QueueAssociationOverlayRefresh;
     // Refresh only visible PDF/HDR baked badge pixels at Explorer's real size.
     QueueCurrentViewBadgeThumbnailRefresh;
@@ -1776,6 +1852,7 @@ begin
     RegWriteStringValue(HKCU,
       'Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache',
       ExpandConstant('{app}\{#MyAppExeName}.FriendlyAppName'), 'Qiewer');
+    SetInstallProgressStatus('安装完成', '正在准备就绪', 100);
   end;
 end;
 

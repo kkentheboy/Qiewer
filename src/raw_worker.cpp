@@ -111,7 +111,7 @@ std::wstring PersistentPreviewPath(const std::wstring& source, UINT edge, bool a
     hash = Fnv1a64(&edge, sizeof(edge), hash);
     const BYTE shell = allowShell ? 1u : 0u;
     hash = Fnv1a64(&shell, sizeof(shell), hash);
-    constexpr std::uint32_t kCacheVersion = 6;
+    constexpr std::uint32_t kCacheVersion = 7;
     hash = Fnv1a64(&kCacheVersion, sizeof(kCacheVersion), hash);
 
     wchar_t hashText[32]{};
@@ -327,14 +327,18 @@ bool ReadJpegDimensions(
     if (!bytes || offset > length || jpegLength > length - offset || jpegLength < 4u) return false;
     const BYTE* jpeg = bytes + offset;
     if (jpeg[0] != 0xFF || jpeg[1] != 0xD8) return false;
+    bool sawFrame = false;
     std::size_t position = 2u;
     const std::size_t end = jpegLength;
     while (position + 3u < end) {
+        if (jpeg[position] != 0xFF) return false;
         while (position < end && jpeg[position] == 0xFF) ++position;
         if (position >= end) break;
         const BYTE marker = jpeg[position++];
-        if (marker == 0xD8 || marker == 0xD9) continue;
-        if (marker == 0xDA) break;
+        if (marker == 0x00 || marker == 0xFF) return false;
+        if (marker == 0xD9) return sawFrame && width != 0u && height != 0u;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (marker == 0xD8) return false;
         if (position + 1u >= end) break;
         const std::size_t segmentLength =
             (static_cast<std::size_t>(jpeg[position]) << 8u) | jpeg[position + 1u];
@@ -347,8 +351,10 @@ bool ReadJpegDimensions(
         if (sof && segmentLength >= 7u) {
             height = (static_cast<UINT>(jpeg[position + 3u]) << 8u) | jpeg[position + 4u];
             width = (static_cast<UINT>(jpeg[position + 5u]) << 8u) | jpeg[position + 6u];
-            return width != 0u && height != 0u;
+            if (width == 0u || height == 0u) return false;
+            sawFrame = true;
         }
+        if (marker == 0xDA) return sawFrame && width != 0u && height != 0u;
         position += segmentLength;
     }
     return false;
@@ -358,8 +364,8 @@ bool BetterPreviewCandidate(
     const EmbeddedPreviewCandidate& candidate,
     const EmbeddedPreviewCandidate& current,
     UINT requestedEdge) noexcept {
-    if (candidate.length == 0u) return false;
-    if (current.length == 0u) return true;
+    if (candidate.length == 0u || candidate.width == 0u || candidate.height == 0u) return false;
+    if (current.length == 0u || current.width == 0u || current.height == 0u) return true;
     const UINT candidateEdge = CandidateEdge(candidate);
     const UINT currentEdge = CandidateEdge(current);
     if (candidateEdge != 0u && currentEdge != 0u && requestedEdge != 0u) {
@@ -512,8 +518,10 @@ void ParseTiffPreviewCandidates(
             if (absolute <= length && candidateLength <= length - absolute &&
                 candidateLength >= 2u && bytes[absolute] == 0xFF && bytes[absolute + 1] == 0xD8) {
                 EmbeddedPreviewCandidate candidate{absolute, candidateLength};
-                ReadJpegDimensions(bytes, length, absolute, candidateLength, candidate.width, candidate.height);
-                candidates.push_back(candidate);
+                if (ReadJpegDimensions(bytes, length, absolute, candidateLength,
+                    candidate.width, candidate.height)) {
+                    candidates.push_back(candidate);
+                }
             }
         }
 
@@ -551,8 +559,10 @@ bool ExtractEmbeddedJpegToBytes(
     const std::wstring& source,
     std::vector<BYTE>& output,
     UINT requestedEdge = 0u,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT* actualEdge = nullptr) {
     output.clear();
+    if (actualEdge) *actualEdge = 0u;
     if (shouldCancel && shouldCancel()) return false;
     requestedEdge = requestedEdge == 0u ? 0u : NormalizeRawPreviewEdge(requestedEdge);
     HANDLE file = CreateFileW(
@@ -612,9 +622,11 @@ bool ExtractEmbeddedJpegToBytes(
                 const std::size_t candidateLength = position + 2u - start;
                 if (candidateLength >= 32u * 1024u && candidateLength <= kMaximumPreviewBytes) {
                     EmbeddedPreviewCandidate candidate{start, candidateLength};
-                    ReadJpegDimensions(bytes, length, start, candidateLength,
-                        candidate.width, candidate.height);
-                    if (BetterPreviewCandidate(candidate, best, requestedEdge)) best = candidate;
+                    if (ReadJpegDimensions(bytes, length, start, candidateLength,
+                        candidate.width, candidate.height) &&
+                        BetterPreviewCandidate(candidate, best, requestedEdge)) {
+                        best = candidate;
+                    }
                 }
                 start = std::numeric_limits<std::size_t>::max();
                 position += 2u;
@@ -641,6 +653,7 @@ bool ExtractEmbeddedJpegToBytes(
         best.offset <= length && best.length <= length - best.offset) {
         try {
             output.assign(bytes + best.offset, bytes + best.offset + best.length);
+            if (actualEdge) *actualEdge = CandidateEdge(best);
             copied = true;
         } catch (...) {
             output.clear();
@@ -1127,8 +1140,9 @@ bool ExtractEmbeddedRawPreview(
     const std::wstring& sourcePath,
     UINT requestedEdge,
     std::vector<BYTE>& encodedPreview,
-    const std::function<bool()>& shouldCancel) {
-    return ExtractEmbeddedJpegToBytes(sourcePath, encodedPreview, requestedEdge, shouldCancel);
+    const std::function<bool()>& shouldCancel,
+    UINT* actualEdge) {
+    return ExtractEmbeddedJpegToBytes(sourcePath, encodedPreview, requestedEdge, shouldCancel, actualEdge);
 }
 
 bool IsRawWorkerInvocation(int argc, wchar_t** argv) {
@@ -1187,8 +1201,23 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
         }
         ok = SUCCEEDED(fullResolutionHr);
     } else {
-        ok = ExtractEmbeddedJpegToFile(source, output, edge);
-        if (!ok && allowShell) {
+        const bool orfSource = _wcsicmp(PathFindExtensionW(source.c_str()), L".orf") == 0;
+        std::vector<BYTE> embeddedPreview;
+        UINT embeddedPreviewEdge = 0u;
+        ok = ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embeddedPreviewEdge) &&
+            (!orfSource || embeddedPreviewEdge >= edge) &&
+            WriteBytes(output, embeddedPreview.data(), embeddedPreview.size());
+        if (!ok && orfSource) {
+            // An ORF's embedded JPEG can be absent or too small for the main
+            // viewport. Produce a real developed raster before considering any
+            // Shell provider so an ORF format badge can never re-enter canvas.
+            fullResolutionHr = DecodeLibRawFullToFile(source, output);
+            if (FAILED(fullResolutionHr)) {
+                fullResolutionHr = DecodeWicRawFullToFile(source, output);
+            }
+            ok = SUCCEEDED(fullResolutionHr);
+        }
+        if (!ok && allowShell && !orfSource) {
             ok = ExtractShellThumbnailToFile(source, output, edge);
         }
     }

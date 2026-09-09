@@ -21,6 +21,7 @@ struct ImageDecodeRequest {
     bool sequenceProxy = false;
     bool backgroundPrefetch = false;
     std::function<bool()> shouldCancel;
+    std::function<void(std::shared_ptr<DecodedImage>)> onProgressiveDraft;
 };
 
 struct ImageDecodeResult {

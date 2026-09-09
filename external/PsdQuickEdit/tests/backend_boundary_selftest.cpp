@@ -98,6 +98,7 @@ int main() {
     child.pixelMask = true;
     child.blendMode = "mul ";
     child.opacity = 0.5f;
+    child.protectionFlags = 4u;
     child.bounds = {10, 20, 110, 220, true};
     snapshot.layers.push_back(child);
 
@@ -132,6 +133,7 @@ int main() {
     assert(mappedChild.blendMode == fasticc::DocumentBlendMode::Multiply);
     assert(mappedChild.mask.key == L"psd-current://mask/1");
     assert(mappedChild.resource.uri == L"psd-current://layer/1");
+    assert(HasMetadata(mappedChild.metadata, L"psd.protection_flags", L"4"));
     assert(document.Find(fasticc::ObjectId{2u}) != nullptr);
     assert(HasMetadata(document.Metadata(), L"source.backend", L"CurrentBackend"));
     assert(HasMetadata(document.Metadata(), L"psd.depth", L"16"));

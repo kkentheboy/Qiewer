@@ -45,6 +45,7 @@ struct DecodedImage {
     bool fromPsdPreview = false;
     bool sequenceProxy = false;
     bool displayProxy = false;
+    bool progressiveDraft = false;
     // True when the source container has multiple embedded frames even if a
     // speculative/thumbnail decode intentionally retained only frame 0.
     bool animationSource = false;

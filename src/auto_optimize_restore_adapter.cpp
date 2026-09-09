@@ -174,7 +174,11 @@ cv::Mat MakeLuminanceOnlyTarget(const cv::Mat& sourceBgr8, const cv::Mat& target
 
 struct RestoreRun { cv::Mat sourceBgr; cv::Mat targetBgr; RestoreSdkDiagnostics diagnostics; };
 
-RestoreSdkRunStatus RunRestore(const DecodedImage& source, const std::function<bool()>& shouldCancel, RestoreRun& run) {
+RestoreSdkRunStatus RunRestore(
+    const DecodedImage& source,
+    RestoreExecutionService& service,
+    const std::function<bool()>& shouldCancel,
+    RestoreRun& run) {
     if (!ValidateSource(source)) return RestoreSdkRunStatus::Failed;
     if (shouldCancel && shouldCancel()) return RestoreSdkRunStatus::Cancelled;
     VisibleRegion visible;
@@ -208,7 +212,7 @@ RestoreSdkRunStatus RunRestore(const DecodedImage& source, const std::function<b
         }
     }
     cv::Mat processed;
-    const RestoreSdkRunStatus status = ProcessRestoreSdkBgr8(restoreInput, processed, run.diagnostics, shouldCancel);
+    const RestoreSdkRunStatus status = ProcessRestoreSdkBgr8(service, restoreInput, processed, run.diagnostics, shouldCancel);
     if (status != RestoreSdkRunStatus::Success) return status;
     if (shouldCancel && shouldCancel()) return RestoreSdkRunStatus::Cancelled;
     if (visible.fullFrame) {
@@ -274,15 +278,24 @@ bool BuildAutoOptimizePlan(const DecodedImage& source, AutoOptimizePlan& plan, c
     plan.restoreEngineActive = true; plan.mode = "restore_sdk_1_1"; return true;
 }
 
-bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizePlan& plan, std::shared_ptr<DecodedImage>& luminanceOptimized, std::shared_ptr<DecodedImage>& colorOptimized, const std::function<bool()>& shouldCancel, bool produceDisplayPixels) {
+bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizePlan& plan, std::shared_ptr<DecodedImage>& luminanceOptimized, std::shared_ptr<DecodedImage>& colorOptimized, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, RestoreDiagnostics* restoreDiagnostics) {
     luminanceOptimized.reset(); colorOptimized.reset(); if (!plan.restoreEngineActive) return false;
-    RestoreRun run; const RestoreSdkRunStatus status = RunRestore(source, shouldCancel, run);
+    // Restore SDK execution must come from the composition owner. A missing
+    // service is a caller contract error, never a reason to create a scoped
+    // or process-local fallback context.
+    if (!restoreService) return false;
+    RestoreExecutionService& service = *restoreService;
+    RestoreRun run; const RestoreSdkRunStatus status = RunRestore(source, service, shouldCancel, run);
     if (status == RestoreSdkRunStatus::Cancelled) return false;
     if (status != RestoreSdkRunStatus::Success) {
         // SDK/runtime failure is fail-open to the exact current source. It must not expose a partial SDK result or turn a recoverable runtime issue into a destructive edit failure.
         colorOptimized = CloneExactSource(source, produceDisplayPixels);
         luminanceOptimized = CloneExactSource(source, produceDisplayPixels);
         return static_cast<bool>(colorOptimized && luminanceOptimized);
+    }
+    if (restoreDiagnostics) {
+        restoreDiagnostics->backend = run.diagnostics.backendUsed;
+        restoreDiagnostics->totalMs = run.diagnostics.totalMs;
     }
     colorOptimized = FromStraightBgr8(source, run.targetBgr, produceDisplayPixels); if (!colorOptimized) return false;
     const cv::Mat luminanceTarget = MakeLuminanceOnlyTarget(run.sourceBgr, run.targetBgr);
@@ -293,14 +306,21 @@ bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizeP
 std::shared_ptr<DecodedImage> ComposeAutoOptimizeComponents(const DecodedImage& original, const DecodedImage& luminanceOptimized, const DecodedImage& colorOptimized, float luminanceStrength, float colorStrength, bool produceDisplayPixels) {
     return ComposeLab(original, luminanceOptimized, colorOptimized, luminanceStrength, colorStrength, produceDisplayPixels);
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(const DecodedImage& source, const AutoOptimizePlan& plan, float luminanceStrength, float colorStrength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels) {
+std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(const DecodedImage& source, const AutoOptimizePlan& plan, float luminanceStrength, float colorStrength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
+    if (!plan.restoreEngineActive) return nullptr;
+    if (!restoreService) {
+        if (errorMessage) {
+            *errorMessage = L"Restore 自动优化需要由 ViewerApp 持有的 RestoreExecutionService。";
+        }
+        return nullptr;
+    }
     std::shared_ptr<DecodedImage> luminance, color;
-    if (!BuildAutoOptimizeComponents(source, plan, luminance, color, shouldCancel, produceDisplayPixels)) return nullptr;
+    if (!BuildAutoOptimizeComponents(source, plan, luminance, color, shouldCancel, produceDisplayPixels, restoreService)) return nullptr;
     if (shouldCancel && shouldCancel()) return nullptr;
     return ComposeLab(source, *luminance, *color, luminanceStrength, colorStrength, produceDisplayPixels);
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimize(const DecodedImage& source, const AutoOptimizePlan& plan, float strength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels) {
-    return ApplyAutoOptimizeSplit(source, plan, strength, strength, shouldCancel, produceDisplayPixels);
+std::shared_ptr<DecodedImage> ApplyAutoOptimize(const DecodedImage& source, const AutoOptimizePlan& plan, float strength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
+    return ApplyAutoOptimizeSplit(source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService, errorMessage);
 }
 std::shared_ptr<DecodedImage> BlendImages(const DecodedImage& original, const DecodedImage& optimized, float strength, bool produceDisplayPixels) {
     if (original.width != optimized.width || original.height != optimized.height) return nullptr;

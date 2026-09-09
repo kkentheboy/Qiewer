@@ -42,9 +42,11 @@ void ApplyTextInfo(LayerRecord& out, const psdtext::TextLayerInfo& text) {
     out.blendMode = text.blend_mode;
     out.opacity = static_cast<float>(text.opacity) / 255.0f;
     out.clipping = text.clipping;
+    out.protectionFlags = text.protection_flags;
     out.pixelMask = text.has_pixel_mask;
     out.vectorMask = text.has_vector_mask;
     out.layerEffects = text.has_layer_effects;
+    if (text.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(text.protection_flags));
     AddMetadata(out, "psd.text.paragraph", BoolText(text.paragraph_text));
     AddMetadata(out, "psd.text.path", BoolText(text.path_text));
     AddMetadata(out, "psd.text.vertical", BoolText(text.vertical_text));
@@ -66,9 +68,11 @@ void ApplyImageInfo(LayerRecord& out, const psdtext::ImageLayerInfo& image) {
     out.blendMode = image.blend_mode;
     out.opacity = static_cast<float>(image.opacity) / 255.0f;
     out.clipping = image.clipping;
+    out.protectionFlags = image.protection_flags;
     out.pixelMask = image.has_pixel_mask;
     out.vectorMask = image.has_vector_mask;
     out.layerEffects = image.has_layer_effects;
+    if (image.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(image.protection_flags));
     out.smartObjectEmbedded = image.smart_object_embedded;
     out.smartObjectExternal = image.smart_object_external;
     out.imageReplaceSupported = image.replace_supported;
@@ -129,7 +133,9 @@ DocumentSnapshot CurrentBackend::OpenStructure(const std::filesystem::path& path
         out.kind = (out.section == LayerSection::GroupOpen || out.section == LayerSection::GroupClosed)
             ? LayerKind::Group : LayerKind::Unknown;
         out.imageReplaceSupported = record.image_replace_supported;
+        out.protectionFlags = record.protection_flags;
         AddMetadata(out, "psd.stack_index", std::to_string(record.stack_index));
+        if (record.protection_flags != 0) AddMetadata(out, "psd.protection_flags", std::to_string(record.protection_flags));
 
         if (record.text_index && *record.text_index < document.textLayerCount()) {
             AddMetadata(out, "psd.text_index", std::to_string(*record.text_index));

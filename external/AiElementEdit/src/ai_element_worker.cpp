@@ -181,12 +181,28 @@ void AiElementWorker::SetFillColors(std::uint32_t pageIndex,
     });
 }
 
-void AiElementWorker::TransformElements(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-    double a, double b, double c, double d, double e, double f) {
+void AiElementWorker::TransformElements(std::uint64_t transactionGeneration, std::uint32_t pageIndex,
+    std::vector<std::uint64_t> ids, double a, double b, double c, double d, double e, double f) {
     ++renderGeneration_;
     CancelQueuedPreviews();
-    Enqueue([this, pageIndex, ids = std::move(ids), a, b, c, d, e, f] {
-        if (document_) document_->TransformElements(pageIndex, ids, a, b, c, d, e, f);
+    Enqueue([this, transactionGeneration, pageIndex, ids = std::move(ids), a, b, c, d, e, f] {
+        auto result = std::make_unique<AiTransformResult>();
+        result->sessionGeneration = sessionGeneration_;
+        result->transactionGeneration = transactionGeneration;
+        result->pageIndex = pageIndex;
+        result->roots = ids;
+        result->a = a; result->b = b; result->c = c; result->d = d; result->e = e; result->f = f;
+        result->success = false;
+
+        if (document_) {
+            result->success = document_->TransformElements(pageIndex, ids, a, b, c, d, e, f);
+            if (!result->success) {
+                result->error = L"变换操作失败";
+            }
+        } else {
+            result->error = L"文档不可用";
+        }
+        PostTransform(std::move(result));
     });
 }
 
@@ -334,6 +350,15 @@ void AiElementWorker::PostIndex(std::unique_ptr<AiIndexResult> result) {
     std::lock_guard<std::mutex> lock(postMutex_);
     const HWND target = target_.load(std::memory_order_acquire);
     if (!target || !IsWindow(target) || !PostMessageW(target, kMessageAiIndexReady, 0,
+        reinterpret_cast<LPARAM>(result.get()))) return;
+    result.release();
+}
+
+void AiElementWorker::PostTransform(std::unique_ptr<AiTransformResult> result) {
+    if (!result) return;
+    std::lock_guard<std::mutex> lock(postMutex_);
+    const HWND target = target_.load(std::memory_order_acquire);
+    if (!target || !IsWindow(target) || !PostMessageW(target, kMessageAiTransformReady, 0,
         reinterpret_cast<LPARAM>(result.get()))) return;
     result.release();
 }

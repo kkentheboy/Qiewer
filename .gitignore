@@ -11,3 +11,6 @@
 /tools/inno-install.log
 /validate_after_capture.log
 /.codex/
+/out/
+/_pr00_worktree/
+*.zip

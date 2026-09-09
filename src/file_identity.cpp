@@ -1,8 +1,42 @@
 #include "file_identity.h"
 
+#include <algorithm>
+#include <cwctype>
+#include <filesystem>
+
 namespace fasticc {
 
 namespace {
+
+std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
+    if (path.empty()) return {};
+    try {
+        std::wstring normalized = std::filesystem::weakly_canonical(
+            std::filesystem::path(path)).wstring();
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+            [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+        return normalized;
+    } catch (...) {
+        try {
+            std::wstring normalized = std::filesystem::absolute(
+                std::filesystem::path(path)).lexically_normal().wstring();
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+            return normalized;
+        } catch (...) {
+            std::wstring normalized = path;
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                [](wchar_t value) { return static_cast<wchar_t>(std::towlower(value)); });
+            return normalized;
+        }
+    }
+}
+
+bool SameFallbackPath(
+    const FileIdentityRecord& left,
+    const FileIdentityRecord& right) noexcept {
+    return !left.normalizedPath.empty() && left.normalizedPath == right.normalizedPath;
+}
 
 FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
     FileIdentityRecord record;
@@ -16,6 +50,7 @@ FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
     size.LowPart = data.nFileSizeLow;
     record.fileSize = size.QuadPart;
     record.lastWrite = data.ftLastWriteTime;
+    record.normalizedPath = NormalizeFallbackPath(path);
     record.valid = true;
     return record;
 }
@@ -44,6 +79,7 @@ FileIdentityRecord QueryFileIdentity(
                 (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) |
                 static_cast<std::uint64_t>(info.nFileIndexLow);
             record.hasStableFileId = record.fileIndex != 0u;
+            if (!record.hasStableFileId) record.normalizedPath = NormalizeFallbackPath(path);
             FILE_BASIC_INFO basic{};
             if (GetFileInformationByHandleEx(
                     file, FileBasicInfo, &basic, static_cast<DWORD>(sizeof(basic)))) {
@@ -70,6 +106,9 @@ bool SameFileIdentity(
          left.fileIndex != right.fileIndex)) {
         return false;
     }
+    if (!(left.hasStableFileId && right.hasStableFileId) && !SameFallbackPath(left, right)) {
+        return false;
+    }
     return !(left.hasChangeTime && right.hasChangeTime && left.changeTime != right.changeTime);
 }
 
@@ -82,11 +121,30 @@ bool SameFileIdentityIgnoringChangeTime(
     }
     return !(left.hasStableFileId && right.hasStableFileId &&
         (left.volumeSerialNumber != right.volumeSerialNumber ||
-         left.fileIndex != right.fileIndex));
+         left.fileIndex != right.fileIndex)) &&
+        ((left.hasStableFileId && right.hasStableFileId) || SameFallbackPath(left, right));
 }
 
 std::string FileIdentityFingerprintString(const FileIdentityRecord& identity) {
     if (!identity.valid) return {};
+    if (!identity.hasStableFileId) {
+        std::string utf8;
+        if (!identity.normalizedPath.empty()) {
+            const int size = WideCharToMultiByte(
+                CP_UTF8, WC_ERR_INVALID_CHARS, identity.normalizedPath.c_str(),
+                static_cast<int>(identity.normalizedPath.size()), nullptr, 0, nullptr, nullptr);
+            if (size > 0) {
+                utf8.resize(static_cast<std::size_t>(size));
+                WideCharToMultiByte(
+                    CP_UTF8, WC_ERR_INVALID_CHARS, identity.normalizedPath.c_str(),
+                    static_cast<int>(identity.normalizedPath.size()), utf8.data(), size,
+                    nullptr, nullptr);
+            }
+        }
+        return "path:" + utf8 + ":" + std::to_string(identity.fileSize) + ":" +
+            std::to_string(identity.lastWrite.dwHighDateTime) + ":" +
+            std::to_string(identity.lastWrite.dwLowDateTime);
+    }
     const std::uint32_t indexHigh = static_cast<std::uint32_t>(identity.fileIndex >> 32u);
     const std::uint32_t indexLow = static_cast<std::uint32_t>(identity.fileIndex & 0xffffffffu);
     const std::uint32_t sizeHigh = static_cast<std::uint32_t>(identity.fileSize >> 32u);

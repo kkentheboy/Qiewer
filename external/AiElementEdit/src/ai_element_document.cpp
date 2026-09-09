@@ -492,23 +492,40 @@ bool AiElementDocument::SetFillColors(std::uint32_t pageIndex,
 bool AiElementDocument::TransformElements(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
     double a, double b, double c, double d, double e, double f) {
     if (pageIndex >= pages_.size() || pageIndex >= snapshot_.pages.size() || !api_->HasObjectTransform()) return false;
+    if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || !std::isfinite(d) ||
+        !std::isfinite(e) || !std::isfinite(f)) return false;
     const auto roots = NormalizeSelection(pageIndex, ids);
     if (roots.empty()) return false;
 
     const AffineMatrix pageTransform{a, b, c, d, e, f};
-    // FPDFPageObj_Transform operates in the object's containing coordinate system.
-    // Convert the requested page-space edit into that local container space for
-    // each top-most selected object. This is essential for objects nested in an
-    // Illustrator Form whose parent has scale/rotation/translation.
+
+    // Preflight: Validate all roots and compute local transforms before mutating any object.
+    struct PlannedTransform {
+        FPDF_PAGEOBJECT object = nullptr;
+        AffineMatrix localTransform{};
+    };
+    std::vector<PlannedTransform> planned;
+    planned.reserve(roots.size());
+
     for (const auto id : roots) {
         auto* element = Find(pageIndex, id);
-        if (!element || !element->object) continue;
+        if (!element || !element->object) return false;
         AffineMatrix pageToContainer{};
         if (!Invert(element->containerToPage, pageToContainer)) return false;
         const AffineMatrix localTransform = Compose(pageToContainer,
             Compose(pageTransform, element->containerToPage));
-        api_->pageObjTransform(element->object, localTransform.a, localTransform.b,
-            localTransform.c, localTransform.d, localTransform.e, localTransform.f);
+        if (!std::isfinite(localTransform.a) || !std::isfinite(localTransform.b) ||
+            !std::isfinite(localTransform.c) || !std::isfinite(localTransform.d) ||
+            !std::isfinite(localTransform.e) || !std::isfinite(localTransform.f)) {
+            return false;
+        }
+        planned.push_back({element->object, localTransform});
+    }
+
+    // Atomic Apply: All roots passed preflight; execute transformations together.
+    for (const auto& item : planned) {
+        api_->pageObjTransform(item.object, item.localTransform.a, item.localTransform.b,
+            item.localTransform.c, item.localTransform.d, item.localTransform.e, item.localTransform.f);
     }
 
     // Keep model coordinates synchronized for hit testing, Fit Artwork and export.

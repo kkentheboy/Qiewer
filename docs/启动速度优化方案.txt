@@ -1,0 +1,141 @@
+Qiewer 启动速度优化方案（架构审核后）
+========================================
+
+当前状况
+--------
+- StartupInitialImage 中位数：~380ms，最快记录：~183ms
+- 运行时切图延迟（NavigationDisplayLatency）中位数仅 9ms
+- 说明底层解码+上屏管线本身很快，380ms 的大头在进程冷启动与串行调度上
+
+瓶颈根因
+--------
+当前启动链路：
+
+  wWinMain
+    → Initialize()：加载设置、创建 D2D/WIC 工厂、注册窗口类、CreateWindowExW
+    → Run()：
+        1. StartInitialPathResolve(path)  ← 后台线程做路径探活（GetFileAttributesW，~0.1ms）
+        2. ShowWindow(SW_SHOWMAXIMIZED)
+        3. RedrawWindow(RDW_UPDATENOW)    ← 同步强刷一帧空背景，~180-250ms
+           （此时主线程被占住，后台探活完毕 PostMessage 回来的消息在队列里排队）
+        4. GetMessage 循环开始
+        5. 收到 kMessageOpenInitialPath → OpenResolvedPath → LoadCurrent → QueueCurrentDecode
+           （解码才真正开始）
+        6. 解码完成 → 创建 D2D Bitmap → Paint → StartupInitialImage 打点
+
+问题：探活线程只做了微秒级的文件存在性检查就返回了，但解码必须等主线程
+处理完同步首帧绘制后才能通过消息队列被派发。解码与首帧绘制是串行的。
+
+
+优化方案
+========
+
+方案 1：探活线程直接发起解码（预计收益 ~100-150ms）
+---------------------------------------------------
+
+【原理】
+让后台探活线程在确认文件存在后，直接在同一个后台线程启动图片解码，
+不再通过 PostMessage 回主线程再派发 QueueCurrentDecode。
+这样解码与主线程的首帧空绘制真正并行执行。
+
+【实现要点】
+1. 将 monitorProfilePath_ 的获取从 Run() L6649 提前到 Initialize() 末尾：
+   - 在 CreateWindowExW 之后立即调用 QueryMonitorProfilePath(hwnd_)
+   - 将结果存入成员变量，供后台线程读取
+
+2. 在 StartInitialPathResolveWorker 的工作循环中（L25871-25917）：
+   - 路径探活通过后（GetFileAttributesW 确认文件存在）
+   - 直接在同一线程调用轻量级解码：
+     a. 读取文件头判断格式
+     b. 对 JPEG 使用 libjpeg-turbo 降采样解码（bounded preview edge）
+     c. 应用 ICC 色彩管理（使用提前获取的 monitorProfilePath_）
+   - 解码完成后将 DecodedImage 连同路径一起通过 PostMessage 发给主线程
+   - 主线程收到后直接 CreateBitmap + Paint，跳过 QueueCurrentDecode 环节
+
+3. 需要处理的竞争条件：
+   - 解码过程中用户可能关闭窗口 → 检查 shuttingDown_ 原子变量
+   - 解码过程中新的路径请求到来 → 通过 generation 号判断是否过期
+   - monitorProfilePath_ 可能在解码期间被主线程更新 → 首次解码时快照一份
+
+【注意事项】
+- 此方案不改变现有的多实例架构
+- 不改变 LoadCurrent / QueueCurrentDecode 的正常导航路径
+- 仅针对启动时的首张图片做特殊的"快速通道"
+- RAW、PSD、3D 模型等重型格式仍走正常路径，此方案主要加速 JPEG/PNG/WebP
+
+
+方案 2：图窗同出（预计收益 ~50-100ms）
+---------------------------------------
+
+【原理】
+不再先显示一个空窗口再等图片，而是推迟 ShowWindow 到图片就绪后，
+让用户看到的第一帧就包含图片内容。
+
+【实现要点】
+1. 在 Run() 中，如果 startupHasInitialPath_ 为 true：
+   - 不立即调用 ShowWindow
+   - 不调用 RedrawWindow(RDW_UPDATENOW)
+   - 启动一个超时定时器（建议 100-120ms）
+
+2. 当后台解码完成（方案 1 的快速通道）并发送图片就绪消息到主线程时：
+   - 主线程先将解码结果设为 currentImage_，创建 D2D Bitmap
+   - 然后才调用 ShowWindow + 首次 Paint
+   - 用户看到的第一帧直接包含图片
+
+3. 超时兜底：
+   - 如果 100ms 内图片未就绪（网络盘、超大 RAW 等慢路径）
+   - 定时器触发后仍然执行 ShowWindow 显示空窗口
+   - 图片稍后就绪时正常上屏
+   - 避免用户双击后长时间看不到任何窗口
+
+4. 如果 startupHasInitialPath_ 为 false（无参数启动）：
+   - 保持现有逻辑不变，立即 ShowWindow 显示空窗口
+
+【注意事项】
+- DWM 最大化动画：推迟 ShowWindow 后不存在残影问题，因为窗口从未在空状态下被显示过
+- DPI 布局：CreateWindowExW 已经在 Initialize() 中完成，WM_CREATE 中的
+  GetDpiForWindow 和 CreateToolbarButtons 已经执行过，布局信息已就绪
+- 任务栏响应：用户双击后约 100ms 内任务栏上不会出现 Qiewer 图标，
+  这是一个可接受的权衡（100ms 内人眼几乎感知不到延迟）
+
+
+方案 3：延迟加载 D3DCOMPILER_47.dll（预计收益 ~5-15ms）
+-------------------------------------------------------
+
+【原理】
+D3DCOMPILER_47.dll（~4.5MB）是 HLSL 着色器编译器，仅在 PreviewCore 的
+3D 渲染路径中使用。普通 2D 图片查看完全不需要它。
+当前它在 PE 导入表中，操作系统启动时一次性加载。
+
+【实现要点】
+在 CMakeLists.txt 中增加一行：
+
+  target_link_options(Qiewer PRIVATE /DELAYLOAD:D3DCOMPILER_47.dll)
+
+位置：紧跟现有的 DELAYLOAD 列表之后（L442-445 附近）
+
+【验证】
+- PreviewCore 中 D3DCompile 的调用仅在 preview_renderer.cpp 的 Init() 方法中
+- 没有全局构造函数或静态初始化器调用 D3DCompile
+- 延迟加载安全，不会导致启动崩溃
+
+【不要做的事】
+- 不要 DELAYLOAD d3d11.dll：D2D 内部会加载它，从导入表移除没有节省
+- 不要 DELAYLOAD dxgi.dll：同理，D2D 依赖它
+- 不要延迟创建工具栏按钮：20 个按钮合计 ~1ms，不值得增加复杂度
+
+
+预期效果
+--------
+                        现状        优化后（估计）
+StartupInitialImage     ~380ms      ~150-200ms
+最快情况                ~183ms      ~80-120ms
+
+物理下限约 80-100ms，由以下不可压缩因素决定：
+- 操作系统进程创建 + DLL 映射：~20-40ms
+- D2D/D3D 显卡驱动首次初始化：~30-60ms
+- 图片解码（12-24MP JPEG 降采样）：~10-20ms
+- DWM 合成 + VSync 等待：~8-16ms
+
+如果未来需要稳定进入 80ms 以下，则必须考虑单实例/后台预热架构，
+但这与 Qiewer 当前的多实例产品形态存在根本冲突，需要重大架构决策。

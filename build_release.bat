@@ -10,6 +10,10 @@ set "QIEWER_CALLER_NO_PAUSE=%FASTICC_NO_PAUSE%"
 set "FASTICC_NO_OPEN=1"
 set "FASTICC_NO_PAUSE=1"
 
+rem G0 rejects stale validation references before bootstrap, Restore staging, build, or soak.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
+if errorlevel 1 goto :failed
+
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_core_archives.ps1
 if errorlevel 1 goto :failed
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1

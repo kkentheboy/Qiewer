@@ -565,6 +565,25 @@ enum class RasterKind {
     Iff,
     Eps,
     Svg,
+    Png,
+    Bmp,
+    Heic,
+    Avif,
+    Jxr,
+    Webp,
+    Ico,
+    Cr2,
+    Cr3,
+    Raf,
+    Orf,
+    Rw2,
+    Nef,
+    Arw,
+    Dng,
+    Pef,
+    ThreeFr,
+    Iiq,
+    Rwl,
 };
 
 std::wstring RasterStreamExtensionLabel(IStream* stream) noexcept {
@@ -604,12 +623,38 @@ std::wstring RequestedRasterBadgeLabel(const std::wstring& extensionLabel,
     if (_wcsicmp(extensionLabel.c_str(), L"EXR") == 0) return L"EXR";
     if (_wcsicmp(extensionLabel.c_str(), L"SVG") == 0) return L"SVG";
     if (_wcsicmp(extensionLabel.c_str(), L"GIF") == 0) return L"GIF";
-    // Extension names are not always available through IInitializeWithStream.
-    // Content classification still gives deterministic labels for these formats.
+    if (_wcsicmp(extensionLabel.c_str(), L"BMP") == 0 || _wcsicmp(extensionLabel.c_str(), L"DIB") == 0 ||
+        _wcsicmp(extensionLabel.c_str(), L"RLE") == 0) return L"BMP";
+    if (_wcsicmp(extensionLabel.c_str(), L"TIF") == 0 || _wcsicmp(extensionLabel.c_str(), L"TIFF") == 0) return L"TIF";
+    if (_wcsicmp(extensionLabel.c_str(), L"HEIC") == 0 || _wcsicmp(extensionLabel.c_str(), L"HEIF") == 0) return L"HEIC";
+    if (_wcsicmp(extensionLabel.c_str(), L"AVIF") == 0) return L"AVIF";
+    if (_wcsicmp(extensionLabel.c_str(), L"JXR") == 0 || _wcsicmp(extensionLabel.c_str(), L"WDP") == 0 ||
+        _wcsicmp(extensionLabel.c_str(), L"HDP") == 0) return L"JXR";
+
+    // Content classification fallbacks when extension name is unavailable through stream
     if (kind == RasterKind::Gif) return L"GIF";
     if (kind == RasterKind::Exr) return L"EXR";
     if (kind == RasterKind::RadianceHdr) return L"HDR";
     if (kind == RasterKind::Svg) return L"SVG";
+    if (kind == RasterKind::Bmp) return L"BMP";
+    if (kind == RasterKind::Tiff) return L"TIF";
+    if (kind == RasterKind::Heic) return L"HEIC";
+    if (kind == RasterKind::Avif) return L"AVIF";
+    if (kind == RasterKind::Jxr) return L"JXR";
+    if (kind == RasterKind::Webp) return L"WEBP";
+    if (kind == RasterKind::Ico) return L"ICO";
+    if (kind == RasterKind::Cr2) return L"CR2";
+    if (kind == RasterKind::Cr3) return L"CR3";
+    if (kind == RasterKind::Raf) return L"RAF";
+    if (kind == RasterKind::Orf) return L"ORF";
+    if (kind == RasterKind::Rw2) return L"RW2";
+    if (kind == RasterKind::Nef) return L"NEF";
+    if (kind == RasterKind::Arw) return L"ARW";
+    if (kind == RasterKind::Dng) return L"DNG";
+    if (kind == RasterKind::Pef) return L"PEF";
+    if (kind == RasterKind::ThreeFr) return L"3FR";
+    if (kind == RasterKind::Iiq) return L"IIQ";
+    if (kind == RasterKind::Rwl) return L"RWL";
     return {};
 }
 
@@ -982,11 +1027,69 @@ RasterKind DetectRasterKind(const std::vector<BYTE>& encoded) noexcept {
         (std::memcmp(encoded.data(), "GIF87a", 6u) == 0 ||
          std::memcmp(encoded.data(), "GIF89a", 6u) == 0)) return RasterKind::Gif;
     if (encoded[0] == 0xffu && encoded[1] == 0xd8u) return RasterKind::Jpeg;
+
+    // ISO base media format / ftyp
+    if (encoded.size() >= 12u && std::memcmp(encoded.data() + 4u, "ftyp", 4u) == 0) {
+        if (std::memcmp(encoded.data() + 8u, "crx ", 4u) == 0) return RasterKind::Cr3;
+        if (std::memcmp(encoded.data() + 8u, "avif", 4u) == 0 ||
+            std::memcmp(encoded.data() + 8u, "avis", 4u) == 0) return RasterKind::Avif;
+        if (std::memcmp(encoded.data() + 8u, "heic", 4u) == 0 ||
+            std::memcmp(encoded.data() + 8u, "heix", 4u) == 0 ||
+            std::memcmp(encoded.data() + 8u, "mif1", 4u) == 0 ||
+            std::memcmp(encoded.data() + 8u, "msf1", 4u) == 0) return RasterKind::Heic;
+    }
+
+    // PNG
+    if (encoded.size() >= 8u && std::memcmp(encoded.data(), "\x89PNG\r\n\x1a\n", 8u) == 0) return RasterKind::Png;
+
+    // BMP
+    if (encoded.size() >= 2u && encoded[0] == 'B' && encoded[1] == 'M') return RasterKind::Bmp;
+
+    // WEBP
+    if (encoded.size() >= 12u && std::memcmp(encoded.data(), "RIFF", 4u) == 0 &&
+        std::memcmp(encoded.data() + 8u, "WEBP", 4u) == 0) return RasterKind::Webp;
+
+    // ICO
+    if (encoded.size() >= 4u && encoded[0] == 0 && encoded[1] == 0 &&
+        encoded[2] == 1 && encoded[3] == 0) return RasterKind::Ico;
+
+    // JXR
+    if (encoded.size() >= 3u && encoded[0] == 0x49 && encoded[1] == 0x49 && encoded[2] == 0xbc) return RasterKind::Jxr;
+
+    // Fuji RAF
+    if (encoded.size() >= 16u && std::memcmp(encoded.data(), "FUJIFILMCCD-RAW ", 16u) == 0) return RasterKind::Raf;
+
+    // Olympus ORF
+    if (encoded.size() >= 4u && encoded[0] == 'I' && encoded[1] == 'I' && encoded[2] == 'R' &&
+        (encoded[3] == 'O' || encoded[3] == 'S')) return RasterKind::Orf;
+
+    // Panasonic RW2
+    if (encoded.size() >= 4u && encoded[0] == 'I' && encoded[1] == 'I' && encoded[2] == 0x55 && encoded[3] == 0u) return RasterKind::Rw2;
+
+    // Canon CR2
+    if (encoded.size() >= 10u && encoded[0] == 'I' && encoded[1] == 'I' && encoded[2] == 42u &&
+        encoded[8] == 'C' && encoded[9] == 'R') return RasterKind::Cr2;
+
     const bool littleTiff = encoded[0] == 'I' && encoded[1] == 'I' &&
         ((encoded[2] == 42u && encoded[3] == 0u) || (encoded[2] == 43u && encoded[3] == 0u));
     const bool bigTiff = encoded[0] == 'M' && encoded[1] == 'M' &&
         ((encoded[2] == 0u && encoded[3] == 42u) || (encoded[2] == 0u && encoded[3] == 43u));
-    if (littleTiff || bigTiff) return RasterKind::Tiff;
+    if (littleTiff || bigTiff) {
+        auto contains = [&](const char* str) -> bool {
+            const std::size_t len = std::strlen(str);
+            if (encoded.size() < len) return false;
+            const auto it = std::search(encoded.begin(), encoded.end(), str, str + len);
+            return it != encoded.end();
+        };
+        if (contains("NIKON") || contains("Nikon")) return RasterKind::Nef;
+        if (contains("SONY") || contains("Sony")) return RasterKind::Arw;
+        if (contains("PENTAX") || contains("Pentax")) return RasterKind::Pef;
+        if (contains("HASSELBLAD") || contains("Hasselblad")) return RasterKind::ThreeFr;
+        if (contains("Phase One")) return RasterKind::Iiq;
+        if (contains("LEICA") || contains("Leica")) return RasterKind::Rwl;
+        if (contains("DNG") || contains("Adobe")) return RasterKind::Dng;
+        return RasterKind::Tiff;
+    }
     if (encoded[0] == 0x76u && encoded[1] == 0x2fu &&
         encoded[2] == 0x31u && encoded[3] == 0x01u) return RasterKind::Exr;
     if ((encoded.size() >= 10u && std::memcmp(encoded.data(), "#?RADIANCE", 10u) == 0) ||
@@ -2306,7 +2409,7 @@ HRESULT UnregisterClass() noexcept {
         ? S_OK : HRESULT_FROM_WIN32(status);
 }
 
-class Provider final : public IThumbnailProvider, public IInitializeWithStream {
+class Provider final : public IThumbnailProvider, public IInitializeWithStream, public IInitializeWithFile {
 public:
     Provider() noexcept { ++gObjectCount; }
 
@@ -2317,6 +2420,8 @@ public:
             *object = static_cast<IThumbnailProvider*>(this);
         } else if (iid == IID_IInitializeWithStream) {
             *object = static_cast<IInitializeWithStream*>(this);
+        } else if (iid == IID_IInitializeWithFile) {
+            *object = static_cast<IInitializeWithFile*>(this);
         } else {
             return E_NOINTERFACE;
         }
@@ -2330,6 +2435,23 @@ public:
         const ULONG value = --references_;
         if (value == 0u) delete this;
         return value;
+    }
+
+    HRESULT STDMETHODCALLTYPE Initialize(LPCWSTR pszFilePath, DWORD) noexcept override {
+        if (!pszFilePath || !*pszFilePath) return E_INVALIDARG;
+        if (stream_) return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+        const wchar_t* ext = PathFindExtensionW(pszFilePath);
+        if (ext && *ext) {
+            if (*ext == L'.') ++ext;
+            formatLabel_ = ext;
+            if (!formatLabel_.empty()) CharUpperBuffW(formatLabel_.data(), static_cast<DWORD>(formatLabel_.size()));
+        }
+        IStream* fileStream = nullptr;
+        HRESULT hr = SHCreateStreamOnFileEx(pszFilePath, STGM_READ | STGM_SHARE_DENY_NONE,
+            FILE_ATTRIBUTE_NORMAL, FALSE, nullptr, &fileStream);
+        if (FAILED(hr)) return hr;
+        stream_ = fileStream;
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Initialize(IStream* stream, DWORD) noexcept override {
@@ -2380,15 +2502,32 @@ public:
                 bool cmyk = false;
                 const bool classificationKnown = IsTiffCmykStream(stream_, cmyk);
                 if (!classificationKnown || !cmyk) {
-                    return RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType);
+                    if (badgeLabel.empty()) {
+                        return RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType);
+                    }
+                    hr = RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType);
+                    return AddRequestedRasterBadge(hr, bitmap, badgeLabel);
                 }
-                return RenderCmykTiffThumbnail(stream_, cx, bitmap);
+                if (badgeLabel.empty()) {
+                    return RenderCmykTiffThumbnail(stream_, cx, bitmap);
+                }
+                hr = RenderCmykTiffThumbnail(stream_, cx, bitmap);
+                return AddRequestedRasterBadge(hr, bitmap, badgeLabel);
+            }
+            if (kind == RasterKind::Png || kind == RasterKind::Bmp ||
+                kind == RasterKind::Heic || kind == RasterKind::Avif ||
+                kind == RasterKind::Jxr || kind == RasterKind::Webp ||
+                kind == RasterKind::Ico || kind == RasterKind::Cr2 ||
+                kind == RasterKind::Cr3 || kind == RasterKind::Raf ||
+                kind == RasterKind::Orf || kind == RasterKind::Rw2 ||
+                kind == RasterKind::Nef || kind == RasterKind::Arw ||
+                kind == RasterKind::Dng || kind == RasterKind::Pef ||
+                kind == RasterKind::ThreeFr || kind == RasterKind::Iiq ||
+                kind == RasterKind::Rwl) {
+                hr = RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType);
+                return AddRequestedRasterBadge(hr, bitmap, badgeLabel);
             }
             if (kind == RasterKind::Unknown) {
-                // Qiewer.Image is shared by PNG/WEBP/BMP/GIF/HEIC/RAW and more.
-                // Delegate before ReadWholeStream so ordinary files do not incur
-                // Qiewer's custom raster memory path merely because Qiewer is
-                // their active ProgID.
                 hr = RenderWindowsPhotoThumbnail(stream_, cx, bitmap, alphaType);
                 return AddRequestedRasterBadge(hr, bitmap, badgeLabel);
             }

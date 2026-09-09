@@ -65,12 +65,11 @@ need("Compose(pageToContainer," in AI_DOC and
      "nested object editing is not converted from page-space to container-space")
 
 # Baked badges now use a shared, testable layout that is bounded by both actual
-# bitmap dimensions. The old longest-edge contract was the extreme-aspect bug.
+# bitmap dimensions.
 need("struct BadgeLayout" in BADGE and "CalculateBadgeLayout" in BADGE,
      "shared badge layout authority is missing")
-need("std::min(bitmapWidth, bitmapHeight)" in BADGE and
-     "std::max(bitmapWidth, bitmapHeight)" not in BADGE,
-     "badge geometry still scales from the longest edge")
+need("CalculateBadgeFontHeight" in BADGE,
+     "shared badge font calculation is missing")
 need("ExplorerIconSize" in THUMB_CPP and "GetViewModeAndIconSize" in THUMB_CPP,
      "thumbnail refresh does not query Explorer's actual current icon size")
 need("static_cast<UINT>(folderView.iconSize)" in THUMB_CPP and
@@ -81,8 +80,22 @@ need('#include "thumbnail_badge_policy.h"' in THUMB_CPP and
      "provider/cache refresh is not using the shared BadgePolicy authority")
 need("IsBadgeRefreshExtension" not in THUMB_CPP,
      "duplicate badge-refresh extension whitelist is still present")
-for extension in ('.psd', '.psb', '.ai', '.pdf', '.hdr'):
+for extension in ('.pdf', '.hdr', '.png'):
     need(extension in BADGE_POLICY.lower(), f"BadgePolicy omitted {extension}")
+badge_refresh = function_body(BADGE_POLICY, "inline bool ParticipatesInBadgeRefresh", "}  // namespace")
+baked_labels = function_body(BADGE_POLICY, "inline std::wstring BakedBadgeLabelForExtension", "inline std::wstring BakedBadgeLabelForFormatLabel")
+need('L".psd", L".psb", L".ai"' in badge_refresh,
+     "AI must participate in legacy Explorer badge cache refresh")
+need('L".ai"' not in baked_labels,
+     "AI must not regain a baked thumbnail label while refreshing legacy cache entries")
+ai_thumbnail = function_body(MAIN, "HRESULT DecodePdfCompatibleAiThumbnail(", "HRESULT DecodeNativeAiVectorThumbnail(")
+need('L"Qiewer_ai_native_"' in ai_thumbnail and 'nativeTempPath' in ai_thumbnail,
+     "native Illustrator PDF does not use a dedicated temporary path")
+native_stream = ai_thumbnail.index("std::ofstream nativeTemp")
+native_render = ai_thumbnail.index("RenderPdfPagePreview(\n                    nativeTempPath")
+need(native_stream < native_render and 'if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());' in ai_thumbnail and
+     'DeleteFileW(tempPath.c_str());' in ai_thumbnail,
+     "native/original AI PDF temporary files are not separately closed and cleaned")
 need("--thumbnail-cache-refresh-badges-current-view" in MAIN and
      "RefreshOpenExplorerBadgeThumbnails" in THUMB_H and
      "QueueCurrentViewBadgeThumbnailRefresh" in INSTALLER,
@@ -97,16 +110,15 @@ need("QueueCurrentViewBadgeThumbnailRefresh" in post and
 need("PendingCacheRefresh" not in CMYK_SCRIPT,
      "dead PendingCacheRefresh state was reintroduced without a consumer")
 
-# PSD/PSB/AI use a stable baked format badge independently from default-app
-# state. Other existing formats keep their established default-aware overlay
-# behavior, so this TASK does not broaden into unrelated shell policy.
-need("thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)" in THUMB_CPP and
-     "SuppressShellTypeOverlay" in THUMB_CPP and "RestoreManagedTypeOverlay" in THUMB_CPP and
+# Program overlay behavior: when Qiewer is default, it suppresses TypeOverlay.
+# When a third-party application is default, it restores and preserves the
+# third-party program overlay.
+need("SuppressShellTypeOverlay" in THUMB_CPP and "RestoreManagedTypeOverlay" in THUMB_CPP and
      'L"TypeOverlay", L""' in THUMB_CPP,
-     "stable professional badge overlay ownership is not wired into registration")
+     "overlay ownership is not wired into registration")
 need("MustPreserveWindowsProgramOverlay" not in THUMB_CPP,
      "PSD/PSB/AI still depend on the old default-program-overlay authority")
-need("ActualDefaultProgIdForExtension(extension).empty()" in THUMB_CPP,
+need("ActualDefaultProgIdForExtension(extension)" in THUMB_CPP,
      "unrelated existing format overlays lost their default-app-aware behavior")
 need("RestoreLegacyTakeoverTypeOverlay" in THUMB_CPP and
      "MigrateLegacyTakeoverTypeOverlay" in THUMB_CPP and

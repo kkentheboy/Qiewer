@@ -3,8 +3,10 @@ import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
 worker = (ROOT / "src/raw_worker.cpp").read_text(encoding="utf-8-sig")
+main = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
 adapter = (ROOT / "src/raw_core/raw_core_libraw_adapter.cpp").read_text(encoding="utf-8-sig")
 header = (ROOT / "src/raw_core/raw_core_libraw_adapter.h").read_text(encoding="utf-8-sig")
+raw_worker_header = (ROOT / "src/raw_worker.h").read_text(encoding="utf-8-sig")
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8-sig")
 
 required = {
@@ -21,6 +23,12 @@ required = {
     "new core source compiled": "src/raw_core/raw_core.cpp" in cmake,
     "adapter source compiled": "src/raw_core/raw_core_libraw_adapter.cpp" in cmake,
     "unit test registered": "QiewerRawCoreTests" in cmake,
+    "RAW preview cache revision": "constexpr std::uint32_t kCacheVersion = 7;" in worker,
+    "RW2 G2 inherits valid G1": "cameraMultipliers[3] = cameraMultipliers[1];" in adapter,
+    "JPEG parser rejects invalid marker bytes": "if (marker == 0x00 || marker == 0xFF) return false;" in worker,
+    "JPEG candidates require dimensions": "candidate.width == 0u || candidate.height == 0u" in worker,
+    "ORF reports embedded preview edge": "UINT* actualEdge = nullptr" in raw_worker_header,
+    "ORF main viewport rejects undersized embedded preview": "!orfPath || embeddedPreviewEdge >= requestedEdge" in main,
 }
 for name, ok in required.items():
     if not ok:
@@ -46,6 +54,20 @@ if not (production_write < production_success < legacy_process):
 
 if "DecodeWicRawFullToFile(source, output)" not in worker:
     raise SystemExit("FAIL WIC fallback was removed")
+
+orf_fallback = worker[worker.index("const bool orfSource"):worker.index("if (SUCCEEDED(com))", worker.index("const bool orfSource"))]
+if not ("if (!ok && orfSource)" in orf_fallback and
+        "DecodeLibRawFullToFile(source, output)" in orf_fallback and
+        "DecodeWicRawFullToFile(source, output)" in orf_fallback and
+        "if (!ok && allowShell && !orfSource)" in orf_fallback):
+    raise SystemExit("FAIL ORF preview path must use LibRaw then WIC without Shell fallback")
+
+for snippet, label in (
+    ("if (ReadJpegDimensions(bytes, length, absolute, candidateLength,\n                    candidate.width, candidate.height))", "structured IFD JPEG candidate validation"),
+    ("if (ReadJpegDimensions(bytes, length, start, candidateLength,\n                        candidate.width, candidate.height) &&", "scanned JPEG candidate validation"),
+):
+    if snippet not in worker:
+        raise SystemExit(f"FAIL missing {label}")
 
 if "pattern black level requires legacy fallback" not in adapter:
     raise SystemExit("FAIL unsupported black-pattern metadata is not routed conservatively")

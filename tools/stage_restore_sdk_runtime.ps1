@@ -59,10 +59,28 @@ if (-not (Test-Path (Join-Path $env:OpenCV_DIR "OpenCVConfig.cmake"))) {
 $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $Root "out\tmp" }
 $authoritySource = Join-Path $tempRoot "qiewer-restore-authority"
 $authorityBuild = Join-Path $tempRoot "qiewer-restore-authority-build"
+Write-Host "[INFO] Selected restore source: $sourceRepo"
+Write-Host "[INFO] Authority temp root: $tempRoot"
+Write-Host "[INFO] Authority clone destination: $authoritySource"
+New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
+$writeProbe = Join-Path $tempRoot ("qiewer-staging-write-test-{0}.tmp" -f $PID)
+try {
+    Set-Content -LiteralPath $writeProbe -Value "qiewer-staging-write-test" -Encoding ascii
+    $writeProbeValue = (Get-Content -LiteralPath $writeProbe -Raw).TrimEnd("`r", "`n")
+    if ($writeProbeValue -ne "qiewer-staging-write-test") {
+        throw "Staging temp write probe readback mismatch: $writeProbe"
+    }
+}
+finally {
+    Remove-Item -LiteralPath $writeProbe -Force -ErrorAction SilentlyContinue
+}
 Remove-Item -Recurse -Force $authoritySource,$authorityBuild -ErrorAction SilentlyContinue
 
 & git clone --quiet --no-checkout --no-hardlinks $sourceRepo $authoritySource
-if ($LASTEXITCODE -ne 0) { throw "Failed to clone verified restorecolor source from $sourceRepo" }
+$cloneExit = $LASTEXITCODE
+if ($cloneExit -ne 0) {
+    throw "Failed to clone verified restorecolor source; source='$sourceRepo'; destination='$authoritySource'; exit=$cloneExit"
+}
 & git -C $authoritySource checkout --quiet --detach $AuthoritySha
 if ($LASTEXITCODE -ne 0) { throw "Failed to checkout restorecolor authority $AuthoritySha" }
 $actualSha = ([string](& git -C $authoritySource rev-parse HEAD)).Trim()

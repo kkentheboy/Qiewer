@@ -10,6 +10,15 @@
 - 架构代码变化必须同步更新受影响的 current docs；`PHASE0_10_*` 等 Historical/Superseded 文档不得当作当前标准。
 - 子目录 `AGENTS.md` 可以增加更具体规则，但不得覆盖本文件的 Architecture、Thumbnail 或 Shell 安全边界。
 
+## Repository Structure / Framework Discipline
+- 新功能优先扩展现有 Runtime / Session / Service / Policy；未证明现有 owner 无法承载前，禁止新建第二套 Manager / Controller / Cache / Runtime。
+- 同一规则只能有一个 Authority。格式列表、badge policy、release target list、installer effective source、Restore authority 等不得在多个文件各维护一份 whitelist；派生列表必须由单一 Authority 生成或由契约测试验证同步。
+- Production helper 只执行、适配或传输，不反向拥有 UI、Session、History、Generation 或 Persistent state；Service 执行，Runtime/Session 决策，ViewerApp 只组合。
+- 仓库根目录只放入口级 build/config/version/README/AGENTS 文件；正式 fixture 放 `tools/tests/fixtures/<subsystem>/`，运行生成物放 `test_artifacts/`、`out/` 或专用 ignored 目录。
+- patch、日志、截图、临时输出、人工对比图不得提交到仓库根目录。
+- 新 subsystem 若需要新增超过 2–3 个 production 文件，先确认目录归属与唯一 owner；不得继续把 root、`src/main.cpp` 或 `tools/` 平铺成第二套组织结构。
+- Current docs 只保留仍约束代码的规则；计划/审计完成后必须标记 Historical/Superseded，不得继续作为当前实现 Authority。
+
 ## 接管、续跑与 GitHub 长任务
 - 本批首次接管时才读取当前 TASK、根目录 `AGENTS.md`、`CHATGPT_BUILD_LESSONS.md`、相关 workflow 和必要文件；内容未变化时，后续 turn、超时恢复或用户说“继续”不得重新读取、重扫仓库或重跑已 PASS 项。
 - 续跑直接复用已确认的 Branch/HEAD、Commit、PR/Run、已 PASS Gate、失败日志和下一执行点；只有外部状态可能变化时才检查对应 PR/Run。
@@ -45,6 +54,12 @@
 - 禁止结束/重启 `explorer.exe`；禁止在真实机器运行 `regsvr32`、`DllRegisterServer`、`DllUnregisterServer`；禁止把开发目录 Shell Extension DLL 加载进真实 Explorer。
 - 未经用户明确授权并再次确认具体命令/目标/影响，禁止修改 HKLM、HKCR、Program Files 或 Windows 目录。
 - 常规修改和生成物限制在项目目录及其构建/输出目录。
+
+## 验证分级 Authority
+- `tools/validation_policy.json` 是验证分类的机器 Authority，`tools/run_validation.ps1` 是统一执行入口；不得在 workflow / BAT 中再维护第二套独立分类表。
+- 所有改动先跑 G0 Preflight；普通完整 CTest 必须排除 `soak` 标签。长稳态测试只在对应 scope fingerprint 变化、显式强制或缺少有效 PASS 证据时执行。
+- 已 PASS 的长 Gate 可在 scope 未变化时复用；修文档、PNG/Release 脚本、Installer 或其它无关模块不得机械重跑 15 分钟 3D soak。
+- Release 脚本引用的 `tools/*.py|ps1|bat` 必须在任何编译前完成存在性和 Python syntax 校验，禁止运行十几分钟后才发现失效入口。
 
 ## 验证与交付
 - 共享小标、注册路由、Provider 版本或缓存修订号变化时必须新增/更新契约测试。

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -17,11 +18,58 @@
 
 namespace fasticc {
 
+struct RenderedPreviewCacheKey {
+    DocumentId documentId{};
+    std::uint64_t historyNodeId = 0u;
+    std::uint64_t stateVersion = 0u;
+    std::uint32_t stageOrVariant = 0u;
+    std::uint64_t maskContentId = 0u;
+    std::uint64_t contextEpoch = 0u;
+
+    bool operator==(const RenderedPreviewCacheKey& o) const noexcept {
+        return documentId == o.documentId &&
+               historyNodeId == o.historyNodeId &&
+               stateVersion == o.stateVersion &&
+               stageOrVariant == o.stageOrVariant &&
+               maskContentId == o.maskContentId &&
+               contextEpoch == o.contextEpoch;
+    }
+};
+
+struct RenderedPreviewCacheKeyHash {
+    std::size_t operator()(const RenderedPreviewCacheKey& k) const noexcept {
+        std::size_t h = std::hash<std::uint64_t>{}(k.documentId.value);
+        h = (h * 1315423911u) ^ std::hash<std::uint64_t>{}(k.historyNodeId);
+        h = (h * 1315423911u) ^ std::hash<std::uint64_t>{}(k.stateVersion);
+        h = (h * 1315423911u) ^ std::hash<std::uint32_t>{}(k.stageOrVariant);
+        h = (h * 1315423911u) ^ std::hash<std::uint64_t>{}(k.maskContentId);
+        h = (h * 1315423911u) ^ std::hash<std::uint64_t>{}(k.contextEpoch);
+        return h;
+    }
+};
+
+struct RenderedPreviewCacheEntry {
+    RenderedPreviewCacheKey key;
+    std::shared_ptr<DecodedImage> image;
+    std::size_t byteSize = 0u;
+    std::uint64_t lastUse = 0u;
+};
+
 // Owns the normal raster edit workspace lifecycle. Persistent content lives in
 // QiewerDocument; editable action/history state has one authority,
 // DocumentSession. PSD/AI editor internals remain separate until their own PRs.
 class EditWorkspaceRuntime {
 public:
+    struct RestoreRequestToken {
+        std::uint64_t requestId = 0u;
+        std::uint64_t generation = 0u;
+        std::uint64_t sourceRevision = 0u;
+
+        bool Valid() const noexcept {
+            return requestId != 0u && generation != 0u;
+        }
+    };
+
     void BeginWorkspace(
         std::shared_ptr<DecodedImage> originalPreview,
         std::wstring sourcePath,
@@ -59,7 +107,10 @@ public:
     const FileIdentityRecord& SourceIdentity() const noexcept { return sourceIdentity_; }
     const std::wstring& SourcePath() const noexcept { return sourcePath_; }
     const std::wstring& OriginalDiskPath() const noexcept { return originalDiskPath_; }
-    void SetOriginalPreview(std::shared_ptr<DecodedImage> preview) noexcept { originalPreview_ = std::move(preview); }
+    void SetOriginalPreview(std::shared_ptr<DecodedImage> preview) noexcept {
+        ClearRenderedPreviewCache();
+        originalPreview_ = std::move(preview);
+    }
     void SetSourceIdentity(FileIdentityRecord identity) noexcept { sourceIdentity_ = std::move(identity); }
     bool AdoptOriginalDiskPath(std::wstring path);
 
@@ -87,6 +138,48 @@ public:
     void SetWindowAlive(bool alive);
     void SetClosing(bool closing);
 
+    RestoreRequestToken BeginRestoreRequest(std::uint64_t sourceRevision) noexcept;
+    void CancelRestoreRequest() noexcept;
+    bool IsRestoreRequestCurrent(const RestoreRequestToken& token) const noexcept;
+    bool CanCommitRestore(
+        const RestoreRequestToken& token,
+        const std::wstring& sourcePath) const noexcept;
+
+    static std::size_t ImageByteSize(const std::shared_ptr<DecodedImage>& image) noexcept {
+        if (!image) return 0u;
+        return image->srgbPixels.size() + image->displayPixels.size();
+    }
+
+    RenderedPreviewCacheKey MakePreviewKey(std::uint32_t stageOrVariant = 0u) const;
+    RenderedPreviewCacheKey MakePreviewKey(const EditSessionRenderOptions& options) const;
+    std::shared_ptr<DecodedImage> LookupRenderedPreview(const RenderedPreviewCacheKey& key);
+    void StoreRenderedPreview(const RenderedPreviewCacheKey& key, std::shared_ptr<DecodedImage> image);
+    void ClearRenderedPreviewCache();
+    void TrimRenderedPreviewCache(std::size_t targetBudgetBytes);
+    std::size_t RenderedPreviewCacheBytes() const noexcept;
+    std::size_t RenderedPreviewCacheBudget() const noexcept { return previewCacheBudget_; }
+    void SetRenderedPreviewCacheBudget(std::size_t budgetBytes) noexcept { previewCacheBudget_ = budgetBytes; }
+
+    std::uint64_t ContextEpoch() const noexcept { return contextEpoch_.load(std::memory_order_acquire); }
+    std::uint64_t CurrentPreviewGeneration() const noexcept { return previewGeneration_.load(std::memory_order_acquire); }
+    std::uint64_t NextPreviewGeneration() noexcept { return ++previewGeneration_; }
+    bool IsPreviewCurrent(
+        std::uint64_t generation,
+        std::uint64_t contextEpoch,
+        const FileIdentityRecord& sourceIdentity,
+        DocumentId docId,
+        std::uint64_t stateVersion) const noexcept;
+
+    std::wstring MakeGpuPreviewKey(const EditSessionRenderOptions& options) const;
+    static std::wstring MakeGpuPreviewKey(
+        DocumentId docId,
+        std::uint64_t historyNodeId,
+        std::uint64_t stateVersion,
+        std::uint32_t stageOrVariant,
+        std::uint64_t maskContentId,
+        std::uint64_t contextEpoch);
+    static bool IsGpuPreviewKey(const std::wstring& key) noexcept;
+
 private:
     UiAsyncGate prepareGate_;
     bool active_ = false;
@@ -105,6 +198,18 @@ private:
     EditRecipe recipe_{};
     std::atomic<std::uint64_t> recipePreviewGeneration_{0u};
     std::vector<std::thread> recipePreviewThreads_;
+
+    mutable std::mutex previewCacheMutex_;
+    std::unordered_map<RenderedPreviewCacheKey, RenderedPreviewCacheEntry, RenderedPreviewCacheKeyHash> previewCache_;
+    std::size_t previewCacheBytes_ = 0u;
+    std::size_t previewCacheBudget_ = 128u * 1024u * 1024u;
+    std::uint64_t previewCacheUseCounter_ = 0u;
+    std::atomic<std::uint64_t> previewGeneration_{0u};
+    std::atomic<std::uint64_t> contextEpoch_{1u};
+    std::atomic<std::uint64_t> restoreGeneration_{0u};
+    std::atomic<std::uint64_t> activeRestoreRequestId_{0u};
+    std::atomic<std::uint64_t> activeRestoreSourceRevision_{0u};
+    std::atomic_bool closing_{false};
 };
 
 }  // namespace fasticc

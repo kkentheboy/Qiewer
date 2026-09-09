@@ -181,7 +181,7 @@ std::vector<BYTE> BuildProviderSelfTestAiXmp() {
     const std::vector<BYTE> jpeg = BuildProviderSelfTestJpeg();
     if (jpeg.empty()) return {};
     const std::string base64 = Base64Encode(jpeg);
-    std::string payload = "%PDF-1.4\n";
+    std::string payload = "%PDF-1.4\n%%Creator: Adobe Illustrator\n";
     payload += "<x:xmpmeta><rdf:RDF><rdf:Description><xmp:Thumbnails><rdf:Alt>";
     payload += "<rdf:li><xmpGImg:width>256</xmpGImg:width><xmpGImg:height>256</xmpGImg:height>";
     payload += "<xmpGImg:format>JPEG</xmpGImg:format><xmpGImg:image>";
@@ -746,6 +746,12 @@ bool RestoreManagedTypeOverlay(const std::wstring& extension, const wchar_t* pre
     return ok;
 }
 
+bool IsQiewerDefaultProgId(const std::wstring& progId) {
+    if (progId.empty()) return false;
+    return _wcsnicmp(progId.c_str(), L"Qiewer.", 7) == 0 ||
+           _wcsicmp(progId.c_str(), L"Qiewer") == 0;
+}
+
 bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
     bool* changed = nullptr) {
     const std::wstring directPath = std::wstring(L"Software\\Classes\\") + extension;
@@ -753,12 +759,13 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
         std::wstring(L"Software\\Classes\\SystemFileAssociations\\") + extension;
     bool directChanged = false;
     bool systemChanged = false;
-    // PSD/PSB/AI render their own stable format badge. While Qiewer's
-    // thumbnail handler owns the format, that baked badge owns the program
-    // overlay slot independently of the Windows default application. The
-    // suppression helper remains ownership-aware and never overwrites a later
-    // non-empty third-party TypeOverlay value.
-    if (thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension)) {
+
+    const std::wstring actualDefault = ActualDefaultProgIdForExtension(extension);
+
+    // Rule 1: Under NO circumstances use Qiewer's own application logo as a Shell
+    // corner overlay. When Qiewer is the default application, suppress TypeOverlay
+    // so the bottom-right corner remains clean.
+    if (IsQiewerDefaultProgId(actualDefault)) {
         const bool direct = SuppressShellTypeOverlay(
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = SuppressShellTypeOverlay(
@@ -767,28 +774,36 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
         return direct && system;
     }
 
-    bool ok = true;
-    if (thumbnail_badge_policy::UsesDefaultAwareProgramOverlayReplacement(extension)) {
-        // Qiewer's baked format badge may replace the Shell program overlay only
-        // while Windows has no actual default application for the extension.
-        // OpenWithProgids is intentionally ignored by ActualDefaultProgIdForExtension.
-        if (ActualDefaultProgIdForExtension(extension).empty()) {
+    // Rule 2: If a third-party application is the default application (e.g. Photoshop
+    // for PSD/AI/EXR, Acrobat for PDF, etc.), restore and preserve the native
+    // third-party TypeOverlay corner badge.
+    if (!actualDefault.empty()) {
+        if (extension == L".hdr" || extension == L".pic") {
             const bool direct = SuppressShellTypeOverlay(
                 extension, L"ActualDefaultDirect", directPath, &directChanged);
             const bool system = SuppressShellTypeOverlay(
                 extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-            ok = direct && system;
-        } else {
-            const bool direct = RestoreManagedTypeOverlay(
-                extension, L"ActualDefaultDirect", directPath, &directChanged);
-            const bool system = RestoreManagedTypeOverlay(
-                extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-            ok = direct && system;
+            if (changed && (directChanged || systemChanged)) *changed = true;
+            return direct && system;
         }
+        const bool direct = RestoreManagedTypeOverlay(
+            extension, L"ActualDefaultDirect", directPath, &directChanged);
+        const bool system = RestoreManagedTypeOverlay(
+            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+        if (changed && (directChanged || systemChanged)) *changed = true;
+        return direct && system;
+    }
+
+    // Rule 3: When no default application exists.
+    bool ok = true;
+    if (thumbnail_badge_policy::UsesDefaultAwareProgramOverlayReplacement(extension) ||
+        extension == L".hdr" || extension == L".pic") {
+        const bool direct = SuppressShellTypeOverlay(
+            extension, L"ActualDefaultDirect", directPath, &directChanged);
+        const bool system = SuppressShellTypeOverlay(
+            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
+        ok = direct && system;
     } else {
-        // Older badge builds suppressed every Qiewer-managed format. Formats
-        // without an explicit Qiewer badge must go back to Windows' normal
-        // program-overlay behavior.
         const bool direct = RestoreManagedTypeOverlay(
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = RestoreManagedTypeOverlay(
@@ -1430,19 +1445,12 @@ bool SynchronizeThumbnailProgramOverlaysWithWindowsDefaults(bool refreshShell) {
     bool ok = true;
     bool changed = false;
     for (const wchar_t* extension : kAllSupportedThumbnailExtensions) {
-        const bool stableBadgeOwnsOverlay =
-            thumbnail_badge_policy::BakedBadgeOwnsProgramOverlay(extension);
         std::wstring observed;
         if (QueryTakeoverState(extension, ExpectedHandlerForExtension(extension), observed) !=
             ThumbnailTakeoverState::Owned) {
-            // If Qiewer no longer owns a professional thumbnail handler, undo
-            // only Qiewer's captured empty TypeOverlay state. Never hide the
-            // Windows/default-app overlay when no Qiewer badge is being drawn.
-            if (stableBadgeOwnsOverlay) {
-                bool extensionChanged = false;
-                ok = RestoreActualDefaultOverlayState(extension, &extensionChanged) && ok;
-                changed = changed || extensionChanged;
-            }
+            bool extensionChanged = false;
+            ok = RestoreActualDefaultOverlayState(extension, &extensionChanged) && ok;
+            changed = changed || extensionChanged;
             continue;
         }
         bool extensionChanged = false;
@@ -1643,20 +1651,23 @@ bool IsQiewerManagedThumbnailExtension(const std::wstring& extension) {
         }) != kAllSupportedThumbnailExtensions.end();
 }
 
-bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
+bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly, bool forceExtraction = true) {
     const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool uninitialize = SUCCEEDED(apartment);
     if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
 
     IThumbnailCache* cache = nullptr;
     IShellWindows* windows = nullptr;
-    HRESULT result = CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&cache));
+    HRESULT result = S_OK;
+    if (forceExtraction) {
+        result = CoCreateInstance(CLSID_LocalThumbnailCache, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&cache));
+    }
     if (SUCCEEDED(result)) {
         result = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
             IID_PPV_ARGS(&windows));
     }
-    if (FAILED(result) || !cache || !windows) {
+    if (FAILED(result) || (forceExtraction && !cache) || !windows) {
         if (windows) windows->Release();
         if (cache) cache->Release();
         if (uninitialize) CoUninitialize();
@@ -1698,6 +1709,50 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
         dispatch->Release();
     }
 
+    PWSTR desktopPath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktopPath)) && desktopPath) {
+        std::wstring desktopFolder(desktopPath);
+        CoTaskMemFree(desktopPath);
+        if (!desktopFolder.empty()) {
+            int desktopIconSize = 0;
+            VARIANT vEmpty{};
+            VariantInit(&vEmpty);
+            long desktopHwnd = 0;
+            IDispatch* desktopDispatch = nullptr;
+            if (SUCCEEDED(windows->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &desktopHwnd,
+                    SWFO_NEEDDISPATCH, &desktopDispatch)) && desktopDispatch) {
+                IWebBrowser2* desktopBrowser = nullptr;
+                if (SUCCEEDED(desktopDispatch->QueryInterface(IID_PPV_ARGS(&desktopBrowser))) && desktopBrowser) {
+                    desktopIconSize = ExplorerIconSize(desktopBrowser);
+                    desktopBrowser->Release();
+                }
+                desktopDispatch->Release();
+            }
+            if (desktopIconSize <= 0) {
+                DWORD regIconSize = 0;
+                DWORD sizeBytes = sizeof(regIconSize);
+                if (RegGetValueW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\Shell\\Bags\\1\\Desktop",
+                        L"IconSize", RRF_RT_REG_DWORD, nullptr, &regIconSize, &sizeBytes) == ERROR_SUCCESS &&
+                    regIconSize > 0 && regIconSize <= 4096) {
+                    desktopIconSize = static_cast<int>(regIconSize);
+                }
+            }
+            if (desktopIconSize <= 0) {
+                desktopIconSize = 48;
+            }
+            const auto duplicate = std::find_if(folders.begin(), folders.end(),
+                [&](const ExplorerFolderView& existing) {
+                    return _wcsicmp(existing.folder.c_str(), desktopFolder.c_str()) == 0;
+                });
+            if (duplicate == folders.end()) {
+                folders.push_back({std::move(desktopFolder), desktopIconSize});
+            } else if (desktopIconSize > 0 && duplicate->iconSize <= 0) {
+                duplicate->iconSize = desktopIconSize;
+            }
+        }
+    }
+
     bool refreshedAny = false;
     for (const auto& folderView : folders) {
         std::error_code error;
@@ -1720,7 +1775,7 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
             // only invalidate the visible item and let Explorer request the size
             // appropriate for its own view/DPI.
             bool extracted = false;
-            if (folderView.iconSize > 0) {
+            if (forceExtraction && folderView.iconSize > 0 && cache) {
                 IShellItem* shellItem = nullptr;
                 if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr,
                         IID_PPV_ARGS(&shellItem))) && shellItem) {
@@ -1738,12 +1793,12 @@ bool RefreshOpenExplorerThumbnails(bool badgeFormatsOnly) {
             }
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
                 path.c_str(), nullptr);
-            refreshedAny = extracted || refreshedAny || folderView.iconSize == 0;
+            refreshedAny = extracted || refreshedAny || folderView.iconSize == 0 || !forceExtraction;
         }
     }
 
     windows->Release();
-    cache->Release();
+    if (cache) cache->Release();
     if (uninitialize) CoUninitialize();
     return refreshedAny || folders.empty();
 }
@@ -1761,9 +1816,9 @@ bool RefreshOpenExplorerBadgeThumbnails() {
 bool RefreshExplorerAssociationOverlays() {
     // Default-app/TypeOverlay changes belong to Shell association/icon state, not
     // thumbnail pixels. Notify associations, then invalidate managed files only
-    // in Explorer folders that are currently open.
+    // in Explorer folders that are currently open without forcing thumbnail extraction.
     RefreshThumbnailCache();
-    return RefreshOpenExplorerThumbnails(false);
+    return RefreshOpenExplorerThumbnails(false, false);
 }
 
 std::wstring ThumbnailProviderStatusText(const ThumbnailProviderStatus& status) {

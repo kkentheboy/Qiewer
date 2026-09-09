@@ -2498,7 +2498,11 @@ bool UnregisterOpenWithCurrentExecutable(HWND owner) {
 }
 
 void OpenWindowsDefaultAppsSettings(HWND owner) {
-    const HINSTANCE result = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+    HINSTANCE result = ShellExecuteW(owner, L"open",
+        L"ms-settings:defaultapps?registeredAppMachine=Qiewer", nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32) {
+        result = ShellExecuteW(owner, L"open", L"ms-settings:defaultapps", nullptr, nullptr, SW_SHOWNORMAL);
+    }
     if (reinterpret_cast<INT_PTR>(result) <= 32) {
         ShowCenteredMessageBox(owner, L"无法打开 Windows 默认应用设置。", L"Qiewer", MB_OK | MB_ICONWARNING);
     }

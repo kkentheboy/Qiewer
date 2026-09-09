@@ -683,6 +683,8 @@ private:
         currentGeneration_ = 0u;
         lease_.handleValue = 0u;
         hasEnvironment_ = false;
+        session_.RetireGpuPipeline();
+        HeapCompact(GetProcessHeap(), 0);
     }
 
     HANDLE commandRead_ = nullptr;
