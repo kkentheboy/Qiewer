@@ -17,7 +17,7 @@ call build_release.bat
 if errorlevel 1 goto :failed
 
 if defined PYTHON_EXE (
-  "%PYTHON_EXE%" tools\test_custom_png_worker.py "build\Qiewer.exe" --stress
+  "%PYTHON_EXE%" tools\test_png_worker.py "build\Qiewer.exe" --stress
   if errorlevel 1 goto :failed
   "%PYTHON_EXE%" tools\test_gui_stress.py "build\Qiewer.exe" 10000 10
   if errorlevel 1 goto :failed

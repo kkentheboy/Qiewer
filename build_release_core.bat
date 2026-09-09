@@ -236,9 +236,6 @@ if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_png_worker.py "%QIEWER_EXE%"
 set "PNG_WORKER_ERROR=%ERRORLEVEL%"
 if not "%PNG_WORKER_ERROR%"=="0" goto :failed
-"%PYTHON_EXE%" tools\test_custom_png_worker.py "%QIEWER_EXE%"
-set "CUSTOM_PNG_ERROR=%ERRORLEVEL%"
-if not "%CUSTOM_PNG_ERROR%"=="0" goto :failed
 
 rem A short real-window pass catches failures that loader smoke cannot: image-open,
 rem folder navigation, async cancellation, and WM_CLOSE worker teardown.

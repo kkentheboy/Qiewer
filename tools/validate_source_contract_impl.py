@@ -2361,8 +2361,9 @@ def main() -> int:
     for token in ("CreateUndoBackup", "InstallDiskCommitUndoBoundary", "SameCompressionSourceIdentity"):
         if token not in compression_confirm_4535:
             failures.append(f"4.5.36 compression commit/undo protection missing: {token}")
-    if "test_custom_png_worker.py" not in build_release_4534:
-        failures.append("4.5.36 build does not run the real custom PNG worker integration test")
+    png_worker_test_4535 = read_text_if_present(ROOT / "tools" / "test_png_worker.py")
+    if "--stress" not in png_worker_test_4535 or "stress_rgba_6mp.png" not in png_worker_test_4535:
+        failures.append("4.5.36 PNG worker test does not include the multi-megapixel stress path")
     if "test_gui_stress.py" not in build_release_4534 or "1200 2" not in build_release_4534:
         failures.append("4.5.36 release build does not run a real-window navigation/start-close smoke test")
     if "Python is required for release validation" not in build_release_4534:
@@ -2370,8 +2371,8 @@ def main() -> int:
     windows_validation_4535 = (ROOT / "tools" / "run_windows_validation.bat").read_text(encoding="utf-8")
     if "test_gui_stress.py" not in windows_validation_4535 or "10000 10" not in windows_validation_4535:
         failures.append("4.5.36 full Windows validation does not include 10,000-message GUI stress")
-    if "test_custom_png_worker.py" not in windows_validation_4535 or "--stress" not in windows_validation_4535:
-        failures.append("4.5.36 full Windows validation does not exercise the multi-megapixel custom PNG path")
+    if "test_png_worker.py" not in windows_validation_4535 or "--stress" not in windows_validation_4535:
+        failures.append("4.5.36 full Windows validation does not exercise the multi-megapixel PNG path")
     if "expect_smaller=True" not in (ROOT / "tools" / "test_png_worker.py").read_text(encoding="utf-8"):
         failures.append("4.5.36 fast PNG integration test does not require a genuinely smaller output")
     png_perceptual_cpp = (SRC / "png_perceptual.cpp").read_text(encoding="utf-8")
@@ -2663,7 +2664,6 @@ def main() -> int:
         "GUI_STRESS_ERROR=%ERRORLEVEL%",
         "ZOOM_STRESS_ERROR=%ERRORLEVEL%",
         "PNG_WORKER_ERROR=%ERRORLEVEL%",
-        "CUSTOM_PNG_ERROR=%ERRORLEVEL%",
         "goto :failed",
     ), failures)
     if build_release_4537.count("check_qiewer_instance_preflight.py") < 4:
