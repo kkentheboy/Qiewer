@@ -934,15 +934,22 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
         api.setOutputColor(raw, 1);
         api.setOutputBps(raw, 8);
         api.setNoAutoBright(raw, 0);
-        bool validCameraWhiteBalance = true;
         float multipliers[4]{};
+        bool validRgbCameraWhiteBalance = true;
         for (int channel = 0; channel < 4; ++channel) {
             multipliers[channel] = api.getCamMul(raw, channel);
-            if (!std::isfinite(multipliers[channel]) || multipliers[channel] <= 0.0f) {
-                validCameraWhiteBalance = false;
+            if (channel < 3 && (!std::isfinite(multipliers[channel]) || multipliers[channel] <= 0.0f)) {
+                validRgbCameraWhiteBalance = false;
             }
         }
-        if (validCameraWhiteBalance) {
+        // LibRaw exposes user_mul as R/G/B/G. LinearRaw/three-channel DNGs may
+        // omit the fourth camera multiplier entirely; G1 is the correct neutral
+        // substitute for G2 instead of discarding an otherwise valid camera WB.
+        if ((!std::isfinite(multipliers[3]) || multipliers[3] <= 0.0f) &&
+            std::isfinite(multipliers[1]) && multipliers[1] > 0.0f) {
+            multipliers[3] = multipliers[1];
+        }
+        if (validRgbCameraWhiteBalance && std::isfinite(multipliers[3]) && multipliers[3] > 0.0f) {
             for (int channel = 0; channel < 4; ++channel) {
                 api.setUserMul(raw, channel, multipliers[channel]);
             }

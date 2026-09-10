@@ -33,6 +33,9 @@ policy = function_body('    void RequestZoomDetailForTarget(float targetZoom) {'
 assert 'kUltraLargeImagePixelsThreshold' in policy
 assert 'totalPixels > kUltraLargeImagePixelsThreshold' in policy
 assert 'UpdateHighDetailButtonState();' in policy
+assert 'if (isUltraLarge) UpdateHighDetailButtonState();' in policy
+assert 'QueueFullUpgrade' in policy
+assert not ('if (isUltraLarge) {' in policy and 'return;' in policy[policy.index('if (isUltraLarge) {'):policy.index('if (isUltraLarge) {') + 160])
 assert 'imageLoad_.AdvanceUpgradeEpoch();' in policy
 assert 'viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);' in policy
 assert 'CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());' in policy

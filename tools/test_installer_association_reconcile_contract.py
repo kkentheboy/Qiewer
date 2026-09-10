@@ -24,6 +24,7 @@ assert re.search(r"ValidateSet\([^)]*Reconcile", SCRIPT, re.I | re.S), "reconcil
 reconcile = function_body(SCRIPT, "Reconcile-ManagedAssociations")
 extension_set = function_body(SCRIPT, "Get-ReconcileExtensionSet")
 fast_path = function_body(SCRIPT, "Test-ReconcileFastPath")
+marker = function_body(SCRIPT, "Test-ReconcileStateMarkerPresent")
 unselected = function_body(SCRIPT, "Reconcile-UnselectedChoice")
 apply_choice = function_body(SCRIPT, "Apply-Choice")
 
@@ -44,6 +45,14 @@ assert "Get-CurrentChoice" in fast_path
 assert "Get-CurrentClassChoice" in fast_path
 assert "Test-ReconcileFastPath $desired" in reconcile
 assert reconcile.index("Test-ReconcileFastPath $desired") < reconcile.index("Get-ReconcileExtensionSet $desired")
+assert "reconcileStateValue" in marker and "backupRoot" in marker
+assert "Test-ReconcileStateMarkerPresent" in extension_set
+assert "return @($extensions.Keys)" in extension_set
+assert extension_set.index("Test-ReconcileStateMarkerPresent") < extension_set.index("Test-Path -LiteralPath $userChoiceRoot")
+assert extension_set.index("Test-ReconcileStateMarkerPresent") < extension_set.index("Test-Path -LiteralPath 'HKCU:\\Software\\Classes'")
+# Missing marker still retains legacy discovery for pre-marker installs.
+assert "Get-ChildItem -LiteralPath $userChoiceRoot" in extension_set
+assert "Get-ChildItem -LiteralPath 'HKCU:\\Software\\Classes'" in extension_set
 assert "Save-ReconcileFastPathState $desired" in reconcile
 assert "$currentClass = Get-CurrentClassChoice $extension" in reconcile
 assert reconcile.index("$currentClass = Get-CurrentClassChoice $extension") < reconcile.index("Capture-ReconcileState $extension")

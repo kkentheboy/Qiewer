@@ -4917,7 +4917,10 @@ HRESULT DecodePsdComposite(
     for (UINT channel = 0u; channel < channels; ++channel) {
         std::fill(accumulated.begin(), accumulated.end(), 0u);
         for (UINT y = 0u; y < height; ++y) {
-            if ((y & 31u) == 0u && shouldCancel && shouldCancel()) {
+            // PSD composite work shares the raster foreground lane. Check every row so
+            // Previous/Next can retire an obsolete PSD decode immediately instead of
+            // leaving up to 32 expensive RLE/resample rows running after navigation.
+            if (shouldCancel && shouldCancel()) {
                 return HRESULT_FROM_WIN32(ERROR_CANCELLED);
             }
             const bool rowNeeded = !yContributions[y].empty();
@@ -4984,24 +4987,36 @@ HRESULT DecodePsdComposite(
         ignoredDocumentIcc = !usedDocumentIcc;
     }
 
+    if (!usedDocumentIcc && colorMode == 4u) {
+        if (const std::vector<BYTE>* fallbackProfile = SafeDefaultCmykProfile()) {
+            const HRESULT fallbackHr = ConvertEmbeddedIccCmykToSrgb(
+                factory, targetWidth, targetHeight, cmykPixels, separateAlpha,
+                *fallbackProfile, srgbPixels, shouldCancel);
+            if (fallbackHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return fallbackHr;
+            if (FAILED(fallbackHr)) srgbPixels.clear();
+        }
+    }
+
     if (!usedDocumentIcc) {
         if (colorMode == 4u) {
-            try { srgbPixels.assign(targetPixels * 4u, 0u); }
-            catch (...) { return E_OUTOFMEMORY; }
-            for (size_t i = 0; i < targetPixels; ++i) {
-                const UINT c = cmykPixels[i * 4u + 0u];
-                const UINT m = cmykPixels[i * 4u + 1u];
-                const UINT yy = cmykPixels[i * 4u + 2u];
-                const UINT k = cmykPixels[i * 4u + 3u];
-                const UINT alpha = separateAlpha.empty() ? 255u : separateAlpha[i];
-                BYTE* pixel = srgbPixels.data() + i * 4u;
-                const UINT r = 255u - std::min<UINT>(255u, c + k);
-                const UINT g = 255u - std::min<UINT>(255u, m + k);
-                const UINT b = 255u - std::min<UINT>(255u, yy + k);
-                pixel[2] = static_cast<BYTE>((r * alpha + 127u) / 255u);
-                pixel[1] = static_cast<BYTE>((g * alpha + 127u) / 255u);
-                pixel[0] = static_cast<BYTE>((b * alpha + 127u) / 255u);
-                pixel[3] = static_cast<BYTE>(alpha);
+            if (srgbPixels.empty()) {
+                try { srgbPixels.assign(targetPixels * 4u, 0u); }
+                catch (...) { return E_OUTOFMEMORY; }
+                for (size_t i = 0; i < targetPixels; ++i) {
+                    const UINT c = cmykPixels[i * 4u + 0u];
+                    const UINT m = cmykPixels[i * 4u + 1u];
+                    const UINT yy = cmykPixels[i * 4u + 2u];
+                    const UINT k = cmykPixels[i * 4u + 3u];
+                    const UINT alpha = separateAlpha.empty() ? 255u : separateAlpha[i];
+                    BYTE* pixel = srgbPixels.data() + i * 4u;
+                    const UINT r = 255u - std::min<UINT>(255u, c + k);
+                    const UINT g = 255u - std::min<UINT>(255u, m + k);
+                    const UINT b = 255u - std::min<UINT>(255u, yy + k);
+                    pixel[2] = static_cast<BYTE>((r * alpha + 127u) / 255u);
+                    pixel[1] = static_cast<BYTE>((g * alpha + 127u) / 255u);
+                    pixel[0] = static_cast<BYTE>((b * alpha + 127u) / 255u);
+                    pixel[3] = static_cast<BYTE>(alpha);
+                }
             }
         } else {
             for (size_t i = 0; i < targetPixels; ++i) {
@@ -7738,6 +7753,9 @@ private:
                 DemoteCurrentDetailToInteractiveProxyForGesture();
                 DemoteCompareDetailToInteractiveProxiesForGesture();
                 if (wParam == SIZE_MINIMIZED) {
+                    toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
+                        toolbarAutoHideProgress_ >= 0.5f;
+                    toolbarRestoreActivationPending_ = toolbarHiddenBeforeMinimize_;
                     windowMinimized_ = true;
                     resumeGifAfterMinimize_ = currentImage_ && currentImage_->IsAnimated() &&
                         !SequenceActive() && (animationTicker_.Running() || animationTimeline_.cycleMs > 0u);
@@ -7756,6 +7774,15 @@ private:
                 }
                 const bool restoring = windowMinimized_;
                 windowMinimized_ = false;
+                if (restoring && toolbarHiddenBeforeMinimize_) {
+                    // Restoring from the taskbar is window lifecycle, not toolbar reveal intent.
+                    // Keep the pre-minimize hidden state atomically and require a real
+                    // pointer exit/re-entry before the reveal band can show controls again.
+                    toolbarRevealBlockedUntilZoneExit_ = true;
+                    toolbarRevealWaitsForMovement_ = false;
+                    toolbarCursorWasInRevealZone_ = false;
+                    SetToolbarAutoHideStateImmediate(true, false);
+                }
                 const UINT width = LOWORD(lParam);
                 const UINT height = HIWORD(lParam);
                 if (renderTarget_ && width > 0u && height > 0u) {
@@ -8131,9 +8158,19 @@ private:
                     }
                 } else {
                     const bool returningFromExternalApp = toolbarExternalDeactivated_;
+                    const bool returningFromTaskbarRestore = toolbarRestoreActivationPending_;
                     toolbarExternalDeactivated_ = false;
+                    toolbarRestoreActivationPending_ = false;
                     if (settingsDialogOpen_) {
                         CancelToolbarAutoHideIdleTimer();
+                    } else if (returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_) {
+                        // Taskbar restore activation may arrive before or after WM_SIZE. Treat it
+                        // as window lifecycle rather than fresh toolbar reveal intent.
+                        CancelToolbarAutoHideIdleTimer();
+                        toolbarRevealBlockedUntilZoneExit_ = true;
+                        toolbarRevealWaitsForMovement_ = false;
+                        toolbarCursorWasInRevealZone_ = false;
+                        SetToolbarAutoHideStateImmediate(true, false);
                     } else if (settings_.toolbarAutoHideEnabled && returningFromExternalApp && ToolbarCursorAutoHideEligible()) {
                         // Restoring foreground focus is not user interaction. External
                         // deactivation intentionally hides the browsing toolbar (for
@@ -10195,9 +10232,29 @@ private:
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             advancedPreviewHdrAutoPending_ || CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        if (isAdvancedContent) {
-            startupToolbarPreferencePending_ = false;
+        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+            const bool preserveHidden = settings_.toolbarAutoHideEnabled &&
+                (startupToolbarPreferencePending_ ? !settings_.toolbarShowOnStartup
+                                                  : toolbarAutoHideTarget_ >= 0.5f);
+            if (startupToolbarPreferencePending_) startupToolbarPreferencePending_ = false;
+            if (preserveHidden) {
+                advancedPreviewToolbarHeldHidden_ = true;
+                toolbarRevealBlockedUntilZoneExit_ = true;
+            }
+        }
+        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
             toolbarHoldHiddenAfterContentTypeChange_ = false;
+        }
+        if (isAdvancedContent && advancedPreviewToolbarHeldHidden_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideStateImmediate(true, false);
+            POINT advancedPoint{};
+            if (GetCursorPos(&advancedPoint) && ScreenToClient(hwnd_, &advancedPoint) &&
+                !toolbarRevealBlockedUntilZoneExit_ &&
+                ToolbarRevealZoneContainsPoint(advancedPoint.x, advancedPoint.y)) {
+                RevealToolbarForAdvancedPreview();
+            }
+            return;
         }
         if (startupToolbarPreferencePending_ && startupHasInitialPath_ && !currentImage_ && !isAdvancedContent) {
             if (settings_.toolbarAutoHideEnabled && !settings_.toolbarShowOnStartup) {
@@ -16170,8 +16227,17 @@ void RefreshUiFeedbackTicker() {
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             advancedPreviewHdrAutoPending_ || CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
-        if (isAdvancedContent) {
-            startupToolbarPreferencePending_ = false;
+        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
+            const bool preserveHidden = settings_.toolbarAutoHideEnabled &&
+                (startupToolbarPreferencePending_ ? !settings_.toolbarShowOnStartup
+                                                  : toolbarAutoHideTarget_ >= 0.5f);
+            if (startupToolbarPreferencePending_) startupToolbarPreferencePending_ = false;
+            if (preserveHidden) {
+                advancedPreviewToolbarHeldHidden_ = true;
+                toolbarRevealBlockedUntilZoneExit_ = true;
+            }
+        }
+        if (isAdvancedContent && !advancedPreviewToolbarHeldHidden_) {
             toolbarHoldHiddenAfterContentTypeChange_ = false;
         }
         const bool startupToolbarWaitingForFirstImage = startupToolbarPreferencePending_ &&
@@ -16202,6 +16268,9 @@ void RefreshUiFeedbackTicker() {
                 SetToolbarAutoHideStateImmediate(false, false);
                 toolbarHoldHiddenAfterContentTypeChange_ = false;
             }
+        } else if (isAdvancedContent && advancedPreviewToolbarHeldHidden_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideStateImmediate(true, false);
         } else if (advancedPreviewHost_.AdvancedActive() && normalThumbnailBrowserState_.visible) {
             // F-thumbnail is an explicit modal takeover, not passive auto-hide.
             // Keep the 3D toolbar retracted for the whole thumbnail transaction
@@ -23067,16 +23136,23 @@ void RefreshUiFeedbackTicker() {
         const float expansion = NavigationMetadataBandExpansion();
         const float boxWidth = std::max(1.0f, backgroundRect.right - backgroundRect.left);
         const float boxHeight = std::max(1.0f, backgroundRect.bottom - backgroundRect.top);
-        const float widthRatio = 0.28f + 0.72f * expansion;
+        const float widthRatio = 0.26f + 0.30f * expansion;
         const float bandWidth = std::max(UiF(24.0f), boxWidth * widthRatio);
         const ULONGLONG now = GetTickCount64();
         const bool burst = navigationProcessBurst_ >= 2 || navigationState_.fast;
-        const ULONGLONG motionElapsed = now >= navigationProcessFeedbackStartedAt_
-            ? now - navigationProcessFeedbackStartedAt_ : 0u;
+        const ULONGLONG age = now >= navigationProcessFeedbackLastAt_
+            ? now - navigationProcessFeedbackLastAt_ : 0u;
+        const ULONGLONG motionNow = burst && !navigationState_.fast && age > 90u
+            ? navigationProcessFeedbackLastAt_ + 90u : now;
+        const ULONGLONG motionElapsed = motionNow >= navigationProcessFeedbackStartedAt_
+            ? motionNow - navigationProcessFeedbackStartedAt_ : 0u;
         float phase = 0.0f;
         if (burst) {
-            constexpr float kBurstTravelMs = 330.0f;
-            phase = std::fmod(static_cast<float>(motionElapsed), kBurstTravelMs) / kBurstTravelMs;
+            float acceleration = std::clamp(
+                (static_cast<float>(navigationProcessBurst_) - 1.0f) / 6.0f, 0.0f, 1.0f);
+            if (navigationState_.fast) acceleration = std::max(acceleration, 0.55f);
+            const float travelMs = 235.0f - 115.0f * EaseOutCubic(acceleration);
+            phase = std::fmod(static_cast<float>(motionElapsed), travelMs) / travelMs;
         } else {
             constexpr float kSingleTravelMs = 250.0f;
             phase = std::clamp(static_cast<float>(motionElapsed) / kSingleTravelMs, 0.0f, 1.0f);
@@ -23085,9 +23161,7 @@ void RefreshUiFeedbackTicker() {
 
         const float startCenter = backgroundRect.left - bandWidth * 0.50f;
         const float endCenter = backgroundRect.right + bandWidth * 0.50f;
-        const float movingCenter = startCenter + (endCenter - startCenter) * directionalPhase;
-        const float boxCenter = (backgroundRect.left + backgroundRect.right) * 0.5f;
-        const float center = movingCenter + (boxCenter - movingCenter) * expansion;
+        const float center = startCenter + (endCenter - startCenter) * directionalPhase;
 
         ID2D1SolidColorBrush* orange = GetCachedSolidColorBrush(
             D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));
@@ -26128,6 +26202,7 @@ void RefreshUiFeedbackTicker() {
         settledProxyPromotionGeneration_ = 0u;
         settledProxyPromotionRequestedEdge_ = 0u;
         PrepareToolbarForBrowseContent(path);
+        advancedPreviewToolbarHeldHidden_ = false;
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
@@ -28122,6 +28197,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void RevealToolbarForAdvancedPreview() {
+        advancedPreviewToolbarHeldHidden_ = false;
         // Advanced preview entry is an explicit user action (or the first model gesture).
         // Reveal its controls immediately and atomically so buttons are interactive from
         // the first frame without any snapshot hiding or transition collapses.
@@ -28195,8 +28271,9 @@ void RefreshUiFeedbackTicker() {
 
     bool ActivateModelRealtimeFromInteraction(
         std::optional<qiewer::preview::PreviewCommand> command = std::nullopt,
-        float wheelDelta = 0.0f) {
+        float wheelDelta = 0.0f, bool revealToolbar = true) {
         if (workspaceMode_ != WorkspaceMode::Normal || !CurrentBrowseContentIsModel()) return false;
+        if (revealToolbar) RevealToolbarForAdvancedPreview();
         if (wheelDelta != 0.0f) pendingModelWheelDelta_ += wheelDelta;
         if (command) pendingModelPreviewCommand_ = command;
         if (advancedPreviewHost_.AdvancedActive()) {
@@ -28282,7 +28359,6 @@ void RefreshUiFeedbackTicker() {
             advancedPreviewActivationPending_ = true;
             advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::Hdr360;
             if (navigationHeldKey_ == 0) loadStatusOverlayText_ = L"正在加载 HDR 360° 预览…";
-            RevealToolbarForAdvancedPreview();
             UpdateTitle();
             UpdateToolbarState();
             SyncAdvancedPreviewToolbarOcclusion();
@@ -30026,6 +30102,7 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewPanning_ = false;
         if (GetCapture() == hwnd_) ReleaseCapture();
         loadStatusOverlayText_.clear();
+        advancedPreviewToolbarHeldHidden_ = false;
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
@@ -30212,6 +30289,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring requestedPath = files_.empty() || currentIndex_ >= files_.size()
             ? std::wstring{} : files_[currentIndex_];
         PrepareToolbarForBrowseContent(requestedPath);
+        advancedPreviewToolbarHeldHidden_ = false;
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         pendingModelWheelDelta_ = 0.0f;
@@ -30271,7 +30349,6 @@ void RefreshUiFeedbackTicker() {
         const auto previewRoute = qiewer::integration::DecideBrowseRoute(path, navigationState_.fast);
         if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder) {
             modelStaticPreviewActive_ = true;
-            RevealToolbarForAdvancedPreview();
             ArmDeferredFolderScanCommitFallback();
             const bool directStartupModel = startupDirectModelEntryPending_ &&
                 !startupDirectModelPath_.empty() && SamePath(startupDirectModelPath_, path);
@@ -30284,8 +30361,7 @@ void RefreshUiFeedbackTicker() {
                 imageLoad_.SetForegroundActive(false);
                 loadStatusOverlayText_ = L"正在加载实时 3D…";
                 ArmDeferredFolderScanCommitFallback();
-                ActivateModelRealtimeFromInteraction();
-                RevealToolbarForAdvancedPreview();
+                ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false);
                 UpdateTitle();
                 UpdateToolbarState();
                 InvalidateImageViewport();
@@ -30311,7 +30387,6 @@ void RefreshUiFeedbackTicker() {
             // fast navigation. Once settled, EXR/HDR/PIC enter HDR 360 directly;
             // TGA/DDS remain passive 2D. HDR's in-session 2D/360 command owns
             // flat-vs-spherical viewing; Exit tears the realtime presentation down.
-            RevealToolbarForAdvancedPreview();
             loadStatusOverlayText_.clear();
             UpdateTitle();
             UpdateToolbarState();
@@ -30491,6 +30566,12 @@ void RefreshUiFeedbackTicker() {
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs);
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         CancelPendingFullUpgrade();
+        // RAW detail surfaces can be much larger than the normal browse proxy.
+        // Demote while the old source/index still owns the view so navigation
+        // never exposes stale high-detail blocks during the replacement frame.
+        if (IsRawExtension(files_[currentIndex_])) {
+            DemoteCurrentDetailToInteractiveProxyForGesture();
+        }
         const size_t previousIndex = currentIndex_;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         StartNavigationProcessFeedback(direction, previousIndex, target);
@@ -30558,6 +30639,10 @@ void RefreshUiFeedbackTicker() {
         navigationState_.fast = false;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         StartNavigationProcessFeedback(navigationDirection, previousIndex, index, 1);
+        CancelPendingFullUpgrade();
+        if (IsRawExtension(files_[currentIndex_])) {
+            DemoteCurrentDetailToInteractiveProxyForGesture();
+        }
         ResetEditSession();
         currentIndex_ = index;
         if (!IsSequenceWorkspace()) {
@@ -30565,7 +30650,6 @@ void RefreshUiFeedbackTicker() {
             RefreshSequenceAvailability();
         }
         if (IsSequenceWorkspace()) DetectSequenceForCurrent();
-        CancelPendingFullUpgrade();
         LoadCurrent();
     }
 
@@ -46852,10 +46936,7 @@ void StartCustomCompression() {
 
         const uint64_t totalPixels = static_cast<uint64_t>(outputDimensions.first) * outputDimensions.second;
         const bool isUltraLarge = totalPixels > kUltraLargeImagePixelsThreshold;
-        if (isUltraLarge) {
-            UpdateHighDetailButtonState();
-            return;
-        }
+        if (isUltraLarge) UpdateHighDetailButtonState();
 
         // Trigger before a proxy reaches visible 1:1 so detail normally arrives
         // before softness becomes obvious. 25% headroom prevents rebuilding for
@@ -48059,11 +48140,14 @@ private:
     std::int64_t zoomLastQpc_ = 0;
     size_t currentAnimationFrame_ = 0;
     bool windowMinimized_ = false;
+    bool toolbarHiddenBeforeMinimize_ = false;
+    bool toolbarRestoreActivationPending_ = false;
     bool windowMoveSizeActive_ = false;
     fasticc::AdvancedPreviewHost advancedPreviewHost_;
     bool advancedPreviewBrowsePending_ = false;
     bool advancedPreviewHdrAutoPending_ = false;
     bool advancedPreviewActivationPending_ = false;
+    bool advancedPreviewToolbarHeldHidden_ = false;
     qiewer::preview::AdvancedPreviewMode advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
     bool modelStaticPreviewActive_ = false;
     bool modelRealtimeActivationPending_ = false;
