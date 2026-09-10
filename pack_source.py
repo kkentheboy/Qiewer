@@ -1,238 +1,423 @@
+#!/usr/bin/env python3
 """
-Qiewer Source Packaging Tool
-Generates a clean, minimal source code archive for code sharing and review.
-Excludes build artifacts, test runtimes, intermediate objects, and dependency caches.
+Qiewer source packer.
+
+Default:
+    python pack_source.py
+
+Portable:
+    python pack_source.py --with-deps
+
+Set version explicitly:
+    python pack_source.py --set-version 4.5.170
+
+The packer:
+- uses the current source tree as Source Authority;
+- excludes build/dist/validation outputs;
+- preserves source bytes;
+- keeps active version mirrors synchronized from CMakeLists.txt;
+- creates a lightweight manifest/fingerprint;
+- only reopens the ZIP to confirm its entry set (no full extract/re-hash loop).
 """
 
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
 import os
+import re
+import subprocess
 import sys
 import time
 import zipfile
-import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
-# Directories to skip completely (pruned during traversal for maximum speed)
-DEFAULT_EXCLUDE_DIRS = {
-    "build",
-    "dist",
-    "tmp",
-    "temp",
-    "test_artifacts",
-    "test_runtime",
-    "test_results_3d",
-    "settings_persistence_store_test",
-    "_deps",
-    "_package_stage",
-    "_pr00_worktree",
-    "out",
-    ".git",
-    ".vs",
-    ".codex",
-    ".idea",
-    "__pycache__",
-    ".pytest_cache",
+CHUNK_SIZE = 1024 * 1024
+
+ROOT_EXCLUDE_DIRS = {
+    "build", "dist", "out", "tmp", "temp",
+    "test_artifacts", "test_runtime", "test_results_3d",
+    "settings_persistence_store_test", "_package_stage", "_pr00_worktree",
 }
 
-# File extensions to exclude
-DEFAULT_EXCLUDE_EXTENSIONS = {
-    ".zip",
-    ".7z",
-    ".tar",
-    ".gz",
-    ".rar",
-    ".log",
-    ".tmp",
-    ".pyc",
-    ".pyo",
-    ".obj",
-    ".pdb",
-    ".ilk",
-    ".exp",
-    ".lib",
-    ".dll",
-    ".exe",
-    ".user",
-    ".suo",
-    ".ncb",
-    ".sdf",
-    ".ipch",
+ANYWHERE_EXCLUDE_DIRS = {
+    ".git", ".vs", ".idea", ".codex",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
 }
 
-# Files to always exclude by exact filename (case-insensitive)
-DEFAULT_EXCLUDE_FILENAMES = {
-    ".ds_store",
-    "thumbs.db",
-    "validate_after_capture.log",
-    "inno-install.log",
+ROOT_GENERATED_DIR_PATTERNS = (
+    "Qiewer_*_ISOLATED_VALIDATION*",
+    "Qiewer_*_VALIDATION_PYTHON*",
+    "Qiewer_*_MERGE_NOW*",
+    "TASK_HANDOFF*",
+    "RETURN_TO_UPSTREAM*",
+    "LocalCandidateValidator*",
+)
+
+ROOT_GENERATED_FILE_PATTERNS = (
+    "Qiewer_Source_v*.zip",
+    "Qiewer_*_ISOLATED_VALIDATION*.zip",
+    "Qiewer_*_VALIDATION*.zip",
+    "Qiewer_*_MERGE_NOW*.zip",
+    "TASK_HANDOFF*.zip",
+    "RETURN_TO_UPSTREAM*.zip",
+    "LocalCandidateValidator*.zip",
+    "PROJECT_STRUCTURE*.md",
+    "SOURCE_MANIFEST.json",
+    "PACKAGE_INFO.txt",
+    "BASE_HEAD.txt",
+    "GIT_STATUS.txt",
+    "LOCAL_CHANGES.patch",
+    "source-base*.bundle",
+    "Qiewer_*SOURCE_BASE*.bundle",
+    "*.candidate.bundle",
+    "candidate.patch",
+    "*_candidate.patch",
+    "FINAL_REPORT.txt",
+    "RUN_STATE.json",
+)
+
+EXCLUDE_FILENAMES_ANYWHERE = {
+    ".ds_store", "thumbs.db", "validate_after_capture.log",
+    "inno-install.log", ".ninja_deps", ".ninja_log",
+}
+
+UNTRACKED_GENERATED_EXTENSIONS = {
+    ".log", ".tmp", ".pyc", ".pyo", ".obj", ".pdb", ".ilk", ".exp",
+    ".user", ".suo", ".ncb", ".sdf", ".ipch", ".tlog", ".lastbuildstate",
 }
 
 
-def read_version(root_path: Path) -> str:
-    version_file = root_path / "CMakeLists.txt"
-    if version_file.exists():
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(CHUNK_SIZE)
+            if not chunk:
+                return h.hexdigest()
+            h.update(chunk)
+
+
+def read_version(root: Path) -> str:
+    path = root / "CMakeLists.txt"
+    if not path.is_file():
+        raise RuntimeError("CMakeLists.txt not found.")
+    m = re.search(
+        rb'set\s*\(\s*QIEWER_VERSION\s+"(\d+\.\d+\.\d+)"',
+        path.read_bytes(),
+    )
+    if not m:
+        raise RuntimeError("QIEWER_VERSION not found in CMakeLists.txt.")
+    return m.group(1).decode("ascii")
+
+
+def replace_once(path: Path, pattern: bytes, repl) -> bool:
+    if not path.is_file():
+        raise RuntimeError(f"Required version file missing: {path}")
+    old = path.read_bytes()
+    new, count = re.subn(pattern, repl, old, count=1)
+    if count != 1:
+        raise RuntimeError(f"Version pattern not found exactly once: {path}")
+    if new == old:
+        return False
+    tmp = path.with_name(path.name + ".pack-version.tmp")
+    tmp.write_bytes(new)
+    os.replace(tmp, path)
+    return True
+
+
+def sync_versions(root: Path, set_version: str | None) -> tuple[str, list[str]]:
+    current = read_version(root)
+    version = set_version or current
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise RuntimeError(f"Invalid version {version!r}; expected X.Y.Z.")
+
+    changed: list[str] = []
+
+    if set_version and set_version != current:
+        if replace_once(
+            root / "CMakeLists.txt",
+            rb'(set\s*\(\s*QIEWER_VERSION\s+")[^"]+(\")',
+            lambda m: m.group(1) + version.encode("ascii") + m.group(2),
+        ):
+            changed.append("CMakeLists.txt")
+
+    v4 = f"{version}.0".encode("ascii")
+    if replace_once(
+        root / "resources" / "app.manifest",
+        rb'(<assemblyIdentity\s+version=")[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\")',
+        lambda m: m.group(1) + v4 + m.group(2),
+    ):
+        changed.append("resources/app.manifest")
+
+    rc = root / "resources" / "app.rc"
+    if not rc.is_file():
+        raise RuntimeError(f"Required version file missing: {rc}")
+    old = rc.read_bytes()
+    new = old
+    parts = version.split(".")
+    rc_num = f"{parts[0]},{parts[1]},{parts[2]},0".encode("ascii")
+    replacements = (
+        (rb'(?m)^(\s*FILEVERSION\s+)[0-9]+,[0-9]+,[0-9]+,[0-9]+(\s*)$',
+         lambda m: m.group(1) + rc_num + m.group(2)),
+        (rb'(?m)^(\s*PRODUCTVERSION\s+)[0-9]+,[0-9]+,[0-9]+,[0-9]+(\s*)$',
+         lambda m: m.group(1) + rc_num + m.group(2)),
+        (rb'(VALUE\s+"FileVersion",\s+")[0-9]+\.[0-9]+\.[0-9]+(\\0")',
+         lambda m: m.group(1) + version.encode("ascii") + m.group(2)),
+        (rb'(VALUE\s+"ProductVersion",\s+")[0-9]+\.[0-9]+\.[0-9]+(\\0")',
+         lambda m: m.group(1) + version.encode("ascii") + m.group(2)),
+    )
+    for pattern, repl in replacements:
+        new, count = re.subn(pattern, repl, new, count=1)
+        if count != 1:
+            raise RuntimeError(f"Version pattern missing in {rc}")
+    if new != old:
+        tmp = rc.with_name(rc.name + ".pack-version.tmp")
+        tmp.write_bytes(new)
+        os.replace(tmp, rc)
+        changed.append("resources/app.rc")
+
+    if replace_once(
+        root / "version.iss",
+        rb'(?m)^(#define\s+QiewerVersion\s+")[^"]+(\")',
+        lambda m: m.group(1) + version.encode("ascii") + m.group(2),
+    ):
+        changed.append("version.iss")
+
+    return version, changed
+
+
+def collect_git_info(root: Path) -> tuple[dict, set[str]]:
+    info = {"available": False, "head": None, "branch": None}
+    tracked: set[str] = set()
+    try:
+        check = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if check.returncode != 0 or check.stdout.strip() != b"true":
+            return info, tracked
+
+        info["available"] = True
+
+        p = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if p.returncode == 0:
+            info["head"] = p.stdout.decode("ascii", "replace").strip() or None
+
+        p = subprocess.run(
+            ["git", "branch", "--show-current"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if p.returncode == 0:
+            info["branch"] = p.stdout.decode("utf-8", "replace").strip() or None
+
+        p = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if p.returncode == 0:
+            for raw in p.stdout.split(b"\0"):
+                if raw:
+                    tracked.add(raw.decode("utf-8", "strict").replace("\\", "/").casefold())
+    except (OSError, UnicodeError):
+        pass
+    return info, tracked
+
+
+def matches(name: str, patterns) -> bool:
+    low = name.casefold()
+    return any(fnmatch.fnmatch(low, p.casefold()) for p in patterns)
+
+
+def collect_files(root: Path, output: Path, with_deps: bool, tracked: set[str]):
+    files = []
+    excluded = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        rel_dir = base.relative_to(root)
+        is_root = rel_dir == Path(".")
+
+        kept = []
+        for name in dirnames:
+            rel = Path(name) if is_root else rel_dir / name
+            reason = None
+            if name.casefold() in ANYWHERE_EXCLUDE_DIRS:
+                reason = "cache/vcs"
+            elif is_root and name.casefold() in ROOT_EXCLUDE_DIRS:
+                reason = "generated-root"
+            elif is_root and matches(name, ROOT_GENERATED_DIR_PATTERNS):
+                reason = "workflow-output"
+            elif name == "_deps" and not with_deps:
+                reason = "deps-disabled"
+            elif name.startswith(".bootstrap-"):
+                reason = "bootstrap-temp"
+
+            if reason:
+                excluded.append({"path": rel.as_posix() + "/", "reason": reason})
+            else:
+                kept.append(name)
+        dirnames[:] = kept
+
+        for name in filenames:
+            full = base / name
+            if not full.is_file():
+                continue
+            rel = full.relative_to(root)
+            rel_str = rel.as_posix()
+
+            try:
+                rel_str.encode("utf-8", "strict").decode("utf-8", "strict")
+            except UnicodeError as exc:
+                raise RuntimeError(
+                    f"Non-UTF8 path cannot be packaged losslessly: {rel!r}"
+                ) from exc
+
+            reason = None
+            if name.casefold() in EXCLUDE_FILENAMES_ANYWHERE:
+                reason = "transient-file"
+            elif is_root and matches(name, ROOT_GENERATED_FILE_PATTERNS):
+                reason = "workflow-output"
+            elif full.resolve() == output.resolve():
+                reason = "current-output"
+            elif (
+                rel_str.casefold() not in tracked
+                and full.suffix.casefold() in UNTRACKED_GENERATED_EXTENSIONS
+            ):
+                reason = "untracked-generated"
+
+            if reason:
+                excluded.append({"path": rel_str, "reason": reason})
+                continue
+
+            size = full.stat().st_size
+            digest = sha256_file(full)
+            files.append((full, rel, size, digest))
+
+    files.sort(key=lambda x: x[1].as_posix().casefold())
+    return files, excluded
+
+
+def source_fingerprint(files) -> str:
+    h = hashlib.sha256()
+    for _, rel, size, digest in files:
+        h.update(f"{rel.as_posix()}\0{size}\0{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def create_archive(
+    root: Path,
+    output: Path,
+    *,
+    with_deps: bool = False,
+    root_folder: str = "Qiewer",
+    set_version: str | None = None,
+) -> int:
+    start = time.perf_counter()
+    root = root.resolve()
+    output = output.resolve()
+
+    try:
+        version, version_changed = sync_versions(root, set_version)
+        git_info, tracked = collect_git_info(root)
+        files, excluded = collect_files(root, output, with_deps, tracked)
+        if not files:
+            raise RuntimeError("No source files found.")
+
+        fp = source_fingerprint(files)
+        manifest = {
+            "schema_version": 1,
+            "project": "Qiewer",
+            "version": version,
+            "mode": "PORTABLE" if with_deps else "SOURCE",
+            "created_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "file_count": len(files),
+            "total_size": sum(x[2] for x in files),
+            "source_fingerprint_sha256": fp,
+            "git": git_info,
+            "version_sync_changed_files": version_changed,
+            "files": [
+                {"path": rel.as_posix(), "size": size, "sha256": digest}
+                for _, rel, size, digest in files
+            ],
+            "excluded": excluded,
+        }
+
+        prefix = f"{root_folder.strip('/')}/" if root_folder.strip("/") else ""
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.unlink(missing_ok=True)
+
+        with zipfile.ZipFile(
+            output, "w", compression=zipfile.ZIP_DEFLATED,
+            compresslevel=6, allowZip64=True
+        ) as zf:
+            for full, rel, _, _ in files:
+                zf.write(full, prefix + rel.as_posix())
+            zf.writestr(
+                prefix + "_PACKAGE_METADATA/SOURCE_MANIFEST.json",
+                (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+            )
+
+        # Lightweight post-write check only.
+        expected = {prefix + rel.as_posix() for _, rel, _, _ in files}
+        expected.add(prefix + "_PACKAGE_METADATA/SOURCE_MANIFEST.json")
+        with zipfile.ZipFile(output, "r") as zf:
+            actual = {i.filename for i in zf.infolist() if not i.is_dir()}
+            if actual != expected:
+                raise RuntimeError("ZIP entry set mismatch after write.")
+
+    except Exception as exc:
         try:
-            content = version_file.read_text(encoding="utf-8", errors="ignore")
-            for line in content.splitlines():
-                if "set(QIEWER_VERSION" in line:
-                    parts = line.split('"')
-                    if len(parts) >= 2:
-                        return parts[1]
-        except Exception:
+            output.unlink(missing_ok=True)
+        except OSError:
             pass
-    return "clean"
-
-
-def collect_source_files(root_path: Path, include_deps: bool = False):
-    root_path = root_path.resolve()
-    exclude_dirs = set(DEFAULT_EXCLUDE_DIRS)
-    if include_deps:
-        exclude_dirs.remove("_deps")
-
-    collected = []
-    for dirpath, dirnames, filenames in os.walk(root_path):
-        # Prune excluded directories in-place so os.walk doesn't even traverse them
-        dirnames[:] = [
-            d for d in dirnames
-            if d.lower() not in exclude_dirs and not d.startswith(".bootstrap-")
-        ]
-
-        # Check if current directory path contains any forbidden segments
-        rel_dir = os.path.relpath(dirpath, root_path)
-        if rel_dir != ".":
-            parts = [p.lower() for p in Path(rel_dir).parts]
-            if any(p in exclude_dirs for p in parts):
-                continue
-            if "_package_stage" in parts:
-                continue
-
-        for f in filenames:
-            fname_lower = f.lower()
-            ext = os.path.splitext(fname_lower)[1]
-
-            if fname_lower in DEFAULT_EXCLUDE_FILENAMES:
-                continue
-            if ext in DEFAULT_EXCLUDE_EXTENSIONS:
-                continue
-
-            full_file = Path(dirpath) / f
-            rel_file = full_file.relative_to(root_path)
-
-            # A few inherited documentation filenames can be represented by the
-            # Linux filesystem only through surrogateescape bytes.  Python's ZIP
-            # format writer cannot encode those names as UTF-8, so skip them
-            # explicitly instead of aborting the entire clean-source package.
-            try:
-                str(rel_file).encode("utf-8")
-            except UnicodeEncodeError:
-                print(f"[WARN] Skipping non-UTF8 filename: {rel_file!r}")
-                continue
-
-            try:
-                size = full_file.stat().st_size
-                collected.append((full_file, rel_file, size))
-            except OSError:
-                continue
-
-    return collected
-
-
-def create_archive(root_path: Path, output_zip: Path, include_deps: bool = False, root_folder: str = "Qiewer"):
-    print("=" * 60)
-    print("  Qiewer Source Packaging Tool")
-    print("=" * 60)
-    start_time = time.time()
-
-    files = collect_source_files(root_path, include_deps=include_deps)
-    if not files:
-        print("[ERROR] No files found to package.")
+        print(f"[ERROR] {exc}")
         return 1
 
-    total_uncompressed = sum(size for _, _, size in files)
-    print(f"[INFO] Scanning complete: {len(files)} source files identified.")
-    print(f"[INFO] Total uncompressed size: {total_uncompressed / (1024 * 1024):.2f} MB")
-    print(f"[INFO] Creating archive: {output_zip.name}...")
-
-    # Ensure target directory exists
-    output_zip.parent.mkdir(parents=True, exist_ok=True)
-    if output_zip.exists():
-        try:
-            output_zip.unlink()
-        except OSError as e:
-            print(f"[WARN] Could not remove existing zip: {e}")
-
-    dir_stats = {}
-    prefix = f"{root_folder.strip('/')}/" if root_folder and root_folder.strip('/') else ""
-    with zipfile.ZipFile(output_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for full_path, rel_path, size in files:
-            rel_str = str(rel_path).replace("\\", "/")
-            arcname = f"{prefix}{rel_str}"
-            if full_path.suffix.lower() in {".bat", ".cmd"}:
-                # Windows cmd.exe batch parsing is CRLF-sensitive in some shell/launcher
-                # combinations. Normalize source packages even if an editor rewrote LF.
-                raw = full_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-                zf.writestr(arcname, raw.replace(b"\n", b"\r\n"))
-            else:
-                zf.write(full_path, arcname)
-            top_level = rel_path.parts[0] if len(rel_path.parts) > 1 else "(root)"
-            dir_stats[top_level] = dir_stats.get(top_level, 0) + size
-
-    elapsed = time.time() - start_time
-    zip_size = output_zip.stat().st_size
-
-    print("\n" + "=" * 60)
-    print(f"  Package Summary:")
-    print("=" * 60)
-    print(f"  - Target file       : {output_zip.resolve()}")
-    print(f"  - Root folder       : {root_folder if root_folder else '(none)'}")
-    print(f"  - Compressed size   : {zip_size / (1024 * 1024):.2f} MB ({zip_size:,} bytes)")
-    print(f"  - Uncompressed size : {total_uncompressed / (1024 * 1024):.2f} MB")
-    print(f"  - Compression ratio : {((1 - zip_size / total_uncompressed) * 100):.1f}% reduction")
-    print(f"  - Time elapsed      : {elapsed:.2f}s")
-    print("-" * 60)
-    print("  Directory Breakdown:")
-    for d, s in sorted(dir_stats.items(), key=lambda x: x[1], reverse=True):
-        print(f"    - {d:<25} : {s / (1024 * 1024):>6.2f} MB")
-    print("=" * 60)
-    print("[SUCCESS] Source package ready for distribution / code review!")
+    print(f"[PASS] {output}")
+    print(f"[PASS] version={version}")
+    print(f"[PASS] files={len(files)}")
+    print(f"[PASS] fingerprint={fp}")
+    if version_changed:
+        print("[INFO] version mirrors synchronized: " + ", ".join(version_changed))
+    print(f"[PASS] elapsed={time.perf_counter() - start:.2f}s")
     return 0
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Package clean Qiewer source code for code sharing.")
-    parser.add_argument(
-        "--output", "-o",
-        type=str,
-        default="",
-        help="Custom output zip filename or path"
-    )
-    parser.add_argument(
-        "--include-deps",
-        action="store_true",
-        help="Include vendored _deps archive (without build cache)"
-    )
-    parser.add_argument(
-        "--root-folder",
-        type=str,
-        default="Qiewer",
-        help="Root folder name inside archive (default: Qiewer, use '' for no root folder)"
-    )
-
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Package current Qiewer source.")
+    parser.add_argument("-o", "--output", default="", help="Output ZIP path.")
+    parser.add_argument("--with-deps", action="store_true", help="Include vendored _deps.")
+    parser.add_argument("--set-version", default=None, help="Set X.Y.Z before packaging.")
+    parser.add_argument("--root-folder", default="Qiewer", help="Root folder inside ZIP.")
     args = parser.parse_args()
+
     script_dir = Path(__file__).resolve().parent
-    root_dir = script_dir.parent if script_dir.name == "tools" else script_dir
+    root = script_dir.parent if script_dir.name.casefold() == "tools" else script_dir
 
+    version = args.set_version or read_version(root)
     if args.output:
-        out_path = Path(args.output)
-        if not out_path.is_absolute():
-            out_path = root_dir / out_path
+        output = Path(args.output)
+        if not output.is_absolute():
+            output = root / output
     else:
-        version = read_version(root_dir)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        zip_name = f"Qiewer_Source_v{version}_{timestamp}.zip"
-        out_path = root_dir / zip_name
+        suffix = "_PORTABLE" if args.with_deps else ""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output = root / f"Qiewer_Source_v{version}{suffix}_{stamp}.zip"
 
-    return create_archive(root_dir, out_path, include_deps=args.include_deps, root_folder=args.root_folder)
+    return create_archive(
+        root,
+        output,
+        with_deps=args.with_deps,
+        root_folder=args.root_folder,
+        set_version=args.set_version,
+    )
 
 
 if __name__ == "__main__":
