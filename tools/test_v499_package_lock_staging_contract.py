@@ -33,6 +33,7 @@ for source in (
     'Source: "{#PackageStageDir}\\QiewerCmykThumbnail.dll"',
     'Source: "{#PackageStageDir}\\QiewerAiPreviewHost.exe"',
     'Source: "{#PackageStageDir}\\QiewerModelPreviewHost.exe"',
+    'Source: "{#PackageStageDir}\\QiewerModelWorker.exe"',
 ):
     assert source in installer
 assert 'Source: "..\\dist\\{#MyAppExeName}"' not in installer
@@ -46,6 +47,7 @@ for line in (
     'copy /y "build\\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\\QiewerCmykThumbnail.dll"',
     'copy /y "build\\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\\QiewerAiPreviewHost.exe"',
     'copy /y "build\\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\\QiewerModelPreviewHost.exe"',
+    'copy /y "build\\QiewerModelWorker.exe" "%PACKAGE_STAGE%\\QiewerModelWorker.exe"',
 ):
     assert line in release
 

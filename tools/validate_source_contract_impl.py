@@ -410,6 +410,13 @@ def main() -> int:
         "QiewerModelPreviewHost",
         "QiewerModelPreviewHost.exe",
     ), failures)
+    require_tokens("3D realtime model worker packaging", cmake +
+                   (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8") +
+                   read_text_if_present(ROOT / "build_release_core.bat") +
+                   read_text_if_present(ROOT / "tools" / "vscode_build.bat"), (
+        "QiewerModelWorker",
+        "QiewerModelWorker.exe",
+    ), failures)
     installer = (ROOT / "installer" / "Qiewer.iss").read_text(encoding="utf-8")
     require_tokens("installer Explorer icon-handler wiring", installer, (
         '#define IconHandlerClsid "{9D35BC11-E109-43B2-A212-DBB33846FE16}"',

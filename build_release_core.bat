@@ -144,6 +144,8 @@ call :require_artifact "build\QiewerAiPreviewHost.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerModelPreviewHost.exe"
 if errorlevel 1 goto :failed
+call :require_artifact "build\QiewerModelWorker.exe"
+if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerThumbnailRegistrationProbe.exe"
 if errorlevel 1 goto :failed
 call :require_artifact "build\QiewerThumbnailProviderProbe.exe"
@@ -248,9 +250,14 @@ if not "%GUI_STRESS_ERROR%"=="0" goto :failed
 set "ZOOM_STRESS_ERROR=%ERRORLEVEL%"
 if not "%ZOOM_STRESS_ERROR%"=="0" goto :failed
 
-rem G5 long stability is scope-fingerprinted; unchanged 3D scope reuses prior PASS evidence.
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Soak -BuildDir build
-if errorlevel 1 goto :failed
+rem G5 long stability normally runs here. The isolated local-validation package may
+rem defer exactly this gate so it can run once, with -ForceSoak, after all manual gates.
+if /I "%QIEWER_DEFER_MODEL_3D_SOAK%"=="1" (
+  echo [INFO] G5 model 3D soak deferred by validation caller.
+) else (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Soak -BuildDir build
+  if errorlevel 1 goto :failed
+)
 
 mkdir dist 2>nul
 copy /y "%QIEWER_EXE%" "dist\Qiewer.exe" >nul
@@ -266,6 +273,7 @@ copy /y "build\QiewerThumbnail.dll" "dist\QiewerThumbnail.dll" >nul
 copy /y "build\QiewerCmykThumbnail.dll" "dist\QiewerCmykThumbnail.dll" >nul
 copy /y "build\QiewerAiPreviewHost.exe" "dist\QiewerAiPreviewHost.exe" >nul
 copy /y "build\QiewerModelPreviewHost.exe" "dist\QiewerModelPreviewHost.exe" >nul
+copy /y "build\QiewerModelWorker.exe" "dist\QiewerModelWorker.exe" >nul
 
 if not exist "dist\Qiewer.exe" goto :failed
 if not exist "dist\QiewerPdfWorker.exe" goto :failed
@@ -279,6 +287,7 @@ if not exist "dist\QiewerThumbnail.dll" goto :failed
 if not exist "dist\QiewerCmykThumbnail.dll" goto :failed
 if not exist "dist\QiewerAiPreviewHost.exe" goto :failed
 if not exist "dist\QiewerModelPreviewHost.exe" goto :failed
+if not exist "dist\QiewerModelWorker.exe" goto :failed
 
 rem Compile the installer from a private stage, not dist\. dist may contain a
 rem Qiewer.exe currently used for manual testing or DLLs temporarily held by
@@ -304,6 +313,7 @@ copy /y "build\QiewerThumbnail.dll" "%PACKAGE_STAGE%\QiewerThumbnail.dll" >nul |
 copy /y "build\QiewerCmykThumbnail.dll" "%PACKAGE_STAGE%\QiewerCmykThumbnail.dll" >nul || goto :failed
 copy /y "build\QiewerAiPreviewHost.exe" "%PACKAGE_STAGE%\QiewerAiPreviewHost.exe" >nul || goto :failed
 copy /y "build\QiewerModelPreviewHost.exe" "%PACKAGE_STAGE%\QiewerModelPreviewHost.exe" >nul || goto :failed
+copy /y "build\QiewerModelWorker.exe" "%PACKAGE_STAGE%\QiewerModelWorker.exe" >nul || goto :failed
 
 rem Compile the installer from the private release stage.
 "%ISCC_EXE%" /Q installer\Qiewer.iss

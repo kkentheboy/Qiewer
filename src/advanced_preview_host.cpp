@@ -483,14 +483,26 @@ void AdvancedPreviewHost::ApplyParentOverlayOcclusion() {
 
 void AdvancedPreviewHost::SetParentOverlayOcclusions(
     const std::vector<ParentOverlayOcclusion>& parentOverlays) {
-    parentOverlayRequested_.clear();
-    parentOverlayRequested_.reserve(parentOverlays.size());
+    std::vector<ParentOverlayOcclusion> requested;
+    requested.reserve(parentOverlays.size());
     for (const ParentOverlayOcclusion& overlay : parentOverlays) {
         if (overlay.rect.right <= overlay.rect.left || overlay.rect.bottom <= overlay.rect.top) continue;
-        parentOverlayRequested_.push_back(
-            ParentOverlayOcclusion{overlay.rect, std::max(0, overlay.cornerRadiusPx)});
+        requested.push_back(ParentOverlayOcclusion{overlay.rect, std::max(0, overlay.cornerRadiusPx)});
     }
+    bool changed = requested.size() != parentOverlayRequested_.size();
+    if (!changed) {
+        for (std::size_t i = 0; i < requested.size(); ++i) {
+            if (!EqualRect(&requested[i].rect, &parentOverlayRequested_[i].rect) ||
+                requested[i].cornerRadiusPx != parentOverlayRequested_[i].cornerRadiusPx) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if (!changed) return;
+    parentOverlayRequested_ = std::move(requested);
     ApplyParentOverlayOcclusion();
+    if (SurfaceVisible() && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
 }
 
 void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int cornerRadiusPx) {

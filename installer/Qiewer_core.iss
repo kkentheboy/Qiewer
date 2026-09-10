@@ -61,7 +61,7 @@ ChangesAssociations=yes
 ; Explorer may keep old shell-extension DLLs loaded. The installer uses a content-hashed
 ; side-by-side DLL name, so upgrades never overwrite a mapped Explorer module.
 CloseApplications=yes
-CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerModelPreviewHost.exe,QiewerPdfWorker.exe
+CloseApplicationsFilter=Qiewer.exe,QiewerAiPreviewHost.exe,QiewerModelPreviewHost.exe,QiewerModelWorker.exe,QiewerPdfWorker.exe
 RestartApplications=no
 RestartIfNeededByRun=no
 DisableFinishedPage=yes
@@ -94,6 +94,7 @@ Source: "{#PackageStageDir}\QiewerThumbnail.dll"; DestDir: "{app}"; DestName: "{
 Source: "{#PackageStageDir}\QiewerCmykThumbnail.dll"; DestDir: "{app}"; DestName: "{#CmykThumbnailFileName}"; Flags: onlyifdoesntexist uninsrestartdelete
 Source: "{#PackageStageDir}\QiewerAiPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerModelPreviewHost.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PackageStageDir}\QiewerModelWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageStageDir}\QiewerPdfWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qiewer-shell-user-cleanup.ps1"; DestDir: "{app}\association"; Flags: ignoreversion
 Source: "qiewer-cmyk-thumbnail.ps1"; DestDir: "{app}\association"; Flags: ignoreversion

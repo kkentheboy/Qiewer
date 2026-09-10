@@ -244,6 +244,25 @@ function Save-ReconcileFastPathState([hashtable]$Desired) {
   Set-ItemProperty -LiteralPath $backupRoot -Name $reconcileStateValue -Value (Convert-DesiredChoiceMapToState $Desired) -Type String
 }
 
+function Test-ReconcileStateMarkerPresent {
+  if (-not (Test-Path -LiteralPath $backupRoot)) { return $false }
+  $state = Get-ItemProperty -LiteralPath $backupRoot -ErrorAction SilentlyContinue
+  if ($null -eq $state) { return $false }
+  $property = $state.PSObject.Properties[$reconcileStateValue]
+  if ($null -eq $property) { return $false }
+  $value = [string]$property.Value
+  if ([string]::IsNullOrWhiteSpace($value)) { return $false }
+  if ($value -eq '(none)') { return $true }
+  foreach ($entry in @($value -split ';')) {
+    $separator = $entry.IndexOf('=')
+    if ($separator -le 1 -or $separator -ge $entry.Length - 1) { return $false }
+    $extension = $entry.Substring(0, $separator)
+    $progId = $entry.Substring($separator + 1)
+    if (-not $extension.StartsWith('.') -or -not (Test-QiewerProgId $progId)) { return $false }
+  }
+  return $true
+}
+
 function Get-ReconcileExtensionSet([hashtable]$Desired) {
   $extensions = @{}
   foreach ($extension in $Desired.Keys) { $extensions[[string]$extension] = $true }
@@ -252,6 +271,14 @@ function Get-ReconcileExtensionSet([hashtable]$Desired) {
     foreach ($backupKey in @(Get-ChildItem -LiteralPath $backupRoot -ErrorAction SilentlyContinue)) {
       $extensions['.' + $backupKey.PSChildName.ToLowerInvariant()] = $true
     }
+  }
+
+  # Once a successful reconciliation marker exists, desired + backup keys are
+  # the complete Qiewer-managed set. Avoid walking Explorer\FileExts and the
+  # whole HKCU\Software\Classes hive on every later upgrade. Missing marker
+  # means legacy migration, which deliberately keeps the broad discovery below.
+  if (Test-ReconcileStateMarkerPresent) {
+    return @($extensions.Keys)
   }
 
   if (Test-Path -LiteralPath $userChoiceRoot) {

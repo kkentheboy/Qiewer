@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.169")
+set(QIEWER_VERSION "4.5.170")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -1488,6 +1488,7 @@ set(QIEWER_RELEASE_VALIDATION_TARGET_CANDIDATES
     QiewerCmykThumbnail
     QiewerAiPreviewHost
     QiewerModelPreviewHost
+    QiewerModelWorker
     QiewerThumbnailRegistrationProbe
     QiewerThumbnailProviderProbe
     QiewerPdfWorker
