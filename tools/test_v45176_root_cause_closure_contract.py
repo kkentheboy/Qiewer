@@ -60,7 +60,7 @@ def function_body(source: str, signature: str) -> str:
 match = re.search(r'#define\s+QiewerVersion\s+"([0-9]+\.[0-9]+\.[0-9]+)"', version_iss)
 assert match, "version.iss product version missing"
 version = match.group(1)
-assert version == "4.5.176", f"unexpected rectification version {version}"
+assert tuple(map(int, version.split("."))) >= (4, 5, 176), f"unexpected rectification version {version}"
 assert f"current source version is **{version}**" in readme
 assert f"Qiewer {version}" in windows_acceptance and f"{version} Candidate" in windows_acceptance
 assert f'set(QIEWER_VERSION "{version}")' in cmake
@@ -106,25 +106,23 @@ for token in (
 assert "SetToolbarAutoHideTarget(false" not in activate, "WM_ACTIVATE must not create reveal animation"
 assert "Activation/restore/shell foregrounding are lifecycle events" in activate
 
-# >50 MP manual native-detail affordance is reachable, on-screen and retryable.
+# 4.5.177 retires the >50 MP manual gate: settled large rasters go straight
+# from a first-paint proxy to native/source pixels on the upgrade worker.
 high_state = function_body(main, "void UpdateHighDetailButtonState()")
-assert "kUltraLargeImagePixelsThreshold" in high_state
-assert "HighDetailButtonState::Visible" in high_state
-assert "fitMode_" not in high_state, "Fit must not hide the >50 MP manual affordance"
-high_draw = function_body(main, "void DrawHighDetailPromoteCapsule()")
-for token in ("ToolbarPanelBaseRect()", "GetClientRect", "std::clamp", "clientBottom - UiF(12.0f)", "bottom - height"):
-    assert token in high_draw
-assert "toolbar.bottom +" not in high_draw
+assert "HighDetailButtonState::Hidden" in high_state
+assert "HighDetailButtonState::Visible" not in high_state
+promote_policy = function_body(main, "bool CurrentProxyNeedsAutomaticNativeUpgrade() const")
+assert "kUltraLargeImagePixelsThreshold" in promote_policy
+assert "IsRawExtension(path)" in promote_policy and "IsPsdExtension(path)" in promote_policy
+settled = function_body(main, "void PromoteSettledBrowsePreviewIfNeeded()")
+assert "CurrentProxyNeedsAutomaticNativeUpgrade()" in settled
+assert "ArmCurrentFullUpgrade(250u, 0u);" in settled
 zoom = function_body(main, "void RequestZoomDetailForTarget(float targetZoom)")
-assert "if (isUltraLarge) UpdateHighDetailButtonState();" in zoom
-assert "QueueFullUpgrade" in zoom
-assert not re.search(r"if\s*\(isUltraLarge\)\s*\{[^}]*return;", zoom, re.S)
-promote = function_body(main, "void TriggerHighDetailPromotion()")
-assert promote.index("EnsureUpgradeWorkerStarted()") < promote.index("HighDetailButtonState::Loading")
-assert "promotion remains retryable" in promote
-async_ready = function_body(main, "void HandleAsyncImageReady(")
-assert "if (highDetailPromoteInFlight_)" in async_ready
-assert "highDetailButtonState_ = HighDetailButtonState::Visible;" in async_ready
+assert "QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);" in zoom
+assert "requestFull ? 0u : requestedEdge" not in zoom
+prefetch = function_body(main, "void BlockSpeculativePrefetchForDetailUpgrade()")
+assert "CancelSpeculativePrefetch();" in prefetch
+assert "detailUpgradeBlocksPrefetch_" in main
 
 # RAW/DNG uses one WB normalization, explicit invalid-output fallback and one orientation contract.
 for token in ("InvalidOutput", "ValidateRawCoreResult"):
@@ -149,10 +147,12 @@ assert "DecodeEmbeddedPreview(" in psd
 assert "(y & 31u)" not in function_body(main, "HRESULT DecodePsdComposite(")
 assert "if (shouldCancel && shouldCancel())" in function_body(main, "HRESULT DecodePsdComposite(")
 psd_decode = function_body(main, "HRESULT DecodePsdComposite(")
+async_ready = function_body(main, "void HandleAsyncImageReady(")
 profile_at = psd_decode.index("SafeDefaultCmykProfile")
 arithmetic_at = psd_decode.index("255u - std::min<UINT>(255u, c + k)")
 assert profile_at < arithmetic_at
-assert "ArmCurrentFullUpgrade(250u, 0u);" in async_ready
+assert "merely landing on a PSD must never launch a hidden heavyweight job" in async_ready
+assert "ArmCurrentFullUpgrade(250u, 0u);" not in async_ready
 assert "fromRawPreview = !psd && IsRawExtension(path);" in main
 
 # Confirmed migrated tombstones/dead state stay removed from the product owner.
@@ -218,4 +218,4 @@ assert "tools\\bootstrap_deps.ps1 -Offline" in release_bat
 assert "[switch]$Offline" in pdfium_setup and "missing in offline mode" in pdfium_setup
 assert "param([switch]$Offline)" in preview_prepare and "missing in offline mode" in preview_prepare
 
-print("PASS: Qiewer 4.5.176 root-cause closure contract")
+print(f"PASS: Qiewer {version} root-cause closure contract")

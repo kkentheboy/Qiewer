@@ -26,7 +26,7 @@ required = {
     "new core source compiled": "src/raw_core/raw_core.cpp" in cmake,
     "adapter source compiled": "src/raw_core/raw_core_libraw_adapter.cpp" in cmake,
     "unit test registered": "QiewerRawCoreTests" in cmake,
-    "RAW preview cache revision": "constexpr std::uint32_t kCacheVersion = 7;" in worker,
+    "RAW preview cache revision": "constexpr std::uint32_t kCacheVersion = 8;" in worker,
     "shared RAW WB normalization": "ResolveRawWhiteBalance" in adapter and "NormalizeCameraWhiteBalance" in worker and "multipliers[3] = multipliers[1]" in wb_header,
     "RawCore invalid output status": "InvalidOutput" in core_header and "ValidateRawCoreResult" in core_header,
     "RAW orientation normalization": "OrientedRawDimensions" in orientation_header and "MapOrientedRawPixelToSource" in orientation_header,
@@ -60,16 +60,18 @@ if not (production_write < production_success < legacy_process):
 if "DecodeWicRawFullToFile(source, output)" not in worker:
     raise SystemExit("FAIL WIC fallback was removed")
 
-orf_fallback = worker[worker.index("const bool orfSource"):worker.index("if (SUCCEEDED(com))", worker.index("const bool orfSource"))]
-if not ("if (!ok && orfSource)" in orf_fallback and
-        "DecodeLibRawFullToFile(source, output)" in orf_fallback and
-        "DecodeWicRawFullToFile(source, output)" in orf_fallback and
-        "if (!ok && allowShell && !orfSource)" in orf_fallback):
-    raise SystemExit("FAIL ORF preview path must use LibRaw then WIC without Shell fallback")
+preview_block_start = worker.index("} else {\n        std::vector<BYTE> embeddedPreview;")
+preview_block_end = worker.index("        (void)allowShell;", preview_block_start)
+preview_fallback = worker[preview_block_start:preview_block_end]
+if not ("ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embeddedPreviewEdge)" in preview_fallback and
+        "DecodeLibRawFullToFile(source, output)" in preview_fallback and
+        "DecodeWicRawFullToFile(source, output)" in preview_fallback and
+        "ExtractShellThumbnailToBytes" not in preview_fallback):
+    raise SystemExit("FAIL RAW preview worker must use embedded JPEG then clean LibRaw/WIC without Shell fallback")
 
 for snippet, label in (
-    ("if (ReadJpegDimensions(bytes, length, absolute, candidateLength,\n                    candidate.width, candidate.height))", "structured IFD JPEG candidate validation"),
-    ("if (ReadJpegDimensions(bytes, length, start, candidateLength,\n                        candidate.width, candidate.height) &&", "scanned JPEG candidate validation"),
+    ("ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate)", "structured IFD JPEG candidate validation"),
+    ("ParseJpegCandidate(bytes, length, position, available, candidate)", "scanned JPEG candidate validation"),
 ):
     if snippet not in worker:
         raise SystemExit(f"FAIL missing {label}")

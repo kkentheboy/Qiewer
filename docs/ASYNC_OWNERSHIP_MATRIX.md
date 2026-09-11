@@ -5,6 +5,7 @@ Status: **Current specialist detail**. The global writable-authority table is `Q
 | Async area | Begin / request owner | Cancel / supersede owner | Currentness / commit authority | Worker/executor | Shutdown owner |
 | --- | --- | --- | --- | --- | --- |
 | ordinary foreground/upgrade/prefetch | `ImageLoadRuntime` + `ViewerPipelineRuntime` | load/pipeline runtime | `ViewerPipelineRuntime`/current load generation | existing decode lanes | ViewerApp/runtime lifecycle |
+| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated below-normal feedback worker; shared-pool work at `Normal` | `ViewerApp` |
 | Compare pane loads | `CompareSessionRuntime` / Compare async runtime | Compare runtime | Compare generation/ticket + pane identity | shared decode infrastructure | Compare runtime/ViewerApp |
 | Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
 | PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |

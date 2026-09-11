@@ -732,6 +732,15 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     return current;
 }
 
+std::shared_ptr<DecodedImage> RenderCropTransformPreview(
+    const DecodedImage& source,
+    const CropTransformState& crop,
+    const std::function<bool()>& shouldCancel,
+    std::wstring* errorMessage) {
+    if (errorMessage) errorMessage->clear();
+    return ApplyCropTransform(source, crop, shouldCancel, errorMessage);
+}
+
 RedactPoint MapRenderedPointToOriginal(float renderedU, float renderedV, const CropTransformState& crop) noexcept {
     renderedU = Clamp01(renderedU);
     renderedV = Clamp01(renderedV);

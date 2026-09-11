@@ -1,10 +1,10 @@
-# Qiewer 4.5.176 - Final Windows Real-Machine Acceptance
+# Qiewer 4.5.180 - Final Windows Real-Machine Acceptance
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
 Status: **PENDING REAL-MACHINE EXECUTION**
 
-Automated baseline: **4.5.176 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
+Automated baseline: **4.5.180 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
 
 ## Safety boundary
 
@@ -22,6 +22,8 @@ Automated baseline: **4.5.176 Candidate pending local Windows validation**. This
 - Fit, 100%, wheel zoom, pan, rotate/flip and save paths.
 - Verify no old image flashes over a newer navigation result.
 - Verify no stuck loading/busy state after rapid switching.
+- Hold Left/Right continuously: the last complete frame must remain until a replacement is ready; no temporary shrink/black field is allowed.
+- During the held-key burst, visible image/thumbnail frames must continue changing; releasing the key must promote the final target to its normal settled quality.
 
 ## B. RAW / HDR / EXR
 
@@ -61,6 +63,9 @@ Automated baseline: **4.5.176 Candidate pending local Windows validation**. This
 - Save, save copy and exit-after-save behavior.
 - Trigger a new recipe preview before a previous preview completes; verify only the current result commits.
 - Close the app during preview/save and verify worker cleanup.
+- Enter Edit repeatedly with UI animations enabled: the left rail background and its five buttons must move as one visual; button text/icons must never precede the panel or pop in late.
+- Hold `H` in Edit: show the black-to-red difference heatmap and restore the rendered edit on key-up.
+- Press `Ctrl+H`: toggle all edit effects off for original inspection; press again to restore the exact edited preview without changing history/dirty state.
 
 ## G. PSD Quick Edit / AI Element Edit
 

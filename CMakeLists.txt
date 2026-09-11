@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.176")
+set(QIEWER_VERSION "4.5.180")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -767,6 +767,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_core_shadow_contract.py")
     add_test(NAME QiewerV45176RootCauseClosureContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45176_root_cause_closure_contract.py")
+    add_test(NAME QiewerV45177BrowseDecodePipelineContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45177_browse_decode_pipeline_contract.py")
+    add_test(NAME QiewerV45178EditorNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45178_editor_navigation_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests
