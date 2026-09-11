@@ -8,7 +8,7 @@ restore_alpha_v1_perf_final_v13.py sha256=213d821f93c5669effaf0e51a03a68645b30b3
 
 Integration rule:
 - src(10) C++ remains the Restore trunk for tone/base colour/density/WB/gamut/chroma contracts.
-- Python V13 current post-WB Skin v4/v5 final colour owner is ported in restore_skin_v13.cpp: proxy face/eye evidence is scalar only; full-resolution tile ownership, strong-coloured-light 0.72 context compensation, normalized-convolution correction fields, material re-ownership, accepted-neighbour edge fade and transactional gamut validation are retained.
+- Historical V13 skin/color behavior is provenance only. Production Auto Optimize pixels are owned exclusively by the staged official restore_sdk.dll ABI 1.1 runtime; the retired restore_skin_v13.cpp shim has been removed from the product target.
 - V93 residual code is retained but is strictly gated by ColorAnalysis::quality10_exact_skin_fallback. Qiewer does not manufacture that state from a severe warm cast. The retired legacy exactSkin/Safe-V6 product route is intentionally not reintroduced.
 - Safe-V6 and warm-blotch product paths are retired by user requirement and by the supplied V13 current-owner architecture; they are not enabled by image size, GPU state or fallback.
 - Scene routing is rebuilt from the Python V13 source-image contract: top colour-family Hue histogram, continuous Lab Color Range, largest-area/global-family/texture guards, Night/Blue-hour route thresholds, full-resolution guided a/b x luminance masks, full-resolution skin/bottom-low-saturation protection, and top-connected Night ROI. No proxy spatial mask is resized into final output.

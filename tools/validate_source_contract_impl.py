@@ -618,7 +618,7 @@ def main() -> int:
         "DecodeRawPreviewIsolated", "BuildAnimationTimeline",
         "DecodeAnimatedGifWithWic", "DecodeGenericAnimatedFramesWithWic",
         # Phase 4: editing/auto optimize/save.
-        "ToggleAutoOptimize", "ConfirmCrop",
+        "EnterEditWorkspace", "ConfirmCrop",
         "RotateJpegLosslessly", "SaveCurrentEdits", "UndoLastEdit", "RedoLastEdit",
         # Phase 5: comparison/editor/settings integration.
         "ToggleCompareMode", "ShowImageContextMenu", "EditCurrentImage", "LaunchEditor",
@@ -1091,8 +1091,9 @@ def main() -> int:
     psd_pos = decode_image_4511.find("if (IsPsdExtension(path))")
     composite_pos = decode_image_4511.find("DecodePsdComposite", psd_pos)
     embedded_pos = decode_image_4511.find("DecodeEmbeddedPreview", psd_pos)
-    if psd_pos < 0 or composite_pos < 0 or embedded_pos < 0 or composite_pos > embedded_pos:
-        failures.append("PSD main preview still prefers the low-resolution embedded thumbnail over the real composite")
+    preview_guard_pos = decode_image_4511.find("if (preferEmbeddedPsdPreview)", psd_pos)
+    if psd_pos < 0 or composite_pos < 0 or embedded_pos < 0 or preview_guard_pos < 0 or embedded_pos > composite_pos:
+        failures.append("PSD foreground first-paint does not prefer the embedded preview before full composite")
     if "4096u" not in decode_image_4511 or "displayProxy = true" not in decode_image_4511:
         failures.append("PSD high-quality fallback/proxy classification is incomplete")
 
@@ -1607,17 +1608,13 @@ def main() -> int:
         failures.append("retired fixed-2x image_upscale module still exists")
 
     # 4.5.19 audited interaction/performance fixes.
-    toggle_auto_4519 = extract_function(main_cpp, "void ToggleAutoOptimize()")
     strength_setter_4519 = extract_function(main_cpp, "void SetAutoOptimizeStrengthValue(")
     sequence_state_4519 = extract_function(main_cpp, "void UpdateToolbarState()")
     compression_4519 = extract_function(main_cpp, "void StartCompression()")
-    for token in (
-            "AutoOptimizeCacheEntry", "SameFileIdentity", "editWorkspaceRuntime_.Recipe().revision",
-            "RestoreAutoOptimizeFromCache", "StoreAutoOptimizeCacheEntry", "autoOptimizeCache_"):
-        if token not in main_cpp:
-            failures.append(f"4.5.19 real auto-optimize cache missing: {token}")
-    if "RestoreAutoOptimizeFromCache()" not in toggle_auto_4519:
-        failures.append("4.5.19 toggle does not restore auto-optimize result from cache")
+    if any(token in main_cpp for token in (
+            "AutoOptimizeCacheEntry", "RestoreAutoOptimizeFromCache",
+            "StoreAutoOptimizeCacheEntry", "autoOptimizeCache_")):
+        failures.append("retired write-only auto-optimize cache remains in product source")
     if ("if (optimizeStrengthDragActive_)" not in strength_setter_4519 or
             "autoOptimizeCompositePending_ = true" not in strength_setter_4519):
         failures.append("4.5.19 strength drag still recomputes during mouse movement")
@@ -2437,9 +2434,9 @@ def main() -> int:
     disk_baseline_4536 = extract_function(main_cpp, "std::shared_ptr<DecodedImage> CurrentDiskBaselineImage() const")
     if "return diskBaselineImage_ ? diskBaselineImage_ : currentImage_;" not in disk_baseline_4536:
         failures.append("4.5.36 disk baseline is still inferred from Undo/Redo history instead of tracked explicitly")
-    display_loaded_4536 = extract_function(main_cpp, "void DisplayLoadedImage(")
-    if "diskBaselineImage_ = currentImage_;" not in display_loaded_4536:
-        failures.append("4.5.36 successful source loads do not refresh the explicit disk baseline")
+    commit_loaded_4536 = extract_function(main_cpp, "void CommitNormalForegroundImage(")
+    if "diskBaselineImage_ = baselineOverride ? baselineOverride : currentImage_;" not in commit_loaded_4536:
+        failures.append("successful source presentation commits do not refresh the explicit disk baseline")
     undo_last_4536 = extract_function(main_cpp, "void UndoLastEdit()")
     if "diskBaselineImage_ = snapshot.image;" not in undo_last_4536:
         failures.append("4.5.36 disk Undo restores the file but leaves the tracked disk baseline stale")

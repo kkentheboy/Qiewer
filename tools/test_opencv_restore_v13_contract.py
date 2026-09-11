@@ -9,8 +9,6 @@ version_iss = read("version.iss")
 adapter = read("src/auto_optimize_restore_adapter.cpp")
 runtime = read("src/restore_engine.cpp")
 runtime_h = read("src/restore_engine.h")
-skin = read("src/restore_skin_v13.cpp")
-skin_h = read("src/restore_skin_v13.h")
 sdk = read("third_party/restore_sdk/restore_sdk.h")
 stage = read("tools/stage_restore_sdk_runtime.ps1")
 settings = read("src/settings_persistence.cpp")
@@ -39,7 +37,6 @@ for forbidden in [
 ]:
     assert forbidden not in runtime, forbidden
     assert forbidden not in adapter, forbidden
-    assert forbidden not in skin, forbidden
 
 for required in [
     "LoadLibraryW",
@@ -54,8 +51,9 @@ for required in [
 ]:
     assert required in runtime, required
 
-assert "retired: official restore_sdk.dll ABI 1.1 owns Auto Optimize pixels" in skin
-assert "applySkinV13" not in skin_h
+assert "restore_skin_v13.cpp" not in cmake
+assert not (ROOT / "src/restore_skin_v13.cpp").exists()
+assert not (ROOT / "src/restore_skin_v13.h").exists()
 
 for required in [
     "BuildLegacyAutoOptimizePlan(source, plan, shouldCancel)",
@@ -79,6 +77,11 @@ assert "f890af16dae6cee008c23e730e57a4d709ec0b2b" in stage
 assert "restore_sdk_shared" in stage
 assert "restore_runtime_manifest.txt" in stage
 assert "restore_sdk_abi=1.1" in stage
+# Exact-authority staging must not depend on `git clone`/Git-for-Windows sh.exe.
+assert "& git clone" not in stage
+assert "git -C $sourceRepo archive --format=zip" in stage
+assert "Expand-Archive -LiteralPath $authorityArchive" in stage
+assert 'rev-parse "$AuthoritySha^{commit}"' in stage
 assert 'QIEWER_OPENCV_VERSION "4.13.0"' in cmake
 
 # Formal shipping is mandatory: release and installer must fail closed if the

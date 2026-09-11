@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.170")
+set(QIEWER_VERSION "4.5.176")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -95,7 +95,7 @@ endif()
 
 if(QIEWER_OPENCV_ENABLED)
     set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp src/auto_optimize_restore_adapter.cpp)
-    set(QIEWER_RESTORE_ENGINE_SOURCE src/restore_engine.cpp src/restore_skin_v13.cpp)
+    set(QIEWER_RESTORE_ENGINE_SOURCE src/restore_engine.cpp)
 else()
     set(QIEWER_AUTO_OPTIMIZE_SOURCE src/auto_optimize.cpp)
     set(QIEWER_RESTORE_ENGINE_SOURCE)
@@ -765,6 +765,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_opencv_restore_v13_contract.py")
     add_test(NAME QiewerRawCoreShadowContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_core_shadow_contract.py")
+    add_test(NAME QiewerV45176RootCauseClosureContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45176_root_cause_closure_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests

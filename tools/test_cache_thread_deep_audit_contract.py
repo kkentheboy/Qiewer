@@ -18,7 +18,6 @@ assert MAIN.index('using fasticc::FileIdentityRecord;') < MAIN.index('struct Asy
 
 # Cache budget / cleanup invariants.
 assert 'totalBudget / 25u' in MAIN
-assert 'MaximumCacheBytes() / 16u' in MAIN
 assert 'MaximumGpuCacheBytes()' in MAIN
 assert 'constexpr std::size_t kMaximumTemporaryGroupThumbnailWriters = 2u;' in TEMP_RUNTIME
 assert 'void ClearFallbackImages() { fallbackImages_.clear(); }' in TEMP_RUNTIME
@@ -29,11 +28,9 @@ for token in ['animationDisplayFrameCache_.clear()', 'blackWhiteFrameScratch_.cl
 get_cache = MAIN[MAIN.index('std::shared_ptr<DecodedImage> GetCachedImage('):MAIN.index('FileIdentityRecord StoreCachedImage(', MAIN.index('std::shared_ptr<DecodedImage> GetCachedImage('))]
 assert 'QueryFileIdentity' not in get_cache
 assert 'CachedFolderIdentity(path)' in get_cache
-for name in ['void StoreAutoOptimizeCacheEntry()', 'bool RestoreAutoOptimizeFromCache()']:
-    start = MAIN.index(name)
-    end = MAIN.find('\n    }', start) + 6
-    body = MAIN[start:end]
-    assert 'QueryFileIdentity' not in body, name
+for dead_cache in ['AutoOptimizeCacheEntry', 'StoreAutoOptimizeCacheEntry',
+                   'RestoreAutoOptimizeFromCache', 'TrimAutoOptimizeCache', 'autoOptimizeCache_']:
+    assert dead_cache not in MAIN, dead_cache
 
 # Latest-only / cancellable lanes for repeated operations.
 for token in ['StartTemporaryGroupAvailabilityWorker', 'StartInitialPathResolveWorker',

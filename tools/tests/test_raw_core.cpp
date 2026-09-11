@@ -1,5 +1,7 @@
 #include "raw_core/raw_core.h"
 #include "raw_core/raw_core_surface.h"
+#include "raw_orientation.h"
+#include "raw_white_balance.h"
 
 #include <cstdint>
 #include <iostream>
@@ -133,6 +135,33 @@ int main() {
         return Fail("malformed frame was not rejected");
     }
 
-    std::cout << "PASS raw_core frozen-cpu/prepared/surface/highlight/fallback\n";
+    RawFrame invalidLevels = MakeRggb(8, 8, 512);
+    invalidLevels.metadata.whiteLevel = 64.0f;
+    if (ProcessReference(invalidLevels, &unsupported, &error) != RawCoreStatus::InvalidInput) {
+        return Fail("invalid RAW white/black levels were accepted");
+    }
+
+    RawCoreResult blackResult;
+    blackResult.width = 8u;
+    blackResult.height = 8u;
+    blackResult.linearWorkingRgb.assign(8u * 8u * 3u, 0.0f);
+    if (ValidateRawCoreResult(blackResult, &error) != RawCoreStatus::InvalidOutput) {
+        return Fail("structurally black RawCore result was accepted");
+    }
+
+    std::array<float, 4> cameraWb{{2.0f, 1.0f, 1.5f, 0.0f}};
+    if (!NormalizeCameraWhiteBalance(cameraWb) || cameraWb[3] != cameraWb[1]) {
+        return Fail("three-channel RAW G2 normalization failed");
+    }
+
+    const auto rotated = OrientedRawDimensions(3u, 2u, 6u);
+    const auto topLeft = MapOrientedRawPixelToSource(0u, 0u, 3u, 2u, 6u);
+    const auto bottomRight = MapOrientedRawPixelToSource(1u, 2u, 3u, 2u, 6u);
+    if (rotated.width != 2u || rotated.height != 3u ||
+        topLeft.x != 0u || topLeft.y != 1u || bottomRight.x != 2u || bottomRight.y != 0u) {
+        return Fail("RAW orientation 6 mapping mismatch");
+    }
+
+    std::cout << "PASS raw_core frozen-cpu/prepared/surface/highlight/fallback/validity/wb/orientation\n";
     return 0;
 }

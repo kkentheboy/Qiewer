@@ -185,8 +185,18 @@ RawCoreStatus PrepareReference(const RawFrame& frame, RawPreparedFrame* prepared
     }
     *prepared = {};
     const auto& meta = frame.metadata;
-    if (meta.width < 2 || meta.height < 2 || meta.whiteLevel <= 0.0f) {
-        if (error) *error = "invalid dimensions or white level";
+    float maximumBlack = 0.0f;
+    bool blackLevelsValid = true;
+    for (float black : meta.blackLevel) {
+        if (!std::isfinite(black) || black < 0.0f) {
+            blackLevelsValid = false;
+            break;
+        }
+        maximumBlack = std::max(maximumBlack, black);
+    }
+    if (meta.width < 2 || meta.height < 2 || !std::isfinite(meta.whiteLevel) ||
+        !blackLevelsValid || meta.whiteLevel <= maximumBlack + 1.0f) {
+        if (error) *error = "invalid dimensions or RAW black/white levels";
         return RawCoreStatus::InvalidInput;
     }
     const std::size_t pixelCount = static_cast<std::size_t>(meta.width) * meta.height;
@@ -290,6 +300,38 @@ RawCoreStatus ProcessPreparedReference(
     result->metrics.workingBytes = prepared.sourceSampleBytes
         + prepared.normalizedMosaic.size() * sizeof(float)
         + result->linearWorkingRgb.size() * sizeof(float);
+    return ValidateRawCoreResult(*result, error);
+}
+
+RawCoreStatus ValidateRawCoreResult(const RawCoreResult& result, std::string* error) {
+    const std::size_t pixelCount = static_cast<std::size_t>(result.width) * result.height;
+    if (result.width < 2u || result.height < 2u ||
+        result.linearWorkingRgb.size() != pixelCount * 3u) {
+        if (error) *error = "invalid RawCore output dimensions";
+        return RawCoreStatus::InvalidOutput;
+    }
+    std::size_t nonZeroPixels = 0u;
+    float maximumValue = 0.0f;
+    for (std::size_t pixel = 0u; pixel < pixelCount; ++pixel) {
+        float peak = 0.0f;
+        for (std::size_t channel = 0u; channel < 3u; ++channel) {
+            const float value = result.linearWorkingRgb[pixel * 3u + channel];
+            if (!std::isfinite(value)) {
+                if (error) *error = "RawCore output contains non-finite values";
+                return RawCoreStatus::InvalidOutput;
+            }
+            peak = std::max(peak, value);
+        }
+        maximumValue = std::max(maximumValue, peak);
+        if (peak > 1.0e-6f) ++nonZeroPixels;
+    }
+    const std::size_t minimumNonZeroPixels = pixelCount >= 1024u
+        ? std::max<std::size_t>(1u, pixelCount / 10000u)
+        : 1u;
+    if (maximumValue <= 1.0e-7f || nonZeroPixels < minimumNonZeroPixels) {
+        if (error) *error = "RawCore output is structurally black";
+        return RawCoreStatus::InvalidOutput;
+    }
     if (error) error->clear();
     return RawCoreStatus::Ok;
 }

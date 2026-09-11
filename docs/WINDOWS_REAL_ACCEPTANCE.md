@@ -1,10 +1,10 @@
-# Qiewer 4.5.169 - Final Windows Real-Machine Acceptance
+# Qiewer 4.5.176 - Final Windows Real-Machine Acceptance
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
 Status: **PENDING REAL-MACHINE EXECUTION**
 
-Automated baseline: **Clean Release PASS for 4.5.169**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
+Automated baseline: **4.5.176 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
 
 ## Safety boundary
 

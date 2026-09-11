@@ -2,11 +2,14 @@
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
 #include "raw_core/raw_core_libraw_adapter.h"
+#include "raw_orientation.h"
+#include "raw_white_balance.h"
 #include <wincodec.h>
 #include <shobjidl_core.h>
 #include <shlwapi.h>
 #include <propvarutil.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -768,6 +771,25 @@ UINT ReadRawExifOrientation(IWICBitmapFrameDecode* frame) {
     return orientation;
 }
 
+UINT ReadRawSourceOrientation(const std::wstring& source) {
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    UINT orientation = 1u;
+    HRESULT hr = CoCreateInstance(
+        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (SUCCEEDED(hr)) {
+        hr = factory->CreateDecoderFromFilename(
+            source.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+    }
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
+    if (SUCCEEDED(hr) && frame) orientation = ReadRawExifOrientation(frame);
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    return qiewer::raw::NormalizeRawOrientation(orientation);
+}
+
 
 struct LibRawDataOpaque;
 // ABI mirror for LibRaw 0.22.2 libraw_processed_image_t. Keep this in
@@ -845,7 +867,10 @@ struct LibRawApi {
     }
 };
 
-bool WriteLibRawBitmap(const std::wstring& outputPath, const LibRawProcessedImage& image) {
+bool WriteLibRawBitmap(
+    const std::wstring& outputPath,
+    const LibRawProcessedImage& image,
+    UINT orientation) {
     if (image.width == 0u || image.height == 0u || image.bits != 8u ||
         image.colors != 3u) {
         return false;
@@ -854,8 +879,10 @@ bool WriteLibRawBitmap(const std::wstring& outputPath, const LibRawProcessedImag
     if (pixelCount == 0u || pixelCount > kMaximumFullRawBytes / 3u) return false;
     const std::size_t inputBytes = pixelCount * image.colors;
     if (image.dataSize < inputBytes) return false;
-    const std::size_t stride = (static_cast<std::size_t>(image.width) * 3u + 3u) & ~std::size_t(3u);
-    const std::size_t bitmapBytes = stride * image.height;
+    orientation = qiewer::raw::NormalizeRawOrientation(orientation);
+    const auto oriented = qiewer::raw::OrientedRawDimensions(image.width, image.height, orientation);
+    const std::size_t stride = (static_cast<std::size_t>(oriented.width) * 3u + 3u) & ~std::size_t(3u);
+    const std::size_t bitmapBytes = stride * oriented.height;
     if (bitmapBytes == 0u || bitmapBytes > kMaximumFullRawBytes) return false;
 
     BITMAPFILEHEADER fileHeader{};
@@ -866,8 +893,8 @@ bool WriteLibRawBitmap(const std::wstring& outputPath, const LibRawProcessedImag
     if (totalBytes > std::numeric_limits<DWORD>::max()) return false;
     fileHeader.bfSize = static_cast<DWORD>(totalBytes);
     infoHeader.biSize = sizeof(BITMAPINFOHEADER);
-    infoHeader.biWidth = static_cast<LONG>(image.width);
-    infoHeader.biHeight = -static_cast<LONG>(image.height); // LibRaw memory output is top-down.
+    infoHeader.biWidth = static_cast<LONG>(oriented.width);
+    infoHeader.biHeight = -static_cast<LONG>(oriented.height); // Oriented output remains top-down.
     infoHeader.biPlanes = 1u;
     infoHeader.biBitCount = 24u;
     infoHeader.biCompression = BI_RGB;
@@ -883,15 +910,17 @@ bool WriteLibRawBitmap(const std::wstring& outputPath, const LibRawProcessedImag
     };
     ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
     std::vector<unsigned char> row(stride, 0u);
-    for (unsigned int y = 0u; ok && y < image.height; ++y) {
-        const unsigned char* source = image.data +
-            static_cast<std::size_t>(y) * image.width * image.colors;
-        for (unsigned int x = 0u; x < image.width; ++x) {
-            const std::size_t in = static_cast<std::size_t>(x) * image.colors;
+    for (std::uint32_t y = 0u; ok && y < oriented.height; ++y) {
+        std::fill(row.begin(), row.end(), 0u);
+        for (std::uint32_t x = 0u; x < oriented.width; ++x) {
+            const auto sourcePoint = qiewer::raw::MapOrientedRawPixelToSource(
+                x, y, image.width, image.height, orientation);
+            const std::size_t in =
+                (static_cast<std::size_t>(sourcePoint.y) * image.width + sourcePoint.x) * image.colors;
             const std::size_t out = static_cast<std::size_t>(x) * 3u;
-            row[out + 0u] = source[in + 2u];
-            row[out + 1u] = source[in + 1u];
-            row[out + 2u] = source[in + 0u];
+            row[out + 0u] = image.data[in + 2u];
+            row[out + 1u] = image.data[in + 1u];
+            row[out + 2u] = image.data[in + 0u];
         }
         ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
     }
@@ -907,6 +936,7 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     if (!raw) return E_OUTOFMEMORY;
     int error = api.openWFile(raw, source.c_str());
     if (error == 0) error = api.unpack(raw);
+    const UINT sourceOrientation = ReadRawSourceOrientation(source);
     const bool rawCoreShadowEnabled = rawcore::IsRawCoreShadowEnabled();
     rawcore::RawCoreShadowSnapshot rawCoreShadow;
     if (error == 0 && rawCoreShadowEnabled) {
@@ -921,7 +951,8 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
         rawcore::RawCoreProductionSnapshot rawCoreProduction;
         rawcore::RunRawCoreProduction(raw, rawCoreProduction);
         if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
-            rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)) {
+            rawcore::WriteRawCoreLegacyBitmap(
+                outputPath, rawCoreProduction.result, sourceOrientation)) {
             api.close(raw);
             return S_OK;
         }
@@ -934,24 +965,13 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
         api.setOutputColor(raw, 1);
         api.setOutputBps(raw, 8);
         api.setNoAutoBright(raw, 0);
-        float multipliers[4]{};
-        bool validRgbCameraWhiteBalance = true;
+        std::array<float, 4> multipliers{};
         for (int channel = 0; channel < 4; ++channel) {
-            multipliers[channel] = api.getCamMul(raw, channel);
-            if (channel < 3 && (!std::isfinite(multipliers[channel]) || multipliers[channel] <= 0.0f)) {
-                validRgbCameraWhiteBalance = false;
-            }
+            multipliers[static_cast<std::size_t>(channel)] = api.getCamMul(raw, channel);
         }
-        // LibRaw exposes user_mul as R/G/B/G. LinearRaw/three-channel DNGs may
-        // omit the fourth camera multiplier entirely; G1 is the correct neutral
-        // substitute for G2 instead of discarding an otherwise valid camera WB.
-        if ((!std::isfinite(multipliers[3]) || multipliers[3] <= 0.0f) &&
-            std::isfinite(multipliers[1]) && multipliers[1] > 0.0f) {
-            multipliers[3] = multipliers[1];
-        }
-        if (validRgbCameraWhiteBalance && std::isfinite(multipliers[3]) && multipliers[3] > 0.0f) {
+        if (qiewer::raw::NormalizeCameraWhiteBalance(multipliers)) {
             for (int channel = 0; channel < 4; ++channel) {
-                api.setUserMul(raw, channel, multipliers[channel]);
+                api.setUserMul(raw, channel, multipliers[static_cast<std::size_t>(channel)]);
             }
         }
         error = api.process(raw);
@@ -974,7 +994,8 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
             image->data,
             image->dataSize);
     }
-    const bool written = error == 0 && image && WriteLibRawBitmap(outputPath, *image);
+    const bool written = error == 0 && image &&
+        WriteLibRawBitmap(outputPath, *image, sourceOrientation);
     if (image) api.clearMem(image);
     api.close(raw);
     if (!written) {

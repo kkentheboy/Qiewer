@@ -1,3 +1,5 @@
+param([switch]$Offline)
+
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
@@ -18,6 +20,7 @@ New-Item -ItemType Directory -Force -Path $ArchiveRoot, $SourceRoot, $BuildRoot 
 
 function Get-Dep([string]$Url, [string]$Dest) {
     if (Test-Path -LiteralPath $Dest) { return }
+    if ($Offline) { throw "AdvancedPreview dependency is missing in offline mode: $Dest" }
     $dir = Split-Path -Parent $Dest
     if ($dir) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 
@@ -47,6 +50,7 @@ function Get-ArchiveProject([string]$Url, [string]$ArchiveName, [string]$Destina
     try {
         Get-Dep $Url $archive
     } catch {
+        if ($Offline) { throw }
         $githubArchive = [regex]::Match($Url, '^https://github\.com/(?<repo>[^/]+/[^/]+)/archive/refs/tags/(?<tag>[^/]+)\.zip$')
         if (-not $githubArchive.Success) { throw }
 
@@ -123,7 +127,7 @@ Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/ufbx.h" 'thir
 Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/ufbx.c" 'third_party/ufbx/ufbx.c'
 Get-Dep "https://raw.githubusercontent.com/ufbx/ufbx/$UfbxRevision/LICENSE" 'licenses/ufbx-LICENSE.txt'
 Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/cgltf.h" 'third_party/cgltf/cgltf.h'
-Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/LICENSE" 'licenses/cgltf-LICENSE.txt' 
+Get-Dep "https://raw.githubusercontent.com/jkuhlmann/cgltf/$CgltfRevision/LICENSE" 'licenses/cgltf-LICENSE.txt'
 
 $OpenExrSource = Join-Path $SourceRoot "openexr-$OpenExrVersion"
 $ImathSource = Join-Path $SourceRoot "Imath-$ImathVersion"

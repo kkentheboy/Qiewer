@@ -43,6 +43,7 @@ void CompleteRawCoreShadow(
 
 void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& snapshot) noexcept;
 bool WriteRawCoreLegacyBitmap(const std::wstring& outputPath,
-                              qiewer::raw::RawCoreResult& result) noexcept;
+                              qiewer::raw::RawCoreResult& result,
+                              std::uint32_t orientation = 1u) noexcept;
 
 }  // namespace fasticc::rawcore

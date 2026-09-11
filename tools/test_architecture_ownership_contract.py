@@ -8,10 +8,10 @@ EDIT_RUNTIME = (ROOT / 'src' / 'edit_workspace_runtime.h').read_text(encoding='u
 PDF_RUNTIME = (ROOT / 'src' / 'pdf_session_runtime.h').read_text(encoding='utf-8')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
 ARCH = ROOT / 'docs' / 'QIEWER_ARCHITECTURE_STANDARD.md'
-LEDGER = ROOT / 'docs' / 'PHASE0_10_MIGRATION_LEDGER.md'
+LEDGER = ROOT / 'docs' / 'history' / 'PHASE0_10_MIGRATION_LEDGER.md'
 ASYNC_MATRIX = ROOT / 'docs' / 'ASYNC_OWNERSHIP_MATRIX.md'
 
-# Phase 0/10 evidence is part of the repository contract, not an external handoff note.
+# Phase 0/10 is retained historical evidence; current ownership authority remains ARCH/ASYNC_MATRIX.
 for path in (ARCH, LEDGER, ASYNC_MATRIX):
     assert path.exists(), f'architecture evidence missing: {path.relative_to(ROOT)}'
 arch_text = ARCH.read_text(encoding='utf-8')

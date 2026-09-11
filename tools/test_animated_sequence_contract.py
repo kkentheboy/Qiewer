@@ -73,8 +73,10 @@ assert 'if (currentImage_ && CurrentSourceIsGif())' in initial_view
 assert 'ImageFitViewportRect()' in initial_view
 assert 'fitMode_ = currentImage_->width > width || currentImage_->height > height;' in initial_view
 
+commit = section('void CommitNormalForegroundImage(', 'void DisplayLoadedImage(')
 display = section('void DisplayLoadedImage(', 'void QueueCurrentDecode(')
 assert 'SetSequencePreviewEnabled(true)' not in display
-assert 'StartGifAnimation();' in display
+assert 'CommitNormalForegroundImage(' in display
+assert 'StartGifAnimation();' in commit
 
 print('PASS: animated image sequence-mode contract')

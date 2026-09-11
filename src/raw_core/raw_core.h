@@ -55,11 +55,13 @@ enum class RawCoreStatus {
     Ok,
     Unsupported,
     InvalidInput,
+    InvalidOutput,
 };
 
 int CfaChannelAt(const RawMetadata& metadata, std::uint32_t row, std::uint32_t col) noexcept;
 RawCoreStatus PrepareReference(const RawFrame& frame, RawPreparedFrame* prepared, std::string* error);
 RawCoreStatus ProcessPreparedReference(const RawPreparedFrame& prepared, RawCoreResult* result, std::string* error);
+RawCoreStatus ValidateRawCoreResult(const RawCoreResult& result, std::string* error);
 RawCoreStatus ProcessReference(const RawFrame& frame, RawCoreResult* result, std::string* error);
 
 // PR05 diagnostic encoder. This intentionally has no auto-bright and uses the

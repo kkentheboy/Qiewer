@@ -16,7 +16,7 @@ if errorlevel 1 goto :failed
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_core_archives.ps1
 if errorlevel 1 goto :failed
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1 -Offline
 if errorlevel 1 goto :failed
 
 set "OpenCV_DIR=%CD%\_deps\opencv-4.13.0\opencv\build\x64\vc16\lib"
