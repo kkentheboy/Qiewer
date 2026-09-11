@@ -20,6 +20,7 @@ struct ImageDecodeRequest {
     UINT maximumEdge = 0u;
     bool sequenceProxy = false;
     bool backgroundPrefetch = false;
+    bool preferEmbeddedPsdPreview = false;
     std::function<bool()> shouldCancel;
     std::function<void(std::shared_ptr<DecodedImage>)> onProgressiveDraft;
 };

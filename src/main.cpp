@@ -1585,25 +1585,6 @@ private:
 };
 
 
-struct AutoOptimizeCacheEntry {
-    std::wstring path;
-    FileIdentityRecord identity{};
-    std::wstring monitorProfilePath;
-    std::uint64_t recipeRevision = 0u;
-    UINT previewEdge = 0u;
-    bool baseDirty = false;
-    bool imageMatchesSource = false;
-    int masterStrength = 100;
-    int luminanceStrength = 100;
-    int colorStrength = 100;
-    fasticc::AutoOptimizePlan plan{};
-    fasticc::AutoOptimizeRenderKey renderKey{};
-    std::shared_ptr<DecodedImage> previewSource;
-    std::shared_ptr<DecodedImage> luminanceOptimized;
-    std::shared_ptr<DecodedImage> colorOptimized;
-    std::shared_ptr<DecodedImage> composite;
-    std::uint64_t lastUse = 0u;
-};
 
 
 
@@ -5518,7 +5499,7 @@ HRESULT DecodeEmbeddedPreview(
     }
     if (SUCCEEDED(hr) && output) {
         output->fromPsdPreview = psd;
-        output->fromRawPreview = !psd;
+        output->fromRawPreview = !psd && IsRawExtension(path);
         if (!psd) {
             output->displayProxy = true;
             output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -5551,7 +5532,8 @@ HRESULT DecodeImageFileLegacy(
     bool sequenceProxy = false,
     bool backgroundPrefetch = false,
     const std::function<bool()>& shouldCancel = {},
-    const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {}) {
+    const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {},
+    bool preferEmbeddedPsdPreview = false) {
     output.reset();
 
     if (IsRawExtension(path)) {
@@ -5662,8 +5644,16 @@ HRESULT DecodeImageFileLegacy(
     }
 
     if (IsPsdExtension(path)) {
-        // PSD/PSB main-canvas preview must prefer a real composite. The tiny
-        // Image Resources thumbnail is only a last-resort placeholder.
+        // Foreground browsing must not wait for a full PSD/PSB composite. Present
+        // the embedded resource first, then let the normal upgrade lane replace it
+        // with the authoritative composite after navigation settles.
+        if (preferEmbeddedPsdPreview) {
+            HRESULT previewHr = DecodeEmbeddedPreview(
+                factory, path, monitorProfilePath, true, output,
+                maximumEdge == 0u ? 2048u : maximumEdge, sequenceProxy, shouldCancel);
+            if (SUCCEEDED(previewHr) && output) return S_OK;
+            output.reset();
+        }
         if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         HRESULT psdHr = DecodePsdComposite(
             factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel);
@@ -6056,13 +6046,15 @@ HRESULT DecodeImageFile(
     bool sequenceProxy = false,
     bool backgroundPrefetch = false,
     const std::function<bool()>& shouldCancel = {},
-    const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {}) {
+    const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {},
+    bool preferEmbeddedPsdPreview = false) {
     fasticc::ImageDecodeRequest request;
     request.path = path;
     request.monitorProfilePath = monitorProfilePath;
     request.maximumEdge = maximumEdge;
     request.sequenceProxy = sequenceProxy;
     request.backgroundPrefetch = backgroundPrefetch;
+    request.preferEmbeddedPsdPreview = preferEmbeddedPsdPreview;
     request.shouldCancel = shouldCancel;
     request.onProgressiveDraft = onProgressiveDraft;
     auto result = fasticc::DecodeRasterImage(
@@ -6080,7 +6072,8 @@ HRESULT DecodeImageFile(
                 decodeRequest.sequenceProxy,
                 decodeRequest.backgroundPrefetch,
                 decodeRequest.shouldCancel,
-                decodeRequest.onProgressiveDraft);
+                decodeRequest.onProgressiveDraft,
+                decodeRequest.preferEmbeddedPsdPreview);
         });
     output = std::move(result.image);
     return result.hr;
@@ -6757,7 +6750,6 @@ private:
         CancelAutoCompareTransfer();
         SetStrengthPopupVisible(false);
         const D2D1_RECT_F compareEntrySourceRect = DestinationRect();
-        (void)0;
         ClearComparePanes();
         SetWorkspaceMode(WorkspaceMode::Compare);
         compareSession_.SetSyncOperations(settings_.compareDefaultSync);
@@ -6805,7 +6797,6 @@ private:
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
-        (void)0;
     }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -7322,7 +7313,6 @@ private:
                 thumbnailBitmapPromotionPending_ = false;
                 thumbnailGpuPromotionRetryNeeded_ = false;
                 if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-                if (false) (void)0;
                 if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     for (int pane = 0; pane < ComparePaneCount(); ++pane) {
@@ -7509,13 +7499,6 @@ private:
                     suppressNextContextMenu_ = false;
                     return 0;
                 }
-                if (workspaceMode_ == WorkspaceMode::Compare && false &&
-                    GET_X_LPARAM(lParam) != -1 && GET_Y_LPARAM(lParam) != -1) {
-                    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-                    ScreenToClient(hwnd_, &point);
-                    const D2D1_RECT_F panel = D2D1::RectF();
-                    if (IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) return 0;
-                }
                 if (workspaceMode_ == WorkspaceMode::Split) {
                     ShowSplitBoundaryContextMenu(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
                 } else if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -7559,16 +7542,6 @@ private:
                     ScreenToClient(hwnd_, &point);
                     if (TemporaryGroupIndexAtPoint(point.x, point.y) ||
                         TemporaryGroupControlAtPoint(point.x, point.y) != TemporaryGroupControl::None) {
-                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
-                        return TRUE;
-                    }
-                }
-                if (LOWORD(lParam) == HTCLIENT && false) {
-                    POINT point{};
-                    GetCursorPos(&point);
-                    ScreenToClient(hwnd_, &point);
-                    const D2D1_RECT_F panel = D2D1::RectF();
-                    if (IsPointInsideRect(panel, static_cast<float>(point.x), static_cast<float>(point.y))) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
@@ -7755,7 +7728,7 @@ private:
                 if (wParam == SIZE_MINIMIZED) {
                     toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
                         toolbarAutoHideProgress_ >= 0.5f;
-                    toolbarRestoreActivationPending_ = toolbarHiddenBeforeMinimize_;
+                    toolbarRestoreActivationPending_ = true;
                     windowMinimized_ = true;
                     resumeGifAfterMinimize_ = currentImage_ && currentImage_->IsAnimated() &&
                         !SequenceActive() && (animationTicker_.Running() || animationTimeline_.cycleMs > 0u);
@@ -7774,10 +7747,8 @@ private:
                 }
                 const bool restoring = windowMinimized_;
                 windowMinimized_ = false;
-                if (restoring && toolbarHiddenBeforeMinimize_) {
-                    // Restoring from the taskbar is window lifecycle, not toolbar reveal intent.
-                    // Keep the pre-minimize hidden state atomically and require a real
-                    // pointer exit/re-entry before the reveal band can show controls again.
+                if (restoring && settings_.toolbarAutoHideEnabled && toolbarHiddenBeforeMinimize_) {
+                    CancelToolbarAutoHideIdleTimer();
                     toolbarRevealBlockedUntilZoneExit_ = true;
                     toolbarRevealWaitsForMovement_ = false;
                     toolbarCursorWasInRevealZone_ = false;
@@ -8112,9 +8083,11 @@ private:
                         // interacting with the dialog must not reveal the viewer toolbar.
                         CancelToolbarAutoHideIdleTimer();
                     } else if (toolbarExternalDeactivated_) {
-                        // Screenshot overlays and other external foreground tools
-                        // deactivate Qiewer. Internal popups/settings must not make
-                        // an operation toolbar disappear underneath the user.
+                        // External focus changes are lifecycle, not an animation gesture.
+                        // Remember the exact prior visibility, then suppress the toolbar
+                        // atomically while another app owns the foreground.
+                        toolbarHiddenBeforeExternalDeactivate_ = toolbarAutoHideTarget_ >= 0.5f ||
+                            toolbarAutoHideProgress_ >= 0.5f;
                         if (hoveredButton_) {
                             HWND previousHover = hoveredButton_;
                             hoveredButton_ = nullptr;
@@ -8124,11 +8097,13 @@ private:
                             strengthSliderHovered_ = -1;
                             InvalidateStrengthPreview();
                         }
-                        if (settings_.toolbarAutoHideEnabled) SetToolbarAutoHideTarget(true, true);
-                        else SetToolbarAutoHideTarget(false, true);
-                    } else {
                         CancelToolbarAutoHideIdleTimer();
-                        SetToolbarAutoHideTarget(false);
+                        if (settings_.toolbarAutoHideEnabled) SetToolbarAutoHideStateImmediate(true, false);
+                    } else {
+                        // Internal focus changes are lifecycle only. Preserve the
+                        // current toolbar presentation instead of manufacturing a
+                        // reveal animation merely because another Qiewer HWND activated.
+                        CancelToolbarAutoHideIdleTimer();
                     }
                     if (holdOriginalView_) {
                         holdOriginalView_ = false;
@@ -8163,34 +8138,33 @@ private:
                     toolbarRestoreActivationPending_ = false;
                     if (settingsDialogOpen_) {
                         CancelToolbarAutoHideIdleTimer();
-                    } else if (returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_) {
-                        // Taskbar restore activation may arrive before or after WM_SIZE. Treat it
-                        // as window lifecycle rather than fresh toolbar reveal intent.
+                    } else if (settings_.toolbarAutoHideEnabled && ToolbarCursorAutoHideEligible()) {
+                        // Activation/restore/shell foregrounding are lifecycle events,
+                        // never toolbar reveal intent. Preserve the current state. If a
+                        // hidden toolbar activates under a pointer already in the reveal
+                        // band, require a real exit/re-entry before showing controls.
                         CancelToolbarAutoHideIdleTimer();
-                        toolbarRevealBlockedUntilZoneExit_ = true;
-                        toolbarRevealWaitsForMovement_ = false;
-                        toolbarCursorWasInRevealZone_ = false;
-                        SetToolbarAutoHideStateImmediate(true, false);
-                    } else if (settings_.toolbarAutoHideEnabled && returningFromExternalApp && ToolbarCursorAutoHideEligible()) {
-                        // Restoring foreground focus is not user interaction. External
-                        // deactivation intentionally hides the browsing toolbar (for
-                        // screenshot tools and other foreground apps); do not bounce it
-                        // back into view merely because Qiewer became active again.
-                        // If the pointer is already inside the reveal band, require real
-                        // post-activation movement before revealing it.
-                        CancelToolbarAutoHideIdleTimer();
-                        toolbarCursorWasInRevealZone_ = false;
                         POINT point{};
-                        toolbarRevealWaitsForMovement_ =
-                            GetCursorPos(&point) && ScreenToClient(hwnd_, &point) &&
+                        const bool inRevealZone = GetCursorPos(&point) && ScreenToClient(hwnd_, &point) &&
                             ToolbarRevealZoneContainsPoint(point.x, point.y);
-                        if (toolbarRevealWaitsForMovement_) {
-                            toolbarIdleHideCursor_ = point;
+                        const bool preserveHidden = returningFromExternalApp
+                            ? toolbarHiddenBeforeExternalDeactivate_
+                            : ((returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_) ||
+                               toolbarAutoHideTarget_ >= 0.5f || toolbarAutoHideProgress_ >= 0.5f);
+                        if (preserveHidden) {
+                            if (inRevealZone) toolbarRevealBlockedUntilZoneExit_ = true;
+                            toolbarRevealWaitsForMovement_ = false;
+                            toolbarCursorWasInRevealZone_ = false;
+                            SetToolbarAutoHideStateImmediate(true, false);
+                        } else {
+                            toolbarRevealWaitsForMovement_ = false;
+                            toolbarCursorWasInRevealZone_ = inRevealZone;
+                            SetToolbarAutoHideStateImmediate(false, false);
+                            ScheduleToolbarAutoHideAfterIdle(false);
                         }
                     } else {
                         toolbarRevealWaitsForMovement_ = false;
-                        SetToolbarAutoHideTarget(false);
-                        UpdateToolbarAutoHideFromCursor();
+                        SetToolbarAutoHideStateImmediate(false, false);
                     }
                     if (toolbarAutoHideAnimating_ && !WindowCanAnimateUiFeedback()) {
                         SetToolbarAutoHideStateImmediate(toolbarAutoHideTarget_ >= 0.5f, false);
@@ -8522,7 +8496,6 @@ private:
                 if (HandleTemporaryGroupWheel(
                         point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleEditHistoryWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (false) return 0;
                 if (HandleCompareEmptyPickerWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleStrengthSliderWheel(
                         point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
@@ -8658,10 +8631,6 @@ private:
                         return 0;
                     }
                 }
-                if (false) {
-                    const D2D1_RECT_F panel = D2D1::RectF();
-                    if (IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return 0;
-                }
                 if (TemporaryGroupPanelContainsPoint(x, y)) {
                     // A double-click arrives after the first click has already updated
                     // the thumbnail pointer state. Clear that transient state before
@@ -8786,7 +8755,6 @@ private:
                     CopyColorSamplerHex();
                     return 0;
                 }
-                if (false) return 0;
                 if (BeginStrengthSliderDrag(x, y)) return 0;
                 if (strengthPopupVisible_) {
                     const D2D1_RECT_F popup = StrengthPopupRect();
@@ -8821,16 +8789,6 @@ private:
                         std::abs(x - pdfPageSelectionDragStart_.x) >= threshold ||
                         std::abs(y - pdfPageSelectionDragStart_.y) >= threshold;
                     InvalidateImageViewport();
-                    return 0;
-                }
-                if (workspaceMode_ == WorkspaceMode::Compare && false) {
-                    for (int p = 0; p < ComparePaneCount(); ++p) {
-                        const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(p));
-                        if (compareThumbnailBrowserStates_[roleIndex].hoverItem) {
-                            compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();
-                            InvalidateComparePane(p);
-                        }
-                    }
                     return 0;
                 }
                 if (normalThumbnailBrowserState_.visible) {
@@ -8976,7 +8934,6 @@ private:
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
-                if (false) return 0;
                 if (strengthSliderDragging_ >= 0) {
                     EndStrengthSliderDrag();
                     return 0;
@@ -9019,9 +8976,6 @@ private:
                 redactGesturePoints_.clear();
                 redactRightLoopTracking_ = false;
                 redactRightLoopTrail_.clear();
-                compareVersionStripPressedIndex_.reset();
-                compareVersionStripDragging_ = false;
-                compareVersionStripHoverIndex_.reset();
                 ResetTemporaryGroupPointerState(false);
                 splitHoverBoundary_.reset();
                 HandleSplitCaptureChanged();
@@ -9835,14 +9789,12 @@ private:
             std::min(static_cast<float>(client.right), revealCenterX + revealWidth * 0.5f),
             static_cast<float>(client.bottom));
         if (IsPointInsideRect(expanded, fx, fy)) return true;
-        if (false) return true;
         if (OptimizeControlsExpanded() && IsPointInsideRect(StrengthPopupRect(), fx, fy)) return true;
         return false;
     }
 
     bool ToolbarStationaryHoldZoneContainsPoint(int x, int y) const {
         if (toolbarSuppressedForLiveWindowResize_) return false;
-        if (false) return true;
         RECT client{};
         GetClientRect(hwnd_, &client);
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
@@ -10059,25 +10011,6 @@ private:
         }
     }
 
-    void CaptureToolbarLiveResizeSnapshot() {
-        ReleaseToolbarLiveResizeSnapshot();
-        if (!renderTarget_ || !hwnd_ || PsdQuickEditActive() || AiElementEditActive()) return;
-
-        toolbarLiveResizeSnapshotProgress_ = ToolbarAutoHideEasedProgress();
-        if (!startupControlsVisible_ || toolbarLiveResizeSnapshotProgress_ >= 0.999f) {
-            // Already fully hidden: there is no visible toolbar footprint to preserve.
-            return;
-        }
-
-        if (toolbarAnimationBitmap_) {
-            // A hide/reveal animation already owns an exact full-toolbar bitmap.
-            // Reuse it rather than asking the native child HWNDs to repaint again.
-            toolbarAnimationBitmap_->AddRef();
-            toolbarLiveResizeSnapshot_ = toolbarAnimationBitmap_;
-        } else {
-            toolbarLiveResizeSnapshot_ = CreateToolbarSnapshotBitmap(ToolbarPanelRect());
-        }
-    }
     void SetToolbarAutoHideStateImmediate(bool hidden, bool honorEligibility = true) {
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None &&
             !toolbarContentTransitionOverride_) {
@@ -10492,7 +10425,6 @@ private:
         // The metadata lane belongs in the bottom-right, but persistent UI owns
         // its pixels first. Lift only as much as needed instead of changing the
         // requested anchor or turning metadata into another floating status HUD.
-        if (false) moveAbove(D2D1::RectF());
         rect = KeepHudClearOfToolbar(rect, bounds);
         // The temporary group is intentionally a true overlay. It may cover the
         // file-information HUD; metadata must never chase or resize around it.
@@ -10609,203 +10541,12 @@ private:
         InvalidateCurrentImageInfoArea();
     }
 
-    std::size_t AutoOptimizeCacheEntryBytes(const AutoOptimizeCacheEntry& entry) const {
-        const auto bytesFor = [](const std::shared_ptr<DecodedImage>& image) -> std::size_t {
-            if (!image) return 0u;
-            return image->srgbPixels.size() + image->displayPixels.size();
-        };
-        return bytesFor(entry.previewSource) + bytesFor(entry.luminanceOptimized) +
-            bytesFor(entry.colorOptimized) + bytesFor(entry.composite);
-    }
-
-    void TrimAutoOptimizeCache() {
-        constexpr std::size_t kMaximumEntries = 3u;
-        const std::size_t kBudgetBytes = std::clamp<std::size_t>(
-            MaximumCacheBytes() / 16u, 8u * 1024u * 1024u, 64u * 1024u * 1024u);
-        auto totalBytes = [&]() {
-            std::size_t total = 0u;
-            for (const auto& entry : autoOptimizeCache_) total += AutoOptimizeCacheEntryBytes(entry);
-            return total;
-        };
-        while (autoOptimizeCache_.size() > 1u &&
-               (autoOptimizeCache_.size() > kMaximumEntries || totalBytes() > kBudgetBytes)) {
-            auto victim = autoOptimizeCache_.begin();
-            for (auto it = autoOptimizeCache_.begin(); it != autoOptimizeCache_.end(); ++it) {
-                if (it->lastUse < victim->lastUse) victim = it;
-            }
-            autoOptimizeCache_.erase(victim);
-        }
-    }
-
-    fasticc::AutoOptimizeRenderKey CurrentAutoOptimizeRenderKey() const noexcept {
-        fasticc::AutoOptimizeState state;
-        // The legacy UI owns these values until the planned state-model
-        // migration. Keep the cache seam explicit without making diagnostics
-        // part of render identity.
-        state.enabled = true;
-        state.planValid = true;
-        state.plan = autoOptimizePlan_;
-        state.strength = static_cast<float>(autoOptimizeStrength_) / 100.0f;
-        state.luminanceStrength = static_cast<float>(autoOptimizeLuminanceStrength_) / 100.0f;
-        state.colorStrength = static_cast<float>(autoOptimizeColorStrength_) / 100.0f;
-        return fasticc::BuildAutoOptimizeRenderKey(
-            state, editWorkspaceRuntime_.Recipe().revision);
-    }
-
     std::uint64_t CurrentRestoreSourceIdentity() const noexcept {
         const FileIdentityRecord& identity = editWorkspaceRuntime_.Active()
             ? editWorkspaceRuntime_.SourceIdentity() : displayedSourceIdentity_;
         const std::string fingerprint = FileIdentityFingerprintString(identity);
         if (!fingerprint.empty()) return static_cast<std::uint64_t>(std::hash<std::string>{}(fingerprint));
         return static_cast<std::uint64_t>(std::hash<std::wstring>{}(CurrentSourcePath()));
-    }
-
-    AutoOptimizeCacheEntry* FindAutoOptimizeCacheEntry(
-        const std::wstring& path,
-        const FileIdentityRecord& identity,
-        UINT previewEdge) {
-        const auto renderKey = CurrentAutoOptimizeRenderKey();
-        for (auto it = autoOptimizeCache_.begin(); it != autoOptimizeCache_.end();) {
-            if (SamePath(it->path, path) && !SameFileIdentity(it->identity, identity)) {
-                it = autoOptimizeCache_.erase(it);
-                continue;
-            }
-            if (SamePath(it->path, path) && SameFileIdentity(it->identity, identity) &&
-                it->monitorProfilePath == monitorProfilePath_ &&
-                it->recipeRevision == editWorkspaceRuntime_.Recipe().revision &&
-                it->previewEdge == previewEdge &&
-                it->baseDirty == dirty_ &&
-                it->imageMatchesSource == currentImageMatchesSource_ &&
-                it->renderKey == renderKey) {
-                it->lastUse = ++autoOptimizeCacheUseCounter_;
-                return &*it;
-            }
-            ++it;
-        }
-        return nullptr;
-    }
-
-    void StoreAutoOptimizeCacheEntry() {
-        if (!autoOptimizeSource_ || !autoOptimizeLuminanceFull_ || !autoOptimizeColorFull_) return;
-        const std::wstring path = CurrentSourcePath();
-        if (path.empty()) return;
-        FileIdentityRecord identity;
-        if (displayedSourceIdentity_.valid && SamePath(path, CurrentSourcePath())) {
-            identity = displayedSourceIdentity_;
-        } else {
-            identity = CachedFolderIdentity(path);
-        }
-        if (!identity.valid) return;
-        const UINT previewEdge = std::max<UINT>(1u,
-            std::max(autoOptimizeSource_->width, autoOptimizeSource_->height));
-        const auto renderKey = CurrentAutoOptimizeRenderKey();
-        AutoOptimizeCacheEntry* target = nullptr;
-        for (auto& entry : autoOptimizeCache_) {
-            if (SamePath(entry.path, path) && SameFileIdentity(entry.identity, identity) &&
-                entry.monitorProfilePath == monitorProfilePath_ &&
-                entry.recipeRevision == editWorkspaceRuntime_.Recipe().revision && entry.previewEdge == previewEdge &&
-                entry.baseDirty == autoOptimizeBaseDirty_ &&
-                entry.imageMatchesSource == currentImageMatchesSource_ &&
-                entry.renderKey == renderKey) {
-                target = &entry;
-                break;
-            }
-        }
-        if (!target) {
-            autoOptimizeCache_.push_back({});
-            target = &autoOptimizeCache_.back();
-        }
-        target->path = path;
-        target->identity = identity;
-        target->monitorProfilePath = monitorProfilePath_;
-        target->recipeRevision = editWorkspaceRuntime_.Recipe().revision;
-        target->previewEdge = previewEdge;
-        target->baseDirty = autoOptimizeBaseDirty_;
-        target->imageMatchesSource = currentImageMatchesSource_;
-        target->masterStrength = autoOptimizeStrength_;
-        target->luminanceStrength = autoOptimizeLuminanceStrength_;
-        target->colorStrength = autoOptimizeColorStrength_;
-        target->plan = autoOptimizePlan_;
-        target->renderKey = renderKey;
-        target->previewSource = autoOptimizeSource_;
-        target->luminanceOptimized = autoOptimizeLuminanceFull_;
-        target->colorOptimized = autoOptimizeColorFull_;
-        target->composite = autoOptimizeComposite_;
-        target->lastUse = ++autoOptimizeCacheUseCounter_;
-        TrimAutoOptimizeCache();
-    }
-
-    bool RestoreAutoOptimizeFromCache() {
-        const std::wstring path = CurrentSourcePath();
-        if (path.empty() || !currentImage_) { return false; }
-        FileIdentityRecord identity;
-        if (displayedSourceIdentity_.valid && SamePath(path, CurrentSourcePath())) {
-            identity = displayedSourceIdentity_;
-        } else {
-            identity = CachedFolderIdentity(path);
-        }
-        if (!identity.valid) { return false; }
-        const UINT previewEdge = std::max<UINT>(1u, CurrentInteractiveProxyEdge());
-        AutoOptimizeCacheEntry* cached = FindAutoOptimizeCacheEntry(path, identity, previewEdge);
-        if (!cached || !cached->previewSource || !cached->luminanceOptimized ||
-            !cached->colorOptimized) { return false; }
-
-        PushUndoSnapshot();
-        autoOptimizeBaseDirty_ = cached->baseDirty;
-        autoOptimizeInputImage_ = currentImage_;
-        autoOptimizeSource_ = cached->previewSource;
-        autoOptimizeFull_ = cached->luminanceOptimized;
-        autoOptimizeLuminanceFull_ = cached->luminanceOptimized;
-        autoOptimizeColorFull_ = cached->colorOptimized;
-        autoOptimizeComposite_ = cached->composite;
-        autoOptimizePlan_ = cached->plan;
-        autoOptimizeStrength_ = cached->masterStrength;
-        autoOptimizeLuminanceStrength_ = cached->luminanceStrength;
-        autoOptimizeColorStrength_ = cached->colorStrength;
-        autoOptimizeEnabled_ = true;
-        if (editWorkspaceRuntime_.Active()) {
-            auto& autoState = editWorkspaceRuntime_.Session().State().autoOptimize;
-            autoState.plan = autoOptimizePlan_;
-            autoState.planValid = true;
-            autoState.enabled = true;
-            autoState.intent = fasticc::AutoOptimizeIntent{
-                true,
-                autoOptimizeStrength_ / 100.0f,
-                autoOptimizeColorStrength_ / 100.0f,
-                autoOptimizeLuminanceStrength_ / 100.0f};
-            autoState.intentValid = true;
-            autoState.restoreArtifact = autoOptimizePlan_.restoreArtifact;
-        }
-        autoOptimizeBusy_ = false;
-        strengthPopupVisible_ = false;
-
-        SafeRelease(autoOptimizeBitmap_);
-        bool bitmapReady = false;
-        if (autoOptimizeComposite_) {
-            bitmapReady = SUCCEEDED(CreateBitmapForImage(*autoOptimizeComposite_, &autoOptimizeBitmap_)) &&
-                autoOptimizeBitmap_ != nullptr;
-        }
-        if (!bitmapReady) bitmapReady = RefreshAutoOptimizeBitmap();
-        if (!bitmapReady) {
-            autoOptimizeEnabled_ = false;
-            autoOptimizeInputImage_.reset();
-            autoOptimizeSource_.reset();
-            autoOptimizeFull_.reset();
-            autoOptimizeLuminanceFull_.reset();
-            autoOptimizeColorFull_.reset();
-            autoOptimizeComposite_.reset();
-            DiscardLatestUndoSnapshotIfImage(currentImage_);
-            RefreshStrengthButtonVisibility();
-            return false;
-        }
-        dirty_ = autoOptimizeBaseDirty_ || autoOptimizeLuminanceStrength_ > 0 ||
-            autoOptimizeColorStrength_ > 0;
-        if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-        RefreshStrengthButtonVisibility();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        return true;
     }
 
     void RefreshAutoOptimizeComposite() {
@@ -10818,7 +10559,6 @@ private:
         }
         SafeRelease(autoOptimizeBitmap_);
         if (autoOptimizeComposite_) CreateBitmapForImage(*autoOptimizeComposite_, &autoOptimizeBitmap_);
-        if (autoOptimizeComposite_ && autoOptimizeBitmap_) StoreAutoOptimizeCacheEntry();
     }
 
     void ClearAutoOptimizeDragPreview() {
@@ -12003,7 +11743,6 @@ void RefreshUiFeedbackTicker() {
             // on a white cell until the next mouse event.
             if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
             if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-            if (false) (void)0;
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 for (int pane = 0; pane < ComparePaneCount(); ++pane) {
                     if (ComparePaneShowsThumbnailBrowser(pane) || ComparePaneIsEmptyReplaceable(pane)) {
@@ -12015,7 +11754,6 @@ void RefreshUiFeedbackTicker() {
         if (thumbnailGpuPromotionRetryNeeded_) {
             thumbnailGpuPromotionRetryNeeded_ = false;
             if (temporaryGroupRuntime_.State().open) InvalidateTemporaryGroupVisuals();
-            if (false) (void)0;
             if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 for (int pane = 0; pane < ComparePaneCount(); ++pane) {
@@ -14087,7 +13825,7 @@ void RefreshUiFeedbackTicker() {
             // Single-image right-drag to the right previews the exact same split
             // motion used by edge file-drop. Commit remains release-gated at 32%.
             candidate = RightMouseGestureCandidate::EnterCompare;
-        } else if (workspaceMode_ == WorkspaceMode::Compare && !false) {
+        } else if (workspaceMode_ == WorkspaceMode::Compare) {
             const int startPane = ComparePaneAtPoint(temporaryGroupRightStart_.x, temporaryGroupRightStart_.y);
             const int hoverPane = ComparePaneAtPoint(x, y);
             bool emptyTarget = false;
@@ -14815,7 +14553,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (candidate == RightMouseGestureCandidate::CompareFill &&
-            workspaceMode_ == WorkspaceMode::Compare && !false) {
+            workspaceMode_ == WorkspaceMode::Compare) {
             const int startPane = ComparePaneAtPoint(
                 temporaryGroupRightStart_.x, temporaryGroupRightStart_.y);
             int endPane = ComparePaneAtPoint(x, y);
@@ -15267,7 +15005,6 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         UpdateTitle();
         InvalidateVisibleComparePanes();
-        (void)0;
         return true;
     }
 
@@ -15287,40 +15024,6 @@ void RefreshUiFeedbackTicker() {
         compareThumbnailBrowserStates_[index].scrollRow = 0;
         compareThumbnailBrowserStates_[index].prefetchPending = true;
         if (roleWasVisible) RefreshCompareInspectionStateAfterMutation();
-    }
-
-    void SwapCompareRoleContent(CompareRole first, CompareRole second) {
-        if (first == second) return;
-        const std::size_t a = CompareRoleIndex(first);
-        const std::size_t b = CompareRoleIndex(second);
-        if (compareSession_.PendingSourceByRole()[a] || compareSession_.PendingSourceByRole()[b]) {
-            ShowToast(L"图片正在加载，请稍候");
-            return;
-        }
-        if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(false);
-        compareSession_.InvalidateLoadAndUpgrade(a);
-        compareSession_.InvalidateLoadAndUpgrade(b);
-        CancelCompareLoadIo(a);
-        CancelCompareLoadIo(b);
-        CancelCompareDetailUpgradeIo(a);
-        CancelCompareDetailUpgradeIo(b);
-        compareSession_.SwapPaneBusinessState(a, b);
-        std::swap(compareSession_.PaneBitmap()[a], compareSession_.PaneBitmap()[b]);
-        compareSession_.SwapInteractiveProxyImages(a, b);
-        std::swap(compareSession_.InteractiveProxyBitmap()[a], compareSession_.InteractiveProxyBitmap()[b]);
-        // A drag replaces pane content. The viewport belongs to the pane, not the
-        // file, so keep each pane's zoom/center stable instead of making the image
-        // jump to the other pane's transform. Any pending detail request was
-        // cancelled above and will be recomputed for the newly assigned content.
-        compareNavigationInputQpc_[a] = 0;
-        compareNavigationInputQpc_[b] = 0;
-        compareNavigationDrawMetricPending_[a] = false;
-        compareNavigationDrawMetricPending_[b] = false;
-        RefreshCompareInspectionStateAfterMutation();
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateVisibleComparePanes();
-        (void)0;
     }
 
 
@@ -15351,7 +15054,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool IsSingleImageCompareSession() const noexcept {
-        return workspaceMode_ == WorkspaceMode::Compare && !false;
+        return workspaceMode_ == WorkspaceMode::Compare;
     }
 
     bool IsSequenceWorkspace() const noexcept {
@@ -15377,10 +15080,6 @@ void RefreshUiFeedbackTicker() {
         if (temporaryGroupHoverIndex_ || temporaryGroupHoverControl_ != TemporaryGroupControl::None) {
             temporaryGroupHoverIndex_.reset();
             temporaryGroupHoverControl_ = TemporaryGroupControl::None;
-            changed = true;
-        }
-        if (compareVersionStripHoverIndex_) {
-            compareVersionStripHoverIndex_.reset();
             changed = true;
         }
         if (splitHoverBoundary_) {
@@ -15453,15 +15152,6 @@ void RefreshUiFeedbackTicker() {
         return WorkspaceSurface::Operation;
     }
 
-    bool WorkspaceStateConsistent() const noexcept {
-        if (pdfRuntime_.PageSelectionActive() && !pdfRuntime_.DocumentActive()) return false;
-        if (normalThumbnailBrowserState_.visible && workspaceMode_ != WorkspaceMode::Normal) return false;
-        if (editWorkspaceRuntime_.Active() && (pdfRuntime_.DocumentActive() || PsdQuickEditActive() || AiElementEditActive())) return false;
-        if (pdfRuntime_.DocumentActive() && workspaceMode_ != WorkspaceMode::Normal) return false;
-        if ((PsdQuickEditActive() || AiElementEditActive()) && workspaceMode_ != WorkspaceMode::Normal) return false;
-        return true;
-    }
-
     static bool SetControlVisibleIfChanged(HWND control, bool visible) {
         if (!control || !IsWindow(control)) return false;
         const bool current = IsWindowVisible(control) != FALSE;
@@ -15493,17 +15183,6 @@ void RefreshUiFeedbackTicker() {
         RECT client{};
         GetClientRect(hwnd_, &client);
         LONG top = std::max<LONG>(client.top, client.bottom - Ui(104));
-        if (false) {
-            const D2D1_RECT_F base = D2D1::RectF();
-            const D2D1_RECT_F animated = D2D1::RectF();
-            if (base.bottom > base.top) {
-                top = std::min<LONG>(top, static_cast<LONG>(std::floor(base.top - UiF(6.0f))));
-            }
-            if (animated.bottom > animated.top) {
-                top = std::min<LONG>(top, static_cast<LONG>(std::floor(animated.top - UiF(6.0f))));
-            }
-            top = std::max<LONG>(client.top, top);
-        }
         RECT dirty{client.left, top, client.right, client.bottom};
         InvalidateRect(hwnd_, &dirty, FALSE);
     }
@@ -18926,10 +18605,6 @@ void RefreshUiFeedbackTicker() {
                 ShowToast(L"对比仅支持 2D 图片");
                 return;
             }
-            if (hasClientPoint && false) {
-                ShowToast(L"请把图片拖到要替换的对比窗格上");
-                return;
-            }
             const int dropPane = hasClientPoint ? ComparePaneAtPoint(point.x, point.y) : -1;
             if (dropPane < 0) {
                 ShowToast(L"请把图片拖到要替换的对比窗格上");
@@ -18984,7 +18659,6 @@ void RefreshUiFeedbackTicker() {
             if (edgeComparePreviewZone_ != EdgeCompareDropZone::None || edgeComparePreviewAnimating_) {
                 SetEdgeComparePreviewZone(EdgeCompareDropZone::None);
             }
-            if (false) return S_OK;
             const int pane = ComparePaneAtPoint(clientPoint.x, clientPoint.y);
             if (pane >= 0 &&
                 BrowseContentKindForPath(edgeOleDropPath_) == BrowseContentKind::Image2D) {
@@ -19031,7 +18705,6 @@ void RefreshUiFeedbackTicker() {
         if (accepted && !openInNewWindow) {
             if (workspaceMode_ == WorkspaceMode::Compare) {
                 accepted = BrowseContentKindForPath(selected) == BrowseContentKind::Image2D &&
-                    !false &&
                     ComparePaneAtPoint(clientPoint.x, clientPoint.y) >= 0 &&
                     !autoCompareTransferActive_;
             } else if (workspaceMode_ == WorkspaceMode::Normal) {
@@ -20126,10 +19799,13 @@ void RefreshUiFeedbackTicker() {
         sequenceSession_.RemoveGpuReadyFrames(removed.removedReadySequenceFrames);
     }
 
-    bool SelectNormalGpuBitmap(
+    bool AcquireNormalGpuBitmap(
         const std::wstring& path,
         const std::shared_ptr<DecodedImage>& image,
+        ID2D1Bitmap** output,
         const FileIdentityRecord* knownIdentity = nullptr) {
+        if (!output) return false;
+        *output = nullptr;
         if (path.empty() || !image || SequenceActive() || IsCompareVisualMode()) return false;
         GpuFrameEntry found{};
         if (!imageCache_.PeekGpuFrame(path, found) || found.sequence || !found.bitmap ||
@@ -20145,9 +19821,19 @@ void RefreshUiFeedbackTicker() {
         }
         GpuFrameEntry touched{};
         if (!imageCache_.TouchGpuFrame(path, touched) || !touched.bitmap) return false;
-        SafeRelease(bitmap_);
         touched.bitmap->AddRef();
-        bitmap_ = touched.bitmap;
+        *output = touched.bitmap;
+        return true;
+    }
+
+    bool SelectNormalGpuBitmap(
+        const std::wstring& path,
+        const std::shared_ptr<DecodedImage>& image,
+        const FileIdentityRecord* knownIdentity = nullptr) {
+        ID2D1Bitmap* replacement = nullptr;
+        if (!AcquireNormalGpuBitmap(path, image, &replacement, knownIdentity) || !replacement) return false;
+        SafeRelease(bitmap_);
+        bitmap_ = replacement;
         imageCache_.SetCurrentCachePath(path);
         return true;
     }
@@ -20489,7 +20175,7 @@ void RefreshUiFeedbackTicker() {
     int ComparePaneAtPoint(int x, int y) const {
         // The toolbar floats above full-canvas compare panes. Its visual gaps are
         // still UI surface and must not pass drag/pan/drop events through to a pane.
-        if (ToolbarPanelContainsPoint(x, y) || false) return -1;
+        if (ToolbarPanelContainsPoint(x, y)) return -1;
         const auto rects = ComparePaneRects();
         for (int i = 0; i < ComparePaneCount(); ++i) {
             if (IsPointInsideRect(rects[static_cast<std::size_t>(i)], static_cast<float>(x), static_cast<float>(y))) return i;
@@ -20537,8 +20223,6 @@ void RefreshUiFeedbackTicker() {
 
     void ActivatePrefixCompareRule(const std::wstring& sourcePath) {
         compareSession_.SetPrefixRule(ComparePrefixBaseForPath(sourcePath));
-        if (compareSession_.PrefixRuleActive()) (void)0;
-        else (void)0;
     }
 
     std::wstring CompareRuleSuffixForFilename(const std::wstring& filename) const {
@@ -21443,17 +21127,6 @@ void RefreshUiFeedbackTicker() {
         if (started == 0u) return 1.0f;
         return fasticc::UiMotionRuntime::Progress(
             started, kThumbnailBrowserTransitionDurationMs);
-    }
-
-    D2D1_RECT_F CompareThumbnailBrowserAnimatedRect(int pane, const D2D1_RECT_F& finalSide) const noexcept {
-        if (!ComparePaneExplicitThumbnailBrowser(pane)) return finalSide;
-        const float p = std::clamp(CompareThumbnailBrowserTransitionProgress(pane), 0.0f, 1.0f);
-        const float cx = (finalSide.left + finalSide.right) * 0.5f;
-        const float cy = (finalSide.top + finalSide.bottom) * 0.5f;
-        const float scale = 0.90f + 0.10f * p;
-        const float halfW = (finalSide.right - finalSide.left) * 0.5f * scale;
-        const float halfH = (finalSide.bottom - finalSide.top) * 0.5f * scale;
-        return D2D1::RectF(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
     }
 
     bool CompareThumbnailBrowserSelectedContentReady(int pane) const {
@@ -22527,16 +22200,6 @@ void RefreshUiFeedbackTicker() {
 
     void UpdateCompareThumbnailBrowserHover(int x, int y) {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
-        if (false) {
-            for (int p = 0; p < ComparePaneCount(); ++p) {
-                const std::size_t roleIndex = CompareRoleIndex(CompareRoleAtPane(p));
-                if (compareThumbnailBrowserStates_[roleIndex].hoverItem) {
-                    compareThumbnailBrowserStates_[roleIndex].hoverItem.reset();
-                    InvalidateComparePane(p);
-                }
-            }
-            return;
-        }
         const int pane = ComparePaneAtPoint(x, y);
         bool tooltipUpdated = false;
         for (int p = 0; p < ComparePaneCount(); ++p) {
@@ -23622,7 +23285,6 @@ void RefreshUiFeedbackTicker() {
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) DrawOcrSelectionOverlay();
 
                 if (workspaceMode_ != WorkspaceMode::CompressionCompare) {
-                    if (false) (void)0;
                     // The legacy bottom thumbnail strip is retired. The toolbar list
                     // button and F now switch the actual image/pane area into the
                     // full thumbnail browser instead of adding another bottom panel.
@@ -23791,33 +23453,6 @@ void RefreshUiFeedbackTicker() {
             renderTarget_->DrawBitmap(snapshot, panel, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             renderTarget_->PopAxisAlignedClip();
         }
-    }
-
-    void DrawToolbarLiveResizeSnapshot() {
-        if (!renderTarget_ || !toolbarLiveResizeSnapshot_ ||
-            PsdQuickEditActive() || AiElementEditActive()) {
-            return;
-        }
-
-        const D2D1_SIZE_F source = toolbarLiveResizeSnapshot_->GetSize();
-        if (source.width <= 0.0f || source.height <= 0.0f) return;
-        const D2D1_RECT_F base = ToolbarPanelBaseRect();
-        const float availableWidth = std::max(1.0f, base.right - base.left);
-        const float scale = std::min(1.0f, availableWidth / source.width);
-        const float width = source.width * scale;
-        const float height = source.height * scale;
-        const float centerX = (base.left + base.right) * 0.5f;
-        const float hideDistance = height + UiF(static_cast<float>(kToolbarPanelMargin)) + UiF(6.0f);
-        const float offset = hideDistance * std::clamp(toolbarLiveResizeSnapshotProgress_, 0.0f, 1.0f);
-        const float bottom = base.bottom + offset;
-        const D2D1_RECT_F panel = D2D1::RectF(
-            centerX - width * 0.5f,
-            bottom - height,
-            centerX + width * 0.5f,
-            bottom);
-
-        DrawSharedPanelChrome(panel, fasticc::UiPanelChromeVariant::Toolbar);
-        DrawToolbarSnapshotBitmap(toolbarLiveResizeSnapshot_, panel);
     }
 
     void DrawToolbarBackground() {
@@ -24033,19 +23668,22 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (fitMode_ || actualZoom_ <= FitScale() * 1.02f) {
-            if (highDetailButtonState_ != HighDetailButtonState::Hidden) {
-                highDetailButtonState_ = HighDetailButtonState::Hidden;
-                highDetailButtonHovered_ = false;
-                InvalidateImageViewport();
-            }
-        } else {
-            if (highDetailButtonState_ == HighDetailButtonState::Hidden) {
-                highDetailButtonState_ = HighDetailButtonState::Visible;
+        if (highDetailPromoteInFlight_) {
+            if (highDetailButtonState_ != HighDetailButtonState::Loading) {
+                highDetailButtonState_ = HighDetailButtonState::Loading;
                 highDetailButtonHovered_ = false;
                 highDetailButtonStateStartedAt_ = GetTickCount64();
                 InvalidateImageViewport();
             }
+            return;
+        }
+        // >50 MP images intentionally expose the manual native-detail affordance
+        // even at Fit. Automatic zoom promotion remains demand-driven below.
+        if (highDetailButtonState_ != HighDetailButtonState::Visible) {
+            highDetailButtonState_ = HighDetailButtonState::Visible;
+            highDetailButtonHovered_ = false;
+            highDetailButtonStateStartedAt_ = GetTickCount64();
+            InvalidateImageViewport();
         }
     }
 
@@ -24069,21 +23707,24 @@ void RefreshUiFeedbackTicker() {
     }
 
     void TriggerHighDetailPromotion() {
-        if (files_.empty() || currentIndex_ >= files_.size() || !currentImage_) return;
+        if (files_.empty() || currentIndex_ >= files_.size() || !currentImage_ ||
+            !currentImageMatchesSource_ || !currentImage_->displayProxy || highDetailPromoteInFlight_) return;
+        CancelPendingFullUpgrade();
+        if (!EnsureUpgradeWorkerStarted()) {
+            highDetailButtonState_ = HighDetailButtonState::Visible;
+            highDetailButtonHovered_ = false;
+            fasticc::AppendDiagnosticLog(L"HIGH_DETAIL", L"upgrade worker unavailable; promotion remains retryable");
+            InvalidateImageViewport();
+            return;
+        }
+
         highDetailButtonState_ = HighDetailButtonState::Loading;
         highDetailButtonHovered_ = false;
         highDetailPromoteInFlight_ = true;
-
-        imageLoad_.AdvanceUpgradeEpoch();
-        viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);
-        imageLoad_.CancelQueuedUpgrade();
-        if (imageLoad_.UpgradeWorkerJoinable()) CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
-
         zoomDetailUpgradeInFlight_ = true;
         zoomDetailUpgradeGeneration_ = imageLoad_.CurrentGeneration();
         zoomDetailUpgradePath_ = files_[currentIndex_];
         QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);
-
         InvalidateImageViewport();
     }
 
@@ -24097,7 +23738,9 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         DemoteCurrentDetailToInteractiveProxyForGesture();
-        highDetailButtonState_ = HighDetailButtonState::Hidden;
+        highDetailPromoteInFlight_ = false;
+        highDetailButtonState_ = HighDetailButtonState::Visible;
+        highDetailButtonHovered_ = false;
         InvalidateImageViewport();
     }
 
@@ -24135,13 +23778,21 @@ void RefreshUiFeedbackTicker() {
         const float height = UiF(34.0f);
         const float radius = height * 0.5f;
 
-        const D2D1_RECT_F toolbar = ToolbarPanelRect();
+        const D2D1_RECT_F toolbar = ToolbarPanelBaseRect();
         RECT client{};
         GetClientRect(hwnd_, &client);
-        const float centerX = static_cast<float>(client.left + client.right) * 0.5f;
-        const float top = toolbar.bottom + UiF(12.0f);
+        const float clientLeft = static_cast<float>(client.left);
+        const float clientRight = static_cast<float>(client.right);
+        const float clientTop = static_cast<float>(client.top);
+        const float clientBottom = static_cast<float>(client.bottom);
+        const float clampedWidth = std::min(width, std::max(UiF(80.0f), clientRight - clientLeft - UiF(24.0f)));
+        const float centerX = (clientLeft + clientRight) * 0.5f;
+        const float bottom = std::clamp(
+            toolbar.top - UiF(12.0f), clientTop + height + UiF(12.0f), clientBottom - UiF(12.0f));
+        const float top = bottom - height;
 
-        const D2D1_RECT_F rect = D2D1::RectF(centerX - width * 0.5f, top, centerX + width * 0.5f, top + height);
+        const D2D1_RECT_F rect = D2D1::RectF(
+            centerX - clampedWidth * 0.5f, top, centerX + clampedWidth * 0.5f, bottom);
         highDetailButtonRect_ = rect;
 
         float bgOpacity = 0.88f;
@@ -25683,7 +25334,6 @@ void RefreshUiFeedbackTicker() {
         ClearThumbnailBitmaps();
         ClearThumbnailImageCache();
         ClearGpuFrameCache();
-        autoOptimizeCache_.clear();
         temporaryGroupRuntime_.ClearFallbackImages();
         temporaryGroupRuntime_.ClearSourceFingerprints();
         ++animationColorWindowGeneration_;
@@ -26439,8 +26089,6 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
         } else if (normalThumbnailBrowserState_.visible) {
             InvalidateImageViewport();
-        } else if (false) {
-            (void)0;
         }
         ShowToast(refresh ? L"文件夹刷新中断，已保留当前列表" : L"文件夹扫描中断，可继续浏览当前图片");
     }
@@ -26601,10 +26249,6 @@ void RefreshUiFeedbackTicker() {
             ShowToast(message);
         }
         CompletePendingPrefixCompareAfterFolderScan();
-        if (workspaceMode_ == WorkspaceMode::Compare && compareSession_.PrefixRuleActive()) {
-            const std::wstring original = CompareRoleNewestFilePath(CompareRole::Original);
-            if (!original.empty()) (void)0;
-        }
         UpdateToolbarState();
         UpdateTitle();
         if (refresh) {
@@ -26615,8 +26259,6 @@ void RefreshUiFeedbackTicker() {
             // HWND here produced the delayed "second flash" even though no image
             // changed. Only an open thumbnail wall needs the newly discovered cells.
             InvalidateImageViewport();
-        } else if (false) {
-            (void)0;
         }
     }
 
@@ -26895,19 +26537,45 @@ void RefreshUiFeedbackTicker() {
         const HRESULT hr = pendingForeground_.stagingBitmap->CopyFromMemory(
             &destRect, src, static_cast<UINT>(width * 4u));
         if (FAILED(hr)) {
+            const std::wstring fallbackPath = pendingForeground_.path;
             const std::shared_ptr<DecodedImage> fallbackImage = pendingForeground_.image;
             const FileIdentityRecord fallbackIdentity = pendingForeground_.identity;
             const std::shared_ptr<DecodedImage> fallbackBaseline = pendingForeground_.baselineImage;
-            const bool pendingDefaultView = pendingForeground_.pendingDefaultView;
+            const bool applyPendingDefaultView = pendingForeground_.pendingDefaultView;
             CancelPendingForegroundPresentation();
-            currentImage_ = fallbackImage;
-            currentImageMatchesSource_ = true;
-            RefreshCurrentImageFileInfo(&fallbackIdentity);
-            if (pendingDefaultView) {
-                ApplyConfiguredInitialView();
-            }
-            if (SUCCEEDED(RecreateD2DBitmap()) && bitmap_) {
+
+            ID2D1Bitmap* replacement = nullptr;
+            const HRESULT fallbackHr = fallbackImage
+                ? CreateBitmapForImage(*fallbackImage, &replacement)
+                : E_FAIL;
+            if (SUCCEEDED(fallbackHr) && replacement &&
+                SamePath(fallbackPath, CurrentSourcePath())) {
+                SafeRelease(bitmap_);
+                bitmap_ = replacement;
+                replacement = nullptr;
+                currentImage_ = fallbackImage;
+                currentImageMatchesSource_ = true;
+                displayedSourceIdentity_ = fallbackIdentity;
+                displayedSourceIdentityPath_ = fallbackPath;
+                RefreshCurrentImageFileInfo(&fallbackIdentity);
+                if (applyPendingDefaultView) {
+                    ApplyConfiguredInitialView();
+                    pendingDefaultView_ = false;
+                }
                 CommitNormalForegroundImage(fallbackImage, fallbackIdentity, false, fallbackBaseline);
+            } else {
+                SafeRelease(replacement);
+                currentImageMatchesSource_ = currentImageMatchesSource_ &&
+                    SamePath(displayedSourceIdentityPath_, CurrentSourcePath());
+                navigationAwaitingNewFrame_ = false;
+                FinalizeExpiredNavigationFeedback();
+                RefreshUiFeedbackTicker();
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"PRESENT",
+                    L"cooperative fallback failed hr=" + std::to_wstring(static_cast<long>(fallbackHr)) +
+                    L" source=" + CurrentSourcePath());
+                UpdateTitle();
+                InvalidateImagePresentation();
             }
             return;
         }
@@ -26924,20 +26592,27 @@ void RefreshUiFeedbackTicker() {
             CancelPendingForegroundPresentation();
             return;
         }
+        const std::wstring path = pendingForeground_.path;
         const std::shared_ptr<DecodedImage> image = pendingForeground_.image;
         const FileIdentityRecord identity = pendingForeground_.identity;
         const std::shared_ptr<DecodedImage> baselineOverride = pendingForeground_.baselineImage;
-        const bool pendingDefaultView = pendingForeground_.pendingDefaultView;
+        const bool applyPendingDefaultView = pendingForeground_.pendingDefaultView;
         ID2D1Bitmap* finalBitmap = pendingForeground_.stagingBitmap;
         pendingForeground_.stagingBitmap = nullptr;
         pendingForeground_.active = false;
 
+        if (!SamePath(path, CurrentSourcePath())) {
+            SafeRelease(finalBitmap);
+            return;
+        }
         SafeRelease(bitmap_);
         bitmap_ = finalBitmap;
         currentImage_ = image;
         currentImageMatchesSource_ = true;
+        displayedSourceIdentity_ = identity;
+        displayedSourceIdentityPath_ = path;
         RefreshCurrentImageFileInfo(&identity);
-        if (pendingDefaultView) {
+        if (applyPendingDefaultView) {
             ApplyConfiguredInitialView();
             pendingDefaultView_ = false;
         }
@@ -27013,77 +26688,81 @@ void RefreshUiFeedbackTicker() {
         const std::shared_ptr<DecodedImage>& baselineOverride = nullptr) {
         CancelDelayedLoadOverlay();
         loadStatusOverlayText_.clear();
+        if (!image) return;
+
         const std::shared_ptr<DecodedImage> previousImage = currentImage_;
         const bool previousMatchesSource = currentImageMatchesSource_;
-        currentImage_ = image;
-        RefreshCurrentImageFileInfo(knownIdentity);
-        if (pendingDefaultView_) {
-            ApplyConfiguredInitialView();
-            pendingDefaultView_ = false;
-        }
-        currentImageMatchesSource_ = true;
-        currentAnimationFrame_ = 0;
+        const std::wstring previousDisplayedPath = displayedSourceIdentityPath_;
         const std::wstring displayedPath = CurrentSourcePath();
-        if (!displayedPath.empty() &&
-            (!displayedSourceIdentity_.valid || !SamePath(displayedSourceIdentityPath_, displayedPath))) {
-            displayedSourceIdentity_ = (knownIdentity && knownIdentity->valid)
-                ? *knownIdentity : CachedFolderIdentity(displayedPath);
-            displayedSourceIdentityPath_ = displayedPath;
-        }
+        FileIdentityRecord candidateIdentity = (knownIdentity && knownIdentity->valid)
+            ? *knownIdentity : CachedFolderIdentity(displayedPath);
+
+        // Keep the already-presented image/bitmap logically paired until a complete
+        // replacement bitmap exists. Navigation changes currentIndex_ before decode
+        // completes, so mutating currentImage_ first can otherwise create a false
+        // "new source + old GPU bitmap" presentation after an upload failure.
+        ID2D1Bitmap* preparedBitmap = nullptr;
         const bool usedNormalGpuCache = !SequenceActive() && !IsCompareVisualMode() &&
-            SelectNormalGpuBitmap(displayedPath, image, knownIdentity);
+            AcquireNormalGpuBitmap(displayedPath, image, &preparedBitmap, knownIdentity);
         if (!usedNormalGpuCache && ShouldUseCooperativePresentation(image)) {
             if (BeginCooperativeForegroundPresentation(
-                    displayedPath, image, knownIdentity, baselineOverride, previousImage, previousMatchesSource)) {
+                    displayedPath, image, knownIdentity, baselineOverride,
+                    previousImage, previousMatchesSource)) {
                 return;
             }
         }
-        const HRESULT hr = usedNormalGpuCache ? S_OK : RecreateD2DBitmap();
-        if (SUCCEEDED(hr) && bitmap_) {
-            if (baselineOverride) {
-                diskBaselineImage_ = baselineOverride;
-            } else {
-                diskBaselineImage_ = currentImage_;
+        const HRESULT hr = usedNormalGpuCache
+            ? S_OK
+            : CreateBitmapForImage(*image, &preparedBitmap);
+        if (SUCCEEDED(hr) && preparedBitmap) {
+            SafeRelease(bitmap_);
+            bitmap_ = preparedBitmap;
+            preparedBitmap = nullptr;
+            currentImage_ = image;
+            currentImageMatchesSource_ = true;
+            currentAnimationFrame_ = 0;
+            displayedSourceIdentity_ = candidateIdentity;
+            displayedSourceIdentityPath_ = displayedPath;
+            RefreshCurrentImageFileInfo(knownIdentity);
+            if (pendingDefaultView_) {
+                ApplyConfiguredInitialView();
+                pendingDefaultView_ = false;
             }
-            CommitNormalForegroundImage(
-                image,
-                (knownIdentity && knownIdentity->valid) ? *knownIdentity : displayedSourceIdentity_,
-                usedNormalGpuCache,
-                baselineOverride);
-            // Normal foreground presentation commits playback via CommitNormalForegroundImage, which calls StartGifAnimation();
+            if (usedNormalGpuCache) imageCache_.SetCurrentCachePath(displayedPath);
+            diskBaselineImage_ = baselineOverride ? baselineOverride : currentImage_;
+            CommitNormalForegroundImage(image, candidateIdentity, usedNormalGpuCache, baselineOverride);
             return;
-        } else {
-            // Keep the previous bounded proxy and its already-created D2D bitmap.
-            // A large detail upgrade must never turn a viewable image blank merely
-            // because the GPU cannot allocate a texture at that dimension.
-            currentImage_ = previousImage;
-            currentImageMatchesSource_ = previousMatchesSource;
-            RefreshCurrentImageFileInfo();
-            if (!currentImage_ || !bitmap_) {
-                StopGifAnimation();
-                StopSequenceTimer();
-                currentImage_.reset();
-                currentImageMatchesSource_ = false;
-                SetErrorTitle(L"无法创建显示图像");
-                QueueDeferredFolderScanMessage();
-                QueueDeferredStartupInitialization();
-            } else {
-                UpdateTitle();
-            }
         }
-        // Finalize F only from a committed image/timer path. Doing this before
-        // the presentation invalidation lets the new bitmap and browser teardown
-        // land in the same frame instead of producing a later flash.
+
+        SafeRelease(preparedBitmap);
+        // Preserve the old presentation as one unit. It is only still a truthful
+        // presentation of the selected source when the source path itself did not
+        // change (for example a failed same-image detail promotion).
+        currentImage_ = previousImage;
+        currentImageMatchesSource_ = previousMatchesSource &&
+            SamePath(previousDisplayedPath, displayedPath);
+        if (!currentImage_ || !bitmap_) {
+            StopGifAnimation();
+            StopSequenceTimer();
+            currentImage_.reset();
+            currentImageMatchesSource_ = false;
+            SetErrorTitle(L"无法创建显示图像");
+            QueueDeferredFolderScanMessage();
+            QueueDeferredStartupInitialization();
+        } else {
+            RefreshCurrentImageFileInfo();
+            UpdateTitle();
+        }
+        navigationAwaitingNewFrame_ = false;
+        FinalizeExpiredNavigationFeedback();
+        RefreshUiFeedbackTicker();
+        fasticc::AppendDiagnosticLogVerbose(
+            L"PRESENT",
+            L"foreground bitmap commit failed hr=" + std::to_wstring(static_cast<long>(hr)) +
+            L" source=" + displayedPath);
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
-        // ImagePresentationInvalidationRect() resolves to the complete image canvas
-        // once a bitmap is committed, so source swaps repaint old and new geometry
-        // without touching the unrelated toolbar child band.
         InvalidateImagePresentation();
-        // If this frame was the 720px fast-navigation result and the key/timer
-        // already settled while it was decoding, immediately queue the normal
-        // foreground quality. This closes the late-result race that could leave
-        // the viewer permanently on the browse thumbnail.
         PromoteSettledBrowsePreviewIfNeeded();
     }
 
@@ -27414,6 +27093,10 @@ void RefreshUiFeedbackTicker() {
                 DisplayLoadedImage(result->image, &storedIdentity);
                 loadStatusOverlayText_.clear();
                 UpdateTitle();
+                if (IsPsdExtension(result->path) && currentImage_ && currentImage_->displayProxy &&
+                    currentImageMatchesSource_) {
+                    ArmCurrentFullUpgrade(250u, 0u);
+                }
                 // Keep the foreground proxy as the fast first-paint surface.
                 // Detail promotion is demand-driven by zoom: it starts only when
                 // visible pixels approach this proxy's native resolution.
@@ -27442,6 +27125,11 @@ void RefreshUiFeedbackTicker() {
                 }
                 if (rawActualSizeRequest) {
                     imageLoad_.ClearRawActualSizeUpgrade();
+                }
+                if (highDetailPromoteInFlight_) {
+                    highDetailPromoteInFlight_ = false;
+                    highDetailButtonState_ = HighDetailButtonState::Visible;
+                    highDetailButtonHovered_ = false;
                 }
                 loadStatusOverlayText_.clear();
                 fasticc::AppendDiagnosticLog(L"UPGRADE", L"full failed generation=" +
@@ -29475,25 +29163,6 @@ void RefreshUiFeedbackTicker() {
         LayoutToolbarButtons(); UpdateToolbarState(); InvalidateImageViewport();
     }
 
-    void ExitPdfDocument() {
-        if (!pdfRuntime_.DocumentActive()) return;
-        if (ocrOverlay_.UsesSplitWorkspace()) CloseOcrWorkspace();
-        BeginToolbarContentTransition();
-        CancelPdfAsyncOperations();
-        ResetPdfPageSelectionDrag();
-        pdfRuntime_.ExitDocumentSession();
-        pdfScrollIndicatorActive_ = false;
-        pdfScrollIndicatorStartedAt_ = 0u;
-        pdfScrollIndicatorLastActivityAt_ = 0u;
-        pdfSelectionTransitionActive_ = false;
-        pdfSelectionTransitionClosing_ = false;
-        ClearPdfThumbnailCache();
-        loadStatusOverlayText_.clear();
-        LayoutToolbarButtons(); UpdateToolbarState();
-        // Normal browsing always represents a PDF by its first page.
-        LoadCurrent(false);
-    }
-
     void CleanupOldPdfPhotoshopTempDirectories(const std::filesystem::path& root) const {
         std::error_code ec;
         if (!std::filesystem::exists(root, ec)) return;
@@ -30715,7 +30384,6 @@ void RefreshUiFeedbackTicker() {
         // Loading feedback belongs to the pane being replaced. Repainting every
         // pane here makes unrelated, already-stable panes flash on each key press.
         InvalidateComparePane(targetPane);
-        (void)0;
     }
 
     bool DetectSequenceForCurrent() {
@@ -31041,14 +30709,6 @@ void RefreshUiFeedbackTicker() {
         return imageCache_.PrefetchInFlightSatisfies(path, epoch, maximumEdge, sequenceProxy);
     }
 
-    bool PrefetchPathInFlightLocked(const std::wstring& path, uint64_t epoch) const {
-        return imageCache_.IsPrefetchPathInFlight(path, epoch);
-    }
-
-    bool PrefetchPathAnyEpochInFlightLocked(const std::wstring& path) const {
-        return imageCache_.IsPrefetchPathAnyEpochInFlight(path);
-    }
-
     bool IsSequenceFrameFailed(size_t index) {
         if (SequenceUsesEmbeddedAnimation()) return false;
         if (index >= sequenceSession_.Frames().size()) return false;
@@ -31285,13 +30945,6 @@ void RefreshUiFeedbackTicker() {
             // higher-quality in-memory version replaces it immediately.
             QueueDirtyTemporaryGroupThumbnailCacheWrites();
             InvalidateTemporaryGroupVisuals();
-        }
-        if (false) {
-            // Version-display thumbnails share the normal prefetch cache. A
-            // completed worker must repaint the light-gray version display instead of waiting
-            // for the next pointer movement.
-            (void)0;
-            (void)0;
         }
         if (workspaceMode_ == WorkspaceMode::Compare) {
             // Empty compare panes are also thumbnail consumers. Previously their
@@ -32816,7 +32469,7 @@ void RefreshUiFeedbackTicker() {
         for (auto& reading : compareColorSamplerReadings_) reading = {};
         colorSamplerReading_ = {};
 
-        if (TemporaryGroupPanelContainsPoint(x, y) || false) {
+        if (TemporaryGroupPanelContainsPoint(x, y)) {
             if (invalidate) {
                 for (const auto& reading : previous) InvalidateColorSamplerRect(reading.overlayRect);
             }
@@ -32879,7 +32532,7 @@ void RefreshUiFeedbackTicker() {
 
     bool ReadColorSamplerAtPoint(int x, int y, ColorSamplerReading& reading) const {
         reading = {};
-        if (TemporaryGroupPanelContainsPoint(x, y) || false) return false;
+        if (TemporaryGroupPanelContainsPoint(x, y)) return false;
         std::shared_ptr<DecodedImage> image;
         D2D1_RECT_F destination{};
         const std::vector<BYTE>* pixels = nullptr;
@@ -38642,8 +38295,7 @@ void RefreshUiFeedbackTicker() {
                 compareSession_.ClearAllPendingLoadsAndInvalidate();
                 SetWorkspaceMode(WorkspaceMode::Normal);
                 ClearComparePanes();
-                (void)0;
-                currentImage_.reset();
+                        currentImage_.reset();
                 currentImageMatchesSource_ = false;
                 SafeRelease(bitmap_);
                 LayoutToolbarButtons();
@@ -38659,8 +38311,7 @@ void RefreshUiFeedbackTicker() {
                 InvalidateImageViewport();
                 return;
             }
-            (void)0;
-            ClearCompareRoleContent(result->compareRole);
+                ClearCompareRoleContent(result->compareRole);
             InvalidateVisibleComparePanes();
             UpdateToolbarState();
             return;
@@ -39788,127 +39439,6 @@ void RefreshUiFeedbackTicker() {
         return SUCCEEDED(CreateBitmapForImage(*autoOptimizeComposite_, &autoOptimizeBitmap_)) && autoOptimizeBitmap_;
     }
 
-    void ToggleAutoOptimize() {
-        if (workspaceMode_ != WorkspaceMode::Normal) return;
-        if (!IsCurrentImageReadyForEditing() || IsCompareVisualMode() || compression_.busy) return;
-        if (autoOptimizeBusy_) return;
-        if (autoOptimizeEnabled_) {
-                PushUndoSnapshot();
-            autoOptimizeEnabled_ = false;
-            strengthPopupVisible_ = false;
-            RefreshStrengthButtonVisibility();
-            dirty_ = autoOptimizeBaseDirty_;
-            if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            UpdateToolbarState();
-            UpdateTitle();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-
-        if (autoOptimizeInputImage_ && autoOptimizeSource_ && autoOptimizeLuminanceFull_ && autoOptimizeColorFull_ &&
-            currentImage_ == autoOptimizeInputImage_) {
-                PushUndoSnapshot();
-            autoOptimizeEnabled_ = true;
-            if (!autoOptimizeBitmap_ && !RefreshAutoOptimizeBitmap()) {
-                autoOptimizeEnabled_ = false;
-                        return;
-            }
-            RefreshStrengthButtonVisibility();
-            dirty_ = autoOptimizeBaseDirty_ || autoOptimizeLuminanceStrength_ > 0 || autoOptimizeColorStrength_ > 0;
-            if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            UpdateToolbarState();
-            UpdateTitle();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-            return;
-        }
-        // ResetEditSession clears the active preview when navigating, but the
-        // expensive components remain in a small identity/revision keyed LRU.
-        if (RestoreAutoOptimizeFromCache()) return;
-
-        PushUndoSnapshot();
-        ReapAuxiliaryThreads();
-        // Restore replacement hook: once this entry point runs the measured Restore
-        // pipeline, call BeginRestoreProcessingProgress(source->width, source->height, ...).
-        // Do not reuse that ETA for this legacy proxy algorithm; it has a different cost model.
-        autoOptimizeBusy_ = true;
-        autoOptimizeGeneratingFull_.store(false);
-        autoOptimizeBaseDirty_ = dirty_;
-        strengthPopupVisible_ = false;
-        autoOptimizeInputImage_.reset();
-        autoOptimizeSource_.reset();
-        autoOptimizeFull_.reset();
-        autoOptimizeLuminanceFull_.reset();
-        autoOptimizeColorFull_.reset();
-        autoOptimizeComposite_.reset();
-        ClearAutoOptimizeDragPreview();
-        SafeRelease(autoOptimizeBitmap_);
-        const auto restoreRequest = editWorkspaceRuntime_.BeginRestoreRequest(
-            editWorkspaceRuntime_.Recipe().revision);
-        const std::wstring path = CurrentSourcePath();
-        const std::shared_ptr<DecodedImage> source = currentImage_;
-        const std::shared_ptr<DecodedImage> recipeBase = editWorkspaceRuntime_.RecipeSourceImage() ? editWorkspaceRuntime_.RecipeSourceImage() : currentImage_;
-        const UINT previewEdge = std::max<UINT>(1u, CurrentInteractiveProxyEdge());
-        loadStatusOverlayText_ = L"正在生成自动优化预览…";
-        UpdateToolbarState();
-        UpdateTitle();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        try {
-            auto pending = std::make_unique<AutoOptimizeAsyncResult>();
-            auxiliaryThreads_.emplace_back(
-                [this, restoreRequest, path, source, recipeBase, previewEdge, result = std::move(pending)]() mutable {
-                    fasticc::PrepareCurrentThreadCrashDiagnostics();
-                    fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Interactive);
-                    result->requestId = restoreRequest.requestId;
-                    result->generation = restoreRequest.generation;
-                    result->sourceRevision = restoreRequest.sourceRevision;
-                    result->path = path;
-                    result->source = source;
-                    result->recipeBase = recipeBase;
-                    const auto cancelled = [this, restoreRequest]() {
-                        return shuttingDown_.load() ||
-                            !editWorkspaceRuntime_.IsRestoreRequestCurrent(restoreRequest);
-                    };
-                    try {
-                        result->previewSource = fasticc::BuildPreviewProxy(*source, previewEdge, cancelled, false);
-                        if (result->previewSource && fasticc::BuildAutoOptimizePlan(
-                                *result->previewSource, result->plan, cancelled) && !cancelled()) {
-                            fasticc::BuildAutoOptimizeComponents(
-                                *result->previewSource, result->plan,
-                                result->luminanceOptimized, result->colorOptimized, cancelled, false,
-                                &restoreExecutionService_, &result->restoreDiagnostics);
-                        }
-                    } catch (const std::bad_alloc&) {
-                        result->error = L"内存不足，无法生成自动优化结果。";
-                    } catch (...) {
-                        result->error = L"自动优化过程中发生异常。";
-                    }
-                    if (PostMessageW(
-                            hwnd_, kMessageAutoOptimizeReady, 0,
-                            reinterpret_cast<LPARAM>(result.get()))) {
-                        result.release();
-                    }
-                });
-        } catch (...) {
-            autoOptimizeBusy_ = false;
-            autoOptimizeGeneratingFull_.store(false);
-            loadStatusOverlayText_.clear();
-            autoOptimizeBaseDirty_ = false;
-            autoOptimizeInputImage_.reset();
-            autoOptimizeSource_.reset();
-            autoOptimizeFull_.reset();
-            autoOptimizeLuminanceFull_.reset();
-            autoOptimizeColorFull_.reset();
-            autoOptimizeComposite_.reset();
-            DiscardLatestUndoSnapshotIfImage(source);
-            UpdateToolbarState();
-            UpdateTitle();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-            ShowCenteredMessageBox(
-                hwnd_, L"无法启动自动优化后台任务。", L"Qiewer",
-                MB_OK | MB_ICONERROR);
-        }
-    }
-
     void HandleAutoOptimizeReady(AutoOptimizeAsyncResult* rawResult) {
         // Matching Restore replacement hook: call EndProcessingProgress() only when the
         // measured processing task has actually returned; failure/cancel uses CancelProcessingProgress().
@@ -39987,7 +39517,6 @@ void RefreshUiFeedbackTicker() {
         } else {
             dirty_ = autoOptimizeBaseDirty_ || autoOptimizeLuminanceStrength_ > 0 || autoOptimizeColorStrength_ > 0;
             if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            StoreAutoOptimizeCacheEntry();
         }
         RefreshStrengthButtonVisibility();
         UpdateToolbarState();
@@ -40245,24 +39774,6 @@ void RefreshUiFeedbackTicker() {
         MaybeUpgradeComparePane(sourcePane);
     }
 
-    void SyncComparePanFrom(int sourcePane) {
-        if (sourcePane < 0 || sourcePane >= ComparePaneCount()) return;
-        const std::size_t sourceIndex = CompareStorageIndexForPane(sourcePane);
-        const auto visible = CompareVisibleStorageIndices();
-        compareSession_.ApplyPan(
-            sourceIndex, compareSession_.CenterU()[sourceIndex], compareSession_.CenterV()[sourceIndex],
-            visible.first, visible.second);
-    }
-
-    void SyncCompareZoomFrom(int sourcePane, float multiplicativeFactor) {
-        if (sourcePane < 0 || sourcePane >= ComparePaneCount()) return;
-        const std::size_t sourceIndex = CompareStorageIndexForPane(sourcePane);
-        const auto visible = CompareVisibleStorageIndices();
-        compareSession_.ApplyZoom(
-            sourceIndex, compareSession_.ZoomFactor()[sourceIndex], compareSession_.CenterU()[sourceIndex],
-            compareSession_.CenterV()[sourceIndex], multiplicativeFactor, visible.first, visible.second);
-    }
-
     void DemoteCompareDetailToInteractiveProxiesForGesture() {
         if (!IsCompareVisualMode()) return;
         for (std::size_t index = 0; index < compareSession_.PaneImage().size(); ++index) {
@@ -40392,7 +39903,7 @@ void RefreshUiFeedbackTicker() {
             panning_ ||
             temporaryGroupRightTracking_ || temporaryGroupDragging_ || temporaryGroupPressedIndex_.has_value() ||
             temporaryGroupPressedControl_ != TemporaryGroupControl::None ||
-            ComparePaneReplacementPending() || compareVersionStripPressedIndex_.has_value() || compareVersionStripDragging_ ||
+            ComparePaneReplacementPending() ||
             strengthSliderDragging_ >= 0 || (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) ||
             compareTransferCommitClosing_ || shuttingDown_.load();
     }
@@ -40717,7 +40228,6 @@ void RefreshUiFeedbackTicker() {
         LayoutToolbarButtons();
         UpdateToolbarState();
         InvalidateVisibleComparePanes();
-        (void)0;
 
         const bool empty = fillCount == 0u;
         const bool reportEmpty = autoCompareReportEmpty_;
@@ -40876,7 +40386,6 @@ void RefreshUiFeedbackTicker() {
         compareSession_.ClearAllPendingLoadsAndInvalidate();
         SetWorkspaceMode(WorkspaceMode::Normal);
         ClearComparePanes();
-        (void)0;
         if (currentImage_ && currentImage_->IsAnimated()) StartGifAnimation(true);
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -40955,7 +40464,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void RememberDirectCompareRecallBeforeExit() {
-        if (!compareSession_.DirectRecallSession() || false) {
+        if (!compareSession_.DirectRecallSession()) {
             ClearDirectCompareRecall();
             return;
         }
@@ -41404,7 +40913,6 @@ void RefreshUiFeedbackTicker() {
         compareSession_.SetDirectRecallSession(false);
         SetWorkspaceMode(WorkspaceMode::Normal);
         ClearComparePanes();
-        (void)0;
 
         if (sameUnderlyingNormal) {
             SafeRelease(adoptedBitmap);
@@ -41456,7 +40964,6 @@ void RefreshUiFeedbackTicker() {
         const std::wstring originalDisplayName = originalPath.empty()
             ? (transientSourceDisplayName_.empty() ? L"原图" : transientSourceDisplayName_)
             : std::filesystem::path(originalPath).filename().wstring();
-        (void)0;
         ClearComparePanes();
         compareSession_.SetDirectRecallSession(true);
         SetWorkspaceMode(WorkspaceMode::Compare);
@@ -41856,7 +41363,6 @@ void RefreshUiFeedbackTicker() {
             RollbackInitialCompareSession();
         }
         if (pane >= 0) InvalidateComparePane(pane);
-        (void)0;
         UpdateToolbarState();
         ShowToast(L"对比图片加载任务中断，请重试");
     }
@@ -41886,8 +41392,7 @@ void RefreshUiFeedbackTicker() {
                 roleIndex == CompareRoleIndex(CompareRole::Compare1);
             if (edgeInitialDrop) edgeCompareInitialDropPending_ = false;
             if (initialPopulateFailure) RollbackInitialCompareSession();
-            (void)0;
-            if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
+                if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
                 ShowToast(L"对应版本加载失败，已保留当前窗格");
             } else {
                 ShowCenteredMessageBox(hwnd_, L"对比图片无法打开。", L"Qiewer", MB_OK | MB_ICONWARNING);
@@ -41913,8 +41418,7 @@ void RefreshUiFeedbackTicker() {
             if (initialPopulateFailure) RollbackInitialCompareSession();
             const int failedPane = ComparePaneForRole(static_cast<CompareRole>(roleIndex));
             if (failedPane >= 0) FinalizeCompareThumbnailBrowserCloseIfReady(failedPane, true);
-            (void)0;
-            if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
+                if (result->loadReason == static_cast<std::uint8_t>(CompareLoadReason::Navigation)) {
                 ShowToast(L"对应版本无法显示，已保留当前窗格");
             } else {
                 ShowCenteredMessageBox(hwnd_, L"对比图片太大或无法创建显示纹理。", L"Qiewer", MB_OK | MB_ICONWARNING);
@@ -41989,11 +41493,7 @@ void RefreshUiFeedbackTicker() {
                 // version display. This keeps edge-drop, pane picker and OLE drop
                 // consistent with startup/shell-created version comparisons.
                 ActivatePrefixCompareRule(originalPath);
-            } else {
-                (void)0;
             }
-        } else {
-            (void)0;
         }
         RefreshCompareInspectionStateAfterMutation();
         if (pane >= 0) FinalizeCompareThumbnailBrowserCloseIfReady(pane, false);
@@ -42001,7 +41501,6 @@ void RefreshUiFeedbackTicker() {
         if (role == CompareRole::Original) UpdateTitle();
         if (colorSamplerActive_ || compareDifferencePreviewActive_) InvalidateVisibleComparePanes();
         else if (pane >= 0) InvalidateComparePane(pane);
-        (void)0;
     }
 
     void QueueComparePaneUpgrade(int pane, UINT maximumEdge) {
@@ -45882,7 +45381,6 @@ void StartCustomCompression() {
         ReloadBitmapsAfterDeviceLoss();
         QueueAdjacentPrefetch();
         QueueTemporaryGroupPrefetch();
-        if (false) (void)0;
     }
 
     void StartMonitorColorRefreshWorker() {
@@ -46314,7 +45812,8 @@ void StartCustomCompression() {
         bool sequenceProxy,
         bool backgroundPrefetch,
         const std::function<bool()>& shouldCancel = {},
-        const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {}) {
+        const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {},
+        bool foregroundPreview = false) {
         if (qiewer::integration::DecideBrowseRoute(path, false).route ==
             qiewer::integration::BrowseRoute::ModelPlaceholder) {
             const UINT modelPreviewEdge = maximumEdge == 0u ? 1600u :
@@ -46380,7 +45879,8 @@ void StartCustomCompression() {
                 sequenceProxy,
                 backgroundPrefetch,
                 shouldCancel,
-                onProgressiveDraft);
+                onProgressiveDraft,
+                foregroundPreview);
         }
 
         const bool fullResolutionRequest = maximumEdge == 0u && !backgroundPrefetch;
@@ -46974,6 +46474,12 @@ void StartCustomCompression() {
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         imageLoad_.ClearPendingFullUpgrade();
         ResetZoomDetailUpgradeState();
+        if (highDetailPromoteInFlight_ || highDetailButtonState_ == HighDetailButtonState::Loading) {
+            highDetailPromoteInFlight_ = false;
+            highDetailButtonState_ = HighDetailButtonState::Visible;
+            highDetailButtonHovered_ = false;
+            InvalidateImageViewport();
+        }
         // loadGeneration only changes when switching files. Zoom changes happen
         // within one load generation, so they need their own cancellation epoch.
         // Bumping it makes an already-running upgrade cooperatively abort and also
@@ -47351,7 +46857,8 @@ void StartCustomCompression() {
                                     result->image.reset();
                                     result->result = DecodePath(
                                         factory, request.path, request.monitorProfilePath, result->image,
-                                        request.maximumEdge, request.sequenceProxy, false, cancelled);
+                                        request.maximumEdge, request.sequenceProxy, false, cancelled, {},
+                                        request.foregroundPreview);
                                 } else if (!result->image->srgbPixels.empty()) {
                                     const HRESULT profileHr = ConvertSrgbPixelsForMonitor(
                                         factory, result->image->width, result->image->height,
@@ -47385,7 +46892,8 @@ void StartCustomCompression() {
                                     : std::function<void(std::shared_ptr<DecodedImage>)>();
                                 result->result = DecodePath(
                                     factory, request.path, request.monitorProfilePath, result->image,
-                                    request.maximumEdge, request.sequenceProxy, false, cancelled, onDraft);
+                                    request.maximumEdge, request.sequenceProxy, false, cancelled, onDraft,
+                                    request.foregroundPreview);
                             }
                         } else {
                             result->result = E_FAIL;
@@ -48193,6 +47701,7 @@ private:
     bool liveWindowResizeActive_ = false;
     bool toolbarSuppressedForLiveWindowResize_ = false;
     bool toolbarRevealBlockedUntilZoneExit_ = false;
+    bool toolbarHiddenBeforeExternalDeactivate_ = false;
     bool resumeGifAfterMinimize_ = false;
     bool resumeSequenceAfterMinimize_ = false;
     mutable fasticc::UiMotionRuntime uiMotionRuntime_;
@@ -48648,8 +48157,6 @@ private:
     std::shared_ptr<DecodedImage> autoOptimizeColorFull_;
     std::shared_ptr<DecodedImage> autoOptimizeComposite_;
     ID2D1Bitmap* autoOptimizeBitmap_ = nullptr;
-    std::deque<AutoOptimizeCacheEntry> autoOptimizeCache_;
-    std::uint64_t autoOptimizeCacheUseCounter_ = 0u;
 
     // Expensive edits use a non-destructive recipe. The source remains full
     // resolution; the UI renders at most a 2560px proxy and full resolution is
@@ -48736,13 +48243,6 @@ private:
     bool compareDifferenceKeyDown_ = false;
     std::array<std::shared_ptr<DecodedImage>, 4> compareDifferenceImage_{};
     std::array<ID2D1Bitmap*, 4> compareDifferenceBitmap_{nullptr, nullptr, nullptr, nullptr};
-    std::size_t compareVersionStripCenterIndex_ = 0u;
-    std::optional<std::size_t> compareVersionStripHoverIndex_;
-    std::optional<std::size_t> compareVersionStripSelectedIndex_;
-    std::optional<std::size_t> compareVersionStripPressedIndex_;
-    bool compareVersionStripDragging_ = false;
-    POINT compareVersionStripPressPoint_{};
-    POINT compareVersionStripDragPoint_{};
     bool autoCompareTransferActive_ = false;
     bool suppressAutoCompareOnEnter_ = false;
     std::atomic<std::uint64_t> autoCompareIpcGeneration_{0u};

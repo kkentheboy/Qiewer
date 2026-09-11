@@ -1,4 +1,6 @@
-param()
+param(
+    [string]$CacheRoot = $env:QIEWER_DEP_CACHE_ROOT
+)
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
@@ -9,149 +11,184 @@ function Get-Sha256Lower([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $stream = [System.IO.File]::OpenRead($Path)
-        try {
-            $bytes = $sha.ComputeHash($stream)
-        }
-        finally {
-            $stream.Dispose()
-        }
+        try { $bytes = $sha.ComputeHash($stream) }
+        finally { $stream.Dispose() }
     }
-    finally {
-        $sha.Dispose()
-    }
+    finally { $sha.Dispose() }
     return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
 }
 
-function Get-BoundedPinnedArchive(
-    [string]$Url,
-    [string]$Destination,
-    [string]$Sha256 = "",
-    [int]$MaxSeconds = 180) {
-    if (Test-Path -LiteralPath $Destination) {
-        if (-not $Sha256) { return }
-        $actual = Get-Sha256Lower $Destination
-        if ($actual -eq $Sha256.ToLowerInvariant()) { return }
-        Write-Warning "Discarding invalid cached archive: $Destination"
-        Remove-Item -LiteralPath $Destination -Force
+function Test-RequiredPaths([string]$Root, [string[]]$Required) {
+    if (-not (Test-Path -LiteralPath $Root)) { return $false }
+    foreach ($relative in $Required) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Root $relative))) { return $false }
     }
+    return $true
+}
 
-    $curl = (Get-Command curl.exe -ErrorAction Stop).Source
-    $partial = "$Destination.part"
-    for ($attempt = 1; $attempt -le 3; ++$attempt) {
-        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
-        Write-Host "[INFO] Priming $Url (attempt $attempt/3; max ${MaxSeconds}s)"
-        $arguments = @(
-            '--fail', '--location', '--silent', '--show-error',
-            '--retry', '1', '--retry-delay', '5',
-            '--connect-timeout', '30', '--max-time', [string]$MaxSeconds,
-            '--output', $partial, $Url
-        )
-        & $curl @arguments
-        $exitCode = $LASTEXITCODE
-        if ($exitCode -eq 0 -and (Test-Path -LiteralPath $partial)) {
-            if ($Sha256) {
-                $actual = Get-Sha256Lower $partial
-                if ($actual -ne $Sha256.ToLowerInvariant()) {
-                    Write-Warning "SHA256 mismatch for $partial (actual $actual)"
-                    Remove-Item -LiteralPath $partial -Force
-                } else {
-                    Move-Item -LiteralPath $partial -Destination $Destination -Force
-                    return
-                }
-            } else {
-                Move-Item -LiteralPath $partial -Destination $Destination -Force
-                return
-            }
+function Add-SourceRoot([System.Collections.Generic.List[string]]$Roots, [string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    try { $resolved = [IO.Path]::GetFullPath($Path) } catch { return }
+    if ($resolved.TrimEnd('\') -ieq $ProjectRoot.TrimEnd('\')) { return }
+    if (-not (Test-Path -LiteralPath $resolved)) { return }
+    foreach ($existing in $Roots) {
+        if ($existing.TrimEnd('\') -ieq $resolved.TrimEnd('\')) { return }
+    }
+    $Roots.Add($resolved)
+}
+
+function Get-LocalQiewerSourceRoots {
+    $roots = New-Object 'System.Collections.Generic.List[string]'
+
+    if (-not [string]::IsNullOrWhiteSpace($CacheRoot)) {
+        $explicit = [IO.Path]::GetFullPath($CacheRoot)
+        if ((Split-Path -Leaf $explicit) -ieq '_deps') {
+            Add-SourceRoot $roots (Split-Path -Parent $explicit)
         } else {
-            Write-Warning "curl.exe failed with exit code $exitCode for $Url"
-            if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+            Add-SourceRoot $roots $explicit
         }
-        if ($attempt -lt 3) { Start-Sleep -Seconds (5 * $attempt) }
     }
-    throw "Pinned archive download failed after 3 bounded attempts: $Url"
+
+    # The validation package normally lives under <Qiewer>\test_artifacts\<task>\source.
+    # Walk only its ancestors and sibling source packages; never scan the whole drive.
+    $cursor = [IO.DirectoryInfo]$ProjectRoot
+    $visitedArtifacts = @{}
+    while ($cursor) {
+        Add-SourceRoot $roots $cursor.FullName
+        $artifacts = Join-Path $cursor.FullName 'test_artifacts'
+        if ((Test-Path -LiteralPath $artifacts) -and -not $visitedArtifacts.ContainsKey($artifacts.ToLowerInvariant())) {
+            $visitedArtifacts[$artifacts.ToLowerInvariant()] = $true
+            foreach ($taskDir in @(Get-ChildItem -LiteralPath $artifacts -Directory -ErrorAction SilentlyContinue)) {
+                Add-SourceRoot $roots (Join-Path $taskDir.FullName 'source')
+            }
+        }
+        if ($cursor.Name -ieq 'test_artifacts') {
+            $artifacts = $cursor.FullName
+            if (-not $visitedArtifacts.ContainsKey($artifacts.ToLowerInvariant())) {
+                $visitedArtifacts[$artifacts.ToLowerInvariant()] = $true
+                foreach ($taskDir in @(Get-ChildItem -LiteralPath $artifacts -Directory -ErrorAction SilentlyContinue)) {
+                    Add-SourceRoot $roots (Join-Path $taskDir.FullName 'source')
+                }
+            }
+        }
+        $cursor = $cursor.Parent
+    }
+    return @($roots)
 }
 
-function Install-PrimedOpenCV {
-    $archive = Join-Path $DepsRoot "opencv-4.13.0-windows.exe"
-    $target = Join-Path $DepsRoot "opencv-4.13.0"
-    $root = Join-Path $target "opencv"
-    $required = @(
-        (Join-Path $root "build\include\opencv2\core.hpp"),
-        (Join-Path $root "build\x64\vc16\lib\OpenCVConfig.cmake"),
-        (Join-Path $root "build\x64\vc16\bin\opencv_world4130.dll"),
-        (Join-Path $root "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"),
-        (Join-Path $root "sources\data\haarcascades\haarcascade_eye.xml")
-    )
-    if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) { return }
-    if (-not (Test-Path -LiteralPath $archive)) { throw "Pinned OpenCV archive is missing" }
+$SourceRoots = @(Get-LocalQiewerSourceRoots)
+Write-Host "[INFO] Offline dependency cache roots: $($SourceRoots.Count)"
+foreach ($root in $SourceRoots) { Write-Host "[INFO]   $root" }
 
-    $sevenZip = (Get-Command 7z.exe -ErrorAction Stop).Source
-    $stage = Join-Path $DepsRoot (".opencv-extract-" + [Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    try {
-        Write-Host "[INFO] Extracting pinned OpenCV 4.13.0 with 7-Zip (hard timeout 300s)"
-        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $startInfo.FileName = $sevenZip
-        $startInfo.Arguments = "x `"$archive`" -o`"$stage`" -y -bso0 -bsp0"
-        $startInfo.UseShellExecute = $false
-        $process = [System.Diagnostics.Process]::Start($startInfo)
-        if (-not $process) { throw "Failed to start 7z.exe" }
-        if (-not $process.WaitForExit(300000)) {
-            try { $process.Kill() } catch {}
-            try { $process.WaitForExit() } catch {}
-            throw "OpenCV 4.13.0 extraction exceeded hard 300s wall timeout"
+function Copy-LocalTree(
+    [string]$RelativePath,
+    [string[]]$Required) {
+    $destination = Join-Path $ProjectRoot $RelativePath
+    if (Test-RequiredPaths $destination $Required) { return $true }
+
+    foreach ($root in $SourceRoots) {
+        $candidate = Join-Path $root $RelativePath
+        if (-not (Test-RequiredPaths $candidate $Required)) { continue }
+        Write-Host "[INFO] Reusing local pinned dependency tree: $candidate"
+        $parent = Split-Path -Parent $destination
+        if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
+        Copy-Item -LiteralPath $candidate -Destination $destination -Recurse -Force
+        if (-not (Test-RequiredPaths $destination $Required)) {
+            throw "Local dependency copy was incomplete: $RelativePath"
         }
-        if ($process.ExitCode -ne 0) {
-            throw "OpenCV 4.13.0 7-Zip extraction failed with exit code $($process.ExitCode)"
-        }
-
-        $stageRoot = Join-Path $stage "opencv"
-        $stageRequired = @(
-            (Join-Path $stageRoot "build\include\opencv2\core.hpp"),
-            (Join-Path $stageRoot "build\x64\vc16\lib\OpenCVConfig.cmake"),
-            (Join-Path $stageRoot "build\x64\vc16\bin\opencv_world4130.dll"),
-            (Join-Path $stageRoot "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"),
-            (Join-Path $stageRoot "sources\data\haarcascades\haarcascade_eye.xml")
-        )
-        $missing = $stageRequired | Where-Object { -not (Test-Path -LiteralPath $_) }
-        if ($missing) { throw "OpenCV archive layout is invalid after 7-Zip extraction" }
-
-        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-        Move-Item -LiteralPath $stage -Destination $target
-        $stage = $null
-        Write-Host "[OK] Pinned OpenCV 4.13.0 extracted without executing the self-extractor."
+        return $true
     }
-    finally {
-        if ($stage -and (Test-Path -LiteralPath $stage)) {
-            Remove-Item -LiteralPath $stage -Recurse -Force
+    return $false
+}
+
+function Copy-LocalArchive(
+    [string]$FileName,
+    [string]$Sha256 = "") {
+    $destination = Join-Path $DepsRoot $FileName
+    if (Test-Path -LiteralPath $destination) {
+        if (-not $Sha256 -or (Get-Sha256Lower $destination) -eq $Sha256.ToLowerInvariant()) { return $true }
+        Write-Warning "Discarding invalid local archive: $destination"
+        Remove-Item -LiteralPath $destination -Force
+    }
+
+    foreach ($root in $SourceRoots) {
+        $candidate = Join-Path (Join-Path $root '_deps') $FileName
+        if (-not (Test-Path -LiteralPath $candidate)) { continue }
+        if ($Sha256) {
+            $actual = Get-Sha256Lower $candidate
+            if ($actual -ne $Sha256.ToLowerInvariant()) { continue }
         }
+        Write-Host "[INFO] Reusing local pinned archive: $candidate"
+        Copy-Item -LiteralPath $candidate -Destination $destination -Force
+        return $true
+    }
+    return $false
+}
+
+# Prefer already-installed exact dependency trees from prior validated Qiewer builds.
+$tinyReady = Copy-LocalTree '_deps\tinyexr-v1.0.13' @(
+    'tinyexr-1.0.13\tinyexr.h', 'tinyexr-1.0.13\deps\miniz\miniz.c', 'tinyexr-1.0.13\deps\miniz\miniz.h')
+$rawReady = Copy-LocalTree '_deps\libraw-0.22.2-win64' @('LibRaw-0.22.2\bin\libraw.dll')
+$jpegInstalled = Copy-LocalTree '_deps\libjpeg-turbo-install' @('include\jpeglib.h', 'lib\jpeg-static.lib')
+$nasmInstalled = Copy-LocalTree '_deps\nasm' @('src\fasticc_nasm_external\nasm.exe')
+$zstdReady = Copy-LocalTree '_deps\zstd-1.5.7-win64' @('include\zstd.h', 'lib\libzstd_static.lib', 'libzstd.dll')
+$opencvReady = Copy-LocalTree '_deps\opencv-4.13.0' @(
+    'opencv\build\include\opencv2\core.hpp',
+    'opencv\build\x64\vc16\lib\OpenCVConfig.cmake',
+    'opencv\build\x64\vc16\bin\opencv_world4130.dll',
+    'opencv\sources\data\haarcascades\haarcascade_frontalface_alt2.xml',
+    'opencv\sources\data\haarcascades\haarcascade_eye.xml')
+$pdfiumReady = Copy-LocalTree '_deps\pdfium' @('bin\pdfium.dll', 'REVISION.txt')
+$previewReady = Copy-LocalTree 'external\QiewerAdvancedPreview\_deps\openexr-install' @(
+    'lib\cmake\OpenEXR\OpenEXRConfig.cmake', 'lib\cmake\Imath\ImathConfig.cmake',
+    '.qiewer-preview-openexr-3.3.12-imath-3.1.12-deflate-1.18')
+
+# If an installed tree was not available, a byte-verified local archive is acceptable.
+if (-not $tinyReady) {
+    $tinyReady = Copy-LocalArchive 'tinyexr-v1.0.13.zip' 'a11ef9f9a06cd9ff1b85fa4b23a5b8907bb103b63c9bfc6ffbed714f414dc64f'
+}
+if (-not $rawReady) {
+    $rawReady = Copy-LocalArchive 'LibRaw-0.22.2-Win64.zip' 'ac64fa12bb00a7581332d4c6ab918c0533fb3f119d6b668d47a6875410dca948'
+}
+$jpegReady = $jpegInstalled
+$nasmReady = $nasmInstalled
+if (-not $jpegInstalled) {
+    $jpegArchiveReady = Copy-LocalArchive 'libjpeg-turbo-3.2.0.tar.gz' '6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e'
+    $nasmArchiveReady = $false
+    if (-not $nasmInstalled) { $nasmArchiveReady = Copy-LocalArchive 'nasm-3.02-win64.zip' }
+    $nasmReady = $nasmInstalled -or $nasmArchiveReady
+    $jpegReady = $jpegArchiveReady -and $nasmReady
+}
+if (-not $zstdReady) {
+    $zstdReady = Copy-LocalArchive 'zstd-v1.5.7-win64.zip' 'acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9'
+}
+if (-not $opencvReady) {
+    $opencvReady = Copy-LocalArchive 'opencv-4.13.0-windows.exe' 'f0e98c302464d6860777a7015065e11b9b271b5394e6ba92663f0cf1fc303f2c'
+}
+
+if ($pdfiumReady) {
+    $revisionText = Get-Content -LiteralPath (Join-Path $DepsRoot 'pdfium\REVISION.txt') -Raw -ErrorAction SilentlyContinue
+    if (-not $revisionText -or $revisionText -notmatch 'tag=chromium/8009') {
+        Write-Warning 'Discarding PDFium cache with unexpected revision marker.'
+        Remove-Item -LiteralPath (Join-Path $DepsRoot 'pdfium') -Recurse -Force
+        $pdfiumReady = $false
     }
 }
 
-Get-BoundedPinnedArchive `
-    "https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.13.zip" `
-    (Join-Path $DepsRoot "tinyexr-v1.0.13.zip") `
-    "a11ef9f9a06cd9ff1b85fa4b23a5b8907bb103b63c9bfc6ffbed714f414dc64f"
-Get-BoundedPinnedArchive `
-    "https://www.libraw.org/data/LibRaw-0.22.2-Win64.zip" `
-    (Join-Path $DepsRoot "LibRaw-0.22.2-Win64.zip") `
-    "ac64fa12bb00a7581332d4c6ab918c0533fb3f119d6b668d47a6875410dca948"
-Get-BoundedPinnedArchive `
-    "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip" `
-    (Join-Path $DepsRoot "nasm-3.02-win64.zip")
-Get-BoundedPinnedArchive `
-    "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0.tar.gz" `
-    (Join-Path $DepsRoot "libjpeg-turbo-3.2.0.tar.gz") `
-    "6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e"
-Get-BoundedPinnedArchive `
-    "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip" `
-    (Join-Path $DepsRoot "zstd-v1.5.7-win64.zip") `
-    "acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9"
-Get-BoundedPinnedArchive `
-    "https://github.com/opencv/opencv/releases/download/4.13.0/opencv-4.13.0-windows.exe" `
-    (Join-Path $DepsRoot "opencv-4.13.0-windows.exe") `
-    "f0e98c302464d6860777a7015065e11b9b271b5394e6ba92663f0cf1fc303f2c" `
-    300
-Install-PrimedOpenCV
+$missing = New-Object 'System.Collections.Generic.List[string]'
+if (-not $tinyReady) { $missing.Add('tinyexr v1.0.13') }
+if (-not $rawReady) { $missing.Add('LibRaw 0.22.2 Win64') }
+if (-not $jpegReady) { $missing.Add('libjpeg-turbo 3.2.0') }
+if (-not $jpegReady -and -not $nasmReady) { $missing.Add('NASM 3.02 Win64') }
+if (-not $zstdReady) { $missing.Add('zstd 1.5.7 Win64') }
+if (-not $opencvReady) { $missing.Add('OpenCV 4.13.0 Windows') }
+if (-not $pdfiumReady) { $missing.Add('PDFium chromium/8009 runtime') }
+if (-not $previewReady) { $missing.Add('AdvancedPreview OpenEXR 3.3.12 / Imath 3.1.12 / libdeflate 1.18 cache') }
 
-Write-Host "[OK] Core pinned archives are locally primed."
+if ($missing.Count -gt 0) {
+    throw ("Formal Release is offline and exact local dependency assets are missing: " + ($missing -join '; ') +
+        ". Set QIEWER_DEP_CACHE_ROOT to a prior Qiewer source root containing validated _deps, or restore the existing test_artifacts cache. No network download was attempted.")
+}
+
+Write-Host "[OK] Core/preview pinned dependencies are locally primed without network access."

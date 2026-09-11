@@ -27,7 +27,9 @@ def function_body(source: str, signature: str) -> str:
     raise AssertionError(f"unterminated {signature}")
 
 # Version and persistent realtime worker are part of every formal release/package path.
-assert 'set(QIEWER_VERSION "4.5.170")' in CMAKE
+version_match = re.search(r'set\(QIEWER_VERSION\s+\"([0-9]+\.[0-9]+\.[0-9]+)\"\)', CMAKE)
+assert version_match, "QIEWER_VERSION missing"
+assert version_match.group(1) >= "4.5.170"
 assert "QiewerModelWorker" in CMAKE
 for text in (INSTALLER, RELEASE, VSCODE):
     assert "QiewerModelWorker.exe" in text
@@ -39,7 +41,7 @@ assert '-Mode Soak -BuildDir build' in RELEASE
 extset = function_body(ASSOC, "function Get-ReconcileExtensionSet")
 assert "Test-ReconcileStateMarkerPresent" in extset
 assert extset.index("Test-ReconcileStateMarkerPresent") < extset.index("$userChoiceRoot")
-assert "HKCU:\\Software\\Classes" in extset
+assert r"HKCU:\Software\Classes" in extset
 marker = function_body(ASSOC, "function Test-ReconcileStateMarkerPresent")
 assert "Test-QiewerProgId $progId" in marker
 assert "IndexOf('=')" in marker
@@ -52,9 +54,12 @@ assert not re.search(r"if\s*\(isUltraLarge\)\s*\{[^}]*return;", zoom, re.S)
 assert "QueueFullUpgrade" in zoom
 
 # Three-channel/LinearRaw DNGs retain valid R/G/B camera WB and substitute G1 for G2.
-assert "validRgbCameraWhiteBalance" in RAW
-assert "multipliers[3] = multipliers[1]" in RAW
-assert "channel < 3" in RAW
+# 4.5.172+ moved this policy into the shared RAW WB authority instead of duplicating it here.
+assert '#include "raw_white_balance.h"' in RAW
+assert "NormalizeCameraWhiteBalance(multipliers)" in RAW
+wb = (ROOT / "src/raw_white_balance.h").read_text(encoding="utf-8-sig")
+assert "multipliers[3] = multipliers[1]" in wb
+assert "channel < 3" in wb or "for (std::size_t channel = 0; channel < 3" in wb
 
 # PSD CMYK uses the same safe default profile family before arithmetic fallback.
 psd_start = MAIN.index("HRESULT DecodePsdComposite(")
@@ -95,7 +100,8 @@ assert "advancedPreviewToolbarHeldHidden_" in MAIN
 assert "toolbarHiddenBeforeMinimize_" in MAIN
 assert "toolbarRestoreActivationPending_" in MAIN
 assert "returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_" in MAIN
-assert "restoring && toolbarHiddenBeforeMinimize_" in MAIN
+assert ("restoring && toolbarHiddenBeforeMinimize_" in MAIN or
+        "restoring && settings_.toolbarAutoHideEnabled && toolbarHiddenBeforeMinimize_" in MAIN)
 
 # Leaving a RAW after a detail promotion demotes to the cached browse proxy while
 # the old source/index still owns the presentation, avoiding stale detail blocks.
@@ -115,4 +121,4 @@ assert "age > 90u" in band
 assert "kBurstTravelMs = 330.0f" not in band
 assert "boxCenter - movingCenter" not in band
 
-print("PASS: Qiewer 4.5.170 real-machine rectification static contract")
+print("PASS: Qiewer 4.5.170+ real-machine rectification static contract")

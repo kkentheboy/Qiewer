@@ -181,11 +181,13 @@ require('notification == BN_CLICKED && IsSequenceWorkspace()' in
 
 for function_name, end_marker in ((
         'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)'),
-        ('void FlipCurrent(bool horizontal)', 'void DisarmFlipToggle()'),
-        ('void ToggleAutoOptimize()', 'void HandleAutoOptimizeReady')):
+        ('void FlipCurrent(bool horizontal)', 'void DisarmFlipToggle()')):
     segment = block(main, function_name, end_marker)
     require('workspaceMode_ != WorkspaceMode::Normal' in segment,
             f'direct edit entry lacks normal-workspace guard: {function_name}')
+require('bool EnterEditWorkspace()' in main and
+        'workspaceMode_ != WorkspaceMode::Normal' in block(main, 'bool EnterEditWorkspace()', 'void ExitEditWorkspace'),
+        'edit workspace direct-entry guard is missing')
 require('if (enabled && (workspaceMode_ != WorkspaceMode::Normal || clipboardPasteBusy_)) return;' in main,
         'sequence direct-entry guard is missing')
 require('bool EnterCustomCompressionCrop' in main and

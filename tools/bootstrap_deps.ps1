@@ -1,6 +1,7 @@
 param(
     [switch]$SkipPdfium,
-    [switch]$SkipAdvancedPreview
+    [switch]$SkipAdvancedPreview,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,6 +47,9 @@ function Get-PinnedArchive(
     [string]$Destination,
     [string]$Sha256 = "") {
     if (-not (Test-Path -LiteralPath $Destination)) {
+        if ($Offline) {
+            throw "Pinned archive is missing in offline mode: $Destination"
+        }
         Write-Host "[INFO] Downloading $Url"
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $Destination
     }
@@ -66,6 +70,10 @@ function Get-PinnedLargeArchive(
         if ($actual -eq $Sha256.ToLowerInvariant()) { return }
         Write-Warning "Discarding invalid cached archive: $Destination"
         Remove-Item -LiteralPath $Destination -Force
+    }
+
+    if ($Offline) {
+        throw "Pinned large archive is missing in offline mode: $Destination"
     }
 
     $curl = (Get-Command curl.exe -ErrorAction Stop).Source
@@ -173,6 +181,11 @@ function Install-LibJpegTurbo {
         Move-Item -LiteralPath $nasmStage -Destination $nasmTarget
     }
 
+    $nasmVersion = (& (Join-Path $nasmTarget 'nasm.exe') -v 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $nasmVersion -notmatch 'NASM version 3\.02(?:\s|$)') {
+        throw "Pinned NASM 3.02 validation failed: $nasmVersion"
+    }
+
     $jpegArchive = Join-Path $DepsRoot "libjpeg-turbo-3.2.0.tar.gz"
     Get-PinnedArchive `
         "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.0/libjpeg-turbo-3.2.0.tar.gz" `
@@ -265,24 +278,34 @@ function Install-Zstd {
 Set-Location $ProjectRoot
 New-Item -ItemType Directory -Force -Path $DepsRoot, $WorkRoot | Out-Null
 try {
-    $tinyArchive = Join-Path $DepsRoot "tinyexr-v1.0.13.zip"
-    Get-PinnedArchive "https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.13.zip" `
-        $tinyArchive "a11ef9f9a06cd9ff1b85fa4b23a5b8907bb103b63c9bfc6ffbed714f414dc64f"
-    Install-ZipDependency $tinyArchive (Join-Path $DepsRoot "tinyexr-v1.0.13") `
-        "tinyexr-1.0.13\deps\miniz\miniz.c"
+    $tinyTarget = Join-Path $DepsRoot "tinyexr-v1.0.13"
+    $tinyRequired = Join-Path $tinyTarget "tinyexr-1.0.13\deps\miniz\miniz.c"
+    if (-not (Test-Path -LiteralPath $tinyRequired)) {
+        $tinyArchive = Join-Path $DepsRoot "tinyexr-v1.0.13.zip"
+        Get-PinnedArchive "https://github.com/syoyo/tinyexr/archive/refs/tags/v1.0.13.zip" `
+            $tinyArchive "a11ef9f9a06cd9ff1b85fa4b23a5b8907bb103b63c9bfc6ffbed714f414dc64f"
+        Install-ZipDependency $tinyArchive $tinyTarget "tinyexr-1.0.13\deps\miniz\miniz.c"
+    }
 
-    $rawArchive = Join-Path $DepsRoot "LibRaw-0.22.2-Win64.zip"
-    Get-PinnedArchive "https://www.libraw.org/data/LibRaw-0.22.2-Win64.zip" `
-        $rawArchive "ac64fa12bb00a7581332d4c6ab918c0533fb3f119d6b668d47a6875410dca948"
-    Install-ZipDependency $rawArchive (Join-Path $DepsRoot "libraw-0.22.2-win64") `
-        "LibRaw-0.22.2\bin\libraw.dll"
+    $rawTarget = Join-Path $DepsRoot "libraw-0.22.2-win64"
+    $rawRequired = Join-Path $rawTarget "LibRaw-0.22.2\bin\libraw.dll"
+    if (-not (Test-Path -LiteralPath $rawRequired)) {
+        $rawArchive = Join-Path $DepsRoot "LibRaw-0.22.2-Win64.zip"
+        Get-PinnedArchive "https://www.libraw.org/data/LibRaw-0.22.2-Win64.zip" `
+            $rawArchive "ac64fa12bb00a7581332d4c6ab918c0533fb3f119d6b668d47a6875410dca948"
+        Install-ZipDependency $rawArchive $rawTarget "LibRaw-0.22.2\bin\libraw.dll"
+    }
 
     Install-LibJpegTurbo
     Install-Zstd
     Install-OpenCV
 
     if (-not $SkipPdfium -and -not (Test-Path (Join-Path $DepsRoot "pdfium\bin\pdfium.dll"))) {
-        & (Join-Path $PSScriptRoot "setup_pdfium_runtime.ps1")
+        if ($Offline) {
+            & (Join-Path $PSScriptRoot "setup_pdfium_runtime.ps1") -Offline
+        } else {
+            & (Join-Path $PSScriptRoot "setup_pdfium_runtime.ps1")
+        }
         if ($LASTEXITCODE -ne 0) { throw "PDFium bootstrap failed" }
     }
     $previewRoot = Join-Path $ProjectRoot "external\QiewerAdvancedPreview"
@@ -290,7 +313,11 @@ try {
         (Test-Path (Join-Path $previewRoot "third_party\ufbx\ufbx.c")) -and
         (Test-Path (Join-Path $previewRoot "third_party\cgltf\cgltf.h"))
     if (-not $SkipAdvancedPreview -and -not $previewReady) {
-        & (Join-Path $ProjectRoot "external\QiewerAdvancedPreview\tools\prepare_deps.ps1")
+        if ($Offline) {
+            & (Join-Path $ProjectRoot "external\QiewerAdvancedPreview\tools\prepare_deps.ps1") -Offline
+        } else {
+            & (Join-Path $ProjectRoot "external\QiewerAdvancedPreview\tools\prepare_deps.ps1")
+        }
         if ($LASTEXITCODE -ne 0) { throw "AdvancedPreview bootstrap failed" }
     }
     Write-Host "[OK] Qiewer pinned dependencies are ready."

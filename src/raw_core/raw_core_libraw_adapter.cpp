@@ -1,6 +1,8 @@
 #include "raw_core/raw_core_libraw_adapter.h"
 #include "raw_core/raw_core_cuda_driver.h"
 #include "raw_core/raw_core_surface.h"
+#include "raw_orientation.h"
+#include "raw_white_balance.h"
 
 #include <windows.h>
 #ifdef _MSC_VER
@@ -75,6 +77,7 @@ const char* StatusName(RawCoreStatus status) noexcept {
         case RawCoreStatus::Ok: return "ok";
         case RawCoreStatus::Unsupported: return "unsupported";
         case RawCoreStatus::InvalidInput: return "invalid";
+        case RawCoreStatus::InvalidOutput: return "invalid_output";
     }
     return "unknown";
 }
@@ -170,35 +173,38 @@ bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::str
     meta.cfaFilters = idata.filters;
     meta.whiteLevel = static_cast<float>(color.maximum);
     std::array<float, 4> cameraMultipliers{};
+    std::array<float, 4> fallbackMultipliers{};
     for (std::size_t channel = 0; channel < 4u; ++channel) {
         cameraMultipliers[channel] = color.cam_mul[channel];
-    }
-    // Panasonic RW2 can omit G2 while providing a valid G1. Copy G1 before
-    // generic metadata fallback so RawCore's dual-green normalization does not
-    // average the real green coefficient with an invented 1.0f.
-    if ((!std::isfinite(cameraMultipliers[3]) || cameraMultipliers[3] <= 0.0f) &&
-        std::isfinite(cameraMultipliers[1]) && cameraMultipliers[1] > 0.0f) {
-        cameraMultipliers[3] = cameraMultipliers[1];
-    }
-    for (std::size_t channel = 0; channel < 4u; ++channel) {
+        fallbackMultipliers[channel] = color.pre_mul[channel];
         meta.blackLevel[channel] = static_cast<float>(color.black + color.cblack[channel]);
-        const float camera = cameraMultipliers[channel];
-        const float fallback = color.pre_mul[channel];
-        meta.cameraWhiteBalance[channel] = std::isfinite(camera) && camera > 0.0f
-            ? camera
-            : (std::isfinite(fallback) && fallback > 0.0f ? fallback : 1.0f);
     }
+    // Camera WB normalization is shared with the legacy LibRaw path. LinearRaw
+    // and three-channel DNGs may omit G2; a valid G1 owns that missing channel.
+    meta.cameraWhiteBalance = qiewer::raw::ResolveRawWhiteBalance(
+        cameraMultipliers, fallbackMultipliers);
     for (std::size_t row = 0; row < 3u; ++row) {
         for (std::size_t col = 0; col < 4u; ++col) {
             meta.cameraToWorking[row * 4u + col] = color.rgb_cam[row][col];
         }
     }
-    bool matrixUsable = false;
-    for (float value : meta.cameraToWorking) {
-        matrixUsable = matrixUsable || (std::isfinite(value) && std::abs(value) > 1.0e-6f);
+    bool matrixUsable = true;
+    for (std::size_t row = 0; row < 3u; ++row) {
+        float rowEnergy = 0.0f;
+        for (std::size_t col = 0; col < 4u; ++col) {
+            const float value = meta.cameraToWorking[row * 4u + col];
+            if (!std::isfinite(value)) {
+                matrixUsable = false;
+                break;
+            }
+            rowEnergy += std::abs(value);
+        }
+        if (rowEnergy <= 1.0e-6f) matrixUsable = false;
     }
-    if (!matrixUsable || meta.whiteLevel <= 0.0f) {
-        error = "camera color metadata unavailable";
+    float maximumBlack = 0.0f;
+    for (float black : meta.blackLevel) maximumBlack = std::max(maximumBlack, black);
+    if (!matrixUsable || !std::isfinite(meta.whiteLevel) || meta.whiteLevel <= maximumBlack + 1.0f) {
+        error = "camera color/level metadata unavailable";
         return false;
     }
 
@@ -274,8 +280,8 @@ void RunCore(const void* libRawData,
                 }
                 if (cudaOk) {
                     backend = "cuda";
-                    status = RawCoreStatus::Ok;
-                    detail.clear();
+                    status = qiewer::raw::ValidateRawCoreResult(result, &detail);
+                    if (status != RawCoreStatus::Ok) backend = "cuda_invalid_output";
                 } else {
                     backend = "cpu_fallback";
                     status = qiewer::raw::ProcessPreparedReference(prepared, &result, &detail);
@@ -413,7 +419,8 @@ void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& sna
 
 bool WriteRawCoreLegacyBitmap(
     const std::wstring& outputPath,
-    qiewer::raw::RawCoreResult& result) noexcept {
+    qiewer::raw::RawCoreResult& result,
+    std::uint32_t orientation) noexcept {
     try {
         if (result.width == 0u || result.height == 0u) return false;
         auto owner = std::make_shared<qiewer::raw::RawCoreResult>(std::move(result));
@@ -423,10 +430,13 @@ bool WriteRawCoreLegacyBitmap(
         const std::size_t pixelCount = static_cast<std::size_t>(dimensions.width) * dimensions.height;
         std::vector<std::uint8_t> rgb;
         if (!EncodeLinearWorkingSurfaceToLegacyRgb8(*surface, &rgb) || rgb.size() != pixelCount * 3u) return false;
+        orientation = qiewer::raw::NormalizeRawOrientation(orientation);
+        const auto oriented = qiewer::raw::OrientedRawDimensions(
+            dimensions.width, dimensions.height, orientation);
 
-        const std::size_t stride = (static_cast<std::size_t>(dimensions.width) * 3u + 3u) & ~std::size_t(3u);
-        if (stride == 0u || dimensions.height > (std::numeric_limits<std::size_t>::max)() / stride) return false;
-        const std::size_t bitmapBytes = stride * dimensions.height;
+        const std::size_t stride = (static_cast<std::size_t>(oriented.width) * 3u + 3u) & ~std::size_t(3u);
+        if (stride == 0u || oriented.height > (std::numeric_limits<std::size_t>::max)() / stride) return false;
+        const std::size_t bitmapBytes = stride * oriented.height;
         BITMAPFILEHEADER fileHeader{};
         BITMAPINFOHEADER infoHeader{};
         fileHeader.bfType = 0x4D42u;
@@ -435,8 +445,8 @@ bool WriteRawCoreLegacyBitmap(
         if (totalBytes > (std::numeric_limits<DWORD>::max)()) return false;
         fileHeader.bfSize = static_cast<DWORD>(totalBytes);
         infoHeader.biSize = sizeof(BITMAPINFOHEADER);
-        infoHeader.biWidth = static_cast<LONG>(dimensions.width);
-        infoHeader.biHeight = -static_cast<LONG>(dimensions.height);
+        infoHeader.biWidth = static_cast<LONG>(oriented.width);
+        infoHeader.biHeight = -static_cast<LONG>(oriented.height);
         infoHeader.biPlanes = 1u;
         infoHeader.biBitCount = 24u;
         infoHeader.biCompression = BI_RGB;
@@ -452,13 +462,17 @@ bool WriteRawCoreLegacyBitmap(
         };
         ok = writeExact(&fileHeader, sizeof(fileHeader)) && writeExact(&infoHeader, sizeof(infoHeader));
         std::vector<unsigned char> row(stride, 0u);
-        for (std::uint32_t y = 0u; ok && y < dimensions.height; ++y) {
-            const auto* source = rgb.data() + static_cast<std::size_t>(y) * dimensions.width * 3u;
-            for (std::uint32_t x = 0u; x < dimensions.width; ++x) {
-                const std::size_t in = static_cast<std::size_t>(x) * 3u;
-                row[in] = source[in + 2u];
-                row[in + 1u] = source[in + 1u];
-                row[in + 2u] = source[in];
+        for (std::uint32_t y = 0u; ok && y < oriented.height; ++y) {
+            std::fill(row.begin(), row.end(), 0u);
+            for (std::uint32_t x = 0u; x < oriented.width; ++x) {
+                const auto sourcePoint = qiewer::raw::MapOrientedRawPixelToSource(
+                    x, y, dimensions.width, dimensions.height, orientation);
+                const std::size_t in =
+                    (static_cast<std::size_t>(sourcePoint.y) * dimensions.width + sourcePoint.x) * 3u;
+                const std::size_t out = static_cast<std::size_t>(x) * 3u;
+                row[out] = rgb[in + 2u];
+                row[out + 1u] = rgb[in + 1u];
+                row[out + 2u] = rgb[in];
             }
             ok = writeExact(row.data(), static_cast<DWORD>(row.size()));
         }

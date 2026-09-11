@@ -6,6 +6,9 @@ worker = (ROOT / "src/raw_worker.cpp").read_text(encoding="utf-8-sig")
 main = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
 adapter = (ROOT / "src/raw_core/raw_core_libraw_adapter.cpp").read_text(encoding="utf-8-sig")
 header = (ROOT / "src/raw_core/raw_core_libraw_adapter.h").read_text(encoding="utf-8-sig")
+core_header = (ROOT / "src/raw_core/raw_core.h").read_text(encoding="utf-8-sig")
+wb_header = (ROOT / "src/raw_white_balance.h").read_text(encoding="utf-8-sig")
+orientation_header = (ROOT / "src/raw_orientation.h").read_text(encoding="utf-8-sig")
 raw_worker_header = (ROOT / "src/raw_worker.h").read_text(encoding="utf-8-sig")
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8-sig")
 
@@ -13,18 +16,20 @@ required = {
     "RawCore adapter header": '#include "raw_core/raw_core_libraw_adapter.h"' in worker,
     "production snapshot declared": "RawCoreProductionSnapshot" in header,
     "production route present": "rawcore::RunRawCoreProduction(raw, rawCoreProduction);" in worker,
-    "production bitmap adapter present": "rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)" in worker,
+    "production bitmap adapter present": "rawcore::WriteRawCoreLegacyBitmap(" in worker and "sourceOrientation" in worker,
     "single rollback flag present": "QIEWER_RAW_CORE_LEGACY" in adapter,
     "fault injection present": "QIEWER_RAW_CORE_FAULT" in adapter,
     "old process retained as fallback": "error = api.process(raw);" in worker,
-    "old bitmap retained as fallback": "WriteLibRawBitmap(outputPath, *image)" in worker,
+    "old bitmap retained as fallback": "WriteLibRawBitmap(outputPath, *image, sourceOrientation)" in worker,
     "shadow diagnostic retained": "rawcore::RunRawCoreShadow(raw, rawCoreShadow);" in worker,
     "shadow env retained": "QIEWER_RAW_CORE_SHADOW" in adapter,
     "new core source compiled": "src/raw_core/raw_core.cpp" in cmake,
     "adapter source compiled": "src/raw_core/raw_core_libraw_adapter.cpp" in cmake,
     "unit test registered": "QiewerRawCoreTests" in cmake,
     "RAW preview cache revision": "constexpr std::uint32_t kCacheVersion = 7;" in worker,
-    "RW2 G2 inherits valid G1": "cameraMultipliers[3] = cameraMultipliers[1];" in adapter,
+    "shared RAW WB normalization": "ResolveRawWhiteBalance" in adapter and "NormalizeCameraWhiteBalance" in worker and "multipliers[3] = multipliers[1]" in wb_header,
+    "RawCore invalid output status": "InvalidOutput" in core_header and "ValidateRawCoreResult" in core_header,
+    "RAW orientation normalization": "OrientedRawDimensions" in orientation_header and "MapOrientedRawPixelToSource" in orientation_header,
     "JPEG parser rejects invalid marker bytes": "if (marker == 0x00 || marker == 0xFF) return false;" in worker,
     "JPEG candidates require dimensions": "candidate.width == 0u || candidate.height == 0u" in worker,
     "ORF reports embedded preview edge": "UINT* actualEdge = nullptr" in raw_worker_header,
@@ -37,9 +42,9 @@ for name, ok in required.items():
 unpack = worker.index("if (error == 0) error = api.unpack(raw);")
 shadow = worker.index("rawcore::RunRawCoreShadow(raw, rawCoreShadow);")
 production = worker.index("rawcore::RunRawCoreProduction(raw, rawCoreProduction);")
-production_write = worker.index("rawcore::WriteRawCoreLegacyBitmap(outputPath, rawCoreProduction.result)")
+production_write = worker.index("rawcore::WriteRawCoreLegacyBitmap(")
 legacy_process = worker.index("error = api.process(raw);")
-legacy_bitmap = worker.index("WriteLibRawBitmap(outputPath, *image)")
+legacy_bitmap = worker.index("WriteLibRawBitmap(outputPath, *image, sourceOrientation)")
 
 if not (unpack < shadow < production < production_write < legacy_process < legacy_bitmap):
     raise SystemExit("FAIL PR06 route order must be unpack -> optional Shadow -> RawCore production -> legacy fallback")

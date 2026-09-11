@@ -1,5 +1,6 @@
-﻿param(
-    [string]$Revision = "8009"
+param(
+    [string]$Revision = "8009",
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,6 +32,13 @@ $encodedTag = [Uri]::EscapeDataString($tag)
 $api = "https://api.github.com/repos/bblanchon/pdfium-binaries/releases/tags/$encodedTag"
 
 Write-Host "[Qiewer] PDFium runtime revision: $tag"
+if ($Offline -and -not (Test-Path -LiteralPath (Join-Path $bin "pdfium.dll"))) {
+    throw "PDFium chromium/$Revision runtime is missing in offline mode; bootstrap_core_archives.ps1 must import a validated local cache first."
+}
+if ($Offline) {
+    Write-Host "[OK] PDFium runtime already present for offline release: $(Join-Path $bin 'pdfium.dll')"
+    exit 0
+}
 New-Item -ItemType Directory -Force -Path $work, $extract, $bin | Out-Null
 try {
     $headers = @{ "User-Agent" = "Qiewer-PDFium-Setup" }

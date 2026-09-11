@@ -76,7 +76,6 @@ for token, label in (
     ('state.hoverItem.reset()', 'compare F hover'),
     ('temporaryGroupHoverIndex_.reset()', 'temporary group hover'),
     ('temporaryGroupHoverControl_ = TemporaryGroupControl::None', 'temporary group control hover'),
-    ('compareVersionStripHoverIndex_.reset()', 'compare version strip hover'),
     ('splitHoverBoundary_.reset()', 'split hover'),
     ('strengthSliderHovered_ = -1', 'strength hover'),
 ):
@@ -94,8 +93,7 @@ checks['capture loss finalizes sequence seek'] = (
     'RefreshSequencePlaybackMode();' in capture
 )
 checks['capture loss closes annotation move'] = 'EndEditorAnnotationMove();' in capture
-checks['capture loss clears compare/temp/split drag state'] = all(token in capture for token in (
-    'compareVersionStripPressedIndex_.reset();', 'compareVersionStripDragging_ = false;',
+checks['capture loss clears active temp/split drag state'] = all(token in capture for token in (
     'ResetTemporaryGroupPointerState(false);', 'splitHoverBoundary_.reset();',
     'HandleSplitCaptureChanged();'
 ))
