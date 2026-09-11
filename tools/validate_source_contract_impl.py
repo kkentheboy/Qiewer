@@ -949,16 +949,16 @@ def main() -> int:
     decode_path_start_458 = main_cpp.find("HRESULT DecodePath(")
     decode_path_458 = main_cpp[decode_path_start_458:decode_path_start_458 + 6500] if decode_path_start_458 >= 0 else ""
     if "!backgroundPrefetch" not in decode_path_458:
-        failures.append("background RAW decode can re-enter Shell/vendor fallback")
+        failures.append("background RAW decode can re-enter isolated vendor fallback")
     raw_cpp_458 = (SRC / "raw_worker.cpp").read_text(encoding="utf-8")
-    for token in ("NormalizeRawPreviewEdge", "ReadJpegDimensions", "BetterPreviewCandidate",
-                  "if (!enough()) scan(0u", "ExtractEmbeddedRawPreview"):
+    for token in ("NormalizeRawPreviewEdge", "ParseJpegCandidate", "PreviewDisplayRank",
+                  "BetterPreviewCandidate", "if (!enough()) scan(0u", "ExtractEmbeddedRawPreview"):
         if token not in raw_cpp_458:
             failures.append(f"RAW preview selection/cache regression: missing {token}")
 
     # 4.5.9 sequence/UI/chroma/navigation regressions.
     for token in ("sequenceSession_.Available()", "RefreshSequenceAvailability",
-                  "PathBelongsToRetainedSequence", "deferBurstPreview",
+                  "PathBelongsToRetainedSequence", "deferSingleRaw = rawPath && deferRawNavigation && !navigationState_.fast",
                   "kButtonChromaAdd", "kButtonChromaSubtract", "ChromaCombineMode::Subtract"):
         if token not in main_cpp:
             failures.append(f"4.5.9 UI/navigation regression: missing {token}")

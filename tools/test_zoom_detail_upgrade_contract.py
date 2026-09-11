@@ -19,8 +19,10 @@ assert 'CancelPendingFullUpgrade();' not in zoom
 
 policy = function_body('    void RequestZoomDetailForTarget(float targetZoom) {',
                        '    void CancelPendingFullUpgrade() {')
-for token in ('0.82f', '1.25', '1.65', '0.85', 'QueueFullUpgrade(', 'requestFull ? 0u : requestedEdge'):
+for token in ('0.82f', 'CurrentProxyNeedsAutomaticNativeUpgrade()', 'QueueFullUpgrade(', '0u'):
     assert token in policy, token
+for retired in ('1.65', 'requestFull ? 0u : requestedEdge'):
+    assert retired not in policy, retired
 assert 'workspaceMode_ != WorkspaceMode::Normal' in policy
 assert 'pdfRuntime_.DocumentActive()' in policy
 assert 'zoomDetailUpgradeInFlight_' in policy
@@ -44,8 +46,8 @@ cancel = function_body('    void CancelPendingFullUpgrade() {',
                        '    void ArmCurrentFullUpgrade(')
 assert 'ResetZoomDetailUpgradeState();' in cancel
 
-# Explicit Fit remains a valid memory-release boundary; wheel zoom is not.
+# Native raster detail is sticky at Fit; only RAW may demote to its browse proxy.
 fit = function_body('    void SetFitMode() {', '    void SetActualSize() {')
-assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' in fit
+assert 'if (rawCurrent) DemoteCurrentDetailToInteractiveProxyForGesture();' in fit
 
 print('PASS wheel zoom demand-detail upgrade contract')

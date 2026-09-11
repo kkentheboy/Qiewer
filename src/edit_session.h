@@ -222,6 +222,16 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     std::wstring* errorMessage = nullptr,
     RestoreExecutionService* restoreService = nullptr);
 
+// Geometry-only seam used by presentation/inspection code.  Keeping the
+// crop transform in EditSession avoids a second crop/rotation implementation in
+// ViewerApp while allowing transient inspection to reuse an already-rendered
+// edit result without rerunning color/Restore/mask work.
+std::shared_ptr<DecodedImage> RenderCropTransformPreview(
+    const DecodedImage& source,
+    const CropTransformState& crop,
+    const std::function<bool()>& shouldCancel = {},
+    std::wstring* errorMessage = nullptr);
+
 RedactPoint MapRenderedPointToOriginal(
     float renderedU,
     float renderedV,

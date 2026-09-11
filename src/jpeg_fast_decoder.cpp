@@ -399,7 +399,21 @@ bool DecodeOpenedJpeg(
     output.cmyk = sourceIsCmyk;
 
     const UINT sourceEdge = std::max(output.sourceWidth, output.sourceHeight);
-    const JpegScaleFraction scale = ChooseScaleFraction(sourceEdge, maximumEdge);
+    UINT effectiveMaximumEdge = maximumEdge;
+    constexpr std::uint64_t kUltraLargeForegroundPixels = 50000000ull;
+    constexpr UINT kUltraLargeFirstPaintEdge = 1280u;
+    const std::uint64_t sourcePixels =
+        static_cast<std::uint64_t>(output.sourceWidth) * output.sourceHeight;
+    // A >50 MP foreground progressive JPEG used to spend most of first-paint time
+    // producing the old bounded "high quality" surface before the user could ask
+    // for native pixels. The callback is present only for the visible foreground
+    // lane, so cap that first-paint decode and let ViewerApp immediately schedule
+    // the terminal source-resolution decode on its dedicated upgrade worker.
+    if (onProgressiveDraft && effectiveMaximumEdge > kUltraLargeFirstPaintEdge &&
+        sourcePixels > kUltraLargeForegroundPixels) {
+        effectiveMaximumEdge = kUltraLargeFirstPaintEdge;
+    }
+    const JpegScaleFraction scale = ChooseScaleFraction(sourceEdge, effectiveMaximumEdge);
     info.scale_num = scale.numerator;
     info.scale_denom = scale.denominator;
     if (sourceIsCmyk) {

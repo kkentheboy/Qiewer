@@ -27,45 +27,42 @@ handler = function_body('    void HandleAsyncImageReady(AsyncLoadResult* rawResu
 assert 'CommitZoomDetailUpgradeAtomic(std::move(result));' in handler
 assert 'deferredDetailUpgradeResult_ = std::move(result);' in handler
 
-# 3. 50 MP threshold and Preemption in RequestZoomDetailForTarget
+# 3. >50 MP is automatic native detail, never a manual quality gate.
+auto = function_body('    bool CurrentProxyNeedsAutomaticNativeUpgrade() const {',
+                     '    bool CurrentBrowseProxyNeedsSettledPromotion(')
+assert 'kUltraLargeImagePixelsThreshold' in auto
+assert 'IsRawExtension(path)' in auto and 'IsPsdExtension(path)' in auto
+settled = function_body('    void PromoteSettledBrowsePreviewIfNeeded() {',
+                        '    void EndBrowseKeyHold(')
+assert 'CurrentProxyNeedsAutomaticNativeUpgrade()' in settled
+assert 'ArmCurrentFullUpgrade(250u, 0u);' in settled
+
 policy = function_body('    void RequestZoomDetailForTarget(float targetZoom) {',
                        '    void CancelPendingFullUpgrade() {')
-assert 'kUltraLargeImagePixelsThreshold' in policy
-assert 'totalPixels > kUltraLargeImagePixelsThreshold' in policy
-assert 'UpdateHighDetailButtonState();' in policy
-assert 'if (isUltraLarge) UpdateHighDetailButtonState();' in policy
-assert 'QueueFullUpgrade' in policy
-assert not ('if (isUltraLarge) {' in policy and 'return;' in policy[policy.index('if (isUltraLarge) {'):policy.index('if (isUltraLarge) {') + 160])
-assert 'imageLoad_.AdvanceUpgradeEpoch();' in policy
-assert 'viewerPipeline_.Cancel(fasticc::ViewerPipelineLane::Upgrade);' in policy
-assert 'CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());' in policy
+assert 'QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);' in policy
+assert 'requestFull ? 0u : requestedEdge' not in policy
 
-# 4. Debounce and Demote hooks in Smooth Zoom
-zoom = function_body('    void ArmZoomDetailDebounce(UINT delayMs = 70u) {',
-                     '    void SetFitMode() {')
-assert 'kZoomDetailDebounceTimerId' in zoom
-assert 'kUltraLargeFitDemoteTimerId' in zoom
-assert 'ArmZoomDetailDebounce(70u);' in zoom
-assert 'RequestZoomDetailForTarget(actualZoom_);' in zoom
-assert 'UpdateHighDetailButtonState();' in zoom
+# 4. Detail decode owns priority over speculative neighbours, but remains below foreground.
+block = function_body('    void BlockSpeculativePrefetchForDetailUpgrade() {',
+                      '    void ReleaseSpeculativePrefetchAfterDetailUpgrade(')
+assert 'CancelSpeculativePrefetch();' in block
+worker = function_body('    void StartUpgradeWorker() {', '    void RequestUpgradeWorkerStop() {')
+assert 'THREAD_PRIORITY_BELOW_NORMAL' in worker
+prefetch_start = function_body('    void StartPrefetchWorker() {', '    void RequestPrefetchWorkersStop() {')
+assert 'detailUpgradeBlocksPrefetch_.load(std::memory_order_acquire)' in prefetch_start
 
-# 5. Fit demote & VRAM eviction
+# 5. Fit keeps already-decoded native raster detail. RAW remains the only gesture demotion exception.
 fit = function_body('    void SetFitMode() {', '    void SetActualSize() {')
-assert 'KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);' in fit
-assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' in fit
+assert 'if (rawCurrent) DemoteCurrentDetailToInteractiveProxyForGesture();' in fit
+assert 'SetTimer(hwnd_, kUltraLargeFitDemoteTimerId, 3000u, nullptr);' not in main
 
-load_curr = function_body('    void LoadCurrent(bool deferRawNavigation = false) {',
-                          '    void DispatchPendingRawNavigation() {')
-assert 'KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);' in load_curr
-assert 'highDetailButtonState_ = HighDetailButtonState::Hidden;' in load_curr
-assert 'prevPixels > kUltraLargeImagePixelsThreshold' in load_curr
-assert 'SafeRelease(bitmap_);' in load_curr
-
-# 6. Capsule HUD implementation
-assert 'enum class HighDetailButtonState' in main
-assert 'DrawHighDetailPromoteCapsule()' in main
-assert 'TriggerHighDetailPromotion()' in main
-assert 'HitTestHighDetailButton' in main
+# 6. Legacy manual capsule routing is inert.
+high_state = function_body('    void UpdateHighDetailButtonState() {',
+                           '    void NotifyHighDetailPromoteReady() {')
+assert 'HighDetailButtonState::Hidden' in high_state
+assert 'HighDetailButtonState::Visible' not in high_state
+hit = function_body('    bool HitTestHighDetailButton(', '    void TriggerHighDetailPromotion() {')
+assert 'return false;' in hit
 
 # 7. Progressive JPEG Draft & Parallel Color Conversion Contract
 assert 'CommitProgressiveDraftAtomic' in main

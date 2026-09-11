@@ -112,9 +112,11 @@ std::wstring PersistentPreviewPath(const std::wstring& source, UINT edge, bool a
     hash = Fnv1a64(&attributes.nFileSizeLow, sizeof(attributes.nFileSizeLow), hash);
     hash = Fnv1a64(&attributes.ftLastWriteTime, sizeof(attributes.ftLastWriteTime), hash);
     hash = Fnv1a64(&edge, sizeof(edge), hash);
-    const BYTE shell = allowShell ? 1u : 0u;
-    hash = Fnv1a64(&shell, sizeof(shell), hash);
-    constexpr std::uint32_t kCacheVersion = 7;
+    // v8 removes shell-badged RAW previews from the main-canvas cache contract.
+    // Keep the parameter for protocol compatibility, but it no longer partitions
+    // cache entries because shell pixels are never accepted.
+    (void)allowShell;
+    constexpr std::uint32_t kCacheVersion = 8;
     hash = Fnv1a64(&kCacheVersion, sizeof(kCacheVersion), hash);
 
     wchar_t hashText[32]{};
@@ -312,53 +314,128 @@ struct EmbeddedPreviewCandidate {
     std::size_t length = 0;
     UINT width = 0;
     UINT height = 0;
+    BYTE sofMarker = 0;
+    BYTE precision = 0;
+    BYTE components = 0;
+    bool progressive = false;
+    bool lossless = false;
 };
 
 UINT CandidateEdge(const EmbeddedPreviewCandidate& candidate) noexcept {
     return std::max(candidate.width, candidate.height);
 }
 
-bool ReadJpegDimensions(
+bool IsJpegSofMarker(BYTE marker) noexcept {
+    return (marker >= 0xC0 && marker <= 0xC3) ||
+        (marker >= 0xC5 && marker <= 0xC7) ||
+        (marker >= 0xC9 && marker <= 0xCB) ||
+        (marker >= 0xCD && marker <= 0xCF);
+}
+
+bool IsProgressiveJpegSof(BYTE marker) noexcept {
+    return marker == 0xC2 || marker == 0xC6 || marker == 0xCA || marker == 0xCE;
+}
+
+bool IsLosslessJpegSof(BYTE marker) noexcept {
+    return marker == 0xC3 || marker == 0xC7 || marker == 0xCB || marker == 0xCF;
+}
+
+int PreviewDisplayRank(const EmbeddedPreviewCandidate& candidate) noexcept {
+    if (candidate.length == 0u || candidate.width == 0u || candidate.height == 0u ||
+        candidate.sofMarker == 0u || candidate.precision == 0u || candidate.components == 0u) {
+        return 0;
+    }
+    // Sensor payloads in CR2/other RAW containers can themselves be lossless JPEG
+    // (commonly SOF3, 12/14-bit, 1-2 components). They are not display previews.
+    if (candidate.lossless || candidate.precision > 8u) return 0;
+    if (candidate.components >= 3u && candidate.components <= 4u) return 3;
+    if (candidate.components == 1u) return 2;
+    return 1;
+}
+
+bool ParseJpegCandidate(
     const BYTE* bytes,
     std::size_t length,
     std::size_t offset,
-    std::size_t jpegLength,
-    UINT& width,
-    UINT& height) noexcept {
-    width = 0;
-    height = 0;
-    if (!bytes || offset > length || jpegLength > length - offset || jpegLength < 4u) return false;
+    std::size_t maximumLength,
+    EmbeddedPreviewCandidate& candidate) noexcept {
+    candidate = {};
+    if (!bytes || offset > length || maximumLength < 4u || maximumLength > length - offset) return false;
     const BYTE* jpeg = bytes + offset;
+    const std::size_t end = maximumLength;
     if (jpeg[0] != 0xFF || jpeg[1] != 0xD8) return false;
-    bool sawFrame = false;
+
+    candidate.offset = offset;
     std::size_t position = 2u;
-    const std::size_t end = jpegLength;
-    while (position + 3u < end) {
-        if (jpeg[position] != 0xFF) return false;
-        while (position < end && jpeg[position] == 0xFF) ++position;
-        if (position >= end) break;
-        const BYTE marker = jpeg[position++];
+    BYTE pendingMarker = 0u;
+    bool havePendingMarker = false;
+
+    while (position < end) {
+        BYTE marker = 0u;
+        if (havePendingMarker) {
+            marker = pendingMarker;
+            havePendingMarker = false;
+        } else {
+            if (position >= end || jpeg[position] != 0xFF) return false;
+            while (position < end && jpeg[position] == 0xFF) ++position;
+            if (position >= end) return false;
+            marker = jpeg[position++];
+        }
+
         if (marker == 0x00 || marker == 0xFF) return false;
-        if (marker == 0xD9) return sawFrame && width != 0u && height != 0u;
+        if (marker == 0xD9) {
+            candidate.length = position;
+            return candidate.sofMarker != 0u && candidate.width != 0u &&
+                candidate.height != 0u && candidate.precision != 0u && candidate.components != 0u;
+        }
         if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
         if (marker == 0xD8) return false;
-        if (position + 1u >= end) break;
+        if (position + 1u >= end) return false;
+
         const std::size_t segmentLength =
             (static_cast<std::size_t>(jpeg[position]) << 8u) | jpeg[position + 1u];
-        if (segmentLength < 2u || segmentLength > end - position) break;
-        const bool sof =
-            (marker >= 0xC0 && marker <= 0xC3) ||
-            (marker >= 0xC5 && marker <= 0xC7) ||
-            (marker >= 0xC9 && marker <= 0xCB) ||
-            (marker >= 0xCD && marker <= 0xCF);
-        if (sof && segmentLength >= 7u) {
-            height = (static_cast<UINT>(jpeg[position + 3u]) << 8u) | jpeg[position + 4u];
-            width = (static_cast<UINT>(jpeg[position + 5u]) << 8u) | jpeg[position + 6u];
-            if (width == 0u || height == 0u) return false;
-            sawFrame = true;
+        if (segmentLength < 2u || segmentLength > end - position) return false;
+
+        if (IsJpegSofMarker(marker)) {
+            if (segmentLength < 8u) return false;
+            candidate.sofMarker = marker;
+            candidate.precision = jpeg[position + 2u];
+            candidate.height =
+                (static_cast<UINT>(jpeg[position + 3u]) << 8u) | jpeg[position + 4u];
+            candidate.width =
+                (static_cast<UINT>(jpeg[position + 5u]) << 8u) | jpeg[position + 6u];
+            candidate.components = jpeg[position + 7u];
+            candidate.progressive = IsProgressiveJpegSof(marker);
+            candidate.lossless = IsLosslessJpegSof(marker);
+            if (candidate.width == 0u || candidate.height == 0u || candidate.components == 0u) return false;
         }
-        if (marker == 0xDA) return sawFrame && width != 0u && height != 0u;
+
+        if (marker != 0xDA) {
+            position += segmentLength;
+            continue;
+        }
+
+        // Skip the SOS header, then parse entropy-coded bytes until a real marker.
+        // APP/EXIF payload lengths above already skip nested thumbnail JPEGs, so an
+        // inner FFD9 can never terminate the outer preview by accident.
         position += segmentLength;
+        while (position < end) {
+            if (jpeg[position++] != 0xFF) continue;
+            while (position < end && jpeg[position] == 0xFF) ++position;
+            if (position >= end) return false;
+            const BYTE entropyMarker = jpeg[position++];
+            if (entropyMarker == 0x00 || (entropyMarker >= 0xD0 && entropyMarker <= 0xD7)) {
+                continue;
+            }
+            if (entropyMarker == 0xD9) {
+                candidate.length = position;
+                return candidate.sofMarker != 0u && candidate.width != 0u &&
+                    candidate.height != 0u && candidate.precision != 0u && candidate.components != 0u;
+            }
+            pendingMarker = entropyMarker;
+            havePendingMarker = true;
+            break;
+        }
     }
     return false;
 }
@@ -367,8 +444,12 @@ bool BetterPreviewCandidate(
     const EmbeddedPreviewCandidate& candidate,
     const EmbeddedPreviewCandidate& current,
     UINT requestedEdge) noexcept {
-    if (candidate.length == 0u || candidate.width == 0u || candidate.height == 0u) return false;
-    if (current.length == 0u || current.width == 0u || current.height == 0u) return true;
+    const int candidateRank = PreviewDisplayRank(candidate);
+    const int currentRank = PreviewDisplayRank(current);
+    if (candidateRank == 0) return false;
+    if (currentRank == 0) return true;
+    if (candidateRank != currentRank) return candidateRank > currentRank;
+
     const UINT candidateEdge = CandidateEdge(candidate);
     const UINT currentEdge = CandidateEdge(current);
     if (candidateEdge != 0u && currentEdge != 0u && requestedEdge != 0u) {
@@ -520,9 +601,11 @@ void ParseTiffPreviewCandidates(
             const std::size_t candidateLength = static_cast<std::size_t>(jpegLength);
             if (absolute <= length && candidateLength <= length - absolute &&
                 candidateLength >= 2u && bytes[absolute] == 0xFF && bytes[absolute + 1] == 0xD8) {
-                EmbeddedPreviewCandidate candidate{absolute, candidateLength};
-                if (ReadJpegDimensions(bytes, length, absolute, candidateLength,
-                    candidate.width, candidate.height)) {
+                EmbeddedPreviewCandidate candidate{};
+                if (ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate)) {
+                    // TIFF tags define the authoritative allocation. Keep that
+                    // bounded length even if trailing padding follows the EOI.
+                    candidate.length = std::min(candidate.length, candidateLength);
                     candidates.push_back(candidate);
                 }
             }
@@ -595,17 +678,17 @@ bool ExtractEmbeddedJpegToBytes(
     FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best);
 
     auto enough = [&]() noexcept {
-        return requestedEdge != 0u && CandidateEdge(best) >= requestedEdge;
+        return requestedEdge != 0u && PreviewDisplayRank(best) >= 3 &&
+            CandidateEdge(best) >= requestedEdge;
     };
     auto scan = [&](std::size_t begin, std::size_t end) {
         begin = std::min(begin, length);
         end = std::min(end, length);
         std::size_t position = begin;
-        std::size_t start = std::numeric_limits<std::size_t>::max();
         while (position + 1u < end) {
             if (shouldCancel && shouldCancel()) return;
             const std::size_t remaining = end - position - 1u;
-            // Bound each memchr chunk so superseded RAW navigation can stop
+            // Bound each SOI search chunk so superseded RAW navigation can stop
             // after at most ~1 MiB of additional demand-paged scanning.
             const std::size_t chunk = std::min<std::size_t>(remaining, 1024u * 1024u);
             const void* found = memchr(bytes + position, 0xFF, chunk);
@@ -615,32 +698,32 @@ bool ExtractEmbeddedJpegToBytes(
             }
             if (!found) break;
             position = static_cast<const BYTE*>(found) - bytes;
-            const BYTE marker = bytes[position + 1u];
-            if (start == std::numeric_limits<std::size_t>::max() && marker == 0xD8) {
-                start = position;
-                position += 2u;
+            if (bytes[position + 1u] != 0xD8) {
+                ++position;
                 continue;
             }
-            if (start != std::numeric_limits<std::size_t>::max() && marker == 0xD9) {
-                const std::size_t candidateLength = position + 2u - start;
-                if (candidateLength >= 32u * 1024u && candidateLength <= kMaximumPreviewBytes) {
-                    EmbeddedPreviewCandidate candidate{start, candidateLength};
-                    if (ReadJpegDimensions(bytes, length, start, candidateLength,
-                        candidate.width, candidate.height) &&
-                        BetterPreviewCandidate(candidate, best, requestedEdge)) {
-                        best = candidate;
-                    }
+
+            const std::size_t available = std::min<std::size_t>(
+                length - position, kMaximumPreviewBytes);
+            EmbeddedPreviewCandidate candidate{};
+            if (available >= 32u * 1024u &&
+                ParseJpegCandidate(bytes, length, position, available, candidate)) {
+                if (candidate.length >= 32u * 1024u &&
+                    BetterPreviewCandidate(candidate, best, requestedEdge)) {
+                    best = candidate;
                 }
-                start = std::numeric_limits<std::size_t>::max();
-                position += 2u;
+                // A parsed outer JPEG owns any nested EXIF thumbnail bytes. Jump to
+                // its real EOI so the nested SOI/EOI pair cannot be reconsidered.
+                position += std::max<std::size_t>(2u, candidate.length);
                 continue;
             }
-            ++position;
+            position += 2u;
         }
     };
 
-    // A structured IFD preview that already satisfies the viewport makes the
-    // old 48 MiB + 16 MiB heuristic scan pure I/O, so stop immediately.
+    // Only a full-colour structured preview that already satisfies the viewport
+    // is authoritative enough to skip the bounded scan. A grayscale DNG preview
+    // must not suppress a larger RGB JPEG found later in the container.
     if (!enough()) scan(0u, std::min(length, kFastHeadBytes));
     if (!enough() && length > kFastHeadBytes) {
         scan(length > kFastTailBytes ? length - kFastTailBytes : 0u, length);
@@ -658,6 +741,22 @@ bool ExtractEmbeddedJpegToBytes(
             output.assign(bytes + best.offset, bytes + best.offset + best.length);
             if (actualEdge) *actualEdge = CandidateEdge(best);
             copied = true;
+            if (fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"RAW_CANDIDATE",
+                    L"selected " + std::to_wstring(best.width) + L"x" +
+                    std::to_wstring(best.height) + L" precision=" +
+                    std::to_wstring(best.precision) + L" components=" +
+                    std::to_wstring(best.components) + L" sof=0x" +
+                    [&]() {
+                        wchar_t marker[8]{};
+                        swprintf_s(marker, L"%02X", static_cast<unsigned>(best.sofMarker));
+                        return std::wstring(marker);
+                    }() + L" rank=" + std::to_wstring(PreviewDisplayRank(best)) +
+                    L" requestedEdge=" + std::to_wstring(requestedEdge) +
+                    L" offset=" + std::to_wstring(best.offset) +
+                    L" bytes=" + std::to_wstring(best.length) + L" path=" + source);
+            }
         } catch (...) {
             output.clear();
         }
@@ -1229,25 +1328,22 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
         }
         ok = SUCCEEDED(fullResolutionHr);
     } else {
-        const bool orfSource = _wcsicmp(PathFindExtensionW(source.c_str()), L".orf") == 0;
         std::vector<BYTE> embeddedPreview;
         UINT embeddedPreviewEdge = 0u;
         ok = ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embeddedPreviewEdge) &&
-            (!orfSource || embeddedPreviewEdge >= edge) &&
             WriteBytes(output, embeddedPreview.data(), embeddedPreview.size());
-        if (!ok && orfSource) {
-            // An ORF's embedded JPEG can be absent or too small for the main
-            // viewport. Produce a real developed raster before considering any
-            // Shell provider so an ORF format badge can never re-enter canvas.
+        if (!ok) {
+            // Main-canvas RAW pixels must stay clean. Never fall back to Explorer's
+            // thumbnail provider here because Qiewer's shell provider can bake a
+            // RAF/CR2/... badge into the HBITMAP. If no usable embedded JPEG exists,
+            // develop a clean raster through LibRaw/WIC inside this killable worker.
             fullResolutionHr = DecodeLibRawFullToFile(source, output);
             if (FAILED(fullResolutionHr)) {
                 fullResolutionHr = DecodeWicRawFullToFile(source, output);
             }
             ok = SUCCEEDED(fullResolutionHr);
         }
-        if (!ok && allowShell && !orfSource) {
-            ok = ExtractShellThumbnailToFile(source, output, edge);
-        }
+        (void)allowShell;
     }
     if (SUCCEEDED(com)) {
         CoUninitialize();
@@ -1282,8 +1378,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
     const std::wstring persistentFailure = PersistentFailurePath(persistentCache);
     if (!persistentCache.empty() && ReadFileLimited(persistentCache, result.encodedPreview)) {
         result.result = S_OK;
-        result.usedShellFallback = !(result.encodedPreview.size() >= 2 &&
-            result.encodedPreview[0] == 0xFF && result.encodedPreview[1] == 0xD8);
+        result.usedShellFallback = false;
         // Refresh LRU time without rewriting the preview bytes.
         HANDLE cacheFile = CreateFileW(persistentCache.c_str(), FILE_WRITE_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -1400,8 +1495,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
         GetExitCodeProcess(process.hProcess, &exitCode);
         if (exitCode == 0 && ReadFileLimited(output, result.encodedPreview)) {
             result.result = S_OK;
-            result.usedShellFallback = allowShellFallback &&
-                !(result.encodedPreview.size() >= 2 && result.encodedPreview[0] == 0xFF && result.encodedPreview[1] == 0xD8);
+            result.usedShellFallback = false;
             if (!persistentCache.empty()) {
                 WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
                 DeleteFileW(persistentFailure.c_str());

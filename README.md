@@ -1,6 +1,6 @@
 # Qiewer
 
-Qiewer is the Windows image viewer/editor source tree. The current source version is **4.5.176**.
+Qiewer is the Windows image viewer/editor source tree. The current source version is **4.5.180**.
 
 Current repository authorities:
 - Architecture: `docs/QIEWER_ARCHITECTURE_STANDARD.md`

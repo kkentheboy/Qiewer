@@ -46,12 +46,11 @@ marker = function_body(ASSOC, "function Test-ReconcileStateMarkerPresent")
 assert "Test-QiewerProgId $progId" in marker
 assert "IndexOf('=')" in marker
 
-# >50MP proxies must continue into the existing demand-tier decode instead of returning.
+# >50MP proxies continue automatically to native/source pixels without a manual gate.
+auto = function_body(MAIN, "bool CurrentProxyNeedsAutomaticNativeUpgrade() const")
+assert "kUltraLargeImagePixelsThreshold" in auto
 zoom = function_body(MAIN, "void RequestZoomDetailForTarget(float targetZoom)")
-assert "kUltraLargeImagePixelsThreshold" in zoom
-assert "if (isUltraLarge) UpdateHighDetailButtonState();" in zoom
-assert not re.search(r"if\s*\(isUltraLarge\)\s*\{[^}]*return;", zoom, re.S)
-assert "QueueFullUpgrade" in zoom
+assert "QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);" in zoom
 
 # Three-channel/LinearRaw DNGs retain valid R/G/B camera WB and substitute G1 for G2.
 # 4.5.172+ moved this policy into the shared RAW WB authority instead of duplicating it here.
@@ -103,14 +102,16 @@ assert "returningFromTaskbarRestore && toolbarHiddenBeforeMinimize_" in MAIN
 assert ("restoring && toolbarHiddenBeforeMinimize_" in MAIN or
         "restoring && settings_.toolbarAutoHideEnabled && toolbarHiddenBeforeMinimize_" in MAIN)
 
-# Leaving a RAW after a detail promotion demotes to the cached browse proxy while
-# the old source/index still owns the presentation, avoiding stale detail blocks.
+# 4.5.178 replaces the old leave-RAW demotion with an atomic presentation hand-off.
+# Old pixels are detached from the target source immediately, but remain visually
+# intact until the target frame commits; this prevents held-key shrink/black flashes.
 navigate = function_body(MAIN, "void Navigate(int direction)")
-assert "IsRawExtension(files_[currentIndex_])" in navigate
-assert navigate.index("DemoteCurrentDetailToInteractiveProxyForGesture();") < navigate.index("currentIndex_ = target;")
+assert "DemoteCurrentDetailToInteractiveProxyForGesture();" not in navigate
 navigate_to = function_body(MAIN, "void NavigateTo(size_t index)")
-assert "IsRawExtension(files_[currentIndex_])" in navigate_to
-assert navigate_to.index("DemoteCurrentDetailToInteractiveProxyForGesture();") < navigate_to.index("currentIndex_ = index;")
+assert "DemoteCurrentDetailToInteractiveProxyForGesture();" not in navigate_to
+load_current = function_body(MAIN, "void LoadCurrent(bool deferRawNavigation")
+assert "Navigation is an atomic presentation hand-off" in load_current
+assert "currentImageMatchesSource_ = false;" in load_current
 
 # Rapid navigation accelerates (235 -> 120ms range), keeps a moving band, and freezes
 # shortly after the repeat burst stops instead of expanding to a nearly static full pill.
