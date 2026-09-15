@@ -16,6 +16,7 @@ main = read('src/main.cpp')
 settings = read('src/settings.cpp')
 edit = read('src/edit_session.cpp')
 split_ui = read('src/split_ui.inc')
+split_session = read('src/split_session.cpp')
 theme = read('src/editor_shell_theme.h')
 ai_ui = read('external/AiElementEdit/src/ai_element_edit_window.cpp')
 psd_ui = read('external/PsdQuickEdit/src/psd_quick_edit_window.cpp')
@@ -63,11 +64,22 @@ check('ExitWorkspaceMode' not in main,
 check('void ExitCompareWorkspace()' in main and main.count('ExitCompareWorkspace();') >= 4,
       'Compare button/close/Esc/toggle exits are not routed through ExitCompareWorkspace')
 
-# Split manual anchors are refined at export and preserve 1px safety inset.
-check('ResolveLongExportBoundaries' in split_ui,
-      'Split export does not refine approximate manual boundaries')
-check('BuildSplitRects(' in split_ui and ', 1)' in split_ui,
-      'Split export no longer applies the required 1px safe inset')
+# Split preview and export share the confirmed session boundaries. Export applies
+# its one-pixel safety inset through SplitSession, never by reinterpreting the
+# user's cuts during ConfirmSplitExport.
+confirm_split_export = split_ui[split_ui.index('void ConfirmSplitExport()'):split_ui.index('void HandleSplitExportReady(')]
+preview_rects = split_session[split_session.index('std::vector<SplitRect> SplitSession::PreviewRects() const'):split_session.index('std::vector<SplitRect> SplitSession::ExportRects(')]
+export_rects = split_session[split_session.index('std::vector<SplitRect> SplitSession::ExportRects('):split_session.index('void SplitSession::Normalize()')]
+build_split_rects = split_session[split_session.index('std::vector<SplitRect> BuildSplitRects('):split_session.index('void SplitSession::Reset(')]
+check('splitSession_.PreviewRects()' in confirm_split_export and
+      'splitSession_.ExportRects(1)' in confirm_split_export and
+      'ResolveLongExportBoundaries(' not in confirm_split_export,
+      'Split confirmation reinterprets confirmed session boundaries instead of exporting them directly')
+check('detection_.boundaries, 0' in preview_rects and
+      'detection_.boundaries, safetyInset' in export_rects and
+      'const int inset = std::max(0, safetyInset);' in build_split_rects and
+      'SplitRect rect{x.first + inset, y.first + inset, x.second - inset, y.second - inset};' in build_split_rects,
+      'Split preview/export no longer share session boundaries with the required 1px safety inset')
 
 # Model3D is a standalone single-file viewer, like PDF. Ordinary Next/Previous
 # and the F thumbnail wall are 2D-image-only; explicit model opens use a new Qiewer window.

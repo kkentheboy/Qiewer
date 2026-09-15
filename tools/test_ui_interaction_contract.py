@@ -384,8 +384,20 @@ require('FileIdentityRecord displayedSourceIdentity_' in main and
 save_current = block(main, 'bool SaveCurrentEdits(bool notifyUser = true)', 'void InitializeCropRect()')
 require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
         'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
-require('displayedSourceIdentity_ = {};' in block(main, 'void LoadCurrent(', 'void DispatchPendingRawNavigation'),
-        'new foreground loads do not reset the displayed source identity baseline')
+load_current = block(main, 'void LoadCurrent(', 'void DispatchPendingRawNavigation')
+display_loaded = block(main, 'void DisplayLoadedImage(', 'void QueueCurrentDecode(')
+edit_ready = block(main, 'bool IsCurrentImageReadyForEditing()', 'bool SequenceBufferingInteractionLocked()')
+require('currentImageMatchesSource_ = false;' in load_current and
+        'displayedSourceIdentity_ =' not in load_current and
+        'displayedSourceIdentityPath_.clear()' not in load_current,
+        'foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
+require('currentImageMatchesSource_ = true;' in display_loaded and
+        'displayedSourceIdentity_ = candidateIdentity;' in display_loaded and
+        'displayedSourceIdentityPath_ = displayedPath;' in display_loaded,
+        'new displayed source identity is not established at the presentation commit')
+require('currentImageMatchesSource_ && !displayedSourceIdentityPath_.empty()' in edit_ready and
+        'SamePath(displayedSourceIdentityPath_, files_[currentIndex_])' in edit_ready,
+        'edit readiness can accept old presented pixels under a new requested source')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
 require('result->sourceFileIdentity = sourceFileIdentity;' in recipe_queue and

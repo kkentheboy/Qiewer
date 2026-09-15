@@ -1,5 +1,6 @@
 #include "settings_persistence.h"
 #include "atomic_file_writer.h"
+#include "file_associations.h"
 
 #include <algorithm>
 #include <array>
@@ -381,7 +382,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     wchar_t* maskEnd = nullptr;
     const unsigned long long parsedMask = std::wcstoull(mask.c_str(), &maskEnd, 10);
     if (maskEnd && maskEnd != mask.c_str() && *maskEnd == L'\0') {
-        settings.associationExtensionMask = static_cast<std::uint64_t>(parsedMask) & ((std::uint64_t{1} << 52) - 1);
+        settings.associationExtensionMask = static_cast<std::uint64_t>(parsedMask) & AllAssociationExtensionMask();
     }
     if (defaultsRevision < 490) settings.associationExtensionMask &=
         ~((std::uint64_t{1} << 19) | (std::uint64_t{1} << 20) | (std::uint64_t{1} << 51));
@@ -448,7 +449,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
     document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
     document.Set(L"General", L"DefaultsRevision", L"530");
-    document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & ((std::uint64_t{1} << 52) - 1)));
+    document.Set(L"General", L"AssociationExtensionMask", std::to_wstring(settings.associationExtensionMask & AllAssociationExtensionMask()));
 #undef QIEWER_STORE
     return document;
 }

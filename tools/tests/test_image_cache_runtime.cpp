@@ -69,7 +69,7 @@ int main() {
 
     fasticc::PrefetchRequest taken;
     assert(runtime.WaitTakePrefetch(
-        taken, []() { return false; }, [](const fasticc::PrefetchRequest&) { return true; }));
+        taken, [](const fasticc::PrefetchRequest&) { return false; }, [](const fasticc::PrefetchRequest&) { return true; }));
     assert(taken.path == request.path);
     assert(runtime.PendingPrefetchCount() == 0u);
     assert(runtime.TryBeginPrefetch(taken));

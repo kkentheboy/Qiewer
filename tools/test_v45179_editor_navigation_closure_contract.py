@@ -26,7 +26,7 @@ def body(source: str, signature: str, next_signature: str | None = None) -> str:
     raise AssertionError(signature)
 
 
-assert '#define QiewerVersion "4.5.180"' in version
+assert '#define QiewerVersion "4.5.184"' in version
 
 # Rail animation is a left-surface presentation concern and is no longer gated by
 # the bottom toolbar's content-collapse phase.
@@ -83,4 +83,4 @@ assert "rapid-navigation sampled feedback" in matrix
 assert "fastBrowseFeedbackSession_" in matrix
 assert "shared-pool work at `Normal`" in matrix
 
-print("PASS: Qiewer 4.5.180 edit/rapid-navigation closure contract")
+print("PASS: Qiewer 4.5.184 edit/rapid-navigation closure contract")

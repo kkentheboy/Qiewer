@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.180")
+set(QIEWER_VERSION "4.5.184")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -415,6 +415,7 @@ if(WIN32)
         oleaut32
         advapi32
         shell32
+        psapi
         gdi32
         user32
         winmm
@@ -771,6 +772,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45177_browse_decode_pipeline_contract.py")
     add_test(NAME QiewerV45178EditorNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45178_editor_navigation_contract.py")
+    add_test(NAME QiewerV45184ExplorerDeferredNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45184_explorer_deferred_navigation_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests
@@ -884,6 +887,7 @@ add_test(NAME QiewerPathUtilsTests COMMAND QiewerPathUtilsTests)
 add_executable(QiewerSettingsPersistenceTests
     tools/tests/test_settings_persistence.cpp
     src/settings_persistence.cpp
+    src/file_associations.cpp
     src/atomic_file_writer.cpp
 )
 target_compile_features(QiewerSettingsPersistenceTests PRIVATE cxx_std_17)

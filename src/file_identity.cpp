@@ -8,6 +8,8 @@ namespace fasticc {
 
 namespace {
 
+} // namespace
+
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
     if (path.empty()) return {};
     try {
@@ -31,6 +33,8 @@ std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
         }
     }
 }
+
+namespace {
 
 bool SameFallbackPath(
     const FileIdentityRecord& left,
@@ -79,7 +83,7 @@ FileIdentityRecord QueryFileIdentity(
                 (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) |
                 static_cast<std::uint64_t>(info.nFileIndexLow);
             record.hasStableFileId = record.fileIndex != 0u;
-            if (!record.hasStableFileId) record.normalizedPath = NormalizeFallbackPath(path);
+            record.normalizedPath = NormalizeFallbackPath(path);
             FILE_BASIC_INFO basic{};
             if (GetFileInformationByHandleEx(
                     file, FileBasicInfo, &basic, static_cast<DWORD>(sizeof(basic)))) {

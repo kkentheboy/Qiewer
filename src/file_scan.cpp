@@ -558,18 +558,10 @@ void SortImagePathsByMode(
     if (files.empty()) return;
 
     if (sortMode == BrowseSortMode::FollowExplorer) {
-        // RAW shell/property handlers are third-party code and some vendors block
-        // indefinitely while Explorer metadata is queried. A mixed camera folder
-        // must never make Qiewer's background folder scan unjoinable during close.
-        // Keep these folders on deterministic natural order instead of entering the
-        // Explorer property-store fallback.
-        const bool containsRaw = std::any_of(files.begin(), files.end(), [](const std::wstring& path) {
-            return IsRaw(path);
-        });
-        if (containsRaw) {
-            SortImagePathsNaturally(files);
-            return;
-        }
+        // Follow Explorer means the concrete Explorer item order wins whenever a
+        // matching view is available, including mixed RAW+raster folders. The
+        // implementation still avoids the blocking per-file property-store path;
+        // unsupported metadata sorts retain the deterministic natural fallback.
         if (SortImagePathsByExplorerView(files, directory, shouldCancel)) {
             return;
         }
@@ -749,7 +741,7 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             result.files.clear();
             return result;
         }
-        if (preferRasterCompanion && IsRaw(candidate) &&
+        if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
             rasterStems.count(NormalizedStem(candidate)) != 0u) continue;
         result.files.push_back(candidate);
     }
@@ -939,7 +931,7 @@ FolderScanSnapshot ScanImageFolder(
             result.files.clear();
             return result;
         }
-        if (preferRasterCompanion && IsRaw(candidate) &&
+        if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
             rasterStems.count(NormalizedStem(candidate)) != 0u) {
             continue;
         }

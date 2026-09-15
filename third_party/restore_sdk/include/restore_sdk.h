@@ -23,6 +23,8 @@ extern "C" {
 #define RESTORE_SDK_STRUCT_VERSION_1 1u
 
 typedef struct RestoreContext RestoreContext;
+
+/* Fixed-width typedefs keep public struct and function ABI independent of enum-size flags. */
 typedef int32_t RestoreStatus;
 enum {
     RESTORE_STATUS_OK = 0,
@@ -43,6 +45,11 @@ enum {
     RESTORE_BACKEND_GPU_OPENCL = 2
 };
 
+/*
+ * All formats are 8-bit sRGB, top-left origin, with explicit positive row stride.
+ * Alpha formats use straight/unpremultiplied colour. Restore processes colour only and copies
+ * every alpha byte unchanged. Input and output format must match for ABI v1.
+ */
 typedef int32_t RestorePixelFormat;
 enum {
     RESTORE_PIXEL_FORMAT_BGR8 = 1,
@@ -67,6 +74,12 @@ typedef struct RestoreContextConfig {
     uint32_t struct_version;
     RestoreBackend backend;
     uint32_t flags;
+    /*
+     * Provide either cascade_root_utf8 OR both XML byte blobs below. Blob mode lets a host embed
+     * the resources in its own package/binary without depending on the host executable directory.
+     * Restore materializes private temporary files only for OpenCV CascadeClassifier loading and
+     * removes them when the context is destroyed.
+     */
     const char* cascade_root_utf8;
     RestoreStageCallback stage_callback;
     void* stage_user;
@@ -105,6 +118,7 @@ typedef struct RestoreProcessRequest {
     uint32_t struct_version;
     RestoreImageView input;
     RestoreMutableImageView output;
+    /* Optional original JPEG APP payload used only by Restore Core for device inference. */
     const uint8_t* jpeg_app_segments;
     size_t jpeg_app_segments_size;
     uint64_t reserved[4];
@@ -135,12 +149,14 @@ typedef struct RestoreProcessResult {
 
 RESTORE_SDK_API uint32_t restore_sdk_abi_major(void);
 RESTORE_SDK_API uint32_t restore_sdk_abi_minor(void);
+
 RESTORE_SDK_API void restore_context_config_init(RestoreContextConfig* config);
 RESTORE_SDK_API void restore_image_view_init(RestoreImageView* view);
 RESTORE_SDK_API void restore_mutable_image_view_init(RestoreMutableImageView* view);
 RESTORE_SDK_API void restore_process_request_init(RestoreProcessRequest* request);
 RESTORE_SDK_API void restore_context_create_result_init(RestoreContextCreateResult* result);
 RESTORE_SDK_API void restore_process_result_init(RestoreProcessResult* result);
+
 RESTORE_SDK_API RestoreStatus restore_context_create(const RestoreContextConfig* config,
                                                      RestoreContextCreateResult* result,
                                                      RestoreContext** out_context);
@@ -148,12 +164,24 @@ RESTORE_SDK_API void restore_context_destroy(RestoreContext* context);
 RESTORE_SDK_API RestoreStatus restore_context_process(RestoreContext* context,
                                                       const RestoreProcessRequest* request,
                                                       RestoreProcessResult* result);
+
+/*
+ * Cancellation is cooperative at Restore stage boundaries. It is safe to call from another
+ * thread while restore_context_process is in flight. A cancelled call never reports success.
+ */
 RESTORE_SDK_API RestoreStatus restore_context_cancel(RestoreContext* context);
+
+/*
+ * This budget controls memory retained by the native backend cache between images; it is not a
+ * hard cap on transient algorithm working memory. 0 restores the engine default retained-cache
+ * budget. The call returns BUSY rather than mutating cache policy during an in-flight image.
+ */
 RESTORE_SDK_API RestoreStatus restore_context_set_memory_budget(RestoreContext* context,
                                                                 uint64_t retained_cache_budget_bytes);
 RESTORE_SDK_API RestoreStatus restore_context_trim_caches(RestoreContext* context);
 
 #ifdef __cplusplus
-}
+} /* extern "C" */
 #endif
-#endif
+
+#endif /* RESTORE_SDK_H */

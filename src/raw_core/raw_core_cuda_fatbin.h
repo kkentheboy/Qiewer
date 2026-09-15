@@ -10619,6 +10619,6 @@ inline constexpr unsigned char kRawCudaFatbin[] = {
     0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 inline constexpr std::size_t kRawCudaFatbinSize = sizeof(kRawCudaFatbin);
-inline constexpr const char* kRawCudaKernelSourceSha256 = "72cf5e5a55196a80d3a443b3a18d7b6605d3c3db451ed6045ec0c18afec166fb";
+inline constexpr const char* kRawCudaKernelSourceSha256 = "9688e3a5cc997a888f69751fcc48ac9a126565f26fe3f81a9ebe66ef97fe6772";
 
 }  // namespace fasticc::rawcore::cuda_embedded

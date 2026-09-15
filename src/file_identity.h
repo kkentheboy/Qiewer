@@ -35,6 +35,8 @@ FileIdentityRecord QueryFileIdentity(
     const std::wstring& path,
     bool allowAttributeFallback = true) noexcept;
 
+std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept;
+
 bool SameFileIdentity(
     const FileIdentityRecord& left,
     const FileIdentityRecord& right) noexcept;

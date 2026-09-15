@@ -24,7 +24,7 @@ def body(source: str, signature: str, next_signature: str | None = None) -> str:
     raise AssertionError(signature)
 
 
-assert '#define QiewerVersion "4.5.180"' in version
+assert '#define QiewerVersion "4.5.184"' in version
 
 # Edit rail entry: panel and child controls use the same animated geometry, but
 # child HWNDs are pre-painted while the whole rail is still offscreen. This
@@ -110,8 +110,9 @@ assert "currentEdge <= kFastBrowsePreviewEdge" in settled
 # Held-key feedback has its own sampled worker. One active tiny decode is allowed
 # to finish while pending targets collapse to latest-only, so key-repeat cannot
 # continuously cancel every frame. Main-canvas feedback stays clean: Qiewer's
-# own unbadged thumbnail cache -> embedded thumbnail -> bounded decode. Explorer
-# cache pixels remain restricted to the thumbnail-wall path.
+# own unbadged thumbnail cache -> Explorer cache-only thumbnail -> embedded
+# thumbnail -> bounded decode. Explorer cache pixels are transient feedback only;
+# they never become a final-quality current image.
 queue_feedback = body(main, "bool QueueFastBrowseFeedback(", "bool ArmBrowseSettleTimer(")
 assert "fastBrowseFeedbackPending_ = FastBrowseFeedbackRequest" in queue_feedback
 assert "one active decode" in queue_feedback.lower()
@@ -123,15 +124,26 @@ assert "TaskPriority::Normal" in feedback_worker
 assert "TaskPriority::Interactive" not in feedback_worker
 assert "DecodeEmbeddedThumbnailForFastBrowse(" in feedback_worker
 assert "DecodePath(" in feedback_worker
-assert "DecodeExplorerCachedThumbnail(" not in feedback_worker
+assert "DecodeExplorerCachedThumbnail(" in feedback_worker
+assert 'result->decodeSource = L"explorer-cache-only"' in feedback_worker
+assert "const bool transientHeavy = IsPsdExtension(request.path)" in feedback_worker
+assert "if (!result->image && !transientHeavy && !cancelled())" in feedback_worker
 commit_feedback = body(main, "bool CommitFastBrowseFeedbackAtomic(", "void HandleAsyncImageReady(")
 assert "result.generation <= fastBrowseFeedbackPresentedGeneration_" in commit_feedback
 assert "currentImageMatchesSource_ = matchesLogicalTarget" in commit_feedback
 assert "fitMode_ = true" in commit_feedback
 end_hold = body(main, "void EndBrowseKeyHold(WPARAM key)", "void HandleKeyUp(WPARAM key)")
-assert "finalTargetNeedsForeground" in end_hold
-assert "LoadCurrent(false);" in end_hold
-assert "InvalidateFastBrowseFeedbackSession();" in end_hold
+# A release is also the boundary of a rapid series of discrete taps.  It only
+# arms the settle window; foreground promotion happens from the settle timer so
+# a just-finished stale proxy cannot flash between taps.
+assert "ArmBrowseSettleTimer(kBrowseSettleDelayMs);" in end_hold
+assert "LoadCurrent(false);" not in end_hold
+assert "InvalidateFastBrowseFeedbackSession();" not in end_hold
+settle_timer_start = main.index("if (wParam == kBrowseSettleTimerId)")
+settle_timer = main[settle_timer_start:settle_timer_start + 900]
+assert "finalTargetNeedsForeground" in settle_timer
+assert "LoadCurrent(false);" in settle_timer
+assert "InvalidateFastBrowseFeedbackSession();" in settle_timer
 foreground_worker = body(main, "void StartLoadWorkers()", "void RequestLoadWorkersStop()")
 fast_fallback = foreground_worker[foreground_worker.index("if (request.fastBrowsePreview"):]
 assert "DecodeEmbeddedThumbnailForFastBrowse(" in fast_fallback
@@ -142,6 +154,12 @@ prefetch = body(main, "void StartPrefetchWorker()", "void RequestPrefetchWorkers
 assert "DecodeExplorerCachedThumbnail(" in prefetch
 assert "ThumbnailPixelProvenance::ExplorerCache" in prefetch
 assert "ThumbnailPixelProvenance::QiewerClean" in prefetch
+proactive_prefetch = body(main, "void QueueProactiveFolderPrefetch()", "void QueueAdjacentPrefetch()")
+assert "if (navigationState_.fast && IsPsdExtension(candidate)) continue;" in proactive_prefetch
+deferred = main[main.index("previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D"):main.index("FileIdentityRecord cachedIdentity{};")]
+assert "if (navigationState_.fast)" in deferred
+assert "const bool feedbackQueued = QueueFastBrowseFeedback(path, generation);" in deferred
+assert deferred.index("QueueFastBrowseFeedback(path, generation)") < deferred.index("imageLoad_.SetForegroundActive(false);") < deferred.index("return;")
 
 
 # The previous repair plan also required enough provenance to diagnose RAW and
@@ -151,4 +169,4 @@ assert 'L"RAW_CANDIDATE"' in raw_worker
 assert "best.precision" in raw_worker and "best.components" in raw_worker and "best.sofMarker" in raw_worker
 assert 'L"THUMBNAIL_CACHE"' in main and 'L"source=explorer-cache edge="' in main
 
-print("PASS: Qiewer 4.5.180 editor inspection + rapid navigation contract")
+print("PASS: Qiewer 4.5.184 editor inspection + rapid navigation contract")

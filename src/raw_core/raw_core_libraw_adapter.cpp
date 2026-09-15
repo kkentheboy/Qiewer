@@ -133,11 +133,31 @@ void AppendGpuCsv(const char* backend,
     AppendLine(path, kHeader, line.str());
 }
 
-bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, std::string& error) {
+bool BuildFrame(const libraw_data_t& raw, qiewer::raw::RawFrame& frame, RawCoreInputDiagnostics& input, std::string& error) {
     const libraw_rawdata_t& rawData = raw.rawdata;
     const libraw_image_sizes_t& sizes = rawData.sizes;
     const libraw_iparams_t& idata = rawData.iparams;
     const libraw_colordata_t& color = rawData.color;
+    input = {};
+    input.cfaFilters = idata.filters;
+    input.colors = idata.colors;
+    input.classicBayer = idata.filters != 0u && idata.filters >= 1000u && idata.colors >= 3;
+    std::array<float, 4> diagnosticCamera{{
+        color.cam_mul[0], color.cam_mul[1], color.cam_mul[2], color.cam_mul[3]}};
+    std::array<float, 4> diagnosticFallback{{
+        color.pre_mul[0], color.pre_mul[1], color.pre_mul[2], color.pre_mul[3]}};
+    input.cameraWhiteBalanceValid = qiewer::raw::NormalizeCameraWhiteBalance(diagnosticCamera);
+    input.fallbackWhiteBalanceValid = qiewer::raw::NormalizeCameraWhiteBalance(diagnosticFallback);
+    input.cameraMatrixUsable = true;
+    for (std::size_t row = 0; row < 3u; ++row) {
+        float rowEnergy = 0.0f;
+        for (std::size_t col = 0; col < 4u; ++col) {
+            const float value = color.rgb_cam[row][col];
+            if (!std::isfinite(value)) { input.cameraMatrixUsable = false; break; }
+            rowEnergy += std::abs(value);
+        }
+        if (rowEnergy <= 1.0e-6f) input.cameraMatrixUsable = false;
+    }
     if (!rawData.raw_image) {
         error = "raw_image unavailable (non-Bayer/unsupported unpack layout)";
         return false;
@@ -227,13 +247,15 @@ void RunCore(const void* libRawData,
              qiewer::raw::RawCoreResult& result,
              std::string& detail,
              std::uint64_t& captureMicros,
-             std::uint64_t& coreMicros) noexcept {
+             std::uint64_t& coreMicros,
+             RawCoreInputDiagnostics& input) noexcept {
     attempted = true;
     status = RawCoreStatus::Unsupported;
     result = {};
     detail.clear();
     captureMicros = 0u;
     coreMicros = 0u;
+    input = {};
     RawCudaMetrics cudaMetrics{};
     const char* backend = allowCuda ? "cpu" : "shadow_cpu";
     std::string cudaDetail;
@@ -250,7 +272,7 @@ void RunCore(const void* libRawData,
     try {
         qiewer::raw::RawFrame frame;
         const auto captureStart = std::chrono::steady_clock::now();
-        if (!BuildFrame(*static_cast<const libraw_data_t*>(libRawData), frame, detail)) {
+        if (!BuildFrame(*static_cast<const libraw_data_t*>(libRawData), frame, input, detail)) {
             captureMicros = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - captureStart).count());
@@ -376,7 +398,7 @@ bool IsRawCoreFaultInjectionEnabled() noexcept {
 void RunRawCoreShadow(const void* libRawData, RawCoreShadowSnapshot& snapshot) noexcept {
     snapshot = {};
     RunCore(libRawData, false, false, snapshot.attempted, snapshot.status, snapshot.result,
-        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
+        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros, snapshot.input);
 }
 
 void CompleteRawCoreShadow(
@@ -414,7 +436,7 @@ void RunRawCoreProduction(const void* libRawData, RawCoreProductionSnapshot& sna
     snapshot = {};
     RunCore(libRawData, IsRawCoreFaultInjectionEnabled(), true,
         snapshot.attempted, snapshot.status, snapshot.result,
-        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros);
+        snapshot.detail, snapshot.captureMicros, snapshot.coreMicros, snapshot.input);
 }
 
 bool WriteRawCoreLegacyBitmap(

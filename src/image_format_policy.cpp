@@ -47,7 +47,7 @@ bool IsImageExtension(const std::wstring& path) {
         L".png", L".gif",
         L".tif", L".tiff",
         L".wdp", L".jxr", L".hdp",
-        L".ico", L".webp", L".heic", L".heif", L".avif", L".svg"
+        L".ico", L".webp", L".heic", L".heif", L".avif", L".svg", L".dds", L".tga"
     });
 }
 
