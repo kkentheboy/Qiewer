@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.180")
+set(QIEWER_VERSION "4.5.184")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -415,6 +415,7 @@ if(WIN32)
         oleaut32
         advapi32
         shell32
+        psapi
         gdi32
         user32
         winmm
@@ -518,6 +519,27 @@ if(WIN32)
             DEPENDS Qiewer "${QIEWER_OPENCV_RUNTIME}"
             COMMENT "Qiewer: ensuring OpenCV runtime is staged")
     endif()
+
+    # QiewerCoreTests loads the same Restore SDK ABI as the product. Keep the
+    # runtime staging authority in the existing clean, offline helper and make
+    # the test build establish that runtime before its executable is built.
+    set(QIEWER_RESTORE_RUNTIME_DIR
+        "${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime")
+    find_program(QIEWER_POWERSHELL_EXECUTABLE NAMES powershell.exe pwsh.exe)
+    if(NOT QIEWER_POWERSHELL_EXECUTABLE)
+        message(FATAL_ERROR "Qiewer: PowerShell is required to stage the Restore SDK runtime")
+    endif()
+    add_custom_target(QiewerStageRestoreSdkRuntime
+        COMMAND "${QIEWER_POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/stage_restore_sdk_runtime.ps1"
+            -OutputDir "${QIEWER_RESTORE_RUNTIME_DIR}"
+        BYPRODUCTS
+            "${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll"
+            "${QIEWER_RESTORE_RUNTIME_DIR}/restore_runtime_manifest.txt"
+            "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_frontalface_alt2.xml"
+            "${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades/haarcascade_eye.xml"
+        COMMENT "Qiewer: staging the authority-owned Restore SDK runtime"
+        VERBATIM)
 
 
     if(QIEWER_LIBRAW_DLL)
@@ -771,6 +793,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45177_browse_decode_pipeline_contract.py")
     add_test(NAME QiewerV45178EditorNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45178_editor_navigation_contract.py")
+    add_test(NAME QiewerV45184ExplorerDeferredNavigationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45184_explorer_deferred_navigation_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests
@@ -859,9 +883,10 @@ if(WIN32)
     # runtime instead of depending on the caller's ambient PATH.
     set_tests_properties(QiewerCoreTests PROPERTIES
         ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+            "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
         ENVIRONMENT
-            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+            "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
+    add_dependencies(QiewerCoreTests QiewerStageRestoreSdkRuntime)
 endif()
 
 add_executable(QiewerPathUtilsTests
@@ -884,6 +909,7 @@ add_test(NAME QiewerPathUtilsTests COMMAND QiewerPathUtilsTests)
 add_executable(QiewerSettingsPersistenceTests
     tools/tests/test_settings_persistence.cpp
     src/settings_persistence.cpp
+    src/file_associations.cpp
     src/atomic_file_writer.cpp
 )
 target_compile_features(QiewerSettingsPersistenceTests PRIVATE cxx_std_17)
@@ -1304,9 +1330,9 @@ if(WIN32)
     # Keep its CTest loader context independent of the caller's ambient PATH.
     set_tests_properties(QiewerEditHistoryTests PROPERTIES
         ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime"
+            "PATH=path_list_prepend:${QIEWER_RESTORE_RUNTIME_DIR}"
         ENVIRONMENT
-            "QIEWER_RESTORE_SDK_DLL=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/_deps/restore-sdk-runtime/haarcascades")
+            "QIEWER_RESTORE_SDK_DLL=${QIEWER_RESTORE_RUNTIME_DIR}/restore_sdk.dll;QIEWER_RESTORE_CASCADE_ROOT=${QIEWER_RESTORE_RUNTIME_DIR}/haarcascades")
 endif()
 
 if(WIN32)

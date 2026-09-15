@@ -39,6 +39,7 @@ struct PrefetchInFlightState {
     std::uint64_t epoch = 0;
     std::uint32_t maximumEdge = 0;
     bool sequenceProxy = false;
+    bool parallelThumbnail = false;
 };
 
 struct GpuFrameEntry {
@@ -262,6 +263,14 @@ public:
     std::wstring CurrentCachePathSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return currentCachePath_;
+    }
+    std::size_t CpuCacheBytesSnapshot() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return cacheBytes_;
+    }
+    std::size_t CpuCacheCountSnapshot() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return cpuCache_.size();
     }
     bool IsViewportPrefetchPaused() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -622,23 +631,36 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchInFlight_.size();
     }
+    std::size_t PendingThumbnailPrefetchCount() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return static_cast<std::size_t>(std::count_if(
+            prefetchQueue_.begin(), prefetchQueue_.end(),
+            [](const PrefetchRequest& request) { return request.parallelThumbnail; }));
+    }
+    std::size_t InFlightThumbnailPrefetchCount() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return static_cast<std::size_t>(std::count_if(
+            prefetchInFlight_.begin(), prefetchInFlight_.end(),
+            [](const auto& item) { return item.second.parallelThumbnail; }));
+    }
 
-    template <typename ForegroundBusy, typename LaneMatches>
+    template <typename ForegroundBlocksItem, typename LaneMatches>
     bool WaitTakePrefetch(
         PrefetchRequest& request,
-        ForegroundBusy&& foregroundBusy,
+        ForegroundBlocksItem&& foregroundBlocksItem,
         LaneMatches&& laneMatches) {
         std::unique_lock<std::mutex> lock(cacheMutex_);
         prefetchCondition_.wait(lock, [&]() {
             if (stopPrefetch_) return true;
-            if (foregroundBusy()) return false;
             return std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
-                return laneMatches(item) && prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
+                return !foregroundBlocksItem(item) && laneMatches(item) &&
+                    prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
             });
         });
         if (stopPrefetch_) return false;
         auto iterator = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
-            return laneMatches(item) && prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
+            return !foregroundBlocksItem(item) && laneMatches(item) &&
+                prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
         });
         if (iterator == prefetchQueue_.end()) return false;
         request = std::move(*iterator);
@@ -651,7 +673,7 @@ public:
         if (stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
             prefetchInFlight_.find(request.path) != prefetchInFlight_.end()) return false;
         prefetchInFlight_[request.path] = PrefetchInFlightState{
-            request.epoch, request.maximumEdge, request.sequenceProxy};
+            request.epoch, request.maximumEdge, request.sequenceProxy, request.parallelThumbnail};
         return true;
     }
     void CompletePrefetchInFlight(const std::wstring& path, std::uint64_t epoch) {

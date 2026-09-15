@@ -9,7 +9,7 @@ version_iss = read("version.iss")
 adapter = read("src/auto_optimize_restore_adapter.cpp")
 runtime = read("src/restore_engine.cpp")
 runtime_h = read("src/restore_engine.h")
-sdk = read("third_party/restore_sdk/restore_sdk.h")
+sdk = read("third_party/restore_sdk/include/restore_sdk.h")
 stage = read("tools/stage_restore_sdk_runtime.ps1")
 settings = read("src/settings_persistence.cpp")
 settings_h = read("src/settings.h")
@@ -77,11 +77,23 @@ assert "f890af16dae6cee008c23e730e57a4d709ec0b2b" in stage
 assert "restore_sdk_shared" in stage
 assert "restore_runtime_manifest.txt" in stage
 assert "restore_sdk_abi=1.1" in stage
-# Exact-authority staging must not depend on `git clone`/Git-for-Windows sh.exe.
-assert "& git clone" not in stage
-assert "git -C $sourceRepo archive --format=zip" in stage
-assert "Expand-Archive -LiteralPath $authorityArchive" in stage
-assert 'rev-parse "$AuthoritySha^{commit}"' in stage
+# Exact-authority staging must use only Qiewer's bundled vendor source.
+for required in [
+    'third_party\\restore_sdk',
+    'third_party\\xtl-0.8.0',
+    'third_party\\xtensor-0.26.0',
+    'UPSTREAM_AUTHORITY.txt',
+    'FETCHCONTENT_FULLY_DISCONNECTED=ON',
+]:
+    assert required in stage, required
+for forbidden in [
+    "& git clone",
+    "git -C $sourceRepo archive --format=zip",
+    "Expand-Archive -LiteralPath $authorityArchive",
+    'rev-parse "$AuthoritySha^{commit}"',
+    "QIEWER_RESTORECOLOR_SOURCE",
+]:
+    assert forbidden not in stage, forbidden
 assert 'QIEWER_OPENCV_VERSION "4.13.0"' in cmake
 
 # Formal shipping is mandatory: release and installer must fail closed if the

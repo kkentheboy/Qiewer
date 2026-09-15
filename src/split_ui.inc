@@ -397,6 +397,8 @@
         ID2D1SolidColorBrush* candidate = GetCachedSolidColorBrush(D2D1::ColorF(0.20f, 0.72f, 1.0f, 0.58f));
         ID2D1SolidColorBrush* numberBg = GetCachedSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.42f));
         ID2D1SolidColorBrush* numberText = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.90f));
+        ID2D1SolidColorBrush* invalidRectBrush = GetCachedSolidColorBrush(D2D1::ColorF(0.92f, 0.08f, 0.08f, 0.94f));
+        ID2D1SolidColorBrush* invalidRectFill = GetCachedSolidColorBrush(D2D1::ColorF(0.92f, 0.08f, 0.08f, 0.16f));
         ID2D1SolidColorBrush* lensBg = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.92f));
         ID2D1SolidColorBrush* lensBorder = GetCachedSolidColorBrush(D2D1::ColorF(0.12f, 0.12f, 0.12f, 0.72f));
 
@@ -432,17 +434,26 @@
         }
 
         const auto rects = splitSession_.PreviewRects();
+        const auto invalidRectIndices = UnsafeSplitExportRectIndices(1);
         if (timelineTextFormat_ && numberBg && numberText) {
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             for (std::size_t index = 0; index < rects.size(); ++index) {
                 const auto& rect = rects[index];
+                const bool invalid = std::find(invalidRectIndices.begin(), invalidRectIndices.end(), index) !=
+                    invalidRectIndices.end();
                 const D2D1_POINT_2F topLeft = SplitSourceToScreen(static_cast<float>(rect.left), static_cast<float>(rect.top));
                 const D2D1_POINT_2F bottomRight = SplitSourceToScreen(static_cast<float>(rect.right), static_cast<float>(rect.bottom));
+                const D2D1_RECT_F screenRect = D2D1::RectF(topLeft.x, topLeft.y, bottomRight.x, bottomRight.y);
+                if (invalid && invalidRectFill && invalidRectBrush) {
+                    renderTarget_->FillRectangle(screenRect, invalidRectFill);
+                    renderTarget_->DrawRectangle(screenRect, invalidRectBrush, UiF(2.0f));
+                }
                 if (bottomRight.x - topLeft.x < UiF(28.0f) || bottomRight.y - topLeft.y < UiF(24.0f)) continue;
                 const D2D1_RECT_F badge = D2D1::RectF(topLeft.x + UiF(6.0f), topLeft.y + UiF(6.0f),
                     topLeft.x + UiF(42.0f), topLeft.y + UiF(30.0f));
-                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badge, UiF(5.0f), UiF(5.0f)), numberBg);
+                renderTarget_->FillRoundedRectangle(D2D1::RoundedRect(badge, UiF(5.0f), UiF(5.0f)),
+                    invalid && invalidRectBrush ? invalidRectBrush : numberBg);
                 const std::wstring label = std::wstring(index + 1u < 10u ? L"0" : L"") + std::to_wstring(index + 1u);
                 renderTarget_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), timelineTextFormat_, badge, numberText);
             }
@@ -520,6 +531,8 @@
 
         SafeRelease(lensBorder);
         SafeRelease(lensBg);
+        SafeRelease(invalidRectFill);
+        SafeRelease(invalidRectBrush);
         SafeRelease(numberText);
         SafeRelease(numberBg);
         SafeRelease(candidate);
@@ -895,6 +908,23 @@
         return candidate.wstring();
     }
 
+    std::vector<std::size_t> UnsafeSplitExportRectIndices(int safetyInset = 1) const {
+        std::vector<std::size_t> invalid;
+        const auto rects = splitSession_.PreviewRects();
+        const int required = std::max(0, safetyInset) * 2;
+        for (std::size_t index = 0; index < rects.size(); ++index) {
+            if (rects[index].Width() <= required || rects[index].Height() <= required) {
+                invalid.push_back(index);
+            }
+        }
+        return invalid;
+    }
+
+    bool SplitExportGeometryValid(int safetyInset = 1) const {
+        const auto previewRects = splitSession_.PreviewRects();
+        return !previewRects.empty() && UnsafeSplitExportRectIndices(safetyInset).empty();
+    }
+
     void ConfirmSplitExport() {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitSourceImage_) return;
         const std::wstring sourcePath = CurrentSourcePath();
@@ -903,19 +933,25 @@
                 L"切割拼图", MB_OK | MB_ICONINFORMATION);
             return;
         }
+        // The session geometry is the WYSIWYG authority. Automatic long-image
+        // separator resolution belongs to detection/session construction; Confirm
+        // must never reinterpret user-adjusted cuts into a different geometry.
         const auto previewRects = splitSession_.PreviewRects();
-        std::vector<fasticc::SplitBoundary> exportBoundaries = splitSession_.Detection().boundaries;
-        if (!exportBoundaries.empty()) {
-            exportBoundaries = fasticc::ResolveLongExportBoundaries(
-                SplitSourceView(), exportBoundaries);
-        }
-        const auto exportRects = fasticc::BuildSplitRects(
-            splitSession_.Detection().sourceWidth,
-            splitSession_.Detection().sourceHeight,
-            exportBoundaries, 1);
-        if (previewRects.empty() || exportRects.size() != previewRects.size()) {
-            ShowCenteredMessageBox(hwnd_, L"切线存在冲突，安全内缩 1px 后产生了无效切片。请调整切线后重试。",
-                L"切割拼图", MB_OK | MB_ICONWARNING);
+        const auto invalidRects = UnsafeSplitExportRectIndices(1);
+        const auto exportRects = splitSession_.ExportRects(1);
+        if (previewRects.empty() || !invalidRects.empty() || exportRects.size() != previewRects.size()) {
+            std::wstring message = L"安全内缩 1px 后存在无效切片";
+            if (!invalidRects.empty()) {
+                message += L"：";
+                for (std::size_t i = 0; i < invalidRects.size(); ++i) {
+                    if (i != 0u) message += L"、";
+                    const std::size_t number = invalidRects[i] + 1u;
+                    if (number < 10u) message += L"0";
+                    message += std::to_wstring(number);
+                }
+            }
+            message += L"。请调整已标红的切片/切线后重试。";
+            ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
             return;
         }
         const std::shared_ptr<DecodedImage> source = splitSourceImage_;

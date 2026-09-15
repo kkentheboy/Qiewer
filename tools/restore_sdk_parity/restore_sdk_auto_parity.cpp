@@ -1,5 +1,5 @@
 #include "../../src/auto_optimize.h"
-#include "../../third_party/restore_sdk/restore_sdk.h"
+#include "../../third_party/restore_sdk/include/restore_sdk.h"
 
 #include <opencv2/core.hpp>
 

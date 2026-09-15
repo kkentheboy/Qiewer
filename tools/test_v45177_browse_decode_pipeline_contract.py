@@ -25,7 +25,7 @@ def body(source: str, signature: str, next_signature: str | None = None) -> str:
                 return source[start:i + 1]
     raise AssertionError(signature)
 
-assert '#define QiewerVersion "4.5.180"' in version
+assert '#define QiewerVersion "4.5.184"' in version
 
 # RAW display-preview parsing: sensor JPEG is not a display candidate; nested
 # EXIF JPEGs cannot truncate the outer RAF preview; v8 invalidates old bad pixels.
@@ -97,4 +97,4 @@ assert "CancelSpeculativePrefetch();" in block
 assert "detailUpgradeBlocksPrefetch_.load(std::memory_order_acquire)" in prefetch
 assert "ReleaseSpeculativePrefetchAfterDetailUpgrade();" in ready
 
-print("PASS: Qiewer 4.5.177 browse/decode pipeline contract retained in 4.5.180")
+print("PASS: Qiewer 4.5.177 browse/decode pipeline contract retained in 4.5.184")

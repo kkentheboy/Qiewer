@@ -4,6 +4,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
 ui = (ROOT / "src/split_ui.inc").read_text(encoding="utf-8")
+split_session = (ROOT / "src/split_session.cpp").read_text(encoding="utf-8")
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 browse = (ROOT / "src/browse_runtime.cpp").read_text(encoding="utf-8")
 tests = (ROOT / "tools/tests/test_core.cpp").read_text(encoding="utf-8")
@@ -12,6 +13,11 @@ errors = []
 def need(ok, message):
     if not ok:
         errors.append(message)
+
+def section(text, begin, end):
+    start = text.index(begin)
+    finish = text.index(end, start)
+    return text[start:finish]
 
 need("WrapBrowseIndex(target, files_.size(), direction)" in main,
      "normal navigation does not use circular WrapBrowseIndex")
@@ -38,10 +44,18 @@ need("DetectForcedGridSplit(view, forcedRows, forcedCols)" in ui,
      "forced Rows x Cols re-detection is not wired")
 need("DetectLongImageSplit(view)" in ui, "long-image re-detection is not wired")
 need("DetectWideImageSplit(view)" in ui, "wide-image re-detection is not wired")
-need("BuildSplitRects(" in ui and "exportBoundaries, 1" in ui,
-     "final output does not apply the single 1px safety inset")
-need("ResolveLongExportBoundaries(" in ui,
-     "export-time local boundary refinement is not wired")
+confirm_export = section(ui, "void ConfirmSplitExport()", "void HandleSplitExportReady(")
+preview_rects = section(split_session, "std::vector<SplitRect> SplitSession::PreviewRects() const", "std::vector<SplitRect> SplitSession::ExportRects(")
+export_rects = section(split_session, "std::vector<SplitRect> SplitSession::ExportRects(", "void SplitSession::Normalize()")
+build_rects = section(split_session, "std::vector<SplitRect> BuildSplitRects(", "void SplitSession::Reset(")
+need("splitSession_.PreviewRects()" in confirm_export and "splitSession_.ExportRects(1)" in confirm_export and
+     "ResolveLongExportBoundaries(" not in confirm_export,
+     "ConfirmSplitExport must export the already-confirmed session geometry without hidden reinterpretation")
+need("detection_.boundaries, 0" in preview_rects and
+     "detection_.boundaries, safetyInset" in export_rects and
+     "const int inset = std::max(0, safetyInset);" in build_rects and
+     "SplitRect rect{x.first + inset, y.first + inset, x.second - inset, y.second - inset};" in build_rects,
+     "preview/export no longer share session boundaries with the required 1px safety inset")
 need("const float hit = UiF(20.0f);" in ui,
      "manual-boundary wide hit target regressed")
 need("CommitDraggedBoundary(\n                *splitDragBoundaryIndex_, splitDragBefore_, splitDragPreview_)" in ui,
@@ -62,7 +76,7 @@ need("manualEdited" in (ROOT / "src/split_session.cpp").read_text(encoding="utf-
 need("DetectSplitLayout(framedView)" in tests and "DetectSplitLayout(longView)" in tests,
      "auto grid/long split core regression tests are missing")
 need("manualAnchor" in tests and "anchoredExport" in tests and "anchoredRects" in tests,
-     "manual-anchor export refinement and 1px inset regression coverage is missing")
+     "manual-anchor session geometry and 1px inset regression coverage is missing")
 
 # Split UI terminology must not expose model/AI/algorithm implementation names.
 for forbidden in ("智能切图", "AI切图", "模型切图", "灰度切图"):

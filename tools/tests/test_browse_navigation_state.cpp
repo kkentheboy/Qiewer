@@ -23,13 +23,15 @@ int main() {
     state = fasticc::AdvanceBrowseNavigation(state, 1, 1100u, 300u);
     Check(state.burstCount == 2 && state.fast, "second nearby navigation enters fast mode");
 
-    state.fast = false;
-    state.burstCount = 0;
-    Check(state.lastDirection == 1, "settling a burst must preserve prefetch direction");
+    state = fasticc::AdvanceBrowseNavigation(state, -1, 1200u, 300u);
+    Check(state.lastDirection == -1, "rapid reversal must immediately update direction bias");
+    Check(state.burstCount == 3 && state.fast,
+        "rapid reversal must remain in the cadence-driven fast burst");
 
-    state = fasticc::AdvanceBrowseNavigation(state, -1, 1500u, 300u);
-    Check(state.lastDirection == -1, "new direction must become the prefetch direction");
-    Check(state.burstCount == 1 && !state.fast, "direction change restarts burst");
+    state = fasticc::AdvanceBrowseNavigation(state, 1, 1600u, 300u);
+    Check(state.lastDirection == 1, "post-settle tap must update direction bias");
+    Check(state.burstCount == 1 && !state.fast,
+        "direction reversal after the cadence window must be a precise tap");
 
     std::cout << "PASS: browse navigation state\n";
     return 0;

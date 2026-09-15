@@ -14,6 +14,19 @@ rem G0 rejects stale validation references before bootstrap, Restore staging, bu
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\run_validation.ps1 -Mode Preflight
 if errorlevel 1 goto :failed
 
+rem Restore staging runs before build_release_core.bat, so initialize the same
+rem x64 MSVC environment it uses before CMake configures the bundled SDK.
+set "VSROOT="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+  for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%I"
+)
+if not defined VSROOT if exist "%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" set "VSROOT=%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools"
+if not defined VSROOT if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat" set "VSROOT=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools"
+if not defined VSROOT goto :vs_failed
+call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
+if errorlevel 1 goto :vs_failed
+
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_core_archives.ps1
 if errorlevel 1 goto :failed
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\bootstrap_deps.ps1 -Offline
@@ -78,6 +91,10 @@ exit /b 0
 
 :restore_missing
 echo [ERROR] Formal Restore SDK Haar resources are incomplete.
+goto :failed
+
+:vs_failed
+echo [ERROR] Failed to initialize Visual Studio C++ build environment for bundled Restore staging.
 goto :failed
 
 :failed

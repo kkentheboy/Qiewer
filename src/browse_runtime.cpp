@@ -15,10 +15,9 @@ BrowseNavigationState AdvanceBrowseNavigation(
         return state;
     }
     const int normalizedDirection = direction < 0 ? -1 : 1;
-    const bool sameDirection = state.lastDirection == normalizedDirection;
     const bool insideWindow = state.lastTickMs != 0u && nowMs >= state.lastTickMs &&
         nowMs - state.lastTickMs <= burstWindowMs;
-    if (sameDirection && insideWindow) {
+    if (insideWindow) {
         state.burstCount = std::min(state.burstCount + 1, 32);
     } else {
         state.burstCount = 1;

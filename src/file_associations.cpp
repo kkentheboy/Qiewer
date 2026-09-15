@@ -11,14 +11,14 @@
 namespace fasticc {
 namespace {
 
-constexpr std::array<std::wstring_view, 53> kAssociationExtensions = {
+constexpr std::array<std::wstring_view, 55> kAssociationExtensions = {
     L".bmp", L".dib", L".rle", L".jpg", L".jpeg", L".jpe", L".jfif", L".png",
     L".gif", L".tif", L".tiff", L".webp", L".heic", L".heif", L".avif", L".jxr",
     L".wdp", L".hdp", L".ico", L".psd", L".psb", L".3fr", L".ari", L".arw",
     L".bay", L".cr2", L".cr3", L".crw", L".dcr", L".dng", L".erf", L".fff",
     L".gpr", L".iiq", L".k25", L".kdc", L".mef", L".mos", L".mrw", L".nef",
     L".nrw", L".orf", L".pef", L".raf", L".raw", L".rw2", L".rwl", L".sr2",
-    L".srf", L".srw", L".x3f", L".ai", L".svg"
+    L".srf", L".srw", L".x3f", L".ai", L".svg", L".dds", L".tga"
 };
 constexpr std::uint64_t kAllAssociationExtensionMask =
     (std::uint64_t{1} << kAssociationExtensions.size()) - 1u;
@@ -33,7 +33,7 @@ constexpr std::uint64_t kStaticImageAssociationMask =
     AssociationBit(7) | AssociationBit(9) | AssociationBit(10) |
     AssociationBit(12) | AssociationBit(13) | AssociationBit(14) |
     AssociationBit(15) | AssociationBit(16) | AssociationBit(17) | AssociationBit(18) |
-    AssociationBit(52);
+    AssociationBit(52) | AssociationBit(53) | AssociationBit(54);
 constexpr std::uint64_t kAnimatedImageAssociationMask = AssociationBit(8) | AssociationBit(11);
 constexpr std::uint64_t kPhotoshopAssociationMask = AssociationBit(19) | AssociationBit(20);
 constexpr std::uint64_t kIllustratorAssociationMask = AssociationBit(51);

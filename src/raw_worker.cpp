@@ -1029,6 +1029,25 @@ bool WriteLibRawBitmap(
 }
 
 HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+    auto logRawMetadata = [&](const rawcore::RawCoreInputDiagnostics& input, const char* detail) {
+        if (!fasticc::VerboseDiagnosticsEnabled()) return;
+        const wchar_t* wbSource = input.cameraWhiteBalanceValid ? L"camera" :
+            (input.fallbackWhiteBalanceValid ? L"pre_mul" : L"neutral");
+        const wchar_t* rawType = input.classicBayer ? L"bayer" :
+            (input.cfaFilters == 0u ? L"linear_or_non_bayer" : L"unsupported_cfa");
+        std::wstring detailWide;
+        if (detail) {
+            while (*detail) detailWide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*detail++)));
+        }
+        fasticc::AppendDiagnosticLogVerbose(
+            L"RAW_METADATA",
+            L"type=" + std::wstring(rawType) +
+            L" cfaFilters=" + std::to_wstring(input.cfaFilters) +
+            L" colors=" + std::to_wstring(input.colors) +
+            L" wbSource=" + std::wstring(wbSource) +
+            L" matrixSource=" + std::wstring(input.cameraMatrixUsable ? L"libraw-rgb_cam" : L"unavailable") +
+            L" detail=" + detailWide + L" path=" + source);
+    };
     LibRawApi api;
     if (!api.Load()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     LibRawDataOpaque* raw = api.init(0u);
@@ -1040,6 +1059,7 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     rawcore::RawCoreShadowSnapshot rawCoreShadow;
     if (error == 0 && rawCoreShadowEnabled) {
         rawcore::RunRawCoreShadow(raw, rawCoreShadow);
+        logRawMetadata(rawCoreShadow.input, rawCoreShadow.detail.c_str());
     }
 
     // PR06: New RawCore owns Full RAW production for supported Bayer inputs.
@@ -1049,6 +1069,7 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced()) {
         rawcore::RawCoreProductionSnapshot rawCoreProduction;
         rawcore::RunRawCoreProduction(raw, rawCoreProduction);
+        logRawMetadata(rawCoreProduction.input, rawCoreProduction.detail.c_str());
         if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
             rawcore::WriteRawCoreLegacyBitmap(
                 outputPath, rawCoreProduction.result, sourceOrientation)) {

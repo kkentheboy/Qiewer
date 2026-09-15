@@ -75,7 +75,7 @@ bool HasOperation(const fasticc::AssociationPlan& plan, fasticc::AssociationOper
 }  // namespace
 
 int main() {
-    CHECK(fasticc::AssociationExtensionCount() == 53u);
+    CHECK(fasticc::AssociationExtensionCount() == 55u);
     CHECK(fasticc::AssociationGroupCount() == 5u);
     CHECK(fasticc::AssociationExtensionAt(19u) == L".psd");
     CHECK(fasticc::AssociationExtensionAt(51u) == L".ai");

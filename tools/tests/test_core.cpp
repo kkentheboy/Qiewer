@@ -309,7 +309,7 @@ void TestBrowseRuntime() {
     state = AdvanceBrowseNavigation(state, 1, 1100u, 180u);
     CHECK(state.burstCount == 2 && state.fast);
     state = AdvanceBrowseNavigation(state, -1, 1150u, 180u);
-    CHECK(state.burstCount == 1 && !state.fast && state.lastDirection == -1);
+    CHECK(state.burstCount == 3 && state.fast && state.lastDirection == -1);
     state = AdvanceBrowseNavigation(state, -1, 1400u, 180u);
     CHECK(state.burstCount == 1 && !state.fast);
 

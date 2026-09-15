@@ -1,5 +1,5 @@
 #include "restore_engine.h"
-#include "../third_party/restore_sdk/restore_sdk.h"
+#include "../third_party/restore_sdk/include/restore_sdk.h"
 
 #include <algorithm>
 #include <cstdint>

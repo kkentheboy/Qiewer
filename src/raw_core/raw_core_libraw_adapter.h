@@ -8,6 +8,15 @@
 
 namespace fasticc::rawcore {
 
+struct RawCoreInputDiagnostics {
+    std::uint32_t cfaFilters = 0u;
+    std::uint32_t colors = 0u;
+    bool classicBayer = false;
+    bool cameraWhiteBalanceValid = false;
+    bool fallbackWhiteBalanceValid = false;
+    bool cameraMatrixUsable = false;
+};
+
 struct RawCoreShadowSnapshot {
     bool attempted = false;
     qiewer::raw::RawCoreStatus status = qiewer::raw::RawCoreStatus::Unsupported;
@@ -15,6 +24,7 @@ struct RawCoreShadowSnapshot {
     std::string detail;
     std::uint64_t captureMicros = 0;
     std::uint64_t coreMicros = 0;
+    RawCoreInputDiagnostics input;
 };
 
 struct RawCoreProductionSnapshot {
@@ -24,6 +34,7 @@ struct RawCoreProductionSnapshot {
     std::string detail;
     std::uint64_t captureMicros = 0;
     std::uint64_t coreMicros = 0;
+    RawCoreInputDiagnostics input;
 };
 
 bool IsRawCoreShadowEnabled() noexcept;

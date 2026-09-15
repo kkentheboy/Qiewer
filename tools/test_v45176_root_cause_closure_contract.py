@@ -177,18 +177,21 @@ assert not (ROOT / "src/restore_skin_v13.cpp").exists()
 assert not (ROOT / "src/restore_skin_v13.h").exists()
 assert "owned exclusively by the staged official restore_sdk.dll ABI 1.1 runtime" in provenance
 
-# Formal Restore SDK staging is network-independent after the pinned authority is located.
+# Formal Restore SDK staging is fully local to Qiewer's pinned vendor sources.
 for token in (
+    "third_party\\restore_sdk",
+    "third_party\\xtl-0.8.0",
+    "third_party\\xtensor-0.26.0",
+    "UPSTREAM_AUTHORITY.txt",
     "RESTORE_XTL_LOCAL_ROOT",
     "RESTORE_XTENSOR_LOCAL_ROOT",
-    "QIEWER_XTL_SOURCE",
-    "QIEWER_XTENSOR_SOURCE",
     "FETCHCONTENT_FULLY_DISCONNECTED=ON",
-    '"XTL" "0.8.0"',
-    '"XTENSOR" "0.26.0"',
 ):
     assert token in stage_restore, f"offline Restore dependency staging token missing: {token}"
 assert "& git clone" not in stage_restore
+assert "QIEWER_RESTORECOLOR_SOURCE" not in stage_restore
+assert "QIEWER_XTL_SOURCE" not in stage_restore
+assert "QIEWER_XTENSOR_SOURCE" not in stage_restore
 assert "https://github.com/xtensor-stack" not in stage_restore
 assert "Invoke-WebRequest" not in stage_restore and "Start-BitsTransfer" not in stage_restore
 

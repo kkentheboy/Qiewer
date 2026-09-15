@@ -1,0 +1,3 @@
+repository=kkentheboy/restorecolor
+commit=f890af16dae6cee008c23e730e57a4d709ec0b2b
+purpose=Qiewer bundled restore_sdk build source
