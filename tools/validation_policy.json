@@ -16,7 +16,7 @@
     "restore": ["src/restore_*", "src/auto_optimize*", "tools/stage_restore_sdk_runtime.ps1", "tools/run_restore_targeted_tests.ps1"],
     "pdf_ai": ["src/pdf_*", "external/AiElementEdit/**", "tools/pdf_*", "tools/ai_*"],
     "model3d": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.*", "tools/model_preview_host.cpp", "CMakeLists.txt"],
-    "installer": ["installer/**", "tools/qiewer-associations.ps1", "version.iss"],
+    "installer": ["installer/**", "version.iss"],
     "production": ["src/**", "thumbnail/**", "external/**", "resources/**", "CMakeLists.txt"]
   },
   "soak": {
