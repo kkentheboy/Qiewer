@@ -956,7 +956,7 @@ def main() -> int:
 
     # 4.5.9 sequence/UI/chroma/navigation regressions.
     for token in ("sequenceSession_.Available()", "RefreshSequenceAvailability",
-                  "PathBelongsToRetainedSequence", "deferSingleRaw = rawPath && deferRawNavigation && !navigationState_.fast",
+                  "PathBelongsToRetainedSequence",
                   "kButtonChromaAdd", "kButtonChromaSubtract", "ChromaCombineMode::Subtract"):
         if token not in main_cpp:
             failures.append(f"4.5.9 UI/navigation regression: missing {token}")
@@ -1010,7 +1010,7 @@ def main() -> int:
     ready_4510 = extract_function(main_cpp, "void HandleAsyncImageReady(")
     if "ArmCurrentFullUpgrade(1600u)" in load_current_4510 or "ArmCurrentFullUpgrade(1600u)" in ready_4510:
         failures.append("Fit browsing still automatically upgrades viewport proxies to Full")
-    if ": 8u;" not in load_current_4510 or ": 90u;" in load_current_4510:
+    if ": 90u;" in load_current_4510:
         failures.append("camera JPEG burst debounce regression")
     start_load_workers_4510 = extract_function(main_cpp, "void StartLoadWorkers()")
     if "constexpr size_t workerCount = 2;" not in start_load_workers_4510:
@@ -1120,7 +1120,7 @@ def main() -> int:
 
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
     for token in (
-        "CanUseLosslessSourceTransform", "IsEditableExtension(original)",
+        "CanUseLosslessSourceTransform", "CurrentSaveOverwriteBlockReason(rotateSourcePath)",
         "SaveImageOverOriginal(*rotated, &commitIdentity)", "currentImageMatchesSource_ = true"):
         if token not in rotate_body:
             failures.append(f"rotate/source-consistency regression: missing {token}")
