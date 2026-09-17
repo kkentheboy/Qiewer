@@ -38,8 +38,6 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
             return L"切换图片时自动保存尚未保存的编辑。";
         case TooltipId::SettingsRecycleAfterConvert:
             return L"仅当保存流程明确要求替换源文件且必须转换格式时，验证新文件成功后才把原文件移入回收站；“保存为副本”不会删除原文件。";
-        case TooltipId::SettingsRotateAutoSave:
-            return L"每次旋转后立即写入文件；关闭时旋转保持为未保存编辑。";
         case TooltipId::SettingsPreferRaster:
             return L"RAW 与同名 JPEG/PNG 同时存在时，优先浏览成片文件。";
         case TooltipId::SettingsAssociations:

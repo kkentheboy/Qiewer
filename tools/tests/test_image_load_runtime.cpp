@@ -30,12 +30,6 @@ int main() {
     runtime.ClearRawActualSizeUpgrade();
     assert(runtime.RawActualSizeUpgradePath().empty());
 
-    runtime.SetPendingRawNavigation(L"b.raw", generation, true);
-    assert(runtime.HasPendingRawNavigation());
-    const auto pendingRaw = runtime.TakePendingRawNavigation();
-    assert(pendingRaw.path == L"b.raw" && pendingRaw.generation == generation && pendingRaw.showOverlay);
-    assert(!runtime.HasPendingRawNavigation());
-
     const auto upgradeEpoch = runtime.AdvanceUpgradeEpoch();
     assert(upgradeEpoch == 2u);
     runtime.PrepareUpgradeWorker();

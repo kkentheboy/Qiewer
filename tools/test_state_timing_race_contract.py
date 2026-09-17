@@ -21,9 +21,10 @@ checks = {
         and "folderBrowse_.SetFolderRefreshInProgress(false);" in MAIN
         and "loadStatusOverlayText_.clear();" in MAIN
     ),
-    "raw debounce cannot strand foreground load": (
-        "SetTimer(hwnd_, kRawNavigationDebounceTimerId, debounceMs, nullptr) == 0u" in MAIN
-        and "DispatchPendingRawNavigation();" in MAIN
+    "navigation has no competing RAW debounce authority": (
+        "kRawNavigationDebounceTimerId" not in MAIN
+        and "DispatchPendingRawNavigation" not in MAIN
+        and "PendingRawNavigation" not in MAIN
     ),
     "ocr workspace presents progress and result without deferred veil state": (
         "bool StartOcrWorkspace(" in MAIN

@@ -54,6 +54,13 @@ Current behavior:
 - PR06B optionally uses CUDA for prepared RawCore work and falls back to the frozen CPU implementation when CUDA is unavailable/fails;
 - RAW worker does not own Viewer navigation or display-generation authority.
 
+For a conservatively detected all-neutral ARW embedded JPEG, the same isolated
+LibRaw production worker may return a version-guarded `half_size` color draft.
+It is a bounded sensor development, not a second renderer and not a Full RAW
+then resize. `ViewerApp` retains the generation, timeout, color-authority and
+final presentation decision: it substitutes the draft only when sampled output
+has meaningful color, while Full RAW remains the existing separate quality path.
+
 ## 5. 3D / AdvancedPreview worker
 
 Host side:

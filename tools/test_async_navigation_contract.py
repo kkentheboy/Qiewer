@@ -3,11 +3,24 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
+browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
+runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
     if not ok:
         failures.append(msg)
+
+need('state.fast = state.burstCount >= 1;' in browse_runtime,
+     'the first accepted navigation still bypasses the bounded fast-preview lane')
+
+need('constexpr size_t kNormalPrefetchAhead = 1;' in main and
+     'constexpr size_t kNormalPrefetchBehind = 1;' in main,
+     'normal folder prefetch expanded beyond adjacent N+1/N-1 work')
+need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
+     'RAW speculative prefetch expanded beyond one file ahead')
+need('for (int offset = -1; offset <= 1; ++offset)' in main,
+     'prefetch cache protection still pins a wider N+/-3 ring')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
@@ -71,18 +84,12 @@ if pos >= 0:
     need('ticket.cancellation.IsCancelled()' in block,
          'compare detail worker is not gate-cancelled')
 
-# The coalesced fast-navigation timer only queues the latest generation; it does
-# not restart speculative cancellation/epoch churn after LoadCurrent already did it.
-dispatch = main.find('void DispatchPendingRawNavigation()')
-if dispatch >= 0:
-    block = main[dispatch:dispatch + 2200]
-    need('CancelPendingPrefetchForForeground();' not in block,
-         'coalesced navigation dispatch churns prefetch epoch a second time')
-    need('generation != imageLoad_.CurrentGeneration()' in block and
-         'SamePath(path, files_[currentIndex_])' in block,
-         'coalesced navigation dispatch lacks latest-target guard')
-else:
-    failures.append('DispatchPendingRawNavigation missing')
+# There is no separate RAW navigation debounce authority. Every accepted 2D
+# navigation is generation/latest-wins through the shared FastView lane.
+need('kRawNavigationDebounceTimerId' not in main and
+     'DispatchPendingRawNavigation' not in main and
+     'PendingRawNavigation' not in main,
+     'obsolete RAW-only navigation debounce authority is still present')
 
 # Fast mode is timing/hysteresis based: a discrete key tap must not retire the
 # feedback lane before the settle timer requests the exact final target.
@@ -103,9 +110,14 @@ if feedback_start < 0 or feedback_end < 0:
     failures.append('CommitFastBrowseFeedbackAtomic missing')
 else:
     feedback = main[feedback_start:feedback_end]
-    need('result.generation != imageLoad_.CurrentGeneration()' in feedback and
-         'SamePath(result.path, files_[currentIndex_])' in feedback,
-         'rapid feedback can commit a stale or non-current target')
+    need('boundedRecentSample' in feedback and
+         'now - result.fastBrowseRequestedAt <= kFastBrowseTransientSampleMaxAgeMs' in feedback and
+         '(!matchesLogicalTarget && !boundedRecentSample)' in feedback and
+         'result.fastBrowseDirection == fastBrowseFeedbackDirection_' in feedback,
+         'rapid feedback lacks a bounded same-direction transient handoff')
+    need('result.mayContainBakedBadge || explorerBadgeRisk' in feedback and
+         'ExplorerCachedThumbnailMayAlreadyContainBadge(result.path)' in feedback,
+         'rapid feedback final commit lacks the baked-badge provenance guard')
 
 feedback_worker_start = main.find('void StartFastBrowseFeedbackWorker()')
 feedback_worker_end = main.find('bool EnsureFastBrowseFeedbackWorkerStarted()', feedback_worker_start)
@@ -116,9 +128,50 @@ else:
     need('DecodeExplorerCachedThumbnail(' in feedback_worker and
          'result->decodeSource = L"explorer-cache-only"' in feedback_worker,
          'rapid feedback does not reuse the cache-only Explorer thumbnail lane')
+    need('!ExplorerCachedThumbnailMayAlreadyContainBadge(request.path)' in feedback_worker,
+         'rapid feedback accepts Explorer cache pixels whose badge policy is unsafe')
+    need('result->pixelProvenance = ThumbnailPixelProvenance::ExplorerCache;' in feedback_worker and
+         'result->mayContainBakedBadge = false;' in feedback_worker,
+         'safe Explorer rapid feedback does not carry explicit pixel provenance')
     need('const bool transientHeavy = IsPsdExtension(request.path)' in feedback_worker and
          'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker,
          'rapid PSD/PSB or DeferredPreview2D feedback can fall through to generic DecodePath')
+    need('result->fastBrowseDirection = request.direction;' in feedback_worker and
+         'result->fastBrowseRequestedAt = request.requestedAt;' in feedback_worker and
+         'session != fastBrowseFeedbackSession_.load' in feedback_worker and
+         'generation != imageLoad_.CurrentGeneration()' not in feedback_worker,
+         'active rapid feedback sample is not retained only within its session')
+    need('fastBrowseFeedbackActiveGeneration_' in feedback_worker,
+         'rapid feedback worker does not publish its active generation for safe IO interruption')
+    need('fastBrowseFeedbackAbortGeneration_' in feedback_worker and
+         'FastBrowseFeedbackPhase::BoundedDecode' in feedback_worker,
+         'rapid feedback worker cannot cooperatively retire an obsolete bounded decode')
+
+queue_feedback_start = main.find('bool QueueFastBrowseFeedback(')
+queue_feedback_end = main.find('bool ArmBrowseSettleTimer(', queue_feedback_start)
+if queue_feedback_start < 0 or queue_feedback_end < 0:
+    failures.append('QueueFastBrowseFeedback missing')
+else:
+    queue_feedback = main[queue_feedback_start:queue_feedback_end]
+    need('fastBrowseFeedbackPending_ = FastBrowseFeedbackRequest{' in queue_feedback and
+         'Pending work is latest-only' in queue_feedback and
+         'fastBrowseFeedbackPhase_.load' in queue_feedback and
+         'FastBrowseFeedbackPhase::BoundedDecode' in queue_feedback and
+         'CancelSynchronousIo(fastBrowseFeedbackThread_.native_handle())' in queue_feedback,
+         'a newer target does not preempt only the active bounded fast decode')
+
+navigate_to_start = main.find('void NavigateTo(size_t index)')
+navigate_to_end = main.find('void NavigateSingleComparePane', navigate_to_start)
+if navigate_to_start < 0 or navigate_to_end < 0:
+    failures.append('NavigateTo missing')
+else:
+    navigate_to = main[navigate_to_start:navigate_to_end]
+    need('AdvanceBrowseNavigation(' in navigate_to and
+         'ArmBrowseSettleTimer(kBrowseSettleDelayMs);' in navigate_to,
+         'direct thumbnail/Home/End navigation bypasses the shared FastView timing lane')
+    need('navigationState_.fast = false;' not in navigate_to and
+         'navigationState_.lastTickMs = 0u;' not in navigate_to,
+         'direct navigation still resets FastView authority instead of sharing it')
 
 deferred_start = main.find('previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D')
 deferred_end = main.find('FileIdentityRecord cachedIdentity{};', deferred_start)
@@ -133,8 +186,8 @@ else:
          deferred.find('return;'),
          'rapid DeferredPreview2D feedback-only path does not release foreground ownership before return')
 
-load_start = main.find('void LoadCurrent(bool deferRawNavigation = false)')
-load_end = main.find('void DispatchPendingRawNavigation()', load_start)
+load_start = main.find('void LoadCurrent(bool finalTargetFastFallback = false)')
+load_end = main.find('void Navigate(int direction)', load_start)
 if load_start < 0 or load_end < 0:
     failures.append('LoadCurrent fast-feedback branches missing')
 else:
@@ -151,6 +204,12 @@ else:
              'successful ordinary rapid feedback does not release foreground ownership before return')
         need('QueueCurrentDecode(' in load[ordinary_end:],
              'ordinary rapid-feedback miss no longer falls through to its foreground decoder')
+    need('fastBrowseCachedQualityResult_.reset();' in load and
+         'hasReusableGpuBitmap' in load and
+         '!hasReusableGpuBitmap &&' in load and
+         'CachedImageNeedsBoundedFastFeedback(image)' in load and
+         'ScheduleCachedFastBrowseQualityUpgradeIfCurrent();' in main,
+         'large native cache hits do not preserve GPU-cache first paint or retire stale quality state')
 
 prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
 prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
@@ -162,8 +221,150 @@ else:
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
-if settle < 0 or 'LoadCurrent(false);' not in main[settle:settle + 1300]:
+settle_block = main[settle:settle + 3200] if settle >= 0 else ''
+if settle < 0 or 'LoadCurrent(true);' not in settle_block:
     failures.append('settle boundary does not request the exact latest target')
+else:
+    need('kBrowseFinalFastPreviewGraceMs' not in main and
+         'InvalidateFastBrowseFeedbackSession();' in settle_block and
+         'LoadCurrent(true);' in settle_block,
+         'settle boundary leaves the exact final target waiting in a transient feedback grace loop')
+    need('void LoadCurrent(bool finalTargetFastFallback = false)' in main and
+         '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in main,
+         'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')
+
+# A decoded native/detail result remains data until the view has stayed unchanged
+# for the complete 200 ms settle window. The retained result must still pass the
+# existing generation/path/upgrade-ticket authority immediately before commit.
+need('kFullResolutionStableCommitMs = 200u' in main and
+     'SchedulePendingFullResolutionCommit(std::move(result))' in main,
+     'native/detail result is not routed through the 200 ms stable commit gate')
+need('TryCommitPendingFullResolutionIfStable' in main and
+     'SameStableFullResolutionView' in main and
+     'stableFullResolutionCommitDeadline_' in main,
+     'stable native/detail commit does not verify the view snapshot and deadline')
+need('StablePresentationQuality(*pendingFullResolutionResult_) >' in main and
+     'StablePresentationQuality(*result)' in main,
+     'a later lower-quality foreground proxy can evict an already-ready native result')
+need('PendingFullResolutionHasNativeDetail() const noexcept' in main,
+     'pending stable-presentation state cannot distinguish proxy quality from native detail')
+interaction_start = main.find('bool FullResolutionCommitInteractionActive() const noexcept')
+interaction_end = main.find('void CancelPendingFullResolutionCommit()', interaction_start)
+if interaction_start < 0 or interaction_end < 0:
+    failures.append('FullResolutionCommitInteractionActive missing')
+else:
+    interaction = main[interaction_start:interaction_end]
+    need('imageCache_.IsViewportPrefetchPaused()' not in interaction,
+         'prefetch scheduling pause incorrectly blocks full-resolution presentation stability')
+need('if (restoring)' in main and 'RestartPendingFullResolutionStableCommit();' in main[main.find('if (restoring)'):main.find('if (restoring)') + 900],
+     'restore from minimize can strand a ready full-resolution result')
+need('pendingFullResolutionResult_->generation == imageLoad_.CurrentGeneration()' in main and
+     '!pendingFullResolutionResult_->backgroundUpgrade ||' in main and
+     'pendingFullResolutionResult_->upgradeEpoch == imageLoad_.CurrentUpgradeEpoch()' in main and
+     'viewerPipeline_.CanCommit(pendingLane, pendingFullResolutionResult_->ticket)' in main,
+     'pending quality replacement lacks lane-aware generation/epoch/ticket revalidation')
+need('ShouldStableGateQualityReplacement(*result)' in main and
+     'sameSourceQualityReplacement' in main,
+     'foreground proxy/full promotion can bypass the shared stable-presentation gate')
+need('deferredDetailUpgradeResult_' not in main and
+     'CommitDeferredDetailUpgradeIfIdle' not in main,
+     'legacy immediate-idle detail commit path still exists')
+
+commit_detail_start = main.find('bool CommitZoomDetailUpgradeAtomic(')
+commit_detail_end = main.find('bool CommitFastBrowseFeedbackAtomic(', commit_detail_start)
+if commit_detail_start < 0 or commit_detail_end < 0:
+    failures.append('CommitZoomDetailUpgradeAtomic missing')
+else:
+    commit_detail = main[commit_detail_start:commit_detail_end]
+    need('replacingProxy && !fitMode_' in commit_detail and
+         '!rawActualSizeRequest && !fitMode_' not in commit_detail,
+         'RAW/native replacement bypasses the shared proxy-to-native view transform')
+    need('result->backgroundUpgrade' in commit_detail and
+         'ViewerPipelineLane::Foreground' in commit_detail and
+         'ViewerPipelineLane::Upgrade' in commit_detail,
+         'foreground quality replacement is not accepted by the shared atomic transform commit')
+    raw_actual = commit_detail[commit_detail.find('if (rawActualSizeRequest) {'):]
+    need('panX_ = 0.0f;' not in raw_actual and 'panY_ = 0.0f;' not in raw_actual and
+         'actualZoom_ = 1.0f;' not in raw_actual and 'zoomTarget_ = 1.0f;' not in raw_actual,
+         'RAW 100% completion still re-centers or overrides user zoom at full-resolution commit')
+
+# High-resolution edit-recipe replay is another full-resolution render path. It
+# must obey the same presentation-stability rule and keep the completed result
+# alive while zoom/pan/resize changes only the view transform.
+need('SchedulePendingRecipePreviewCommit(std::move(result))' in main and
+     'pendingRecipePreviewResult_' in main and
+     'PendingRecipePreviewMatchesCurrent()' in main,
+     'high-resolution recipe replay is not retained behind the stable commit gate')
+recipe_ready_start = main.find('void HandleRecipePreviewReady(RecipePreviewAsyncResult* rawResult)')
+recipe_ready_end = main.find('void StartUpgradeWorker()', recipe_ready_start)
+if recipe_ready_start < 0 or recipe_ready_end < 0:
+    failures.append('HandleRecipePreviewReady missing')
+else:
+    recipe_ready = main[recipe_ready_start:recipe_ready_end]
+    need('if (!result->stableCommitApproved)' in recipe_ready and
+         'SchedulePendingRecipePreviewCommit(std::move(result));' in recipe_ready,
+         'recipe result can still commit immediately on arrival')
+    need('windowMinimized_ || zoomAnimating_ || panning_' not in recipe_ready,
+         'recipe result is still discarded merely because a view interaction is active')
+
+request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
+request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)
+if request_zoom_start < 0 or request_zoom_end < 0:
+    failures.append('RequestZoomDetailForTarget missing')
+else:
+    request_zoom = main[request_zoom_start:request_zoom_end]
+    need('PendingFullResolutionHasNativeDetail()' in request_zoom,
+         'zoom demand treats a pending bounded proxy as if native detail were already ready')
+
+arm_full_start = main.find('void ArmCurrentFullUpgrade(')
+arm_full_end = main.find('void QueueFullUpgrade(', arm_full_start)
+if arm_full_start < 0 or arm_full_end < 0:
+    failures.append('ArmCurrentFullUpgrade missing')
+else:
+    arm_full = main[arm_full_start:arm_full_end]
+    need('PendingFullResolutionHasNativeDetail()' in arm_full,
+         'idle/native promotion treats a pending bounded proxy as final native detail')
+
+wm_size_start = main.find('case WM_SIZE: {')
+wm_size_end = main.find('case WM_MOVE:', wm_size_start)
+if wm_size_start < 0 or wm_size_end < 0:
+    failures.append('WM_SIZE handler missing')
+else:
+    wm_size = main[wm_size_start:wm_size_end]
+    need('CancelPendingFullUpgrade();' not in wm_size,
+         'ordinary resize discards native decode instead of resetting view stability')
+    need('NextRecipePreviewGeneration();' not in wm_size,
+         'ordinary resize invalidates high-resolution recipe work even though only the view changed')
+
+for fn_name in ('void StartSmoothZoom(', 'void SetFitMode()', 'void SetActualSize()',
+                'void StartToggleFitActualZoom('):
+    fn_start = main.find(fn_name)
+    if fn_start < 0:
+        failures.append(f'{fn_name} missing')
+        continue
+    fn_end = main.find('\n    void ', fn_start + 8)
+    if fn_end < 0:
+        fn_end = len(main)
+    fn = main[fn_start:fn_end]
+    need('NextRecipePreviewGeneration();' not in fn,
+         f'{fn_name} invalidates high-resolution recipe work for a view-only transform')
+    need('CancelPendingFullUpgrade();' not in fn,
+         f'{fn_name} discards reusable native/RAW work for a view-only transform')
+    need('DemoteCurrentDetailToInteractiveProxyForGesture();' not in fn,
+         f'{fn_name} demotes a committed native/RAW frame for a view-only transform')
+
+pan_start = main.find('if (route == fasticc::PointerDownRoute::Pan) {')
+pan_end = main.find('void HandleMouseMove(', pan_start)
+if pan_start < 0 or pan_end < 0:
+    failures.append('ordinary pan route missing')
+else:
+    pan = main[pan_start:pan_end]
+    need('CancelPendingFullUpgrade();' not in pan,
+         'ordinary pan discards reusable native/RAW work instead of resetting view stability')
+    need('DemoteCurrentDetailToInteractiveProxyForGesture();' not in pan,
+         'ordinary pan demotes a committed native/RAW frame and forces avoidable re-decode')
+    need('NextRecipePreviewGeneration();' not in pan,
+         'ordinary pan invalidates high-resolution recipe work even though only the view changed')
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

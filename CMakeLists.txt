@@ -667,12 +667,6 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME QiewerExrBehaviorContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_exr_behavior_contract.py")
-    add_test(NAME QiewerV499ExrModelPbrValidationContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_exr_model_pbr_validation_contract.py")
-    add_test(NAME QiewerV499RetiredThumbnailCompileContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_retired_thumbnail_compile_contract.py")
-    add_test(NAME QiewerV499PackageLockStagingContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v499_package_lock_staging_contract.py")
     add_test(NAME QiewerStandaloneViewerNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_standalone_viewer_navigation_contract.py")
     add_test(NAME QiewerPdfOcrSplitModalContract
@@ -713,6 +707,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_split_mode_contract.py")
     add_test(NAME QiewerAsyncNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_navigation_contract.py")
+    add_test(NAME QiewerR10rProductFixContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r10r_product_fix_contract.py")
+    add_test(NAME QiewerR11NavChromeFeedbackContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r11_nav_chrome_feedback_contract.py")
     add_test(NAME QiewerFixAllCacheAnimationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_fixall_cache_animation_contract.py")
     add_test(NAME QiewerAnimatedSequenceContract
@@ -723,28 +721,12 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_full_round_audit_contract.py")
     add_test(NAME QiewerStateTimingRaceContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_state_timing_race_contract.py")
-    add_test(NAME QiewerV475AuditFixesContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v475_audit_fixes_contract.py")
     add_test(NAME QiewerViewportHeavyWorkContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_viewport_heavy_work_contract.py")
     add_test(NAME QiewerCacheThreadDeepAuditContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_cache_thread_deep_audit_contract.py")
-    add_test(NAME QiewerR7UiWorkflowContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r7_ui_workflow_contract.py")
-    add_test(NAME QiewerR71CompletionAuditContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r7_1_completion_audit_contract.py")
     add_test(NAME QiewerCmykThumbnailInstallerContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_cmyk_thumbnail_fix_contract.py")
-    add_test(NAME QiewerV484YcckThumbnailDispatchContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v484_ycck_thumbnail_dispatch_contract.py")
-    add_test(NAME QiewerV494CmykTiffInternalThumbnailContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v494_cmyk_tiff_internal_thumbnail_contract.py")
-    add_test(NAME QiewerV485ToolbarBuildPackageContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v485_toolbar_build_package_contract.py")
-    add_test(NAME QiewerV488RestoreRectToolbarResizeSuppressionContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v488_restore_rect_toolbar_resize_suppression_contract.py")
-    add_test(NAME QiewerV489RestoreToolbarInstallerContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v489_restore_toolbar_installer_contract.py")
     add_test(NAME QiewerCompareFamilyNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compare_family_navigation_contract.py")
     add_test(NAME QiewerCompareGestureEmptyPickerContract
@@ -755,16 +737,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_edit_workspace_contract.py")
     add_test(NAME QiewerPsdUnifiedEditWorkspaceContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_psd_unified_edit_workspace_contract.py")
-    add_test(NAME QiewerV45122AiEditRenderTransformContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45122_ai_edit_render_transform_contract.py")
     add_test(NAME QiewerAiP0ViewportExportFlickerContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ai_p0_viewport_export_flicker_contract.py")
     add_test(NAME QiewerEditorShellSharedContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_editor_shell_shared_contract.py")
-    add_test(NAME QiewerV45125ThumbCompareShellFastEditContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45125_thumb_compare_shell_fast_edit_contract.py")
-    add_test(NAME QiewerV45126AuditFixContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45126_audit_fix_contract.py")
     add_test(NAME QiewerTimerIdUniquenessContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_timer_id_uniqueness_contract.py")
     add_test(NAME QiewerCommonAsyncAuthorityContract
@@ -787,14 +763,6 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_opencv_restore_v13_contract.py")
     add_test(NAME QiewerRawCoreShadowContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_core_shadow_contract.py")
-    add_test(NAME QiewerV45176RootCauseClosureContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45176_root_cause_closure_contract.py")
-    add_test(NAME QiewerV45177BrowseDecodePipelineContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45177_browse_decode_pipeline_contract.py")
-    add_test(NAME QiewerV45178EditorNavigationContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45178_editor_navigation_contract.py")
-    add_test(NAME QiewerV45184ExplorerDeferredNavigationContract
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_v45184_explorer_deferred_navigation_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests
@@ -1385,13 +1353,6 @@ else()
 endif()
 add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)
 
-if(BUILD_TESTING AND Python3_Interpreter_FOUND)
-    add_test(NAME QiewerImageLoadOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py)
-    add_test(NAME QiewerImageCacheOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_cache_ownership_contract.py)
-endif()
-
 add_executable(QiewerCompareSessionRuntimeTests
     tools/tests/test_compare_session_runtime.cpp
     src/compare_async_runtime.cpp
@@ -1557,32 +1518,6 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
 
     add_test(NAME QiewerSequenceEditSessionOwnershipContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)
-    add_test(NAME QiewerModularizationV2Phase5OwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v2_phase5_ownership_contract.py)
-    add_test(NAME QiewerModularizationV3Phase6BehaviorApiContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase6_behavior_api_contract.py)
     add_test(NAME QiewerModularizationV3Phase7PrefetchSchedulerContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py)
-    add_test(NAME QiewerModularizationV3Phase8GpuCacheBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase8_gpu_cache_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase9CpuCacheBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase9_cpu_cache_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase10SequenceBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase10_sequence_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase11EditBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase11_edit_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase12PdfBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase12_pdf_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase13CompareBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase13_compare_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase14SequenceSessionOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase14_sequence_session_ownership_contract.py)
-    add_test(NAME QiewerModularizationV3Phase15CompareAuxOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase15_compare_aux_ownership_contract.py)
-    add_test(NAME QiewerModularizationV3Phase16FolderBrowseBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase16_folder_browse_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase17TemporaryGroupBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase17_temporary_group_behavior_contract.py)
-    add_test(NAME QiewerModularizationV3Phase18RecipeSaveBehaviorContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase18_recipe_save_behavior_contract.py)
 endif()

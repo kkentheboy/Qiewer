@@ -15,8 +15,10 @@ for old in ('loadGeneration_','foregroundLoadActive_','loadQueue_','loadMutex_',
             'pendingRawNavigationPath_','pendingRawNavigationGeneration_','pendingRawNavigationShowOverlay_'):
     need(old not in main,f'legacy ViewerApp load state remains: {old}')
 for owned in ('generation_','foregroundQueue_','foregroundThreads_','upgradeQueue_','upgradeThread_',
-              'pendingFullUpgradePath_','rawActualSizeUpgradePath_','pendingRawNavigationPath_'):
+              'pendingFullUpgradePath_','rawActualSizeUpgradePath_'):
     need(owned in runtime,f'ImageLoadRuntime missing owned state: {owned}')
+for retired in ('pendingRawNavigationPath_','pendingRawNavigationGeneration_','pendingRawNavigationShowOverlay_'):
+    need(retired not in runtime,f'obsolete RAW-only navigation state remains in ImageLoadRuntime: {retired}')
 need('struct DecodeRequest' in runtime and 'struct DecodeRequest' not in main,
      'decode queue protocol still belongs to main.cpp')
 if fail:
