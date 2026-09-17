@@ -15,17 +15,22 @@ BrowseNavigationState AdvanceBrowseNavigation(
         return state;
     }
     const int normalizedDirection = direction < 0 ? -1 : 1;
-    const bool sameDirection = state.lastDirection == normalizedDirection;
     const bool insideWindow = state.lastTickMs != 0u && nowMs >= state.lastTickMs &&
         nowMs - state.lastTickMs <= burstWindowMs;
-    if (sameDirection && insideWindow) {
+    if (insideWindow) {
         state.burstCount = std::min(state.burstCount + 1, 32);
     } else {
         state.burstCount = 1;
     }
     state.lastTickMs = nowMs;
     state.lastDirection = normalizedDirection;
-    state.fast = state.burstCount >= 2;
+    // Every accepted image navigation enters the bounded fast-preview lane.
+    // burstCount is still useful for direction/prefetch heuristics, but making
+    // the first hop wait for the normal foreground decoder creates a visible
+    // hole when a user starts a rapid tap sequence: the first request is
+    // cancelled by the second before any frame can be presented.  The settle
+    // timer promotes the final 720px proxy after navigation stops.
+    state.fast = state.burstCount >= 1;
     return state;
 }
 

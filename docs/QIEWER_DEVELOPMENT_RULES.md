@@ -14,6 +14,7 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 10. **One color contract.** Source -> Input Transform -> Working -> Display Transform -> DisplayPrepared -> Monitor/HDR; no renderer guessing and no double transform.
 11. **Large caches register pressure deliberately.** Registration does not transfer cache ownership to ResourceBudget.
 12. **Every new async path declares Owner / RequestId-or-ticket / Cancel / Generation / CanCommit / Shutdown.** Missing one is an architecture failure.
+   - **Exact-ticket retirement:** terminal/success cleanup must prove the exact request ticket; generation-only cleanup is invalid when the same generation can issue a newer ticket. A new visible image presentation epoch must receive one complete first paint before first-draw/navigation telemetry completes.
 13. **High-risk replacement uses Adapter -> Shadow -> Gate -> Switch -> Fallback -> Delete old.** Do not combine all stages into one irreversible replacement.
 14. **Conditional third party stays conditional until Gate.** Unmerged/ungated dependencies cannot become hard build/runtime requirements.
 15. **PSD backend changes go through `IPsdBackend`.** Import parity and Save Authority are separate Gates. PhotoshopAPI is not current Final HEAD production backend.

@@ -71,7 +71,7 @@ struct AppSettings {
     // deliberately opt-in so Qiewer never steals professional authoring formats on
     // first run.
     std::uint64_t associationExtensionMask =
-        (((std::uint64_t{1} << 52) - 1) &
+        (((std::uint64_t{1} << 55) - 1) &
          ~((std::uint64_t{1} << 19) | (std::uint64_t{1} << 20) | (std::uint64_t{1} << 51)));
     std::wstring staticImageEditorExecutable;
     std::wstring rawEditorExecutable;

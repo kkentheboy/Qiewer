@@ -20,7 +20,6 @@ enum class TooltipId {
     SettingsOverwriteOriginal,
     SettingsAutoSave,
     SettingsRecycleAfterConvert,
-    SettingsRotateAutoSave,
     SettingsPreferRaster,
     SettingsAssociations,
     SettingsPsdAssociation,

@@ -34,6 +34,16 @@ Use the narrowest identity already owned by the capability:
 
 A RequestId is not a generation. A GenerationTag is not a RequestId.
 
+## 2.1 Exact-ticket retirement for ordinary foreground work
+
+For the ordinary image pipeline, image generation and request ticket are separate identities. Multiple foreground tickets may occur inside one image generation (for example proxy/decode followed by a later foreground presentation handoff). Therefore:
+
+- success, cancellation and terminal paths retire foreground busy state only for the exact current ticket;
+- matching only the image generation is never enough to clear a newer foreground request;
+- `ViewerPipelineRuntime` remains the commit-eligibility authority; `ImageLoadRuntime` ticket bookkeeping only tracks load-lifecycle busy ownership and may not make a request current;
+- cooperative foreground D2D upload uses exact-ticket busy retirement as well, while `ViewerApp` remains the presentation/bitmap authority.
+- entering the edit workspace after the presented source identity is proven may cancel obsolete same-source browse/detail work. The edit request does not become current merely because such work was cancelled; `EditWorkspaceRuntime` still owns its own preparation/session lifecycle.
+
 ## 3. Generation vs GenerationTag
 
 Generation is writable authority state. It belongs to the original Runtime/Session owner (`ImageLoadRuntime`, `PdfSessionRuntime`, `CompareSessionRuntime`, `AdvancedPreviewHost`, etc.).
@@ -66,6 +76,7 @@ The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but 
 - stale work is discarded; it cannot overwrite newer state;
 - IPC `CanCommit()` only checks a nonzero equal GenerationTag; the host capability may additionally require current path/page/request/serial;
 - worker success does not imply UI commit eligibility;
+- once the current ordinary 2D target already has a committed FastView/proxy/draft frame, every later same-target quality replacement uses one stable-presentation gate regardless of whether the pixels came from the Foreground lane, Upgrade lane, RAW full decode or high-resolution edit-recipe replay. The first frame for a new target may present immediately; a later replacement waits for the view to remain stable for the presentation settle window, then revalidates its original lane authority plus generation/path and any lane-specific epoch/revision before atomic presentation. Fit/100%, wheel zoom, pan and ordinary resize only restart that presentation window; they do not cancel/demote reusable native pixels or force a RAW re-decode. Retention does not mint a generation, ticket, cache or second pipeline authority;
 - presentation resources are created/applied only after the owning Host/Runtime accepts the result;
 - cancelled or old requests cannot re-enter through a later callback.
 
@@ -76,6 +87,16 @@ The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but 
 `VisibleViewport > ForegroundFull > ImmediateNeighbor > ShortRetention > Thumbnail > Background`.
 
 It expresses relative urgency to an existing owner. It must not be used to introduce a repository-wide decode scheduler.
+
+## 6.1 Retained backbuffer presentation epochs
+
+The normal HWND D2D target may retain prior contents for efficient local UI invalidation. A visible image identity change is different: the first paint of the new presentation epoch must cover the complete client presentation area before the epoch is considered fully presented. Partial `WM_PAINT` rectangles are allowed again only after that full first paint succeeds.
+
+Navigation/first-draw telemetry must not mark a new image as displayed until the expected presentation epoch has completed that full paint. This prevents a retained old region plus a newly painted region from being treated as a valid committed frame.
+
+## 6.2 Diagnostic-only lifecycle/resource telemetry
+
+Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
 
 ## 7. Worker ownership
 

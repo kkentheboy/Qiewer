@@ -1,10 +1,10 @@
-# Qiewer 4.5.180 - Final Windows Real-Machine Acceptance
+# Qiewer 4.5.184 - Final Windows Real-Machine Acceptance
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
 Status: **PENDING REAL-MACHINE EXECUTION**
 
-Automated baseline: **4.5.180 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
+Automated baseline: **4.5.184 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
 
 ## Safety boundary
 
@@ -24,6 +24,12 @@ Automated baseline: **4.5.180 Candidate pending local Windows validation**. This
 - Verify no stuck loading/busy state after rapid switching.
 - Hold Left/Right continuously: the last complete frame must remain until a replacement is ready; no temporary shrink/black field is allowed.
 - During the held-key burst, visible image/thumbnail frames must continue changing; releasing the key must promote the final target to its normal settled quality.
+- Direct 2D jumps from the F thumbnail browser and Home/End must use the same current-target FastView authority as Previous/Next; they must not bypass into a separate foreground-only navigation path.
+- Once a current target FastView/proxy/draft is visible, every later same-target quality replacement (foreground promotion, native/detail upgrade, RAW full result) must wait for 200 ms of stable zoom/pan/viewport state before atomic replacement. During the replacement only clarity may change; scale, visual center and pan anchor must not jump.
+- With a RAW full/native decode in flight or already ready-but-pending, exercise Fit, 100%, wheel zoom, pan and ordinary resize. These view-only actions must not restart RAW decoding or demote an already-native frame; they only reset the 200 ms presentation window.
+- Rapid `A -> BIG -> C` input must never leave BIG's obsolete decode in control of C's first presentation. A stale BIG result cannot commit, and C must not wait behind an obsolete target indefinitely.
+- Warm-cache mixed-frame probe: leave an ordinary image idle long enough for adjacent prefetch/detail work to settle, then issue one Previous/Next action. Repeat the bounded 120-iteration task probe and confirm no frame contains retained pixels from the old source in one region and the new source in another.
+- When verbose diagnostics are enabled, correlate `NAV_INPUT` → `NAV_REQUEST`/`NAV_CACHE` → `NAV_COMMIT` → full `NAV_PRESENT`; the first present of a new presentation epoch must be full-client.
 
 ## B. RAW / HDR / EXR
 
@@ -31,6 +37,10 @@ Automated baseline: **4.5.180 Candidate pending local Windows validation**. This
 - Open real HDR and EXR samples.
 - Verify preview, color, fit/zoom and navigation behavior.
 - Verify leaving the file or closing the app does not leave background work/processes alive.
+- Execute the exact corpus contract in `docs/RAW_VISUAL_CORPUS.md`: embedded-preview CR2, full-developed CR2, a second camera model, abnormal/truncated-metadata CR2, Bayer DNG, Linear DNG, Adobe DNG Converter output, DNG matrix/profile variety, RAF main-canvas provenance, and ARW colour/orientation reference coverage.
+- Capture `RAW_VISUAL` and `RAW_METADATA` diagnostics for the accepted samples. A non-black/chromatic statistic is only triage evidence; visually compare content/color to a trusted Camera Raw/LibRaw reference before closing a color-correctness issue.
+- RAF main-canvas provenance: verify no Shell/Explorer format badge appears at any normal-view zoom; Explorer/F-mode badge behavior is evaluated separately.
+- The handoff controller writes `RAW_VISUAL_ORACLE_REQUEST.json`; `RAW_VISUAL_ORACLE_RESULT.json` must satisfy that exact Candidate-bound request before `MACHINE_PASS` is allowed.
 
 ## C. Animated / sequence
 
@@ -86,6 +96,14 @@ Automated baseline: **4.5.180 Candidate pending local Windows validation**. This
 - Open files by Explorer double-click/association through the installed application.
 - Drag files from Explorer into Qiewer.
 - Launch with file path arguments and with a folder/browse context.
+
+## J. Required local user-corpus browse acceptance
+
+- Before reporting a local installed-package `MACHINE_PASS`, run `tools/test_installed_user_corpus_browse.py` against the installed `Qiewer.exe`.
+- The script always exercises both `C:\Users\Ken\Desktop\testfile` and `H:\照片\20260327皖南`; either unavailable corpus or a failure prevents a PASS result.
+- This is a local-machine acceptance step and must not be added to CI, ordinary builds, or Release scripts.
+- `testfile` is a bounded six-format browse acceptance: raster, RAW, layered document, PDF, HDR/EXR, and one 3D model. The five browseable cases use a short browse sequence paced by the active Windows typematic settings; the 3D case uses toolbar-reveal observation and a foreground model-orbit drag, never arrow navigation. `皖南` is a two-case representative browse acceptance, not a repeated stress route.
+- Its evidence is foreground-window keyboard input where the current desktop permits it, otherwise explicitly labelled controlled key down/up input to the exact Qiewer window. It records a non-ML client-frame timeline, title-to-first-visible-frame latency, settle time, stale-prior-frame duration, client geometry, toolbar-band structure, process memory/handles/OS-thread count, and clean close. It does not claim semantic toolbar correctness, colour correctness, or preview/full-resolution decode-thread roles without an approved UI/runtime trace contract.
 - Validate ordinary startup when another Qiewer instance exists if that path is supported.
 
 ## J. Explorer thumbnail / association integration
@@ -96,6 +114,7 @@ Only after installation through the intended package/integration path:
 - Verify format badge scale/aspect behavior at multiple Explorer icon sizes.
 - Verify program overlay behavior follows the actual Windows default application and does not treat `OpenWithProgids` as the default.
 - Verify Qiewer does not overwrite a non-empty third-party `TypeOverlay`.
+- The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
 
 ## K. 4K / DPI / multi-display
@@ -121,6 +140,7 @@ Only after installation through the intended package/integration path:
 - Close during PDF page/search/export/Photoshop work.
 - Close during edit recipe preview/save.
 - Confirm Qiewer process exits and no Qiewer-owned worker/process remains unexpectedly alive.
+- After rapid browse/edit/F activity stops, verbose `PIPELINE_STATE` snapshots must show queues/in-flight counts retiring toward their idle baseline; record foreground/upgrade/prefetch plus thumbnail queued/in-flight counts, logical decoder-context live count, UI/terminal/prefetch retired counters, working set, private bytes, process threads/handles and cache byte counters rather than calling growth a leak without correlated lifecycle evidence.
 
 ## Acceptance record
 

@@ -9,7 +9,9 @@ namespace fasticc::runtime {
 
 inline constexpr double kSequenceBufferSeconds = 3.0;
 inline constexpr std::size_t kMaximumCacheMegabytes = 768;
-inline constexpr std::size_t kRawPrefetchAhead = 4;
+// RAW speculative work is intentionally one-file-ahead only. Full/native RAW
+// rendering belongs to the current target and must not compete with N+2..N+4.
+inline constexpr std::size_t kRawPrefetchAhead = 1;
 // Normal folder browsing still uses one raster lane. Two extra raster lanes
 // wake for sequence proxies and explicitly foreground thumbnail walls, allowing
 // those short visible bursts to fill in parallel without making ordinary
