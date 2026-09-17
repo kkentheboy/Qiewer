@@ -40,6 +40,7 @@ struct RawCoreProductionSnapshot {
 bool IsRawCoreShadowEnabled() noexcept;
 bool IsRawCoreLegacyForced() noexcept;
 bool IsRawCoreFaultInjectionEnabled() noexcept;
+std::uint32_t LibRawSourceOrientation(const void* libRawData) noexcept;
 
 void RunRawCoreShadow(const void* libRawData, RawCoreShadowSnapshot& snapshot) noexcept;
 void CompleteRawCoreShadow(

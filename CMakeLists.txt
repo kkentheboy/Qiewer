@@ -707,6 +707,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_split_mode_contract.py")
     add_test(NAME QiewerAsyncNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_navigation_contract.py")
+    add_test(NAME QiewerR10rProductFixContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r10r_product_fix_contract.py")
+    add_test(NAME QiewerR11NavChromeFeedbackContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r11_nav_chrome_feedback_contract.py")
     add_test(NAME QiewerFixAllCacheAnimationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_fixall_cache_animation_contract.py")
     add_test(NAME QiewerAnimatedSequenceContract
@@ -1348,13 +1352,6 @@ else()
     target_compile_options(QiewerDocumentTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)
-
-if(BUILD_TESTING AND Python3_Interpreter_FOUND)
-    add_test(NAME QiewerImageLoadOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py)
-    add_test(NAME QiewerImageCacheOwnershipContract
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_cache_ownership_contract.py)
-endif()
 
 add_executable(QiewerCompareSessionRuntimeTests
     tools/tests/test_compare_session_runtime.cpp

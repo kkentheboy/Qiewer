@@ -20,7 +20,7 @@ required = {
     "single rollback flag present": "QIEWER_RAW_CORE_LEGACY" in adapter,
     "fault injection present": "QIEWER_RAW_CORE_FAULT" in adapter,
     "old process retained as fallback": "error = api.process(raw);" in worker,
-    "old bitmap retained as fallback": "WriteLibRawBitmap(outputPath, *image, sourceOrientation)" in worker,
+    "old bitmap retained as fallback": "WriteLibRawBitmap(outputPath, *image, 1u)" in worker,
     "shadow diagnostic retained": "rawcore::RunRawCoreShadow(raw, rawCoreShadow);" in worker,
     "shadow env retained": "QIEWER_RAW_CORE_SHADOW" in adapter,
     "new core source compiled": "src/raw_core/raw_core.cpp" in cmake,
@@ -30,6 +30,12 @@ required = {
     "shared RAW WB normalization": "ResolveRawWhiteBalance" in adapter and "NormalizeCameraWhiteBalance" in worker and "multipliers[3] = multipliers[1]" in wb_header,
     "RawCore invalid output status": "InvalidOutput" in core_header and "ValidateRawCoreResult" in core_header,
     "RAW orientation normalization": "OrientedRawDimensions" in orientation_header and "MapOrientedRawPixelToSource" in orientation_header,
+    "LibRaw orientation authority": "LibRawSourceOrientation" in header and
+        "const UINT sourceOrientation = rawcore::LibRawSourceOrientation(raw);" in worker,
+    "legacy output avoids double orientation": "dcraw_make_mem_image is an output-stage API" in worker and
+        "WriteLibRawBitmap(outputPath, *image, 1u)" in worker,
+    "ARW visual safety fallback": "PreferLegacyLibRawProductionForSource" in worker and
+        'L".arw"' in worker and "!preferLegacyProduction" in worker,
     "JPEG parser rejects invalid marker bytes": "if (marker == 0x00 || marker == 0xFF) return false;" in worker,
     "JPEG candidates require dimensions": "candidate.width == 0u || candidate.height == 0u" in worker,
     "ORF reports embedded preview edge": "UINT* actualEdge = nullptr" in raw_worker_header,
@@ -44,13 +50,13 @@ shadow = worker.index("rawcore::RunRawCoreShadow(raw, rawCoreShadow);")
 production = worker.index("rawcore::RunRawCoreProduction(raw, rawCoreProduction);")
 production_write = worker.index("rawcore::WriteRawCoreLegacyBitmap(")
 legacy_process = worker.index("error = api.process(raw);")
-legacy_bitmap = worker.index("WriteLibRawBitmap(outputPath, *image, sourceOrientation)")
+legacy_bitmap = worker.index("WriteLibRawBitmap(outputPath, *image, 1u)")
 
 if not (unpack < shadow < production < production_write < legacy_process < legacy_bitmap):
     raise SystemExit("FAIL PR06 route order must be unpack -> optional Shadow -> RawCore production -> legacy fallback")
 
-route_guard = "if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced())"
-if route_guard not in worker:
+route_guard = "if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&"
+if route_guard not in worker or "!preferLegacyProduction)" not in worker:
     raise SystemExit("FAIL PR06 default production / forced legacy routing guard missing")
 
 production_success = worker.index("return S_OK;", production_write)
@@ -63,9 +69,15 @@ if "DecodeWicRawFullToFile(source, output)" not in worker:
 preview_block_start = worker.index("} else {\n        std::vector<BYTE> embeddedPreview;")
 preview_block_end = worker.index("        (void)allowShell;", preview_block_start)
 preview_fallback = worker[preview_block_start:preview_block_end]
+full_helper_start = worker.index("const auto decodeFullRaster = [&]() -> HRESULT")
+full_helper_end = worker.index("    bool ok = false;", full_helper_start)
+full_helper = worker[full_helper_start:full_helper_end]
+if not ("DecodeLibRawFullToFile(source, output)" in full_helper and
+        "DecodeWicRawFullToFile(source, output)" in full_helper and
+        'L"RAW_FULL"' in full_helper):
+    raise SystemExit("FAIL shared RAW full helper lost LibRaw/WIC fallback or latency diagnostics")
 if not ("ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embeddedPreviewEdge)" in preview_fallback and
-        "DecodeLibRawFullToFile(source, output)" in preview_fallback and
-        "DecodeWicRawFullToFile(source, output)" in preview_fallback and
+        "fullResolutionHr = decodeFullRaster();" in preview_fallback and
         "ExtractShellThumbnailToBytes" not in preview_fallback):
     raise SystemExit("FAIL RAW preview worker must use embedded JPEG then clean LibRaw/WIC without Shell fallback")
 

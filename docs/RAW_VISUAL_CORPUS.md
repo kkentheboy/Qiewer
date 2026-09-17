@@ -46,6 +46,23 @@ Open a real RAF in the normal Qiewer canvas and confirm that no Explorer/Qiewer
 format badge is baked into the main-view pixels at normal zooms. Explorer and
 F-mode thumbnails may independently contain the configured badge.
 
+## Required ARW colour / orientation coverage
+
+ARW remains on LibRaw production until this corpus proves the custom RawCore
+route safe for representative Sony bodies. A final real-machine PASS requires:
+
+1. At least two real ARW files from different Sony camera models when available.
+2. For each sample, compare the full-developed result against the embedded JPEG
+   and a trusted Camera Raw/LibRaw reference, with special attention to sky,
+   highlights, neutral areas and skin/foliage where present.
+3. Confirm the full-developed frame does not change orientation when replacing
+   the embedded preview. Record portrait and landscape evidence when available.
+4. Record `RAW_VISUAL`, `RAW_METADATA`, dimensions, decode provenance and the
+   reference used. A plausible histogram is not sufficient evidence.
+
+Until this section passes, ARW must not be routed back to RawCore production
+merely because structural/unit tests pass.
+
 ## Result identity
 
 The handoff controller generates `RAW_VISUAL_ORACLE_REQUEST.json` after the

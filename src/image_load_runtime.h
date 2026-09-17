@@ -30,13 +30,6 @@ struct PendingFullUpgradeRequest {
     explicit operator bool() const noexcept { return !path.empty() && generation != 0u; }
 };
 
-struct PendingRawNavigationRequest {
-    std::wstring path;
-    std::uint64_t generation = 0u;
-    bool showOverlay = false;
-    explicit operator bool() const noexcept { return !path.empty() && generation != 0u; }
-};
-
 // Owns foreground/full-upgrade request authority and worker queues.  The public
 // surface is intentionally intent-level: ViewerApp asks to begin/cancel/queue/
 // consume work instead of mutating queue/generation state directly. Thread
@@ -320,26 +313,6 @@ public:
         rawActualSizeUpgradeGeneration_ = 0u;
     }
 
-    void SetPendingRawNavigation(std::wstring path, std::uint64_t generation, bool showOverlay) {
-        pendingRawNavigationPath_ = std::move(path);
-        pendingRawNavigationGeneration_ = generation;
-        pendingRawNavigationShowOverlay_ = showOverlay;
-    }
-    bool HasPendingRawNavigation() const noexcept { return !pendingRawNavigationPath_.empty(); }
-    PendingRawNavigationRequest TakePendingRawNavigation() {
-        PendingRawNavigationRequest request{
-            std::move(pendingRawNavigationPath_), pendingRawNavigationGeneration_, pendingRawNavigationShowOverlay_};
-        pendingRawNavigationPath_.clear();
-        pendingRawNavigationGeneration_ = 0u;
-        pendingRawNavigationShowOverlay_ = false;
-        return request;
-    }
-    void ClearPendingRawNavigation() noexcept {
-        pendingRawNavigationPath_.clear();
-        pendingRawNavigationGeneration_ = 0u;
-        pendingRawNavigationShowOverlay_ = false;
-    }
-
 private:
     std::atomic<std::uint64_t> generation_{0u};
     // foregroundActive_ remains the explicit/manual scheduling fence used by
@@ -377,8 +350,5 @@ private:
     std::uint32_t pendingFullUpgradeEdge_ = 0u;
     std::wstring rawActualSizeUpgradePath_;
     std::uint64_t rawActualSizeUpgradeGeneration_ = 0u;
-    std::wstring pendingRawNavigationPath_;
-    std::uint64_t pendingRawNavigationGeneration_ = 0u;
-    bool pendingRawNavigationShowOverlay_ = false;
 };
 } // namespace fasticc

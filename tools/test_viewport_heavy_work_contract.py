@@ -27,6 +27,18 @@ for token in ('CancelPendingFullUpgrade();',
               'ArmCurrentFullUpgrade'):
     assert token not in zoom, token
 
+# Fit/100%/toggle/pan are also view-only. RAW pixels and an in-flight/ready
+# native result remain reusable; only source/resource changes may discard them.
+for begin, end in (
+    ('void SetFitMode()', 'void SetActualSize()'),
+    ('void SetActualSize()', 'void StartToggleFitActualZoom('),
+    ('void StartToggleFitActualZoom(', 'void ToggleFitAndActual('),
+    ('if (route == fasticc::PointerDownRoute::Pan) {', 'void HandleMouseMove('),
+):
+    body = section(begin, end)
+    assert 'CancelPendingFullUpgrade();' not in body, begin
+    assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in body, begin
+
 # Full source images must not evict the bounded normal browsing GPU proxy.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
 assert 'kMaximumInteractivePreviewEdge' in gpu_cache
@@ -91,10 +103,11 @@ assert 'displayedSourceIdentity_' in file_info
 assert 'CachedFolderIdentity(path)' in file_info
 assert 'QueryFileIdentity(path)' not in file_info
 
-# Resize/DPI/display changes must shed explicit Full detail before rebuilding the viewport.
+# DPI/display changes can invalidate render/color resources and still cancel Full
+# work. Ordinary resize changes only the view transform: keep the current raster
+# decode/recipe replay alive and let the shared stable-commit gate defer upload.
 for begin, end in (
     ('case WM_DPICHANGED:', 'case WM_SIZE:'),
-    ('case WM_SIZE:', 'case WM_MOVE:'),
     ('case WM_DISPLAYCHANGE:', 'case WM_EXITSIZEMOVE:'),
 ):
     body = section(begin, end)
@@ -106,6 +119,14 @@ for begin, end in (
         'DemoteCompareDetailToInteractiveProxiesForGesture();',
     ):
         assert token in body, f'{begin}: {token}'
+
+resize = section('case WM_SIZE:', 'case WM_MOVE:')
+assert 'CancelPendingFullUpgrade();' not in resize
+assert 'NextRecipePreviewGeneration();' not in resize
+assert 'PauseSpeculativePrefetchForViewportInteraction();' in resize
+assert 'CancelCompareDetailUpgradesForInteraction();' in resize
+assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in resize
+assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in resize
 
 # Lost mouse capture cannot leave speculative work permanently paused.
 capture = section('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')

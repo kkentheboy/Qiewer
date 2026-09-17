@@ -24,6 +24,10 @@ Automated baseline: **4.5.184 Candidate pending local Windows validation**. This
 - Verify no stuck loading/busy state after rapid switching.
 - Hold Left/Right continuously: the last complete frame must remain until a replacement is ready; no temporary shrink/black field is allowed.
 - During the held-key burst, visible image/thumbnail frames must continue changing; releasing the key must promote the final target to its normal settled quality.
+- Direct 2D jumps from the F thumbnail browser and Home/End must use the same current-target FastView authority as Previous/Next; they must not bypass into a separate foreground-only navigation path.
+- Once a current target FastView/proxy/draft is visible, every later same-target quality replacement (foreground promotion, native/detail upgrade, RAW full result) must wait for 200 ms of stable zoom/pan/viewport state before atomic replacement. During the replacement only clarity may change; scale, visual center and pan anchor must not jump.
+- With a RAW full/native decode in flight or already ready-but-pending, exercise Fit, 100%, wheel zoom, pan and ordinary resize. These view-only actions must not restart RAW decoding or demote an already-native frame; they only reset the 200 ms presentation window.
+- Rapid `A -> BIG -> C` input must never leave BIG's obsolete decode in control of C's first presentation. A stale BIG result cannot commit, and C must not wait behind an obsolete target indefinitely.
 - Warm-cache mixed-frame probe: leave an ordinary image idle long enough for adjacent prefetch/detail work to settle, then issue one Previous/Next action. Repeat the bounded 120-iteration task probe and confirm no frame contains retained pixels from the old source in one region and the new source in another.
 - When verbose diagnostics are enabled, correlate `NAV_INPUT` → `NAV_REQUEST`/`NAV_CACHE` → `NAV_COMMIT` → full `NAV_PRESENT`; the first present of a new presentation epoch must be full-client.
 
@@ -33,7 +37,7 @@ Automated baseline: **4.5.184 Candidate pending local Windows validation**. This
 - Open real HDR and EXR samples.
 - Verify preview, color, fit/zoom and navigation behavior.
 - Verify leaving the file or closing the app does not leave background work/processes alive.
-- Execute the exact corpus contract in `docs/RAW_VISUAL_CORPUS.md`: embedded-preview CR2, full-developed CR2, a second camera model, abnormal/truncated-metadata CR2, Bayer DNG, Linear DNG, Adobe DNG Converter output, DNG matrix/profile variety, and RAF main-canvas provenance.
+- Execute the exact corpus contract in `docs/RAW_VISUAL_CORPUS.md`: embedded-preview CR2, full-developed CR2, a second camera model, abnormal/truncated-metadata CR2, Bayer DNG, Linear DNG, Adobe DNG Converter output, DNG matrix/profile variety, RAF main-canvas provenance, and ARW colour/orientation reference coverage.
 - Capture `RAW_VISUAL` and `RAW_METADATA` diagnostics for the accepted samples. A non-black/chromatic statistic is only triage evidence; visually compare content/color to a trusted Camera Raw/LibRaw reference before closing a color-correctness issue.
 - RAF main-canvas provenance: verify no Shell/Explorer format badge appears at any normal-view zoom; Explorer/F-mode badge behavior is evaluated separately.
 - The handoff controller writes `RAW_VISUAL_ORACLE_REQUEST.json`; `RAW_VISUAL_ORACLE_RESULT.json` must satisfy that exact Candidate-bound request before `MACHINE_PASS` is allowed.

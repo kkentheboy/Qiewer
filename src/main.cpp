@@ -47,6 +47,7 @@
 #include "file_scan.h"
 #include "folder_browse_runtime.h"
 #include "raw_worker.h"
+#include "raw_orientation.h"
 #include "thumbnail_registration.h"
 #include "thumbnail_badge_policy.h"
 #include "jpeg_transform.h"
@@ -190,7 +191,6 @@ constexpr UINT kToolbarTextHorizontalPadding = 8;
 constexpr UINT_PTR kZoomTimerId = 1;
 constexpr UINT_PTR kGifTimerId = 2;
 constexpr UINT_PTR kFallbackSequenceTimerId = 101;
-constexpr UINT_PTR kRawNavigationDebounceTimerId = 102;
 constexpr UINT_PTR kChromaToleranceDebounceTimerId = 103;
 constexpr UINT_PTR kEditorParameterPreviewTimerId = 108;
 constexpr UINT_PTR kForegroundLoadOverlayTimerId = 104;
@@ -210,6 +210,10 @@ constexpr UINT_PTR kZoomDetailDebounceTimerId = 124;
 constexpr UINT_PTR kHighDetailFeedbackTimerId = 125;
 constexpr UINT_PTR kUltraLargeFitDemoteTimerId = 126;
 constexpr UINT_PTR kStartupPresentationFallbackTimerId = 127;
+constexpr UINT_PTR kFullResolutionStableCommitTimerId = 128;
+constexpr UINT_PTR kNavigationFeedbackMissTimerId = 129;
+constexpr UINT kFullResolutionStableCommitMs = 200u;
+constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
 constexpr uint64_t kUltraLargeImagePixelsThreshold = 50'000'000ull;
 constexpr UINT kSettingsDebounceMs = 420;
@@ -251,6 +255,7 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
 constexpr UINT kBrowseSettleDelayMs = 340;
+constexpr UINT kFastBrowseTransientSampleMaxAgeMs = 240;
 constexpr UINT kFastBrowseHoldThresholdMs = 320;
 constexpr UINT kRightLoopSelectionVeilFadeDurationMs = 120;
 constexpr UINT kButtonPrevious = 1001;
@@ -629,21 +634,6 @@ enum class SaveWriteChoice {
     Overwrite
 };
 
-struct SavePromptCallbackContext {
-    bool overwriteAllowed = false;
-};
-
-HRESULT CALLBACK SavePromptCallback(
-    HWND dialog, UINT notification, WPARAM, LPARAM, LONG_PTR referenceData) {
-    if (notification == TDN_CREATED) {
-        const auto* context = reinterpret_cast<const SavePromptCallbackContext*>(referenceData);
-        if (context && !context->overwriteAllowed) {
-            SendMessageW(dialog, TDM_ENABLE_BUTTON, kSavePromptOverwrite, FALSE);
-        }
-    }
-    return S_OK;
-}
-
 bool ConfirmCompressionPrompt(HWND owner, const std::wstring& content) {
     const TASKDIALOG_BUTTON buttons[] = {
         {kCompressionPromptConfirm, L"确认压缩"},
@@ -721,8 +711,11 @@ constexpr size_t kMaximumIccBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaximumAnimationBytes = 192u * 1024u * 1024u;
 constexpr size_t kMaximumEmbeddedPreviewBytes = 128u * 1024u * 1024u;
 constexpr size_t kNormalCacheItemLimit = 16;
-constexpr size_t kNormalPrefetchAhead = 4;
-constexpr size_t kNormalPrefetchBehind = 3;
+// Keep folder prefetch adjacent-only. FastView/latest-wins owns current-target
+// responsiveness; speculative N+2/N+3/N+4 work only adds decoder/cache
+// contention, especially in RAW-heavy folders.
+constexpr size_t kNormalPrefetchAhead = 1;
+constexpr size_t kNormalPrefetchBehind = 1;
 constexpr UINT kSequenceProxyMinimumEdge = 1280;
 constexpr UINT kSequenceProxyMaximumEdge = 1920;
 constexpr size_t kRawFastHeadScanBytes = 32u * 1024u * 1024u;
@@ -767,6 +760,11 @@ using fasticc::FailedRecipeSaveSnapshot;
 using fasticc::RecipeSaveSubmissionAuthority;
 using fasticc::TemporaryGroupAvailabilityRequest;
 
+enum class ThumbnailPixelProvenance : std::uint8_t {
+    QiewerClean = 0,
+    ExplorerCache,
+};
+
 struct AsyncLoadResult {
     uint64_t generation = 0;
     std::wstring path;
@@ -777,11 +775,16 @@ struct AsyncLoadResult {
     bool backgroundUpgrade = false;
     bool progressiveDraft = false;
     std::uint64_t fastBrowseSession = 0u;
+    int fastBrowseDirection = 0;
+    ULONGLONG fastBrowseRequestedAt = 0u;
     std::uint64_t upgradeEpoch = 0u;
     FileIdentityRecord identity{};
     std::shared_ptr<DecodedImage> image;
     std::wstring integrityWarning;
     std::wstring decodeSource;
+    ThumbnailPixelProvenance pixelProvenance = ThumbnailPixelProvenance::QiewerClean;
+    bool mayContainBakedBadge = false;
+    bool stableCommitApproved = false;
     fasticc::UiAsyncTicket ticket;
 };
 
@@ -801,8 +804,16 @@ struct ToolbarRotationAutoSaveState {
 struct FastBrowseFeedbackRequest {
     std::uint64_t session = 0u;
     std::uint64_t generation = 0u;
+    int direction = 0;
+    ULONGLONG requestedAt = 0u;
     std::wstring path;
     std::wstring monitorProfilePath;
+};
+
+enum class FastBrowseFeedbackPhase : std::uint8_t {
+    Idle,
+    CheapSample,
+    BoundedDecode,
 };
 
 struct RecipePreviewAsyncResult {
@@ -812,6 +823,7 @@ struct RecipePreviewAsyncResult {
     std::wstring path;
     HRESULT result = E_FAIL;
     std::shared_ptr<DecodedImage> image;
+    bool stableCommitApproved = false;
 };
 
 
@@ -1541,11 +1553,6 @@ struct RawUnavailableRecord {
     ULONGLONG recordedTick = 0u;
 };
 
-enum class ThumbnailPixelProvenance : std::uint8_t {
-    QiewerClean = 0,
-    ExplorerCache,
-};
-
 struct ThumbnailImageCacheEntry {
     std::shared_ptr<DecodedImage> image;
     FileIdentityRecord identity{};
@@ -2102,6 +2109,68 @@ bool IsAiExtension(const std::wstring& path) {
     return fasticc::IsAiExtension(path);
 }
 
+bool IsConservativelyMonochromeBgra(const std::vector<BYTE>& pixels) {
+    if (pixels.size() < 4u) return false;
+    const std::size_t pixelCount = pixels.size() / 4u;
+    const std::size_t step = std::max<std::size_t>(1u, pixelCount / 4096u);
+    std::size_t sampled = 0u;
+    std::size_t chromatic = 0u;
+    for (std::size_t pixel = 0u; pixel < pixelCount; pixel += step) {
+        const BYTE* value = pixels.data() + pixel * 4u;
+        const BYTE low = (std::min)(value[0], (std::min)(value[1], value[2]));
+        const BYTE high = (std::max)(value[0], (std::max)(value[1], value[2]));
+        ++sampled;
+        if (high - low > 6u) ++chromatic;
+    }
+    // This is intentionally far stricter than a low-saturation scene test:
+    // a color RAW only loses embedded-preview authority when it is effectively
+    // neutral everywhere, avoiding a content-driven artistic recolor.
+    return sampled != 0u && chromatic * 1000u <= sampled;
+}
+
+bool HasMeaningfulBgraColor(const std::vector<BYTE>& pixels) {
+    if (pixels.size() < 4u) return false;
+    const std::size_t pixelCount = pixels.size() / 4u;
+    const std::size_t step = std::max<std::size_t>(1u, pixelCount / 4096u);
+    std::size_t sampled = 0u;
+    std::size_t chromatic = 0u;
+    for (std::size_t pixel = 0u; pixel < pixelCount; pixel += step) {
+        const BYTE* value = pixels.data() + pixel * 4u;
+        const BYTE low = (std::min)(value[0], (std::min)(value[1], value[2]));
+        const BYTE high = (std::max)(value[0], (std::max)(value[1], value[2]));
+        ++sampled;
+        if (high - low >= 12u) ++chromatic;
+    }
+    return sampled >= 8u && chromatic * 100u >= sampled;
+}
+
+bool ApplyRawContainerOrientation(
+    std::shared_ptr<DecodedImage>& image,
+    UINT orientation,
+    const std::function<bool()>& shouldCancel) {
+    if (!image || orientation < 2u || orientation > 8u || image->width == 0u || image->height == 0u ||
+        image->srgbPixels.size() != static_cast<std::size_t>(image->width) * image->height * 4u) return false;
+    const auto oriented = qiewer::raw::OrientedRawDimensions(image->width, image->height, orientation);
+    std::vector<BYTE> transformed(static_cast<std::size_t>(oriented.width) * oriented.height * 4u);
+    for (UINT y = 0u; y < oriented.height; ++y) {
+        if (shouldCancel && shouldCancel()) return false;
+        for (UINT x = 0u; x < oriented.width; ++x) {
+            const auto source = qiewer::raw::MapOrientedRawPixelToSource(
+                x, y, image->width, image->height, orientation);
+            std::memcpy(transformed.data() + (static_cast<std::size_t>(y) * oriented.width + x) * 4u,
+                image->srgbPixels.data() + (static_cast<std::size_t>(source.y) * image->width + source.x) * 4u,
+                4u);
+        }
+    }
+    image->srgbPixels = std::move(transformed);
+    image->width = oriented.width;
+    image->height = oriented.height;
+    image->sourceWidth = oriented.width;
+    image->sourceHeight = oriented.height;
+    image->displayPixels.clear();
+    return true;
+}
+
 bool IsFastPathPredecodeFormat(const std::wstring& path) {
     return fasticc::IsFastPathPredecodeFormat(path);
 }
@@ -2511,6 +2580,21 @@ UINT ReadExifOrientation(IWICBitmapFrameDecode* frame) {
 
     reader->Release();
     return orientation;
+}
+
+UINT ReadRawContainerOrientation(IWICImagingFactory* factory, const std::wstring& path) {
+    if (!factory || path.empty()) return 1u;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    UINT orientation = 1u;
+    if (SUCCEEDED(factory->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) && decoder &&
+        SUCCEEDED(decoder->GetFrame(0u, &frame)) && frame) {
+        orientation = ReadExifOrientation(frame);
+    }
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    return orientation >= 1u && orientation <= 8u ? orientation : 1u;
 }
 
 WICBitmapTransformOptions OrientationToTransform(UINT orientation) {
@@ -6424,7 +6508,6 @@ public:
         ClearEditHistory();
         ClearDeletedAssetUndoHistory();
         StopSmoothZoomTicker();
-        KillTimer(hwnd_, kRawNavigationDebounceTimerId);
         KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
         KillTimer(hwnd_, kEditorParameterPreviewTimerId);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
@@ -6434,6 +6517,8 @@ public:
         KillTimer(hwnd_, kStartupFolderScanDelayTimerId);
         KillTimer(hwnd_, kStartupDeferredInitDelayTimerId);
         KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+        KillTimer(hwnd_, kFullResolutionStableCommitTimerId);
+        KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
         uiFeedbackTicker_.Stop();
         KillTimer(hwnd_, kUiFeedbackTimerId);
         uiFeedbackTimerArmed_ = false;
@@ -7781,6 +7866,7 @@ private:
             }
 
             case WM_ENTERSIZEMOVE: {
+                MarkFullResolutionViewInteraction();
                 // Live resize intentionally hides Qiewer's floating toolbar. Keep the
                 // resize loop lightweight instead of painting a frozen toolbar image.
                 CaptureNormalWindowPlacement(false);
@@ -7823,6 +7909,7 @@ private:
             case WM_SIZE: {
                 const bool liveWindowGesture = windowMoveSizeActive_;
                 if (liveWindowGesture) {
+                    MarkFullResolutionViewInteraction();
                     // Resize only the already-existing D2D surface and invalidate.
                     // The paint path below draws the resident bitmap only; it does
                     // not decode, touch caches, lay out toolbar HWNDs or run overlays.
@@ -7859,11 +7946,11 @@ private:
                     InvalidateRect(hwnd_, nullptr, FALSE);
                     return 0;
                 }
-                CancelPendingFullUpgrade();
-                editWorkspaceRuntime_.NextRecipePreviewGeneration();
                 CancelCompareDetailUpgradesForInteraction();
                 PauseSpeculativePrefetchForViewportInteraction();
-                if (IsRawExtension(CurrentSourcePath())) DemoteCurrentDetailToInteractiveProxyForGesture();
+                // Ordinary resize changes only destination geometry. Preserve RAW
+                // native pixels/work just like ordinary raster and let the stable
+                // presentation gate wait for the final viewport.
                 DemoteCompareDetailToInteractiveProxiesForGesture();
                 if (wParam == SIZE_MINIMIZED) {
                     toolbarHiddenBeforeMinimize_ = toolbarAutoHideTarget_ >= 0.5f ||
@@ -7927,6 +8014,10 @@ private:
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 ArmViewportInteractionSettle(180u);
                 if (restoring) {
+                    // The stable-commit timer may have fired while minimized and
+                    // intentionally stopped. Re-arm it only after the restored
+                    // viewport/layout is final so the next 200 ms measures the real view.
+                    RestartPendingFullResolutionStableCommit();
                     if (resumeSequenceAfterMinimize_ && sequenceSession_.Playing() && SequenceActive()) {
                         StartSequenceTimer();
                     } else if (resumeGifAfterMinimize_ && currentImage_ && currentImage_->IsAnimated()) {
@@ -7966,6 +8057,7 @@ private:
                 const bool completedLiveResize = liveWindowResizeActive_;
                 windowMoveSizeActive_ = false;
                 liveWindowResizeActive_ = false;
+                RestartPendingFullResolutionStableCommit();
 
                 // Persist the last real normal rectangle immediately, but keep
                 // toolbar/layout/monitor/UI work outside the OS move-size loop.
@@ -8430,10 +8522,6 @@ private:
                     AdvanceSequenceFrame();
                     return 0;
                 }
-                if (wParam == kRawNavigationDebounceTimerId) {
-                    DispatchPendingRawNavigation();
-                    return 0;
-                }
                 if (wParam == kChromaToleranceDebounceTimerId) {
                     KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
                     if (IsChromaMode() && chromaSample_.valid && !chromaBusy_) {
@@ -8465,7 +8553,11 @@ private:
                 }
                 if (wParam == kViewportInteractionSettleTimerId) {
                     KillTimer(hwnd_, kViewportInteractionSettleTimerId);
-                    ResumeSpeculativePrefetchAfterViewportInteraction();
+                    ResumeSpeculativePrefetchAfterViewportInteraction(false);
+                    return 0;
+                }
+                if (wParam == kFullResolutionStableCommitTimerId) {
+                    TryCommitPendingFullResolutionIfStable();
                     return 0;
                 }
                 if (wParam == kStartupFolderScanDelayTimerId) {
@@ -8513,6 +8605,41 @@ private:
                     FlushPendingSettingsSave();
                     return 0;
                 }
+                if (wParam == kNavigationFeedbackMissTimerId) {
+                    KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+                    if (navigationFeedbackMissSerial_ == navigationActiveSerial_ &&
+                        !files_.empty() && currentIndex_ < files_.size()) {
+                        const std::wstring& targetPath = files_[currentIndex_];
+                        const bool targetStillMissing = !currentImageMatchesSource_ ||
+                            displayedSourceIdentityPath_.empty() || !SamePath(displayedSourceIdentityPath_, targetPath);
+                        if (targetStillMissing) {
+                            std::uint64_t pendingGeneration = 0u;
+                            {
+                                std::lock_guard<std::mutex> lock(fastBrowseFeedbackMutex_);
+                                if (fastBrowseFeedbackPending_) pendingGeneration = fastBrowseFeedbackPending_->generation;
+                            }
+                            const ULONGLONG now = GetTickCount64();
+                            const ULONGLONG elapsed = navigationFeedbackMissStartedAt_ != 0u &&
+                                now >= navigationFeedbackMissStartedAt_
+                                ? now - navigationFeedbackMissStartedAt_ : 0u;
+                            std::wstring extension;
+                            try { extension = ToLower(std::filesystem::path(targetPath).extension().wstring()); } catch (...) {}
+                            fasticc::AppendDiagnosticLog(
+                                L"NAV_FEEDBACK_MISS",
+                                L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                                L" elapsedMs=" + std::to_wstring(elapsed) +
+                                L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration()) +
+                                L" activeGeneration=" + std::to_wstring(
+                                    fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire)) +
+                                L" pendingGeneration=" + std::to_wstring(pendingGeneration) +
+                                L" presentedGeneration=" + std::to_wstring(fastBrowseFeedbackPresentedGeneration_) +
+                                L" foregroundActive=" + std::to_wstring(imageLoad_.IsForegroundActive() ? 1 : 0) +
+                                L" fast=" + std::to_wstring(navigationState_.fast ? 1 : 0) +
+                                L" ext=" + extension + L" path=" + targetPath);
+                        }
+                    }
+                    return 0;
+                }
                 if (wParam == kBrowseSettleTimerId) {
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     if (navigationHeldKey_ != 0) {
@@ -8526,7 +8653,13 @@ private:
                     navigationState_.burstCount = 0;
                     InvalidateFastBrowseFeedbackSession();
                     if (finalTargetNeedsForeground) {
-                        LoadCurrent(false);
+                        // The settled logical target must not wait behind a best-effort
+                        // FastView request and then pay for a second, larger decode.
+                        // Retire that transient session and give the existing latest-wins
+                        // foreground lane a clean 720px first-frame request.  LoadCurrent
+                        // mints the replacement generation; ImageLoadRuntime and
+                        // ViewerPipelineRuntime remain the only lifecycle/commit owners.
+                        LoadCurrent(true);
                     } else {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
@@ -9577,7 +9710,7 @@ private:
                 saveText = L"导出 RAW 预览为 JPG";
             } else if (IsPsdExtension(source)) {
                 saveText = L"导出 PSD 预览";
-            } else if (settings_.overwriteOriginal && IsEditableExtension(source)) {
+            } else if (settings_.overwriteOriginal && CurrentSaveCanOverwrite(source)) {
                 const std::wstring name = std::filesystem::path(source).filename().wstring();
                 saveText = name.empty() ? L"保存并覆盖原文件" : (L"保存并覆盖 " + name);
             } else {
@@ -11562,6 +11695,14 @@ void RefreshUiFeedbackTicker() {
     }
 
 
+
+    void ArmNavigationFeedbackMissWatch() {
+        if (!hwnd_ || navigationActiveSerial_ == 0u) return;
+        navigationFeedbackMissSerial_ = navigationActiveSerial_;
+        navigationFeedbackMissStartedAt_ = GetTickCount64();
+        KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+        SetTimer(hwnd_, kNavigationFeedbackMissTimerId, kNavigationFeedbackMissMs, nullptr);
+    }
 
     void StartNavigationProcessFeedback(
         int direction, size_t fromIndex, size_t toIndex, int burstOverride = 0) {
@@ -24968,16 +25109,18 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void BeginFastBrowseFeedbackSessionIfNeeded() {
+    void BeginFastBrowseFeedbackSessionIfNeeded(int direction) {
         if (fastBrowseFeedbackSessionActive_) return;
         fastBrowseFeedbackSessionActive_ = true;
         fastBrowseFeedbackPresentedGeneration_ = 0u;
+        fastBrowseFeedbackDirection_ = direction < 0 ? -1 : 1;
         fastBrowseFeedbackSession_.fetch_add(1u, std::memory_order_acq_rel);
     }
 
     void InvalidateFastBrowseFeedbackSession() {
         fastBrowseFeedbackSessionActive_ = false;
         fastBrowseFeedbackPresentedGeneration_ = 0u;
+        fastBrowseFeedbackDirection_ = 0;
         fastBrowseFeedbackSession_.fetch_add(1u, std::memory_order_acq_rel);
         {
             std::lock_guard<std::mutex> lock(fastBrowseFeedbackMutex_);
@@ -24993,19 +25136,47 @@ void RefreshUiFeedbackTicker() {
 
     bool QueueFastBrowseFeedback(const std::wstring& path, std::uint64_t generation) {
         if (path.empty() || generation == 0u || !navigationState_.fast) return false;
-        BeginFastBrowseFeedbackSessionIfNeeded();
+        const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
+        BeginFastBrowseFeedbackSessionIfNeeded(direction);
         if (!EnsureFastBrowseFeedbackWorkerStarted()) return false;
         const std::uint64_t session = fastBrowseFeedbackSession_.load(std::memory_order_acquire);
+        bool preemptBoundedDecode = false;
         {
             std::lock_guard<std::mutex> lock(fastBrowseFeedbackMutex_);
-            // One active decode is allowed to finish so held-key browsing cannot
-            // starve itself by cancelling every 30-ms key repeat. Pending work is
-            // latest-only: after the current tiny frame completes, jump directly
-            // to the newest requested target.
+            const std::uint64_t activeGeneration =
+                fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire);
+            if (activeGeneration == generation) return true;
+            if (fastBrowseFeedbackPending_ &&
+                fastBrowseFeedbackPending_->session == session &&
+                fastBrowseFeedbackPending_->generation == generation &&
+                SamePath(fastBrowseFeedbackPending_->path, path)) {
+                return true;
+            }
+            // Cheap cache/thumbnail samples are allowed to finish as transient
+            // feedback. A new target must, however, preempt the single active
+            // expensive bounded DecodePath instead of waiting behind it.
+            preemptBoundedDecode = activeGeneration != 0u && activeGeneration != generation &&
+                fastBrowseFeedbackPhase_.load(std::memory_order_acquire) ==
+                    FastBrowseFeedbackPhase::BoundedDecode;
+            if (preemptBoundedDecode) {
+                fastBrowseFeedbackAbortGeneration_.store(activeGeneration, std::memory_order_release);
+            }
+            // Pending work is latest-only.  Preserve at most one bounded active
+            // sample in this direction/session: it may become transient visual
+            // feedback while a burst is still moving, but can never own the
+            // settled target.  Do not turn this into a FIFO of old frames.
             fastBrowseFeedbackPending_ = FastBrowseFeedbackRequest{
-                session, generation, path, monitorProfilePath_};
+                session, generation, direction, GetTickCount64(), path, monitorProfilePath_};
         }
         fastBrowseFeedbackCondition_.notify_one();
+        if (preemptBoundedDecode && fastBrowseFeedbackThread_.joinable()) {
+            CancelSynchronousIo(fastBrowseFeedbackThread_.native_handle());
+            fasticc::AppendDiagnosticLogVerbose(
+                L"FAST_BOUNDED_CANCEL",
+                L"reason=newer-generation active=" + std::to_wstring(
+                    fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire)) +
+                L" replacement=" + std::to_wstring(generation));
+        }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_FEEDBACK",
@@ -25013,6 +25184,36 @@ void RefreshUiFeedbackTicker() {
                 L" generation=" + std::to_wstring(generation) + L" path=" + path);
         }
         return true;
+    }
+
+    void InvalidateFastBrowseFeedbackForDirectionChange(int direction) {
+        const int normalizedDirection = direction < 0 ? -1 : 1;
+        if (fastBrowseFeedbackSessionActive_ && navigationState_.lastDirection != 0 &&
+            navigationState_.lastDirection != normalizedDirection) {
+            // A sample only represents the direction in which its session began.
+            // Reversal starts a fresh session and interrupts the one active bounded
+            // read; a forward sample must never reappear during reverse browsing.
+            InvalidateFastBrowseFeedbackSession();
+        }
+    }
+
+    bool CachedImageNeedsBoundedFastFeedback(const std::shared_ptr<DecodedImage>& image) const {
+        return image && !image->displayProxy && !image->IsAnimated() &&
+            ShouldUseCooperativePresentation(image);
+    }
+
+    void ScheduleCachedFastBrowseQualityUpgradeIfCurrent() {
+        if (!fastBrowseCachedQualityResult_) return;
+        const bool current = fastBrowseCachedQualityResult_->generation == imageLoad_.CurrentGeneration() &&
+            !files_.empty() && currentIndex_ < files_.size() &&
+            SamePath(fastBrowseCachedQualityResult_->path, files_[currentIndex_]);
+        if (!current) {
+            fastBrowseCachedQualityResult_.reset();
+            return;
+        }
+        // The cache hit already owns native pixels.  Reuse the one existing
+        // stable quality-replacement slot; this is not a second cache or lane.
+        SchedulePendingFullResolutionCommit(std::move(fastBrowseCachedQualityResult_));
     }
 
     bool ArmBrowseSettleTimer(UINT delayMs) {
@@ -25028,7 +25229,7 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
-    bool CurrentProxyNeedsAutomaticNativeUpgrade() const {
+    bool CurrentProxyNeedsAutomaticNativeUpgrade() {
         if (!currentImage_ || !currentImageMatchesSource_ || !currentImage_->displayProxy ||
             currentImage_->IsAnimated()) return false;
         const std::wstring path = CurrentSourcePath();
@@ -25039,6 +25240,25 @@ void RefreshUiFeedbackTicker() {
         const UINT sourceHeight = currentImage_->sourceHeight != 0u ? currentImage_->sourceHeight : currentImage_->height;
         const std::uint64_t sourcePixels = static_cast<std::uint64_t>(sourceWidth) * sourceHeight;
         return sourcePixels > kUltraLargeImagePixelsThreshold;
+    }
+
+    bool CurrentSettledProxyNeedsNativeUpgrade() {
+        if (navigationState_.fast || navigationHeldKey_ != 0 || SequenceActive() ||
+            workspaceMode_ != WorkspaceMode::Normal || imageLoad_.IsForegroundActive() ||
+            !currentImage_ || !currentImageMatchesSource_ || currentImage_->IsAnimated() ||
+            (!currentImage_->displayProxy && !currentImage_->fromRawPreview)) {
+            return false;
+        }
+        const std::wstring path = CurrentSourcePath();
+        if (path.empty() || IsPsdExtension(path) || IsAiExtension(path)) return false;
+        const auto route = qiewer::integration::DecideBrowseRoute(path, false);
+        if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) return false;
+        if (currentImage_->fromRawPreview) {
+            return !RawFullDecodeKnownUnavailable(path);
+        }
+        const UINT sourceWidth = currentImage_->sourceWidth != 0u ? currentImage_->sourceWidth : currentImage_->width;
+        const UINT sourceHeight = currentImage_->sourceHeight != 0u ? currentImage_->sourceHeight : currentImage_->height;
+        return sourceWidth > currentImage_->width || sourceHeight > currentImage_->height;
     }
 
     bool CurrentBrowseProxyNeedsSettledPromotion(UINT& requestedEdge) const {
@@ -25104,7 +25324,16 @@ void RefreshUiFeedbackTicker() {
         }
 
         UINT requestedEdge = 0u;
-        if (!CurrentBrowseProxyNeedsSettledPromotion(requestedEdge)) return;
+        if (!CurrentBrowseProxyNeedsSettledPromotion(requestedEdge)) {
+            // Fit/browsing may show only the bounded proxy first, but native pixels
+            // must not remain zoom-demand-only. Once the target settles, schedule
+            // one source/native decode in the existing upgrade lane; the shared
+            // 200 ms presentation gate decides when it may replace the proxy.
+            // PSD/AI remain demand-driven because their full document path is an
+            // intentionally heavyweight document render rather than raster detail.
+            if (CurrentSettledProxyNeedsNativeUpgrade()) ArmCurrentFullUpgrade(250u, 0u);
+            return;
+        }
         if (settledProxyPromotionGeneration_ == generation &&
             settledProxyPromotionRequestedEdge_ == requestedEdge) return;
         settledProxyPromotionGeneration_ = generation;
@@ -25129,11 +25358,6 @@ void RefreshUiFeedbackTicker() {
         const bool wasFastNavigation = navigationState_.fast || navigationState_.burstCount >= 2;
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
-        if (imageLoad_.HasPendingRawNavigation()) {
-            // Dispatch the coalesced final target while fast mode is still active,
-            // so the first visible frame uses the tiny browse proxy.
-            DispatchPendingRawNavigation();
-        }
         if (wasFastNavigation && fastBrowseFeedbackSessionActive_) {
             // Discrete taps are also rapid browse.  KeyUp only releases the
             // physical key; the timing hysteresis owns the semantic settle edge.
@@ -26365,15 +26589,14 @@ void RefreshUiFeedbackTicker() {
         }
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
-        KillTimer(hwnd_, kRawNavigationDebounceTimerId);
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);
         CancelPendingFullUpgrade();
+        fastBrowseCachedQualityResult_.reset();
         highDetailButtonState_ = HighDetailButtonState::Hidden;
         highDetailButtonHovered_ = false;
         highDetailPromoteInFlight_ = false;
         CancelDelayedLoadOverlay();
-        imageLoad_.ClearPendingRawNavigation();
         const uint64_t generation = imageLoad_.AdvanceGeneration();
         settledProxyPromotionGeneration_ = 0u;
         settledProxyPromotionRequestedEdge_ = 0u;
@@ -26889,6 +27112,12 @@ void RefreshUiFeedbackTicker() {
 
     void ResetViewForNewImage(bool forceFastBrowseFit = false) {
         CancelPendingForegroundPresentation();
+        // Navigation deliberately leaves the previous GPU bitmap on screen until
+        // its replacement is uploadable.  If that previous presentation is a GIF,
+        // do not reset its transform to Fit in the gap: Fit/zoom/pan become the
+        // new-image state and are applied only after DisplayLoadedImage swaps.
+        const bool deferOldGifPresentation = currentImage_ &&
+            HasExtension(displayedSourceIdentityPath_, {L".gif"});
         const bool preserveLockedView = !forceFastBrowseFit && normalViewLockActive_ && currentImage_ &&
             workspaceMode_ == WorkspaceMode::Normal && !SequenceActive();
         if (preserveLockedView) CaptureNormalViewLockState();
@@ -26901,6 +27130,19 @@ void RefreshUiFeedbackTicker() {
         const float rememberedZoom = std::clamp(
             zoomAnimating_ && !zoomAnimTargetFit_ ? zoomAnimTargetScale_ : actualZoom_,
             0.02f, 64.0f);
+        pendingDefaultView_ = forceFastBrowseFit ? false : (preserveLockedView || !preserveZoomMode);
+        if (deferOldGifPresentation) {
+            ++ocrImageGeneration_;
+            CancelOcr();
+            imageLoad_.ClearRawActualSizeUpgrade();
+            imageCache_.SetViewportPrefetchPaused(false);
+            KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+            CancelCropMode(false);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"GIF_HANDOFF",
+                L"defer-view-reset until bitmap swap");
+            return;
+        }
         ExitColorSampler(false);
         ++ocrImageGeneration_;
         CancelOcr();
@@ -26926,7 +27168,6 @@ void RefreshUiFeedbackTicker() {
         // A tiny fast-browse frame is a navigation HUD, not a 1:1 viewing
         // decision. Always fit it to the canvas so 720px thumbnails never appear
         // as a small island on a black/gray field while the key is held.
-        pendingDefaultView_ = forceFastBrowseFit ? false : (preserveLockedView || !preserveZoomMode);
         sequenceSession_.CompleteFrameLoad();
         CancelCropMode(false);
     }
@@ -27437,11 +27678,11 @@ void RefreshUiFeedbackTicker() {
         if (!result || !result->image) return false;
         const uint64_t currentGeneration = imageLoad_.CurrentGeneration();
         const bool upgradingFromDraft = currentImage_ && currentImage_->progressiveDraft;
-        const auto pipelineLane = upgradingFromDraft
-            ? fasticc::ViewerPipelineLane::Foreground
-            : fasticc::ViewerPipelineLane::Upgrade;
+        const auto pipelineLane = result->backgroundUpgrade
+            ? fasticc::ViewerPipelineLane::Upgrade
+            : fasticc::ViewerPipelineLane::Foreground;
         if (result->generation != currentGeneration ||
-            (!upgradingFromDraft && result->upgradeEpoch != imageLoad_.CurrentUpgradeEpoch()) ||
+            (result->backgroundUpgrade && result->upgradeEpoch != imageLoad_.CurrentUpgradeEpoch()) ||
             !viewerPipeline_.CanCommit(pipelineLane, result->ticket) ||
             files_.empty() || currentIndex_ >= files_.size() ||
             !SamePath(result->path, files_[currentIndex_])) {
@@ -27487,7 +27728,7 @@ void RefreshUiFeedbackTicker() {
         float newActualZoom = actualZoom_;
         float newZoomTarget = zoomTarget_;
         D2D1_POINT_2F newZoomAnchor = zoomAnchorImage_;
-        if (replacingProxy && !rawActualSizeRequest && !fitMode_ && oldWidth > 0u && result->image->width > 0u) {
+        if (replacingProxy && !fitMode_ && oldWidth > 0u && result->image->width > 0u) {
             const float resolutionRatio = static_cast<float>(oldWidth) /
                 static_cast<float>(result->image->width);
             newActualZoom = std::clamp(actualZoom_ * resolutionRatio, 0.01f, 64.0f);
@@ -27496,13 +27737,37 @@ void RefreshUiFeedbackTicker() {
             newZoomAnchor.y /= std::max(0.0001f, resolutionRatio);
         }
 
+        const bool animatedReplacement = result->image->IsAnimated();
         SafeRelease(bitmap_);
         bitmap_ = replacementBitmap;
         currentImage_ = result->image;
         currentImageMatchesSource_ = true;
+        // The stable-gate branch returns immediately after this atomic detail
+        // commit.  Persist a successful bounded PSD/PSB composite through the
+        // existing ImageCacheRuntime before that return so A -> B -> A reuses
+        // pixels and identity validation instead of re-rendering A.
+        if (IsPsdExtension(result->path) && result->image->fromPsdPreview) {
+            StoreCachedImage(result->path, result->image, &result->identity);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"PSD_CACHE_STORE",
+                L"edge=" + std::to_wstring(result->image->maximumDecodedEdge) +
+                L" path=" + result->path);
+        }
         actualZoom_ = newActualZoom;
         zoomTarget_ = newZoomTarget;
         zoomAnchorImage_ = newZoomAnchor;
+        if (animatedReplacement) {
+            currentAnimationFrame_ = 0u;
+            // A transient FastView frame is only navigation feedback. Once the real
+            // GIF arrives, restore GIF's own first-visit/session view rule instead
+            // of inheriting the forced FastView Fit transform.
+            if (CurrentSourceIsGif()) {
+                ApplyConfiguredInitialView();
+                pendingDefaultView_ = false;
+            }
+            RefreshSequenceAvailability();
+            StartGifAnimation();
+        }
         RefreshCurrentImageFileInfo(&result->identity);
 
         if (upgradingFromDraft) {
@@ -27512,13 +27777,11 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (rawActualSizeRequest) {
+            // The 100% command already established the user's view while the RAW
+            // decode was running. The native replacement is presentation-only:
+            // keep any zoom/pan changes made after that command instead of
+            // re-centering when the pixels finally arrive.
             imageLoad_.ClearRawActualSizeUpgrade();
-            fitMode_ = false;
-            actualZoom_ = 1.0f;
-            zoomTarget_ = 1.0f;
-            panX_ = 0.0f;
-            panY_ = 0.0f;
-            ClampPan();
         }
 
         loadStatusOverlayText_.clear();
@@ -27537,12 +27800,24 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool CommitFastBrowseFeedbackAtomic(const AsyncLoadResult& result) {
-        if (!result.image || !result.fastBrowseFeedbackOnly || result.fastBrowseSession == 0u ||
+        const bool explorerBadgeRisk =
+            result.pixelProvenance == ThumbnailPixelProvenance::ExplorerCache &&
+            ExplorerCachedThumbnailMayAlreadyContainBadge(result.path);
+        const std::uint64_t currentGeneration = imageLoad_.CurrentGeneration();
+        const bool matchesLogicalTarget = !files_.empty() && currentIndex_ < files_.size() &&
+            result.generation == currentGeneration && SamePath(result.path, files_[currentIndex_]);
+        const ULONGLONG now = GetTickCount64();
+        const bool boundedRecentSample = result.generation < currentGeneration &&
+            result.fastBrowseDirection != 0 &&
+            result.fastBrowseDirection == fastBrowseFeedbackDirection_ &&
+            result.fastBrowseDirection == navigationState_.lastDirection &&
+            result.fastBrowseRequestedAt != 0u && now >= result.fastBrowseRequestedAt &&
+            now - result.fastBrowseRequestedAt <= kFastBrowseTransientSampleMaxAgeMs;
+        if (!result.image || result.mayContainBakedBadge || explorerBadgeRisk ||
+            !result.fastBrowseFeedbackOnly || result.fastBrowseSession == 0u ||
             !fastBrowseFeedbackSessionActive_ || !navigationState_.fast ||
             result.fastBrowseSession != fastBrowseFeedbackSession_.load(std::memory_order_acquire) ||
-            result.generation != imageLoad_.CurrentGeneration() ||
-            files_.empty() || currentIndex_ >= files_.size() ||
-            !SamePath(result.path, files_[currentIndex_]) ||
+            (!matchesLogicalTarget && !boundedRecentSample) ||
             result.generation <= fastBrowseFeedbackPresentedGeneration_) {
             return false;
         }
@@ -27554,18 +27829,33 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
 
-        const bool matchesLogicalTarget = !files_.empty() && currentIndex_ < files_.size() &&
-            SamePath(result.path, files_[currentIndex_]);
         SafeRelease(bitmap_);
         bitmap_ = replacement;
         currentImage_ = result.image;
         currentImageMatchesSource_ = matchesLogicalTarget;
+        const bool gifFirstFrame = matchesLogicalTarget &&
+            HasExtension(result.path, {L".gif"}) && result.image->animationSource;
         fitMode_ = true;
         actualZoom_ = 1.0f;
         zoomTarget_ = 1.0f;
+        if (gifFirstFrame) {
+            const UINT sourceWidth = result.image->sourceWidth != 0u ? result.image->sourceWidth : result.image->width;
+            const UINT sourceHeight = result.image->sourceHeight != 0u ? result.image->sourceHeight : result.image->height;
+            const RECT viewport = ImageFitViewportRect();
+            const float viewportWidth = static_cast<float>(std::max<LONG>(1, viewport.right - viewport.left));
+            const float viewportHeight = static_cast<float>(std::max<LONG>(1, viewport.bottom - viewport.top));
+            const bool sourceFits = sourceWidth <= viewportWidth && sourceHeight <= viewportHeight;
+            if (sourceFits && result.image->width > 0u) {
+                fitMode_ = false;
+                actualZoom_ = std::clamp(
+                    static_cast<float>(sourceWidth) / static_cast<float>(result.image->width), 0.02f, 64.0f);
+                zoomTarget_ = actualZoom_;
+            }
+        }
         panX_ = 0.0f;
         panY_ = 0.0f;
-        pendingDefaultView_ = false;
+        // The complete animated GIF still owns the final default/session view.
+        pendingDefaultView_ = gifFirstFrame;
         fastBrowseFeedbackPresentedGeneration_ = result.generation;
         navigationAwaitingNewFrame_ = false;
 
@@ -27582,10 +27872,14 @@ void RefreshUiFeedbackTicker() {
                 L"NAV_FEEDBACK",
                 L"present generation=" + std::to_wstring(result.generation) +
                 L" current=" + std::to_wstring(matchesLogicalTarget ? 1 : 0) +
+                L" transient=" + std::to_wstring(boundedRecentSample ? 1 : 0) +
                 L" source=" + result.decodeSource + L" path=" + result.path);
         }
         BeginImagePresentationEpoch(L"fast-browse-feedback");
         InvalidateImageViewport();
+        if (matchesLogicalTarget) {
+            ScheduleCachedFastBrowseQualityUpgradeIfCurrent();
+        }
         return true;
     }
 
@@ -27624,9 +27918,15 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (result->backgroundUpgrade) {
-            // CPU/native decode is finished. Neighbour prefetch may resume while a
-            // potentially large D2D upload waits for zoom/pan/minimize to settle.
+            // Decode completion and presentation authority are separate. Resume
+            // speculative work now; the result itself may still wait behind the
+            // shared stable-presentation gate.
             ReleaseSpeculativePrefetchAfterDetailUpgrade();
+        }
+        if (SUCCEEDED(result->result) && result->image &&
+            ShouldStableGateQualityReplacement(*result)) {
+            SchedulePendingFullResolutionCommit(std::move(result));
+            return;
         }
         const bool rawActualSizeRequest = result->backgroundUpgrade &&
             result->generation == imageLoad_.RawActualSizeUpgradeGeneration() &&
@@ -27634,13 +27934,6 @@ void RefreshUiFeedbackTicker() {
         if (!result->backgroundUpgrade) sequenceSession_.CompleteFrameLoad();
         if (SUCCEEDED(result->result) && result->image) {
             if (result->backgroundUpgrade) {
-                if (windowMinimized_ || zoomAnimating_ || panning_ || imageCache_.IsViewportPrefetchPaused()) {
-                    // Keep interaction latency independent of large texture uploads,
-                    // but do not throw away useful decoded detail. The newest valid
-                    // result is committed once zoom/pan settles.
-                    deferredDetailUpgradeResult_ = std::move(result);
-                    return;
-                }
                 const bool zoomDemandResult = zoomDetailUpgradeInFlight_ &&
                     result->generation == zoomDetailUpgradeGeneration_ &&
                     !zoomDetailUpgradePath_.empty() && SamePath(result->path, zoomDetailUpgradePath_);
@@ -27705,6 +27998,19 @@ void RefreshUiFeedbackTicker() {
                 RequestZoomDetailForTarget(zoomTarget_);
                 fasticc::AppendDiagnosticLog(L"UPGRADE", L"detail ready generation=" +
                     std::to_wstring(currentGeneration) + L" path=" + files_[currentIndex_]);
+                return;
+            }
+            const bool sameSourceQualityReplacement = !result->backgroundUpgrade &&
+                result->stableCommitApproved && currentImage_ &&
+                (currentImageMatchesSource_ || currentImage_->progressiveDraft) &&
+                (currentImage_->displayProxy || currentImage_->progressiveDraft) &&
+                !displayedSourceIdentityPath_.empty() && SamePath(result->path, displayedSourceIdentityPath_);
+            if (sameSourceQualityReplacement) {
+                const std::wstring integrityWarning = result->integrityWarning;
+                if (CommitZoomDetailUpgradeAtomic(std::move(result))) {
+                    if (!integrityWarning.empty()) ShowToast(integrityWarning, 3600u);
+                    PromoteSettledBrowsePreviewIfNeeded();
+                }
                 return;
             }
             const FileIdentityRecord storedIdentity = StoreCachedImage(result->path, result->image, &result->identity);
@@ -28029,15 +28335,19 @@ void RefreshUiFeedbackTicker() {
     }
 
     void PauseSpeculativePrefetchForViewportInteraction() {
+        MarkFullResolutionViewInteraction();
         if (imageCache_.IsViewportPrefetchPaused()) return;
         imageCache_.SetViewportPrefetchPaused(true);
         CancelSpeculativePrefetch();
     }
 
-    void ResumeSpeculativePrefetchAfterViewportInteraction() {
-        if (!imageCache_.IsViewportPrefetchPaused()) return;
+    void ResumeSpeculativePrefetchAfterViewportInteraction(bool restartStableCommit = true) {
+        if (!imageCache_.IsViewportPrefetchPaused()) {
+            if (restartStableCommit) RestartPendingFullResolutionStableCommit();
+            return;
+        }
         imageCache_.SetViewportPrefetchPaused(false);
-        CommitDeferredDetailUpgradeIfIdle();
+        if (restartStableCommit) RestartPendingFullResolutionStableCommit();
         if (shuttingDown_.load() || windowMinimized_ || navigationState_.fast ||
             imageLoad_.IsForegroundActive()) {
             return;
@@ -28054,7 +28364,7 @@ void RefreshUiFeedbackTicker() {
         KillTimer(hwnd_, kViewportInteractionSettleTimerId);
         if (SetTimer(hwnd_, kViewportInteractionSettleTimerId,
                 std::max<UINT>(80u, delayMs), nullptr) == 0u) {
-            ResumeSpeculativePrefetchAfterViewportInteraction();
+            ResumeSpeculativePrefetchAfterViewportInteraction(false);
         }
     }
 
@@ -30360,7 +30670,7 @@ void RefreshUiFeedbackTicker() {
                     pdfRuntime_.FailDocumentOpen(); loadStatusOverlayText_.clear();
                     LayoutToolbarButtons(); UpdateToolbarState();
                     ShowToast(result->error.empty() ? L"无法打开 PDF" : result->error, 2200u);
-                    LoadCurrent(false); return;
+                    LoadCurrent(); return;
                 }
                 pdfRuntime_.CompleteDocumentOpen(std::move(result->session), std::move(result->document), result->pageIndex);
                 applyDescriptors(result->pageDescriptors);
@@ -30631,14 +30941,14 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    void LoadCurrent(bool deferRawNavigation = false) {
+    void LoadCurrent(bool finalTargetFastFallback = false) {
         CapturePresentedGifViewState();
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
-        KillTimer(hwnd_, kRawNavigationDebounceTimerId);
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);
         CancelPendingFullUpgrade();
+        fastBrowseCachedQualityResult_.reset();
         highDetailButtonState_ = HighDetailButtonState::Hidden;
         highDetailButtonHovered_ = false;
         highDetailPromoteInFlight_ = false;
@@ -30650,7 +30960,6 @@ void RefreshUiFeedbackTicker() {
             delayedLoadOverlayFastNavigation_ &&
             (delayedLoadOverlayTimerArmed_ || delayedLoadOverlayVisible_);
         if (!continueFastNavigationOverlay) CancelDelayedLoadOverlay();
-        imageLoad_.ClearPendingRawNavigation();
         const uint64_t generation = imageLoad_.AdvanceGeneration();
         settledProxyPromotionGeneration_ = 0u;
         settledProxyPromotionRequestedEdge_ = 0u;
@@ -30669,6 +30978,7 @@ void RefreshUiFeedbackTicker() {
             pendingEditWorkspaceRequestPath_.clear();
         }
         PrepareToolbarForBrowseContent(requestedPath);
+        UpdateTitle();
         advancedPreviewToolbarHeldHidden_ = false;
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
@@ -30678,8 +30988,8 @@ void RefreshUiFeedbackTicker() {
         pendingModelPreviewCommand_.reset();
         modelStaticPreviewActive_ = false;
         // Keep the previous complete presentation and its identity while the new
-        // logical target loads. Edit paths are blocked by currentImageMatchesSource_,
-        // while title/telemetry can still describe the pixels actually on screen.
+        // logical target loads. Edit paths are blocked by currentImageMatchesSource_.
+        // The window title reflects the accepted logical target immediately.
         currentImageMatchesSource_ = false;
         InvalidateCurrentImageInfoArea();
         // Navigation keeps the previous pixels visible until replacement is
@@ -30785,6 +31095,13 @@ void RefreshUiFeedbackTicker() {
         }
         FileIdentityRecord cachedIdentity{};
         std::shared_ptr<DecodedImage> image = GetCachedImage(path, allowSequenceProxy, &cachedIdentity);
+        if (image && IsRawExtension(path) && image->fromRawPreview) {
+            // RAW preview caches created by older/Shell paths do not carry an
+            // orientation-authority stamp. Never let one become the main-view
+            // first frame; force the current RAW-clean preview path instead.
+            image.reset();
+            cachedIdentity = {};
+        }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_CACHE",
@@ -30795,53 +31112,57 @@ void RefreshUiFeedbackTicker() {
         }
         if (image) {
             imageLoad_.SetForegroundActive(false);
+            const bool fullAnimatedGif = image->IsAnimated() && HasExtension(path, {L".gif"});
+            ID2D1Bitmap* cachedGpuBitmap = nullptr;
+            const bool hasReusableGpuBitmap = !SequenceActive() && !IsCompareVisualMode() &&
+                AcquireNormalGpuBitmap(path, image, &cachedGpuBitmap, &cachedIdentity);
+            SafeRelease(cachedGpuBitmap);
+            if (navigationState_.fast && !fullAnimatedGif && !hasReusableGpuBitmap &&
+                CachedImageNeedsBoundedFastFeedback(image)) {
+                auto cachedQuality = std::make_unique<AsyncLoadResult>();
+                cachedQuality->generation = generation;
+                cachedQuality->path = path;
+                cachedQuality->result = S_OK;
+                cachedQuality->backgroundUpgrade = true;
+                cachedQuality->upgradeEpoch = imageLoad_.CurrentUpgradeEpoch();
+                cachedQuality->identity = cachedIdentity;
+                cachedQuality->image = image;
+                cachedQuality->decodeSource = L"native-cache-after-fast-feedback";
+                cachedQuality->ticket = viewerPipeline_.Begin(
+                    fasticc::ViewerPipelineLane::Upgrade,
+                    ToLower(std::filesystem::path(path).lexically_normal().wstring()));
+                fastBrowseCachedQualityResult_ = std::move(cachedQuality);
+                if (QueueFastBrowseFeedback(path, generation)) {
+                    // Do not upload the full cached raster on the message thread.
+                    // FastView supplies the bounded first frame; this native cache
+                    // hit is retained only for the existing stable upgrade path.
+                    (void)EnsureRenderTarget();
+                    return;
+                }
+                fastBrowseCachedQualityResult_.reset();
+            }
             if (navigationState_.fast && fastBrowseFeedbackSessionActive_) {
                 fastBrowseFeedbackPresentedGeneration_ = std::max(
                     fastBrowseFeedbackPresentedGeneration_, generation);
             }
-            ResetViewForNewImage(navigationState_.fast);
+            ResetViewForNewImage(navigationState_.fast && !fullAnimatedGif);
             DisplayLoadedImage(image, &cachedIdentity);
             if (image->displayProxy) {
                 loadStatusOverlayText_.clear();
                 UpdateTitle();
-                // A cached proxy is already suitable for interactive browsing.
-                // Never start a hidden detail decode merely because it became the
-                // foreground image; 100%/actual-size owns source-resolution decode.
+                // A cached proxy is immediately suitable for interaction. Native
+                // quality is scheduled only after the target settles, so a cache
+                // hit never blocks first paint but also no longer remains the
+                // permanent quality ceiling until the user zooms.
             }
             return;
         }
         const bool quickPreview = ShouldUseForegroundRasterPreview(path);
         const bool rawPath = IsRawExtension(path) && !allowSequenceProxy;
-        // A held navigation key must produce visible frames, not only a final
-        // coalesced target. Fast-browse requests are already latest-wins and every
-        // new generation cancels synchronous IO, so dispatch each 720px/thumbnail
-        // request immediately. Keep only the first/single RAW debounce for an
-        // isolated tap, where 35 ms coalescing still avoids needless RAW startup.
-        const bool deferSingleRaw = rawPath && deferRawNavigation && !navigationState_.fast;
-        if (!allowSequenceProxy && deferSingleRaw) {
-            imageLoad_.SetPendingRawNavigation(path, generation, rawPath && navigationHeldKey_ == 0);
-            loadStatusOverlayText_.clear();
-            UpdateTitle();
-            if (fasticc::VerboseDiagnosticsEnabled()) {
-                fasticc::AppendDiagnosticLogVerbose(
-                    rawPath ? L"RAW_NAV" : L"RASTER_NAV",
-                    L"defer generation=" + std::to_wstring(generation) +
-                    L" burst=" + std::to_wstring(navigationState_.burstCount) + L" path=" + path);
-            }
-            InvalidateImageViewport();
-            const UINT debounceMs = rawPath
-                ? (navigationState_.fast ? 60u : 35u)
-                : 8u;
-            if (SetTimer(hwnd_, kRawNavigationDebounceTimerId, debounceMs, nullptr) == 0u) {
-                // This generation already owns the foreground-active state. If the
-                // debounce cannot be armed, dispatch now so the viewer cannot
-                // remain forever in a loading state with no worker queued.
-                DispatchPendingRawNavigation();
-            }
-            return;
-        }
-
-        // Foreground ownership/cancellation was established at LoadCurrent entry.
+        // Every accepted 2D navigation already entered the bounded FastView lane.
+        // There is no second RAW-only debounce authority: the generation/session
+        // gates coalesce superseded work and the settle timer owns final-target
+        // promotion. Foreground ownership/cancellation was established above.
         loadStatusOverlayText_.clear();
         UpdateTitle();
         if (navigationState_.fast) {
@@ -30862,11 +31183,17 @@ void RefreshUiFeedbackTicker() {
         }
         UpdateToolbarState();
         InvalidateImageViewport();
-        const bool fastBrowsePreview = navigationState_.fast && !allowSequenceProxy;
+        // A settled rapid-navigation landing target uses the same bounded first
+        // frame decoder as FastView, but is owned by the foreground lane after the
+        // transient feedback session has been invalidated.  This prevents an active
+        // best-effort worker from consuming the final-target latency budget while
+        // retaining exact generation/path/ticket commit checks.
+        const bool fastBrowsePreview =
+            (navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy;
         if (fastBrowsePreview && QueueFastBrowseFeedback(path, generation)) {
-            // A dedicated tiny-frame lane intentionally lets one sampled frame
-            // finish instead of cancelling it on every key repeat. The normal
-            // foreground decoder is reserved for the exact target on key release.
+            // FastView owns the first visible frame for this generation. The
+            // ordinary foreground path is only a fallback after the bounded
+            // fast window or a later quality replacement after settle.
             imageLoad_.SetForegroundActive(false);
             (void)EnsureRenderTarget();
             return;
@@ -30887,40 +31214,6 @@ void RefreshUiFeedbackTicker() {
         // overlap instead of forming a strict serial chain. A transient D2D failure
         // is retried by RecreateD2DBitmap when the decoded image arrives.
         (void)EnsureRenderTarget();
-    }
-
-    void DispatchPendingRawNavigation() {
-        KillTimer(hwnd_, kRawNavigationDebounceTimerId);
-        const auto pendingRawNavigation = imageLoad_.TakePendingRawNavigation();
-        const std::wstring path = pendingRawNavigation.path;
-        const uint64_t generation = pendingRawNavigation.generation;
-        const bool showOverlay = pendingRawNavigation.showOverlay;
-        if (path.empty() || generation == 0 || generation != imageLoad_.CurrentGeneration() ||
-            files_.empty() || currentIndex_ >= files_.size() ||
-            !SamePath(path, files_[currentIndex_])) {
-            return;
-        }
-        // LoadCurrent already cancelled speculative/obsolete decoders for this
-        // generation. Dispatch only queues the coalesced latest target.
-        imageLoad_.SetForegroundActive(true);
-        loadStatusOverlayText_.clear();
-        const bool rawPath = IsRawExtension(path);
-        if (fasticc::VerboseDiagnosticsEnabled()) {
-            fasticc::AppendDiagnosticLogVerbose(
-                rawPath ? L"RAW_NAV" : L"RASTER_NAV",
-                L"dispatch generation=" + std::to_wstring(generation) + L" path=" + path);
-        }
-        UpdateTitle();
-        if (showOverlay && !navigationState_.fast) {
-            ArmDelayedLoadOverlay(
-                generation, rawPath ? L"正在生成 RAW 预览…" : L"正在生成快速预览…",
-                rawPath ? 260u : 180u);
-        }
-        InvalidateImageViewport();
-        const bool fastBrowsePreview = navigationState_.fast;
-        QueueCurrentDecode(
-            path, generation, fastBrowsePreview ? kFastBrowsePreviewEdge : ForegroundPreviewEdgeForPath(path),
-            false, true, fastBrowsePreview);
     }
 
     void Navigate(int direction) {
@@ -30979,6 +31272,7 @@ void RefreshUiFeedbackTicker() {
         if (!ConfirmSaveOrDiscardEdits()) return;
         ClearDirectCompareRecall();
         const ULONGLONG navigationNow = GetTickCount64();
+        InvalidateFastBrowseFeedbackForDirectionChange(direction);
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs);
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
@@ -30989,6 +31283,7 @@ void RefreshUiFeedbackTicker() {
         const size_t previousIndex = currentIndex_;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         navigationActiveSerial_ = ++navigationInputSerial_;
+        ArmNavigationFeedbackMissWatch();
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_INPUT",
@@ -31002,6 +31297,7 @@ void RefreshUiFeedbackTicker() {
         StartNavigationProcessFeedback(direction, previousIndex, target);
         ResetEditSession();
         currentIndex_ = target;
+        UpdateTitle();
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
             RefreshSequenceAvailability();
@@ -31012,7 +31308,7 @@ void RefreshUiFeedbackTicker() {
                 L" index=" + std::to_wstring(currentIndex_) + L" burst=" +
                 std::to_wstring(navigationState_.burstCount) + L" path=" + files_[currentIndex_]);
         }
-        LoadCurrent(true);
+        LoadCurrent();
     }
 
     void NavigateToBoundaryImage(bool last) {
@@ -31061,11 +31357,14 @@ void RefreshUiFeedbackTicker() {
         if (!ConfirmSaveOrDiscardEdits()) return;
         ClearDirectCompareRecall();
         const size_t previousIndex = currentIndex_;
-        navigationState_.lastTickMs = 0u;
-        navigationState_.burstCount = 0;
-        navigationState_.fast = false;
+        const ULONGLONG navigationNow = GetTickCount64();
+        InvalidateFastBrowseFeedbackForDirectionChange(navigationDirection);
+        navigationState_ = fasticc::AdvanceBrowseNavigation(
+            navigationState_, navigationDirection, navigationNow, kBrowseBurstWindowMs);
+        ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         navigationActiveSerial_ = ++navigationInputSerial_;
+        ArmNavigationFeedbackMissWatch();
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_INPUT",
@@ -31081,6 +31380,7 @@ void RefreshUiFeedbackTicker() {
         // NavigateTo uses the same atomic frame hand-off as key navigation.
         ResetEditSession();
         currentIndex_ = index;
+        UpdateTitle();
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
             RefreshSequenceAvailability();
@@ -32501,8 +32801,8 @@ void RefreshUiFeedbackTicker() {
         // Wheel input owns only the transform. Keep an already-sharp raster and
         // keep a useful detail decode alive while the user continues scrolling;
         // cancelling/demoting on every notch is exactly what made zoom outrun
-        // image quality. Navigation/Fit still cancel detail work explicitly.
-        editWorkspaceRuntime_.NextRecipePreviewGeneration();
+        // image quality. Source changes cancel detail work; all view-only transforms
+        // retain the current/in-flight quality result, including RAW.
         PauseSpeculativePrefetchForViewportInteraction();
         KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);
 
@@ -32783,10 +33083,9 @@ void RefreshUiFeedbackTicker() {
     void SetFitMode() {
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         KillTimer(hwnd_, kUltraLargeFitDemoteTimerId);
-        const bool rawCurrent = IsRawExtension(CurrentSourcePath());
-        if (rawCurrent) CancelPendingFullUpgrade();
-        editWorkspaceRuntime_.NextRecipePreviewGeneration();
-        if (rawCurrent) DemoteCurrentDetailToInteractiveProxyForGesture();
+        // Fit changes only the view transform. Keep any current/in-flight RAW
+        // native result alive; the shared 200 ms presentation gate will commit it
+        // against the final stable view instead of forcing a second RAW decode.
         imageLoad_.ClearRawActualSizeUpgrade();
         UpdateHighDetailButtonState();
         if (!currentImage_ || !bitmap_) {
@@ -32803,8 +33102,6 @@ void RefreshUiFeedbackTicker() {
 
     void SetActualSize() {
         if (!bitmap_) return;
-        CancelPendingFullUpgrade();
-        editWorkspaceRuntime_.NextRecipePreviewGeneration();
         // 100% is defined in original pixels. Zero requests an unbounded source
         // decode instead of promoting a bounded proxy to the permanent source.
         if (currentImage_ && (currentImage_->displayProxy || currentImage_->fromRawPreview) &&
@@ -32831,10 +33128,8 @@ void RefreshUiFeedbackTicker() {
     void StartToggleFitActualZoom(int mouseX, int mouseY) {
         if (!currentImage_ || !bitmap_) return;
 
-        const bool rawCurrent = IsRawExtension(CurrentSourcePath());
-        if (rawCurrent) CancelPendingFullUpgrade();
-        if (rawCurrent && !fitMode_) DemoteCurrentDetailToInteractiveProxyForGesture();
-        editWorkspaceRuntime_.NextRecipePreviewGeneration();
+        // Toggling Fit/100% is presentation-only. Do not demote or cancel RAW
+        // native work; an already-ready/in-flight result is reusable at either view.
         PauseSpeculativePrefetchForViewportInteraction();
         StopSmoothZoomTicker();
         zoomAnimating_ = false;
@@ -33704,8 +33999,8 @@ void RefreshUiFeedbackTicker() {
         const auto route = fasticc::RoutePointerDown(fasticc::PointerDownRouteInputs{
             false, false, false, true, false, false, fitMode_});
         if (route == fasticc::PointerDownRoute::Pan) {
-            CancelPendingFullUpgrade();
-            editWorkspaceRuntime_.NextRecipePreviewGeneration();
+            // Panning never invalidates decoded pixels, including RAW Full. Keep
+            // the decode/result and only restart the stable presentation window.
             PauseSpeculativePrefetchForViewportInteraction();
             StopSmoothZoomTicker();
             zoomAnimating_ = false;
@@ -35294,7 +35589,7 @@ void RefreshUiFeedbackTicker() {
         if (imageLoad_.UpgradeWorkerJoinable()) {
             CancelSynchronousIo(imageLoad_.UpgradeWorkerNativeHandle());
         }
-        deferredDetailUpgradeResult_.reset();
+        CancelPendingFullResolutionCommit();
         zoomDetailUpgradeInFlight_ = false;
         zoomDetailUpgradeGeneration_ = 0u;
         zoomDetailUpgradePath_.clear();
@@ -36917,17 +37212,21 @@ void RefreshUiFeedbackTicker() {
         const bool mayUseLosslessSource = fasticc::CanUseLosslessSourceTransform(
             currentImageMatchesSource_, autoOptimizeEnabled_, autoOptimizeStrength_);
         const std::wstring rotateSourcePath = CurrentSourcePath();
-        // Toolbar rotation is a persistent command, not an edit-preview toggle.
-        // The identity check remains the save authority; on failure we leave the
-        // document unchanged and surface that failure instead of claiming success.
-        constexpr bool kToolbarRotatePersists = true;
-        bool rotateAutoSaveSourceUnchanged = true;
+        // Toolbar rotation is an immediate-persistence command for sources that
+        // Qiewer can safely overwrite. It must never fall through to the generic
+        // "save current edits?" prompt merely because a legacy preference was
+        // disabled. Unsafe RAW/PSD/animated/transparency combinations still obey
+        // the central overwrite safety policy and are never destructively forced.
+        const std::wstring rotateOverwriteBlockReason =
+            CurrentSaveOverwriteBlockReason(rotateSourcePath);
+        const bool rotateCanOverwrite = rotateOverwriteBlockReason.empty();
+        bool rotateSourceUnchanged = true;
         FileIdentityRecord rotateExpectedSourceIdentity{};
-        if (kToolbarRotatePersists) {
+        if (rotateCanOverwrite) {
             const FileIdentityRecord rotateSourceIdentity = QueryFileIdentity(rotateSourcePath);
-            rotateAutoSaveSourceUnchanged =
+            rotateSourceUnchanged =
                 DisplayedSourceStillMatchesDisk(rotateSourcePath, rotateSourceIdentity);
-            if (rotateAutoSaveSourceUnchanged) {
+            if (rotateSourceUnchanged) {
                 // Keep the edit anchored to the identity that produced the pixels.
                 // Later backup/commit checks use this exact record rather than a
                 // fresh identity that could already belong to an external rewrite.
@@ -36949,7 +37248,7 @@ void RefreshUiFeedbackTicker() {
         // format records a normalized recipe and rotates only the bounded preview.
         if (currentImage_ && !editWorkspaceRuntime_.RecipeSourceImage()) {
             const std::wstring original = CurrentSourcePath();
-            if (kToolbarRotatePersists && rotateAutoSaveSourceUnchanged && mayUseLosslessSource &&
+            if (rotateCanOverwrite && rotateSourceUnchanged && mayUseLosslessSource &&
                 HasExtension(original, {L".jpg", L".jpeg", L".jpe", L".jfif"})) {
                 const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;
                 FileIdentityRecord commitIdentity{};
@@ -37015,8 +37314,8 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState();
             UpdateTitle();
             InvalidateImageViewport();
-            if (kToolbarRotatePersists && rotateAutoSaveSourceUnchanged &&
-                IsEditableExtension(rotateSourcePath) && rotateExpectedSourceIdentity.valid) {
+            if (rotateCanOverwrite && rotateSourceUnchanged &&
+                rotateExpectedSourceIdentity.valid) {
                 RecipeSaveSubmissionAuthority authority;
                 const bool queued = QueueRecipeSaveSnapshot(
                     rotateSourcePath, editWorkspaceRuntime_.RecipeSourceImage(), CurrentDiskBaselineImage(),
@@ -37030,6 +37329,8 @@ void RefreshUiFeedbackTicker() {
                         rotateSourcePath, rotateExpectedSourceIdentity,
                         editWorkspaceRuntime_.Recipe().revision, authority);
                 }
+            } else if (!rotateCanOverwrite) {
+                ShowToast(rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
             }
             return;
         }
@@ -37043,8 +37344,7 @@ void RefreshUiFeedbackTicker() {
 
         bool saved = false;
         const std::wstring original = CurrentSourcePath();
-        if (kToolbarRotatePersists && rotateAutoSaveSourceUnchanged &&
-            IsEditableExtension(original)) {
+        if (rotateCanOverwrite && rotateSourceUnchanged) {
             const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;
             FileIdentityRecord commitIdentity{};
             const std::wstring backup = CreateUndoBackup(
@@ -37071,6 +37371,8 @@ void RefreshUiFeedbackTicker() {
             displayedSourceIdentityPath_ = source;
             InvalidateCachedPath(source);
             StoreCachedImage(source, rotated);
+        } else if (!rotateCanOverwrite) {
+            ShowToast(rotateOverwriteBlockReason + L" 旋转已保留为未保存修改");
         }
         UpdateToolbarState();
     }
@@ -40105,28 +40407,51 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    bool CurrentSaveCanOverwrite(const std::wstring& source) const {
-        if (!currentImage_ || source.empty() || IsRawExtension(source) || IsPsdExtension(source) ||
-            currentImage_->IsAnimated() || !IsEditableExtension(source)) {
-            return false;
+    std::wstring CurrentSaveOverwriteBlockReason(const std::wstring& source) const {
+        if (!currentImage_ || source.empty()) return L"当前图片尚未准备好，不能安全覆盖原文件。";
+        if (IsRawExtension(source)) return L"RAW 源文件不会被编辑结果直接覆盖。";
+        if (IsPsdExtension(source)) return L"PSD/PSB 源文件不会被普通图片保存流程直接覆盖。";
+        if (currentImage_->IsAnimated()) return L"动态图片不会用当前单帧编辑结果覆盖原文件。";
+        if (!IsEditableExtension(source)) {
+            const std::wstring format = DisplayFormatName(source);
+            return (format.empty() ? L"当前格式" : format) +
+                L"目前没有安全的原地写回编码器。";
         }
-        return !HasMeaningfulAlpha(*currentImage_) || IsAlphaCapableEditableExtension(source);
+        if (HasMeaningfulAlpha(*currentImage_) && !IsAlphaCapableEditableExtension(source)) {
+            const std::wstring format = DisplayFormatName(source);
+            return L"当前编辑结果包含透明像素，而" +
+                (format.empty() ? std::wstring(L"源格式") : format) +
+                L"不能安全保存透明度。";
+        }
+        return {};
+    }
+
+    bool CurrentSaveCanOverwrite(const std::wstring& source) const {
+        return CurrentSaveOverwriteBlockReason(source).empty();
     }
 
     SaveWriteChoice ChooseSaveWriteMode(bool promptUser, const std::wstring& source) {
-        const bool overwriteAllowed = CurrentSaveCanOverwrite(source);
+        const std::wstring overwriteBlockReason = CurrentSaveOverwriteBlockReason(source);
+        const bool overwriteAllowed = overwriteBlockReason.empty();
         if (settings_.overwriteOriginal && overwriteAllowed) return SaveWriteChoice::Overwrite;
         if (!promptUser) return SaveWriteChoice::Copy;
 
-        const TASKDIALOG_BUTTON buttons[] = {
+        const TASKDIALOG_BUTTON overwriteButtons[] = {
             {kSavePromptCopy, L"保存为副本"},
             {kSavePromptOverwrite, L"覆盖"},
             {kSavePromptCancel, L"取消"}
         };
-        const std::wstring content = overwriteAllowed
-            ? L"保存为副本会在原文件旁边创建一个新文件。"
-            : L"保存为副本会在原文件旁边创建一个新文件。当前文件类型或透明度不能安全覆盖原文件。";
-        SavePromptCallbackContext context{overwriteAllowed};
+        const TASKDIALOG_BUTTON copyOnlyButtons[] = {
+            {kSavePromptCopy, L"保存为副本"},
+            {kSavePromptCancel, L"取消"}
+        };
+        std::wstring content = L"保存为副本会在原文件旁边创建一个新文件。";
+        if (!overwriteAllowed) {
+            content += L"\n\n" + overwriteBlockReason + L" 本次只能保存为副本。";
+            if (settings_.overwriteOriginal) {
+                content += L"\n“保存时默认覆盖”已开启，但只对可安全覆盖的图片生效。";
+            }
+        }
         TASKDIALOGCONFIG config{};
         config.cbSize = sizeof(config);
         config.hwndParent = hwnd_;
@@ -40134,13 +40459,12 @@ void RefreshUiFeedbackTicker() {
         config.pszWindowTitle = L"Qiewer";
         config.pszMainInstruction = L"保存当前修改";
         config.pszContent = content.c_str();
-        config.cButtons = static_cast<UINT>(std::size(buttons));
-        config.pButtons = buttons;
+        config.cButtons = static_cast<UINT>(overwriteAllowed
+            ? std::size(overwriteButtons) : std::size(copyOnlyButtons));
+        config.pButtons = overwriteAllowed ? overwriteButtons : copyOnlyButtons;
         config.nDefaultButton = kSavePromptCopy;
-        config.pszVerificationText = L"默认覆盖，下次不再出现提醒";
-        config.pfCallback = SavePromptCallback;
-        config.lpCallbackData = reinterpret_cast<LONG_PTR>(&context);
-
+        config.pszVerificationText = overwriteAllowed
+            ? L"默认覆盖，下次不再出现提醒" : nullptr;
         int pressed = kSavePromptCancel;
         BOOL rememberOverwrite = FALSE;
         const HRESULT hr = TaskDialogIndirect(
@@ -46674,9 +46998,7 @@ void StartCustomCompression() {
             }
             return;
         }
-        const std::wstring titlePath = currentImage_ && bitmap_ && !displayedSourceIdentityPath_.empty()
-            ? displayedSourceIdentityPath_
-            : files_[currentIndex_];
+        const std::wstring titlePath = files_[currentIndex_];
         const std::wstring filename = std::filesystem::path(titlePath).filename().wstring();
         std::wstring title = filename + (dirty_ ? L" *" : L"");
         if (recipeSave_.HasFailedSaves()) {
@@ -47230,6 +47552,17 @@ void StartCustomCompression() {
                 } else {
                     fastImage->srgbPixels = std::move(fastJpeg.bgraPixels);
                 }
+                if (usedEmbeddedRawPreview && fastJpeg.orientation == 1u) {
+                    const UINT rawContainerOrientation = ReadRawContainerOrientation(factory, path);
+                    if (rawContainerOrientation != 1u &&
+                        ApplyRawContainerOrientation(fastImage, rawContainerOrientation, shouldCancel)) {
+                        fasticc::AppendDiagnosticLog(
+                            L"RAW_ORIENTATION",
+                            L"embedded=missing fallback=container orientation=" +
+                                std::to_wstring(rawContainerOrientation) + L" path=" + path);
+                    }
+                    if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                }
                 if (maximumEdge > 0u &&
                     std::max(fastImage->width, fastImage->height) > maximumEdge) {
                     auto proxy = fasticc::BuildPreviewProxy(*fastImage, maximumEdge, shouldCancel);
@@ -47242,6 +47575,44 @@ void StartCustomCompression() {
                     proxy->usedEmbeddedIcc = fastImage->usedEmbeddedIcc;
                     proxy->ignoredBrokenIcc = fastImage->ignoredBrokenIcc;
                     fastImage = std::move(proxy);
+                }
+                const bool sonyArwMonochromeEmbedded = usedEmbeddedRawPreview && !backgroundPrefetch &&
+                    ToLower(std::filesystem::path(path).extension().wstring()) == L".arw" &&
+                    IsConservativelyMonochromeBgra(fastImage->srgbPixels);
+                if (sonyArwMonochromeEmbedded) {
+                    // The NEX3-style all-neutral embedded JPEG is not sufficient
+                    // authority for a color sensor. Ask the same isolated LibRaw
+                    // authority for its bounded half-size draft, and only replace
+                    // the embedded frame when that draft demonstrably contains color.
+                    const fasticc::RawWorkerResult colorDraft =
+                        fasticc::DecodeRawColorDraftIsolated(path, timeout, shouldCancel);
+                    std::shared_ptr<DecodedImage> developedDraft;
+                    const HRESULT draftHr = (!colorDraft.cancelled &&
+                        SUCCEEDED(colorDraft.result) && !colorDraft.encodedPreview.empty())
+                        ? DecodeWithWicMemory(factory, colorDraft.encodedPreview, monitorProfilePath,
+                            true, developedDraft, maximumEdge, sequenceProxy, shouldCancel)
+                        : colorDraft.result;
+                    if (SUCCEEDED(draftHr) && developedDraft &&
+                        HasMeaningfulBgraColor(developedDraft->srgbPixels)) {
+                        developedDraft->fromRawPreview = true;
+                        developedDraft->displayProxy = true;
+                        developedDraft->maximumDecodedEdge = std::max(
+                            developedDraft->width, developedDraft->height);
+                        fasticc::AppendDiagnosticLog(
+                            L"RAW_PREVIEW_COLOR_AUTHORITY",
+                            L"embedded=grayscale authority=libraw-bounded-color-draft path=" + path);
+                        ClearRawFailure(path);
+                        LogRawVisualDiagnostics(path, *developedDraft, L"libraw-color-draft", false);
+                        output = std::move(developedDraft);
+                        return S_OK;
+                    }
+                    if (colorDraft.cancelled || (shouldCancel && shouldCancel())) {
+                        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                    }
+                    fasticc::AppendDiagnosticLog(
+                        L"RAW_PREVIEW_COLOR_AUTHORITY",
+                        L"embedded=grayscale authority=embedded-retained reason=draft-not-color-or-unavailable path=" +
+                            path);
                 }
                 if (FAILED(ConvertSrgbPixelsForMonitor(
                         factory, fastImage->width, fastImage->height, fastImage->srgbPixels,
@@ -47305,14 +47676,20 @@ void StartCustomCompression() {
             std::lock_guard<std::mutex> lock(fastBrowseFeedbackMutex_);
             fastBrowseFeedbackStop_ = false;
             fastBrowseFeedbackPending_.reset();
+            fastBrowseFeedbackActiveGeneration_.store(0u, std::memory_order_release);
+            fastBrowseFeedbackAbortGeneration_.store(0u, std::memory_order_release);
+            fastBrowseFeedbackPhase_.store(FastBrowseFeedbackPhase::Idle, std::memory_order_release);
         }
         fastBrowseFeedbackThread_ = std::thread([this]() {
             fasticc::PrepareCurrentThreadCrashDiagnostics();
-            // Feedback is deliberately lower than the foreground image lane. Its
-            // DecodePath/BuildPreviewProxy work may use the shared task pool, so keep
-            // the propagated priority Normal as well as the Win32 thread below-normal.
-            fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Normal);
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            // During navigation this lane owns first-presentation feedback for the
+            // newest target. Give its decode kernels Interactive task priority so
+            // FastView outranks speculative/background work; keep the Win32 thread
+            // itself at NORMAL so the UI/message thread is never starved. Final/full
+            // quality still has lower display authority and cannot replace an
+            // existing target frame outside the shared stable-presentation gate.
+            fasticc::ScopedTaskPriority taskPriority(fasticc::TaskPriority::Interactive);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
             const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             IWICImagingFactory* factory = nullptr;
             CoCreateInstance(
@@ -47328,7 +47705,21 @@ void StartCustomCompression() {
                         if (fastBrowseFeedbackStop_) break;
                         request = std::move(*fastBrowseFeedbackPending_);
                         fastBrowseFeedbackPending_.reset();
+                        fastBrowseFeedbackActiveGeneration_.store(
+                            request.generation, std::memory_order_release);
+                        fastBrowseFeedbackAbortGeneration_.store(0u, std::memory_order_release);
+                        fastBrowseFeedbackPhase_.store(
+                            FastBrowseFeedbackPhase::CheapSample, std::memory_order_release);
                     }
+
+                    struct ActiveFastBrowseGenerationScope {
+                        std::atomic<std::uint64_t>& value;
+                        explicit ActiveFastBrowseGenerationScope(
+                            std::atomic<std::uint64_t>& target) noexcept : value(target) {}
+                        ~ActiveFastBrowseGenerationScope() {
+                            value.store(0u, std::memory_order_release);
+                        }
+                    } activeGeneration(fastBrowseFeedbackActiveGeneration_);
                     if (request.session == 0u || request.path.empty() ||
                         request.session != fastBrowseFeedbackSession_.load(std::memory_order_acquire)) {
                         continue;
@@ -47341,17 +47732,22 @@ void StartCustomCompression() {
                     result->fastBrowsePreview = true;
                     result->fastBrowseFeedbackOnly = true;
                     result->fastBrowseSession = request.session;
+                    result->fastBrowseDirection = request.direction;
+                    result->fastBrowseRequestedAt = request.requestedAt;
 
-                    const auto cancelled = [this, session = request.session]() {
+                    const auto cancelled = [this, session = request.session, generation = request.generation]() {
                         return shuttingDown_.load(std::memory_order_acquire) ||
-                            session != fastBrowseFeedbackSession_.load(std::memory_order_acquire);
+                            session != fastBrowseFeedbackSession_.load(std::memory_order_acquire) ||
+                            generation == fastBrowseFeedbackAbortGeneration_.load(std::memory_order_acquire);
                     };
                     const FileIdentityRecord identityBefore = QueryFileIdentity(request.path);
+                    const bool rawFastTarget = IsRawExtension(request.path);
+                    const ULONGLONG fastStartedAt = GetTickCount64();
 
                     // Prefer Qiewer's clean cached pixels. Explorer's already-rendered
                     // cache entry is the next cheap source, but remains transient fast
                     // feedback and never becomes the final-quality current image.
-                    {
+                    if (!rawFastTarget) {
                         std::lock_guard<std::mutex> cacheLock(imageCache_.CacheMutex());
                         const auto cached = thumbnailImageCache_.find(request.path);
                         if (cached != thumbnailImageCache_.end() && cached->second.image &&
@@ -47360,16 +47756,21 @@ void StartCustomCompression() {
                             result->image = cached->second.image;
                             result->result = S_OK;
                             result->decodeSource = L"qiewer-thumbnail-cache";
+                            result->pixelProvenance = cached->second.provenance;
+                            result->mayContainBakedBadge = cached->second.alreadyBadged;
                         }
                     }
 
                     try {
-                        if (!result->image && factory && !cancelled()) {
+                        if (!result->image && factory && !cancelled() && !rawFastTarget &&
+                            !ExplorerCachedThumbnailMayAlreadyContainBadge(request.path)) {
                             result->result = DecodeExplorerCachedThumbnail(
                                 factory, request.path, request.monitorProfilePath, result->image,
                                 kFastBrowsePreviewEdge, cancelled);
                             if (SUCCEEDED(result->result) && result->image) {
                                 result->decodeSource = L"explorer-cache-only";
+                                result->pixelProvenance = ThumbnailPixelProvenance::ExplorerCache;
+                                result->mayContainBakedBadge = false;
                             }
                         }
                         if (!result->image && factory && !cancelled()) {
@@ -47398,14 +47799,24 @@ void StartCustomCompression() {
                                 qiewer::integration::DecideBrowseRoute(request.path, true).route ==
                                     qiewer::integration::BrowseRoute::DeferredPreview2D;
                             if (!result->image && !transientHeavy && !cancelled()) {
+                                const bool gifFirstFrameOnly = HasExtension(request.path, {L".gif"});
+                                fastBrowseFeedbackPhase_.store(
+                                    FastBrowseFeedbackPhase::BoundedDecode, std::memory_order_release);
+                                fasticc::AppendDiagnosticLogVerbose(
+                                    L"FAST_BOUNDED_START",
+                                    L"generation=" + std::to_wstring(request.generation) +
+                                    L" path=" + request.path);
                                 result->result = DecodePath(
                                     factory, request.path, request.monitorProfilePath,
-                                    result->image, kFastBrowsePreviewEdge, false, false,
+                                    result->image, kFastBrowsePreviewEdge, false, gifFirstFrameOnly,
                                     cancelled, {}, true);
                                 if (SUCCEEDED(result->result) && result->image) {
                                     result->decodeSource = IsRawExtension(request.path)
-                                        ? L"raw-clean-preview" : L"bounded-decode";
+                                        ? L"raw-clean-preview"
+                                        : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode");
                                 }
+                                fastBrowseFeedbackPhase_.store(
+                                    FastBrowseFeedbackPhase::CheapSample, std::memory_order_release);
                             }
                         }
                     } catch (const std::bad_alloc&) {
@@ -47422,6 +47833,25 @@ void StartCustomCompression() {
                         !SameFileIdentity(identityBefore, identityAfter)) {
                         result->image.reset();
                         result->result = HRESULT_FROM_WIN32(ERROR_RETRY);
+                    }
+                    const ULONGLONG fastElapsedMs = GetTickCount64() - fastStartedAt;
+                    if (!cancelled() && rawFastTarget && result->image) {
+                        fasticc::AppendDiagnosticLog(
+                            L"RAW_FIRST_FRAME",
+                            L"source=" + (result->decodeSource.empty() ? std::wstring(L"none") : result->decodeSource) +
+                            L" size=" + std::to_wstring(result->image->width) + L"x" + std::to_wstring(result->image->height) +
+                            L" sourceSize=" + std::to_wstring(result->image->sourceWidth) + L"x" +
+                                std::to_wstring(result->image->sourceHeight) +
+                            L" elapsedMs=" + std::to_wstring(fastElapsedMs) + L" path=" + request.path);
+                    }
+                    if (!cancelled() && fastElapsedMs >= 120u) {
+                        fasticc::AppendDiagnosticLog(
+                            L"NAV_FEEDBACK_SLOW",
+                            L"elapsedMs=" + std::to_wstring(fastElapsedMs) +
+                            L" source=" + (result->decodeSource.empty() ? std::wstring(L"none") : result->decodeSource) +
+                            L" raw=" + std::to_wstring(rawFastTarget ? 1 : 0) +
+                            L" hr=" + std::to_wstring(static_cast<long long>(result->result)) +
+                            L" path=" + request.path);
                     }
                     if (cancelled()) continue;
                     if (FAILED(result->result) || !result->image) continue;
@@ -47479,6 +47909,7 @@ void StartCustomCompression() {
     void StopFastBrowseFeedbackWorker() {
         RequestFastBrowseFeedbackWorkerStop();
         if (fastBrowseFeedbackThread_.joinable()) fastBrowseFeedbackThread_.join();
+        fastBrowseFeedbackActiveGeneration_.store(0u, std::memory_order_release);
     }
 
     bool EnsureFolderScanWorkerStarted() {
@@ -47802,18 +48233,231 @@ void StartCustomCompression() {
         }
     }
 
+    struct StableFullResolutionViewSnapshot {
+        std::uint64_t generation = 0u;
+        std::uint64_t interactionRevision = 0u;
+        std::wstring path;
+        bool fitMode = true;
+        float actualZoom = 1.0f;
+        float zoomTarget = 1.0f;
+        float panX = 0.0f;
+        float panY = 0.0f;
+        D2D1_POINT_2F zoomAnchorImage{};
+        RECT viewport{};
+    };
+
+    StableFullResolutionViewSnapshot CaptureStableFullResolutionViewSnapshot() const {
+        StableFullResolutionViewSnapshot snapshot;
+        snapshot.generation = imageLoad_.CurrentGeneration();
+        snapshot.interactionRevision = fullResolutionViewInteractionRevision_;
+        snapshot.path = CurrentSourcePath();
+        snapshot.fitMode = fitMode_;
+        snapshot.actualZoom = actualZoom_;
+        snapshot.zoomTarget = zoomTarget_;
+        snapshot.panX = panX_;
+        snapshot.panY = panY_;
+        snapshot.zoomAnchorImage = zoomAnchorImage_;
+        snapshot.viewport = ImageCanvasRect();
+        return snapshot;
+    }
+
+    static bool SameStableFullResolutionView(
+        const StableFullResolutionViewSnapshot& left,
+        const StableFullResolutionViewSnapshot& right) {
+        constexpr float kViewEpsilon = 0.0001f;
+        const auto sameFloat = [kViewEpsilon](float a, float b) {
+            return std::fabs(a - b) <= kViewEpsilon;
+        };
+        return left.generation == right.generation &&
+            left.interactionRevision == right.interactionRevision &&
+            SamePath(left.path, right.path) &&
+            left.fitMode == right.fitMode &&
+            sameFloat(left.actualZoom, right.actualZoom) &&
+            sameFloat(left.zoomTarget, right.zoomTarget) &&
+            sameFloat(left.panX, right.panX) &&
+            sameFloat(left.panY, right.panY) &&
+            sameFloat(left.zoomAnchorImage.x, right.zoomAnchorImage.x) &&
+            sameFloat(left.zoomAnchorImage.y, right.zoomAnchorImage.y) &&
+            EqualRect(&left.viewport, &right.viewport) != FALSE;
+    }
+
+    bool PendingFullResolutionMatchesCurrent() const {
+        return pendingFullResolutionResult_ &&
+            pendingFullResolutionResult_->generation == imageLoad_.CurrentGeneration() &&
+            !files_.empty() && currentIndex_ < files_.size() &&
+            SamePath(pendingFullResolutionResult_->path, files_[currentIndex_]);
+    }
+
+    bool PendingFullResolutionHasNativeDetail() const noexcept {
+        return PendingFullResolutionMatchesCurrent() && pendingFullResolutionResult_->image &&
+            !pendingFullResolutionResult_->image->displayProxy &&
+            !pendingFullResolutionResult_->image->fromRawPreview;
+    }
+
+    static std::pair<int, std::uint64_t> StablePresentationQuality(
+        const AsyncLoadResult& result) noexcept {
+        if (!result.image) return {0, 0u};
+        const bool native = !result.image->displayProxy && !result.image->fromRawPreview;
+        const std::uint64_t pixels = static_cast<std::uint64_t>(result.image->width) *
+            static_cast<std::uint64_t>(result.image->height);
+        return {native ? 2 : 1, pixels};
+    }
+
+    bool PendingRecipePreviewMatchesCurrent() const {
+        return pendingRecipePreviewResult_ &&
+            pendingRecipePreviewResult_->generation == editWorkspaceRuntime_.CurrentRecipePreviewGeneration() &&
+            pendingRecipePreviewResult_->loadGeneration == imageLoad_.CurrentGeneration() &&
+            pendingRecipePreviewResult_->recipeRevision == editWorkspaceRuntime_.Recipe().revision &&
+            editWorkspaceRuntime_.RecipeSourceImage() && !editWorkspaceRuntime_.Recipe().Empty() &&
+            SamePath(pendingRecipePreviewResult_->path, CurrentSourcePath());
+    }
+
+    bool HasPendingStableFullResolutionCommit() const noexcept {
+        return pendingFullResolutionResult_ || pendingRecipePreviewResult_;
+    }
+
+    bool ShouldStableGateQualityReplacement(const AsyncLoadResult& result) const noexcept {
+        if (!result.image || result.stableCommitApproved || result.fastBrowseFeedbackOnly) return false;
+        if (workspaceMode_ != WorkspaceMode::Normal || SequenceActive()) return false;
+        if (!currentImage_ || files_.empty() || currentIndex_ >= files_.size()) return false;
+        const bool currentTargetAlreadyPresented = currentImageMatchesSource_ || currentImage_->progressiveDraft;
+        if (!currentTargetAlreadyPresented || result.generation != imageLoad_.CurrentGeneration() ||
+            !SamePath(result.path, files_[currentIndex_]) ||
+            displayedSourceIdentityPath_.empty() || !SamePath(result.path, displayedSourceIdentityPath_)) {
+            return false;
+        }
+        // Once the current target has any committed frame, every later quality
+        // replacement is presentation-only. Foreground promotion, background
+        // native detail and progressive completion all obey the same 200 ms
+        // stable-view gate; only the first frame for a new target may commit
+        // immediately.
+        if (result.backgroundUpgrade) return true;
+        return currentImage_->displayProxy || currentImage_->progressiveDraft;
+    }
+
+    bool FullResolutionCommitInteractionActive() const noexcept {
+        // Prefetch pause is only background scheduling state, not a view transform.
+        // Treating it as presentation activity can strand an already-ready native
+        // result behind the separate viewport-settle timer.
+        return windowMinimized_ || windowMoveSizeActive_ || liveWindowResizeActive_ ||
+            zoomAnimating_ || panning_;
+    }
+
+    void CancelPendingFullResolutionCommit() {
+        KillTimer(hwnd_, kFullResolutionStableCommitTimerId);
+        pendingFullResolutionResult_.reset();
+        pendingRecipePreviewResult_.reset();
+        stableFullResolutionViewSnapshot_ = {};
+        stableFullResolutionCommitDeadline_ = 0u;
+    }
+
+    void RestartPendingFullResolutionStableCommit() {
+        if (!HasPendingStableFullResolutionCommit()) return;
+        stableFullResolutionViewSnapshot_ = CaptureStableFullResolutionViewSnapshot();
+        stableFullResolutionCommitDeadline_ = GetTickCount64() + kFullResolutionStableCommitMs;
+        KillTimer(hwnd_, kFullResolutionStableCommitTimerId);
+        if (SetTimer(hwnd_, kFullResolutionStableCommitTimerId,
+                kFullResolutionStableCommitMs, nullptr) == 0u) {
+            fasticc::AppendDiagnosticLog(
+                L"UPGRADE", L"unable to arm stable full-resolution commit timer");
+        }
+    }
+
+    void MarkFullResolutionViewInteraction() {
+        ++fullResolutionViewInteractionRevision_;
+        RestartPendingFullResolutionStableCommit();
+    }
+
+    void SchedulePendingFullResolutionCommit(std::unique_ptr<AsyncLoadResult> result) {
+        if (!result) return;
+        if (pendingFullResolutionResult_ && PendingFullResolutionMatchesCurrent()) {
+            const auto pendingLane = pendingFullResolutionResult_->backgroundUpgrade
+                ? fasticc::ViewerPipelineLane::Upgrade
+                : fasticc::ViewerPipelineLane::Foreground;
+            const bool pendingAuthoritative =
+                (!pendingFullResolutionResult_->backgroundUpgrade ||
+                    pendingFullResolutionResult_->upgradeEpoch == imageLoad_.CurrentUpgradeEpoch()) &&
+                viewerPipeline_.CanCommit(pendingLane, pendingFullResolutionResult_->ticket);
+            if (pendingAuthoritative &&
+                StablePresentationQuality(*pendingFullResolutionResult_) >
+                    StablePresentationQuality(*result)) {
+                // A later bounded foreground proxy must never evict an already-ready
+                // native result from the one stable-presentation slot. Keep the
+                // sharper result and its existing stable-view deadline.
+                return;
+            }
+        }
+        pendingRecipePreviewResult_.reset();
+        pendingFullResolutionResult_ = std::move(result);
+        RestartPendingFullResolutionStableCommit();
+    }
+
+    void SchedulePendingRecipePreviewCommit(std::unique_ptr<RecipePreviewAsyncResult> result) {
+        if (!result) return;
+        pendingFullResolutionResult_.reset();
+        pendingRecipePreviewResult_ = std::move(result);
+        RestartPendingFullResolutionStableCommit();
+    }
+
+    void TryCommitPendingFullResolutionIfStable() {
+        KillTimer(hwnd_, kFullResolutionStableCommitTimerId);
+        if (!HasPendingStableFullResolutionCommit()) return;
+
+        const auto pendingLane = pendingFullResolutionResult_ && pendingFullResolutionResult_->backgroundUpgrade
+            ? fasticc::ViewerPipelineLane::Upgrade
+            : fasticc::ViewerPipelineLane::Foreground;
+        const bool ordinaryCurrent = pendingFullResolutionResult_ &&
+            PendingFullResolutionMatchesCurrent() &&
+            (!pendingFullResolutionResult_->backgroundUpgrade ||
+                pendingFullResolutionResult_->upgradeEpoch == imageLoad_.CurrentUpgradeEpoch()) &&
+            viewerPipeline_.CanCommit(pendingLane, pendingFullResolutionResult_->ticket);
+        const bool recipeCurrent = pendingRecipePreviewResult_ &&
+            PendingRecipePreviewMatchesCurrent();
+        if (!ordinaryCurrent && !recipeCurrent) {
+            CancelPendingFullResolutionCommit();
+            return;
+        }
+
+        const StableFullResolutionViewSnapshot current = CaptureStableFullResolutionViewSnapshot();
+        const ULONGLONG now = GetTickCount64();
+        if (FullResolutionCommitInteractionActive()) {
+            // Direct manipulation owns its own completion signal (pan/zoom end,
+            // resize exit, restore). Do not poll at 5 Hz while minimized or while
+            // a gesture remains active; that completion will restart the 200 ms gate.
+            stableFullResolutionViewSnapshot_ = current;
+            stableFullResolutionCommitDeadline_ = now + kFullResolutionStableCommitMs;
+            return;
+        }
+        if (now < stableFullResolutionCommitDeadline_ ||
+            !SameStableFullResolutionView(stableFullResolutionViewSnapshot_, current)) {
+            stableFullResolutionViewSnapshot_ = current;
+            stableFullResolutionCommitDeadline_ = now + kFullResolutionStableCommitMs;
+            if (SetTimer(hwnd_, kFullResolutionStableCommitTimerId,
+                    kFullResolutionStableCommitMs, nullptr) == 0u) {
+                fasticc::AppendDiagnosticLog(
+                    L"UPGRADE", L"unable to re-arm stable full-resolution commit timer");
+            }
+            return;
+        }
+
+        stableFullResolutionViewSnapshot_ = {};
+        stableFullResolutionCommitDeadline_ = 0u;
+        if (ordinaryCurrent) {
+            std::unique_ptr<AsyncLoadResult> ready = std::move(pendingFullResolutionResult_);
+            ready->stableCommitApproved = true;
+            HandleAsyncImageReady(ready.release());
+            return;
+        }
+        std::unique_ptr<RecipePreviewAsyncResult> ready = std::move(pendingRecipePreviewResult_);
+        ready->stableCommitApproved = true;
+        HandleRecipePreviewReady(ready.release());
+    }
+
     void ResetZoomDetailUpgradeState() {
         zoomDetailUpgradeInFlight_ = false;
         zoomDetailUpgradeGeneration_ = 0u;
         zoomDetailUpgradePath_.clear();
-        deferredDetailUpgradeResult_.reset();
-    }
-
-    void CommitDeferredDetailUpgradeIfIdle() {
-        if (!deferredDetailUpgradeResult_ || windowMinimized_ || zoomAnimating_ || panning_ ||
-            imageCache_.IsViewportPrefetchPaused()) return;
-        std::unique_ptr<AsyncLoadResult> deferred = std::move(deferredDetailUpgradeResult_);
-        HandleAsyncImageReady(deferred.release());
+        CancelPendingFullResolutionCommit();
     }
 
     void RequestZoomDetailForTarget(float targetZoom) {
@@ -47831,6 +48475,14 @@ void StartCustomCompression() {
         const float visibleDemand = static_cast<float>(decodedEdge) * std::max(0.01f, targetZoom);
         if (visibleDemand < static_cast<float>(decodedEdge) * 0.82f &&
             !CurrentProxyNeedsAutomaticNativeUpgrade()) return;
+        if (PendingFullResolutionHasNativeDetail()) {
+            RestartPendingFullResolutionStableCommit();
+            return;
+        }
+        if (imageLoad_.HasPendingFullUpgrade()) {
+            DispatchPendingFullUpgrade();
+            return;
+        }
         if (!EnsureUpgradeWorkerStarted()) return;
         if (zoomDetailUpgradeInFlight_ && zoomDetailUpgradeGeneration_ == imageLoad_.CurrentGeneration() &&
             SamePath(zoomDetailUpgradePath_, files_[currentIndex_])) return;
@@ -47872,6 +48524,10 @@ void StartCustomCompression() {
         const std::wstring path = files_[currentIndex_];
         const uint64_t generation = imageLoad_.CurrentGeneration();
         if (path.empty() || generation == 0u) return;
+        if (PendingFullResolutionHasNativeDetail()) {
+            RestartPendingFullResolutionStableCommit();
+            return;
+        }
         imageLoad_.SchedulePendingFullUpgrade(path, generation, maximumEdge);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         if (SetTimer(hwnd_, kIdleFullUpgradeTimerId, std::max<UINT>(250u, delayMs), nullptr) == 0u &&
@@ -48028,9 +48684,8 @@ void StartCustomCompression() {
             InvalidateImageViewport();
             return;
         }
-        if (windowMinimized_ || zoomAnimating_ || panning_ || imageCache_.IsViewportPrefetchPaused()) {
-            loadStatusOverlayText_.clear();
-            UpdateTitle();
+        if (!result->stableCommitApproved) {
+            SchedulePendingRecipePreviewCommit(std::move(result));
             return;
         }
 
@@ -48815,7 +49470,15 @@ void StartCustomCompression() {
             return nullptr;
         }
         if (identityOut) *identityOut = currentIdentity;
-        return imageCache_.LookupCpuImage(path, currentIdentity, allowSequenceProxy).image;
+        const fasticc::CpuCacheLookupResult lookup =
+            imageCache_.LookupCpuImage(path, currentIdentity, allowSequenceProxy);
+        if (IsPsdExtension(path)) {
+            fasticc::AppendDiagnosticLogVerbose(
+                lookup.image ? L"PSD_CACHE_HIT" : (lookup.staleIdentity ? L"PSD_CACHE_EVICT" : L"PSD_CACHE_MISS"),
+                L"reason=" + std::wstring(lookup.staleIdentity ? L"identity" :
+                    (lookup.image ? L"reusable" : L"absent")) + L" path=" + path);
+        }
+        return lookup.image;
     }
 
     FileIdentityRecord StoreCachedImage(
@@ -48965,7 +49628,7 @@ void StartCustomCompression() {
         }
         std::vector<std::wstring> protectedPaths = candidates;
         protectedPaths.push_back(files_[currentIndex_]);
-        for (int offset = -3; offset <= 3; ++offset) {
+        for (int offset = -1; offset <= 1; ++offset) {
             const long long index = static_cast<long long>(currentIndex_) + offset;
             if (index >= 0 && index < static_cast<long long>(files_.size())) {
                 const std::wstring& candidate = files_[static_cast<size_t>(index)];
@@ -49148,7 +49811,11 @@ private:
     bool zoomDetailUpgradeInFlight_ = false;
     uint64_t zoomDetailUpgradeGeneration_ = 0u;
     std::wstring zoomDetailUpgradePath_;
-    std::unique_ptr<AsyncLoadResult> deferredDetailUpgradeResult_;
+    std::unique_ptr<AsyncLoadResult> pendingFullResolutionResult_;
+    std::unique_ptr<RecipePreviewAsyncResult> pendingRecipePreviewResult_;
+    StableFullResolutionViewSnapshot stableFullResolutionViewSnapshot_{};
+    ULONGLONG stableFullResolutionCommitDeadline_ = 0u;
+    std::uint64_t fullResolutionViewInteractionRevision_ = 0u;
     enum class HighDetailButtonState {
         Hidden,
         Visible,
@@ -49591,6 +50258,8 @@ private:
     UINT settledProxyPromotionRequestedEdge_ = 0u;
     bool navigationProcessFeedbackActive_ = false;
     bool navigationAwaitingNewFrame_ = false;
+    std::uint64_t navigationFeedbackMissSerial_ = 0u;
+    ULONGLONG navigationFeedbackMissStartedAt_ = 0u;
     ULONGLONG navigationProcessFeedbackStartedAt_ = 0u;
     ULONGLONG navigationProcessFeedbackLastAt_ = 0u;
     int navigationProcessDirection_ = 1;
@@ -49898,7 +50567,12 @@ private:
     bool fastBrowseFeedbackStop_ = false;
     bool fastBrowseFeedbackSessionActive_ = false;
     std::atomic<std::uint64_t> fastBrowseFeedbackSession_{1u};
+    std::atomic<std::uint64_t> fastBrowseFeedbackActiveGeneration_{0u};
+    std::atomic<std::uint64_t> fastBrowseFeedbackAbortGeneration_{0u};
+    std::atomic<FastBrowseFeedbackPhase> fastBrowseFeedbackPhase_{FastBrowseFeedbackPhase::Idle};
     std::uint64_t fastBrowseFeedbackPresentedGeneration_ = 0u;
+    int fastBrowseFeedbackDirection_ = 0;
+    std::unique_ptr<AsyncLoadResult> fastBrowseCachedQualityResult_;
     std::atomic<bool> detailUpgradeBlocksPrefetch_{false};
     std::atomic<std::uint64_t> monitorColorRefreshGeneration_{0u};
     fasticc::UiAsyncGate monitorColorAsyncGate_;

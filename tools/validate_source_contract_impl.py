@@ -640,7 +640,6 @@ def main() -> int:
         "shuttingDown_.load()",
         # 4.4: latest-only RAW navigation, stable sequence-buffer UI, AutoFit,
         # automatic save/format conversion, last-session restore and chroma key.
-        "kRawNavigationDebounceTimerId", "DispatchPendingRawNavigation",
         "sequenceSession_.UpdateBufferUi(", "ApplyConfiguredInitialView",
         "settings_.autoSaveEdits", "MovePathToRecycleBin", "VerifySavedImageFile",
         "OpenLastSessionImage", "EnterChromaMode", "StartChromaPreview",
@@ -776,10 +775,9 @@ def main() -> int:
         if forbidden in main_cpp:
             failures.append(f"removed Open-With context entry returned: {forbidden}")
 
-    raw_dispatch = extract_function(main_cpp, "void DispatchPendingRawNavigation()")
-    for token in ("imageLoad_.TakePendingRawNavigation()", "imageLoad_.CurrentGeneration()", "QueueCurrentDecode"):
-        if token not in raw_dispatch:
-            failures.append(f"RAW latest-only debounce regression: missing {token}")
+    for retired in ("kRawNavigationDebounceTimerId", "DispatchPendingRawNavigation", "PendingRawNavigation"):
+        if retired in main_cpp or retired in (SRC / "image_load_runtime.h").read_text(encoding="utf-8"):
+            failures.append(f"obsolete RAW-only navigation authority remains: {retired}")
 
     buffer_ui = extract_function(main_cpp, "void UpdateSequenceBufferUiState()")
     for token in ("IsSequenceFrameGpuReady(sequenceSession_.Cursor())", "BufferedSequenceFramesAhead", "sequenceSession_.UpdateBufferUi("):
@@ -1683,11 +1681,19 @@ def main() -> int:
         failures.append("4.5.21 immediate cache-clear settings action missing")
     for token in ('L"JPEG 保存质量"', 'L"保存时默认覆盖，不再询问"', 'L"切换图片时自动保存未保存编辑"',
                   'L"RAW 有同名成片时优先显示成片"', 'L"注册到“打开方式”"', 'L"移除打开方式"',
-                  'L"设置默认应用…"', 'L"清空浏览缓存"', 'L"旋转后立即保存"'):
+                  'L"设置默认应用…"', 'L"清空浏览缓存"'):
         if token not in settings_4521:
             failures.append(f"4.5.21 settings wording/action missing: {token}")
+    # Toolbar rotation is now an immediate-persistence command whenever the
+    # central overwrite-safety policy permits it. Keep the legacy setting field
+    # only for config compatibility; it must not remain a user-facing switch or
+    # gate RotateCurrent behavior.
+    if 'L"旋转后立即保存"' in settings_4521:
+        failures.append("toolbar rotation still exposes obsolete opt-in auto-save UI")
     if "bool rotateAutoSave = false" not in settings_h:
-        failures.append("4.5.21 rotate auto-save is not opt-in by default")
+        failures.append("legacy RotateAutoSave config compatibility field was removed")
+    if "settings_.rotateAutoSave" in rotate_body or "CurrentSaveOverwriteBlockReason(rotateSourcePath)" not in rotate_body:
+        failures.append("toolbar rotation is not immediate-persistence under central overwrite safety")
     for token in ('imageInfoTextFormat_', 'DrawNavigationMetadataBand(backgroundRect)',
                   'compactText =', 'FormatModifiedTimeWithUnknown(', 'currentSourceFileSize_',
                   'FormatFileSizeWithUnknown'):

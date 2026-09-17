@@ -79,7 +79,6 @@ constexpr UINT kIdStartMaximized = 2081;
 constexpr UINT kIdOpenLastSessionOnStartup = 2082;
 constexpr UINT kIdAutoSaveEdits = 2032;
 constexpr UINT kIdReplaceSourceAfterFormatChange = 2033;
-constexpr UINT kIdRotateAutoSave = 2034;
 constexpr UINT kIdSettingsTabGeneral = 2036;
 constexpr UINT kIdSettingsTabEditing = 2037;
 constexpr UINT kIdSettingsTabFiles = 2038;
@@ -383,7 +382,6 @@ struct SettingsWindowState {
     HWND clearTemporaryGroup = nullptr;
     HWND autoSaveEdits = nullptr;
     HWND replaceSourceAfterFormatChange = nullptr;
-    HWND rotateAutoSave = nullptr;
     HWND thumbnailStatus = nullptr;
     HWND thumbnailDetail = nullptr;
     std::array<HWND, static_cast<std::size_t>(AssociationGroup::Count)> associationGroupChecks{};
@@ -1421,7 +1419,6 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     if (state.showGestureResultHint) InvalidateRect(state.showGestureResultHint, nullptr, TRUE);
     setCheck(state.autoSaveEdits, state.edited.autoSaveEdits);
     setCheck(state.replaceSourceAfterFormatChange, state.edited.replaceSourceAfterFormatChange);
-    setCheck(state.rotateAutoSave, state.edited.rotateAutoSave);
     for (std::size_t index = 0; index < state.associationGroupChecks.size(); ++index) {
         // 4.5.5 exposed every extension separately. When migrating an old
         // partially-selected group, keep the group enabled if any of its formats
@@ -1473,13 +1470,12 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.autoSaveEdits = isChecked(state.autoSaveEdits, false);
     state.edited.replaceSourceAfterFormatChange = isChecked(
         state.replaceSourceAfterFormatChange, false);
-    state.edited.rotateAutoSave = isChecked(state.rotateAutoSave, false);
     state.edited.associationExtensionMask = AssociationMaskFromGroupChecks(
         state.associationGroupChecks, state.edited.associationExtensionMask);
 
     // Stable advanced defaults. These are deliberately not exposed in the UI.
-    // Rotation is an edit by default. Immediate disk writes must be an explicit choice.
-    // The value is read from the visible checkbox above; do not override it here.
+    // Toolbar rotation has its own immediate-persistence policy in ViewerApp;
+    // the legacy RotateAutoSave setting remains load/save compatible only.
 }
 
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1570,8 +1566,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"切换图片时自动保存未保存编辑", 386, 40, 300, kIdAutoSaveEdits);
             state->confirmDelete = AddSwitchControl(
                 *state, L"删除前确认", 32, 74, 300, kIdConfirmDelete);
-            state->rotateAutoSave = AddSwitchControl(
-                *state, L"旋转后立即保存", 386, 74, 300, kIdRotateAutoSave);
             state->replaceSourceAfterFormatChange = AddSwitchControl(
                 *state, L"格式转换后回收原文件", 32, 108, 300, kIdReplaceSourceAfterFormatChange);
 
@@ -1754,8 +1748,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 TooltipText(TooltipId::SettingsJpegQuality));
             SetSettingsTooltip(*state, state->replaceSourceAfterFormatChange,
                 TooltipText(TooltipId::SettingsRecycleAfterConvert));
-            SetSettingsTooltip(*state, state->rotateAutoSave,
-                TooltipText(TooltipId::SettingsRotateAutoSave));
             SetSettingsTooltip(*state, detectEditors,
                 TooltipText(TooltipId::SettingsDetectEditors));
             SetSettingsTooltip(*state, registerButton,

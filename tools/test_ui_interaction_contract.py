@@ -384,7 +384,7 @@ require('FileIdentityRecord displayedSourceIdentity_' in main and
 save_current = block(main, 'bool SaveCurrentEdits(bool notifyUser = true)', 'void InitializeCropRect()')
 require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
         'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
-load_current = block(main, 'void LoadCurrent(', 'void DispatchPendingRawNavigation')
+load_current = block(main, 'void LoadCurrent(bool finalTargetFastFallback = false)', 'void Navigate(int direction)')
 display_loaded = block(main, 'void DisplayLoadedImage(', 'void QueueCurrentDecode(')
 edit_ready = block(main, 'bool IsCurrentImageReadyForEditing()', 'bool SequenceBufferingInteractionLocked()')
 require('currentImageMatchesSource_ = false;' in load_current and
@@ -407,6 +407,15 @@ rotate = block(main, 'void RotateCurrent(bool clockwise)', 'void FlipCurrent(boo
 require('rotateExpectedSourceIdentity = displayedSourceIdentity_;' in rotate and
         rotate.count('const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;') == 2,
         'rotate auto-save can reacquire a newer external file identity after the edit starts')
+require('settings_.rotateAutoSave' not in rotate and
+        'CurrentSaveOverwriteBlockReason(rotateSourcePath)' in rotate,
+        'toolbar rotation is still gated by the legacy opt-in setting instead of its immediate-persistence rule')
+require('L"旋转后立即保存"' not in settings,
+        'settings still exposes a rotate-auto-save switch even though toolbar rotation is always persistent when safe')
+require('CurrentSaveOverwriteBlockReason(rotateSourcePath)' in rotate and
+        'rotateCanOverwrite' in rotate and
+        '旋转已保留为未保存修改' in rotate,
+        'rotate auto-save does not share the central safe-overwrite policy')
 require('image->width > std::numeric_limits<UINT>::max() / 4u' in
         block(main, 'HRESULT CreateBitmapForImage', 'void ResetCompareTransforms') and
         'currentImage_->width > std::numeric_limits<UINT>::max() / 4u' in
@@ -493,6 +502,20 @@ require('fitMode_ ? ImageFitViewportRect() : ImageCanvasRect()' in zoom_start,
 context_menu = block(main, '    void ShowImageContextMenu(', '    void ToggleFullscreen()')
 require('fitMode_ ? ImageFitViewportRect() : ImageCanvasRect()' in context_menu,
         'zoomed image context-menu hit test still rejects visible pixels below the Fit-safe boundary')
+
+# Save prompt: an unsafe overwrite is not a preference choice. Do not show a
+# dead Overwrite button plus a misleading "remember overwrite" checkbox.
+save_prompt = block(main, '    SaveWriteChoice ChooseSaveWriteMode(', '    bool DisplayedSourceStillMatchesDisk(')
+require('CurrentSaveOverwriteBlockReason(source)' in save_prompt,
+        'save prompt does not explain the concrete overwrite-safety reason')
+require('copyOnlyButtons' in save_prompt and
+        'config.pButtons = overwriteAllowed ? overwriteButtons : copyOnlyButtons;' in save_prompt,
+        'unsafe save prompt still exposes the unusable Overwrite action')
+require('config.pszVerificationText = overwriteAllowed' in save_prompt and
+        '? L"默认覆盖，下次不再出现提醒" : nullptr;' in save_prompt,
+        'unsafe save prompt still exposes the misleading default-overwrite checkbox')
+require('settings_.overwriteOriginal && CurrentSaveCanOverwrite(source)' in main,
+        'save tooltip does not share the same overwrite-safety authority')
 
 # File info must stay below the toolbar panel in the D2D paint order.
 # Toolbar buttons are native child HWNDs, so painting file info after the panel makes

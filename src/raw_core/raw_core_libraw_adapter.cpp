@@ -395,6 +395,33 @@ bool IsRawCoreFaultInjectionEnabled() noexcept {
     return EnvironmentEnabled(L"QIEWER_RAW_CORE_FAULT");
 }
 
+std::uint32_t LibRawSourceOrientation(const void* libRawData) noexcept {
+    if (!libRawData) return 1u;
+    int flip = static_cast<const libraw_data_t*>(libRawData)->rawdata.sizes.flip;
+    // LibRaw accepts both the dcraw bit-field values and explicit degrees.
+    if (flip > 89 || flip < -89) {
+        flip = (flip + 720) % 360;
+        switch (flip) {
+            case 90: return 6u;
+            case 180: return 3u;
+            case 270: return 8u;
+            default: return 1u;
+        }
+    }
+    // Convert LibRaw/dcraw flip semantics to EXIF orientation semantics used by
+    // WriteRawCoreLegacyBitmap. 5 is 90 CCW (EXIF 8), 6 is 90 CW (EXIF 6).
+    switch (flip) {
+        case 1: return 2u;
+        case 2: return 4u;
+        case 3: return 3u;
+        case 4: return 5u;
+        case 5: return 8u;
+        case 6: return 6u;
+        case 7: return 7u;
+        default: return 1u;
+    }
+}
+
 void RunRawCoreShadow(const void* libRawData, RawCoreShadowSnapshot& snapshot) noexcept {
     snapshot = {};
     RunCore(libRawData, false, false, snapshot.attempted, snapshot.status, snapshot.result,
