@@ -1,9 +1,16 @@
-#include "raw_worker.h"
+﻿#include "raw_worker.h"
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
 #include "raw_core/raw_core_libraw_adapter.h"
 #include "raw_orientation.h"
 #include "raw_white_balance.h"
+#pragma warning(push)
+// The shipped LibRaw SDK exposes C++ stream helper classes marked dllexport.
+// Qiewer dynamically loads its C ABI and only needs libraw_data_t here for
+// the version-guarded documented half_size parameter.
+#pragma warning(disable : 4251)
+#include <libraw/libraw.h>
+#pragma warning(pop)
 #include <wincodec.h>
 #include <shobjidl_core.h>
 #include <shlwapi.h>
@@ -870,27 +877,21 @@ UINT ReadRawExifOrientation(IWICBitmapFrameDecode* frame) {
     return orientation;
 }
 
-UINT ReadRawSourceOrientation(const std::wstring& source) {
-    IWICImagingFactory* factory = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    UINT orientation = 1u;
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr)) {
-        hr = factory->CreateDecoderFromFilename(
-            source.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder);
+bool PreferLegacyLibRawProductionForSource(const std::wstring& source) noexcept {
+    try {
+        const std::wstring extension = std::filesystem::path(source).extension().wstring();
+        // Sony ARW is kept on LibRaw's mature production colour pipeline until
+        // the custom RawCore path has an ARW-specific visual/reference corpus.
+        // Real-machine acceptance found model-dependent magenta corruption in
+        // ARW full renders while the embedded JPEG remained visually correct.
+        return _wcsicmp(extension.c_str(), L".arw") == 0;
+    } catch (...) {
+        return false;
     }
-    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0u, &frame);
-    if (SUCCEEDED(hr) && frame) orientation = ReadRawExifOrientation(frame);
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (factory) factory->Release();
-    return qiewer::raw::NormalizeRawOrientation(orientation);
 }
 
 
-struct LibRawDataOpaque;
+using LibRawDataOpaque = libraw_data_t;
 // ABI mirror for LibRaw 0.22.2 libraw_processed_image_t. Keep this in
 // lock-step with the pinned runtime in CMakeLists.txt; using the wrong offsets
 // corrupts data_size/pixel access even though the code still compiles.
@@ -914,6 +915,7 @@ struct LibRawApi {
     using SetIntFn = void (__cdecl*)(LibRawDataOpaque*, int);
     using GetCamMulFn = float (__cdecl*)(LibRawDataOpaque*, int);
     using SetUserMulFn = void (__cdecl*)(LibRawDataOpaque*, int, float);
+    using VersionNumberFn = int (__cdecl*)();
     using ProcessFn = int (__cdecl*)(LibRawDataOpaque*);
     using MakeMemFn = LibRawProcessedImage* (__cdecl*)(LibRawDataOpaque*, int*);
     using ClearMemFn = void (__cdecl*)(LibRawProcessedImage*);
@@ -928,6 +930,7 @@ struct LibRawApi {
     SetIntFn setNoAutoBright = nullptr;
     GetCamMulFn getCamMul = nullptr;
     SetUserMulFn setUserMul = nullptr;
+    VersionNumberFn versionNumber = nullptr;
     ProcessFn process = nullptr;
     MakeMemFn makeMemImage = nullptr;
     ClearMemFn clearMem = nullptr;
@@ -959,6 +962,7 @@ struct LibRawApi {
             LoadProc(setNoAutoBright, "libraw_set_no_auto_bright") &&
             LoadProc(getCamMul, "libraw_get_cam_mul") &&
             LoadProc(setUserMul, "libraw_set_user_mul") &&
+            LoadProc(versionNumber, "libraw_versionNumber") &&
             LoadProc(process, "libraw_dcraw_process") &&
             LoadProc(makeMemImage, "libraw_dcraw_make_mem_image") &&
             LoadProc(clearMem, "libraw_dcraw_clear_mem") &&
@@ -1028,27 +1032,68 @@ bool WriteLibRawBitmap(
     return ok;
 }
 
-HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+enum class LibRawRenderProfile : std::uint8_t {
+    Full,
+    BoundedColorDraft,
+};
+
+HRESULT DecodeLibRawToFile(
+    const std::wstring& source,
+    const std::wstring& outputPath,
+    LibRawRenderProfile profile) {
+    auto logRawMetadata = [&](const rawcore::RawCoreInputDiagnostics& input, const char* detail) {
+        if (!fasticc::VerboseDiagnosticsEnabled()) return;
+        const wchar_t* wbSource = input.cameraWhiteBalanceValid ? L"camera" :
+            (input.fallbackWhiteBalanceValid ? L"pre_mul" : L"neutral");
+        const wchar_t* rawType = input.classicBayer ? L"bayer" :
+            (input.cfaFilters == 0u ? L"linear_or_non_bayer" : L"unsupported_cfa");
+        std::wstring detailWide;
+        if (detail) {
+            while (*detail) detailWide.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*detail++)));
+        }
+        fasticc::AppendDiagnosticLogVerbose(
+            L"RAW_METADATA",
+            L"type=" + std::wstring(rawType) +
+            L" cfaFilters=" + std::to_wstring(input.cfaFilters) +
+            L" colors=" + std::to_wstring(input.colors) +
+            L" wbSource=" + std::wstring(wbSource) +
+            L" matrixSource=" + std::wstring(input.cameraMatrixUsable ? L"libraw-rgb_cam" : L"unavailable") +
+            L" detail=" + detailWide + L" path=" + source);
+    };
     LibRawApi api;
     if (!api.Load()) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    // Accessing params.half_size is ABI-sensitive. The project pins the header
+    // and deployed DLL to 0.22.2; refuse the bounded profile if the deployed
+    // runtime differs instead of writing through an unverified structure.
+    if (profile == LibRawRenderProfile::BoundedColorDraft &&
+        api.versionNumber() != LIBRAW_VERSION) {
+        return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    }
     LibRawDataOpaque* raw = api.init(0u);
     if (!raw) return E_OUTOFMEMORY;
     int error = api.openWFile(raw, source.c_str());
     if (error == 0) error = api.unpack(raw);
-    const UINT sourceOrientation = ReadRawSourceOrientation(source);
+    // RawCore operates on the unrotated sensor raster, so its bitmap adapter
+    // needs LibRaw's own RAW orientation. WIC container metadata can disagree
+    // with the RAW decode authority for some camera files.
+    const UINT sourceOrientation = rawcore::LibRawSourceOrientation(raw);
     const bool rawCoreShadowEnabled = rawcore::IsRawCoreShadowEnabled();
+    const bool preferLegacyProduction = PreferLegacyLibRawProductionForSource(source);
     rawcore::RawCoreShadowSnapshot rawCoreShadow;
     if (error == 0 && rawCoreShadowEnabled) {
         rawcore::RunRawCoreShadow(raw, rawCoreShadow);
+        logRawMetadata(rawCoreShadow.input, rawCoreShadow.detail.c_str());
     }
 
     // PR06: New RawCore owns Full RAW production for supported Bayer inputs.
     // Explicit Shadow keeps the PR05 comparison contract on the old production
     // path; forced legacy, unsupported input, injected failure, or adapter write
     // failure all fall through to the unchanged LibRaw production path below.
-    if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced()) {
+    if (error == 0 && !rawCoreShadowEnabled && !rawcore::IsRawCoreLegacyForced() &&
+        !preferLegacyProduction) {
         rawcore::RawCoreProductionSnapshot rawCoreProduction;
         rawcore::RunRawCoreProduction(raw, rawCoreProduction);
+        logRawMetadata(rawCoreProduction.input, rawCoreProduction.detail.c_str());
         if (rawCoreProduction.status == qiewer::raw::RawCoreStatus::Ok &&
             rawcore::WriteRawCoreLegacyBitmap(
                 outputPath, rawCoreProduction.result, sourceOrientation)) {
@@ -1058,9 +1103,19 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
     }
 
     if (error == 0) {
-        // Viewer-oriented rendering: full raster, sRGB 8-bit output and a quality
-        // demosaic. Camera WB is used when the RAW exposes a valid multiplier.
-        api.setDemosaic(raw, 3);
+        if (preferLegacyProduction && fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"RAW_METADATA", L"route=libraw-legacy-arw reason=arw-visual-safety path=" + source);
+        }
+        // Both profiles retain the production sRGB / camera-WB path. The draft
+        // differs only in LibRaw's documented half-size sensor development; it
+        // is not a full render followed by a Qiewer resize.
+        if (profile == LibRawRenderProfile::BoundedColorDraft) {
+            raw->params.half_size = 1;
+            api.setDemosaic(raw, 0);
+        } else {
+            api.setDemosaic(raw, 3);
+        }
         api.setOutputColor(raw, 1);
         api.setOutputBps(raw, 8);
         api.setNoAutoBright(raw, 0);
@@ -1093,8 +1148,11 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
             image->data,
             image->dataSize);
     }
+    // dcraw_make_mem_image is an output-stage API: LibRaw has already applied
+    // imgdata.sizes.flip/user_flip to this raster. Applying sourceOrientation a
+    // second time here double-rotates portrait RAWs on legacy/fallback routes.
     const bool written = error == 0 && image &&
-        WriteLibRawBitmap(outputPath, *image, sourceOrientation);
+        WriteLibRawBitmap(outputPath, *image, 1u);
     if (image) api.clearMem(image);
     api.close(raw);
     if (!written) {
@@ -1102,6 +1160,14 @@ HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& o
         return error == 0 ? E_FAIL : HRESULT_FROM_WIN32(ERROR_BAD_FORMAT);
     }
     return S_OK;
+}
+
+HRESULT DecodeLibRawFullToFile(const std::wstring& source, const std::wstring& outputPath) {
+    return DecodeLibRawToFile(source, outputPath, LibRawRenderProfile::Full);
+}
+
+HRESULT DecodeLibRawColorDraftToFile(const std::wstring& source, const std::wstring& outputPath) {
+    return DecodeLibRawToFile(source, outputPath, LibRawRenderProfile::BoundedColorDraft);
 }
 
 WICBitmapTransformOptions RawOrientationToTransform(UINT orientation) noexcept {
@@ -1275,19 +1341,21 @@ bool ExtractEmbeddedRawPreview(
 bool IsRawWorkerInvocation(int argc, wchar_t** argv) {
     if (!argv || argc < 4) return false;
     return wcscmp(argv[1], L"--raw-worker") == 0 ||
+        wcscmp(argv[1], L"--raw-worker-draft") == 0 ||
         wcscmp(argv[1], L"--raw-worker-full") == 0;
 }
 
 int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     if (!IsRawWorkerInvocation(argc, argv)) return 2;
     const bool fullResolution = wcscmp(argv[1], L"--raw-worker-full") == 0;
+    const bool colorDraft = wcscmp(argv[1], L"--raw-worker-draft") == 0;
     const std::wstring source = argv[2];
     const std::wstring output = argv[3];
     const bool allowShell = !fullResolution && argc >= 5 && wcstol(argv[4], nullptr, 10) != 0;
     const UINT edge = !fullResolution && argc >= 6
         ? static_cast<UINT>(std::max<long>(512, wcstol(argv[5], nullptr, 10)))
         : 2048u;
-    const DWORD parentPid = fullResolution
+    const DWORD parentPid = (fullResolution || colorDraft)
         ? (argc >= 5 ? static_cast<DWORD>(wcstoul(argv[4], nullptr, 10)) : 0u)
         : (argc >= 7 ? static_cast<DWORD>(wcstoul(argv[6], nullptr, 10)) : 0u);
 
@@ -1317,15 +1385,55 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     }
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const auto decodeFullRaster = [&]() -> HRESULT {
+        const ULONGLONG libRawStarted = GetTickCount64();
+        HRESULT hr = DecodeLibRawFullToFile(source, output);
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"RAW_FULL",
+                L"route=libraw elapsedMs=" +
+                    std::to_wstring(GetTickCount64() - libRawStarted) +
+                    L" hr=" + std::to_wstring(static_cast<unsigned long>(hr)) +
+                    L" path=" + source);
+        }
+        if (FAILED(hr)) {
+            const ULONGLONG wicStarted = GetTickCount64();
+            hr = DecodeWicRawFullToFile(source, output);
+            if (fasticc::VerboseDiagnosticsEnabled()) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"RAW_FULL",
+                    L"route=wic-fallback elapsedMs=" +
+                        std::to_wstring(GetTickCount64() - wicStarted) +
+                        L" hr=" + std::to_wstring(static_cast<unsigned long>(hr)) +
+                        L" path=" + source);
+            }
+        }
+        return hr;
+    };
+    const auto decodeColorDraft = [&]() -> HRESULT {
+        const ULONGLONG started = GetTickCount64();
+        const HRESULT hr = DecodeLibRawColorDraftToFile(source, output);
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"RAW_DRAFT",
+                L"route=libraw-half-size elapsedMs=" +
+                    std::to_wstring(GetTickCount64() - started) +
+                L" hr=" + std::to_wstring(static_cast<unsigned long>(hr)) +
+                L" path=" + source);
+        }
+        return hr;
+    };
     bool ok = false;
     HRESULT fullResolutionHr = E_FAIL;
     if (fullResolution) {
         // LibRaw ships with Qiewer and is the primary full-resolution RAW path.
         // WIC remains only a secondary fallback for unusual vendor codecs.
-        fullResolutionHr = DecodeLibRawFullToFile(source, output);
-        if (FAILED(fullResolutionHr)) {
-            fullResolutionHr = DecodeWicRawFullToFile(source, output);
-        }
+        fullResolutionHr = decodeFullRaster();
+        ok = SUCCEEDED(fullResolutionHr);
+    } else if (colorDraft) {
+        // A color draft must be genuine bounded LibRaw processing. Do not use
+        // WIC/Shell fallback here because neither is sensor-developed color.
+        fullResolutionHr = decodeColorDraft();
         ok = SUCCEEDED(fullResolutionHr);
     } else {
         std::vector<BYTE> embeddedPreview;
@@ -1337,10 +1445,7 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
             // thumbnail provider here because Qiewer's shell provider can bake a
             // RAF/CR2/... badge into the HBITMAP. If no usable embedded JPEG exists,
             // develop a clean raster through LibRaw/WIC inside this killable worker.
-            fullResolutionHr = DecodeLibRawFullToFile(source, output);
-            if (FAILED(fullResolutionHr)) {
-                fullResolutionHr = DecodeWicRawFullToFile(source, output);
-            }
+            fullResolutionHr = decodeFullRaster();
             ok = SUCCEEDED(fullResolutionHr);
         }
         (void)allowShell;
@@ -1358,7 +1463,7 @@ int RunRawWorkerInvocation(int argc, wchar_t** argv) {
     }
     if (parentWatchStop) CloseHandle(parentWatchStop);
     if (ok) return 0;
-    if (fullResolution && fullResolutionHr == WINCODEC_ERR_COMPONENTNOTFOUND) return 10;
+    if ((fullResolution || colorDraft) && fullResolutionHr == WINCODEC_ERR_COMPONENTNOTFOUND) return 10;
     return 3;
 }
 
@@ -1531,9 +1636,10 @@ RawWorkerResult DecodeRawPreviewIsolated(
     return result;
 }
 
-RawWorkerResult DecodeRawFullIsolated(
+RawWorkerResult DecodeRawLibRawIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,
+    bool boundedColorDraft,
     const std::function<bool()>& shouldCancel) {
     RawWorkerResult result;
     if (shouldCancel && shouldCancel()) {
@@ -1545,7 +1651,8 @@ RawWorkerResult DecodeRawFullIsolated(
     const std::wstring output = TemporaryPreviewPath();
     if (executable.empty() || output.empty()) return result;
 
-    std::wstring command = QuoteArgument(executable) + L" --raw-worker-full " +
+    std::wstring command = QuoteArgument(executable) +
+        (boundedColorDraft ? L" --raw-worker-draft " : L" --raw-worker-full ") +
         QuoteArgument(sourcePath) + L" " + QuoteArgument(output) + L" " +
         std::to_wstring(GetCurrentProcessId());
     std::vector<wchar_t> mutableCommand(command.begin(), command.end());
@@ -1570,9 +1677,11 @@ RawWorkerResult DecodeRawFullIsolated(
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS |
             JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         limits.BasicLimitInformation.ActiveProcessLimit = 1u;
-        // Full RAW development is intentionally isolated and may need several
-        // hundred MiB for demosaic + a full rendered raster.
-        limits.ProcessMemoryLimit = static_cast<SIZE_T>(2048ull * 1024ull * 1024ull);
+        // The draft remains a separate bounded child but has a smaller ceiling
+        // because LibRaw produces a half-size sensor development. Full RAW
+        // retains its existing ceiling and quality path.
+        limits.ProcessMemoryLimit = static_cast<SIZE_T>(
+            (boundedColorDraft ? 1024ull : 2048ull) * 1024ull * 1024ull);
         if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
                 &limits, sizeof(limits)) ||
             !AssignProcessToJobObject(job, process.hProcess)) {
@@ -1609,7 +1718,10 @@ RawWorkerResult DecodeRawFullIsolated(
     if (!result.cancelled && !result.timedOut && wait == WAIT_OBJECT_0) {
         DWORD exitCode = 3u;
         GetExitCodeProcess(process.hProcess, &exitCode);
-        if (exitCode == 0u && ReadFileLimited(output, result.encodedPreview, kMaximumFullRawBytes)) {
+        const std::uintmax_t maximumOutputBytes = boundedColorDraft
+            ? kMaximumPreviewBytes
+            : kMaximumFullRawBytes;
+        if (exitCode == 0u && ReadFileLimited(output, result.encodedPreview, maximumOutputBytes)) {
             result.result = S_OK;
         } else if (exitCode == 10u) {
             result.result = WINCODEC_ERR_COMPONENTNOTFOUND;
@@ -1628,6 +1740,20 @@ RawWorkerResult DecodeRawFullIsolated(
     CloseHandle(process.hProcess);
     DeleteFileW(output.c_str());
     return result;
+}
+
+RawWorkerResult DecodeRawColorDraftIsolated(
+    const std::wstring& sourcePath,
+    int timeoutMs,
+    const std::function<bool()>& shouldCancel) {
+    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, true, shouldCancel);
+}
+
+RawWorkerResult DecodeRawFullIsolated(
+    const std::wstring& sourcePath,
+    int timeoutMs,
+    const std::function<bool()>& shouldCancel) {
+    return DecodeRawLibRawIsolated(sourcePath, timeoutMs, false, shouldCancel);
 }
 
 bool ClearRawPreviewCache() {

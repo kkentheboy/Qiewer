@@ -39,6 +39,13 @@ RawWorkerResult DecodeRawPreviewIsolated(
     std::uintmax_t maximumCacheBytes,
     bool backgroundLane,
     const std::function<bool()>& shouldCancel = {});
+// A bounded production LibRaw development. This remains in the existing
+// isolated RAW worker and deliberately uses LibRaw half-size processing rather
+// than performing another full-resolution development then downscaling it.
+RawWorkerResult DecodeRawColorDraftIsolated(
+    const std::wstring& sourcePath,
+    int timeoutMs,
+    const std::function<bool()>& shouldCancel = {});
 RawWorkerResult DecodeRawFullIsolated(
     const std::wstring& sourcePath,
     int timeoutMs,

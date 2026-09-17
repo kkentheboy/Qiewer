@@ -102,7 +102,7 @@ checks['capture loss clears active temp/split drag state'] = all(token in captur
 enter_edit = block(MAIN, 'bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepared')
 handle_edit = block(MAIN, 'void HandleEditWorkspacePrepared', 'void LeaveEditWorkspaceNow')
 open_path = block(MAIN, 'void OpenPath(const std::wstring& requestedPath)', 'void QueueFolderScan')
-load_current = block(MAIN, 'void LoadCurrent(bool deferRawNavigation = false)', 'void DispatchPendingRawNavigation')
+load_current = block(MAIN, 'void LoadCurrent(bool finalTargetFastFallback = false)', 'void Navigate(int direction)')
 checks['edit prep assigns async ticket'] = 'result->ticket = ticket;' in enter_edit
 checks['edit prep latest-wins commit'] = (
     'editWorkspaceRuntime_.CanCommitPrepare(result->ticket)' in handle_edit and
