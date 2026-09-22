@@ -506,6 +506,7 @@ def main() -> int:
         ("diagnostics.cpp", (SRC / "diagnostics.cpp").read_text(encoding="utf-8"), "QIEWER_VERSION_WIDE"),
         ("tencent_ocr_client.cpp", (SRC / "ocr" / "tencent_ocr_client.cpp").read_text(encoding="utf-8"), "QIEWER_VERSION_WIDE"),
         ("app.manifest", read_text_if_present(ROOT / "resources" / "app.manifest"), expected_win_version),
+        ("app.rc", read_text_if_present(ROOT / "resources" / "app.rc"), expected_rc_version),
     ):
         if token not in text:
             failures.append(f"{label} version is not synchronized to version.iss ({expected_version})")
