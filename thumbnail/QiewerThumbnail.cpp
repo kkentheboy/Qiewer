@@ -2675,20 +2675,22 @@ private:
     std::wstring filePath_;
 };
 
-bool IsCompareShellPathSupported(const std::wstring& path) noexcept {
+bool IsUnifiedOpenShellPathSupported(const std::wstring& path) noexcept {
     try {
         std::wstring extension = std::filesystem::path(path).extension().wstring();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t value) {
             return static_cast<wchar_t>(towlower(value));
         });
-        static constexpr std::array<std::wstring_view, 50> kExtensions = {
+        static constexpr std::array<std::wstring_view, 64> kExtensions = {
             L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".rle",
             L".tif", L".tiff", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".hdp", L".ico",
             L".psd", L".psb",
             L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw", L".dcr",
             L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25", L".kdc", L".mef",
             L".mos", L".mrw", L".nef", L".nrw", L".orf", L".pef", L".raf", L".raw",
-            L".rw2", L".rwl", L".sr2", L".srf", L".srw", L".x3f"};
+            L".rw2", L".rwl", L".sr2", L".srf", L".srw", L".x3f",
+            L".ai", L".dds", L".exr", L".fbx", L".gif", L".glb", L".gltf",
+            L".hdr", L".obj", L".pdf", L".pic", L".stl", L".svg", L".tga"};
         return std::find(kExtensions.begin(), kExtensions.end(), std::wstring_view(extension)) != kExtensions.end();
     } catch (...) {
         return false;
@@ -2711,16 +2713,24 @@ std::wstring QuoteShellArgument(const std::wstring& value) {
     return L"\"" + value + L"\"";
 }
 
-bool LaunchQiewerCompare(const std::vector<std::wstring>& paths) noexcept {
+// The static "Open with Qiewer" verb sends its whole Explorer selection here.
+// A single selected path retains ordinary browsing semantics; only an actual
+// multi-selection opts into the existing Compare startup contract.
+bool LaunchQiewerForShellSelection(const std::vector<std::wstring>& paths) noexcept {
     if (paths.empty()) return false;
     try {
         const std::wstring executable = SiblingQiewerExecutable();
         if (executable.empty() || GetFileAttributesW(executable.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
         std::wstring command = QuoteShellArgument(executable);
-        command += L" --compare-files";
-        for (const std::wstring& path : paths) {
+        if (paths.size() == 1u) {
             command += L" ";
-            command += QuoteShellArgument(path);
+            command += QuoteShellArgument(paths.front());
+        } else {
+            command += L" --compare-files";
+            for (const std::wstring& path : paths) {
+                command += L" ";
+                command += QuoteShellArgument(path);
+            }
         }
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
@@ -2736,9 +2746,9 @@ bool LaunchQiewerCompare(const std::vector<std::wstring>& paths) noexcept {
     }
 }
 
-class QiewerCompareDropTarget final : public IDropTarget {
+class QiewerOpenDropTarget final : public IDropTarget {
 public:
-    QiewerCompareDropTarget() noexcept { ++gObjectCount; }
+    QiewerOpenDropTarget() noexcept { ++gObjectCount; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) noexcept override {
         if (!object) return E_POINTER;
         *object = nullptr;
@@ -2783,7 +2793,7 @@ public:
                 std::wstring path(static_cast<std::size_t>(length) + 1u, L'\0');
                 if (DragQueryFileW(drop, index, path.data(), length + 1u) == 0u) continue;
                 path.resize(length);
-                if (!IsCompareShellPathSupported(path)) continue;
+                if (!IsUnifiedOpenShellPathSupported(path)) continue;
                 const bool duplicate = std::any_of(paths.begin(), paths.end(), [&](const std::wstring& existing) {
                     return _wcsicmp(existing.c_str(), path.c_str()) == 0;
                 });
@@ -2795,12 +2805,12 @@ public:
         }
         ReleaseStgMedium(&medium);
         if (paths.empty()) return S_FALSE;
-        if (!LaunchQiewerCompare(paths)) return E_FAIL;
+        if (!LaunchQiewerForShellSelection(paths)) return E_FAIL;
         if (effect) *effect = DROPEFFECT_COPY;
         return S_OK;
     }
 private:
-    ~QiewerCompareDropTarget() { --gObjectCount; }
+    ~QiewerOpenDropTarget() { --gObjectCount; }
     std::atomic<ULONG> references_{1u};
 };
 
@@ -2853,7 +2863,7 @@ public:
                 return result;
             }
             if (comClass_ == QiewerComClass::CompareDropTarget) {
-                auto* target = new QiewerCompareDropTarget();
+                auto* target = new QiewerOpenDropTarget();
                 const HRESULT result = target->QueryInterface(iid, object);
                 target->Release();
                 return result;

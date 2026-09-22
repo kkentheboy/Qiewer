@@ -232,209 +232,136 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQu
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerQuickCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-compress ""%1"""
 
-; Multi-select Compare verb. Explorer passes the selected files to the COM DropTarget,
-; which keeps up to twelve supported static/PSD/RAW paths and launches or extends the unified Compare session; the first four occupy visible panes.
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerCompare"; ValueType: string; ValueName: ""; ValueData: "使用 Qiewer 对比"; Flags: uninsdeletekey
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerCompare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerCompare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
-Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerCompare\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
-
+; Unified Open verb: a single selection browses normally; a multi-selection uses the existing Compare session.
+; Keep the selection transport on the same static QiewerOpen verb so Explorer presents only one Qiewer action.
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpg\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpeg\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jpe\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jfif\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.png\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webp\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bmp\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dib\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rle\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tif\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tiff\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.jxr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wdp\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdp\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ico\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psb\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3fr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ari\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.arw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.bay\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr2\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.cr3\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.crw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dcr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dng\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.erf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fff\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gpr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.iiq\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.k25\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.kdc\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mef\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mos\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mrw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nef\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.nrw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.orf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pef\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.raw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rw2\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.rwl\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.sr2\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.srw\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.x3f\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ai\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.dds\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.exr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.fbx\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gif\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.glb\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.gltf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.hdr\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.pic\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.tga\shell\QiewerOpen\DropTarget"; ValueType: string; ValueName: "Clsid"; ValueData: "{#CompareDropClsidInno}"
 ; These entries make Qiewer available in Open with without changing defaults.
 Root: HKLM; Subkey: "Software\Classes\.bmp\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKLM; Subkey: "Software\Classes\.dib\OpenWithProgids"; ValueType: string; ValueName: "{#ImageProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
@@ -1347,7 +1274,7 @@ begin
   end;
 end;
 
-function VerifyCompareDropTargetClass: Boolean;
+function VerifyShellOpenDropTargetClass: Boolean;
 var
   Actual: String;
   Expected: String;
@@ -1357,39 +1284,63 @@ begin
     'Software\Classes\CLSID\{#CompareDropClsid}\InprocServer32', '', Actual) and
     (CompareText(Actual, Expected) = 0);
   if not Result then begin
-    Log('[ERROR] Qiewer Compare DropTarget class mismatch; expected=' +
+    Log('[ERROR] Qiewer Shell Open DropTarget class mismatch; expected=' +
       Expected + '; actual=' + Actual);
   end;
 end;
 
-function VerifyCompareVerbBinding(const Ext: String): Boolean;
+function VerifyOpenVerbBinding(const Ext: String): Boolean;
 var
   Actual: String;
 begin
   Actual := '';
   Result := RegQueryStringValue(HKLM,
     'Software\Classes\SystemFileAssociations\' + Ext +
-    '\shell\QiewerCompare\DropTarget', 'Clsid', Actual) and
+    '\shell\QiewerOpen\DropTarget', 'Clsid', Actual) and
     (CompareText(Actual, '{#CompareDropClsid}') = 0);
   if not Result then begin
-    Log('[ERROR] Qiewer Compare verb binding mismatch for ' + Ext +
+    Log('[ERROR] Qiewer Open verb binding mismatch for ' + Ext +
       '; expected Clsid={#CompareDropClsid}; actual=' + Actual);
   end;
 end;
 
-function VerifyCompareVerbBindings: Boolean;
+function VerifyOpenVerbBindings: Boolean;
 begin
   Result :=
-    VerifyCompareVerbBinding('.jpg') and
-    VerifyCompareVerbBinding('.jpeg') and
-    VerifyCompareVerbBinding('.png') and
-    VerifyCompareVerbBinding('.webp') and
-    VerifyCompareVerbBinding('.psd') and
-    VerifyCompareVerbBinding('.psb') and
-    VerifyCompareVerbBinding('.dng') and
-    VerifyCompareVerbBinding('.raw');
+    VerifyOpenVerbBinding('.jpg') and
+    VerifyOpenVerbBinding('.jpeg') and
+    VerifyOpenVerbBinding('.png') and
+    VerifyOpenVerbBinding('.webp') and
+    VerifyOpenVerbBinding('.psd') and
+    VerifyOpenVerbBinding('.psb') and
+    VerifyOpenVerbBinding('.dng') and
+    VerifyOpenVerbBinding('.raw');
   if not Result then
-    Log('[ERROR] Qiewer Compare static verb DropTarget/Clsid verification failed');
+    Log('[ERROR] Qiewer unified Open verb DropTarget/Clsid verification failed');
+end;
+
+function RemoveLegacyCompareVerbs: Boolean;
+var
+  Associations: TArrayOfString;
+  Index: Integer;
+  LegacyVerbKey: String;
+begin
+  Result := True;
+  if not RegGetSubkeyNames(HKLM, 'Software\Classes\SystemFileAssociations', Associations) then begin
+    Log('[ERROR] Cannot enumerate static associations to remove the legacy QiewerCompare verb.');
+    Result := False;
+    exit;
+  end;
+  for Index := 0 to GetArrayLength(Associations) - 1 do begin
+    LegacyVerbKey := 'Software\Classes\SystemFileAssociations\' + Associations[Index] +
+      '\shell\QiewerCompare';
+    if RegKeyExists(HKLM, LegacyVerbKey) and
+        not RegDeleteKeyIncludingSubkeys(HKLM, LegacyVerbKey) then begin
+      Log('[ERROR] Failed to remove legacy QiewerCompare verb: ' + LegacyVerbKey);
+      Result := False;
+      exit;
+    end;
+  end;
 end;
 
 function VerifyIconHandlerBinding(const ProgId: String): Boolean;
@@ -1712,14 +1663,20 @@ begin
     Result := False;
     exit;
   end;
-  if not VerifyCompareDropTargetClass then begin
-    MsgBox('“使用 Qiewer 对比”右键组件注册失败。' + #13#10 +
+  if not VerifyShellOpenDropTargetClass then begin
+    MsgBox('“用 Qiewer 打开”右键组件注册失败。' + #13#10 +
       '安装已停止。', mbError, MB_OK);
     Result := False;
     exit;
   end;
-  if not VerifyCompareVerbBindings then begin
-    MsgBox('“使用 Qiewer 对比”右键关联写入失败。' + #13#10 +
+  if not RemoveLegacyCompareVerbs then begin
+    MsgBox('旧版 Qiewer 对比右键项清理失败。' + #13#10 +
+      '安装已停止，避免同时保留两个 Qiewer 菜单项。', mbError, MB_OK);
+    Result := False;
+    exit;
+  end;
+  if not VerifyOpenVerbBindings then begin
+    MsgBox('“用 Qiewer 打开”右键关联写入失败。' + #13#10 +
       'DropTarget/Clsid 验证未通过，安装已停止。', mbError, MB_OK);
     Result := False;
   end;
