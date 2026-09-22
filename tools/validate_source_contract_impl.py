@@ -440,10 +440,11 @@ def main() -> int:
     ), failures)
     if re.search(r"file\s*\(\s*GLOB_RECURSE\s+QIEWER_LIBRAW_DLL_CANDIDATES\s+CONFIGURE_DEPENDS", cmake):
         failures.append("CMake LibRaw scan must not use CONFIGURE_DEPENDS because the dependency directory is populated during configure")
-    require_tokens("Explorer multi-select unified Compare verb",
+    require_tokens("Explorer multi-select unified Open verb",
                    thumbnail_provider + installer + read_text_if_present(SRC / "main.cpp"), (
-        "QiewerCompareDropTarget",
-        "使用 Qiewer 对比",
+        "QiewerOpenDropTarget",
+        "LaunchQiewerForShellSelection",
+        "QiewerOpen\\DropTarget",
         "--compare-files",
         "ApplyAutoCompareIpcResult",
         "CreateCompareIpcWorkerWindow",
