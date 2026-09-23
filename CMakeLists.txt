@@ -707,6 +707,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_split_mode_contract.py")
     add_test(NAME QiewerAsyncNavigationContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_navigation_contract.py")
+    add_test(NAME QiewerDirectNativeBenchmarkContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_direct_native_benchmark_contract.py")
     add_test(NAME QiewerR10rProductFixContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r10r_product_fix_contract.py")
     add_test(NAME QiewerR11NavChromeFeedbackContract
