@@ -78,6 +78,25 @@ jobs:
           cmd /c "cl 2>&1" | Select-Object -First 3
           python --version
 
+      - name: Prepare persistent dependency cache environment
+        shell: powershell
+        run: |
+          $runnerRoot = Split-Path -Parent (Split-Path -Parent $env:RUNNER_WORKSPACE)
+          $persistentRoot = Join-Path $runnerRoot '_deps\qiewer'
+          New-Item -ItemType Directory -Force -Path $persistentRoot | Out-Null
+          "QIEWER_DEP_CACHE_ROOT=$persistentRoot" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $gitExe = (Get-Command git.exe -ErrorAction Stop).Source
+          $gitRoot = Split-Path -Parent (Split-Path -Parent $gitExe)
+          $gitUsrBin = Join-Path $gitRoot 'usr\bin'
+          $gzip = Join-Path $gitUsrBin 'gzip.exe'
+          if (-not (Test-Path -LiteralPath $gzip)) {
+            throw "Git gzip.exe is required by actions/cache but was not found: $gzip"
+          }
+          $gitUsrBin | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "QIEWER_DEP_CACHE_ROOT=$persistentRoot"
+          Write-Host "QIEWER_CACHE_GZIP=$gzip"
+
       - name: Cache pinned dependencies
         uses: actions/cache@v4
         with:
@@ -86,7 +105,23 @@ jobs:
             external/QiewerAdvancedPreview/_deps
             external/QiewerAdvancedPreview/third_party/ufbx
             external/QiewerAdvancedPreview/third_party/cgltf
-          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+          key: qiewer-win-deps-v2-${{ hashFiles('tools/bootstrap_core_archives.ps1', 'tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
+
+      - name: Seed from verified persistent runner cache
+        shell: powershell
+        run: |
+          function Merge-Tree([string]$Source, [string]$Destination) {
+            if (-not (Test-Path -LiteralPath $Source)) { return }
+            New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+            robocopy $Source $Destination /E /NFL /NDL /NJH /NJS /NP
+            $copyExit = $LASTEXITCODE
+            if ($copyExit -gt 7) { throw "Persistent dependency copy failed with robocopy exit code $copyExit: $Source" }
+          }
+
+          Merge-Tree (Join-Path $env:QIEWER_DEP_CACHE_ROOT '_deps') (Join-Path $PWD '_deps')
+          Merge-Tree (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\_deps') (Join-Path $PWD 'external\QiewerAdvancedPreview\_deps')
+          Merge-Tree (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\third_party\ufbx') (Join-Path $PWD 'external\QiewerAdvancedPreview\third_party\ufbx')
+          Merge-Tree (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\third_party\cgltf') (Join-Path $PWD 'external\QiewerAdvancedPreview\third_party\cgltf')
 
       - name: Seed OpenCV 4.13.0 from verified persistent cache
         shell: powershell
@@ -123,12 +158,40 @@ jobs:
           exit 0
 
       - name: Bootstrap core pinned dependencies
-        timeout-minutes: 20
+        timeout-minutes: 35
         shell: powershell
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+          $offlineProbeExit = $LASTEXITCODE
+          if ($offlineProbeExit -ne 0) {
+            Write-Host '[INFO] Exact offline dependency seed is incomplete; priming pinned dependencies before formal validation.'
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_core_archives.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # From this point forward the dependency gate is offline-only.
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -Offline
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          powershell -NoProfile -ExecutionPolicy Bypass -File tools/bootstrap_deps.ps1 -SkipPdfium -SkipAdvancedPreview
+
+      - name: Persist verified dependency seed
+        shell: powershell
+        run: |
+          function Mirror-Tree([string]$Source, [string]$Destination) {
+            if (-not (Test-Path -LiteralPath $Source)) { throw "Verified dependency source is missing: $Source" }
+            New-Item -ItemType Directory -Force -Path $Destination | Out-Null
+            robocopy $Source $Destination /MIR /NFL /NDL /NJH /NJS /NP
+            $copyExit = $LASTEXITCODE
+            if ($copyExit -gt 7) { throw "Persistent dependency mirror failed with robocopy exit code $copyExit: $Source" }
+          }
+
+          Mirror-Tree (Join-Path $PWD '_deps') (Join-Path $env:QIEWER_DEP_CACHE_ROOT '_deps')
+          Mirror-Tree (Join-Path $PWD 'external\QiewerAdvancedPreview\_deps') (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\_deps')
+          Mirror-Tree (Join-Path $PWD 'external\QiewerAdvancedPreview\third_party\ufbx') (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\third_party\ufbx')
+          Mirror-Tree (Join-Path $PWD 'external\QiewerAdvancedPreview\third_party\cgltf') (Join-Path $env:QIEWER_DEP_CACHE_ROOT 'external\QiewerAdvancedPreview\third_party\cgltf')
+          Write-Host '[OK] Verified pinned dependency seed persisted for future clean checkouts.'
 
       - name: Bootstrap PDFium runtime
         shell: powershell
