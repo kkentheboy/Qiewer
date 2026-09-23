@@ -93,7 +93,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $gzip)) {
             throw "Git gzip.exe is required by actions/cache but was not found: $gzip"
           }
-          $gitUsrBin | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          "QIEWER_CACHE_GZIP_DIR=$gitUsrBin" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "QIEWER_DEP_CACHE_ROOT=$persistentRoot"
           Write-Host "QIEWER_CACHE_GZIP=$gzip"
 
@@ -342,3 +342,13 @@ jobs:
             build/Testing/**
             build/**/*.log
           if-no-files-found: ignore
+
+      - name: Enable gzip for dependency cache post-save
+        if: always()
+        shell: powershell
+        run: |
+          if (-not $env:QIEWER_CACHE_GZIP_DIR) { throw 'QIEWER_CACHE_GZIP_DIR is missing' }
+          $gzip = Join-Path $env:QIEWER_CACHE_GZIP_DIR 'gzip.exe'
+          if (-not (Test-Path -LiteralPath $gzip)) { throw "Cache gzip.exe disappeared: $gzip" }
+          $env:QIEWER_CACHE_GZIP_DIR | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host '[OK] Git gzip enabled for actions/cache post-job save.'
