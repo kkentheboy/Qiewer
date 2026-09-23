@@ -92,6 +92,8 @@ This is the no-double-transform rule.
 
 Ordinary JPEG/PNG and established WIC/libjpeg/TinyEXR paths may continue to use `DecodedImage` where production code already does. `DecodedImage -> ImageSurface/ImageRendition` adapters provide the shared contract without forcing every fast path through Document, IPC or a new decoder.
 
+`DecodedImage::sourceCmyk` is source-provenance metadata for decode-peak admission only. It may make memory admission more conservative for CMYK/YCCK sources; it does not relabel stored pixels, replace the existing ICC/color contract, or grant routing authority by itself.
+
 Delete/migrate a legacy raster path only for measured capability/performance benefit with its own Gate.
 
 ## 8. RAW

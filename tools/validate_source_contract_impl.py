@@ -1176,7 +1176,13 @@ def main() -> int:
     # early return, and the genuinely empty-source branch must release stale pixels.
     detach = load_body.find("currentImageMatchesSource_ = false")
     empty_guard = load_body.find("if (files_.empty() || currentIndex_ >= files_.size())")
-    empty_release = load_body.find("SafeRelease(bitmap_)", empty_guard)
+    # A tiled presentation has both the legacy marker bitmap and its active tile
+    # resources.  The shared release helper is the equivalent (and stronger)
+    # empty-source cleanup path.
+    empty_release = max(
+        load_body.find("SafeRelease(bitmap_)", empty_guard),
+        load_body.find("ReleaseCurrentImagePresentation()", empty_guard),
+    )
     decode_queue = load_body.find("QueueCurrentDecode(")
     if detach < 0 or empty_guard < 0 or detach > empty_guard or empty_release < 0 or decode_queue < 0:
         failures.append("LoadCurrent source-detach/empty-source safety regression")

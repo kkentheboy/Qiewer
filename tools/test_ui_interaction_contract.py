@@ -31,6 +31,10 @@ require('bool BlockGlobalShortcutInNestedMode' in main,
         'nested-mode global shortcut guard is missing')
 require('case WM_KEYUP:' in main and 'HandleKeyUp(wParam);' in main,
         'WM_KEYUP routing is missing')
+require('(std::uintptr_t{1} << 30u)' in main and 'navigationKeyAutoRepeat_' in main,
+        'navigation ribbon does not distinguish real WM_KEYDOWN auto-repeat from manual taps')
+require('navigationProcessPersistentRibbon_' in main and 'NavigationMetadataBandTravelMs' in main,
+        'navigation ribbon persistent/cadence visual state is missing')
 require('BeginHoldOriginalPreview()' in main and 'holdOriginalView_' in main,
         'press-hold original preview is missing')
 require('autoOptimizeBitmap_ && !holdOriginalView_' in main,

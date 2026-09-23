@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 struct ID2D1Bitmap;
@@ -26,6 +27,8 @@ namespace fasticc {
 enum class CompareRole : std::uint8_t { Compare1=0, Compare2=1, Compare3=2, Original=3 };
 enum class CompareLayout { TwoVertical, TwoHorizontal, ThreeColumns, FourGrid };
 enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation };
+enum class CompareQualityIntent : std::uint8_t { ProxyAcceptable, NativePreferred, NativeRequired };
+enum class CompareUpgradeState : std::uint8_t { Idle, Queued, Decoding, Ready, Failed };
 struct CompareLoadRequest {
     std::uint64_t generation = 0u;
     std::size_t roleIndex = 0u;
@@ -72,6 +75,17 @@ struct CompareDirectRecallSnapshot {
     CompareLayout layout=CompareLayout::TwoVertical;
     std::array<CompareRole,3> roleMru{CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
 };
+struct CompareSessionCacheLookup {
+    std::shared_ptr<DecodedImage> image;
+    FileIdentityRecord identity{};
+    bool native = false;
+};
+struct CompareSessionCacheEntry {
+    std::shared_ptr<DecodedImage> proxy;
+    std::shared_ptr<DecodedImage> native;
+    FileIdentityRecord identity{};
+    std::uint64_t lastUse = 0u;
+};
 class CompareSessionRuntime {
 public:
     static constexpr std::size_t kPaneCount=4u;
@@ -114,6 +128,19 @@ public:
     const std::array<float,4>& CenterU() const noexcept { return centerU_; }
     const std::array<float,4>& CenterV() const noexcept { return centerV_; }
     const std::array<bool,4>& ActualSizePending() const noexcept { return actualSizePending_; }
+    const std::array<CompareQualityIntent,4>& QualityIntent() const noexcept { return qualityIntent_; }
+    const std::array<CompareUpgradeState,4>& UpgradeState() const noexcept { return upgradeState_; }
+    void SetQualityIntent(std::size_t index,CompareQualityIntent intent) noexcept {
+        if(index<kPaneCount) qualityIntent_[index]=intent;
+    }
+    void SetUpgradeState(std::size_t index,CompareUpgradeState state) noexcept {
+        if(index<kPaneCount) upgradeState_[index]=state;
+    }
+    bool AnyUpgradeInFlight() const noexcept {
+        return std::any_of(upgradeState_.begin(),upgradeState_.end(),[](CompareUpgradeState state){
+            return state==CompareUpgradeState::Queued || state==CompareUpgradeState::Decoding;
+        });
+    }
     void SetPaneView(std::size_t index,float zoom,float u,float v) noexcept {
         if(index>=kPaneCount) return;
         zoomFactor_[index]=zoom;
@@ -146,20 +173,21 @@ public:
         if(sourceIndex>=kPaneCount) return;
         zoomFactor_[sourceIndex]=std::clamp(zoom,0.05f,64.0f);
         centerU_[sourceIndex]=std::clamp(u,0.0f,1.0f); centerV_[sourceIndex]=std::clamp(v,0.0f,1.0f);
-        actualSizePending_[sourceIndex]=false;
         if(!syncOperations_) return;
         visibleCount=std::min(visibleCount,visibleIndices.size());
         for(std::size_t i=0;i<visibleCount;++i){
             const std::size_t index=visibleIndices[i];
             if(index>=kPaneCount || index==sourceIndex || !paneImage_[index]) continue;
             zoomFactor_[index]=std::clamp(zoomFactor_[index]*multiplicativeFactor,0.05f,64.0f);
-            centerU_[index]=centerU_[sourceIndex]; centerV_[index]=centerV_[sourceIndex]; actualSizePending_[index]=false;
+            centerU_[index]=centerU_[sourceIndex]; centerV_[index]=centerV_[sourceIndex];
         }
     }
     void ApplyFitActualView(std::size_t index,float zoom,bool requestActual) noexcept {
         if(index>=kPaneCount) return;
         zoomFactor_[index]=std::clamp(zoom,0.05f,64.0f); centerU_[index]=0.5f; centerV_[index]=0.5f;
         actualSizePending_[index]=requestActual;
+        if(requestActual) qualityIntent_[index]=CompareQualityIntent::NativeRequired;
+        else if(qualityIntent_[index]==CompareQualityIntent::NativeRequired) qualityIntent_[index]=CompareQualityIntent::NativePreferred;
     }
 
     // Load/upgrade generations are readable, but only behavior methods may mutate them.
@@ -207,6 +235,8 @@ public:
         async_.Cancel(index,CompareAsyncLane::Load); async_.Cancel(index,CompareAsyncLane::Upgrade);
         ClearPendingLoad(index);
         actualSizePending_[index]=false;
+        qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable;
+        upgradeState_[index]=CompareUpgradeState::Idle;
     }
     std::uint64_t BeginUpgrade(std::size_t index) {
         if(index>=kPaneCount) return 0u;
@@ -214,14 +244,16 @@ public:
     }
     CompareUpgradeStart BeginUpgradeRequest(std::size_t index,std::wstring sourceIdentity) {
         if(index>=kPaneCount) return {};
-        actualSizePending_[index]=false;
         const std::uint64_t generation=++upgradeGeneration_[index];
         UiAsyncTicket ticket=async_.Begin(index,CompareAsyncLane::Upgrade,std::move(sourceIdentity));
+        upgradeState_[index]=CompareUpgradeState::Queued;
         return CompareUpgradeStart{generation,std::move(ticket)};
     }
-    void InvalidateUpgrade(std::size_t index) {
+    void InvalidateUpgrade(std::size_t index,bool clearIntent=false) {
         if(index>=kPaneCount) return;
-        ++upgradeGeneration_[index]; async_.Cancel(index,CompareAsyncLane::Upgrade); actualSizePending_[index]=false;
+        ++upgradeGeneration_[index]; async_.Cancel(index,CompareAsyncLane::Upgrade);
+        upgradeState_[index]=CompareUpgradeState::Idle;
+        if(clearIntent){ actualSizePending_[index]=false; qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable; }
     }
 
     CompareLoadStart BeginLoadRequest(std::size_t roleIndex,const ImageLoadSource& source,
@@ -235,6 +267,8 @@ public:
         UiAsyncTicket ticket=async_.Begin(roleIndex,CompareAsyncLane::Load,std::move(sourceIdentity));
         ++upgradeGeneration_[roleIndex];
         async_.Cancel(roleIndex,CompareAsyncLane::Upgrade);
+        qualityIntent_[roleIndex]=CompareQualityIntent::ProxyAcceptable;
+        upgradeState_[roleIndex]=CompareUpgradeState::Idle;
         pendingPathByPane_[roleIndex]=source.kind==ImageLoadSourceKind::File?source.path:std::wstring{};
         pendingDisplayNameByPane_[roleIndex]=source.displayName.empty()
             ? (source.kind==ImageLoadSourceKind::File?std::filesystem::path(source.path).filename().wstring():L"剪贴板图片")
@@ -257,6 +291,7 @@ public:
     void ClearAllPendingLoadsAndInvalidate() {
         for(std::size_t index=0;index<kPaneCount;++index){
             ++loadGeneration_[index]; ++upgradeGeneration_[index]; ClearPendingLoad(index); actualSizePending_[index]=false;
+            qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable; upgradeState_[index]=CompareUpgradeState::Idle;
         }
         async_.CancelAll(CompareAsyncLane::Load);
         async_.CancelAll(CompareAsyncLane::Upgrade);
@@ -310,7 +345,18 @@ public:
     void CommitPaneSource(std::size_t index,std::shared_ptr<DecodedImage> image,const ImageLoadSource& source,
                           FileIdentityRecord identity={}) {
         if(index>=kPaneCount) return;
+        ClearReadyNativeImage(index);
         paneImage_[index]=std::move(image);
+        if(paneImage_[index] && !paneImage_[index]->displayProxy && !paneImage_[index]->fromRawPreview) {
+            qualityIntent_[index]=CompareQualityIntent::NativePreferred;
+            upgradeState_[index]=CompareUpgradeState::Ready;
+        } else if(paneImage_[index]) {
+            qualityIntent_[index]=CompareQualityIntent::NativePreferred;
+            upgradeState_[index]=CompareUpgradeState::Idle;
+        } else {
+            qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable;
+            upgradeState_[index]=CompareUpgradeState::Idle;
+        }
         panePath_[index]=source.kind==ImageLoadSourceKind::File?source.path:std::wstring{};
         paneDisplayName_[index]=source.displayName.empty()
             ? (source.kind==ImageLoadSourceKind::File?std::filesystem::path(source.path).filename().wstring():L"剪贴板图片")
@@ -327,6 +373,16 @@ public:
     }
     void CommitPaneImage(std::size_t index,std::shared_ptr<DecodedImage> image) {
         if(index<kPaneCount) paneImage_[index]=std::move(image);
+    }
+    void SetReadyNativeImage(std::size_t index,std::shared_ptr<DecodedImage> image,FileIdentityRecord identity={}) {
+        if(index>=kPaneCount) return;
+        readyNativeImage_[index]=std::move(image);
+        readyNativeIdentity_[index]=identity;
+    }
+    const std::array<std::shared_ptr<DecodedImage>,4>& ReadyNativeImage() const noexcept { return readyNativeImage_; }
+    const std::array<FileIdentityRecord,4>& ReadyNativeIdentity() const noexcept { return readyNativeIdentity_; }
+    void ClearReadyNativeImage(std::size_t index) noexcept {
+        if(index<kPaneCount){ readyNativeImage_[index].reset(); readyNativeIdentity_[index]={}; }
     }
     void CommitLoadedPane(std::size_t index,std::shared_ptr<DecodedImage> image,const ImageLoadSource& source,
                           FileIdentityRecord identity={}) {
@@ -357,7 +413,8 @@ public:
         if(index>=kPaneCount) return;
         ClearPendingLoad(index); paneImage_[index].reset(); panePath_[index].clear(); paneDisplayName_[index].clear();
         paneSourceKind_[index]=ImageLoadSourceKind::File; paneClipboardBytes_[index].reset(); paneFileBytes_[index]=0u;
-        paneFileBytesKnown_[index]=false; paneIdentity_[index]={}; actualSizePending_[index]=false;
+        paneFileBytesKnown_[index]=false; paneIdentity_[index]={}; actualSizePending_[index]=false; ClearReadyNativeImage(index);
+        qualityIntent_[index]=CompareQualityIntent::ProxyAcceptable; upgradeState_[index]=CompareUpgradeState::Idle;
     }
     void SwapPaneBusinessState(std::size_t first,std::size_t second) {
         if(first>=kPaneCount || second>=kPaneCount || first==second) return;
@@ -369,8 +426,12 @@ public:
         std::swap(paneFileBytesKnown_[first],paneFileBytesKnown_[second]);
         std::swap(paneIdentity_[first],paneIdentity_[second]);
         std::swap(paneImage_[first],paneImage_[second]);
+        std::swap(readyNativeImage_[first],readyNativeImage_[second]);
+        std::swap(readyNativeIdentity_[first],readyNativeIdentity_[second]);
         ClearPendingLoad(first); ClearPendingLoad(second);
         actualSizePending_[first]=false; actualSizePending_[second]=false;
+        std::swap(qualityIntent_[first],qualityIntent_[second]);
+        std::swap(upgradeState_[first],upgradeState_[second]);
     }
 
     std::array<ID2D1Bitmap*,4>& PaneBitmap() noexcept { return paneBitmap_; }
@@ -445,6 +506,104 @@ public:
         snapshot.layout=recallLayout_; snapshot.roleMru=recallRoleMru_; return snapshot;
     }
 
+    static std::size_t SessionImageByteSize(const std::shared_ptr<DecodedImage>& image) noexcept {
+        if(!image) return 0u;
+        std::size_t total=image->srgbPixels.size()+image->displayPixels.size();
+        for(const auto& frame:image->animationSrgbFrames) total+=frame.size();
+        for(const auto& frame:image->animationDisplayFrames) total+=frame.size();
+        total+=image->animationDelaysMs.size()*sizeof(UINT);
+        return total;
+    }
+    void ClearSessionCache() noexcept {
+        sessionCache_.clear(); sessionCacheBytes_=0u; sessionCacheUseCounter_=0u;
+    }
+    void StoreSessionImage(const std::wstring& path,const std::shared_ptr<DecodedImage>& image,
+                           FileIdentityRecord identity={}) {
+        if(path.empty() || !image || !identity.valid) return;
+        auto found=sessionCache_.find(path);
+        if(found!=sessionCache_.end() && found->second.identity.valid &&
+           !SameFileIdentity(found->second.identity,identity)) {
+            sessionCacheBytes_=sessionCacheBytes_>=SessionEntryBytes(found->second)
+                ? sessionCacheBytes_-SessionEntryBytes(found->second):0u;
+            sessionCache_.erase(found); found=sessionCache_.end();
+        }
+        if(found==sessionCache_.end()) found=sessionCache_.emplace(path,CompareSessionCacheEntry{}).first;
+        sessionCacheBytes_=sessionCacheBytes_>=SessionEntryBytes(found->second)
+            ? sessionCacheBytes_-SessionEntryBytes(found->second):0u;
+        if(image->displayProxy || image->fromRawPreview) found->second.proxy=image;
+        else found->second.native=image;
+        found->second.identity=identity;
+        found->second.lastUse=++sessionCacheUseCounter_;
+        sessionCacheBytes_+=SessionEntryBytes(found->second);
+    }
+    CompareSessionCacheLookup LookupSessionImage(const std::wstring& path,const FileIdentityRecord& identity,
+                                                 bool preferNative) {
+        const auto found=sessionCache_.find(path);
+        if(found==sessionCache_.end()) return {};
+        // An unavailable current identity is not evidence that the cached entry is stale.
+        // Skip reuse until identity is known; only evict on a proven mismatch.
+        if(!identity.valid) return {};
+        if(!found->second.identity.valid || !SameFileIdentity(identity,found->second.identity)) {
+            sessionCacheBytes_=sessionCacheBytes_>=SessionEntryBytes(found->second)
+                ? sessionCacheBytes_-SessionEntryBytes(found->second):0u;
+            sessionCache_.erase(found); return {};
+        }
+        found->second.lastUse=++sessionCacheUseCounter_;
+        if(preferNative && found->second.native) return {found->second.native,found->second.identity,true};
+        if(found->second.proxy) return {found->second.proxy,found->second.identity,false};
+        if(found->second.native) return {found->second.native,found->second.identity,true};
+        return {};
+    }
+    std::size_t SessionCacheBytes() const noexcept { return sessionCacheBytes_; }
+    std::size_t SessionNativeCount() const noexcept {
+        return static_cast<std::size_t>(std::count_if(sessionCache_.begin(),sessionCache_.end(),[](const auto& item){
+            return static_cast<bool>(item.second.native);
+        }));
+    }
+    void TrimSessionCache(std::size_t nativeByteLimit,std::size_t totalByteLimit,
+                          const std::wstring& activePath,const std::vector<std::wstring>& visiblePaths) {
+        auto isVisible=[&](const std::wstring& path){
+            return std::any_of(visiblePaths.begin(),visiblePaths.end(),[&](const std::wstring& visible){
+                return path==visible;
+            });
+        };
+        auto nativeBytes=[&](){
+            std::size_t total=0u;
+            for(const auto& item:sessionCache_) total+=SessionImageByteSize(item.second.native);
+            return total;
+        };
+        auto chooseNative=[&](bool allowVisible){
+            auto candidate=sessionCache_.end();
+            for(auto it=sessionCache_.begin();it!=sessionCache_.end();++it){
+                if(!it->second.native || it->first==activePath) continue;
+                if(!allowVisible && isVisible(it->first)) continue;
+                if(candidate==sessionCache_.end() || it->second.lastUse<candidate->second.lastUse) candidate=it;
+            }
+            return candidate;
+        };
+        while(nativeBytes()>nativeByteLimit || sessionCacheBytes_>totalByteLimit){
+            auto candidate=chooseNative(false);
+            if(candidate==sessionCache_.end()) candidate=chooseNative(true);
+            if(candidate==sessionCache_.end()) break;
+            const std::size_t bytes=SessionImageByteSize(candidate->second.native);
+            candidate->second.native.reset();
+            sessionCacheBytes_=sessionCacheBytes_>=bytes?sessionCacheBytes_-bytes:0u;
+            if(!candidate->second.proxy){ sessionCache_.erase(candidate); }
+        }
+        constexpr std::size_t kSessionProxyPathLimit=256u;
+        while((sessionCache_.size()>kSessionProxyPathLimit || sessionCacheBytes_>totalByteLimit) && sessionCache_.size()>1u){
+            auto candidate=sessionCache_.end();
+            for(auto it=sessionCache_.begin();it!=sessionCache_.end();++it){
+                if(it->first==activePath || isVisible(it->first)) continue;
+                if(candidate==sessionCache_.end() || it->second.lastUse<candidate->second.lastUse) candidate=it;
+            }
+            if(candidate==sessionCache_.end()) break;
+            const std::size_t bytes=SessionEntryBytes(candidate->second);
+            sessionCacheBytes_=sessionCacheBytes_>=bytes?sessionCacheBytes_-bytes:0u;
+            sessionCache_.erase(candidate);
+        }
+    }
+
     bool PrefixRuleActive() const noexcept { return prefixRuleActive_; }
     const std::wstring& PrefixRuleBase() const noexcept { return prefixRuleBase_; }
     void SetPrefixRule(std::wstring base) { prefixRuleBase_=std::move(base); prefixRuleActive_=!prefixRuleBase_.empty(); }
@@ -453,6 +612,12 @@ public:
     void MarkPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=true; }
     void ClearPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=false; }
 private:
+    static std::size_t SessionEntryBytes(const CompareSessionCacheEntry& entry) noexcept {
+        std::size_t total=SessionImageByteSize(entry.proxy);
+        if(entry.native && entry.native.get()!=entry.proxy.get()) total+=SessionImageByteSize(entry.native);
+        return total;
+    }
+
     CompareLayout layout_=CompareLayout::TwoVertical;
     std::array<CompareRole,3> roleMru_{CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
     std::array<CompareRole,4> roleOrder_{CompareRole::Original,CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3};
@@ -460,6 +625,11 @@ private:
     int activePane_=0;
     std::array<float,4> zoomFactor_{1,1,1,1}, centerU_{0.5f,0.5f,0.5f,0.5f}, centerV_{0.5f,0.5f,0.5f,0.5f};
     std::array<bool,4> actualSizePending_{};
+    std::array<CompareQualityIntent,4> qualityIntent_{
+        CompareQualityIntent::ProxyAcceptable,CompareQualityIntent::ProxyAcceptable,
+        CompareQualityIntent::ProxyAcceptable,CompareQualityIntent::ProxyAcceptable};
+    std::array<CompareUpgradeState,4> upgradeState_{
+        CompareUpgradeState::Idle,CompareUpgradeState::Idle,CompareUpgradeState::Idle,CompareUpgradeState::Idle};
     std::array<std::atomic<std::uint64_t>,4> upgradeGeneration_{}, loadGeneration_{};
     CompareAsyncRuntime async_;
     std::vector<CompareUpgradeThreadEntry> upgradeThreads_;
@@ -472,6 +642,8 @@ private:
     std::array<std::uint64_t,4> paneFileBytes_{}; std::array<bool,4> paneFileBytesKnown_{};
     std::array<FileIdentityRecord,4> paneIdentity_{};
     std::array<std::shared_ptr<DecodedImage>,4> paneImage_{};
+    std::array<std::shared_ptr<DecodedImage>,4> readyNativeImage_{};
+    std::array<FileIdentityRecord,4> readyNativeIdentity_{};
     std::array<ID2D1Bitmap*,4> paneBitmap_{nullptr,nullptr,nullptr,nullptr};
     std::array<std::shared_ptr<DecodedImage>,4> interactiveProxyImage_{};
     std::array<ID2D1Bitmap*,4> interactiveProxyBitmap_{nullptr,nullptr,nullptr,nullptr};
@@ -479,6 +651,9 @@ private:
     std::array<std::optional<ImageLoadSource>,4> pendingSourceByRole_{};
     std::array<CompareLoadReason,4> pendingReasonByRole_{CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen};
     CompareFamilyNavigationPlan familyNavigationPlan_{};
+    std::unordered_map<std::wstring,CompareSessionCacheEntry> sessionCache_;
+    std::size_t sessionCacheBytes_=0u;
+    std::uint64_t sessionCacheUseCounter_=0u;
     bool directRecallSession_=false, recallValid_=false;
     std::weak_ptr<DecodedImage> recallOwnerImage_; std::wstring recallOwnerPath_; FileIdentityRecord recallOwnerIdentity_{};
     std::array<std::wstring,3> recallPaths_{}; std::array<FileIdentityRecord,3> recallIdentities_{};

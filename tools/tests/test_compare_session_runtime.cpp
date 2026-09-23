@@ -28,10 +28,29 @@ int main(){
     fasticc::FileIdentityRecord identity{};
     identity.valid=true;
     identity.fileSize=1234u;
+    identity.hasStableFileId=true;
+    identity.volumeSerialNumber=7u;
+    identity.fileIndex=11u;
     s.CommitPaneSource(0u,{},file,identity);
     assert(s.PanePath()[0]==L"a.jpg");
     assert(s.PaneDisplayName()[0]==L"A");
     assert(s.PaneFileBytesKnown()[0] && s.PaneFileBytes()[0]==1234u);
+
+    auto qualityProxy=std::make_shared<fasticc::DecodedImage>();
+    qualityProxy->displayProxy=true;
+    qualityProxy->srgbPixels.resize(64u);
+    s.CommitPaneSource(0u,qualityProxy,file,identity);
+    assert(s.QualityIntent()[0]==fasticc::CompareQualityIntent::NativePreferred);
+    assert(s.UpgradeState()[0]==fasticc::CompareUpgradeState::Idle);
+    s.StoreSessionImage(file.path,qualityProxy,identity);
+    const auto cachedProxy=s.LookupSessionImage(file.path,identity,false);
+    assert(cachedProxy.image==qualityProxy && !cachedProxy.native);
+    auto qualityNative=std::make_shared<fasticc::DecodedImage>();
+    qualityNative->srgbPixels.resize(256u);
+    s.StoreSessionImage(file.path,qualityNative,identity);
+    const auto cachedNative=s.LookupSessionImage(file.path,identity,true);
+    assert(cachedNative.image==qualityNative && cachedNative.native);
+    assert(s.SessionNativeCount()==1u);
 
     auto start=s.BeginLoadRequest(1u,file,fasticc::CompareLoadReason::ManualOpen,L"a.jpg");
     assert(start.generation==1u);
@@ -54,11 +73,17 @@ int main(){
     assert(s.ZoomFactor()[1]==3.0f);
     assert(s.CenterU()[1]==0.45f && s.CenterV()[1]==0.55f);
 
+    s.ApplyFitActualView(0u,2.0f,true);
+    assert(s.QualityIntent()[0]==fasticc::CompareQualityIntent::NativeRequired);
     auto upgrade=s.BeginUpgradeRequest(0u,L"a.jpg");
     assert(upgrade.generation==1u);
+    assert(s.UpgradeState()[0]==fasticc::CompareUpgradeState::Queued);
     assert(s.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
+    s.ApplyZoom(0u,3.5f,0.5f,0.5f,1.0f,visible,2u);
+    assert(s.QualityIntent()[0]==fasticc::CompareQualityIntent::NativeRequired);
     s.InvalidateUpgrade(0u);
     assert(!s.CanCommitUpgrade(0u,upgrade.generation,upgrade.ticket));
+    assert(s.QualityIntent()[0]==fasticc::CompareQualityIntent::NativeRequired);
 
     const auto snapshot=s.SnapshotPane(0u);
     assert(snapshot.path==L"a.jpg" && snapshot.fileBytes==1234u);

@@ -41,6 +41,9 @@ struct DecodedImage {
     std::vector<UINT> animationDelaysMs;
     bool usedEmbeddedIcc = false;
     bool ignoredBrokenIcc = false;
+    // Source color-model provenance used only for decode-cost/admission policy.
+    // Pixels stored in this object remain Qiewer sRGB/display-prepared pixels.
+    bool sourceCmyk = false;
     bool fromRawPreview = false;
     bool fromPsdPreview = false;
     bool sequenceProxy = false;
