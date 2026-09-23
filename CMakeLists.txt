@@ -1024,6 +1024,7 @@ add_test(NAME QiewerImageLoadRuntimeTests COMMAND QiewerImageLoadRuntimeTests)
 
 add_executable(QiewerImageCacheRuntimeTests
     tools/tests/test_image_cache_runtime.cpp
+    src/file_identity.cpp
     src/ui_async_gate.cpp
 )
 target_compile_features(QiewerImageCacheRuntimeTests PRIVATE cxx_std_17)
@@ -1035,6 +1036,19 @@ else()
     target_compile_options(QiewerImageCacheRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerImageCacheRuntimeTests COMMAND QiewerImageCacheRuntimeTests)
+
+add_executable(QiewerTiledPresentationLayoutTests
+    tools/tests/test_tiled_presentation_layout.cpp
+)
+target_compile_features(QiewerTiledPresentationLayoutTests PRIVATE cxx_std_17)
+target_include_directories(QiewerTiledPresentationLayoutTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerTiledPresentationLayoutTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerTiledPresentationLayoutTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerTiledPresentationLayoutTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerTiledPresentationLayoutTests COMMAND QiewerTiledPresentationLayoutTests)
 
 add_executable(QiewerFolderBrowseRuntimeTests
     tools/tests/test_folder_browse_runtime.cpp
@@ -1356,6 +1370,7 @@ add_test(NAME QiewerDocumentTests COMMAND QiewerDocumentTests)
 add_executable(QiewerCompareSessionRuntimeTests
     tools/tests/test_compare_session_runtime.cpp
     src/compare_async_runtime.cpp
+    src/file_identity.cpp
     src/ui_async_gate.cpp
 )
 target_compile_features(QiewerCompareSessionRuntimeTests PRIVATE cxx_std_17)
@@ -1437,6 +1452,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerViewerPipelineRuntimeTests
     QiewerImageLoadRuntimeTests
     QiewerImageCacheRuntimeTests
+    QiewerTiledPresentationLayoutTests
     QiewerFolderBrowseRuntimeTests
     QiewerTemporaryGroupRuntimeTests
     QiewerCompareAsyncRuntimeTests

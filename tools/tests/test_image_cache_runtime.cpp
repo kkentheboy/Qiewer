@@ -18,6 +18,9 @@ int main() {
     image->srgbPixels.resize(32u);
     fasticc::FileIdentityRecord identity{};
     identity.valid = true;
+    identity.hasStableFileId = true;
+    identity.volumeSerialNumber = 7u;
+    identity.fileIndex = 11u;
     runtime.StoreCpuImage(L"a", image, identity);
     assert(runtime.PeekCpuImage(L"a") == image);
     assert(runtime.FindCpuImageEquivalent(
@@ -37,6 +40,23 @@ int main() {
     const fasticc::CpuProxyLookupResult proxyLookup = runtime.LookupInteractiveDisplayProxy(L"proxy");
     assert(proxyLookup.image == proxy);
     assert(proxyLookup.identity.valid);
+
+    const std::size_t nativeCountBeforeDualResidency = runtime.CpuNativeCountSnapshot();
+    auto native = std::make_shared<fasticc::DecodedImage>();
+    native->srgbPixels.resize(256u);
+    runtime.StoreCpuImage(L"proxy", native, identity, false);
+    assert(runtime.PeekCpuImage(L"proxy") == native);
+    assert(runtime.LookupInteractiveDisplayProxy(L"proxy").image == proxy);
+    const fasticc::CpuNativeLookupResult nativeLookup = runtime.LookupNativeCpuImage(L"proxy", identity);
+    assert(nativeLookup.image == native);
+    assert(nativeLookup.identity.valid);
+    assert(runtime.CpuNativeCountSnapshot() == nativeCountBeforeDualResidency + 1u);
+    assert(runtime.CpuProxyCountSnapshot() == 1u);
+    runtime.TrimCpuCache(8u, 100u,
+        [](const std::wstring& left, const std::wstring& right) { return left == right; });
+    assert(runtime.PeekCpuImage(L"proxy") == proxy);
+    assert(runtime.LookupInteractiveDisplayProxy(L"proxy").image == proxy);
+    assert(runtime.CpuNativeCountSnapshot() == nativeCountBeforeDualResidency);
 
     auto sequenceProxy = std::make_shared<fasticc::DecodedImage>();
     sequenceProxy->sequenceProxy = true;
@@ -119,48 +139,55 @@ int main() {
 
     int released = 0;
     const auto releaseBitmap = [&](ID2D1Bitmap*) { ++released; };
-    fasticc::GpuFrameEntry gpuA{};
-    gpuA.bitmap = reinterpret_cast<ID2D1Bitmap*>(1);
-    gpuA.width = 100u;
-    gpuA.height = 50u;
-    gpuA.bytes = 20000u;
-    gpuA.sequence = false;
-    const fasticc::GpuStoreResult firstStore = runtime.StoreGpuFrame(L"gpu-a", gpuA, releaseBitmap);
-    assert(!firstStore.replaced);
-    assert(runtime.HasGpuFrame(L"gpu-a"));
-    assert(runtime.GpuFrameCount() == 1u);
-    assert(runtime.GpuCacheBytesSnapshot() == gpuA.bytes);
 
-    fasticc::GpuFrameEntry snapshot{};
-    assert(runtime.PeekGpuFrame(L"gpu-a", snapshot));
-    const std::uint64_t beforeTouch = snapshot.lastUse;
-    assert(runtime.TouchGpuFrame(L"gpu-a", snapshot));
-    assert(snapshot.lastUse > beforeTouch);
+    auto makeGpu = [](std::uintptr_t handle, std::size_t bytes, bool nativeDetail = false, bool sequence = false) {
+        fasticc::GpuFrameEntry entry{};
+        entry.bitmap = reinterpret_cast<ID2D1Bitmap*>(handle);
+        entry.width = 100u;
+        entry.height = 50u;
+        entry.bytes = bytes;
+        entry.nativeDetail = nativeDetail;
+        entry.sequence = sequence;
+        return entry;
+    };
 
-    fasticc::GpuFrameEntry gpuB{};
-    gpuB.bitmap = reinterpret_cast<ID2D1Bitmap*>(2);
-    gpuB.width = 80u;
-    gpuB.height = 40u;
-    gpuB.bytes = 12800u;
-    gpuB.sequence = true;
-    const fasticc::GpuStoreResult secondStore = runtime.StoreGpuFrame(L"gpu-b", gpuB, releaseBitmap);
-    assert(!secondStore.replaced);
-    assert(runtime.HasGpuFrameEntry(L"gpu-b"));
+    runtime.StoreGpuFrame(L"proxy-a", makeGpu(1u, 8000u), releaseBitmap);
+    runtime.StoreGpuFrame(L"proxy-b", makeGpu(2u, 8000u), releaseBitmap);
+    runtime.StoreGpuFrame(L"native-old", makeGpu(3u, 10000u, true), releaseBitmap);
+    runtime.StoreGpuFrame(L"native-current", makeGpu(4u, 20000u, true), releaseBitmap);
+    assert(runtime.GpuProxyBytesSnapshot() == 16000u);
+    assert(runtime.NativeGpuBytesSnapshot() == 30000u);
+    assert(runtime.GpuCacheBytesSnapshot() == 46000u);
 
+    // The protected current Native may exceed its soft budget, but it must not
+    // evict the bounded Proxy base below the reserved floor. Non-current Native
+    // is reclaimed first and both 8K proxies remain resident here.
     const fasticc::GpuEvictionResult trimmed = runtime.TrimGpuFrames(
-        gpuB.bytes, 3u, true, L"gpu-b",
+        20000u, 3u, false, L"native-current",
         [](const std::wstring& left, const std::wstring& right) { return left == right; },
         [](const std::wstring&) { return false; },
         releaseBitmap);
     assert(trimmed.removedEntries == 1u);
-    assert(!runtime.HasGpuFrameEntry(L"gpu-a"));
-    assert(runtime.HasGpuFrame(L"gpu-b"));
+    assert(!runtime.HasNativeGpuFrame(L"native-old"));
+    assert(runtime.HasNativeGpuFrame(L"native-current"));
+    assert(runtime.HasGpuFrame(L"proxy-a"));
+    assert(runtime.HasGpuFrame(L"proxy-b"));
+    assert(runtime.GpuProxyBytesSnapshot() == 16000u);
+    assert(runtime.NativeGpuBytesSnapshot() == 20000u);
+    assert(runtime.GpuCacheBytesSnapshot() == 36000u);
     assert(released == 1);
 
     const fasticc::GpuEvictionResult cleared = runtime.ClearGpuFrames(releaseBitmap);
-    assert(cleared.removedEntries == 1u);
-    assert(cleared.removedReadySequenceFrames == 1u);
+    assert(cleared.removedEntries == 3u);
     assert(!runtime.HasAnyGpuFrames());
     assert(runtime.GpuCacheBytesSnapshot() == 0u);
-    assert(released == 2);
+    assert(runtime.GpuProxyBytesSnapshot() == 0u);
+    assert(runtime.NativeGpuBytesSnapshot() == 0u);
+    assert(released == 4);
+
+    runtime.StoreGpuFrame(L"seq", makeGpu(5u, 4096u, false, true), releaseBitmap);
+    const fasticc::GpuEvictionResult sequenceCleared = runtime.ClearGpuFrames(releaseBitmap);
+    assert(sequenceCleared.removedEntries == 1u);
+    assert(sequenceCleared.removedReadySequenceFrames == 1u);
+    assert(released == 5);
 }

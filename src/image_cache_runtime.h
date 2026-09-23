@@ -50,6 +50,7 @@ struct GpuFrameEntry {
     std::uint64_t lastUse = 0;
     FileIdentityRecord identity{};
     bool sequence = false;
+    bool nativeDetail = false;
 };
 
 struct GpuStoreResult {
@@ -71,6 +72,11 @@ struct CpuCacheLookupResult {
 };
 
 struct CpuProxyLookupResult {
+    std::shared_ptr<DecodedImage> image;
+    FileIdentityRecord identity{};
+};
+
+struct CpuNativeLookupResult {
     std::shared_ptr<DecodedImage> image;
     FileIdentityRecord identity{};
 };
@@ -99,11 +105,7 @@ public:
         const auto storedIdentity = cacheIdentity_.find(path);
         if (!currentIdentity.valid || storedIdentity == cacheIdentity_.end() ||
             !SameFileIdentity(currentIdentity, storedIdentity->second)) {
-            const std::size_t bytes = ImageByteSize(found->second);
-            cacheBytes_ = cacheBytes_ > bytes ? cacheBytes_ - bytes : 0u;
-            cacheLastUse_.erase(path);
-            cacheIdentity_.erase(path);
-            cpuCache_.erase(found);
+            EraseCpuPathLocked(path);
             return {nullptr, true};
         }
         if (!allowSequenceProxy && found->second->sequenceProxy) return {};
@@ -118,20 +120,39 @@ public:
         bool makeCurrent = true) {
         if (!image) return;
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        const auto existing = cpuCache_.find(path);
-        const bool keepExistingFull = existing != cpuCache_.end() && existing->second &&
-            ((!existing->second->sequenceProxy && image->sequenceProxy) ||
-             (!existing->second->displayProxy && image->displayProxy));
-        if (!keepExistingFull) {
-            if (existing != cpuCache_.end()) {
-                const std::size_t oldBytes = ImageByteSize(existing->second);
-                cacheBytes_ = cacheBytes_ > oldBytes ? cacheBytes_ - oldBytes : 0u;
-            }
-            cacheBytes_ += ImageByteSize(image);
-            cpuCache_[path] = image;
-            if (identity.valid) cacheIdentity_[path] = identity;
-            else cacheIdentity_.erase(path);
+
+        const auto storedIdentity = cacheIdentity_.find(path);
+        if (storedIdentity != cacheIdentity_.end() && storedIdentity->second.valid && identity.valid &&
+            !SameFileIdentity(storedIdentity->second, identity)) {
+            EraseCpuPathLocked(path);
         }
+
+        const std::size_t beforeBytes = CpuPathBytesLocked(path);
+        const bool proxyQuality = image->displayProxy || image->sequenceProxy;
+        auto existing = cpuCache_.find(path);
+        if (proxyQuality) {
+            // A bounded proxy remains resident even after Native arrives. It is the
+            // fast-browse/pressure fallback and must not be overwritten by Full.
+            cpuProxyCache_[path] = image;
+            if (existing == cpuCache_.end() || !existing->second ||
+                existing->second->displayProxy || existing->second->sequenceProxy) {
+                cpuCache_[path] = image;
+            }
+        } else {
+            // Preserve an already-decoded proxy alongside Native instead of making
+            // the two quality levels compete for the same slot.
+            if (existing != cpuCache_.end() && existing->second &&
+                (existing->second->displayProxy || existing->second->sequenceProxy)) {
+                cpuProxyCache_[path] = existing->second;
+            }
+            cpuCache_[path] = image;
+        }
+
+        const std::size_t afterBytes = CpuPathBytesLocked(path);
+        cacheBytes_ = cacheBytes_ >= beforeBytes ? cacheBytes_ - beforeBytes : 0u;
+        cacheBytes_ += afterBytes;
+        if (identity.valid) cacheIdentity_[path] = identity;
+        else cacheIdentity_.erase(path);
         cacheLastUse_[path] = ++cacheUseCounter_;
         if (makeCurrent) currentCachePath_ = path;
     }
@@ -142,8 +163,61 @@ public:
         std::size_t byteLimit,
         SamePathPredicate&& samePath) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        while (cpuCache_.size() > itemLimit || cacheBytes_ > byteLimit) {
-            auto choose = [&](bool allowProtected) {
+
+        // Residency pressure first drops Native while retaining the bounded proxy
+        // whenever one exists. This is the central two-level cache invariant.
+        while (cacheBytes_ > byteLimit) {
+            auto chooseNative = [&](bool allowProtected, bool oversizeOnly) {
+                auto selected = cpuCache_.end();
+                std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
+                std::size_t selectedBytes = 0u;
+                const std::size_t oversizeThreshold = byteLimit == 0u
+                    ? 0u : std::max<std::size_t>(1u, byteLimit / 4u);
+                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
+                    if (!iterator->second || iterator->second->displayProxy || iterator->second->sequenceProxy) continue;
+                    if (samePath(iterator->first, currentCachePath_)) continue;
+                    const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
+                    if (protectedItem && !allowProtected) continue;
+                    const std::size_t bytes = ImageByteSize(iterator->second);
+                    if (oversizeOnly && bytes <= oversizeThreshold) continue;
+                    const auto use = cacheLastUse_.find(iterator->first);
+                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
+                    if (selected == cpuCache_.end() || useValue < selectedUse ||
+                        (useValue == selectedUse && bytes > selectedBytes)) {
+                        selected = iterator;
+                        selectedUse = useValue;
+                        selectedBytes = bytes;
+                    }
+                }
+                return selected;
+            };
+
+            auto native = chooseNative(false, true);
+            if (native == cpuCache_.end()) native = chooseNative(false, false);
+            if (native == cpuCache_.end()) native = chooseNative(true, true);
+            if (native == cpuCache_.end()) native = chooseNative(true, false);
+            if (native == cpuCache_.end()) break;
+
+            const std::wstring path = native->first;
+            const std::size_t beforeBytes = CpuPathBytesLocked(path);
+            const auto proxy = cpuProxyCache_.find(path);
+            if (proxy != cpuProxyCache_.end() && proxy->second) {
+                native->second = proxy->second;
+            } else {
+                cpuCache_.erase(native);
+                cacheIdentity_.erase(path);
+                cacheLastUse_.erase(path);
+            }
+            const std::size_t afterBytes = CpuPathBytesLocked(path);
+            cacheBytes_ = cacheBytes_ >= beforeBytes ? cacheBytes_ - beforeBytes : 0u;
+            cacheBytes_ += afterBytes;
+        }
+
+        // Item pressure is path-count pressure. Once Native has already been
+        // trimmed, remove the least-recent whole path while keeping current/protected
+        // entries as long as possible.
+        while (cpuCache_.size() > itemLimit) {
+            auto choosePath = [&](bool allowProtected) {
                 auto selected = cpuCache_.end();
                 std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
@@ -159,14 +233,10 @@ public:
                 }
                 return selected;
             };
-            auto eraseIt = choose(false);
-            if (eraseIt == cpuCache_.end()) eraseIt = choose(true);
-            if (eraseIt == cpuCache_.end()) break;
-            const std::size_t bytes = ImageByteSize(eraseIt->second);
-            cacheBytes_ = cacheBytes_ > bytes ? cacheBytes_ - bytes : 0u;
-            cacheLastUse_.erase(eraseIt->first);
-            cacheIdentity_.erase(eraseIt->first);
-            cpuCache_.erase(eraseIt);
+            auto selected = choosePath(false);
+            if (selected == cpuCache_.end()) selected = choosePath(true);
+            if (selected == cpuCache_.end()) break;
+            EraseCpuPathLocked(selected->first);
         }
     }
 
@@ -198,21 +268,12 @@ public:
     template <typename Predicate>
     void InvalidateCpuPaths(Predicate&& predicate) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end();) {
-            if (!predicate(iterator->first)) {
-                ++iterator;
-                continue;
-            }
-            const std::size_t bytes = ImageByteSize(iterator->second);
-            cacheBytes_ = cacheBytes_ > bytes ? cacheBytes_ - bytes : 0u;
-            iterator = cpuCache_.erase(iterator);
+        std::vector<std::wstring> paths;
+        paths.reserve(cpuCache_.size());
+        for (const auto& item : cpuCache_) {
+            if (predicate(item.first)) paths.push_back(item.first);
         }
-        for (auto iterator = cacheIdentity_.begin(); iterator != cacheIdentity_.end();) {
-            iterator = predicate(iterator->first) ? cacheIdentity_.erase(iterator) : std::next(iterator);
-        }
-        for (auto iterator = cacheLastUse_.begin(); iterator != cacheLastUse_.end();) {
-            iterator = predicate(iterator->first) ? cacheLastUse_.erase(iterator) : std::next(iterator);
-        }
+        for (const auto& path : paths) EraseCpuPathLocked(path);
         for (auto iterator = protectedCachePaths_.begin(); iterator != protectedCachePaths_.end();) {
             iterator = predicate(*iterator) ? protectedCachePaths_.erase(iterator) : std::next(iterator);
         }
@@ -227,20 +288,36 @@ public:
         if (!currentCachePath_.empty() && samePath(path, currentCachePath_)) return false;
         const auto found = cpuCache_.find(path);
         if (found == cpuCache_.end() || !found->second || !found->second->sequenceProxy) return false;
-        const std::size_t bytes = ImageByteSize(found->second);
-        cacheBytes_ = cacheBytes_ > bytes ? cacheBytes_ - bytes : 0u;
-        cacheLastUse_.erase(path);
-        cacheIdentity_.erase(path);
-        cpuCache_.erase(found);
+        EraseCpuPathLocked(path);
         return true;
     }
 
     CpuProxyLookupResult LookupInteractiveDisplayProxy(const std::wstring& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        const auto found = cpuCache_.find(path);
         const auto identityFound = cacheIdentity_.find(path);
-        if (found == cpuCache_.end() || !found->second || !found->second->displayProxy ||
-            identityFound == cacheIdentity_.end() || !identityFound->second.valid) {
+        if (identityFound == cacheIdentity_.end() || !identityFound->second.valid) return {};
+        auto proxy = cpuProxyCache_.find(path);
+        if (proxy != cpuProxyCache_.end() && proxy->second && proxy->second->displayProxy) {
+            cacheLastUse_[path] = ++cacheUseCounter_;
+            return {proxy->second, identityFound->second};
+        }
+        const auto found = cpuCache_.find(path);
+        if (found == cpuCache_.end() || !found->second || !found->second->displayProxy) return {};
+        cacheLastUse_[path] = ++cacheUseCounter_;
+        return {found->second, identityFound->second};
+    }
+
+    CpuNativeLookupResult LookupNativeCpuImage(
+        const std::wstring& path,
+        const FileIdentityRecord& currentIdentity) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = cpuCache_.find(path);
+        if (found == cpuCache_.end() || !found->second ||
+            found->second->displayProxy || found->second->sequenceProxy) return {};
+        const auto identityFound = cacheIdentity_.find(path);
+        if (!currentIdentity.valid || identityFound == cacheIdentity_.end() ||
+            !SameFileIdentity(currentIdentity, identityFound->second)) {
+            EraseCpuPathLocked(path);
             return {};
         }
         cacheLastUse_[path] = ++cacheUseCounter_;
@@ -250,7 +327,17 @@ public:
     void RecalculateCpuBytes() {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         cacheBytes_ = 0u;
-        for (const auto& item : cpuCache_) cacheBytes_ += ImageByteSize(item.second);
+        for (const auto& item : cpuCache_) cacheBytes_ += CpuPathBytesLocked(item.first);
+    }
+    std::size_t CpuNativeCountSnapshot() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return static_cast<std::size_t>(std::count_if(cpuCache_.begin(), cpuCache_.end(), [](const auto& item) {
+            return item.second && !item.second->displayProxy && !item.second->sequenceProxy;
+        }));
+    }
+    std::size_t CpuProxyCountSnapshot() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return cpuProxyCache_.size();
     }
     void SetCurrentCachePath(std::wstring path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -379,6 +466,7 @@ public:
     void ClearCpuAndPrefetchBookkeepingForContextChange() {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         cpuCache_.clear();
+        cpuProxyCache_.clear();
         cacheIdentity_.clear();
         cacheLastUse_.clear();
         cacheBytes_ = 0u;
@@ -405,26 +493,50 @@ public:
         const auto found = gpuFrames_.find(path);
         return found != gpuFrames_.end() && found->second.bitmap != nullptr;
     }
+    bool HasNativeGpuFrame(const std::wstring& path) const {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        const auto found = nativeGpuFrames_.find(path);
+        return found != nativeGpuFrames_.end() && found->second.bitmap != nullptr;
+    }
     bool HasGpuFrameEntry(const std::wstring& path) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         return gpuFrames_.find(path) != gpuFrames_.end();
     }
     bool HasAnyGpuFrames() const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
-        return !gpuFrames_.empty();
+        return !gpuFrames_.empty() || !nativeGpuFrames_.empty();
     }
     std::size_t GpuFrameCount() const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
-        return gpuFrames_.size();
+        return gpuFrames_.size() + nativeGpuFrames_.size();
+    }
+    std::size_t NativeGpuFrameCount() const {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        return nativeGpuFrames_.size();
     }
     std::size_t GpuCacheBytesSnapshot() const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         return gpuCacheBytes_;
     }
+    std::size_t GpuProxyBytesSnapshot() const {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        return gpuProxyBytes_;
+    }
+    std::size_t NativeGpuBytesSnapshot() const {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        return nativeGpuBytes_;
+    }
     bool PeekGpuFrame(const std::wstring& path, GpuFrameEntry& entry) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = gpuFrames_.find(path);
         if (found == gpuFrames_.end()) return false;
+        entry = found->second;
+        return true;
+    }
+    bool PeekNativeGpuFrame(const std::wstring& path, GpuFrameEntry& entry) const {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        const auto found = nativeGpuFrames_.find(path);
+        if (found == nativeGpuFrames_.end()) return false;
         entry = found->second;
         return true;
     }
@@ -436,6 +548,14 @@ public:
         entry = found->second;
         return true;
     }
+    bool TouchNativeGpuFrame(const std::wstring& path, GpuFrameEntry& entry) {
+        std::lock_guard<std::mutex> lock(gpuMutex_);
+        const auto found = nativeGpuFrames_.find(path);
+        if (found == nativeGpuFrames_.end()) return false;
+        found->second.lastUse = ++gpuUseCounter_;
+        entry = found->second;
+        return true;
+    }
 
     template <typename ReleaseBitmap>
     GpuStoreResult StoreGpuFrame(
@@ -443,20 +563,25 @@ public:
         GpuFrameEntry entry,
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
+        auto& target = entry.nativeDetail ? nativeGpuFrames_ : gpuFrames_;
+        std::size_t& qualityBytes = entry.nativeDetail ? nativeGpuBytes_ : gpuProxyBytes_;
         GpuStoreResult result;
-        const auto existing = gpuFrames_.find(path);
-        if (existing != gpuFrames_.end()) {
+        const auto existing = target.find(path);
+        if (existing != target.end()) {
             result.replaced = true;
             result.previousReady = existing->second.bitmap != nullptr;
             gpuCacheBytes_ = gpuCacheBytes_ > existing->second.bytes
                 ? gpuCacheBytes_ - existing->second.bytes : 0u;
+            qualityBytes = qualityBytes > existing->second.bytes
+                ? qualityBytes - existing->second.bytes : 0u;
             if (existing->second.bitmap) releaseBitmap(existing->second.bitmap);
-            gpuFrames_.erase(existing);
+            target.erase(existing);
         }
         entry.lastUse = ++gpuUseCounter_;
         result.storedReady = entry.bitmap != nullptr;
         gpuCacheBytes_ += entry.bytes;
-        gpuFrames_[path] = entry;
+        qualityBytes += entry.bytes;
+        target[path] = entry;
         return result;
     }
 
@@ -466,16 +591,22 @@ public:
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
-        const auto found = gpuFrames_.find(path);
-        if (found == gpuFrames_.end()) return result;
-        result.removedEntries = 1u;
-        if (found->second.sequence && found->second.bitmap) {
-            result.removedReadySequenceFrames = 1u;
-        }
-        gpuCacheBytes_ = gpuCacheBytes_ > found->second.bytes
-            ? gpuCacheBytes_ - found->second.bytes : 0u;
-        if (found->second.bitmap) releaseBitmap(found->second.bitmap);
-        gpuFrames_.erase(found);
+        auto eraseOne = [&](auto& frames, std::size_t& qualityBytes) {
+            const auto found = frames.find(path);
+            if (found == frames.end()) return;
+            ++result.removedEntries;
+            if (found->second.sequence && found->second.bitmap) {
+                ++result.removedReadySequenceFrames;
+            }
+            gpuCacheBytes_ = gpuCacheBytes_ > found->second.bytes
+                ? gpuCacheBytes_ - found->second.bytes : 0u;
+            qualityBytes = qualityBytes > found->second.bytes
+                ? qualityBytes - found->second.bytes : 0u;
+            if (found->second.bitmap) releaseBitmap(found->second.bitmap);
+            frames.erase(found);
+        };
+        eraseOne(gpuFrames_, gpuProxyBytes_);
+        eraseOne(nativeGpuFrames_, nativeGpuBytes_);
         return result;
     }
 
@@ -485,20 +616,26 @@ public:
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
-        for (auto iterator = gpuFrames_.begin(); iterator != gpuFrames_.end();) {
-            if (!predicate(iterator->first, iterator->second)) {
-                ++iterator;
-                continue;
+        auto eraseMatching = [&](auto& frames, std::size_t& qualityBytes) {
+            for (auto iterator = frames.begin(); iterator != frames.end();) {
+                if (!predicate(iterator->first, iterator->second)) {
+                    ++iterator;
+                    continue;
+                }
+                ++result.removedEntries;
+                if (iterator->second.sequence && iterator->second.bitmap) {
+                    ++result.removedReadySequenceFrames;
+                }
+                gpuCacheBytes_ = gpuCacheBytes_ > iterator->second.bytes
+                    ? gpuCacheBytes_ - iterator->second.bytes : 0u;
+                qualityBytes = qualityBytes > iterator->second.bytes
+                    ? qualityBytes - iterator->second.bytes : 0u;
+                if (iterator->second.bitmap) releaseBitmap(iterator->second.bitmap);
+                iterator = frames.erase(iterator);
             }
-            ++result.removedEntries;
-            if (iterator->second.sequence && iterator->second.bitmap) {
-                ++result.removedReadySequenceFrames;
-            }
-            gpuCacheBytes_ = gpuCacheBytes_ > iterator->second.bytes
-                ? gpuCacheBytes_ - iterator->second.bytes : 0u;
-            if (iterator->second.bitmap) releaseBitmap(iterator->second.bitmap);
-            iterator = gpuFrames_.erase(iterator);
-        }
+        };
+        eraseMatching(gpuFrames_, gpuProxyBytes_);
+        eraseMatching(nativeGpuFrames_, nativeGpuBytes_);
         return result;
     }
 
@@ -506,15 +643,21 @@ public:
     GpuEvictionResult ClearGpuFrames(ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
-        result.removedEntries = gpuFrames_.size();
-        for (auto& item : gpuFrames_) {
-            if (item.second.sequence && item.second.bitmap) {
-                ++result.removedReadySequenceFrames;
+        auto clearOne = [&](auto& frames) {
+            result.removedEntries += frames.size();
+            for (auto& item : frames) {
+                if (item.second.sequence && item.second.bitmap) {
+                    ++result.removedReadySequenceFrames;
+                }
+                if (item.second.bitmap) releaseBitmap(item.second.bitmap);
             }
-            if (item.second.bitmap) releaseBitmap(item.second.bitmap);
-        }
-        gpuFrames_.clear();
+            frames.clear();
+        };
+        clearOne(gpuFrames_);
+        clearOne(nativeGpuFrames_);
         gpuCacheBytes_ = 0u;
+        gpuProxyBytes_ = 0u;
+        nativeGpuBytes_ = 0u;
         return result;
     }
 
@@ -529,12 +672,53 @@ public:
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
+        constexpr std::size_t kNativeRecentItemLimit = 3u;
+        // Normal browsing reserves half of the GPU cache budget for bounded
+        // Proxy frames. Native recent frames have a smaller soft budget and may
+        // exceed it only when the protected current presentation itself is large.
+        const std::size_t proxyFloor = sequenceMode ? 0u : budget / 2u;
+        const std::size_t nativeSoftBudget = sequenceMode ? 0u : budget * 35u / 100u;
+        auto eraseNative = [&](std::unordered_map<std::wstring, GpuFrameEntry>::iterator candidate) {
+            ++result.removedEntries;
+            gpuCacheBytes_ = gpuCacheBytes_ >= candidate->second.bytes
+                ? gpuCacheBytes_ - candidate->second.bytes : 0u;
+            nativeGpuBytes_ = nativeGpuBytes_ >= candidate->second.bytes
+                ? nativeGpuBytes_ - candidate->second.bytes : 0u;
+            if (candidate->second.bitmap) releaseBitmap(candidate->second.bitmap);
+            nativeGpuFrames_.erase(candidate);
+        };
+        auto chooseNative = [&]() {
+            auto candidate = nativeGpuFrames_.end();
+            for (auto iterator = nativeGpuFrames_.begin(); iterator != nativeGpuFrames_.end(); ++iterator) {
+                if (samePath(iterator->first, currentPath)) continue;
+                if (candidate == nativeGpuFrames_.end() ||
+                    iterator->second.lastUse < candidate->second.lastUse) candidate = iterator;
+            }
+            return candidate;
+        };
+        while (nativeGpuFrames_.size() > kNativeRecentItemLimit ||
+               (!sequenceMode && nativeGpuBytes_ > nativeSoftBudget)) {
+            auto candidate = chooseNative();
+            if (candidate == nativeGpuFrames_.end()) break;
+            eraseNative(candidate);
+        }
+        // If combined usage still exceeds budget, reclaim every non-current
+        // Native before Proxy. The current Native may temporarily exceed its soft
+        // budget, but that never authorizes eviction below the Proxy floor.
+        while (gpuCacheBytes_ > budget) {
+            auto candidate = chooseNative();
+            if (candidate == nativeGpuFrames_.end()) break;
+            eraseNative(candidate);
+        }
+
         auto normalCount = [&]() {
             return static_cast<std::size_t>(std::count_if(
                 gpuFrames_.begin(), gpuFrames_.end(),
                 [](const auto& item) { return !item.second.sequence; }));
         };
-        while ((gpuCacheBytes_ > budget || (!sequenceMode && normalCount() > normalItemLimit)) &&
+        while (((sequenceMode && gpuCacheBytes_ > budget) ||
+                (!sequenceMode && gpuCacheBytes_ > budget && gpuProxyBytes_ > proxyFloor) ||
+                (!sequenceMode && normalCount() > normalItemLimit)) &&
                gpuFrames_.size() > 1u) {
             auto choose = [&](bool allowProtected) {
                 auto candidate = gpuFrames_.end();
@@ -552,12 +736,20 @@ public:
             auto candidate = choose(false);
             if (candidate == gpuFrames_.end()) candidate = choose(true);
             if (candidate == gpuFrames_.end()) break;
+            const bool itemPressure = !sequenceMode && normalCount() > normalItemLimit;
+            if (!sequenceMode && !itemPressure && gpuCacheBytes_ > budget &&
+                (candidate->second.bytes > gpuProxyBytes_ ||
+                 gpuProxyBytes_ - candidate->second.bytes < proxyFloor)) {
+                break;
+            }
             ++result.removedEntries;
             if (candidate->second.sequence && candidate->second.bitmap) {
                 ++result.removedReadySequenceFrames;
             }
             gpuCacheBytes_ = gpuCacheBytes_ >= candidate->second.bytes
                 ? gpuCacheBytes_ - candidate->second.bytes : 0u;
+            gpuProxyBytes_ = gpuProxyBytes_ >= candidate->second.bytes
+                ? gpuProxyBytes_ - candidate->second.bytes : 0u;
             if (candidate->second.bitmap) releaseBitmap(candidate->second.bitmap);
             gpuFrames_.erase(candidate);
         }
@@ -789,7 +981,29 @@ public:
 
 
 private:
+    std::size_t CpuPathBytesLocked(const std::wstring& path) const noexcept {
+        std::size_t total = 0u;
+        const auto best = cpuCache_.find(path);
+        if (best != cpuCache_.end() && best->second) total += ImageByteSize(best->second);
+        const auto proxy = cpuProxyCache_.find(path);
+        if (proxy != cpuProxyCache_.end() && proxy->second &&
+            (best == cpuCache_.end() || best->second.get() != proxy->second.get())) {
+            total += ImageByteSize(proxy->second);
+        }
+        return total;
+    }
+
+    void EraseCpuPathLocked(const std::wstring& path) noexcept {
+        const std::size_t bytes = CpuPathBytesLocked(path);
+        cacheBytes_ = cacheBytes_ >= bytes ? cacheBytes_ - bytes : 0u;
+        cpuProxyCache_.erase(path);
+        cacheIdentity_.erase(path);
+        cacheLastUse_.erase(path);
+        cpuCache_.erase(path);
+    }
+
     std::unordered_map<std::wstring, std::shared_ptr<DecodedImage>> cpuCache_;
+    std::unordered_map<std::wstring, std::shared_ptr<DecodedImage>> cpuProxyCache_;
     std::unordered_map<std::wstring, FileIdentityRecord> cacheIdentity_;
     std::unordered_map<std::wstring, std::uint64_t> cacheLastUse_;
     std::uint64_t cacheUseCounter_ = 0u;
@@ -817,7 +1031,10 @@ private:
 
     mutable std::mutex gpuMutex_;
     std::unordered_map<std::wstring, GpuFrameEntry> gpuFrames_;
+    std::unordered_map<std::wstring, GpuFrameEntry> nativeGpuFrames_;
     std::size_t gpuCacheBytes_ = 0u;
+    std::size_t gpuProxyBytes_ = 0u;
+    std::size_t nativeGpuBytes_ = 0u;
     std::uint64_t gpuUseCounter_ = 0u;
     std::atomic<std::size_t> maximumCacheBytes_{runtime::kMaximumCacheMegabytes * 1024u * 1024u};
     std::atomic<bool> sequenceBudgetMode_{false};

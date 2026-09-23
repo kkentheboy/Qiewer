@@ -31,7 +31,30 @@ prepare = DISPLAY.index("ID2D1Bitmap* replacementBitmap")
 commit = DISPLAY.index("currentImage_ = image")
 assert prepare < commit, "PDF replacement texture is not prepared before state mutation"
 assert "CreateBitmapForImage(*image, &replacementBitmap)" in DISPLAY
-assert "SafeRelease(bitmap_);\n        bitmap_ = replacementBitmap;" in DISPLAY
+
+# Presentation ownership is centralized so tiled and single-bitmap state are
+# retired together.  Keep both releases in the helper, in reset-then-bitmap
+# order, rather than relying on a stale inlined bitmap release at each caller.
+PRESENTATION_RELEASE = block(
+    "void ReleaseCurrentImagePresentation() noexcept {",
+    "void ReleaseComparePanePresentation(",
+)
+reset_tiled_presentation = PRESENTATION_RELEASE.index("normalTiledPresentation_.Reset();")
+release_bitmap = PRESENTATION_RELEASE.index("SafeRelease(bitmap_);")
+assert reset_tiled_presentation < release_bitmap, (
+    "current image presentation must reset tiled state before releasing bitmap state"
+)
+
+# The PDF replacement path must retire the old presentation before committing
+# the new bitmap.  Bound this check to the prepared replacement transaction so
+# an unrelated helper call cannot satisfy it.
+replacement_end = DISPLAY.index("\n        replacementBitmap = nullptr;", prepare)
+PDF_REPLACEMENT = DISPLAY[prepare:replacement_end]
+release_presentation = PDF_REPLACEMENT.index("ReleaseCurrentImagePresentation();")
+commit_replacement = PDF_REPLACEMENT.index("bitmap_ = replacementBitmap;")
+assert release_presentation < commit_replacement, (
+    "PDF replacement commits a bitmap before releasing the old presentation"
+)
 
 # A high-resolution raster swap must preserve the active and pending zoom, the
 # optional ease animation, and the image-space anchor in one coordinate change.

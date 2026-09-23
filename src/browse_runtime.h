@@ -11,13 +11,15 @@ struct BrowseNavigationState {
     int burstCount = 0;
     int lastDirection = 0;
     bool fast = false;
+    bool visualBurst = false;
 };
 
 BrowseNavigationState AdvanceBrowseNavigation(
     BrowseNavigationState state,
     int direction,
     std::uint64_t nowMs,
-    std::uint64_t burstWindowMs = 180u) noexcept;
+    std::uint64_t burstWindowMs = 180u,
+    bool persistentVisualBurst = false) noexcept;
 
 std::size_t WrapBrowseIndex(
     std::size_t currentIndex,

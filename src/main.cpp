@@ -41,6 +41,7 @@
 #include "toolbar_layout.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
+#include "tiled_presentation_layout.h"
 #include "split_geometry.h"
 #include "win32_dialogs.h"
 #include "advanced_preview_host.h"
@@ -215,7 +216,6 @@ constexpr UINT_PTR kNavigationFeedbackMissTimerId = 129;
 constexpr UINT kFullResolutionStableCommitMs = 200u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
-constexpr uint64_t kUltraLargeImagePixelsThreshold = 50'000'000ull;
 constexpr UINT kSettingsDebounceMs = 420;
 constexpr UINT kToolbarAutoHideDurationMs = 400;
 constexpr UINT kToolbarAutoShowDurationMs = 200;
@@ -1657,6 +1657,81 @@ void SafeRelease(T*& ptr) noexcept {
     }
 }
 
+struct D2dTiledPresentation {
+    struct Resource {
+        ID2D1Bitmap* bitmap = nullptr;
+        fasticc::TiledPresentationTile tile{};
+    };
+
+    D2dTiledPresentation() = default;
+    ~D2dTiledPresentation() { Reset(); }
+    D2dTiledPresentation(const D2dTiledPresentation&) = delete;
+    D2dTiledPresentation& operator=(const D2dTiledPresentation&) = delete;
+
+    D2dTiledPresentation(D2dTiledPresentation&& other) noexcept { MoveFrom(other); }
+    D2dTiledPresentation& operator=(D2dTiledPresentation&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            MoveFrom(other);
+        }
+        return *this;
+    }
+
+    void Reset() noexcept {
+        for (auto& resource : resources) SafeRelease(resource.bitmap);
+        resources.clear();
+        sourceImage.reset();
+        width = 0u;
+        height = 0u;
+        maximumBitmapSize = 0u;
+    }
+
+    bool Valid() const noexcept {
+        return !sourceImage.expired() && width != 0u && height != 0u && !resources.empty();
+    }
+
+    bool Matches(const DecodedImage* image) const noexcept {
+        if (!image || width != image->width || height != image->height) return false;
+        const std::shared_ptr<DecodedImage> source = sourceImage.lock();
+        return source && source.get() == image && !resources.empty();
+    }
+
+    void ShareFrom(const D2dTiledPresentation& other) {
+        Reset();
+        if (!other.Valid()) return;
+        sourceImage = other.sourceImage;
+        width = other.width;
+        height = other.height;
+        maximumBitmapSize = other.maximumBitmapSize;
+        resources.reserve(other.resources.size());
+        for (const auto& resource : other.resources) {
+            if (!resource.bitmap) continue;
+            resource.bitmap->AddRef();
+            resources.push_back(Resource{resource.bitmap, resource.tile});
+        }
+        if (resources.empty()) Reset();
+    }
+
+    std::weak_ptr<DecodedImage> sourceImage;
+    UINT width = 0u;
+    UINT height = 0u;
+    UINT maximumBitmapSize = 0u;
+    std::vector<Resource> resources;
+
+private:
+    void MoveFrom(D2dTiledPresentation& other) noexcept {
+        sourceImage = std::move(other.sourceImage);
+        width = other.width;
+        height = other.height;
+        maximumBitmapSize = other.maximumBitmapSize;
+        resources = std::move(other.resources);
+        other.sourceImage.reset();
+        other.width = 0u;
+        other.height = 0u;
+        other.maximumBitmapSize = 0u;
+    }
+};
+
 UINT CompareRunningCommandMessage() {
     static const UINT message = RegisterWindowMessageW(L"Qiewer.CompareRunning.v2");
     return message;
@@ -2095,6 +2170,33 @@ bool SendCompareTransferCommandFromWorker(
 
 bool HasExtension(const std::wstring& path, const std::initializer_list<const wchar_t*>& extensions) {
     return fasticc::HasExtension(path, extensions);
+}
+
+// Benchmark-only opt-in.  Normal launches retain the existing bounded-first-frame
+// policy; this exists solely to compare that policy against the same foreground
+// request decoded at native resolution.
+bool gBenchmarkDirectNativeLaunch = false;
+
+bool BenchmarkDirectNativeEnabled() noexcept {
+    if (gBenchmarkDirectNativeLaunch) return true;
+    const auto environmentEnabled = [](const wchar_t* name) noexcept {
+        wchar_t value[8]{};
+        const DWORD length = GetEnvironmentVariableW(
+            name, value, static_cast<DWORD>(std::size(value)));
+        return length > 0u && length < std::size(value) && value[0] != L'0';
+    };
+    // Keep the original internal name, and also accept the exact public A/B
+    // harness variable used by benchmark_direct_ab.py. The aliases are benchmark-
+    // only and never change normal launch policy.
+    return environmentEnabled(L"QIEWER_BENCHMARK_DIRECT_NATIVE") ||
+        environmentEnabled(L"QIEWER_BENCH_FORCE_DIRECT_NATIVE");
+}
+
+bool IsBenchmarkDirectNativeRasterPath(const std::wstring& path) {
+    return HasExtension(path, {
+        L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
+        L".tif", L".tiff", L".mpo", L".heic", L".heif", L".avif",
+        L".bmp", L".dib"});
 }
 
 bool IsRawExtension(const std::wstring& path) {
@@ -4091,6 +4193,7 @@ HRESULT DecodeWicDecoder(
     const bool wicCmykSource = SUCCEEDED(hr) && oriented &&
         SUCCEEDED(oriented->GetPixelFormat(&orientedPixelFormat)) &&
         fasticc::IsWicCmykPixelFormat(orientedPixelFormat);
+    image->sourceCmyk = wicCmykSource;
     if (wicCmykSource && image->srgbPixels.empty() && !(shouldCancel && shouldCancel())) {
         const HRESULT cmykHr = DecodeWicCmykSourceToSrgb(
             factory, frame, oriented, width, height, image->srgbPixels,
@@ -5998,6 +6101,7 @@ HRESULT DecodeImageFileLegacy(
                 draftImage->progressiveDraft = true;
                 draftImage->displayProxy = true;
                 draftImage->sequenceProxy = sequenceProxy;
+                draftImage->sourceCmyk = draftJpeg.cmyk;
 
                 if (draftJpeg.cmyk) {
                     HRESULT draftCmykHr = E_FAIL;
@@ -6067,6 +6171,7 @@ HRESULT DecodeImageFileLegacy(
             fastImage->height = fastJpeg.height;
             fastImage->sourceWidth = fastJpeg.sourceWidth ? fastJpeg.sourceWidth : fastJpeg.width;
             fastImage->sourceHeight = fastJpeg.sourceHeight ? fastJpeg.sourceHeight : fastJpeg.height;
+            fastImage->sourceCmyk = fastJpeg.cmyk;
             if (fastJpeg.cmyk) {
                 HRESULT cmykHr = E_FAIL;
                 bool embeddedProfileAccepted = false;
@@ -6577,9 +6682,9 @@ public:
         ClearGpuFrameCache();
         ClearEditBrowseFrameSnapshot();
         SafeRelease(cropDiscardBitmap_);
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         SafeRelease(splitLensBitmap_);
-        for (auto*& paneBitmap : compareSession_.PaneBitmap()) SafeRelease(paneBitmap);
+        for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) ReleaseComparePanePresentation(paneIndex);
         for (auto*& paneBitmap : compareSession_.InteractiveProxyBitmap()) SafeRelease(paneBitmap);
         for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
         SafeRelease(editDifferenceBitmap_);
@@ -6986,7 +7091,11 @@ private:
         compareSession_.CommitPaneSource(
             originalIndex, currentImage_, FileImageLoadSource(currentPath), originalIdentity);
         EnsureRenderTarget();
-        CreateBitmapForImage(compareSession_.PaneImage()[originalIndex], &compareSession_.PaneBitmap()[originalIndex]);
+        if (bitmap_) {
+            bitmap_->AddRef();
+            compareSession_.PaneBitmap()[originalIndex] = bitmap_;
+            compareTiledPresentation_[originalIndex].ShareFrom(normalTiledPresentation_);
+        }
         StartCompareEnterVisualAnimation(compareEntrySourceRect);
 
 
@@ -8354,6 +8463,7 @@ private:
                     compareDifferenceKeyDown_ = false;
                     if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(true);
                     navigationState_.fast = false;
+                    navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     // Alt-Tab/focus loss can swallow the navigation key-up that
@@ -8554,6 +8664,7 @@ private:
                 if (wParam == kViewportInteractionSettleTimerId) {
                     KillTimer(hwnd_, kViewportInteractionSettleTimerId);
                     ResumeSpeculativePrefetchAfterViewportInteraction(false);
+                    if (IsCompareVisualMode()) ScheduleNextCompareNativeWarmup();
                     return 0;
                 }
                 if (wParam == kFullResolutionStableCommitTimerId) {
@@ -8650,6 +8761,7 @@ private:
                         (!currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size() ||
                          !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
                     navigationState_.fast = false;
+                    navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
                     InvalidateFastBrowseFeedbackSession();
                     if (finalTargetNeedsForeground) {
@@ -8688,7 +8800,10 @@ private:
                 break;
 
             case WM_KEYDOWN:
+                navigationKeyAutoRepeat_ =
+                    (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
                 HandleKey(wParam);
+                navigationKeyAutoRepeat_ = false;
                 return 0;
 
             case WM_KEYUP:
@@ -8700,7 +8815,10 @@ private:
                 // normal shortcut dispatcher. Leave Alt+F4 and unrelated system
                 // keys to DefWindowProc so window/system behavior is unchanged.
                 if (wParam != VK_F4 && AnyConfiguredShortcutMatches(wParam)) {
+                    navigationKeyAutoRepeat_ =
+                        (static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) != 0u;
                     HandleKey(wParam);
+                    navigationKeyAutoRepeat_ = false;
                     return 0;
                 }
                 break;
@@ -10923,8 +11041,13 @@ private:
         if (!fasticc::VerboseDiagnosticsEnabled()) return;
         const std::size_t cpuBytes = imageCache_.CpuCacheBytesSnapshot();
         const std::size_t cpuCount = imageCache_.CpuCacheCountSnapshot();
+        const std::size_t cpuNativeCount = imageCache_.CpuNativeCountSnapshot();
+        const std::size_t cpuProxyCount = imageCache_.CpuProxyCountSnapshot();
         const std::size_t gpuBytes = imageCache_.GpuCacheBytesSnapshot();
+        const std::size_t gpuProxyBytes = imageCache_.GpuProxyBytesSnapshot();
+        const std::size_t gpuNativeBytes = imageCache_.NativeGpuBytesSnapshot();
         const std::size_t gpuCount = imageCache_.GpuFrameCount();
+        const std::size_t gpuNativeCount = imageCache_.NativeGpuFrameCount();
         const std::size_t queuedPrefetch = imageCache_.PendingPrefetchCount();
         const std::size_t inflightPrefetch = imageCache_.InFlightPrefetchCount();
         const std::size_t queuedThumbnail = imageCache_.PendingThumbnailPrefetchCount();
@@ -10978,10 +11101,15 @@ private:
             L" thumbnailInFlight=" + std::to_wstring(inflightThumbnail) +
             L" decoderContextsLive=" + std::to_wstring(decoderContextsLive) +
             L" cpuCacheCount=" + std::to_wstring(cpuCount) +
+            L" cpuProxyCount=" + std::to_wstring(cpuProxyCount) +
+            L" cpuNativeCount=" + std::to_wstring(cpuNativeCount) +
             L" cpuCacheBytes=" + std::to_wstring(cpuBytes) +
             L" thumbCacheCount=" + std::to_wstring(thumbnailCount) +
             L" thumbCacheBytes=" + std::to_wstring(thumbnailBytes) +
             L" gpuCacheCount=" + std::to_wstring(gpuCount) +
+            L" gpuNativeCount=" + std::to_wstring(gpuNativeCount) +
+            L" gpuProxyBytes=" + std::to_wstring(gpuProxyBytes) +
+            L" gpuNativeBytes=" + std::to_wstring(gpuNativeBytes) +
             L" gpuCacheBytes=" + std::to_wstring(gpuBytes) +
             L" currentDecodedBytes=" + std::to_wstring(currentDecodedBytes) +
             L" workingSetBytes=" + std::to_wstring(haveMemory ? memory.WorkingSetSize : 0u) +
@@ -11556,6 +11684,9 @@ private:
         navigationProcessFeedbackActive_ = false;
         navigationProcessFeedbackStartedAt_ = 0u;
         navigationProcessFeedbackLastAt_ = 0u;
+        navigationProcessPersistentRibbon_ = false;
+        navigationProcessPersistentReleasedAt_ = 0u;
+        navigationProcessCadenceMs_ = 250.0f;
         navigationAwaitingNewFrame_ = false;
         compareNavigationFeedbackRoleIndex_ = -1;
         compareNavigationHudWidth_.fill(0.0f);
@@ -11642,43 +11773,60 @@ void RefreshUiFeedbackTicker() {
 
 
 
+    float NavigationCadenceAcceleration() const noexcept {
+        const float cadenceMs = std::clamp(navigationProcessCadenceMs_, 50.0f, 300.0f);
+        return std::clamp((300.0f - cadenceMs) / 250.0f, 0.0f, 1.0f);
+    }
+
+    float NavigationMetadataBandTravelMs(bool persistentRibbon) const noexcept {
+        // Manual taps stay one-shot, but their travel speed follows the measured
+        // input cadence smoothly. A held-key repeat uses the same cadence model;
+        // entering persistent mode therefore never causes an artificial speed jump.
+        const float acceleration = NavigationCadenceAcceleration();
+        const float travelMs = 250.0f - 110.0f * acceleration;
+        return std::max(persistentRibbon ? 125.0f : 140.0f, travelMs);
+    }
+
     float NavigationMetadataBandExpansion() const noexcept {
         if (compareNavigationFeedbackRoleIndex_ >= 0) return 0.0f;
-        if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u) return 0.0f;
-        float burst = std::clamp((static_cast<float>(navigationProcessBurst_) - 1.0f) / 5.0f, 0.0f, 1.0f);
-        if (navigationState_.fast) burst = std::max(burst, 0.72f);
-        const ULONGLONG age = GetTickCount64() - navigationProcessFeedbackLastAt_;
-        // Keep the wide band briefly after the last key repeat, then contract it
-        // back to the normal browsing width before the whole indicator fades.
-        if (age <= 72u) return burst;
-        if (age >= 520u) return 0.0f;
-        const float remaining = std::clamp(1.0f -
-            static_cast<float>(age - 72u) / static_cast<float>(520u - 72u), 0.0f, 1.0f);
+        if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u ||
+            !navigationProcessPersistentRibbon_) return 0.0f;
+        const float burst = 0.62f + 0.28f * NavigationCadenceAcceleration();
+        if (navigationHeldKey_ != 0 && navigationProcessPersistentReleasedAt_ == 0u) return burst;
+        const ULONGLONG now = GetTickCount64();
+        const ULONGLONG releaseAge = navigationProcessPersistentReleasedAt_ != 0u &&
+            now >= navigationProcessPersistentReleasedAt_
+            ? now - navigationProcessPersistentReleasedAt_ : 0u;
+        // The wide ribbon belongs to the held key itself. Once the key is released
+        // it contracts quickly instead of looking like a self-running animation.
+        if (releaseAge >= 220u) return 0.0f;
+        const float remaining = std::clamp(1.0f - static_cast<float>(releaseAge) / 220.0f, 0.0f, 1.0f);
         return burst * EaseOutCubic(remaining);
     }
 
     float NavigationMetadataBandOpacity() const noexcept {
         if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u) return 0.0f;
         const ULONGLONG now = GetTickCount64();
-        const bool burst = navigationProcessBurst_ >= 2 || navigationState_.fast;
-        if (!burst) {
+        if (!navigationProcessPersistentRibbon_) {
             const ULONGLONG elapsed = now >= navigationProcessFeedbackStartedAt_
                 ? now - navigationProcessFeedbackStartedAt_ : 0u;
-            // One deliberate step is exactly one pass. The band is already fully
-            // outside the rounded pill at the end, so a second opacity tail only
-            // made the movement feel like an extra half-cycle.
-            return elapsed <= 250u ? 1.0f : 0.0f;
+            // Every manual tap is one pass. Cadence changes its speed, never its
+            // lifetime semantics, so two fast taps cannot become a looping band.
+            return static_cast<float>(elapsed) <= NavigationMetadataBandTravelMs(false) ? 1.0f : 0.0f;
         }
-        const ULONGLONG age = now - navigationProcessFeedbackLastAt_;
-        if (age <= 500u) return 1.0f;
-        if (age >= 760u) return 0.0f;
-        const float t = std::clamp(static_cast<float>(age - 500u) / 260.0f, 0.0f, 1.0f);
+        if (navigationHeldKey_ != 0 && navigationProcessPersistentReleasedAt_ == 0u) return 1.0f;
+        const ULONGLONG releaseAge = navigationProcessPersistentReleasedAt_ != 0u &&
+            now >= navigationProcessPersistentReleasedAt_
+            ? now - navigationProcessPersistentReleasedAt_ : 0u;
+        if (releaseAge <= 60u) return 1.0f;
+        if (releaseAge >= 280u) return 0.0f;
+        const float t = std::clamp(static_cast<float>(releaseAge - 60u) / 220.0f, 0.0f, 1.0f);
         return 1.0f - EaseOutCubic(t);
     }
 
     float NavigationCounterOpacity() const noexcept {
         if (!navigationProcessFeedbackActive_ || navigationProcessFeedbackLastAt_ == 0u) return 0.0f;
-        if (navigationProcessBurst_ < 2 && !navigationState_.fast) return 0.0f;
+        if (navigationProcessBurst_ < 2 && !navigationState_.visualBurst) return 0.0f;
         const ULONGLONG age = GetTickCount64() - navigationProcessFeedbackLastAt_;
         if (age >= kNavigationCounterHoldMs) return 0.0f;
         if (age <= 260u) return 1.0f;
@@ -11717,6 +11865,9 @@ void RefreshUiFeedbackTicker() {
             navigationAwaitingNewFrame_ = false;
             navigationProcessFeedbackStartedAt_ = 0u;
             navigationProcessFeedbackLastAt_ = 0u;
+            navigationProcessPersistentRibbon_ = false;
+            navigationProcessPersistentReleasedAt_ = 0u;
+            navigationProcessCadenceMs_ = 250.0f;
             return;
         }
         // A new browsing target owns the canvas immediately. Never let a short
@@ -11733,15 +11884,28 @@ void RefreshUiFeedbackTicker() {
         const int newBurst = burstOverride > 0
             ? burstOverride : std::max(1, navigationState_.burstCount);
         const ULONGLONG now = GetTickCount64();
+        const ULONGLONG previousFeedbackAt = navigationProcessFeedbackLastAt_;
+        const bool persistentRibbon = navigationState_.visualBurst;
+        float sampleMs = navigationInputCadenceMs_;
+        if (burstOverride > 0) {
+            sampleMs = previousFeedbackAt != 0u && now >= previousFeedbackAt &&
+                now - previousFeedbackAt <= 700u
+                ? static_cast<float>(std::clamp<ULONGLONG>(now - previousFeedbackAt, 50u, 300u))
+                : 250.0f;
+        }
+        navigationProcessCadenceMs_ = navigationProcessFeedbackActive_
+            ? navigationProcessCadenceMs_ * 0.45f + sampleMs * 0.55f
+            : sampleMs;
         const bool continueSameDirectionMotion = navigationProcessFeedbackActive_ &&
-            navigationProcessFeedbackLastAt_ != 0u && navigationProcessDirection_ == newDirection &&
-            now >= navigationProcessFeedbackLastAt_ && now - navigationProcessFeedbackLastAt_ <= 180u &&
-            (newBurst >= 2 || navigationState_.fast);
+            navigationProcessPersistentRibbon_ && persistentRibbon &&
+            previousFeedbackAt != 0u && navigationProcessDirection_ == newDirection &&
+            now >= previousFeedbackAt && now - previousFeedbackAt <= 300u;
         navigationProcessDirection_ = newDirection;
         navigationProcessBurst_ = newBurst;
-        // A single deliberate navigation gets exactly one left-to-right/right-to-left pass.
-        // Key-repeat in the same direction keeps one continuous motion epoch instead of
-        // restarting the band on every repeat, which previously looked like ~1.5 cycles.
+        navigationProcessPersistentRibbon_ = persistentRibbon;
+        navigationProcessPersistentReleasedAt_ = 0u;
+        // Discrete taps always start a new one-shot pass. Only repeated WM_KEYDOWN
+        // from a physically held navigation key keeps one continuous motion epoch.
         if (!continueSameDirectionMotion) navigationProcessFeedbackStartedAt_ = now;
         navigationProcessFeedbackLastAt_ = now;
         navigationProcessFeedbackActive_ = true;
@@ -15527,7 +15691,7 @@ void RefreshUiFeedbackTicker() {
         compareSession_.InvalidateLoadAndUpgrade(index);
         CancelCompareLoadIo(index);
         CancelCompareDetailUpgradeIo(index);
-        SafeRelease(compareSession_.PaneBitmap()[index]);
+        ReleaseComparePanePresentation(index);
         SafeRelease(compareSession_.InteractiveProxyBitmap()[index]);
         compareSession_.ClearInteractiveProxyImage(index);
         compareSession_.ClearPaneBusinessState(index);
@@ -18321,8 +18485,10 @@ void RefreshUiFeedbackTicker() {
         // must remain completely intact.
         EnsureRenderTarget();
         ID2D1Bitmap* replacementBitmap = preparedBitmap;
+        D2dTiledPresentation replacementTiledPresentation;
         if (!replacementBitmap) {
-            const HRESULT bitmapHr = CreateBitmapForImage(*image, &replacementBitmap);
+            const HRESULT bitmapHr = PrepareD2dPresentation(
+                image, &replacementBitmap, replacementTiledPresentation);
             if (FAILED(bitmapHr) || !replacementBitmap) {
                 SafeRelease(replacementBitmap);
                 return false;
@@ -18366,9 +18532,10 @@ void RefreshUiFeedbackTicker() {
             ApplyConfiguredInitialView();
             pendingDefaultView_ = false;
         }
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
         replacementBitmap = nullptr;
+        normalTiledPresentation_ = std::move(replacementTiledPresentation);
         diskBaselineImage_ = currentImage_;
         BeginImagePresentationEpoch(L"clipboard");
         firstDrawPresentationSerial_ = presentationSerial_;
@@ -18550,6 +18717,7 @@ void RefreshUiFeedbackTicker() {
         }
         bitmap_->AddRef();
         compareSession_.PaneBitmap()[originalIndex] = bitmap_;
+        compareTiledPresentation_[originalIndex].ShareFrom(normalTiledPresentation_);
         StopGifAnimation(false);
         StartCompareEnterVisualAnimation(compareEntrySourceRect);
 
@@ -19045,6 +19213,7 @@ void RefreshUiFeedbackTicker() {
         ResetCompareTransforms();
         bitmap_->AddRef();
         compareSession_.PaneBitmap()[originalIndex] = bitmap_;
+        compareTiledPresentation_[originalIndex].ShareFrom(normalTiledPresentation_);
         StopGifAnimation(false);
         ResetCompareEmptyPickerState();
 
@@ -19109,6 +19278,7 @@ void RefreshUiFeedbackTicker() {
         }
         bitmap_->AddRef();
         compareSession_.PaneBitmap()[originalIndex] = bitmap_;
+        compareTiledPresentation_[originalIndex].ShareFrom(normalTiledPresentation_);
         StopGifAnimation(false);
         StartCompareEnterVisualAnimation(compareEntrySourceRect);
         RefreshCompareLayoutButtonVisuals();
@@ -20343,8 +20513,12 @@ void RefreshUiFeedbackTicker() {
         if (!output) return false;
         *output = nullptr;
         if (path.empty() || !image || SequenceActive() || IsCompareVisualMode()) return false;
+        const bool nativeDetail = !image->displayProxy && !image->sequenceProxy && !image->IsAnimated();
         GpuFrameEntry found{};
-        if (!imageCache_.PeekGpuFrame(path, found) || found.sequence || !found.bitmap ||
+        const bool cached = nativeDetail
+            ? imageCache_.PeekNativeGpuFrame(path, found)
+            : imageCache_.PeekGpuFrame(path, found);
+        if (!cached || found.sequence || !found.bitmap ||
             found.width != image->width || found.height != image->height) {
             return false;
         }
@@ -20356,7 +20530,10 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         GpuFrameEntry touched{};
-        if (!imageCache_.TouchGpuFrame(path, touched) || !touched.bitmap) return false;
+        const bool touchedReady = nativeDetail
+            ? imageCache_.TouchNativeGpuFrame(path, touched)
+            : imageCache_.TouchGpuFrame(path, touched);
+        if (!touchedReady || !touched.bitmap) return false;
         touched.bitmap->AddRef();
         *output = touched.bitmap;
         return true;
@@ -20368,7 +20545,7 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord* knownIdentity = nullptr) {
         ID2D1Bitmap* replacement = nullptr;
         if (!AcquireNormalGpuBitmap(path, image, &replacement, knownIdentity) || !replacement) return false;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacement;
         imageCache_.SetCurrentCachePath(path);
         return true;
@@ -20379,26 +20556,30 @@ void RefreshUiFeedbackTicker() {
         const std::shared_ptr<DecodedImage>& image,
         const FileIdentityRecord* knownIdentity = nullptr) {
         if (path.empty() || !image || SequenceActive() || IsCompareVisualMode()) return false;
-        // Source-resolution detail is transient current-view state. Never let a
-        // huge 40-60MP texture replace the bounded browsing proxy in the normal
-        // GPU cache; the proxy is what makes the next wheel/Fit transition cheap.
-        if (!image->displayProxy &&
-            std::max(image->width, image->height) > fasticc::kMaximumInteractivePreviewEdge) {
-            return false;
-        }
+        const bool nativeDetail = !image->displayProxy && !image->sequenceProxy && !image->IsAnimated();
         FileIdentityRecord queriedIdentity{};
         if (!knownIdentity) queriedIdentity = CachedFolderIdentity(path);
         const FileIdentityRecord& identity = knownIdentity ? *knownIdentity : queriedIdentity;
         if (!identity.valid) return false;
         GpuFrameEntry existing{};
-        if (imageCache_.PeekGpuFrame(path, existing)) {
+        const bool hasExisting = nativeDetail
+            ? imageCache_.PeekNativeGpuFrame(path, existing)
+            : imageCache_.PeekGpuFrame(path, existing);
+        if (hasExisting) {
             if (!existing.sequence && existing.bitmap &&
                 existing.width == image->width && existing.height == image->height &&
                 existing.identity.valid && SameFileIdentity(identity, existing.identity)) {
                 GpuFrameEntry touched{};
-                return imageCache_.TouchGpuFrame(path, touched) && touched.bitmap != nullptr;
+                const bool touchedReady = nativeDetail
+                    ? imageCache_.TouchNativeGpuFrame(path, touched)
+                    : imageCache_.TouchGpuFrame(path, touched);
+                return touchedReady && touched.bitmap != nullptr;
             }
-            RemoveGpuFrameCacheEntry(path);
+            // An identity mismatch invalidates both quality levels. A mere size
+            // mismatch only replaces the selected quality slot below.
+            if (!existing.identity.valid || !SameFileIdentity(identity, existing.identity)) {
+                RemoveGpuFrameCacheEntry(path);
+            }
         }
         ID2D1Bitmap* uploaded = nullptr;
         if (SamePath(path, CurrentSourcePath()) && bitmap_ &&
@@ -20415,9 +20596,163 @@ void RefreshUiFeedbackTicker() {
         entry.bytes = static_cast<size_t>(image->width) * image->height * 4u;
         entry.identity = identity;
         entry.sequence = false;
+        entry.nativeDetail = nativeDetail;
         imageCache_.StoreGpuFrame(path, entry, [](ID2D1Bitmap* bitmap) { SafeRelease(bitmap); });
         TrimGpuFrameCache();
-        return imageCache_.HasGpuFrame(path);
+        return nativeDetail ? imageCache_.HasNativeGpuFrame(path) : imageCache_.HasGpuFrame(path);
+    }
+
+    void ReleaseCurrentImagePresentation() noexcept {
+        normalTiledPresentation_.Reset();
+        SafeRelease(bitmap_);
+    }
+
+    void ReleaseComparePanePresentation(std::size_t index) noexcept {
+        if (index >= compareTiledPresentation_.size()) return;
+        compareTiledPresentation_[index].Reset();
+        SafeRelease(compareSession_.PaneBitmap()[index]);
+    }
+
+    bool RequiresTiledD2dPresentation(const DecodedImage& image) const noexcept {
+        if (!renderTarget_ || image.width == 0u || image.height == 0u) return false;
+        const UINT maximumBitmapSize = renderTarget_->GetMaximumBitmapSize();
+        return maximumBitmapSize > 0u &&
+            (image.width > maximumBitmapSize || image.height > maximumBitmapSize);
+    }
+
+    HRESULT CreatePresentationMarkerBitmap(ID2D1Bitmap** output) {
+        if (!output) return E_POINTER;
+        *output = nullptr;
+        if (!renderTarget_) return E_FAIL;
+        const DWORD transparentPixel = 0u;
+        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        return renderTarget_->CreateBitmap(
+            D2D1::SizeU(1u, 1u), &transparentPixel, sizeof(transparentPixel), properties, output);
+    }
+
+    HRESULT CreateTiledD2dPresentation(
+        const std::shared_ptr<DecodedImage>& image,
+        D2dTiledPresentation& output) {
+        output.Reset();
+        if (!image || image->width == 0u || image->height == 0u ||
+            image->width > std::numeric_limits<UINT>::max() / 4u) return E_INVALIDARG;
+        HRESULT hr = EnsureRenderTarget();
+        if (FAILED(hr) || !renderTarget_) return FAILED(hr) ? hr : E_FAIL;
+        const UINT maximumBitmapSize = renderTarget_->GetMaximumBitmapSize();
+        if (maximumBitmapSize == 0u ||
+            (image->width <= maximumBitmapSize && image->height <= maximumBitmapSize)) {
+            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+
+        const std::vector<BYTE>& normalPixels = image->displayPixels.empty()
+            ? image->srgbPixels : image->displayPixels;
+        const std::uint64_t requiredBytes = static_cast<std::uint64_t>(image->width) * image->height * 4ull;
+        if (requiredBytes > normalPixels.size()) return E_INVALIDARG;
+        std::vector<BYTE> blackWhitePixels;
+        const std::size_t required = static_cast<std::size_t>(requiredBytes);
+        const std::vector<BYTE>* srgb = image->srgbPixels.size() >= required ? &image->srgbPixels : nullptr;
+        const std::vector<BYTE>* pixels = &normalPixels;
+        if (blackWhitePreview_ && BuildBlackWhitePreviewPixels(
+                image->width, image->height, normalPixels, srgb, blackWhitePixels)) {
+            pixels = &blackWhitePixels;
+        }
+
+        const auto layout = fasticc::BuildTiledPresentationLayout(
+            image->width, image->height, maximumBitmapSize);
+        if (layout.empty()) return E_FAIL;
+        D2dTiledPresentation prepared;
+        prepared.sourceImage = image;
+        prepared.width = image->width;
+        prepared.height = image->height;
+        prepared.maximumBitmapSize = maximumBitmapSize;
+        prepared.resources.reserve(layout.size());
+        const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        const UINT sourcePitch = image->width * 4u;
+        for (const auto& tile : layout) {
+            const std::uint64_t pixelOffset =
+                (static_cast<std::uint64_t>(tile.uploadY) * image->width + tile.uploadX) * 4ull;
+            if (pixelOffset >= pixels->size()) return E_INVALIDARG;
+            ID2D1Bitmap* tileBitmap = nullptr;
+            hr = renderTarget_->CreateBitmap(
+                D2D1::SizeU(tile.uploadWidth, tile.uploadHeight),
+                pixels->data() + static_cast<std::size_t>(pixelOffset),
+                sourcePitch,
+                properties,
+                &tileBitmap);
+            if (FAILED(hr) || !tileBitmap) {
+                SafeRelease(tileBitmap);
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+            prepared.resources.push_back(D2dTiledPresentation::Resource{tileBitmap, tile});
+        }
+        output = std::move(prepared);
+        return S_OK;
+    }
+
+    HRESULT PrepareD2dPresentation(
+        const std::shared_ptr<DecodedImage>& image,
+        ID2D1Bitmap** bitmapOutput,
+        D2dTiledPresentation& tiledOutput) {
+        if (!image || !bitmapOutput) return E_INVALIDARG;
+        *bitmapOutput = nullptr;
+        tiledOutput.Reset();
+        HRESULT hr = EnsureRenderTarget();
+        if (FAILED(hr) || !renderTarget_) return FAILED(hr) ? hr : E_FAIL;
+        if (!RequiresTiledD2dPresentation(*image)) {
+            return CreateBitmapForImage(*image, bitmapOutput);
+        }
+        hr = CreateTiledD2dPresentation(image, tiledOutput);
+        if (FAILED(hr)) return hr;
+        hr = CreatePresentationMarkerBitmap(bitmapOutput);
+        if (FAILED(hr) || !*bitmapOutput) {
+            SafeRelease(*bitmapOutput);
+            tiledOutput.Reset();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"TILED_PRESENT",
+                L"prepared " + std::to_wstring(image->width) + L"x" + std::to_wstring(image->height) +
+                L" max=" + std::to_wstring(tiledOutput.maximumBitmapSize) +
+                L" tiles=" + std::to_wstring(tiledOutput.resources.size()));
+        }
+        return S_OK;
+    }
+
+    void DrawTiledD2dPresentation(
+        const D2dTiledPresentation& presentation,
+        const D2D1_RECT_F& destination,
+        float opacity,
+        D2D1_BITMAP_INTERPOLATION_MODE interpolation) {
+        if (!renderTarget_ || !presentation.Valid()) return;
+        const float destinationWidth = destination.right - destination.left;
+        const float destinationHeight = destination.bottom - destination.top;
+        if (destinationWidth == 0.0f || destinationHeight == 0.0f) return;
+        const float scaleX = destinationWidth / static_cast<float>(presentation.width);
+        const float scaleY = destinationHeight / static_cast<float>(presentation.height);
+        for (const auto& resource : presentation.resources) {
+            if (!resource.bitmap) continue;
+            const auto& tile = resource.tile;
+            const D2D1_RECT_F tileDestination = D2D1::RectF(
+                destination.left + static_cast<float>(tile.x) * scaleX,
+                destination.top + static_cast<float>(tile.y) * scaleY,
+                destination.left + static_cast<float>(tile.x + tile.width) * scaleX,
+                destination.top + static_cast<float>(tile.y + tile.height) * scaleY);
+            renderTarget_->DrawBitmap(
+                resource.bitmap,
+                tileDestination,
+                opacity,
+                interpolation,
+                D2D1::RectF(
+                    static_cast<float>(tile.sourceOffsetX),
+                    static_cast<float>(tile.sourceOffsetY),
+                    static_cast<float>(tile.sourceOffsetX + tile.width),
+                    static_cast<float>(tile.sourceOffsetY + tile.height)));
+        }
     }
 
     HRESULT CreateBitmapForImage(const DecodedImage& image, ID2D1Bitmap** output) {
@@ -20553,7 +20888,7 @@ void RefreshUiFeedbackTicker() {
         if (!imageCache_.TouchGpuFrame(path, found) || !found.bitmap) {
             return false;
         }
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         found.bitmap->AddRef();
         bitmap_ = found.bitmap;
         return true;
@@ -20571,7 +20906,18 @@ void RefreshUiFeedbackTicker() {
         const UINT maximumBitmapSize = renderTarget_->GetMaximumBitmapSize();
         if ((maximumBitmapSize > 0u) &&
             (currentImage_->width > maximumBitmapSize || currentImage_->height > maximumBitmapSize)) {
-            return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+            if (currentImage_->IsAnimated()) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+            ID2D1Bitmap* marker = nullptr;
+            D2dTiledPresentation tiled;
+            hr = PrepareD2dPresentation(currentImage_, &marker, tiled);
+            if (SUCCEEDED(hr) && marker && tiled.Valid()) {
+                ReleaseCurrentImagePresentation();
+                bitmap_ = marker;
+                normalTiledPresentation_ = std::move(tiled);
+                return S_OK;
+            }
+            SafeRelease(marker);
+            return FAILED(hr) ? hr : E_FAIL;
         }
         const D2D1_BITMAP_PROPERTIES properties = D2D1::BitmapProperties(
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
@@ -20581,7 +20927,7 @@ void RefreshUiFeedbackTicker() {
             D2D1::SizeU(currentImage_->width, currentImage_->height),
             pixels.data(), static_cast<UINT>(currentImage_->width * 4u), properties, &replacement);
         if (SUCCEEDED(hr) && replacement) {
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             bitmap_ = replacement;
         } else {
             SafeRelease(replacement);
@@ -23021,6 +23367,8 @@ void RefreshUiFeedbackTicker() {
                             side.right - UiF(12.0f), (side.top + side.bottom) * 0.5f + UiF(28.0f)), hintBrush);
                 }
             } else if (drawImage && drawBitmap && !waitForOriginalEnter) {
+                const bool useTiledPresentation = !showDifference &&
+                    compareTiledPresentation_[index].Matches(drawImage.get());
                 D2D1_RECT_F destination = ComparePaneDestination(*drawImage, side, pane);
                 if (workspaceMode_ == WorkspaceMode::Compare && visualRole == CompareRole::Original &&
                     compareEnterVisualActive_) {
@@ -23046,7 +23394,12 @@ void RefreshUiFeedbackTicker() {
                     CompareRoleAtPane(pane) == edgeCompareCommitFadeRole_) {
                     paneOpacity *= EdgeCompareCommitFadeOpacity();
                 }
-                renderTarget_->DrawBitmap(drawBitmap, destination, paneOpacity, interpolation);
+                if (useTiledPresentation) {
+                    DrawTiledD2dPresentation(
+                        compareTiledPresentation_[index], destination, paneOpacity, interpolation);
+                } else {
+                    renderTarget_->DrawBitmap(drawBitmap, destination, paneOpacity, interpolation);
+                }
                 if (!showDifference && compareNavigationDrawMetricPending_[index] && compareNavigationInputQpc_[index] != 0) {
                     const std::int64_t drawnAt = fasticc::QueryPerformanceTicks();
                     if (drawnAt >= compareNavigationInputQpc_[index]) {
@@ -23359,23 +23712,14 @@ void RefreshUiFeedbackTicker() {
         const float widthRatio = 0.26f + 0.30f * expansion;
         const float bandWidth = std::max(UiF(24.0f), boxWidth * widthRatio);
         const ULONGLONG now = GetTickCount64();
-        const bool burst = navigationProcessBurst_ >= 2 || navigationState_.fast;
-        const ULONGLONG age = now >= navigationProcessFeedbackLastAt_
-            ? now - navigationProcessFeedbackLastAt_ : 0u;
-        const ULONGLONG motionNow = burst && !navigationState_.fast && age > 90u
-            ? navigationProcessFeedbackLastAt_ + 90u : now;
-        const ULONGLONG motionElapsed = motionNow >= navigationProcessFeedbackStartedAt_
-            ? motionNow - navigationProcessFeedbackStartedAt_ : 0u;
+        const ULONGLONG motionElapsed = now >= navigationProcessFeedbackStartedAt_
+            ? now - navigationProcessFeedbackStartedAt_ : 0u;
+        const float travelMs = NavigationMetadataBandTravelMs(navigationProcessPersistentRibbon_);
         float phase = 0.0f;
-        if (burst) {
-            float acceleration = std::clamp(
-                (static_cast<float>(navigationProcessBurst_) - 1.0f) / 6.0f, 0.0f, 1.0f);
-            if (navigationState_.fast) acceleration = std::max(acceleration, 0.55f);
-            const float travelMs = 235.0f - 115.0f * EaseOutCubic(acceleration);
+        if (navigationProcessPersistentRibbon_) {
             phase = std::fmod(static_cast<float>(motionElapsed), travelMs) / travelMs;
         } else {
-            constexpr float kSingleTravelMs = 250.0f;
-            phase = std::clamp(static_cast<float>(motionElapsed) / kSingleTravelMs, 0.0f, 1.0f);
+            phase = std::clamp(static_cast<float>(motionElapsed) / travelMs, 0.0f, 1.0f);
         }
         const float directionalPhase = navigationProcessDirection_ < 0 ? 1.0f - phase : phase;
 
@@ -23811,7 +24155,11 @@ void RefreshUiFeedbackTicker() {
                     destination = DestinationRectForInspectionImage(
                         editDifferenceImage_->width, editDifferenceImage_->height);
                 }
-                const D2D1_SIZE_U sourceSize = displayBitmap->GetPixelSize();
+                const bool useTiledPresentation = displayBitmap == bitmap_ &&
+                    normalTiledPresentation_.Matches(currentImage_.get());
+                const D2D1_SIZE_U sourceSize = useTiledPresentation
+                    ? D2D1::SizeU(normalTiledPresentation_.width, normalTiledPresentation_.height)
+                    : displayBitmap->GetPixelSize();
                 D2D1_BITMAP_INTERPOLATION_MODE interpolation =
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
                 if (displayBitmap == bitmap_ && !IsChromaMode() && currentImage_ && !currentImage_->displayProxy &&
@@ -23846,9 +24194,14 @@ void RefreshUiFeedbackTicker() {
                     }
                     renderTarget_->SetTransform(visualTransform * previousTransform);
                 }
-                renderTarget_->DrawBitmap(
-                    displayBitmap, destination, drawOpacity, interpolation,
-                    D2D1::RectF(0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height)));
+                if (useTiledPresentation) {
+                    DrawTiledD2dPresentation(
+                        normalTiledPresentation_, destination, drawOpacity, interpolation);
+                } else {
+                    renderTarget_->DrawBitmap(
+                        displayBitmap, destination, drawOpacity, interpolation,
+                        D2D1::RectF(0.0f, 0.0f, static_cast<float>(sourceSize.width), static_cast<float>(sourceSize.height)));
+                }
                 if (std::fabs(rotationAngle) > 0.01f || flipAnimating) renderTarget_->SetTransform(previousTransform);
                 if (!editInspectionPresentation && IsCropMode()) DrawCropOverlay(destination);
                 if (!editInspectionPresentation && IsSplitMode()) DrawSplitOverlay(destination);
@@ -23957,8 +24310,8 @@ void RefreshUiFeedbackTicker() {
                 StopTemporaryGroupGapAnimation();
                 ResetTemporaryGroupPointerState(false);
                 StopCropDiscardVisualAnimation();
-                        SafeRelease(bitmap_);
-                for (auto*& paneBitmap : compareSession_.PaneBitmap()) SafeRelease(paneBitmap);
+                        ReleaseCurrentImagePresentation();
+                for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) ReleaseComparePanePresentation(paneIndex);
                 for (auto*& paneBitmap : compareDifferenceBitmap_) SafeRelease(paneBitmap);
                 SafeRelease(editDifferenceBitmap_);
                 SafeRelease(editOriginalInspectBitmap_);
@@ -25224,22 +25577,10 @@ void RefreshUiFeedbackTicker() {
         // loads are not permanently forced onto the tiny browse proxy path.
         if (navigationHeldKey_ == 0) {
             navigationState_.fast = false;
+            navigationState_.visualBurst = false;
             navigationState_.burstCount = 0;
         }
         return false;
-    }
-
-    bool CurrentProxyNeedsAutomaticNativeUpgrade() {
-        if (!currentImage_ || !currentImageMatchesSource_ || !currentImage_->displayProxy ||
-            currentImage_->IsAnimated()) return false;
-        const std::wstring path = CurrentSourcePath();
-        if (path.empty() || IsRawExtension(path) || IsPsdExtension(path) || IsAiExtension(path)) return false;
-        const auto route = qiewer::integration::DecideBrowseRoute(path, false);
-        if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) return false;
-        const UINT sourceWidth = currentImage_->sourceWidth != 0u ? currentImage_->sourceWidth : currentImage_->width;
-        const UINT sourceHeight = currentImage_->sourceHeight != 0u ? currentImage_->sourceHeight : currentImage_->height;
-        const std::uint64_t sourcePixels = static_cast<std::uint64_t>(sourceWidth) * sourceHeight;
-        return sourcePixels > kUltraLargeImagePixelsThreshold;
     }
 
     bool CurrentSettledProxyNeedsNativeUpgrade() {
@@ -25282,10 +25623,14 @@ void RefreshUiFeedbackTicker() {
             currentImage_->sourceHeight != 0u ? currentImage_->sourceHeight : currentImage_->height);
 
         const bool boundedForeground = ShouldUseForegroundRasterPreview(path) || IsRawExtension(path);
-        // Explorer cache-only navigation frames know their thumbnail dimensions
-        // but not necessarily the source dimensions. Any <= fast-browse-edge proxy
-        // is therefore considered transient and promoted once navigation settles.
+        // A rapid-browse 720px proxy is already the Fast Proxy stage for ordinary
+        // static raster. After settle, go directly to Native instead of inserting
+        // a second medium proxy. RAW/PSD/editable raster and HEIC/HEIF/AVIF keep
+        // their existing specialized bounded path until format-specific A/B data
+        // proves that skipping it is safe.
         if (currentImage_->displayProxy && currentEdge <= kFastBrowsePreviewEdge) {
+            const bool specializedBoundedPath = boundedForeground;
+            if (!specializedBoundedPath) return false;
             requestedEdge = boundedForeground ? ForegroundPreviewEdgeForPath(path) : 0u;
             return requestedEdge == 0u || requestedEdge > currentEdge + 32u;
         }
@@ -25305,23 +25650,41 @@ void RefreshUiFeedbackTicker() {
         return requestedEdge > currentEdge + 32u && sourceEdge > currentEdge;
     }
 
+    bool ScheduleCurrentNativeCacheHitIfAvailable() {
+        if (navigationState_.fast || navigationHeldKey_ != 0 || !currentImage_ ||
+            !currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size()) return false;
+        const std::wstring path = files_[currentIndex_];
+        const std::uint64_t generation = imageLoad_.CurrentGeneration();
+        if (path.empty() || generation == 0u) return false;
+        const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
+        if (!currentIdentity.valid) return false;
+        const fasticc::CpuNativeLookupResult cached =
+            imageCache_.LookupNativeCpuImage(path, currentIdentity);
+        if (!cached.image || cached.image->displayProxy || cached.image->sequenceProxy ||
+            cached.image->fromRawPreview || cached.image->IsAnimated()) return false;
+
+        auto ready = std::make_unique<AsyncLoadResult>();
+        ready->generation = generation;
+        ready->path = path;
+        ready->result = S_OK;
+        ready->backgroundUpgrade = true;
+        ready->upgradeEpoch = imageLoad_.CurrentUpgradeEpoch();
+        ready->identity = cached.identity;
+        ready->image = cached.image;
+        ready->decodeSource = L"native-cpu-cache-settle-hit";
+        ready->ticket = viewerPipeline_.Begin(
+            fasticc::ViewerPipelineLane::Upgrade,
+            ToLower(std::filesystem::path(path).lexically_normal().wstring()));
+        SchedulePendingFullResolutionCommit(std::move(ready));
+        fasticc::AppendDiagnosticLogVerbose(
+            L"UPGRADE_CACHE_HIT", L"reuse native without decode path=" + path);
+        return true;
+    }
+
     void PromoteSettledBrowsePreviewIfNeeded() {
         const std::wstring path = CurrentSourcePath();
         const std::uint64_t generation = imageLoad_.CurrentGeneration();
         if (path.empty() || generation == 0u) return;
-
-        if (CurrentProxyNeedsAutomaticNativeUpgrade()) {
-            constexpr UINT kAutomaticNativeSentinel = std::numeric_limits<UINT>::max();
-            if (settledProxyPromotionGeneration_ == generation &&
-                settledProxyPromotionRequestedEdge_ == kAutomaticNativeSentinel) return;
-            settledProxyPromotionGeneration_ = generation;
-            settledProxyPromotionRequestedEdge_ = kAutomaticNativeSentinel;
-            // Do not run another bounded 2560px quality pass for >50 MP images.
-            // Keep the first-paint proxy visible and go straight to source pixels
-            // on the dedicated latest-wins upgrade worker after a short settle.
-            ArmCurrentFullUpgrade(250u, 0u);
-            return;
-        }
 
         UINT requestedEdge = 0u;
         if (!CurrentBrowseProxyNeedsSettledPromotion(requestedEdge)) {
@@ -25331,7 +25694,10 @@ void RefreshUiFeedbackTicker() {
             // 200 ms presentation gate decides when it may replace the proxy.
             // PSD/AI remain demand-driven because their full document path is an
             // intentionally heavyweight document render rather than raster detail.
-            if (CurrentSettledProxyNeedsNativeUpgrade()) ArmCurrentFullUpgrade(250u, 0u);
+            if (CurrentSettledProxyNeedsNativeUpgrade() &&
+                !ScheduleCurrentNativeCacheHitIfAvailable()) {
+                ArmCurrentFullUpgrade(250u, 0u);
+            }
             return;
         }
         if (settledProxyPromotionGeneration_ == generation &&
@@ -25356,6 +25722,9 @@ void RefreshUiFeedbackTicker() {
     void EndBrowseKeyHold(WPARAM key) {
         if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return;
         const bool wasFastNavigation = navigationState_.fast || navigationState_.burstCount >= 2;
+        if (navigationProcessPersistentRibbon_) {
+            navigationProcessPersistentReleasedAt_ = GetTickCount64();
+        }
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
         if (wasFastNavigation && fastBrowseFeedbackSessionActive_) {
@@ -25400,8 +25769,8 @@ void RefreshUiFeedbackTicker() {
         // DecodedImage source pixels, edit state or save state are modified.
         ClearThumbnailBitmaps();
         ClearGpuFrameCache();
-        SafeRelease(bitmap_);
-        for (auto*& paneBitmap : compareSession_.PaneBitmap()) SafeRelease(paneBitmap);
+        ReleaseCurrentImagePresentation();
+        for (std::size_t paneIndex = 0u; paneIndex < compareSession_.PaneBitmap().size(); ++paneIndex) ReleaseComparePanePresentation(paneIndex);
         SafeRelease(autoOptimizeBitmap_);
         SafeRelease(chromaPreviewBitmap_);
         SafeRelease(splitLensBitmap_);
@@ -26316,10 +26685,19 @@ void RefreshUiFeedbackTicker() {
         }
         if (IsCompareVisualMode()) {
             for (std::size_t pane = 0; pane < compareSession_.PaneImage().size(); ++pane) {
-                SafeRelease(compareSession_.PaneBitmap()[pane]);
+                ReleaseComparePanePresentation(pane);
                 SafeRelease(compareSession_.InteractiveProxyBitmap()[pane]);
                 SafeRelease(compareDifferenceBitmap_[pane]);
-                if (compareSession_.PaneImage()[pane]) CreateBitmapForImage(compareSession_.PaneImage()[pane], &compareSession_.PaneBitmap()[pane]);
+                if (compareSession_.PaneImage()[pane]) {
+                    ID2D1Bitmap* paneBitmap = nullptr;
+                    D2dTiledPresentation paneTiledPresentation;
+                    if (SUCCEEDED(PrepareD2dPresentation(
+                            compareSession_.PaneImage()[pane], &paneBitmap, paneTiledPresentation)) &&
+                        paneBitmap) {
+                        compareSession_.PaneBitmap()[pane] = paneBitmap;
+                        compareTiledPresentation_[pane] = std::move(paneTiledPresentation);
+                    }
+                }
                 if (compareDifferencePreviewActive_ && compareDifferenceImage_[pane]) {
                     CreateDifferenceBitmap(*compareDifferenceImage_[pane], &compareDifferenceBitmap_[pane]);
                 }
@@ -26342,7 +26720,7 @@ void RefreshUiFeedbackTicker() {
             LoadCurrent();
             return;
         }
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         if (FAILED(RecreateD2DBitmap())) {
             SetErrorTitle(L"无法重建显示图像");
             return;
@@ -26672,6 +27050,17 @@ void RefreshUiFeedbackTicker() {
         ResetEmbeddedAnimationSequenceState();
         ClearGpuFrameCache();
         DeferFolderScanUntilVisibleFrame(path, scanGeneration);
+        if (predecodedImage && BenchmarkDirectNativeEnabled() &&
+            IsBenchmarkDirectNativeRasterPath(path)) {
+            // The startup resolver is deliberately allowed to predecode a bounded
+            // first frame for ordinary launches.  A Direct-Native A/B leg must not
+            // present that frame, so hand control back to the existing foreground
+            // full-resolution lane below.
+            fasticc::AppendDiagnosticLog(
+                L"BENCHMARK_DIRECT_NATIVE",
+                L"mode=enabled action=discard-startup-predecode path=" + path);
+            predecodedImage.reset();
+        }
         if (predecodedImage) {
             CommitPredecodedInitialImage(path, std::move(predecodedImage));
         } else {
@@ -26904,7 +27293,7 @@ void RefreshUiFeedbackTicker() {
             currentSourceInfoPath_.clear();
             currentSourceFileSize_ = 0u;
             currentSourceFileSizeKnown_ = false;
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             deleteVisualActive_ = false;
             deleteVisualPath_.clear();
             deleteVisualDirection_ = 1;
@@ -27333,7 +27722,7 @@ void RefreshUiFeedbackTicker() {
                 : E_FAIL;
             if (SUCCEEDED(fallbackHr) && replacement &&
                 SamePath(fallbackPath, CurrentSourcePath())) {
-                SafeRelease(bitmap_);
+                ReleaseCurrentImagePresentation();
                 bitmap_ = replacement;
                 replacement = nullptr;
                 currentImage_ = fallbackImage;
@@ -27391,7 +27780,7 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(finalBitmap);
             return;
         }
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = finalBitmap;
         currentImage_ = image;
         currentImageMatchesSource_ = true;
@@ -27501,6 +27890,7 @@ void RefreshUiFeedbackTicker() {
         // completes, so mutating currentImage_ first can otherwise create a false
         // "new source + old GPU bitmap" presentation after an upload failure.
         ID2D1Bitmap* preparedBitmap = nullptr;
+        D2dTiledPresentation preparedTiledPresentation;
         const bool usedNormalGpuCache = !SequenceActive() && !IsCompareVisualMode() &&
             AcquireNormalGpuBitmap(displayedPath, image, &preparedBitmap, knownIdentity);
         if (!usedNormalGpuCache && ShouldUseCooperativePresentation(image)) {
@@ -27512,11 +27902,12 @@ void RefreshUiFeedbackTicker() {
         }
         const HRESULT hr = usedNormalGpuCache
             ? S_OK
-            : CreateBitmapForImage(*image, &preparedBitmap);
+            : PrepareD2dPresentation(image, &preparedBitmap, preparedTiledPresentation);
         if (SUCCEEDED(hr) && preparedBitmap) {
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             bitmap_ = preparedBitmap;
             preparedBitmap = nullptr;
+            normalTiledPresentation_ = std::move(preparedTiledPresentation);
             currentImage_ = image;
             currentImageMatchesSource_ = true;
             currentAnimationFrame_ = 0;
@@ -27622,7 +28013,7 @@ void RefreshUiFeedbackTicker() {
 
         ResetViewForNewImage();
 
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
         currentImage_ = draft;
         currentImageMatchesSource_ = false;
@@ -27738,15 +28129,24 @@ void RefreshUiFeedbackTicker() {
         }
 
         const bool animatedReplacement = result->image->IsAnimated();
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
         currentImage_ = result->image;
         currentImageMatchesSource_ = true;
-        // The stable-gate branch returns immediately after this atomic detail
-        // commit.  Persist a successful bounded PSD/PSB composite through the
-        // existing ImageCacheRuntime before that return so A -> B -> A reuses
-        // pixels and identity validation instead of re-rendering A.
-        if (IsPsdExtension(result->path) && result->image->fromPsdPreview) {
+        // Native residency is independent from the retained browse proxy. Ordinary
+        // static raster detail now stays reusable for A -> B -> A instead of being
+        // treated as current-image-only state. Special document/RAW paths keep
+        // their existing ownership rules.
+        const auto committedRoute = qiewer::integration::DecideBrowseRoute(result->path, false);
+        const bool cacheOrdinaryNative = !result->image->displayProxy && !result->image->fromRawPreview &&
+            !result->image->IsAnimated() && !IsPsdExtension(result->path) && !IsAiExtension(result->path) &&
+            committedRoute.route == qiewer::integration::BrowseRoute::QiewerRaster;
+        if (cacheOrdinaryNative) {
+            StoreCachedImage(result->path, result->image, &result->identity);
+            (void)CacheNormalGpuBitmap(result->path, result->image, &result->identity);
+        } else if (IsPsdExtension(result->path) && result->image->fromPsdPreview) {
+            // The stable-gate branch returns immediately after this atomic detail
+            // commit. Preserve the existing PSD bounded-composite reuse behavior.
             StoreCachedImage(result->path, result->image, &result->identity);
             fasticc::AppendDiagnosticLogVerbose(
                 L"PSD_CACHE_STORE",
@@ -27829,7 +28229,7 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
 
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacement;
         currentImage_ = result.image;
         currentImageMatchesSource_ = matchesLogicalTarget;
@@ -28101,7 +28501,7 @@ void RefreshUiFeedbackTicker() {
                 EnsureStartupWindowPresented();
             }
                     StopGifAnimation(); StopSequenceTimer(); currentImage_.reset();
-            currentImageMatchesSource_ = false; SafeRelease(bitmap_);
+            currentImageMatchesSource_ = false; ReleaseCurrentImagePresentation();
             displayedSourceIdentity_ = {};
             displayedSourceIdentityPath_.clear();
             BeginImagePresentationEpoch(L"foreground-load-failure");
@@ -28168,7 +28568,7 @@ void RefreshUiFeedbackTicker() {
         StopSequenceTimer();
         currentImage_.reset();
         currentImageMatchesSource_ = false;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         displayedSourceIdentity_ = {};
         displayedSourceIdentityPath_.clear();
         BeginImagePresentationEpoch(L"foreground-terminal");
@@ -28210,9 +28610,9 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool ShouldUseForegroundRasterPreview(const std::wstring& path) const {
-        // Editable WIC rasters get a canvas-sized foreground proxy first. Wheel
-        // zoom later promotes detail only when the visible pixel demand requires it;
-        // ordinary Fit/browsing stays on this bounded first-paint surface.
+        // Formats with a predictably heavier first decode get a canvas-sized
+        // foreground proxy first. Once the target settles, ordinary static raster
+        // is promoted to Native by the shared quality-upgrade lane.
         return !SequenceActive() && (IsEditableExtension(path) || IsPsdExtension(path) ||
             HasExtension(path, {L".heic", L".heif", L".avif"}));
     }
@@ -29987,7 +30387,7 @@ void RefreshUiFeedbackTicker() {
 
         currentImage_ = image;
         currentImageMatchesSource_ = true;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
         replacementBitmap = nullptr;
         pdfRuntime_.SetDisplayedPreviewEdge(previewEdge ? previewEdge : std::max(image->width, image->height));
@@ -30808,7 +31208,7 @@ void RefreshUiFeedbackTicker() {
         // when a flat HDR view is desired.
         if (!currentImageMatchesSource_) {
             currentImage_.reset();
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
         }
 
         if (!toolbarTransition) SetToolbarAutoHideStateImmediate(false, false);
@@ -31016,7 +31416,7 @@ void RefreshUiFeedbackTicker() {
         if (files_.empty() || currentIndex_ >= files_.size()) {
             currentImage_.reset();
             currentImageMatchesSource_ = false;
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             imageLoad_.SetForegroundActive(false);
             loadStatusOverlayText_.clear();
             SetErrorTitle(L"没有可预览的图片");
@@ -31034,6 +31434,17 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         const bool allowSequenceProxy = SequenceActive();
+        const bool benchmarkDirectNativeEnabled = BenchmarkDirectNativeEnabled();
+        const bool benchmarkDirectNative = benchmarkDirectNativeEnabled &&
+            !allowSequenceProxy && IsBenchmarkDirectNativeRasterPath(path);
+        if (benchmarkDirectNativeEnabled) {
+            fasticc::AppendDiagnosticLog(
+                L"BENCHMARK_DIRECT_NATIVE",
+                L"mode=enabled action=probe eligible=" +
+                    std::to_wstring(benchmarkDirectNative ? 1 : 0) +
+                    L" sequence=" + std::to_wstring(allowSequenceProxy ? 1 : 0) +
+                    L" path=" + path);
+        }
         const auto previewRoute = qiewer::integration::DecideBrowseRoute(path, navigationState_.fast);
         if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder) {
             modelStaticPreviewActive_ = true;
@@ -31045,7 +31456,7 @@ void RefreshUiFeedbackTicker() {
                 startupDirectModelPath_.clear();
                 currentImage_.reset();
                 currentImageMatchesSource_ = false;
-                SafeRelease(bitmap_);
+                ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
                 loadStatusOverlayText_ = L"正在加载实时 3D…";
                 ArmDeferredFolderScanCommitFallback();
@@ -31110,6 +31521,17 @@ void RefreshUiFeedbackTicker() {
                 L" hit=" + std::to_wstring(image ? 1 : 0) +
                 L" path=" + path);
         }
+        if (benchmarkDirectNative && image && image->displayProxy) {
+            // A retained bounded image is valid for ordinary browsing but would
+            // invalidate this A/B leg.  Do not mutate cache ownership; simply
+            // request the existing foreground decoder at full resolution.
+            fasticc::AppendDiagnosticLog(
+                L"BENCHMARK_DIRECT_NATIVE",
+                L"mode=enabled action=discard-proxy-cache generation=" +
+                    std::to_wstring(generation) + L" path=" + path);
+            image.reset();
+            cachedIdentity = {};
+        }
         if (image) {
             imageLoad_.SetForegroundActive(false);
             const bool fullAnimatedGif = image->IsAnimated() && HasExtension(path, {L".gif"});
@@ -31155,6 +31577,22 @@ void RefreshUiFeedbackTicker() {
                 // hit never blocks first paint but also no longer remains the
                 // permanent quality ceiling until the user zooms.
             }
+            return;
+        }
+        if (benchmarkDirectNative) {
+            // Reuse the foreground lane and its generation/path/ticket commit
+            // checks.  This changes only the requested decode edge for an
+            // explicitly selected benchmark process; it does not create a new
+            // policy owner or alter the normal Proxy -> Native behavior.
+            fasticc::AppendDiagnosticLog(
+                L"BENCHMARK_DIRECT_NATIVE",
+                L"mode=enabled action=foreground-full generation=" +
+                    std::to_wstring(generation) + L" path=" + path);
+            loadStatusOverlayText_ = L"正在测试 Direct Native…";
+            UpdateToolbarState();
+            InvalidateImageViewport();
+            QueueCurrentDecode(path, generation, 0u, false, false, false);
+            (void)EnsureRenderTarget();
             return;
         }
         const bool quickPreview = ShouldUseForegroundRasterPreview(path);
@@ -31272,9 +31710,15 @@ void RefreshUiFeedbackTicker() {
         if (!ConfirmSaveOrDiscardEdits()) return;
         ClearDirectCompareRecall();
         const ULONGLONG navigationNow = GetTickCount64();
+        const ULONGLONG previousNavigationTick = navigationState_.lastTickMs;
+        navigationInputCadenceMs_ = previousNavigationTick != 0u && navigationNow >= previousNavigationTick &&
+            navigationNow - previousNavigationTick <= 700u
+            ? static_cast<float>(std::clamp<ULONGLONG>(navigationNow - previousNavigationTick, 50u, 300u))
+            : 250.0f;
         InvalidateFastBrowseFeedbackForDirectionChange(direction);
+        const bool persistentVisualBurst = navigationKeyAutoRepeat_ && navigationHeldKey_ != 0;
         navigationState_ = fasticc::AdvanceBrowseNavigation(
-            navigationState_, direction, navigationNow, kBrowseBurstWindowMs);
+            navigationState_, direction, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         CancelPendingFullUpgrade();
         // Keep the old RAW/native presentation intact until the target frame is
@@ -32771,7 +33215,7 @@ void RefreshUiFeedbackTicker() {
                 SafeRelease(prepared);
                 return false;
             }
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             bitmap_ = prepared;
         }
 
@@ -34422,7 +34866,7 @@ void RefreshUiFeedbackTicker() {
         dirty_ = true;
         editOutputKind_ = EditOutputKind::General;
         redactSessionApplied_ = true;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
         if (editWorkspaceRuntime_.Active()) {
             if (editDifferencePreviewActive_ && editDifferenceImage_) {
@@ -34456,7 +34900,7 @@ void RefreshUiFeedbackTicker() {
         dirty_ = step.dirty;
         currentImageMatchesSource_ = step.imageMatchesSource;
         editOutputKind_ = step.outputKind;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
         UpdateToolbarState();
         UpdateTitle();
@@ -34551,7 +34995,7 @@ void RefreshUiFeedbackTicker() {
         }
         // BoundCurrentImageForInteractiveEdit may replace the UI proxy after the
         // current D2D bitmap was built; make the texture match before drawing tools.
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         if (FAILED(RecreateD2DBitmap())) {
             RollbackLatestUndoSnapshotIfImage(entryImage, false);
             return;
@@ -35241,7 +35685,7 @@ void RefreshUiFeedbackTicker() {
             if (cachedCpu && cachedCpu->width == touched.width && cachedCpu->height == touched.height) {
                 currentImage_ = cachedCpu;
                 currentImageMatchesSource_ = false;
-                SafeRelease(bitmap_);
+                ReleaseCurrentImagePresentation();
                 touched.bitmap->AddRef();
                 bitmap_ = touched.bitmap;
                 imageCache_.SetCurrentCachePath(editGpuPath);
@@ -35293,7 +35737,7 @@ void RefreshUiFeedbackTicker() {
 
         currentImage_ = preview;
         currentImageMatchesSource_ = false;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
 
         // 3. Store into GPU cache for fast revisit
@@ -35555,7 +35999,7 @@ void RefreshUiFeedbackTicker() {
         currentImageMatchesSource_ = editBrowseCurrentImageMatchesSource_;
         displayedSourceIdentity_ = editBrowseDisplayedSourceIdentity_;
         displayedSourceIdentityPath_ = editBrowseDisplayedSourceIdentityPath_;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacement;
         BeginImagePresentationEpoch(L"editor-exit-restore");
         fitMode_ = editBrowseFitModeBeforeWorkspace_;
@@ -35785,7 +36229,7 @@ void RefreshUiFeedbackTicker() {
             [](ID2D1Bitmap* b) { SafeRelease(b); });
         currentImage_ = result->preview;
         currentImageMatchesSource_ = false;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = preparedBitmap;
         if (!fitMode_) {
             // Switching the transparent 2048 working proxy must not change the
@@ -37069,7 +37513,7 @@ void RefreshUiFeedbackTicker() {
         editWorkspaceRuntime_.ClearRecipe();
         diskBaselineImage_.reset();
         SafeRelease(autoOptimizeBitmap_);
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
         ApplyConfiguredInitialView();
         CancelCropMode(false);
@@ -37200,7 +37644,7 @@ void RefreshUiFeedbackTicker() {
         autoOptimizeComposite_.reset();
         autoOptimizeBaseDirty_ = false;
         SafeRelease(autoOptimizeBitmap_);
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         return SUCCEEDED(RecreateD2DBitmap());
     }
 
@@ -37308,7 +37752,7 @@ void RefreshUiFeedbackTicker() {
                 dirty_ = true;
             }
             if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             RecreateD2DBitmap();
             StartRotationVisualAnimation(clockwise);
             UpdateToolbarState();
@@ -37439,7 +37883,7 @@ void RefreshUiFeedbackTicker() {
                 dirty_ = true;
             }
             if (editOutputKind_ != EditOutputKind::Crop) editOutputKind_ = EditOutputKind::General;
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             RecreateD2DBitmap();
             UpdateToolbarState();
             UpdateTitle();
@@ -37590,7 +38034,7 @@ void RefreshUiFeedbackTicker() {
         currentImageMatchesSource_ = false;
         dirty_ = true;
         editOutputKind_ = EditOutputKind::Crop;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
         CancelCropMode(false);
         if (std::fabs(cropVisualRotation) <= 0.001f) {
@@ -37788,7 +38232,7 @@ void RefreshUiFeedbackTicker() {
         dirty_ = step.dirty;
         currentImageMatchesSource_ = step.imageMatchesSource;
         editOutputKind_ = step.outputKind;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         if (currentImage_ && (FAILED(RecreateD2DBitmap()) || !bitmap_)) {
             PostMessageW(hwnd_, kMessageReloadBitmap, 0, 0);
         }
@@ -37921,7 +38365,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (proxy != currentImage_) RefreshDisplayPixels(*proxy);
         currentImage_ = proxy;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
 
         chromaSessionOriginal_ = preEditImage;
@@ -38032,7 +38476,7 @@ void RefreshUiFeedbackTicker() {
         chromaPendingPreview_.reset();
         chromaCommitPending_ = false;
         SafeRelease(chromaPreviewBitmap_);
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         if (FAILED(RecreateD2DBitmap()) || !bitmap_) {
             // Keep the edited pixels in memory even if the device is temporarily
             // unavailable; device-loss recovery will rebuild the bitmap.
@@ -39093,7 +39537,7 @@ void RefreshUiFeedbackTicker() {
         editWorkspaceRuntime_.ReplaceRecipe(snapshot.recipe);
         optimizeStrengthDragActive_ = false;
         strengthPopupVisible_ = false;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         SafeRelease(autoOptimizeBitmap_);
         // Snapshot display pixels may have been built for a previous monitor
         // profile. Keep history in sRGB and color-convert only when it becomes
@@ -39580,7 +40024,7 @@ void RefreshUiFeedbackTicker() {
                 ClearComparePanes();
                         currentImage_.reset();
                 currentImageMatchesSource_ = false;
-                SafeRelease(bitmap_);
+                ReleaseCurrentImagePresentation();
                 LayoutToolbarButtons();
                 UpdateToolbarState();
                 UpdateTitle();
@@ -40660,7 +41104,7 @@ void RefreshUiFeedbackTicker() {
             autoOptimizeColorFull_.reset();
             autoOptimizeComposite_.reset();
             SafeRelease(autoOptimizeBitmap_);
-            SafeRelease(bitmap_);
+            ReleaseCurrentImagePresentation();
             RecreateD2DBitmap();
         }
         dirty_ = false;
@@ -40760,14 +41204,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelCompareDetailUpgradesForInteraction() {
-        bool hadWork = false;
-        for (std::size_t index = 0; index < fasticc::CompareSessionRuntime::kPaneCount; ++index) {
-            hadWork = hadWork || compareSession_.ActualSizePending()[index];
-            compareSession_.InvalidateUpgrade(index);
-        }
-        if (hadWork || !compareSession_.UpgradeThreads().empty()) {
-            CancelCompareDetailUpgradeIo();
-        }
+        // Viewport gestures are transform-only. They must not revoke Native intent
+        // or cancel unrelated pane decodes; only source replacement/Compare exit
+        // owns upgrade cancellation. Keep this hook as a reap-only compatibility
+        // boundary for existing interaction call sites.
         ReapCompareUpgradeThreads();
     }
 
@@ -41140,28 +41580,15 @@ void RefreshUiFeedbackTicker() {
             apply(sourcePane);
         }
         compareSession_.SetActivePane(sourcePane);
-        // Keep synchronized view transforms lightweight: only the pane the user
-        // explicitly acted on may request source-resolution detail. Peer panes keep
-        // their bounded proxies at the same normalized zoom instead of launching
-        // several huge decodes and UI-thread texture uploads at once.
-        MaybeUpgradeComparePane(sourcePane);
+        // 100% owns only the viewport transform. ApplyFitActualView may raise the
+        // source pane's quality intent to NativeRequired, but the independent
+        // sequential warm-up scheduler remains the only owner of decode dispatch.
     }
 
     void DemoteCompareDetailToInteractiveProxiesForGesture() {
-        if (!IsCompareVisualMode()) return;
-        for (std::size_t index = 0; index < compareSession_.PaneImage().size(); ++index) {
-            const auto& proxy = compareSession_.InteractiveProxyImage()[index];
-            ID2D1Bitmap* proxyBitmap = compareSession_.InteractiveProxyBitmap()[index];
-            if (!proxy || !proxyBitmap || !compareSession_.PaneImage()[index] ||
-                compareSession_.PaneImage()[index] == proxy || compareSession_.PaneImage()[index]->displayProxy) {
-                continue;
-            }
-            SafeRelease(compareSession_.PaneBitmap()[index]);
-            proxyBitmap->AddRef();
-            compareSession_.PaneBitmap()[index] = proxyBitmap;
-            compareSession_.CommitPaneImage(index, proxy);
-            compareSession_.SetActualSizePending(index, false);
-        }
+        // Native residency is independent from the viewport transform. Keeping this
+        // function intentionally empty prevents legacy wheel/layout paths from
+        // swapping a ready Native pane back to its interactive proxy.
     }
 
     void ZoomCompare(short wheelDelta, POINT point) {
@@ -41210,7 +41637,16 @@ void RefreshUiFeedbackTicker() {
         ClearComparePanes();
         compareSession_.CommitPaneFilePreview(0u, sourcePath, sourcePreview, sourceBytes, sourceBytesKnown);
         EnsureRenderTarget();
-        if (compareSession_.PaneImage()[0]) CreateBitmapForImage(compareSession_.PaneImage()[0], &compareSession_.PaneBitmap()[0]);
+        if (compareSession_.PaneImage()[0]) {
+            ID2D1Bitmap* sourceBitmap = nullptr;
+            D2dTiledPresentation sourceTiledPresentation;
+            if (SUCCEEDED(PrepareD2dPresentation(
+                    compareSession_.PaneImage()[0], &sourceBitmap, sourceTiledPresentation)) &&
+                sourceBitmap) {
+                compareSession_.PaneBitmap()[0] = sourceBitmap;
+                compareTiledPresentation_[0] = std::move(sourceTiledPresentation);
+            }
+        }
         ResetCompareTransforms();
         compressionResultRevealActive_ = false;
         compressionResultRevealStartedAt_ = 0u;
@@ -41250,8 +41686,9 @@ void RefreshUiFeedbackTicker() {
         edgeCompareCommitFadeStartedAt_ = 0u;
         CancelCompareLoadIo();
         compareSession_.ClearAllPendingLoadsAndInvalidate();
+        compareSession_.ClearSessionCache();
         for (std::size_t index = 0; index < compareSession_.PaneBitmap().size(); ++index) {
-            SafeRelease(compareSession_.PaneBitmap()[index]);
+            ReleaseComparePanePresentation(index);
             SafeRelease(compareSession_.InteractiveProxyBitmap()[index]);
             compareSession_.ClearInteractiveProxyImage(index);
             compareSession_.ClearPaneBusinessState(index);
@@ -41807,7 +42244,7 @@ void RefreshUiFeedbackTicker() {
             ApplyConfiguredInitialView();
             pendingDefaultView_ = false;
         }
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = preparedBitmap;
         preparedBitmap = nullptr;
         diskBaselineImage_ = currentImage_;
@@ -42284,6 +42721,10 @@ void RefreshUiFeedbackTicker() {
         }
         ID2D1Bitmap* adoptedBitmap = compareSession_.PaneBitmap()[originalIndex];
         if (adoptedBitmap) adoptedBitmap->AddRef();
+        D2dTiledPresentation adoptedTiledPresentation;
+        if (!sameUnderlyingNormal && compareTiledPresentation_[originalIndex].Matches(originalImage.get())) {
+            adoptedTiledPresentation = std::move(compareTiledPresentation_[originalIndex]);
+        }
         RememberDirectCompareRecallBeforeExit();
         compareSession_.SetDirectRecallSession(false);
         SetWorkspaceMode(WorkspaceMode::Normal);
@@ -42294,8 +42735,12 @@ void RefreshUiFeedbackTicker() {
             if (currentImage_ && currentImage_->IsAnimated()) StartGifAnimation(true);
         } else if (originalImage && adoptedBitmap) {
             if (originalSourceKind == ImageLoadSourceKind::File && !originalPath.empty()) {
-                AdoptCompareFileAsCurrent(originalPath, originalImage, adoptedBitmap, originalIdentity);
-                adoptedBitmap = nullptr;
+                if (AdoptCompareFileAsCurrent(originalPath, originalImage, adoptedBitmap, originalIdentity)) {
+                    adoptedBitmap = nullptr;
+                    normalTiledPresentation_ = std::move(adoptedTiledPresentation);
+                } else {
+                    adoptedBitmap = nullptr;
+                }
             } else {
                 ImageLoadSource clipboardSource;
                 clipboardSource.kind = ImageLoadSourceKind::Clipboard;
@@ -42306,6 +42751,7 @@ void RefreshUiFeedbackTicker() {
                     SafeRelease(adoptedBitmap);
                 } else {
                     adoptedBitmap = nullptr;
+                    normalTiledPresentation_ = std::move(adoptedTiledPresentation);
                 }
             }
         } else {
@@ -42361,6 +42807,9 @@ void RefreshUiFeedbackTicker() {
         compareSession_.CommitPaneSource(
             originalIndex, currentImage_, CurrentCompareOriginalSource(originalPath, originalDisplayName),
             compareSourceIdentity);
+        if (!originalPath.empty() && compareSourceIdentity.valid) {
+            compareSession_.StoreSessionImage(originalPath, currentImage_, compareSourceIdentity);
+        }
         ResetCompareTransforms();
         if (!bitmap_) {
             SetWorkspaceMode(WorkspaceMode::Normal);
@@ -42369,6 +42818,7 @@ void RefreshUiFeedbackTicker() {
         }
         bitmap_->AddRef();
         compareSession_.PaneBitmap()[originalIndex] = bitmap_;
+        compareTiledPresentation_[originalIndex].ShareFrom(normalTiledPresentation_);
         StopGifAnimation(false);
         StartCompareEnterVisualAnimation(compareEntrySourceRect);
         RefreshCompareLayoutButtonVisuals();
@@ -42392,6 +42842,7 @@ void RefreshUiFeedbackTicker() {
         } else if (!suppressAutoCompareOnEnter_) {
             BeginAutoCompareFromOtherWindows();
         }
+        ScheduleNextCompareNativeWarmup();
         LayoutToolbarButtons();
         UpdateToolbarState();
         UpdateTitle();
@@ -42596,6 +43047,159 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    std::vector<std::wstring> VisibleCompareSessionPaths() const {
+        std::vector<std::wstring> paths;
+        const auto visible = CompareVisibleStorageIndices();
+        paths.reserve(visible.second);
+        for (std::size_t i = 0; i < visible.second; ++i) {
+            const std::size_t index = visible.first[i];
+            if (index < compareSession_.PanePath().size() && !compareSession_.PanePath()[index].empty()) {
+                paths.push_back(compareSession_.PanePath()[index]);
+            }
+        }
+        return paths;
+    }
+
+    void TrimCompareSessionCache() {
+        const std::size_t totalBudget = std::max<std::size_t>(
+            96u * 1024u * 1024u, MaximumCacheBytes() * 34u / 100u);
+        const std::size_t nativeBudget = std::max<std::size_t>(
+            64u * 1024u * 1024u, totalBudget * 82u / 100u);
+        std::wstring activePath;
+        const int activePane = compareSession_.ActivePane();
+        if (activePane >= 0 && activePane < ComparePaneCount()) {
+            const std::size_t index = CompareStorageIndexForPane(activePane);
+            if (index < compareSession_.PanePath().size()) activePath = compareSession_.PanePath()[index];
+        }
+        compareSession_.TrimSessionCache(
+            nativeBudget, totalBudget, activePath, VisibleCompareSessionPaths());
+    }
+
+    bool NativeDecodeAdmissionAvailable(
+        const std::wstring& path,
+        const std::shared_ptr<DecodedImage>& image) const noexcept {
+        if (!image) return false;
+        const std::uint64_t width = image->sourceWidth != 0u ? image->sourceWidth : image->width;
+        const std::uint64_t height = image->sourceHeight != 0u ? image->sourceHeight : image->height;
+        if (width == 0u || height == 0u || width > UINT_MAX || height > UINT_MAX) return false;
+        if (height > (std::numeric_limits<std::uint64_t>::max)() / width) return false;
+        const std::uint64_t pixels = width * height;
+        if (pixels > (std::numeric_limits<std::uint64_t>::max)() / 4ull) return false;
+        const std::uint64_t nativeBytes = pixels * 4ull;
+        const std::wstring ext = ToLower(std::filesystem::path(path).extension().wstring());
+        // This is only an admission safety estimate, not a Direct-Native policy.
+        // Formats with heavier temporary surfaces get more headroom; actual
+        // Direct-vs-Proxy routing remains benchmark-gated elsewhere.
+        std::uint64_t multiplier = 3ull;
+        if (ext == L".png" || ext == L".tif" || ext == L".tiff" ||
+            ext == L".avif" || ext == L".heic" || ext == L".heif") multiplier = 4ull;
+        // CMYK/YCCK decode can hold source CMYK, converted sRGB/display pixels
+        // and ICC transform scratch concurrently. Keep more peak headroom than
+        // ordinary RGB JPEG instead of treating every .jpg alike.
+        if (image->sourceCmyk) multiplier = std::max<std::uint64_t>(multiplier, 6ull);
+        if (nativeBytes > (std::numeric_limits<std::uint64_t>::max)() / multiplier) return false;
+        const std::uint64_t estimatedPeak = nativeBytes * multiplier;
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys == 0u) return true;
+        const std::uint64_t reserve = std::max<std::uint64_t>(
+            256ull * 1024ull * 1024ull, memory.ullTotalPhys / 16ull);
+        return memory.ullAvailPhys > reserve && estimatedPeak <= memory.ullAvailPhys - reserve;
+    }
+
+    bool PresentCachedCompareNative(int pane) {
+        if (!IsCompareVisualMode() || pane < 0 || pane >= ComparePaneCount() ||
+            windowMinimized_ || compareSession_.Panning() || imageCache_.IsViewportPrefetchPaused()) return false;
+        const std::size_t index = CompareStorageIndexForPane(pane);
+        const auto& current = compareSession_.PaneImage()[index];
+        if (!current || (!current->displayProxy && !current->fromRawPreview)) {
+            if (current) compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Ready);
+            return false;
+        }
+
+        std::shared_ptr<DecodedImage> native = compareSession_.ReadyNativeImage()[index];
+        FileIdentityRecord nativeIdentity = compareSession_.ReadyNativeIdentity()[index];
+        const std::wstring path = compareSession_.PanePath()[index];
+        if (!native && compareSession_.PaneSourceKind()[index] == ImageLoadSourceKind::File && !path.empty()) {
+            FileIdentityRecord identity = compareSession_.PaneIdentity()[index];
+            if (!identity.valid) identity = CachedFolderIdentity(path);
+            const fasticc::CompareSessionCacheLookup cached =
+                compareSession_.LookupSessionImage(path, identity, true);
+            if (cached.native) {
+                native = cached.image;
+                nativeIdentity = cached.identity;
+            }
+        }
+        if (!native || native->displayProxy || native->fromRawPreview) return false;
+        if (compareSession_.PaneSourceKind()[index] == ImageLoadSourceKind::File) {
+            const FileIdentityRecord& paneIdentity = compareSession_.PaneIdentity()[index];
+            if (paneIdentity.valid && (!nativeIdentity.valid || !SameFileIdentity(paneIdentity, nativeIdentity))) {
+                compareSession_.ClearReadyNativeImage(index);
+                compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Idle);
+                return false;
+            }
+        }
+
+        EnsureRenderTarget();
+        ID2D1Bitmap* replacementBitmap = nullptr;
+        D2dTiledPresentation replacementTiledPresentation;
+        const HRESULT bitmapHr = PrepareD2dPresentation(
+            native, &replacementBitmap, replacementTiledPresentation);
+        if (FAILED(bitmapHr) || !replacementBitmap) {
+            SafeRelease(replacementBitmap);
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
+            fasticc::AppendDiagnosticLog(
+                L"COMPARE_UPGRADE",
+                L"cached Native presentation failed; keeping proxy path=" + path +
+                    L" hr=" + std::to_wstring(static_cast<unsigned long>(bitmapHr)));
+            return false;
+        }
+        if (compareSession_.PaneBitmap()[index] && compareSession_.CaptureInteractiveProxyFromPane(index)) {
+            compareSession_.InteractiveProxyBitmap()[index] = compareSession_.PaneBitmap()[index];
+            compareSession_.InteractiveProxyBitmap()[index]->AddRef();
+        }
+        ReleaseComparePanePresentation(index);
+        compareSession_.PaneBitmap()[index] = replacementBitmap;
+        compareTiledPresentation_[index] = std::move(replacementTiledPresentation);
+        compareSession_.CommitPaneImage(index, native);
+        compareSession_.ClearReadyNativeImage(index);
+        compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Ready);
+        compareSession_.SetActualSizePending(index, false);
+        RefreshCompareInspectionStateAfterMutation();
+        if (colorSamplerActive_ || compareDifferencePreviewActive_) InvalidateVisibleComparePanes();
+        else InvalidateComparePane(pane);
+        return true;
+    }
+
+    void ScheduleNextCompareNativeWarmup() {
+        if (!IsCompareVisualMode() || compareSession_.AnyUpgradeInFlight() ||
+            compareSession_.FamilyNavigationPlan().active) return;
+        const auto visible = CompareVisibleStorageIndices();
+        for (std::size_t i = 0; i < visible.second; ++i) {
+            const std::size_t index = visible.first[i];
+            if (index < compareSession_.PendingSourceByRole().size() &&
+                compareSession_.PendingSourceByRole()[index].has_value()) return;
+        }
+        const int activePane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+        const auto tryPane = [&](int pane) -> bool {
+            if (pane < 0 || pane >= ComparePaneCount()) return false;
+            const std::size_t index = CompareStorageIndexForPane(pane);
+            const auto& image = compareSession_.PaneImage()[index];
+            if (!image || (!image->displayProxy && !image->fromRawPreview)) return false;
+            if (compareSession_.QualityIntent()[index] == fasticc::CompareQualityIntent::ProxyAcceptable ||
+                compareSession_.UpgradeState()[index] == fasticc::CompareUpgradeState::Failed) return false;
+            MaybeUpgradeComparePane(pane);
+            return compareSession_.AnyUpgradeInFlight() ||
+                (compareSession_.PaneImage()[index] && !compareSession_.PaneImage()[index]->displayProxy &&
+                 !compareSession_.PaneImage()[index]->fromRawPreview);
+        };
+        if (tryPane(activePane) && compareSession_.AnyUpgradeInFlight()) return;
+        for (int pane = 0; pane < ComparePaneCount(); ++pane) {
+            if (pane == activePane) continue;
+            if (tryPane(pane) && compareSession_.AnyUpgradeInFlight()) return;
+        }
+    }
+
     void StartCompareLoadForRole(
         const ImageLoadSource& source,
         CompareRole role,
@@ -42633,6 +43237,31 @@ void RefreshUiFeedbackTicker() {
         // The session owns the generation/cancellation bookkeeping; ViewerApp only
         // interrupts the Windows I/O handle for the superseded worker.
         CancelCompareDetailUpgradeIo(roleIndex);
+
+        // Compare-session cache is checked before touching the decoder. Revisited
+        // files prefer their retained proxy for immediate presentation; Native is
+        // then recovered from the same session cache without a second decode.
+        if (source.kind == ImageLoadSourceKind::File) {
+            const FileIdentityRecord currentIdentity = CachedFolderIdentity(source.path);
+            const fasticc::CompareSessionCacheLookup cached =
+                compareSession_.LookupSessionImage(source.path, currentIdentity, false);
+            if (cached.image) {
+                auto cachedResult = std::make_unique<CompareAsyncResult>();
+                cachedResult->generation = generation;
+                cachedResult->path = source.path;
+                cachedResult->source = source;
+                cachedResult->result = S_OK;
+                cachedResult->image = cached.image;
+                cachedResult->identity = cached.identity;
+                cachedResult->roleIndex = static_cast<int>(roleIndex);
+                cachedResult->dropFeedback = reason == CompareLoadReason::Drop;
+                cachedResult->loadReason = static_cast<std::uint8_t>(reason);
+                cachedResult->ticket = ticket;
+                HandleCompareImageReady(cachedResult.release());
+                return;
+            }
+        }
+
         if (!EnsureCompareLoadWorkerStarted(roleIndex)) {
             compareSession_.ClearPendingLoad(roleIndex);
             if (compareSession_.FamilyNavigationPlan().active) {
@@ -42777,7 +43406,9 @@ void RefreshUiFeedbackTicker() {
         const CompareRole role = static_cast<CompareRole>(roleIndex);
         EnsureRenderTarget();
         ID2D1Bitmap* replacementBitmap = nullptr;
-        const HRESULT bitmapHr = CreateBitmapForImage(result->image, &replacementBitmap);
+        D2dTiledPresentation replacementTiledPresentation;
+        const HRESULT bitmapHr = PrepareD2dPresentation(
+            result->image, &replacementBitmap, replacementTiledPresentation);
         if (FAILED(bitmapHr) || !replacementBitmap) {
             SafeRelease(replacementBitmap);
             if (compareSession_.FamilyNavigationPlan().active) {
@@ -42803,10 +43434,11 @@ void RefreshUiFeedbackTicker() {
 
         // Commit only after both decode and GPU bitmap creation succeeded. A failed
         // replacement must leave the previous pane (especially Original) intact.
-        SafeRelease(compareSession_.PaneBitmap()[roleIndex]);
+        ReleaseComparePanePresentation(roleIndex);
         SafeRelease(compareSession_.InteractiveProxyBitmap()[roleIndex]);
         compareSession_.ClearInteractiveProxyImage(roleIndex);
         compareSession_.PaneBitmap()[roleIndex] = replacementBitmap;
+        compareTiledPresentation_[roleIndex] = std::move(replacementTiledPresentation);
         if (result->image->displayProxy || result->image->fromRawPreview) {
             compareSession_.SetInteractiveProxyImage(roleIndex, result->image);
             compareSession_.InteractiveProxyBitmap()[roleIndex] = replacementBitmap;
@@ -42818,6 +43450,10 @@ void RefreshUiFeedbackTicker() {
                 ? result->identity : CachedFolderIdentity(result->source.path);
         }
         compareSession_.CommitLoadedPane(roleIndex, result->image, result->source, paneIdentity);
+        if (result->source.kind == ImageLoadSourceKind::File && paneIdentity.valid) {
+            compareSession_.StoreSessionImage(result->source.path, result->image, paneIdentity);
+            TrimCompareSessionCache();
+        }
         if (role == CompareRole::Original &&
             result->source.kind == ImageLoadSourceKind::File && !result->source.path.empty()) {
             for (std::size_t i = 0u; i < files_.size(); ++i) {
@@ -42842,7 +43478,6 @@ void RefreshUiFeedbackTicker() {
         // preserves the synchronized transform, while an unsynchronized pane resets to Fit.
         const int pane = ComparePaneForRole(role);
         if (pane >= 0) {
-            MaybeUpgradeComparePane(pane);
             if (result->dropFeedback) StartCompareDropFeedback(pane);
         }
         if (role == CompareRole::Compare1 && compareSession_.InitialPopulatePending()) {
@@ -42855,6 +43490,7 @@ void RefreshUiFeedbackTicker() {
         if (compareSession_.FamilyNavigationPlan().active) {
             AdvanceCompareFamilyNavigation(role, true, result->source);
         }
+        ScheduleNextCompareNativeWarmup();
         if (result->source.kind == ImageLoadSourceKind::File && !result->source.path.empty()) {
             const std::wstring originalPath = CompareRoleNewestFilePath(CompareRole::Original);
             if (role == CompareRole::Original && compareSession_.PrefixRuleActive()) {
@@ -42892,6 +43528,8 @@ void RefreshUiFeedbackTicker() {
         // it before spawning the worker so layout/paint/timer paths cannot queue
         // the same source-resolution decode again while this request is running.
         const std::wstring profile = monitorProfilePath_;
+        const FileIdentityRecord expectedIdentity = sourceKind == ImageLoadSourceKind::File
+            ? compareSession_.PaneIdentity()[index] : FileIdentityRecord{};
         const std::wstring sourceIdentity = sourceKind == ImageLoadSourceKind::File
             ? ToLower(std::filesystem::path(path).lexically_normal().wstring())
             : L"#clipboard-detail:" + std::to_wstring(compareSession_.UpgradeGenerationValue(index) + 1u);
@@ -42905,7 +43543,7 @@ void RefreshUiFeedbackTicker() {
             CompareUpgradeThreadEntry entry;
             entry.roleIndex = index;
             entry.worker = std::thread(
-                [this, generation, index, path, profile, maximumEdge, sourceKind, clipboardBytes, ticket,
+                [this, generation, index, path, profile, maximumEdge, sourceKind, clipboardBytes, ticket, expectedIdentity,
                  result = std::move(pending)]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Interactive);
@@ -42937,9 +43575,25 @@ void RefreshUiFeedbackTicker() {
                             IID_PPV_ARGS(&factory));
                         if (SUCCEEDED(result->result) && factory && !cancelled()) {
                             if (sourceKind == ImageLoadSourceKind::File) {
-                                result->result = DecodePath(
-                                    factory, path, profile, result->image, maximumEdge,
-                                    false, false, cancelled);
+                                const FileIdentityRecord before = QueryFileIdentity(path);
+                                if (!before.valid || (expectedIdentity.valid &&
+                                    !SameFileIdentity(before, expectedIdentity))) {
+                                    result->identity = before;
+                                    result->result = HRESULT_FROM_WIN32(ERROR_RETRY);
+                                } else {
+                                    result->result = DecodePath(
+                                        factory, path, profile, result->image, maximumEdge,
+                                        false, false, cancelled);
+                                    const FileIdentityRecord after = cancelled()
+                                        ? FileIdentityRecord{} : QueryFileIdentity(path);
+                                    result->identity = after.valid ? after : before;
+                                    if (SUCCEEDED(result->result) && (!after.valid ||
+                                        !SameFileIdentity(before, after) ||
+                                        (expectedIdentity.valid && !SameFileIdentity(expectedIdentity, after)))) {
+                                        result->image.reset();
+                                        result->result = HRESULT_FROM_WIN32(ERROR_RETRY);
+                                    }
+                                }
                             } else {
                                 result->result = DecodeWithWicMemory(
                                     factory, *clipboardBytes, profile, false,
@@ -42964,8 +43618,10 @@ void RefreshUiFeedbackTicker() {
                             })) result.release();
                 });
             compareSession_.UpgradeThreads().push_back(std::move(entry));
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Decoding);
         } catch (...) {
             compareSession_.InvalidateUpgrade(index);
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
         }
     }
 
@@ -42974,13 +43630,24 @@ void RefreshUiFeedbackTicker() {
         if (!IsCompareVisualMode() || pane < 0 || pane >= ComparePaneCount()) return;
         const std::size_t index = CompareStorageIndexForPane(pane);
         const auto& image = compareSession_.PaneImage()[index];
-        if (!image || (!image->displayProxy && !image->fromRawPreview)) return;
-        // Compare wheel/layout/resize are transform-only operations. Source-detail
-        // decode is reserved for an explicit 100% request on the active pane. This
-        // prevents a viewport change from silently starting several huge decodes.
-        if (!compareSession_.ActualSizePending()[index]) return;
+        if (!image) return;
+        if (!image->displayProxy && !image->fromRawPreview) {
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Ready);
+            return;
+        }
+        if (compareSession_.QualityIntent()[index] == fasticc::CompareQualityIntent::ProxyAcceptable ||
+            compareSession_.UpgradeState()[index] == fasticc::CompareUpgradeState::Failed) return;
         if (image->fromRawPreview && RawFullDecodeKnownUnavailable(compareSession_.PanePath()[index])) {
             compareSession_.SetActualSizePending(index, false);
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
+            return;
+        }
+        if (PresentCachedCompareNative(pane)) return;
+        if (compareSession_.AnyUpgradeInFlight()) return;
+        if (!NativeDecodeAdmissionAvailable(compareSession_.PanePath()[index], image)) {
+            // Keep intent intact. A later memory-pressure change or explicit 100%
+            // request can retry admission without losing the desired quality state.
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Idle);
             return;
         }
         QueueComparePaneUpgrade(pane, 0u);
@@ -42995,60 +43662,54 @@ void RefreshUiFeedbackTicker() {
                 result->source.encodedBytes &&
                 result->source.encodedBytes == compareSession_.PaneClipboardBytes()[index])
             : SamePath(result->path, compareSession_.PanePath()[index]);
-        if (!compareSession_.CanCommitUpgrade(index, result->generation, result->ticket) ||
-            !sameSource || FAILED(result->result) || !result->image) return;
-        if (windowMinimized_ || compareSession_.Panning() || imageCache_.IsViewportPrefetchPaused()) {
-            // A late full-detail result must never steal the UI thread for a large
-            // D2D upload while the user is manipulating or resizing the viewport.
-            compareSession_.InvalidateUpgrade(index);
-            return;
-        }
+        if (!compareSession_.CanCommitUpgrade(index, result->generation, result->ticket) || !sameSource) return;
 
-        // A detail decode changes pixel density, not the user's view transform.
-        // compareSession_.ZoomFactor() is defined relative to each pane's Fit scale, so keeping
-        // the same factor keeps the same visual extent as a proxy is replaced by a
-        // larger decode. An explicit 100% request already encoded the real-pixel
-        // target into that factor before the full-resolution request was queued.
-        EnsureRenderTarget();
-        ID2D1Bitmap* replacementBitmap = nullptr;
-        const HRESULT bitmapHr = CreateBitmapForImage(result->image, &replacementBitmap);
-        if (FAILED(bitmapHr) || !replacementBitmap) {
-            // Keep the old proxy/image pair intact when a full-resolution texture is
-            // larger than the D2D limit or GPU upload otherwise fails.
-            SafeRelease(replacementBitmap);
-            fasticc::AppendDiagnosticLog(
-                L"COMPARE_UPGRADE",
-                L"detail bitmap upload failed; keeping previous proxy path=" + result->path +
-                    L" hr=" + std::to_wstring(static_cast<unsigned long>(bitmapHr)));
-            return;
-        }
-
-        const bool rawActualSizeRequest = result->fullResolution &&
-            !result->image->fromRawPreview;
-        if (compareSession_.PaneBitmap()[index] && compareSession_.CaptureInteractiveProxyFromPane(index)) {
-            compareSession_.InteractiveProxyBitmap()[index] = compareSession_.PaneBitmap()[index];
-            compareSession_.InteractiveProxyBitmap()[index]->AddRef();
-        }
-        SafeRelease(compareSession_.PaneBitmap()[index]);
-        compareSession_.PaneBitmap()[index] = replacementBitmap;
-        compareSession_.CommitPaneImage(index, result->image);
-        if (rawActualSizeRequest) {
-            const CompareRole role = static_cast<CompareRole>(index);
-            const int pane = ComparePaneForRole(role);
-            if (pane >= 0) {
-                const float fit = ComparePaneFitScale(pane);
-                compareSession_.SetPaneView(
-                    index, std::clamp(1.0f / std::max(0.0001f, fit), 0.05f, 64.0f), 0.5f, 0.5f);
+        const CompareRole role = static_cast<CompareRole>(index);
+        const int pane = ComparePaneForRole(role);
+        if (FAILED(result->result) || !result->image) {
+            const bool identityChanged = result->source.kind == ImageLoadSourceKind::File &&
+                result->result == HRESULT_FROM_WIN32(ERROR_RETRY) && result->identity.valid &&
+                (!compareSession_.PaneIdentity()[index].valid ||
+                 !SameFileIdentity(compareSession_.PaneIdentity()[index], result->identity));
+            if (identityChanged && !result->path.empty()) {
+                // The file changed while Full was being produced. Reject the stale
+                // pixels and refresh this pane through the normal proxy-first load
+                // path; a stable replacement can then re-enter Native warm-up.
+                compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Idle);
+                compareSession_.SetActualSizePending(index, false);
+                StartCompareLoadForRole(
+                    FileImageLoadSource(result->path), static_cast<CompareRole>(index),
+                    CompareLoadReason::ManualOpen);
+                return;
             }
-        }
-        if (!result->image->fromRawPreview || RawFullDecodeKnownUnavailable(result->path)) {
+            compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
             compareSession_.SetActualSizePending(index, false);
+            ScheduleNextCompareNativeWarmup();
+            return;
         }
-        RefreshCompareInspectionStateAfterMutation();
-        const CompareRole detailRole = static_cast<CompareRole>(index);
-        const int detailPane = ComparePaneForRole(detailRole);
-        if (colorSamplerActive_ || compareDifferencePreviewActive_) InvalidateVisibleComparePanes();
-        else if (detailPane >= 0) InvalidateComparePane(detailPane);
+
+        if (result->source.kind == ImageLoadSourceKind::File) {
+            const FileIdentityRecord paneIdentity = compareSession_.PaneIdentity()[index];
+            if (!result->identity.valid || (paneIdentity.valid && !SameFileIdentity(paneIdentity, result->identity))) {
+                compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Failed);
+                compareSession_.SetActualSizePending(index, false);
+                ScheduleNextCompareNativeWarmup();
+                return;
+            }
+            compareSession_.StoreSessionImage(result->path, result->image, result->identity);
+            TrimCompareSessionCache();
+        }
+
+        // Decode completion and presentation are separate. Retain the Native result
+        // even if the user is mid-gesture; the settle timer performs the atomic
+        // bitmap swap later without repeating decode work.
+        compareSession_.SetReadyNativeImage(index, result->image, result->identity);
+        compareSession_.SetUpgradeState(index, fasticc::CompareUpgradeState::Ready);
+        if (pane >= 0 && !windowMinimized_ && !compareSession_.Panning() &&
+            !imageCache_.IsViewportPrefetchPaused()) {
+            (void)PresentCachedCompareNative(pane);
+        }
+        ScheduleNextCompareNativeWarmup();
     }
 
     bool CanCopyCurrentImage() const {
@@ -45278,8 +45939,8 @@ void StartCustomCompression() {
             BeginCompressionCompareTransition(result->sourcePath, result->sourcePreview,
                 result->custom ? 0u : result->sourceBytes, !result->custom);
         }
-        SafeRelease(compareSession_.PaneBitmap()[0]);
-        SafeRelease(compareSession_.PaneBitmap()[1]);
+        ReleaseComparePanePresentation(0u);
+        ReleaseComparePanePresentation(1u);
         // Custom mode compares the exact crop/resize baseline against the encoded
         // file, so the left pane has no meaningful on-disk byte size of its own.
         compareSession_.CommitPaneFilePreview(
@@ -45287,8 +45948,17 @@ void StartCustomCompression() {
         compareSession_.CommitPaneFilePreview(
             1u, result->temporaryPath, result->preview, result->compressedBytes, true);
         EnsureRenderTarget();
-        if (compareSession_.PaneImage()[0]) CreateBitmapForImage(compareSession_.PaneImage()[0], &compareSession_.PaneBitmap()[0]);
-        if (compareSession_.PaneImage()[1]) CreateBitmapForImage(compareSession_.PaneImage()[1], &compareSession_.PaneBitmap()[1]);
+        for (std::size_t pane = 0u; pane < 2u; ++pane) {
+            if (!compareSession_.PaneImage()[pane]) continue;
+            ID2D1Bitmap* paneBitmap = nullptr;
+            D2dTiledPresentation paneTiledPresentation;
+            if (SUCCEEDED(PrepareD2dPresentation(
+                    compareSession_.PaneImage()[pane], &paneBitmap, paneTiledPresentation)) &&
+                paneBitmap) {
+                compareSession_.PaneBitmap()[pane] = paneBitmap;
+                compareTiledPresentation_[pane] = std::move(paneTiledPresentation);
+            }
+        }
         ResetCompareTransforms();
         if (!compareEnterVisualActive_) StartCompressionResultRevealAnimation();
         LayoutToolbarButtons();
@@ -45532,7 +46202,7 @@ void StartCustomCompression() {
         invertToggleMasterStrength_ = autoOptimizeStrength_;
         invertToggleLuminanceStrength_ = autoOptimizeLuminanceStrength_;
         invertToggleColorStrength_ = autoOptimizeColorStrength_;
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         RecreateD2DBitmap();
         UpdateToolbarState();
         UpdateTitle();
@@ -48473,8 +49143,7 @@ void StartCustomCompression() {
         // state: source/native pixels. Avoid staged/partial rebuilds that competed
         // with the final decode and made large-image quality arrive later.
         const float visibleDemand = static_cast<float>(decodedEdge) * std::max(0.01f, targetZoom);
-        if (visibleDemand < static_cast<float>(decodedEdge) * 0.82f &&
-            !CurrentProxyNeedsAutomaticNativeUpgrade()) return;
+        if (visibleDemand < static_cast<float>(decodedEdge) * 0.82f) return;
         if (PendingFullResolutionHasNativeDetail()) {
             RestartPendingFullResolutionStableCommit();
             return;
@@ -48540,6 +49209,12 @@ void StartCustomCompression() {
 
     void QueueFullUpgrade(const std::wstring& path, uint64_t generation, UINT maximumEdge = 0u) {
         if (path.empty() || generation == 0u || generation != imageLoad_.CurrentGeneration()) return;
+        if (maximumEdge == 0u && currentImage_ && SamePath(path, CurrentSourcePath()) &&
+            !NativeDecodeAdmissionAvailable(path, currentImage_)) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"UPGRADE_ADMISSION", L"native decode deferred by peak-memory budget path=" + path);
+            return;
+        }
         if (!EnsureUpgradeWorkerStarted()) {
             fasticc::AppendDiagnosticLog(L"STARTUP", L"unable to start full-resolution upgrade worker");
             return;
@@ -48696,7 +49371,9 @@ void StartCustomCompression() {
         // case the bounded edited proxy must remain visible instead of going blank.
         EnsureRenderTarget();
         ID2D1Bitmap* replacementBitmap = nullptr;
-        const HRESULT bitmapHr = CreateBitmapForImage(result->image, &replacementBitmap);
+        D2dTiledPresentation replacementTiledPresentation;
+        const HRESULT bitmapHr = PrepareD2dPresentation(
+            result->image, &replacementBitmap, replacementTiledPresentation);
         if (FAILED(bitmapHr) || !replacementBitmap) {
             SafeRelease(replacementBitmap);
             loadStatusOverlayText_.clear();
@@ -48731,8 +49408,9 @@ void StartCustomCompression() {
         zoomAnchorImage_ = newZoomAnchor;
         dirty_ = true;
         loadStatusOverlayText_.clear();
-        SafeRelease(bitmap_);
+        ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
+        normalTiledPresentation_ = std::move(replacementTiledPresentation);
         ClampPan();
         UpdateToolbarState();
         UpdateTitle();
@@ -49470,6 +50148,12 @@ void StartCustomCompression() {
             return nullptr;
         }
         if (identityOut) *identityOut = currentIdentity;
+        if (navigationState_.fast && allowSequenceProxy) {
+            const fasticc::CpuProxyLookupResult proxy = imageCache_.LookupInteractiveDisplayProxy(path);
+            if (proxy.image && proxy.identity.valid && SameFileIdentity(currentIdentity, proxy.identity)) {
+                return proxy.image;
+            }
+        }
         const fasticc::CpuCacheLookupResult lookup =
             imageCache_.LookupCpuImage(path, currentIdentity, allowSequenceProxy);
         if (IsPsdExtension(path)) {
@@ -49675,6 +50359,7 @@ private:
     ID2D1HwndRenderTarget* renderTarget_ = nullptr;
     std::vector<std::pair<D2D1_COLOR_F, ID2D1SolidColorBrush*>> solidBrushCache_;
     ID2D1Bitmap* bitmap_ = nullptr;
+    D2dTiledPresentation normalTiledPresentation_{};
     struct PendingForegroundPresentation {
         bool active = false;
         uint64_t generation = 0;
@@ -50264,6 +50949,11 @@ private:
     ULONGLONG navigationProcessFeedbackLastAt_ = 0u;
     int navigationProcessDirection_ = 1;
     int navigationProcessBurst_ = 0;
+    bool navigationProcessPersistentRibbon_ = false;
+    ULONGLONG navigationProcessPersistentReleasedAt_ = 0u;
+    float navigationProcessCadenceMs_ = 250.0f;
+    float navigationInputCadenceMs_ = 250.0f;
+    bool navigationKeyAutoRepeat_ = false;
     int compareNavigationFeedbackRoleIndex_ = -1;
     std::array<float, 4> compareNavigationHudWidth_{};
     std::array<IDWriteTextLayout*, 4> compareHudFilenameLayout_{nullptr, nullptr, nullptr, nullptr};
@@ -50468,6 +51158,7 @@ private:
     int splitLensAnchorX_ = 0;
     int splitLensAnchorY_ = 0;
     fasticc::CompareSessionRuntime compareSession_;
+    std::array<D2dTiledPresentation, 4> compareTiledPresentation_{};
     std::vector<std::thread> auxiliaryThreads_;
     std::mutex heavyOperationMutex_;
     bool compareDifferencePreviewActive_ = false;
@@ -51142,12 +51833,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             if (argv[index] && _wcsicmp(argv[index], L"--post-install-default-apps") == 0) {
                 postInstallDefaultApps = true;
             }
+            if (argv[index] && _wcsicmp(argv[index], L"--benchmark-direct-native") == 0) {
+                gBenchmarkDirectNativeLaunch = true;
+            }
         }
         if (argc >= 3 && _wcsicmp(argv[1], L"--compare-files") == 0) {
             for (int index = 2; index < argc && startupComparePaths.size() < kStartupCompareMaximumItems; ++index) {
                 if (argv[index] && *argv[index]) startupComparePaths.emplace_back(argv[index]);
             }
             if (!startupComparePaths.empty()) initialPath = startupComparePaths.front();
+        } else if (argc >= 3 && _wcsicmp(argv[1], L"--benchmark-direct-native") == 0) {
+            initialPath = argv[2];
         } else if (argc >= 2) {
             if (_wcsicmp(argv[1], L"--post-install-default-apps") != 0) {
                 initialPath = argv[1];

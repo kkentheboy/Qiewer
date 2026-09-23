@@ -8,9 +8,11 @@ BrowseNavigationState AdvanceBrowseNavigation(
     BrowseNavigationState state,
     int direction,
     std::uint64_t nowMs,
-    std::uint64_t burstWindowMs) noexcept {
+    std::uint64_t burstWindowMs,
+    bool persistentVisualBurst) noexcept {
     if (direction == 0) {
         state.fast = false;
+        state.visualBurst = false;
         state.burstCount = 0;
         return state;
     }
@@ -31,6 +33,11 @@ BrowseNavigationState AdvanceBrowseNavigation(
     // cancelled by the second before any frame can be presented.  The settle
     // timer promotes the final 720px proxy after navigation stops.
     state.fast = state.burstCount >= 1;
+    // Cadence and persistent visuals are intentionally separate. Nearby manual
+    // taps still use the fast-preview lane and burstCount for scheduling, but a
+    // looping ribbon is only entered after the OS reports a real key-repeat for
+    // a physically held navigation key.
+    state.visualBurst = persistentVisualBurst;
     return state;
 }
 

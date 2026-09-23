@@ -39,10 +39,40 @@ for begin, end in (
     assert 'CancelPendingFullUpgrade();' not in body, begin
     assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in body, begin
 
-# Full source images must not evict the bounded normal browsing GPU proxy.
+# Full source images use a separate short-lived Native GPU residency slot, so
+# caching Native cannot overwrite the bounded browsing proxy for the same path.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
-assert 'kMaximumInteractivePreviewEdge' in gpu_cache
-assert '!image->displayProxy' in gpu_cache
+assert 'nativeDetail' in gpu_cache
+assert 'PeekNativeGpuFrame' in gpu_cache
+assert 'PeekGpuFrame' in gpu_cache
+assert 'entry.nativeDetail = nativeDetail;' in gpu_cache
+
+# A fast A -> B -> A may present the retained Proxy first, but settle must query
+# the Native CPU slot before arming another full decode. Cache reuse goes through
+# the same stable-presentation gate and never dispatches decoder work itself.
+settle = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void EndBrowseKeyHold(')
+assert 'LookupNativeCpuImage(path, currentIdentity)' in settle
+assert 'SchedulePendingFullResolutionCommit(std::move(ready));' in settle
+promote = section('void PromoteSettledBrowsePreviewIfNeeded()', 'void EndBrowseKeyHold(')
+assert promote.find('ScheduleCurrentNativeCacheHitIfAvailable()') < promote.find('ArmCurrentFullUpgrade(250u, 0u)')
+cache_hit_helper = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void PromoteSettledBrowsePreviewIfNeeded()')
+assert 'QueueFullUpgrade' not in cache_hit_helper
+assert 'QueueCurrentDecode' not in cache_hit_helper
+
+# HEIC/HEIF/AVIF remain on their bounded foreground path until format-specific
+# Direct-Native A/B evidence says otherwise. CMYK source provenance raises the
+# decode-peak admission multiplier without making extension alone the policy.
+settled_proxy = section('bool CurrentBrowseProxyNeedsSettledPromotion(', 'bool ScheduleCurrentNativeCacheHitIfAvailable()')
+assert 'const bool specializedBoundedPath = boundedForeground;' in settled_proxy
+assert 'HEIC/HEIF/AVIF' in settled_proxy
+admission = section('bool NativeDecodeAdmissionAvailable(', 'bool PresentCachedCompareNative(')
+assert 'image->sourceCmyk' in admission
+assert '6ull' in admission
+assert 'image->sourceCmyk = wicCmykSource;' in MAIN
+assert 'draftImage->sourceCmyk = draftJpeg.cmyk;' in MAIN
+assert 'fastImage->sourceCmyk = fastJpeg.cmyk;' in MAIN
+assert 'QIEWER_BENCHMARK_DIRECT_NATIVE' in MAIN
+assert 'QIEWER_BENCH_FORCE_DIRECT_NATIVE' in MAIN
 
 # No speculative queue may restart during a live viewport interaction.
 for begin, end in (
@@ -69,14 +99,23 @@ assert 'auxiliaryThreads_.emplace_back' not in recipe
 assert 'std::vector<CompareUpgradeThreadEntry> upgradeThreads_' in COMPARE_RUNTIME
 assert 'CancelCompareDetailUpgradeIo(roleIndex);' in MAIN
 
-# Compare Full detail must retain and restore an interactive proxy on wheel.
+# Compare viewport gestures may keep the bounded proxy as a fallback, but they
+# must not demote an already-ready Native pane or cancel unrelated Native work.
 compare_zoom = section('void ZoomCompare(', 'void ClearComparePanes()')
 assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in compare_zoom
 assert 'compareSession_.InteractiveProxyImage()' in MAIN
 assert 'compareSession_.InteractiveProxyBitmap()' in MAIN
+compare_cancel = section('void CancelCompareDetailUpgradesForInteraction()', 'void ToggleCompareFitAndActual(')
+assert 'CancelCompareDetailUpgradeIo' not in compare_cancel
+compare_demote = section('void DemoteCompareDetailToInteractiveProxiesForGesture()', 'void ZoomCompare(')
+assert 'CommitPaneImage' not in compare_demote
+assert 'PaneBitmap()' not in compare_demote
 
-# An explicit compare 100% request is one-shot. Once dispatched, layout/timer paths
-# must not queue the same huge decode again, and layout changes discard Full state.
+# Compare 100% owns the view transform. It may raise quality intent, but direct
+# decode dispatch belongs to the independent sequential Native warm-up scheduler.
+compare_toggle = section('void ToggleCompareFitAndActual(', 'void DemoteCompareDetailToInteractiveProxiesForGesture()')
+assert 'ApplyFitActualView' in compare_toggle
+assert 'MaybeUpgradeComparePane' not in compare_toggle
 compare_queue = section('void QueueComparePaneUpgrade(', 'void MaybeUpgradeComparePane(')
 assert 'compareSession_.BeginUpgradeRequest(index, sourceIdentity)' in compare_queue
 assert 'actualSizePending_[index]=false;' in COMPARE_RUNTIME
