@@ -115,7 +115,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $Destination | Out-Null
             robocopy $Source $Destination /E /NFL /NDL /NJH /NJS /NP
             $copyExit = $LASTEXITCODE
-            if ($copyExit -gt 7) { throw "Persistent dependency copy failed with robocopy exit code $copyExit: $Source" }
+            if ($copyExit -gt 7) { throw "Persistent dependency copy failed with robocopy exit code ${copyExit}: $Source" }
           }
 
           Merge-Tree (Join-Path $env:QIEWER_DEP_CACHE_ROOT '_deps') (Join-Path $PWD '_deps')
@@ -184,7 +184,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $Destination | Out-Null
             robocopy $Source $Destination /MIR /NFL /NDL /NJH /NJS /NP
             $copyExit = $LASTEXITCODE
-            if ($copyExit -gt 7) { throw "Persistent dependency mirror failed with robocopy exit code $copyExit: $Source" }
+            if ($copyExit -gt 7) { throw "Persistent dependency mirror failed with robocopy exit code ${copyExit}: $Source" }
           }
 
           Mirror-Tree (Join-Path $PWD '_deps') (Join-Path $env:QIEWER_DEP_CACHE_ROOT '_deps')
