@@ -9,11 +9,24 @@
 
 namespace fasticc {
 
+enum class RawWorkerFailureKind : std::uint8_t {
+    None,
+    ProcessFailure,
+    OutputFailure,
+    StableUnsupported,
+};
+
 struct RawWorkerResult {
     HRESULT result = E_FAIL;
     bool timedOut = false;
     bool cancelled = false;
     bool usedShellFallback = false;
+    RawWorkerFailureKind failureKind = RawWorkerFailureKind::None;
+    std::uint64_t processCreateMs = 0;
+    std::uint64_t workerWaitMs = 0;
+    std::uint64_t outputReadMs = 0;
+    std::uint64_t totalElapsedMs = 0;
+    bool persistentCacheHit = false;
     std::vector<BYTE> encodedPreview;
 };
 

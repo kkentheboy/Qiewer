@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Fail when a formal-looking tools/test_*.py has no execution authority.
+
+A test is reachable when another formal test aggregates it, CMake/CTest or a
+workflow invokes it, or it is explicitly documented here as a local/manual
+machine gate. The manual allow-list is intentionally small and reasoned.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools"
+
+MANUAL_GATES = {
+    "test_user_corpus_browse.py": "Formal local-only user-corpus acceptance; requires the user's image corpus.",
+    "test_startup_matrix.py": "Interactive/local startup matrix; requires installed shell/file associations.",
+    "test_gui_stress.py": "Interactive GUI stress run; not suitable for ordinary CTest.",
+    "test_zoom_stress.py": "Interactive input/zoom stress run; requires a live Viewer window.",
+    "test_explorer_icon_registration.py": "Installed-state Windows registry/Explorer acceptance.",
+    "test_png_corpus.py": "External PNG corpus acceptance; requires local corpus assets.",
+    "test_png_worker.py": "Local PNG worker/corpus diagnostic utility.",
+    "test_png_edit_save.py": "Local PNG edit/save corpus acceptance utility.",
+}
+
+
+def read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+
+
+def authority_sources() -> list[Path]:
+    sources = [ROOT / "CMakeLists.txt"]
+    sources.extend((ROOT / ".github" / "workflows").glob("*.y*ml"))
+    sources.extend(TOOLS.glob("*.ps1"))
+    sources.extend(TOOLS.glob("*.bat"))
+    sources.extend(TOOLS.glob("run_*.py"))
+    sources.extend(TOOLS.glob("*validation*.py"))
+    # Aggregate tests are a valid authority when they explicitly run another test.
+    sources.extend(TOOLS.glob("test_*.py"))
+    return [p for p in sources if p.is_file()]
+
+
+def main() -> int:
+    tests = sorted(TOOLS.glob("test_*.py"), key=lambda p: p.name.casefold())
+    sources = authority_sources()
+    failures: list[str] = []
+    classifications: list[tuple[str, str]] = []
+
+    for test in tests:
+        references: list[str] = []
+        for source in sources:
+            if source.resolve() == test.resolve():
+                continue
+            if test.name in read_text(source):
+                references.append(str(source.relative_to(ROOT)))
+        if references:
+            kind = "aggregate" if all(ref.startswith("tools/test_") for ref in references) else "registered"
+            classifications.append((test.name, f"{kind}: {', '.join(references[:3])}"))
+            continue
+        reason = MANUAL_GATES.get(test.name)
+        if reason:
+            classifications.append((test.name, f"manual: {reason}"))
+            continue
+        failures.append(test.name)
+
+    stale_manual = sorted(set(MANUAL_GATES) - {p.name for p in tests})
+    if stale_manual:
+        failures.extend(f"stale-manual-entry:{name}" for name in stale_manual)
+
+    if failures:
+        print("TEST REACHABILITY AUDIT FAILED")
+        for failure in failures:
+            print(f"UNREACHABLE|{failure}")
+        return 1
+
+    counts = {"registered": 0, "aggregate": 0, "manual": 0}
+    for name, detail in classifications:
+        key = detail.split(":", 1)[0]
+        counts[key] = counts.get(key, 0) + 1
+        print(f"REACHABLE|{name}|{detail}")
+    print(
+        "TEST REACHABILITY AUDIT PASS|"
+        f"tests={len(tests)}|registered={counts.get('registered', 0)}|"
+        f"aggregate={counts.get('aggregate', 0)}|manual={counts.get('manual', 0)}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -18,6 +18,7 @@
 #include <thumbcache.h>
 #include <wincodec.h>
 #include <roapi.h>
+#include <psapi.h>
 #include <winrt/Windows.Data.Pdf.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -34,6 +35,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,6 +46,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "psapi.lib")
 
 namespace {
 
@@ -84,6 +87,42 @@ constexpr std::uint32_t kMaxDocumentEdge = 200000u;
 constexpr UINT kMaxOutputEdge = 1024u;
 constexpr DWORD kPdfLoadTimeoutMs = 3000u;
 constexpr DWORD kPdfRenderTimeoutMs = 3000u;
+constexpr DWORD kPreviewHostAdmissionWaitMs = 2000u;
+constexpr LONG kPreviewHostSlots = 3;
+constexpr ULONGLONG kThumbnailTempSafeAge100ns = 6ull * 60ull * 60ull * 10000000ull;
+constexpr std::size_t kThumbnailTempCleanupLimit = 32u;
+
+class PreviewHostAdmission final {
+public:
+    PreviewHostAdmission() noexcept {
+        const ULONGLONG started = GetTickCount64();
+        semaphore_ = CreateSemaphoreW(nullptr, kPreviewHostSlots, kPreviewHostSlots,
+            L"Local\\QiewerThumbnailPreviewHostSlots.v1");
+        if (semaphore_) acquired_ = WaitForSingleObject(semaphore_, kPreviewHostAdmissionWaitMs) == WAIT_OBJECT_0;
+        waitMs_ = GetTickCount64() - started;
+    }
+    ~PreviewHostAdmission() {
+        if (acquired_ && semaphore_) ReleaseSemaphore(semaphore_, 1, nullptr);
+        if (semaphore_) CloseHandle(semaphore_);
+    }
+    PreviewHostAdmission(const PreviewHostAdmission&) = delete;
+    PreviewHostAdmission& operator=(const PreviewHostAdmission&) = delete;
+    bool acquired() const noexcept { return acquired_; }
+    ULONGLONG waitMs() const noexcept { return waitMs_; }
+private:
+    HANDLE semaphore_ = nullptr;
+    bool acquired_ = false;
+    ULONGLONG waitMs_ = 0;
+};
+
+std::uint64_t AiPreviewProcessMemoryLimitBytes() noexcept {
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    const std::uint64_t minimum = 384ull * 1024ull * 1024ull;
+    const std::uint64_t maximum = 768ull * 1024ull * 1024ull;
+    if (!GlobalMemoryStatusEx(&status) || status.ullTotalPhys == 0u) return 512ull * 1024ull * 1024ull;
+    return std::clamp<std::uint64_t>(status.ullTotalPhys / 16ull, minimum, maximum);
+}
 
 std::wstring HexValue(unsigned long value) {
     wchar_t buffer[32]{};
@@ -129,6 +168,62 @@ void AppendAiDiagnostic(const wchar_t* stage, const std::wstring& message) noexc
     } catch (...) {
         // Thumbnail diagnostics must never affect the shell provider result.
     }
+}
+
+void CleanupAgedThumbnailTempFiles() noexcept {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::array<wchar_t, MAX_PATH + 1> directory{};
+        const DWORD length = GetTempPathW(static_cast<DWORD>(directory.size()), directory.data());
+        if (length == 0 || length >= directory.size()) return;
+        FILETIME nowFileTime{};
+        GetSystemTimeAsFileTime(&nowFileTime);
+        ULARGE_INTEGER now{};
+        now.LowPart = nowFileTime.dwLowDateTime;
+        now.HighPart = nowFileTime.dwHighDateTime;
+        std::size_t inspected = 0u;
+        std::size_t removed = 0u;
+        const ULONGLONG started = GetTickCount64();
+        for (const wchar_t* prefix : {L"QWP*", L"QWA*"}) {
+            if (inspected >= kThumbnailTempCleanupLimit || GetTickCount64() - started > 8u) break;
+            std::wstring pattern = directory.data();
+            pattern += prefix;
+            WIN32_FIND_DATAW data{};
+            HANDLE find = FindFirstFileW(pattern.c_str(), &data);
+            if (find == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (inspected++ >= kThumbnailTempCleanupLimit || GetTickCount64() - started > 8u) break;
+                if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+                ULARGE_INTEGER written{};
+                written.LowPart = data.ftLastWriteTime.dwLowDateTime;
+                written.HighPart = data.ftLastWriteTime.dwHighDateTime;
+                if (now.QuadPart <= written.QuadPart || now.QuadPart - written.QuadPart < kThumbnailTempSafeAge100ns) continue;
+                std::wstring path = directory.data();
+                path += data.cFileName;
+                if (DeleteFileW(path.c_str())) ++removed;
+            } while (FindNextFileW(find, &data));
+            FindClose(find);
+        }
+        if (inspected != 0u) AppendAiDiagnostic(L"temp-cleanup",
+            L"inspected=" + std::to_wstring(inspected) + L"; removed=" + std::to_wstring(removed) +
+            L"; elapsedMs=" + std::to_wstring(GetTickCount64() - started));
+    });
+}
+
+std::uint64_t FileSizeOrZero(const std::wstring& path) noexcept {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0u;
+    ULARGE_INTEGER size{};
+    size.LowPart = data.nFileSizeLow;
+    size.HighPart = data.nFileSizeHigh;
+    return size.QuadPart;
+}
+
+std::uint64_t ProcessPrivateBytes(HANDLE process) noexcept {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (!process || !GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+        sizeof(counters))) return 0u;
+    return static_cast<std::uint64_t>(counters.PrivateUsage);
 }
 
 template <typename T>
@@ -1571,6 +1666,9 @@ bool WriteStreamToTempFile(StreamReader& reader, std::uint64_t offset,
     std::uint64_t maximumBytes, const wchar_t* extension, const wchar_t* stage,
     std::wstring& path) {
     path.clear();
+    CleanupAgedThumbnailTempFiles();
+    const ULONGLONG tempWriteStarted = GetTickCount64();
+    const std::uint64_t expectedBytes = offset < reader.size() ? reader.size() - offset : 0u;
     if (!extension || !stage || offset >= reader.size() ||
         reader.size() - offset > maximumBytes) {
         AppendAiDiagnostic(stage, L"temporary stream size is invalid; streamBytes=" +
@@ -1648,6 +1746,9 @@ bool WriteStreamToTempFile(StreamReader& reader, std::uint64_t offset,
         DeleteFileW(path.c_str());
         path.clear();
     }
+    AppendAiDiagnostic(stage, L"tempWriteBytes=" + std::to_wstring(ok ? expectedBytes : 0u) +
+        L"; tempWriteMs=" + std::to_wstring(GetTickCount64() - tempWriteStarted) +
+        L"; cleanup=" + (ok ? L"pending" : L"failed"));
     return ok;
 }
 
@@ -1659,6 +1760,7 @@ bool WriteStreamToTempPdf(StreamReader& reader, std::uint64_t pdfOffset,
 
 bool CreateTemporaryPath(const wchar_t* extension, std::wstring& path) {
     path.clear();
+    CleanupAgedThumbnailTempFiles();
     std::array<wchar_t, MAX_PATH + 1> directory{};
     const DWORD length = GetTempPathW(static_cast<DWORD>(directory.size()), directory.data());
     if (!extension || length == 0 || length >= directory.size()) return false;
@@ -1716,6 +1818,12 @@ bool DecodeImageFile(const std::wstring& path, UINT requestedEdge, HBITMAP* resu
 
 bool RunAiPreviewHost(const std::wstring& input, const std::wstring& output,
     UINT requestedWidth, UINT requestedHeight) {
+    PreviewHostAdmission admission;
+    if (!admission.acquired()) {
+        AppendAiDiagnostic(L"ai-host", L"admission=timeout; queueWaitMs=" + std::to_wstring(admission.waitMs()));
+        return false;
+    }
+    const ULONGLONG hostStarted = GetTickCount64();
     const std::wstring host = AiPreviewHostPath();
     if (host.empty() || GetFileAttributesW(host.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const UINT width = std::clamp(requestedWidth, 32u, kMaxOutputEdge);
@@ -1727,7 +1835,9 @@ bool RunAiPreviewHost(const std::wstring& input, const std::wstring& output,
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (!job) return false;
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = static_cast<SIZE_T>(AiPreviewProcessMemoryLimitBytes());
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits,
         sizeof(limits)) || !CreateProcessW(host.c_str(), command.data(), nullptr, nullptr,
         FALSE, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr,
@@ -1743,7 +1853,19 @@ bool RunAiPreviewHost(const std::wstring& input, const std::wstring& output,
     const DWORD wait = ok ? WaitForSingleObject(process.hProcess, 8000u) : WAIT_FAILED;
     DWORD exitCode = MAXDWORD;
     if (wait == WAIT_OBJECT_0) GetExitCodeProcess(process.hProcess, &exitCode);
+    if (wait != WAIT_OBJECT_0 && process.hProcess) {
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(process.hProcess, 500u);
+    }
+    const std::uint64_t privateBytes = ProcessPrivateBytes(process.hProcess);
     ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
+    AppendAiDiagnostic(L"ai-host",
+        L"admission=ok; queueWaitMs=" + std::to_wstring(admission.waitMs()) +
+        L"; hostMs=" + std::to_wstring(GetTickCount64() - hostStarted) +
+        L"; privateBytes=" + std::to_wstring(privateBytes) +
+        L"; memoryLimitBytes=" + std::to_wstring(limits.ProcessMemoryLimit) +
+        L"; timeout=" + std::to_wstring(wait == WAIT_TIMEOUT ? 1 : 0) +
+        L"; outputBytes=" + std::to_wstring(FileSizeOrZero(output)));
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(job);
@@ -1790,8 +1912,10 @@ bool DecodeAiNativePreview(StreamReader& reader, UINT requestedEdge, HBITMAP* re
     }
     const bool rendered = RunAiPreviewHost(input, output, targetWidth, targetHeight);
     const bool decoded = rendered && DecodeImageFile(output, requestedEdge, result);
-    DeleteFileW(input.c_str());
-    DeleteFileW(output.c_str());
+    const bool inputDeleted = DeleteFileW(input.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND;
+    const bool outputDeleted = DeleteFileW(output.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND;
+    AppendAiDiagnostic(L"native-ai", L"cleanupInput=" + std::to_wstring(inputDeleted ? 1 : 0) +
+        L"; cleanupOutput=" + std::to_wstring(outputDeleted ? 1 : 0));
     if (!decoded) AppendAiDiagnostic(L"native-ai", L"isolated AI preview host failed");
     return decoded;
 }
@@ -2068,6 +2192,12 @@ std::wstring DetectModelStreamFormat(IStream* stream) noexcept {
 
 bool RunModelPreviewHost(const std::wstring& input, const std::wstring& output,
     UINT requestedEdge) {
+    PreviewHostAdmission admission;
+    if (!admission.acquired()) {
+        AppendAiDiagnostic(L"model-host", L"admission=timeout; queueWaitMs=" + std::to_wstring(admission.waitMs()));
+        return false;
+    }
+    const ULONGLONG hostStarted = GetTickCount64();
     const std::wstring host = CompanionExecutablePath(L"QiewerModelPreviewHost.exe");
     if (host.empty() || GetFileAttributesW(host.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const UINT edge = std::clamp(requestedEdge, 32u, std::min(kMaxOutputEdge, 1024u));
@@ -2097,7 +2227,14 @@ bool RunModelPreviewHost(const std::wstring& input, const std::wstring& output,
         TerminateProcess(process.hProcess, ERROR_TIMEOUT);
         WaitForSingleObject(process.hProcess, 500u);
     }
+    const std::uint64_t privateBytes = ProcessPrivateBytes(process.hProcess);
     ok = wait == WAIT_OBJECT_0 && exitCode == 0u;
+    AppendAiDiagnostic(L"model-host",
+        L"admission=ok; queueWaitMs=" + std::to_wstring(admission.waitMs()) +
+        L"; hostMs=" + std::to_wstring(GetTickCount64() - hostStarted) +
+        L"; privateBytes=" + std::to_wstring(privateBytes) +
+        L"; timeout=" + std::to_wstring(wait == WAIT_TIMEOUT ? 1 : 0) +
+        L"; outputBytes=" + std::to_wstring(FileSizeOrZero(output)));
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(job);
@@ -2122,7 +2259,8 @@ HBITMAP CreateRenderedModelThumbnail(const std::wstring& sourcePath, UINT reques
     HBITMAP bitmap = nullptr;
     const bool rendered = RunModelPreviewHost(sourcePath, output, requestedEdge);
     if (rendered) DecodeImageFile(output, requestedEdge, &bitmap);
-    DeleteFileW(output.c_str());
+    const bool outputDeleted = DeleteFileW(output.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND;
+    AppendAiDiagnostic(L"model-temp", L"cleanupOutput=" + std::to_wstring(outputDeleted ? 1 : 0));
     if (bitmap) DrawModelFormatBadge(&bitmap, formatLabel);
     return bitmap;
 }
@@ -2139,7 +2277,8 @@ HBITMAP CreateRenderedModelThumbnailFromStream(IStream* stream, UINT requestedEd
     if (!WriteStreamToTempFile(reader, 0u, kMaxModelStreamBytes, extension,
         L"temp-model", input)) return nullptr;
     HBITMAP bitmap = CreateRenderedModelThumbnail(input, requestedEdge, formatLabel);
-    DeleteFileW(input.c_str());
+    const bool inputDeleted = DeleteFileW(input.c_str()) != FALSE || GetLastError() == ERROR_FILE_NOT_FOUND;
+    AppendAiDiagnostic(L"model-temp", L"cleanupInput=" + std::to_wstring(inputDeleted ? 1 : 0));
     return bitmap;
 }
 

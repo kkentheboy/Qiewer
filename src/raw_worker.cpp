@@ -1,4 +1,4 @@
-﻿#include "raw_worker.h"
+#include "raw_worker.h"
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
 #include "raw_core/raw_core_libraw_adapter.h"
@@ -160,55 +160,6 @@ std::wstring PersistentFailurePath(const std::wstring& previewPath) {
     std::filesystem::path path(previewPath);
     path.replace_extension(L".fail");
     return path.wstring();
-}
-
-bool ReadPersistentFailure(const std::wstring& path, HRESULT& result) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-
-    FILETIME writeTime{};
-    FILETIME now{};
-    GetSystemTimeAsFileTime(&now);
-    const bool hasTime = GetFileTime(file, nullptr, nullptr, &writeTime) != FALSE;
-    ULARGE_INTEGER written{};
-    ULARGE_INTEGER current{};
-    written.LowPart = writeTime.dwLowDateTime;
-    written.HighPart = writeTime.dwHighDateTime;
-    current.LowPart = now.dwLowDateTime;
-    current.HighPart = now.dwHighDateTime;
-    constexpr ULONGLONG kFailureTtl100Ns = 10ull * 60ull * 10000000ull;
-    if (!hasTime || current.QuadPart < written.QuadPart ||
-        current.QuadPart - written.QuadPart > kFailureTtl100Ns) {
-        CloseHandle(file);
-        DeleteFileW(path.c_str());
-        return false;
-    }
-
-    DWORD read = 0;
-    HRESULT value = E_FAIL;
-    const BOOL ok = ReadFile(file, &value, sizeof(value), &read, nullptr);
-    CloseHandle(file);
-    if (!ok || read != sizeof(value)) {
-        DeleteFileW(path.c_str());
-        return false;
-    }
-    result = value;
-    return true;
-}
-
-void WritePersistentFailure(const std::wstring& path, HRESULT result) {
-    if (path.empty()) return;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-        CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(file, &result, sizeof(result), &written, nullptr);
-    // Failure markers are disposable cache metadata. Closing the handle is
-    // sufficient; forcing every marker to physical storage stalls RAW navigation.
-    CloseHandle(file);
-    if (written != sizeof(result)) DeleteFileW(path.c_str());
 }
 
 void TrimPersistentRawCache(std::uintmax_t maximumBytes = 1024ull * 1024ull * 1024ull) {
@@ -774,14 +725,6 @@ bool ExtractEmbeddedJpegToBytes(
     return copied;
 }
 
-bool ExtractEmbeddedJpegToFile(
-    const std::wstring& source,
-    const std::wstring& outputPath,
-    UINT requestedEdge = 0u) {
-    std::vector<BYTE> encoded;
-    return ExtractEmbeddedJpegToBytes(source, encoded, requestedEdge) &&
-        WriteBytes(outputPath, encoded.data(), encoded.size());
-}
 
 bool EncodeHBitmapPngToBytes(HBITMAP bitmap, std::vector<BYTE>& output) {
     output.clear();
@@ -1296,11 +1239,6 @@ bool ExtractShellThumbnailToBytes(const std::wstring& source, std::vector<BYTE>&
     return ok;
 }
 
-bool ExtractShellThumbnailToFile(const std::wstring& source, const std::wstring& outputPath, UINT edge) {
-    std::vector<BYTE> encoded;
-    return ExtractShellThumbnailToBytes(source, encoded, edge) &&
-        WriteBytes(outputPath, encoded.data(), encoded.size());
-}
 
 // Long-lived RAW worker servers were intentionally removed.  Embedded previews
 // are parsed in-process and the rare Shell/vendor fallback uses one kill-on-close
@@ -1477,13 +1415,21 @@ RawWorkerResult DecodeRawPreviewIsolated(
     const std::function<bool()>& shouldCancel) {
     (void)backgroundLane;
     RawWorkerResult result;
+    const ULONGLONG isolatedStarted = GetTickCount64();
     requestedEdge = NormalizeRawPreviewEdge(requestedEdge);
     const std::wstring persistentCache = PersistentPreviewPath(
         sourcePath, requestedEdge, allowShellFallback);
-    const std::wstring persistentFailure = PersistentFailurePath(persistentCache);
+    // v8 and older could persist generic preview-worker failures for ten minutes.
+    // Preview exit code 3 does not distinguish unsupported input from a transient
+    // process/output failure, so those markers are not authoritative.  Remove
+    // them lazily and keep only successful preview bytes as persistent cache.
+    const std::wstring legacyPersistentFailure = PersistentFailurePath(persistentCache);
+    if (!legacyPersistentFailure.empty()) DeleteFileW(legacyPersistentFailure.c_str());
     if (!persistentCache.empty() && ReadFileLimited(persistentCache, result.encodedPreview)) {
         result.result = S_OK;
         result.usedShellFallback = false;
+        result.persistentCacheHit = true;
+        result.totalElapsedMs = GetTickCount64() - isolatedStarted;
         // Refresh LRU time without rewriting the preview bytes.
         HANDLE cacheFile = CreateFileW(persistentCache.c_str(), FILE_WRITE_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -1494,12 +1440,6 @@ RawWorkerResult DecodeRawPreviewIsolated(
             SetFileTime(cacheFile, nullptr, nullptr, &now);
             CloseHandle(cacheFile);
         }
-        DeleteFileW(persistentFailure.c_str());
-        return result;
-    }
-    HRESULT cachedFailure = E_FAIL;
-    if (!persistentFailure.empty() && ReadPersistentFailure(persistentFailure, cachedFailure)) {
-        result.result = cachedFailure;
         return result;
     }
     if (shouldCancel && shouldCancel()) {
@@ -1515,6 +1455,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
     const std::wstring output = TemporaryPreviewPath();
     if (executable.empty() || output.empty()) {
         result.result = E_FAIL;
+        result.failureKind = RawWorkerFailureKind::ProcessFailure;
         return result;
     }
 
@@ -1528,6 +1469,7 @@ RawWorkerResult DecodeRawPreviewIsolated(
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
+    const ULONGLONG createStarted = GetTickCount64();
     const BOOL created = CreateProcessW(
         executable.c_str(),
         mutableCommand.data(),
@@ -1539,8 +1481,11 @@ RawWorkerResult DecodeRawPreviewIsolated(
         nullptr,
         &startup,
         &process);
+    result.processCreateMs = GetTickCount64() - createStarted;
     if (!created) {
         result.result = HRESULT_FROM_WIN32(GetLastError());
+        result.failureKind = RawWorkerFailureKind::ProcessFailure;
+        result.totalElapsedMs = GetTickCount64() - isolatedStarted;
         return result;
     }
 
@@ -1592,25 +1537,38 @@ RawWorkerResult DecodeRawPreviewIsolated(
             break;
         }
     }
+    result.workerWaitMs = GetTickCount64() - started;
     if (result.cancelled || result.timedOut) {
         // Result is already set above; cancelled jobs are intentionally not
         // persisted as failures because navigation may return to this file.
     } else if (wait == WAIT_OBJECT_0) {
         DWORD exitCode = 3;
         GetExitCodeProcess(process.hProcess, &exitCode);
-        if (exitCode == 0 && ReadFileLimited(output, result.encodedPreview)) {
+        bool outputRead = false;
+        if (exitCode == 0u) {
+            const ULONGLONG outputReadStarted = GetTickCount64();
+            outputRead = ReadFileLimited(output, result.encodedPreview);
+            result.outputReadMs = GetTickCount64() - outputReadStarted;
+        }
+        if (exitCode == 0u && outputRead) {
             result.result = S_OK;
             result.usedShellFallback = false;
             if (!persistentCache.empty()) {
                 WriteBytesAtomic(persistentCache, result.encodedPreview.data(), result.encodedPreview.size());
-                DeleteFileW(persistentFailure.c_str());
                 static std::atomic<unsigned int> trimCounter{0};
                 if ((trimCounter.fetch_add(1) & 31u) == 0u) {
                     TrimPersistentRawCache(std::max<std::uintmax_t>(64ull * 1024ull * 1024ull, maximumCacheBytes));
                 }
             }
+        } else if (exitCode == 10u) {
+            result.result = WINCODEC_ERR_COMPONENTNOTFOUND;
+            result.failureKind = RawWorkerFailureKind::StableUnsupported;
+        } else if (exitCode == 0u) {
+            result.result = E_FAIL;
+            result.failureKind = RawWorkerFailureKind::OutputFailure;
         } else {
             result.result = E_FAIL;
+            result.failureKind = RawWorkerFailureKind::ProcessFailure;
         }
     } else {
         const DWORD error = GetLastError();
@@ -1621,18 +1579,14 @@ RawWorkerResult DecodeRawPreviewIsolated(
         }
         WaitForSingleObject(process.hProcess, 1000);
         result.result = HRESULT_FROM_WIN32(error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+        result.failureKind = RawWorkerFailureKind::ProcessFailure;
     }
 
     if (job) CloseHandle(job);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     DeleteFileW(output.c_str());
-    if (FAILED(result.result) && !result.cancelled && !result.timedOut && !persistentFailure.empty()) {
-        // A timeout can be caused by temporary disk or shell-provider pressure.
-        // Keep it in the in-memory session cache, but do not permanently poison
-        // this unchanged RAW file across future application launches.
-        WritePersistentFailure(persistentFailure, result.result);
-    }
+    result.totalElapsedMs = GetTickCount64() - isolatedStarted;
     return result;
 }
 

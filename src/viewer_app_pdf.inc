@@ -70,8 +70,11 @@
             0, 0, Ui(240), Ui(28), hwnd_,
             reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kPdfSearchEdit)), instance_, nullptr);
         if (pdfSearchEdit_) {
+            SetPropW(pdfSearchEdit_, L"QiewerOwner", reinterpret_cast<HANDLE>(this));
             SendMessageW(pdfSearchEdit_, EM_SETLIMITTEXT, 160, 0);
             SendMessageW(pdfSearchEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜索 PDF 文字"));
+            oldPdfSearchEditWndProc_ = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(pdfSearchEdit_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PdfSearchEditSubclassProc)));
             fasticc::MakeEditControlVerticallyCentered(pdfSearchEdit_);
         }
         pdfSearchGoButton_ = CreateOwnerButton(L"查找", kPdfSearchGo, 54);
@@ -112,6 +115,35 @@
         if (!renderTarget_ || !pdfRuntime_.DocumentActive() || (!pdfRuntime_.PageSelectionActive() && !pdfRuntime_.SearchPanelActive())) return;
         const auto panelRect = pdfRuntime_.PageSelectionActive() ? PdfSelectionOptionPanelRect() : PdfSearchPanelRect();
         DrawSharedPanelChrome(panelRect, fasticc::UiPanelChromeVariant::Workspace);
+    }
+
+// R3: search geometry highlight uses the existing PDF session and page transform.
+    void DrawPdfSearchHighlights() {
+        if (!renderTarget_ || !pdfRuntime_.DocumentActive() || !pdfRuntime_.SearchPanelActive() ||
+            pdfRuntime_.SearchReport().matches.empty() || !bitmap_) return;
+        const D2D1_RECT_F destination = DestinationRect();
+        if (!(destination.right > destination.left && destination.bottom > destination.top)) return;
+        ID2D1SolidColorBrush* weak = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.78f, 0.05f, 0.24f));
+        ID2D1SolidColorBrush* strong = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.48f, 0.0f, 0.42f));
+        ID2D1SolidColorBrush* outline = GetCachedSolidColorBrush(D2D1::ColorF(1.0f, 0.42f, 0.0f, 0.95f));
+        const auto current = pdfRuntime_.CurrentSearchMatchIndex();
+        for (std::size_t matchIndex = 0u; matchIndex < pdfRuntime_.SearchReport().matches.size(); ++matchIndex) {
+            const auto& match = pdfRuntime_.SearchReport().matches[matchIndex];
+            if (match.pageIndex != pdfRuntime_.PageIndex()) continue;
+            for (const auto& rect : match.rects) {
+                const D2D1_RECT_F screen = D2D1::RectF(
+                    destination.left + (destination.right - destination.left) * rect.left,
+                    destination.top + (destination.bottom - destination.top) * rect.top,
+                    destination.left + (destination.right - destination.left) * rect.right,
+                    destination.top + (destination.bottom - destination.top) * rect.bottom);
+                if (!(screen.right > screen.left && screen.bottom > screen.top)) continue;
+                const bool selected = current && *current == matchIndex;
+                if (selected && strong) renderTarget_->FillRectangle(screen, strong);
+                else if (weak) renderTarget_->FillRectangle(screen, weak);
+                if (selected && outline) renderTarget_->DrawRectangle(screen, outline, UiF(1.5f));
+            }
+        }
+        SafeRelease(weak); SafeRelease(strong); SafeRelease(outline);
     }
 
 // PR01_MOVED: PdfToolbarUsesTwoRows

@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
+#include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <vector>
 
@@ -248,6 +249,7 @@ private:
     enum class Mode { Empty, Model, Image };
 
     bool CreateDevice(void* hwnd, std::wstring& error);
+    bool ConfigureOutputColorSpace(bool advancedColorRequested);
     bool CreateShaders(std::wstring& error);
     bool CreateTargets(unsigned width, unsigned height);
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> CreateLdrTexture(const TextureImagePtr& image, bool srgb) const;
@@ -276,6 +278,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
     Microsoft::WRL::ComPtr<IDXGISwapChain> swap_;
+    DXGI_FORMAT swapFormat_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+    bool advancedColorOutput_ = false;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> depth_;

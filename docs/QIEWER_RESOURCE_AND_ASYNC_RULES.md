@@ -94,6 +94,7 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 `ImageCacheRuntime` is the only ordinary browse cache authority. Its quality residency is intentionally layered rather than overwrite-based:
 
 - CPU keeps the bounded interactive Proxy independently from a same-identity Native result. Fast navigation may present Proxy first; when the target settles, Native lookup is checked before arming another full decode. A Native hit is presentation work, not decode work, and uses the existing stable-presentation gate.
+- When the final browse target already has a current bounded FastView decode, the settle timer gives that request a short remaining budget before falling back to foreground. It must not cancel and restart the same expensive decoder just because key release occurred. During this handoff, the window title remains paired with the displayed image and advances when the matching target frame commits.
 - GPU keeps Proxy and Native-recent entries in separate quality slots and separate byte accounting. Native-recent uses a soft budget; normal browsing reserves a Proxy floor. If the protected current Native is itself larger than its soft share, total GPU residency may temporarily exceed the nominal cache target rather than evicting the Proxy base below that floor.
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
 - HEIC/HEIF/AVIF and other existing bounded/specialized foreground routes remain on that route until format-specific Direct-Native A/B evidence validates a change. MP alone is not routing authority.
@@ -104,6 +105,8 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 The normal HWND D2D target may retain prior contents for efficient local UI invalidation. A visible image identity change is different: the first paint of the new presentation epoch must cover the complete client presentation area before the epoch is considered fully presented. Partial `WM_PAINT` rectangles are allowed again only after that full first paint succeeds.
 
 Navigation/first-draw telemetry must not mark a new image as displayed until the expected presentation epoch has completed that full paint. This prevents a retained old region plus a newly painted region from being treated as a valid committed frame.
+
+When the thumbnail browser close animation finalizes from the UI ticker, the same state handoff must refresh native toolbar enablement. Invalidating the image viewport is optional for a caller that already schedules a paint; restoring the controls is not.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
 

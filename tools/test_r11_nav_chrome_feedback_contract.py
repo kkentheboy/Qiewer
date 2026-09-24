@@ -11,9 +11,12 @@ def require(condition, message):
     if not condition:
         failures.append(message)
 
-# 1. Invariant: title/logical chrome update is bound to accepted navigation, not image commit.
-require("const std::wstring titlePath = files_[currentIndex_];" in main,
-        "window title is not bound directly to the accepted logical target index")
+# 1. Invariant: title/logical chrome update is bound to accepted navigation; while awaiting new frame,
+# title pairs with displayedSourceIdentityPath_ to prevent stale title/viewport skew, advancing to target on commit.
+require("navigationAwaitingNewFrame_" in main and "displayedSourceIdentityPath_" in main,
+        "title/viewport synchronization state missing")
+require("titlePath = navigationAwaitingNewFrame_ &&" in main and "displayedSourceIdentityPath_ : files_[currentIndex_];" in main,
+        "window title does not pair displayed source identity while awaiting frame")
 require("titlePath = currentImage_ && bitmap_" not in main,
         "window title still depends on presented image/bitmap state")
 
@@ -55,14 +58,16 @@ if handle_ready_start > 0 and handle_ready_end > 0:
     require("if (!currentTarget) {\n            imageLoad_.MarkUiResultRetired(result->backgroundUpgrade);\n            return;" in handle_block,
             "stale foreground decode is not retired before presentation or title update")
 
-# Verify transient fast browse feedback sample never sets or rolls back window title
+# Verify transient fast browse feedback sample guards against stale generation and commits atomically
 fast_commit_start = main.find("bool CommitFastBrowseFeedbackAtomic(")
 fast_commit_end = main.find("void HandleAsyncImageReady(", fast_commit_start)
 require(fast_commit_start > 0 and fast_commit_end > 0, "CommitFastBrowseFeedbackAtomic definition not found")
 if fast_commit_start > 0 and fast_commit_end > 0:
     fast_commit_block = main[fast_commit_start:fast_commit_end]
-    require("UpdateTitle(" not in fast_commit_block,
-            "CommitFastBrowseFeedbackAtomic calls UpdateTitle which could race with rapid navigation")
+    require("fastBrowseFeedbackPresentedGeneration_" in fast_commit_block,
+            "CommitFastBrowseFeedbackAtomic does not guard against stale generation commit")
+    require("navigationAwaitingNewFrame_ = false;" in fast_commit_block,
+            "CommitFastBrowseFeedbackAtomic does not clear awaiting-frame state on atomic commit")
 
 # 3. Invariant: rapid same-direction and reverse navigation preserve final target correctness.
 def wrap_browse_index(current, total, direction):

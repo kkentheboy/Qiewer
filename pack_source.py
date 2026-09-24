@@ -53,6 +53,10 @@ ANYWHERE_EXCLUDE_DIRS = {
 }
 
 ROOT_GENERATED_DIR_PATTERNS = (
+    # CMake generators commonly use suffixed build roots.  They are just as
+    # non-source as the literal "build" directory above.
+    "build-*",
+    "cmake-build-*",
     "Qiewer_*_ISOLATED_VALIDATION*",
     "Qiewer_*_VALIDATION_PYTHON*",
     "Qiewer_*_MERGE_NOW*",
@@ -191,18 +195,11 @@ def sync_versions(root: Path, set_version: str | None) -> tuple[str, list[str]]:
     ):
         changed.append("version.iss")
 
-    if replace_once(
-        root / "SOURCE_REVISION.txt",
-        rb'(?m)^(QIEWER_VERSION=)[0-9]+\.[0-9]+\.[0-9]+(\s*)$',
-        lambda m: m.group(1) + version.encode("ascii") + m.group(2),
-    ):
-        changed.append("SOURCE_REVISION.txt")
-
     return version, changed
 
 
 def collect_git_info(root: Path) -> tuple[dict, set[str]]:
-    info = {"available": False, "head": None, "branch": None}
+    info = {"available": False, "head": None, "branch": None, "dirty": None}
     tracked: set[str] = set()
     try:
         check = subprocess.run(
@@ -229,6 +226,13 @@ def collect_git_info(root: Path) -> tuple[dict, set[str]]:
             info["branch"] = p.stdout.decode("utf-8", "replace").strip() or None
 
         p = subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=normal"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
+        )
+        if p.returncode == 0:
+            info["dirty"] = bool(p.stdout.strip())
+
+        p = subprocess.run(
             ["git", "ls-files", "-z"],
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False,
         )
@@ -239,6 +243,34 @@ def collect_git_info(root: Path) -> tuple[dict, set[str]]:
     except (OSError, UnicodeError):
         pass
     return info, tracked
+
+
+def build_source_revision(version: str, git_info: dict) -> bytes:
+    available = bool(git_info.get("available"))
+    head = git_info.get("head") or "UNKNOWN"
+    branch = git_info.get("branch") or ("DETACHED" if available else "UNKNOWN")
+    dirty = git_info.get("dirty")
+    dirty_text = "YES" if dirty is True else "NO" if dirty is False else "UNKNOWN"
+    status = (
+        "GIT_WORKTREE_DIRTY" if dirty is True else
+        "GIT_WORKTREE_CLEAN" if dirty is False else
+        "GIT_UNAVAILABLE"
+    )
+    lines = [
+        f"QIEWER_VERSION={version}",
+        f"QIEWER_SOURCE_BASE={head}",
+        f"QIEWER_SOURCE_STATUS={status}",
+        f"QIEWER_GIT_AVAILABLE={'YES' if available else 'NO'}",
+        f"QIEWER_GIT_HEAD={head}",
+        f"QIEWER_GIT_BRANCH={branch}",
+        f"QIEWER_GIT_DIRTY={dirty_text}",
+        "QIEWER_BUILD_ARTIFACTS_INCLUDED=NO",
+        "QIEWER_ARCHITECTURE_AUTHORITY=docs/QIEWER_ARCHITECTURE_STANDARD.md",
+        "QIEWER_VALIDATION_AUTHORITY=tools/validation_policy.json",
+        "QIEWER_VALIDATION_ENTRY=tools/run_validation.ps1",
+        "QIEWER_PACKAGE_MANIFEST=_PACKAGE_METADATA/SOURCE_MANIFEST.json",
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def matches(name: str, patterns) -> bool:
@@ -337,9 +369,23 @@ def create_archive(
     try:
         version, version_changed = sync_versions(root, set_version)
         git_info, tracked = collect_git_info(root)
+        source_revision = build_source_revision(version, git_info)
         files, excluded = collect_files(root, output, with_deps, tracked)
         if not files:
             raise RuntimeError("No source files found.")
+
+        revision_found = False
+        adjusted_files = []
+        for full, rel, size, digest in files:
+            if rel.as_posix().casefold() == "source_revision.txt":
+                revision_found = True
+                adjusted_files.append((
+                    full, rel, len(source_revision), hashlib.sha256(source_revision).hexdigest()))
+            else:
+                adjusted_files.append((full, rel, size, digest))
+        if not revision_found:
+            raise RuntimeError("SOURCE_REVISION.txt template not found.")
+        files = adjusted_files
 
         fp = source_fingerprint(files)
         manifest = {
@@ -369,7 +415,10 @@ def create_archive(
             compresslevel=6, allowZip64=True
         ) as zf:
             for full, rel, _, _ in files:
-                zf.write(full, prefix + rel.as_posix())
+                if rel.as_posix().casefold() == "source_revision.txt":
+                    zf.writestr(prefix + rel.as_posix(), source_revision)
+                else:
+                    zf.write(full, prefix + rel.as_posix())
             zf.writestr(
                 prefix + "_PACKAGE_METADATA/SOURCE_MANIFEST.json",
                 (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
@@ -420,7 +469,7 @@ def main() -> int:
     else:
         suffix = "_PORTABLE" if args.with_deps else ""
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output = root / f"Qiewer_Source_v{version}{suffix}_{stamp}.zip"
+        output = root / "out" / "packages" / f"Qiewer_Source_v{version}{suffix}_{stamp}.zip"
 
     return create_archive(
         root,

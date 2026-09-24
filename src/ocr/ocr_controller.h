@@ -6,11 +6,20 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace fasticc::ocr {
 
+enum class OcrEngine : std::uint8_t {
+    WindowsLocal = 0,
+    TencentCloud = 1
+};
+
 struct OcrConfiguration {
+    OcrEngine engine = OcrEngine::WindowsLocal;
     TencentOcrCredentials credentials;
 };
 
@@ -73,7 +82,17 @@ public:
 
 
 private:
+    struct LocalWorkerRecord {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> cancel;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
+
+    void ReapLocalWorkers();
+
     TencentOcrClient client_;
+    std::vector<LocalWorkerRecord> localWorkers_;
+    std::shared_ptr<std::atomic<bool>> currentLocalCancel_;
     std::atomic<bool> running_{false};
     std::atomic<OcrState> state_{OcrState::Idle};
     std::atomic<std::uint64_t> requestEpoch_{0u};

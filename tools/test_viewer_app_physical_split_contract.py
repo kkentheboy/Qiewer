@@ -4,7 +4,7 @@ import re
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
 CMAKE = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-FRAGMENTS = ['src/viewer_app_chrome.inc', 'src/viewer_app_edit.inc', 'src/viewer_app_pdf.inc', 'src/viewer_app_sequence.inc']
+FRAGMENTS = ['src/viewer_app_chrome.inc', 'src/viewer_app_clipboard.inc', 'src/viewer_app_edit.inc', 'src/viewer_app_pdf.inc', 'src/viewer_app_sequence.inc']
 
 texts = {path: (ROOT / path).read_text(encoding="utf-8") for path in FRAGMENTS}
 for path in FRAGMENTS:

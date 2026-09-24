@@ -27,6 +27,7 @@ enum class OcrErrorKind : std::uint8_t {
     Api,
     Cancelled,
     InvalidResponse,
+    LocalLanguageUnavailable,
     Internal
 };
 

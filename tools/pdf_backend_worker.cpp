@@ -338,14 +338,32 @@ private:
             if (snippet.size() > kMaxSnippetChars) snippet.resize(kMaxSnippetChars);
         }
         const auto serialized = SerializeStrings(snippets);
+        std::vector<SearchGeometryRecord> geometry;
+        geometry.reserve(std::min<std::size_t>(report.matches.size(), kMaxSearchGeometryMatches));
+        for (const auto& match : report.matches) {
+            if (geometry.size() >= kMaxSearchGeometryMatches) break;
+            if (match.rects.empty()) continue;
+            const auto& rect = match.rects.front();
+            SearchGeometryRecord record{};
+            record.pageIndex = match.pageIndex;
+            record.startChar = match.startChar;
+            record.charCount = match.charCount;
+            record.left = rect.left;
+            record.top = rect.top;
+            record.right = rect.right;
+            record.bottom = rect.bottom;
+            geometry.push_back(record);
+        }
         SearchResultPayload result{};
         result.matchCount = static_cast<std::uint64_t>(report.matchCount);
         result.snippetCount = static_cast<std::uint32_t>(snippets.size());
+        result.geometryCount = static_cast<std::uint32_t>(geometry.size());
         std::uint64_t textChars = 0u;
         for (const auto& snippet : snippets) textChars += snippet.size();
         result.textChars = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(textChars, std::numeric_limits<std::uint32_t>::max()));
-        const std::uint64_t total = sizeof(result) + serialized.size();
+        const std::uint64_t geometryBytes = static_cast<std::uint64_t>(geometry.size()) * sizeof(SearchGeometryRecord);
+        const std::uint64_t total = sizeof(result) + geometryBytes + serialized.size();
         if (total > kMaxControlPayloadBytes) {
             return SendError(header, Status::TextFailed, L"PDF worker: search response too large.");
         }
@@ -359,6 +377,8 @@ private:
             !WriteExact(responseWrite_, &result, sizeof(result))) {
             return false;
         }
+        if (!geometry.empty() && !WriteExact(
+                responseWrite_, geometry.data(), static_cast<DWORD>(geometryBytes))) return false;
         return serialized.empty() ||
             WriteExact(responseWrite_, serialized.data(), static_cast<DWORD>(serialized.size()));
     }

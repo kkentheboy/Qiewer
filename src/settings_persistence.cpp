@@ -364,6 +364,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.autoOptimizeColorStrength = optimizeColor;
     settings.chromaLastCombineMode = ClampInt(document, L"Editing", L"ChromaLastCombineMode", 0, 0, 2);
     settings.browseSortMode = ClampInt(document, L"Viewing", L"BrowseSortMode", 0, 0, 6);
+    settings.wheelBehavior = ClampInt(document, L"Interaction", L"WheelBehavior", 0, 0, 2);
     settings.staticImageEditorExecutable = document.Get(L"Editing", L"StaticEditorExecutable",
         document.Get(L"Editing", L"EditorExecutable"));
     settings.rawEditorExecutable = document.Get(L"Editing", L"RawEditorExecutable");
@@ -376,6 +377,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.normalWindowWidth = ClampInt(document, L"Window", L"NormalWidth", 1280, 320, 32767);
     settings.normalWindowHeight = ClampInt(document, L"Window", L"NormalHeight", 820, 240, 32767);
     settings.normalWindowDpi = ClampInt(document, L"Window", L"NormalDpi", 96, 48, 768);
+    settings.ocrEngine = ClampInt(document, L"OCR", L"Engine", 0, 0, 1);
     settings.ocrSecretId = document.Get(L"OCR", L"SecretId");
     settings.ocrSecretKey = document.Get(L"OCR", L"SecretKey");
     const std::wstring mask = document.Get(L"General", L"AssociationExtensionMask");
@@ -405,6 +407,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
     QIEWER_STORE(L"Viewing", L"BrowseSortMode", browseSortMode);
+    QIEWER_STORE(L"Interaction", L"WheelBehavior", wheelBehavior);
     document.Set(L"Interaction", L"RightMouseGestures", settings.rightMouseGestures ? L"1" : L"0");
     document.Set(L"Interaction", L"ShowGestureResultHint", settings.showGestureResultHint ? L"1" : L"0");
     document.Set(L"Interaction", L"PreserveTemporaryGroup", settings.preserveTemporaryGroup ? L"1" : L"0");
@@ -445,6 +448,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     QIEWER_STORE(L"Window", L"NormalWidth", normalWindowWidth);
     QIEWER_STORE(L"Window", L"NormalHeight", normalWindowHeight);
     QIEWER_STORE(L"Window", L"NormalDpi", normalWindowDpi);
+    QIEWER_STORE(L"OCR", L"Engine", ocrEngine);
     document.Set(L"OCR", L"SecretId", settings.ocrSecretId);
     document.Set(L"OCR", L"SecretKey", settings.ocrSecretKey);
     document.Set(L"General", L"PreferRasterCompanion", settings.preferRasterCompanion ? L"1" : L"0");
@@ -458,7 +462,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     AppSettings merged = baseline ? disk : current;
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(autoOptimizeStrength); QIEWER_MERGE_FIELD(autoOptimizeLuminanceStrength);
-    QIEWER_MERGE_FIELD(autoOptimizeColorStrength); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(sequenceAutoLoop);
+    QIEWER_MERGE_FIELD(autoOptimizeColorStrength); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
     QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
@@ -481,7 +485,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
         merged.normalWindowTop = current.normalWindowTop; merged.normalWindowWidth = current.normalWindowWidth;
         merged.normalWindowHeight = current.normalWindowHeight; merged.normalWindowDpi = current.normalWindowDpi;
     }
-    QIEWER_MERGE_FIELD(ocrSecretId); QIEWER_MERGE_FIELD(ocrSecretKey);
+    QIEWER_MERGE_FIELD(ocrEngine); QIEWER_MERGE_FIELD(ocrSecretId); QIEWER_MERGE_FIELD(ocrSecretKey);
     return merged;
 }
 

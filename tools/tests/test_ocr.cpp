@@ -44,9 +44,15 @@ int main(int argc, char** argv) {
     using namespace fasticc::ocr;
 
     fasticc::AppSettings emptySettings;
-    const OcrConfiguration emptyConfiguration = LoadOcrConfiguration(emptySettings);
-    ok &= Check(CheckOcrConfiguration(emptyConfiguration) == OcrConfigState::MissingBoth,
-        "empty settings reports both OCR credentials missing");
+    const OcrConfiguration defaultConfiguration = LoadOcrConfiguration(emptySettings);
+    ok &= Check(defaultConfiguration.engine == OcrEngine::WindowsLocal,
+        "default settings use Windows local OCR");
+    ok &= Check(CheckOcrConfiguration(defaultConfiguration) == OcrConfigState::Ready,
+        "Windows local OCR does not require Tencent credentials");
+    emptySettings.ocrEngine = 1;
+    const OcrConfiguration emptyTencentConfiguration = LoadOcrConfiguration(emptySettings);
+    ok &= Check(CheckOcrConfiguration(emptyTencentConfiguration) == OcrConfigState::MissingBoth,
+        "Tencent Cloud settings report both OCR credentials missing");
     emptySettings.ocrSecretId = L"AKID-example";
     ok &= Check(CheckOcrConfiguration(LoadOcrConfiguration(emptySettings)) ==
             OcrConfigState::MissingSecretKey,

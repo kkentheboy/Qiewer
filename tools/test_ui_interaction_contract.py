@@ -79,9 +79,11 @@ require('for (int third = 1; third <= 2; ++third)' in main,
 require('L"确认裁剪缩放"' in main and 'L"取消"' in main and 'kEditCropScale' in main,
         'crop-scale visible confirm/cancel/factor controls are missing')
 
-# Compare: one unified session. Original keeps its label but is replaceable too.
-require('case CompareRole::Original: return L"原图";' in main,
+# Compare: one unified session. Original uses role-specific label "原图 A", comparison roles use "图片 B"/"图片 C"/"图片 D".
+require('case CompareRole::Original: return L"原图 A";' in main,
         'compare original role label is missing')
+require('case CompareRole::Compare1: return L"图片 B";' in main,
+        'compare role 1 label is missing')
 require('CompareSessionKind' not in main and 'compareSessionKind_' not in main and
         'role += L" · 锁定";' not in main,
         'legacy AutoMerged compare lock/session state returned')

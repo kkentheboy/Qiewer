@@ -86,7 +86,8 @@ float3 fresnelSchlick(float cosTheta,float3 F0){return F0+(1.0-F0)*pow(1.0-cosTh
 float distributionGGX(float3 N,float3 H,float rough){float a=rough*rough;float a2=a*a;float NdotH=max(dot(N,H),0.0);float N2=NdotH*NdotH;float den=(N2*(a2-1.0)+1.0);return a2/max(PI*den*den,1e-6);}
 float geometrySchlickGGX(float NdotV,float rough){float r=rough+1.0;float k=(r*r)/8.0;return NdotV/max(NdotV*(1.0-k)+k,1e-6);}
 float geometrySmith(float3 N,float3 V,float3 L,float rough){return geometrySchlickGGX(max(dot(N,V),0.0),rough)*geometrySchlickGGX(max(dot(N,L),0.0),rough);}
-float3 tonemap(float3 c){c=max(c,0.0);c=c/(1.0+c);return pow(saturate(c),1.0/2.2);}
+float3 displayEncode(float3 c){c=saturate(c);return viewParams.x>0.5?c:pow(c,1.0/2.2);}
+float3 tonemap(float3 c){c=max(c,0.0);c=c/(1.0+c);return displayEncode(c);}
 
 float4 PSMain(VSOut i):SV_TARGET {
     float2 uvBase=mapUv(i,0), uvNormal=mapUv(i,1), uvRough=mapUv(i,2), uvMetal=mapUv(i,3), uvAo=mapUv(i,4), uvHeight=mapUv(i,5), uvOpacity=mapUv(i,6);
@@ -96,7 +97,7 @@ float4 PSMain(VSOut i):SV_TARGET {
     float rough=max(0.025,saturate(pbrParams.y*(texFlags0.z>0.5?scalarChannel(roughTex.Sample(roughSamp,uvRough),uvRC[2].w):1.0)));
     float ao=saturate(pbrParams.z*(texFlags1.x>0.5?scalarChannel(aoTex.Sample(aoSamp,uvAo),uvRC[4].w):1.0));
     if(environmentParams.w>0.5 && viewParams.y>0.5){
-        if(viewParams.y<1.5) return float4(pow(saturate(base.rgb),1.0/2.2),1);
+        if(viewParams.y<1.5) return float4(displayEncode(base.rgb),1);
         if(viewParams.y<2.5){float3 n=texFlags0.y>0.5?normalTex.Sample(normalSamp,uvNormal).xyz:float3(0.5,0.5,1);return float4(saturate(n),1);}
         if(viewParams.y<3.5)return float4(rough,rough,rough,1);
         if(viewParams.y<4.5)return float4(ao,ao,ao,1);
@@ -148,6 +149,7 @@ cbuffer CB : register(b0) {
     float4 params1; // screenAspect imageAspect mode imageHeight
     float4 params2; // x: HDR(1)/LDR(0), y: 2D zoom, zw: 2D source pan
     float4 params3; // x: background mode, yzw: custom RGB
+    float4 params4; // x: scRGB Advanced Color output active
 };
 Texture2D<float4> tex0 : register(t0);
 SamplerState samp0 : register(s0);
@@ -155,17 +157,28 @@ struct VSOut { float4 pos:SV_POSITION; float2 uv:TEXCOORD0; };
 VSOut VSMain(uint id:SV_VertexID) {
     VSOut o; float2 p=float2((id<<1)&2, id&2); o.uv=p; o.pos=float4(p*float2(2,-2)+float2(-1,1),0,1); return o;
 }
-float3 tone(float3 c) { c=max(c,0.0)*exp2(params0.w); c=c/(1.0+c); return pow(saturate(c),1.0/2.2); }
-float3 present(float3 c) { if(params2.x>0.5) return tone(c); c=max(c,0.0)*exp2(params0.w); return pow(saturate(c),1.0/2.2); }
+float3 tone(float3 c) { c=max(c,0.0)*exp2(params0.w); c=c/(1.0+c); return params4.x>0.5?saturate(c):pow(saturate(c),1.0/2.2); }
+float3 present(float3 c) {
+    c=max(c,0.0)*exp2(params0.w);
+    if(params4.x>0.5){
+        // scRGB is linear and permits values above 1.0. Preserve HDR highlights
+        // instead of applying the SDR Reinhard/gamma path. 12.5 ~= 1000 nits
+        // at the Windows scRGB reference level (80 nits for 1.0).
+        return params2.x>0.5?min(c,12.5):saturate(c);
+    }
+    if(params2.x>0.5){c=c/(1.0+c);}
+    return pow(saturate(c),1.0/2.2);
+}
+float3 backgroundPresent(float3 c){return params4.x>0.5?pow(saturate(c),2.2):saturate(c);}
 float3 rotX(float3 v,float a){float s=sin(a),c=cos(a);return float3(v.x,c*v.y-s*v.z,s*v.y+c*v.z);}
 float3 rotY(float3 v,float a){float s=sin(a),c=cos(a);return float3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);}
 float4 PSMain(VSOut i):SV_TARGET {
     float screenAspect=params1.x, imageAspect=params1.y, mode=params1.z;
     if(mode>1.5){
-        if(params3.x<0.5){float v=lerp(0.095,0.0,saturate(i.uv.y));return float4(v,v,v,1);}
-        if(params3.x<1.5)return float4(0.82,0.82,0.82,1);
-        if(params3.x<2.5){float c=fmod(floor(i.uv.x*18.0)+floor(i.uv.y*18.0),2.0);float v=lerp(0.20,0.34,c);return float4(v,v,v,1);}
-        return float4(saturate(params3.yzw),1);
+        if(params3.x<0.5){float v=lerp(0.095,0.0,saturate(i.uv.y));return float4(backgroundPresent(v.xxx),1);}
+        if(params3.x<1.5)return float4(backgroundPresent(float3(0.82,0.82,0.82)),1);
+        if(params3.x<2.5){float c=fmod(floor(i.uv.x*18.0)+floor(i.uv.y*18.0),2.0);float v=lerp(0.20,0.34,c);return float4(backgroundPresent(v.xxx),1);}
+        return float4(backgroundPresent(params3.yzw),1);
     }
     if (mode < 0.5) {
         float2 p=i.uv*2.0-1.0; if(screenAspect>imageAspect) p.x*=screenAspect/imageAspect; else p.y*=imageAspect/screenAspect;
@@ -195,7 +208,7 @@ struct ModelCB {
     XMFLOAT4 viewParams;
     XMFLOAT4 environmentParams;
 };
-struct ImageCB { XMFLOAT4 params0; XMFLOAT4 params1; XMFLOAT4 params2; XMFLOAT4 params3; };
+struct ImageCB { XMFLOAT4 params0; XMFLOAT4 params1; XMFLOAT4 params2; XMFLOAT4 params3; XMFLOAT4 params4; };
 
 static bool Compile(const char* src,const char* entry,const char* target,ComPtr<ID3DBlob>& blob,std::wstring& error){
     ComPtr<ID3DBlob> err;UINT flags=D3DCOMPILE_ENABLE_STRICTNESS;
@@ -210,10 +223,54 @@ static D3D11_TEXTURE_ADDRESS_MODE AddressMode(TextureWrap w){
     switch(w){case TextureWrap::Clamp:return D3D11_TEXTURE_ADDRESS_CLAMP;case TextureWrap::Mirror:return D3D11_TEXTURE_ADDRESS_MIRROR;default:return D3D11_TEXTURE_ADDRESS_WRAP;}
 }
 
+static bool HostMonitorUsesAdvancedColor(HWND hwnd){
+    const HMONITOR monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+    if(!monitor)return false;
+    ComPtr<IDXGIFactory1> factory;
+    if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))||!factory)return false;
+    for(UINT adapterIndex=0;;++adapterIndex){
+        ComPtr<IDXGIAdapter1> adapter;
+        if(factory->EnumAdapters1(adapterIndex,&adapter)==DXGI_ERROR_NOT_FOUND)break;
+        if(!adapter)continue;
+        for(UINT outputIndex=0;;++outputIndex){
+            ComPtr<IDXGIOutput> output;
+            if(adapter->EnumOutputs(outputIndex,&output)==DXGI_ERROR_NOT_FOUND)break;
+            if(!output)continue;
+            DXGI_OUTPUT_DESC desc{};
+            if(FAILED(output->GetDesc(&desc))||desc.Monitor!=monitor)continue;
+            ComPtr<IDXGIOutput6> output6;
+            if(FAILED(output.As(&output6))||!output6)return false;
+            DXGI_OUTPUT_DESC1 desc1{};
+            if(FAILED(output6->GetDesc1(&desc1)))return false;
+            return desc1.BitsPerColor>=10 &&
+                (desc1.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                 desc1.ColorSpace==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        }
+    }
+    return false;
+}
+
+bool D3D11PreviewRenderer::ConfigureOutputColorSpace(bool advancedColorRequested){
+    advancedColorOutput_=false;
+    if(!swap_)return false;
+    ComPtr<IDXGISwapChain3> swap3;
+    if(FAILED(swap_.As(&swap3))||!swap3)return !advancedColorRequested;
+    const DXGI_COLOR_SPACE_TYPE requested=advancedColorRequested
+        ?DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        :DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support=0u;
+    if(FAILED(swap3->CheckColorSpaceSupport(requested,&support)) || !(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+        return !advancedColorRequested;
+    if(FAILED(swap3->SetColorSpace1(requested)))return !advancedColorRequested;
+    advancedColorOutput_=advancedColorRequested;
+    return true;
+}
+
 bool D3D11PreviewRenderer::Initialize(NativeSurfaceHandle surface,std::wstring& error){hostSurface_=surface;HWND hwnd=reinterpret_cast<HWND>(surface);if(!hwnd){error=L"PreviewCore: host surface is null.";return false;}if(!CreateDevice(surface,error))return false;if(!CreateShaders(error))return false;RECT rc{};GetClientRect(hwnd,&rc);Resize(std::max<LONG>(1,rc.right),std::max<LONG>(1,rc.bottom));return true;}
 
 bool D3D11PreviewRenderer::CreateDevice(void* surface,std::wstring& error){HWND hwnd=reinterpret_cast<HWND>(surface);
-    DXGI_SWAP_CHAIN_DESC sd{};sd.BufferCount=2;sd.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.OutputWindow=hwnd;sd.SampleDesc.Count=1;sd.Windowed=TRUE;sd.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
+    const bool advancedColorRequested=HostMonitorUsesAdvancedColor(hwnd);
+    DXGI_SWAP_CHAIN_DESC sd{};sd.BufferCount=2;sd.BufferDesc.Format=advancedColorRequested?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM;sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.OutputWindow=hwnd;sd.SampleDesc.Count=1;sd.Windowed=TRUE;sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
     D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_1,D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL level11Only[]={D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got{};
@@ -221,13 +278,28 @@ bool D3D11PreviewRenderer::CreateDevice(void* surface,std::wstring& error){HWND 
         swap_.Reset();device_.Reset();ctx_.Reset();
         return D3D11CreateDeviceAndSwapChain(nullptr,driver,nullptr,0,requested,count,D3D11_SDK_VERSION,&sd,&swap_,&device_,&got,&ctx_);
     };
-    HRESULT hr=createDevice(D3D_DRIVER_TYPE_HARDWARE,levels,2);
-    if(hr==E_INVALIDARG) hr=createDevice(D3D_DRIVER_TYPE_HARDWARE,level11Only,1);
-    if(FAILED(hr)){
-        hr=createDevice(D3D_DRIVER_TYPE_WARP,levels,2);
-        if(hr==E_INVALIDARG) hr=createDevice(D3D_DRIVER_TYPE_WARP,level11Only,1);
+    auto createBestDevice=[&](){
+        HRESULT result=createDevice(D3D_DRIVER_TYPE_HARDWARE,levels,2);
+        if(result==E_INVALIDARG)result=createDevice(D3D_DRIVER_TYPE_HARDWARE,level11Only,1);
+        if(FAILED(result)){
+            result=createDevice(D3D_DRIVER_TYPE_WARP,levels,2);
+            if(result==E_INVALIDARG)result=createDevice(D3D_DRIVER_TYPE_WARP,level11Only,1);
+        }
+        return result;
+    };
+    HRESULT hr=createBestDevice();
+    if(SUCCEEDED(hr) && advancedColorRequested && !ConfigureOutputColorSpace(true)){
+        // Capability probes can race a monitor/HDR mode transition. Fall back to
+        // the exact pre-HDR SDR format rather than presenting linear data through
+        // an unconfigured float swap chain.
+        sd.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        hr=createBestDevice();
     }
     if(FAILED(hr)){error=L"D3D11 硬件与 WARP 设备都创建失败。";return false;}
+    swapFormat_=sd.BufferDesc.Format;
+    if(swapFormat_==DXGI_FORMAT_R16G16B16A16_FLOAT){
+        if(!advancedColorOutput_&&!ConfigureOutputColorSpace(true)){error=L"Advanced Color swap chain 配置失败。";return false;}
+    }else{ConfigureOutputColorSpace(false);}
     D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;if(FAILED(device_->CreateRasterizerState(&rd,&raster_))){error=L"创建双面 RasterizerState 失败。";return false;}rd.CullMode=D3D11_CULL_BACK;if(FAILED(device_->CreateRasterizerState(&rd,&rasterCull_))){error=L"创建背面剔除 RasterizerState 失败。";return false;}rd.FillMode=D3D11_FILL_WIREFRAME;rd.CullMode=D3D11_CULL_NONE;if(FAILED(device_->CreateRasterizerState(&rd,&wireRaster_))){error=L"创建线框 RasterizerState 失败。";return false;}rd.CullMode=D3D11_CULL_BACK;if(FAILED(device_->CreateRasterizerState(&rd,&wireRasterCull_))){error=L"创建线框背面剔除 RasterizerState 失败。";return false;}rd.FillMode=D3D11_FILL_SOLID;
     D3D11_DEPTH_STENCIL_DESC dd{};dd.DepthEnable=TRUE;dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;dd.DepthFunc=D3D11_COMPARISON_LESS;if(FAILED(device_->CreateDepthStencilState(&dd,&depthWriteState_))){error=L"创建 DepthState 失败。";return false;}
     dd.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ZERO;if(FAILED(device_->CreateDepthStencilState(&dd,&depthReadState_))){error=L"创建透明 DepthState 失败。";return false;}
@@ -524,6 +596,7 @@ void D3D11PreviewRenderer::RenderEnvironmentBackground(const XMMATRIX&){
     cb.params0={yaw_+rotation,-pitch_,XMConvertToRadians(45.0f),-0.5f+std::log2(intensity)};
     cb.params1={(float)width_/(float)height_,envHeight_?((float)envWidth_/envHeight_):2.0f,1.0f,(float)envHeight_};
     cb.params2={1,1,0,0};
+    cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};
     D3D11_MAPPED_SUBRESOURCE map{};
     if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}
     ctx_->Draw(3,0);
@@ -545,6 +618,7 @@ void D3D11PreviewRenderer::RenderNeutralBackground(){
     ImageCB cb{};
     cb.params1={(float)width_/(float)height_,1.0f,2.0f,1.0f};
     cb.params3={0.0f,0.0f,0.0f,0.0f};
+    cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};
     D3D11_MAPPED_SUBRESOURCE map{};
     if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}
     ctx_->Draw(3,0);
@@ -570,6 +644,7 @@ void D3D11PreviewRenderer::RenderPbrBackground(){
         static_cast<float>((rgb>>16u)&0xffu)/255.0f,
         static_cast<float>((rgb>>8u)&0xffu)/255.0f,
         static_cast<float>(rgb&0xffu)/255.0f};
+    cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};
     D3D11_MAPPED_SUBRESOURCE map{};
     if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}
     ctx_->Draw(3,0);
@@ -577,7 +652,9 @@ void D3D11PreviewRenderer::RenderPbrBackground(){
 
 void D3D11PreviewRenderer::Render(){
     if(!rtv_)return;
-    const float bg[4]={0.055f,0.058f,0.065f,1};
+    const float bgSdr[4]={0.055f,0.058f,0.065f,1};
+    const float bgHdr[4]={0.0017f,0.0019f,0.0024f,1};
+    const float* bg=advancedColorOutput_?bgHdr:bgSdr;
     ctx_->ClearRenderTargetView(rtv_.Get(),bg);
     if(dsv_)ctx_->ClearDepthStencilView(dsv_.Get(),D3D11_CLEAR_DEPTH,1.0f,0);
     D3D11_VIEWPORT vp{};vp.Width=(float)width_;vp.Height=(float)height_;vp.MinDepth=0;vp.MaxDepth=1;ctx_->RSSetViewports(1,&vp);ctx_->RSSetState(raster_.Get());
@@ -602,7 +679,7 @@ void D3D11PreviewRenderer::Render(){
             cb.texFlags1={mg.ao?1.0f:0.0f,mg.height?1.0f:0.0f,mg.opacity?1.0f:0.0f,(envSRV_&&environmentEnabled_)?1.0f:0.0f};
             const TextureSamplingData* sampling[7]={&m.baseColorSampling,&m.normalSampling,&m.roughnessSampling,&m.metallicSampling,&m.aoSampling,&m.heightSampling,&m.opacitySampling};
             for(int i=0;i<7;++i){const auto&sp=*sampling[i];cb.uvOS[i]={sp.offset.x,sp.offset.y,sp.scale.x,sp.scale.y};cb.uvRC[i]={cosf(sp.rotation),sinf(sp.rotation),(float)sp.texCoord,i==1?m.normalYSign:(float)sp.channel};}
-            cb.viewParams={0.0f,materialPreview_?static_cast<float>(pbrPreviewState_.viewMode):0.0f,materialPreview_?std::clamp(pbrPreviewState_.uvTiling,0.1f,32.0f):1.0f,materialPreview_?std::max(0.0f,pbrPreviewState_.lightIntensity):1.0f};
+            cb.viewParams={advancedColorOutput_?1.0f:0.0f,materialPreview_?static_cast<float>(pbrPreviewState_.viewMode):0.0f,materialPreview_?std::clamp(pbrPreviewState_.uvTiling,0.1f,32.0f):1.0f,materialPreview_?std::max(0.0f,pbrPreviewState_.lightIntensity):1.0f};
             cb.environmentParams={materialPreview_?XMConvertToRadians(pbrPreviewState_.hdrRotationDeg):0.0f,materialPreview_?std::max(0.0f,pbrPreviewState_.environmentIntensity):1.0f,materialPreview_?std::clamp(pbrPreviewState_.displacementScale,0.0f,0.5f):0.0f,materialPreview_?1.0f:0.0f};
             D3D11_MAPPED_SUBRESOURCE map{};if(SUCCEEDED(ctx_->Map(modelCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(modelCB_.Get(),0);}
             ID3D11ShaderResourceView* srvs[8]={mg.baseColor.Get(),mg.normal.Get(),mg.roughness.Get(),mg.metallic.Get(),mg.ao.Get(),mg.height.Get(),mg.opacity.Get(),envSRV_.Get()};ctx_->PSSetShaderResources(0,8,srvs);
@@ -614,7 +691,7 @@ void D3D11PreviewRenderer::Render(){
         std::vector<const SubmeshData*> transparent;for(const auto&sm:submeshes_){const auto&mg=sm.materialIndex<materials_.size()?materials_[sm.materialIndex]:materials_.front();if(mg.data.alphaMode==AlphaMode::Blend)transparent.push_back(&sm);}std::sort(transparent.begin(),transparent.end(),[&](const SubmeshData*a,const SubmeshData*b){auto dist=[&](const SubmeshData*s){float x=s->center.x-eye3.x,y=s->center.y-eye3.y,z=s->center.z-eye3.z;return x*x+y*y+z*z;};return dist(a)>dist(b);});if(!transparent.empty()){const float blendFactor[4]={0,0,0,0};ctx_->OMSetDepthStencilState(depthReadState_.Get(),0);ctx_->OMSetBlendState(alphaBlendState_.Get(),blendFactor,0xffffffff);for(const auto*sm:transparent)draw(*sm);}
         ID3D11ShaderResourceView*nulls[8]={};ctx_->PSSetShaderResources(0,8,nulls);ID3D11ShaderResourceView* nullVs=nullptr;ctx_->VSSetShaderResources(5,1,&nullVs);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);
     }else if(mode_==Mode::Image&&imageSRV_){
-        ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);ctx_->OMSetDepthStencilState(nullptr,0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(imagePS_.Get(),nullptr,0);ctx_->PSSetShaderResources(0,1,imageSRV_.GetAddressOf());ctx_->PSSetSamplers(0,1,environmentSampler_.GetAddressOf());ctx_->VSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ImageCB cb{};cb.params0={imageYaw_,imagePitch_,XMConvertToRadians(imageFov_),0.0f};cb.params1={(float)width_/(float)height_,(float)imageWidth_/(float)imageHeight_,image360_?1.0f:0.0f,(float)imageHeight_};cb.params2={imageHdr_?1.0f:0.0f,imageZoom_,imagePanX_,imagePanY_};D3D11_MAPPED_SUBRESOURCE map{};if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}ctx_->Draw(3,0);ID3D11ShaderResourceView*nullSrv=nullptr;ctx_->PSSetShaderResources(0,1,&nullSrv);
+        ctx_->OMSetRenderTargets(1,rtv_.GetAddressOf(),nullptr);ctx_->OMSetDepthStencilState(nullptr,0);ctx_->OMSetBlendState(nullptr,nullptr,0xffffffff);ctx_->IASetInputLayout(nullptr);ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx_->VSSetShader(imageVS_.Get(),nullptr,0);ctx_->PSSetShader(imagePS_.Get(),nullptr,0);ctx_->PSSetShaderResources(0,1,imageSRV_.GetAddressOf());ctx_->PSSetSamplers(0,1,environmentSampler_.GetAddressOf());ctx_->VSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ctx_->PSSetConstantBuffers(0,1,imageCB_.GetAddressOf());ImageCB cb{};cb.params0={imageYaw_,imagePitch_,XMConvertToRadians(imageFov_),0.0f};cb.params1={(float)width_/(float)height_,(float)imageWidth_/(float)imageHeight_,image360_?1.0f:0.0f,(float)imageHeight_};cb.params2={imageHdr_?1.0f:0.0f,imageZoom_,imagePanX_,imagePanY_};cb.params4={advancedColorOutput_?1.0f:0.0f,0,0,0};D3D11_MAPPED_SUBRESOURCE map{};if(SUCCEEDED(ctx_->Map(imageCB_.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map))){std::memcpy(map.pData,&cb,sizeof(cb));ctx_->Unmap(imageCB_.Get(),0);}ctx_->Draw(3,0);ID3D11ShaderResourceView*nullSrv=nullptr;ctx_->PSSetShaderResources(0,1,&nullSrv);
     }
     swap_->Present(1,0);
 }
