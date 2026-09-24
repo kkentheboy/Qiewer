@@ -469,7 +469,7 @@ def main() -> int:
     else:
         suffix = "_PORTABLE" if args.with_deps else ""
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output = root / "out" / "packages" / f"Qiewer_Source_v{version}{suffix}_{stamp}.zip"
+        output = root / f"Qiewer_Source_v{version}{suffix}_{stamp}.zip"
 
     return create_archive(
         root,
