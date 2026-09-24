@@ -29,10 +29,10 @@ assert '#define CmykThumbnailCacheRevision "25"' in ISS, "Inno Setup CmykThumbna
 assert "[string]$ProviderVersion = '1.25.0'" in PS1, "PowerShell script ProviderVersion not updated"
 assert '[int]$CacheRevision = 25' in PS1, "PowerShell script CacheRevision not updated"
 
-# 3. Main viewer: EXR must not auto-enter HDR 360 mode
+# 3. Main viewer: normal browsing is always flat 2D; automatic HDR360 switching is absent.
 dispatch = MAIN[MAIN.index('void DispatchDeferredAdvancedPreviewBrowse'):MAIN.index('struct PdfGalleryItemLayout')]
-assert 'HasExtension(path, {L".hdr", L".pic"})' in dispatch, "autoHdr360 must only include .hdr and .pic"
-assert 'HasExtension(path, {L".exr"' not in dispatch, "EXR must not be in autoHdr360"
-assert 'advancedPreviewHost_.RequestBrowse2D(path, generation);' in dispatch, "EXR must route to 2D browse mode"
+assert 'Normal browsing is always flat 2D' in dispatch, "normal browse must remain flat 2D"
+assert 'allowAutomaticHdr360' not in dispatch and 'EnterAdvancedPreviewHdrAuto' not in dispatch, "automatic HDR360 switching must be absent"
+assert 'advancedPreviewHost_.RequestBrowse2D(path, generation);' in dispatch, "deferred browse must route to 2D browse mode"
 
 print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.25.0, 2D open mode)")
