@@ -636,17 +636,37 @@ CallStatus PdfWorkerClient::SearchTextLocked(
     if (remaining != 0u && !ReadExact(responseRead_.Get(), bytes.data(), remaining, cancel, error)) {
         return error == L"已取消" ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
-    if (result.snippetCount > kMaxSnippetCount) {
-        error = L"PDF worker returned too many search snippets.";
+    if (result.snippetCount > kMaxSnippetCount || result.geometryCount > kMaxSearchGeometryMatches) {
+        error = L"PDF worker returned too many search results.";
         return CallStatus::TransportFailed;
     }
+    const std::size_t geometryBytes = static_cast<std::size_t>(result.geometryCount) * sizeof(SearchGeometryRecord);
+    if (geometryBytes > bytes.size()) {
+        error = L"PDF worker search geometry is malformed.";
+        return CallStatus::TransportFailed;
+    }
+    std::vector<SearchGeometryRecord> geometry(result.geometryCount);
+    if (geometryBytes != 0u) std::memcpy(geometry.data(), bytes.data(), geometryBytes);
     std::vector<std::wstring> snippets;
-    if (!ReadSerializedStrings(bytes.data(), bytes.size(), result.snippetCount, snippets)) {
+    const std::byte* stringData = bytes.data() + geometryBytes;
+    const std::size_t stringBytes = bytes.size() - geometryBytes;
+    if (!ReadSerializedStrings(stringData, stringBytes, result.snippetCount, snippets)) {
         error = L"PDF worker search snippets are malformed.";
         return CallStatus::TransportFailed;
     }
     report.matchCount = static_cast<decltype(report.matchCount)>(result.matchCount);
     report.snippets = std::move(snippets);
+    report.matches.clear();
+    report.matches.reserve(geometry.size());
+    for (const auto& record : geometry) {
+        if (!(record.right > record.left && record.bottom > record.top)) continue;
+        PdfTextMatch match{};
+        match.pageIndex = record.pageIndex;
+        match.startChar = record.startChar;
+        match.charCount = record.charCount;
+        match.rects.push_back(PdfTextMatchRect{record.left, record.top, record.right, record.bottom});
+        report.matches.push_back(std::move(match));
+    }
     return CallStatus::Success;
 }
 

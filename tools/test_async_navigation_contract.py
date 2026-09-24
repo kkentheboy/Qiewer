@@ -180,11 +180,10 @@ if deferred_start < 0 or deferred_end < 0:
 else:
     deferred = main[deferred_start:deferred_end]
     need('if (navigationState_.fast)' in deferred and
-         'const bool feedbackQueued = QueueFastBrowseFeedback(path, generation);' in deferred and
-         deferred.find('QueueFastBrowseFeedback(path, generation)') <
-         deferred.find('imageLoad_.SetForegroundActive(false);') <
-         deferred.find('return;'),
-         'rapid DeferredPreview2D feedback-only path does not release foreground ownership before return')
+          'DispatchDeferredAdvancedPreviewBrowse();' in deferred and
+          deferred.find('DispatchDeferredAdvancedPreviewBrowse();') < deferred.find('return;') and
+          'QueueFastBrowseFeedback(path, generation)' not in deferred,
+          'rapid DeferredPreview2D does not dispatch its latest-wins PreviewCore browse immediately')
 
 load_start = main.find('void LoadCurrent(bool finalTargetFastFallback = false)')
 load_end = main.find('void Navigate(int direction)', load_start)
@@ -221,14 +220,17 @@ else:
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
-settle_block = main[settle:settle + 3200] if settle >= 0 else ''
+settle_block = main[settle:settle + 4800] if settle >= 0 else ''
 if settle < 0 or 'LoadCurrent(true);' not in settle_block:
     failures.append('settle boundary does not request the exact latest target')
 else:
-    need('kBrowseFinalFastPreviewGraceMs' not in main and
+    need('fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire) ==' in settle_block and
+         'imageLoad_.CurrentGeneration()' in settle_block and
+         'settleNow - navigationFeedbackMissStartedAt_ < 600u' in settle_block and
+         'ArmBrowseSettleTimer(80u);' in settle_block and
          'InvalidateFastBrowseFeedbackSession();' in settle_block and
          'LoadCurrent(true);' in settle_block,
-         'settle boundary leaves the exact final target waiting in a transient feedback grace loop')
+         'settle boundary must briefly preserve only the current bounded decode before foreground fallback')
     need('void LoadCurrent(bool finalTargetFastFallback = false)' in main and
          '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in main,
          'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')

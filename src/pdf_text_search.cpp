@@ -350,6 +350,138 @@ bool ExtractPdfText(
     return false;
 }
 
+bool SearchWithPdfiumGeometry(
+    const std::wstring& path,
+    const std::wstring& query,
+    PdfTextSearchReport& report,
+    bool& available,
+    std::wstring& error,
+    const std::atomic<bool>* cancel) {
+    available = false;
+    std::wstring runtimeError;
+    auto api = PdfiumApi::Load(runtimeError);
+    if (!api || !api->HasTextExtraction()) {
+        error = std::move(runtimeError);
+        return false;
+    }
+    available = true;
+
+    std::vector<std::uint8_t> bytes;
+    if (!ReadPdfBytes(path, bytes, error)) return false;
+    FPDF_DOCUMENT document = api->loadMemDocument64(bytes.data(), bytes.size(), nullptr);
+    if (!document) {
+        error = qiewer::aiedit::detail::DescribePdfiumError(*api, L"无法读取 PDF 文本层");
+        return false;
+    }
+
+    constexpr std::size_t kMaximumCountedMatches = 10000u;
+    constexpr std::size_t kMaximumGeometryMatches = 512u;
+    constexpr std::size_t kMaximumSnippets = 12u;
+    const std::wstring lowerQuery = Lowercase(query);
+    const int pageCount = std::max(0, api->getPageCount(document));
+    bool ok = true;
+    for (int pageIndex = 0; pageIndex < pageCount && report.matchCount < kMaximumCountedMatches; ++pageIndex) {
+        if (Cancelled(cancel)) {
+            error = L"PDF 搜索已取消";
+            ok = false;
+            break;
+        }
+        FPDF_PAGE page = api->loadPage(document, pageIndex);
+        if (!page) continue;
+        FPDF_TEXTPAGE textPage = api->textLoadPage(page);
+        if (!textPage) {
+            api->closePage(page);
+            continue;
+        }
+        const int charCount = std::max(0, api->textCountChars(textPage));
+        std::wstring pageText;
+        std::vector<int> textUnitToPdfChar;
+        pageText.reserve(static_cast<std::size_t>(charCount));
+        textUnitToPdfChar.reserve(static_cast<std::size_t>(charCount));
+        if (api->textGetUnicode) {
+            for (int charIndex = 0; charIndex < charCount; ++charIndex) {
+                const unsigned int cp = api->textGetUnicode(textPage, charIndex);
+                const std::size_t before = pageText.size();
+                AppendUnicode(pageText, cp);
+                while (textUnitToPdfChar.size() < pageText.size()) textUnitToPdfChar.push_back(charIndex);
+                if (pageText.size() == before && cp == 0u) {
+                    // Keep PDF character indexing monotonic without adding an
+                    // invisible searchable code unit.
+                }
+            }
+        } else if (api->textGetText && charCount > 0) {
+            std::vector<unsigned short> buffer(static_cast<std::size_t>(charCount) + 1u, 0u);
+            const int written = api->textGetText(textPage, 0, charCount, buffer.data());
+            const int usable = std::max(0, std::min<int>(written, charCount));
+            for (int i = 0; i < usable && buffer[static_cast<std::size_t>(i)] != 0u; ++i) {
+                pageText.push_back(static_cast<wchar_t>(buffer[static_cast<std::size_t>(i)]));
+                textUnitToPdfChar.push_back(std::min(i, charCount - 1));
+            }
+        }
+
+        const std::wstring lowerText = Lowercase(pageText);
+        std::size_t position = 0u;
+        while (position < lowerText.size() && report.matchCount < kMaximumCountedMatches) {
+            const std::size_t found = lowerText.find(lowerQuery, position);
+            if (found == std::wstring::npos) break;
+            ++report.matchCount;
+            const std::size_t snippetStart = found > 48u ? found - 48u : 0u;
+            const std::size_t snippetEnd = std::min(pageText.size(), found + query.size() + 72u);
+            std::wstring snippet = CleanSnippet(std::wstring_view(pageText).substr(snippetStart, snippetEnd - snippetStart));
+            if (snippetStart > 0u) snippet.insert(0u, L"…");
+            if (snippetEnd < pageText.size()) snippet += L"…";
+            if (report.snippets.size() < kMaximumSnippets) report.snippets.push_back(snippet);
+
+            if (report.matches.size() < kMaximumGeometryMatches && !textUnitToPdfChar.empty() && found < textUnitToPdfChar.size()) {
+                const std::size_t lastUnit = std::min(
+                    textUnitToPdfChar.size() - 1u,
+                    found + std::max<std::size_t>(1u, lowerQuery.size()) - 1u);
+                const int firstPdfChar = std::max(0, textUnitToPdfChar[found]);
+                const int lastPdfChar = std::max(firstPdfChar, textUnitToPdfChar[lastUnit]);
+                PdfTextMatch match{};
+                match.pageIndex = static_cast<std::uint32_t>(pageIndex);
+                match.startChar = static_cast<std::uint32_t>(firstPdfChar);
+                match.charCount = static_cast<std::uint32_t>(lastPdfChar - firstPdfChar + 1);
+                match.snippet = std::move(snippet);
+
+                if (api->textGetCharBox && api->getPageWidthF && api->getPageHeightF) {
+                    const double pageWidth = std::max(1.0, static_cast<double>(api->getPageWidthF(page)));
+                    const double pageHeight = std::max(1.0, static_cast<double>(api->getPageHeightF(page)));
+                    double unionLeft = pageWidth;
+                    double unionRight = 0.0;
+                    double unionBottom = pageHeight;
+                    double unionTop = 0.0;
+                    bool haveBox = false;
+                    for (int charIndex = firstPdfChar; charIndex <= lastPdfChar; ++charIndex) {
+                        double left = 0.0, right = 0.0, bottom = 0.0, top = 0.0;
+                        if (!api->textGetCharBox(textPage, charIndex, &left, &right, &bottom, &top)) continue;
+                        if (!(right > left && top > bottom)) continue;
+                        unionLeft = std::min(unionLeft, left);
+                        unionRight = std::max(unionRight, right);
+                        unionBottom = std::min(unionBottom, bottom);
+                        unionTop = std::max(unionTop, top);
+                        haveBox = true;
+                    }
+                    if (haveBox) {
+                        PdfTextMatchRect rect{};
+                        rect.left = static_cast<float>(std::clamp(unionLeft / pageWidth, 0.0, 1.0));
+                        rect.right = static_cast<float>(std::clamp(unionRight / pageWidth, 0.0, 1.0));
+                        rect.top = static_cast<float>(std::clamp(1.0 - unionTop / pageHeight, 0.0, 1.0));
+                        rect.bottom = static_cast<float>(std::clamp(1.0 - unionBottom / pageHeight, 0.0, 1.0));
+                        if (rect.right > rect.left && rect.bottom > rect.top) match.rects.push_back(rect);
+                    }
+                }
+                report.matches.push_back(std::move(match));
+            }
+            position = found + std::max<std::size_t>(1u, lowerQuery.size());
+        }
+        api->textClosePage(textPage);
+        api->closePage(page);
+    }
+    api->closeDocument(document);
+    return ok;
+}
+
 void BuildSearchReport(
     const std::wstring& text,
     const std::wstring& query,
@@ -466,14 +598,32 @@ bool SearchPdfTextLayer(
         return false;
     }
 
+    bool pdfiumAvailable = false;
+    std::wstring pdfiumError;
+    if (SearchWithPdfiumGeometry(path, query, report, pdfiumAvailable, pdfiumError, cancel)) {
+        return true;
+    }
+    if (Cancelled(cancel)) {
+        error = L"PDF 搜索已取消";
+        return false;
+    }
+
+    // Geometry is available only from PDFium. Keep Windows IFilter as the
+    // compatibility fallback for searchable documents whose bundled PDFium
+    // cannot open the text layer. Such results retain snippets/count but have
+    // no synthetic rectangles.
     std::wstring text;
     bool truncated = false;
-    if (!ExtractPdfText(path, text, truncated, error, cancel, false)) return false;
+    std::wstring fallbackError;
+    if (!ExtractWithIFilter(path, text, truncated, fallbackError, cancel, false)) {
+        error = pdfiumAvailable && !pdfiumError.empty() ? pdfiumError : fallbackError;
+        if (error.empty()) error = L"无法读取 PDF 文本层";
+        return false;
+    }
     if (text.empty()) {
         error = L"PDF 没有可搜索的文本层；扫描件请使用内容识别";
         return false;
     }
-
     BuildSearchReport(text, query, report);
     if (truncated && report.matchCount == 0u) {
         error = L"PDF 文本层过大，已在受控范围内搜索；未找到匹配";

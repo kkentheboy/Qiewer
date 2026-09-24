@@ -2,14 +2,32 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace fasticc {
 
+struct PdfTextMatchRect {
+    // Normalized page coordinates in top-left origin [0,1].
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
+};
+
+struct PdfTextMatch {
+    std::uint32_t pageIndex = 0u;
+    std::uint32_t startChar = 0u;
+    std::uint32_t charCount = 0u;
+    std::vector<PdfTextMatchRect> rects;
+    std::wstring snippet;
+};
+
 struct PdfTextSearchReport {
     std::size_t matchCount = 0u;
     std::vector<std::wstring> snippets;
+    std::vector<PdfTextMatch> matches;
 };
 
 // Search the PDF text layer with Qiewer's bundled PDFium first, then fall back

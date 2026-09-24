@@ -2,6 +2,7 @@
 #include "image_types.h"
 #include "pdf_async_runtime.h"
 #include "pdf_document.h"
+#include "pdf_text_search.h"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -43,6 +44,13 @@ public:
     bool HasText() const noexcept { return hasText_; }
     const std::vector<std::wstring>& TextPages() const noexcept { return textPages_; }
     const std::wstring& TextStatusError() const noexcept { return textStatusError_; }
+    const PdfTextSearchReport& SearchReport() const noexcept { return searchReport_; }
+    const std::wstring& SearchQuery() const noexcept { return searchQuery_; }
+    std::optional<std::size_t> CurrentSearchMatchIndex() const noexcept { return currentSearchMatch_; }
+    const PdfTextMatch* CurrentSearchMatch() const noexcept {
+        if (!currentSearchMatch_ || *currentSearchMatch_ >= searchReport_.matches.size()) return nullptr;
+        return &searchReport_.matches[*currentSearchMatch_];
+    }
     std::uint64_t Generation() const noexcept { return generation_; }
     std::uint64_t PageRequestGeneration() const noexcept { return pageRequestGeneration_; }
     std::uint64_t SearchGeneration() const noexcept { return searchGeneration_; }
@@ -63,7 +71,7 @@ public:
         openCancel_=FreshToken(); pageCancel_=FreshToken(); galleryCancel_=FreshToken();
         photoshopCancel_=FreshToken(); exportCancel_=FreshToken(); textCancel_=FreshToken();
         ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
-        searchBusy_=true; searchPanelActive_=false; hasText_=false; textPages_.clear(); textStatusError_.clear();
+        searchBusy_=true; searchPanelActive_=false; hasText_=false; textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
         ClearPageCache();
         session_.reset();
         documentActive_=true; pageSelectionActive_=false; pageBusy_=true;
@@ -84,7 +92,7 @@ public:
     void FailDocumentOpen() {
         pageBusy_=false; pendingPageIndex_.reset(); queuedPageRequest_.reset();
         documentActive_=false; session_.reset();
-        searchBusy_=false; hasText_=false; textPages_.clear();
+        searchBusy_=false; hasText_=false; textPages_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
     }
     void ExitDocumentSession() {
         CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
@@ -92,7 +100,7 @@ public:
         ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
         documentActive_=false; pageSelectionActive_=false; pageBusy_=false; thumbnailBatchBusy_=false;
         photoshopBusy_=false; exportBusy_=false; searchBusy_=false; searchPanelActive_=false; hasText_=false;
-        wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset(); textPages_.clear(); textStatusError_.clear();
+        wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset(); textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
         document_={}; session_.reset(); displayedPreviewEdge_=0u; pageSelection_.clear(); selectionAnchor_.reset();
         galleryPrefetchPending_=false; thumbnailGpuPromotionQueue_.clear();
         ClearPageCache();
@@ -163,6 +171,7 @@ public:
     // Text extraction/search lifecycle.
     void CancelTextSearch() {
         CancelToken(textCancel_); ++searchGeneration_; searchBusy_=false; searchPanelActive_=false;
+        searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
     }
     PdfTextWork BeginTextExtraction() {
         CancelToken(textCancel_); ++searchGeneration_; textCancel_=FreshToken();
@@ -185,6 +194,34 @@ public:
             textPages_.clear(); hasText_=false;
         }
         return true;
+    }
+
+    PdfTextWork BeginSearch(std::wstring query) {
+        CancelToken(textCancel_); ++searchGeneration_; textCancel_=FreshToken();
+        searchBusy_=true; searchPanelActive_=true; searchQuery_=std::move(query);
+        searchReport_={}; currentSearchMatch_.reset();
+        return PdfTextWork{searchGeneration_,textCancel_};
+    }
+    bool CompleteSearch(std::uint64_t searchGeneration, PdfTextSearchReport report,
+                        std::wstring error, bool cancelled) {
+        if (searchGeneration!=searchGeneration_) return false;
+        searchBusy_=false;
+        if (cancelled) return true;
+        textStatusError_=std::move(error);
+        if (textStatusError_.empty()) {
+            searchReport_=std::move(report);
+            if (!searchReport_.matches.empty()) currentSearchMatch_=0u;
+        } else {
+            searchReport_={}; currentSearchMatch_.reset();
+        }
+        return true;
+    }
+    const PdfTextMatch* MoveSearchMatch(int direction) noexcept {
+        if (searchReport_.matches.empty()) { currentSearchMatch_.reset(); return nullptr; }
+        if (!currentSearchMatch_) currentSearchMatch_=0u;
+        else if (direction > 0) currentSearchMatch_=(*currentSearchMatch_+1u)%searchReport_.matches.size();
+        else if (direction < 0) currentSearchMatch_=(*currentSearchMatch_==0u?searchReport_.matches.size()-1u:*currentSearchMatch_-1u);
+        return CurrentSearchMatch();
     }
 
     // ---- UI-oriented state kept exposed for this phase. ----
@@ -311,6 +348,7 @@ private:
     bool documentActive_=false, pageSelectionActive_=false, pageBusy_=false, thumbnailBatchBusy_=false, photoshopBusy_=false;
     bool searchPanelActive_=false, searchBusy_=false, hasText_=false;
     std::vector<std::wstring> textPages_; std::wstring textStatusError_, textTooltipText_;
+    PdfTextSearchReport searchReport_{}; std::wstring searchQuery_; std::optional<std::size_t> currentSearchMatch_;
     std::uint64_t generation_=0u; PdfAsyncRuntime async_;
     std::uint64_t pageRequestGeneration_=0u, galleryGeneration_=0u, photoshopGeneration_=0u, exportGeneration_=0u;
     bool exportBusy_=false;

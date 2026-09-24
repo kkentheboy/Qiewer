@@ -78,9 +78,13 @@ assert 'CleanupTemporaryGroupThumbnailCacheArtifacts' in MAIN
 assert '.write.' in TEMP and '.tmp.' in TEMP
 
 # RAW failure caches are TTL + bounded rather than permanent unbounded maps.
+# Transient preview failures use only a short anti-thrash backoff; only a
+# classified stable-unsupported result may use the longer bounded TTL.
 assert 'PruneRawFailureCachesLocked' in MAIN
 assert 'kMaximumEntries = 256u' in MAIN
-assert 'kFailureTtlMs' in MAIN
+assert 'kTransientBackoffMs = 1500ull' in MAIN
+assert 'kStableUnsupportedTtlMs = 10ull * 60ull * 1000ull' in MAIN
+assert 'RawFailureTtlMs(it->second.kind)' in MAIN
 assert 'kUnavailableTtlMs' in MAIN
 
 # D2D target loss must stop animations carrying old target-owned bitmaps.

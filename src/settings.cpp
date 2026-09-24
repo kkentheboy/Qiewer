@@ -77,6 +77,8 @@ constexpr UINT kIdClearTemporaryGroup = 2079;
 constexpr UINT kIdToolbarShowOnStartup = 2080;
 constexpr UINT kIdStartMaximized = 2081;
 constexpr UINT kIdOpenLastSessionOnStartup = 2082;
+constexpr UINT kIdWheelBehavior = 2083;
+constexpr UINT kIdOcrEngine = 2084;
 constexpr UINT kIdAutoSaveEdits = 2032;
 constexpr UINT kIdReplaceSourceAfterFormatChange = 2033;
 constexpr UINT kIdSettingsTabGeneral = 2036;
@@ -363,6 +365,7 @@ struct SettingsWindowState {
     HWND rawEditorPath = nullptr;
     HWND psdEditorPath = nullptr;
     HWND aiEditorPath = nullptr;
+    HWND ocrEngine = nullptr;
     HWND ocrSecretId = nullptr;
     HWND ocrSecretKey = nullptr;
     HWND autoFit = nullptr;
@@ -379,6 +382,7 @@ struct SettingsWindowState {
     HWND confirmDelete = nullptr;
     HWND autoRefreshExternalChanges = nullptr;
     HWND uiAnimations = nullptr;
+    HWND wheelBehavior = nullptr;
     HWND clearTemporaryGroup = nullptr;
     HWND autoSaveEdits = nullptr;
     HWND replaceSourceAfterFormatChange = nullptr;
@@ -1387,8 +1391,12 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     SetControlText(state.jpegQuality, std::to_wstring(state.edited.cropJpegQuality));
     SetControlText(state.quickJpegQuality, std::to_wstring(state.edited.quickJpegQuality));
     SetControlText(state.quickPngQuality, std::to_wstring(state.edited.quickPngQuality));
+    if (state.ocrEngine) SendMessageW(state.ocrEngine, CB_SETCURSEL,
+        static_cast<WPARAM>(std::clamp(state.edited.ocrEngine, 0, 1)), 0);
     SetControlText(state.ocrSecretId, state.edited.ocrSecretId);
     SetControlText(state.ocrSecretKey, state.edited.ocrSecretKey);
+    EnableWindow(state.ocrSecretId, state.edited.ocrEngine == 1 ? TRUE : FALSE);
+    EnableWindow(state.ocrSecretKey, state.edited.ocrEngine == 1 ? TRUE : FALSE);
     RefreshEditorDisplayControls(state);
     PopulateShortcutControls(state);
 
@@ -1412,6 +1420,10 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     setCheck(state.confirmDelete, state.edited.confirmDelete);
     setCheck(state.autoRefreshExternalChanges, state.edited.autoRefreshExternalChanges);
     setCheck(state.uiAnimations, state.edited.uiAnimations);
+    if (state.wheelBehavior) {
+        SendMessageW(state.wheelBehavior, CB_SETCURSEL,
+            static_cast<WPARAM>(std::clamp(state.edited.wheelBehavior, 0, 2)), 0);
+    }
     EnableWindow(state.toolbarShowOnStartup, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
     EnableWindow(state.toolbarAutoHideSeconds, state.edited.toolbarAutoHideEnabled ? TRUE : FALSE);
     EnableWindow(state.showGestureResultHint, state.edited.rightMouseGestures ? TRUE : FALSE);
@@ -1439,6 +1451,10 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.cropJpegQuality = static_cast<int>(ParseLong(state.jpegQuality, 95, 60, 100));
     state.edited.quickJpegQuality = static_cast<int>(ParseLong(state.quickJpegQuality, 90, 1, 100));
     state.edited.quickPngQuality = static_cast<int>(ParseLong(state.quickPngQuality, 90, 1, 100));
+    if (state.ocrEngine) {
+        const LRESULT selected = SendMessageW(state.ocrEngine, CB_GETCURSEL, 0, 0);
+        state.edited.ocrEngine = selected == CB_ERR ? 0 : std::clamp(static_cast<int>(selected), 0, 1);
+    }
     state.edited.ocrSecretId = ControlText(state.ocrSecretId);
     state.edited.ocrSecretKey = ControlText(state.ocrSecretKey);
     ReadShortcutControls(state);
@@ -1467,6 +1483,10 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.confirmDelete = isChecked(state.confirmDelete, false);
     state.edited.autoRefreshExternalChanges = isChecked(state.autoRefreshExternalChanges, true);
     state.edited.uiAnimations = isChecked(state.uiAnimations, true);
+    if (state.wheelBehavior) {
+        const LRESULT selected = SendMessageW(state.wheelBehavior, CB_GETCURSEL, 0, 0);
+        state.edited.wheelBehavior = selected == CB_ERR ? 0 : std::clamp(static_cast<int>(selected), 0, 2);
+    }
     state.edited.autoSaveEdits = isChecked(state.autoSaveEdits, false);
     state.edited.replaceSourceAfterFormatChange = isChecked(
         state.replaceSourceAfterFormatChange, false);
@@ -1540,7 +1560,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->autoLoop = AddSwitchControl(
                 *state, L"序列结束后自动循环", 32, 142, 300, kIdAutoLoop);
 
-            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 104, 0);
+            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 142, 0);
             state->rightMouseGestures = AddSwitchControl(
                 *state, L"启用右键手势", 32, 222, 300, kIdRightMouseGestures);
             state->showGestureResultHint = AddSwitchControl(
@@ -1549,12 +1569,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 *state, L"对比默认同步缩放与移动", 32, 256, 300, kIdCompareDefaultSync);
             state->uiAnimations = AddSwitchControl(
                 *state, L"界面动画", 386, 256, 300, kIdUiAnimations);
+            AddControl(*state, L"STATIC", L"鼠标滚轮", SS_LEFT | SS_CENTERIMAGE,
+                0, 32, 292, 96, 28, 0);
+            state->wheelBehavior = AddControl(*state, WC_COMBOBOXW, L"",
+                WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
+                132, 292, 258, 160, kIdWheelBehavior);
+            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"缩放（默认）"));
+            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"上一张 / 下一张"));
+            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"长图滚动"));
 
-            AddSectionCard(*state, L"收藏夹", 16, 312, 728, 64, 0);
+            AddSectionCard(*state, L"收藏夹", 16, 350, 728, 64, 0);
             state->preserveTemporaryGroup = AddSwitchControl(
-                *state, L"退出后保留收藏夹", 32, 338, 300, kIdPreserveTemporaryGroup);
+                *state, L"退出后保留收藏夹", 32, 376, 300, kIdPreserveTemporaryGroup);
             state->clearTemporaryGroup = AddControl(*state, L"BUTTON", L"清空收藏夹",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 562, 338, 154, 28, kIdClearTemporaryGroup);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 562, 376, 154, 28, kIdClearTemporaryGroup);
 
             // Editing/OCR: write policy, quality and external-editor integration are
             // kept together instead of mixing unrelated browsing controls into save policy.
@@ -1616,17 +1644,26 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             HWND detectEditors = AddControl(*state, L"BUTTON", L"重新检测 Adobe 编辑器",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 500, 436, 216, 25, kIdDetectEditors);
 
-            AddSectionCard(*state, L"腾讯云 OCR", 16, 478, 728, 126, 1);
+            AddSectionCard(*state, L"OCR", 16, 478, 728, 170, 1);
+            AddControl(*state, L"STATIC", L"识别引擎", SS_LEFT | SS_CENTERIMAGE,
+                0, 36, 506, 90, 28, 0);
+            state->ocrEngine = AddControl(*state, WC_COMBOBOXW, L"",
+                WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
+                136, 506, 260, 100, kIdOcrEngine);
+            SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows 本地（默认）"));
+            SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"腾讯云"));
             AddControl(*state, L"STATIC", L"SecretId", SS_LEFT | SS_CENTERIMAGE,
-                0, 36, 508, 90, 28, 0);
+                0, 36, 548, 90, 28, 0);
             state->ocrSecretId = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
-                136, 506, 580, 29, kIdOcrSecretId);
+                136, 546, 580, 29, kIdOcrSecretId);
             AddControl(*state, L"STATIC", L"SecretKey", SS_LEFT | SS_CENTERIMAGE,
-                0, 36, 550, 90, 28, 0);
+                0, 36, 590, 90, 28, 0);
             state->ocrSecretKey = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, WS_EX_STATICEDGE,
-                136, 548, 580, 29, kIdOcrSecretKey);
+                136, 588, 580, 29, kIdOcrSecretKey);
+            AddControl(*state, L"STATIC", L"Windows 本地模式的识别计算在本机完成，不需要把图像发送到腾讯云。",
+                SS_LEFT, 0, 36, 622, 650, 20, 0);
 
             // Files: opening/RAW behavior belongs beside file association and Explorer
             // integration rather than in the general interaction card.
@@ -2107,6 +2144,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     reinterpret_cast<LPARAM>(hwnd));
                 EnableWindow(GetDlgItem(hwnd, kIdClearCache), FALSE);
                 SetWindowTextW(GetDlgItem(hwnd, kIdClearCache), L"清理中…");
+                return 0;
+            }
+            if (id == kIdOcrEngine && HIWORD(wParam) == CBN_SELCHANGE) {
+                const LRESULT selected = SendMessageW(sourceControl, CB_GETCURSEL, 0, 0);
+                const int engine = selected == CB_ERR
+                    ? 0
+                    : std::clamp(static_cast<int>(selected), 0, 1);
+                EnableWindow(state->ocrSecretId, engine == 1 ? TRUE : FALSE);
+                EnableWindow(state->ocrSecretKey, engine == 1 ? TRUE : FALSE);
                 return 0;
             }
             if (id == kIdToolbarAutoHideEnabled && HIWORD(wParam) == BN_CLICKED) {

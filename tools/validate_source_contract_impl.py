@@ -1302,7 +1302,7 @@ def main() -> int:
 
     auto_optimize = (SRC / "auto_optimize.cpp").read_text(encoding="utf-8")
     require_tokens("auto optimize", auto_optimize, (
-        "UnpremultiplyChannel", "PremultiplyChannel", "EstimateMsgp",
+        "UnpremultiplyChannel", "PremultiplyChannel",
         "AnalyzeLevels", "MonotoneCurve", "BlendPixelBuffers",
         "CopyStaticImageMetadata"), failures)
     for forbidden in ("*full = source;", "*result = original;"):

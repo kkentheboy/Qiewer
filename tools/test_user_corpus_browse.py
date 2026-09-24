@@ -88,6 +88,10 @@ TIMELINE_CAPTURE_HZ = 20.0
 NAVIGATION_CAPTURE_HZ = 30.0
 SETTLE_TIMEOUT_SECONDS = 4.0
 FRAME_CHANGE_THRESHOLD = 3.0
+# Ordinary navigation can replace an ARW preview with a visually similar JPEG.
+# A persistent viewport delta above this floor is a real frame transition even
+# when the broader mode-change threshold is not reached.
+NAVIGATION_FRAME_CHANGE_THRESHOLD = 1.0
 FRAME_STABLE_THRESHOLD = 1.25
 STABLE_SAMPLE_COUNT = 3
 NAVIGATION_WARN_MS = 250.0
@@ -254,6 +258,7 @@ def activate_window(user32, hwnd: int) -> None:
             attached = bool(user32.AttachThreadInput(foreground_thread, target_thread, True))
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
         time.sleep(0.12)
         if user32.GetForegroundWindow() != hwnd:
             # Use one real title-bar click as the same focus action a person
@@ -773,7 +778,7 @@ def navigation_step_observe(user32, gdi32, responsive, hwnd: int, key: int, inpu
         title = window_title(user32, hwnd)
         now = time.monotonic()
         elapsed_ms = (now - started) * 1000.0
-        changed = frame_distance(initial, current) > FRAME_CHANGE_THRESHOLD
+        changed = frame_distance(initial, current) > NAVIGATION_FRAME_CHANGE_THRESHOLD
         if title != initial_title and first_title_change_ms is None:
             first_title_change_ms = round(elapsed_ms, 1)
         if changed and first_visible_change_ms is None:
@@ -789,9 +794,10 @@ def navigation_step_observe(user32, gdi32, responsive, hwnd: int, key: int, inpu
             # One extra frame makes accidental toolbar-only changes less likely.
             time.sleep(1.0 / NAVIGATION_CAPTURE_HZ)
             verify = capture_client_frame(user32, gdi32, hwnd)
-            if frame_distance(initial, verify) > FRAME_CHANGE_THRESHOLD:
+            if frame_distance(initial, verify) > NAVIGATION_FRAME_CHANGE_THRESHOLD:
                 previous = verify
                 break
+            first_visible_change_ms = None
         time.sleep(1.0 / NAVIGATION_CAPTURE_HZ)
     final_frame = capture_client_frame(user32, gdi32, hwnd, evidence_path)
     final_title = window_title(user32, hwnd)
@@ -849,6 +855,31 @@ def human_tap_sequence_observe(user32, gdi32, responsive, hwnd: int, key: int, i
         "max_visible_latency_ms": round(max(latencies), 1) if latencies else None,
         "issues": issues, "warnings": [item["message"] for item in issues if item["severity"] == "WARN"],
         "final_frame": steps[-1]["final_frame"], "final_title": steps[-1]["final_title"],
+    }
+
+
+def visually_equivalent_same_stem_sources(directory: Path, first_title: str,
+                                          second_title: str) -> dict | None:
+    """Check an ambiguous navigation against both original files, not UI noise."""
+    first = directory / first_title
+    second = directory / second_title
+    if (first.stem.casefold() != second.stem.casefold() or
+            first.suffix.casefold() == second.suffix.casefold() or
+            not first.is_file() or not second.is_file()):
+        return None
+    from PIL import Image, ImageChops, ImageStat
+    with Image.open(first) as first_image, Image.open(second) as second_image:
+        if first_image.size != second_image.size:
+            return None
+        sampled_first = first_image.convert("RGB").resize((320, 180))
+        sampled_second = second_image.convert("RGB").resize((320, 180))
+    mean_difference = ImageStat.Stat(ImageChops.difference(sampled_first, sampled_second)).mean
+    if max(mean_difference) >= 0.25:
+        return None
+    return {
+        "first": str(first), "second": str(second),
+        "source_dimensions": list(first_image.size),
+        "mean_rgb_absolute_difference": [round(value, 4) for value in mean_difference],
     }
 
 
@@ -1141,20 +1172,63 @@ def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, basel
     try:
         # Wake the auto-hidden toolbar first; button discovery must reflect what
         # a user can actually click, never a command sent directly to the HWND.
-        move_cursor_to_client(user32, hwnd, baseline["width"] // 2, baseline["height"] - 4)
-        # The toolbar's own transition is short, but native child controls are
-        # promoted asynchronously on some high-DPI desktops. One second is the
-        # bounded observed-ready wait used by the control probe.
-        time.sleep(1.0)
-        found = (visible_child_button_by_id(user32, hwnd, control_id)
-                 if control_id is not None else visible_child_button(user32, hwnd, label or ""))
+        # The last few client pixels can overlap the Windows taskbar on a
+        # maximized high-DPI window. Use an interior point in Qiewer's reveal
+        # zone so the native button moves on-screen before probing it.
+        client = wintypes.RECT()
+        if not user32.GetClientRect(hwnd, ctypes.byref(client)):
+            raise OSError(ctypes.get_last_error(), "GetClientRect failed")
+        client_width = client.right - client.left
+        client_height = client.bottom - client.top
+        move_cursor_to_client(user32, hwnd, client_width // 2,
+                              client_height // 2)
+        time.sleep(0.10)
+        move_cursor_to_client(user32, hwnd, client_width // 2,
+                              max(4, client_height - 64))
+        # The reveal lasts only until the toolbar's short idle timer fires.
+        # Poll for a truly reachable native button and move onto it at once;
+        # sleeping for a fixed second here lets it hide under the taskbar.
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        deadline = time.monotonic() + 1.5
+        next_reveal = time.monotonic() + 0.28
+        found = None
+        last_hit = None
+        while time.monotonic() < deadline:
+            candidate = (visible_child_button_by_id(user32, hwnd, control_id)
+                         if control_id is not None else visible_child_button(user32, hwnd, label or ""))
+            if candidate is not None:
+                _, (x, y) = candidate
+                last_hit = user32.WindowFromPoint(wintypes.POINT(x, y))
+                if last_hit == candidate[0] or user32.IsChild(candidate[0], last_hit):
+                    found = candidate
+                    user32.SetCursorPos(x, y)
+                    break
+            if time.monotonic() >= next_reveal:
+                move_cursor_to_client(user32, hwnd, client_width // 2,
+                                      client_height // 2)
+                time.sleep(0.04)
+                move_cursor_to_client(user32, hwnd, client_width // 2,
+                                      max(4, client_height - 64))
+                next_reveal = time.monotonic() + 0.28
+            time.sleep(0.02)
         if found is None:
             identifier = f"id={control_id}" if control_id is not None else label
-            raise RuntimeError(f"visible native button not available: {identifier}")
+            state = native_control_state(user32, hwnd, control_id) if control_id is not None else {}
+            raise RuntimeError(
+                f"reachable native button not available: {identifier}; "
+                f"last WindowFromPoint hit={int(last_hit or 0)}; state={state}"
+            )
         _, (x, y) = found
+        hit = user32.WindowFromPoint(wintypes.POINT(x, y))
+        if hit != found[0] and not user32.IsChild(found[0], hit):
+            raise RuntimeError(
+                f"native button {control_id if control_id is not None else label} "
+                f"is not reachable at its screen center ({x}, {y}); "
+                f"WindowFromPoint hit={int(hit or 0)}"
+            )
         pre_click = capture_client_frame(user32, gdi32, hwnd, prefer_compositor=True)
-        user32.SetCursorPos(x, y)
-        time.sleep(0.15)
+        time.sleep(0.05)
         send_mouse_button(user32, True)
         time.sleep(0.020)
         send_mouse_button(user32, False)
@@ -1675,6 +1749,14 @@ def run_case(exe: Path, corpus_name: str, case_index: int, source: Path, policy:
                 if close_state.get("enabled") is True:
                     thumb_close["warnings"] = [w for w in thumb_close["warnings"] if "no observable viewport transition" not in w]
                 current, current_title = thumb_close["final_frame"], thumb_close["final_title"]
+            # The first changed frame occurs before the thumbnail close
+            # animation releases its edit controls. Wait for the real native
+            # control state before starting the next user action.
+            edit_ready_deadline = time.monotonic() + 1.0
+            while not native_control_state(user32, hwnd, 1014).get("enabled"):
+                if time.monotonic() >= edit_ready_deadline:
+                    raise RuntimeError("editor button stayed disabled after thumbnail close")
+                time.sleep(0.02)
             edit_enter = click_labeled_button_and_observe(
                 user32, gdi32, responsive, hwnd, current, current_title, None,
                 frame_dir / "01c_editor_enter.bmp", "editor_mode_enter",
@@ -1785,6 +1867,37 @@ def run_case(exe: Path, corpus_name: str, case_index: int, source: Path, policy:
                 VK_LEFT if direction == VK_RIGHT else VK_RIGHT, input_mode,
                 frame_dir / "05b_reverse_correction", count=2, kind="reverse_correction",
             )
+            # Two adjacent files can contain the same visible pixels in
+            # different encodings. A later detail upgrade is not their first
+            # navigation frame. Prove source equivalence independently, then
+            # add a real tap to the next distinct file so latency is still
+            # measured on an observable transition.
+            last_reverse = reverse["steps"][-1]
+            equivalence = visually_equivalent_same_stem_sources(
+                source.parent, last_reverse["initial_title"], last_reverse["final_title"])
+            if equivalence is not None:
+                last_reverse["source_equivalence"] = equivalence
+                last_reverse["latency_status"] = "VISUALLY_EQUIVALENT_SOURCE"
+                last_reverse["first_visible_change_ms"] = None
+                last_reverse["title_to_viewport_skew_ms"] = None
+                last_reverse["issues"] = [item for item in last_reverse["issues"]
+                                          if item["code"] not in ("NAVIGATION_LATENCY", "TITLE_VIEWPORT_SKEW")]
+                extra = navigation_step_observe(
+                    user32, gdi32, responsive, hwnd,
+                    VK_LEFT if direction == VK_RIGHT else VK_RIGHT, input_mode,
+                    frame_dir / "05b_reverse_correction" / "tap_03_distinct.bmp",
+                    "reverse_correction_distinct_3", focus=False,
+                )
+                reverse["steps"].append(extra)
+                reverse["final_frame"] = extra["final_frame"]
+                reverse["final_title"] = extra["final_title"]
+                distinct_latencies = [step["first_visible_change_ms"] for step in reverse["steps"]
+                                      if step["first_visible_change_ms"] is not None]
+                reverse["median_visible_latency_ms"] = (
+                    round(statistics.median(distinct_latencies), 1) if distinct_latencies else None)
+                reverse["max_visible_latency_ms"] = (
+                    round(max(distinct_latencies), 1) if distinct_latencies else None)
+                reverse["issues"] = [item for step in reverse["steps"] for item in step.get("issues", [])]
             result["actions"].append(reverse)
             result["issues"].extend(reverse.get("issues", []))
             post_browse = observe_visible_detail(

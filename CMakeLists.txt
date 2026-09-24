@@ -288,6 +288,7 @@ if(WIN32)
     # implementation fragments included inside the class, not independent owners/TUs.
     set_source_files_properties(
         src/viewer_app_chrome.inc
+        src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc
         src/viewer_app_pdf.inc
         src/viewer_app_sequence.inc
@@ -296,6 +297,7 @@ if(WIN32)
     add_executable(Qiewer WIN32
         src/main.cpp
         src/viewer_app_chrome.inc
+        src/viewer_app_clipboard.inc
         src/viewer_app_edit.inc
         src/viewer_app_pdf.inc
         src/viewer_app_sequence.inc
@@ -681,6 +683,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pbr_fixture_contract.py")
     add_test(NAME QiewerAdvancedPreviewSourceValidate
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/tools/validate_source.py")
+    add_test(NAME QiewerAdvancedPreviewShutdownBudgetContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_advanced_preview_shutdown_budget_contract.py")
     add_test(NAME QiewerUiInteractionContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ui_interaction_contract.py")
     add_test(NAME QiewerUiStateCleanupRegressionContract
@@ -709,6 +713,10 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_navigation_contract.py")
     add_test(NAME QiewerDirectNativeBenchmarkContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_direct_native_benchmark_contract.py")
+    add_test(NAME QiewerSourceProvenanceContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_source_provenance_contract.py")
+    add_test(NAME QiewerTiledPresentationContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_tiled_presentation_contract.py")
     add_test(NAME QiewerR10rProductFixContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r10r_product_fix_contract.py")
     add_test(NAME QiewerR11NavChromeFeedbackContract
@@ -765,6 +773,20 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_opencv_restore_v13_contract.py")
     add_test(NAME QiewerRawCoreShadowContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_core_shadow_contract.py")
+    add_test(NAME QiewerRawPreviewDiagnosticsContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_raw_preview_diagnostics_contract.py")
+    add_test(NAME QiewerPr13PdfWorkerContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pr13_pdf_worker_contract.py")
+    add_test(NAME QiewerImageCacheOwnershipContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_cache_ownership_contract.py")
+    add_test(NAME QiewerImageLoadOwnershipContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py")
+    add_test(NAME QiewerRestoreDependencyGate
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_restore_dependency_gate.py")
+    add_test(NAME QiewerTestReachabilityAudit
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/audit_test_reachability.py")
+    add_test(NAME QiewerR3AllBatchesContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_r3_all_batches_contract.py")
 endif()
 
 add_executable(QiewerRawCoreTests
@@ -1346,7 +1368,12 @@ if(WIN32)
     target_compile_features(QiewerOcrTests PRIVATE cxx_std_17)
     target_include_directories(QiewerOcrTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(QiewerOcrTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-    target_link_libraries(QiewerOcrTests PRIVATE winhttp bcrypt)
+    target_link_libraries(QiewerOcrTests PRIVATE
+        winhttp
+        bcrypt
+        windowsapp
+        runtimeobject
+    )
     if(MSVC)
         set_property(TARGET QiewerOcrTests PROPERTY
             MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -1538,4 +1565,6 @@ if(BUILD_TESTING AND Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_sequence_edit_session_ownership_contract.py)
     add_test(NAME QiewerModularizationV3Phase7PrefetchSchedulerContract
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_modularization_v3_phase7_prefetch_scheduler_contract.py)
+    add_test(NAME QiewerPackSourceContentContract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_pack_source_content_contract.py)
 endif()

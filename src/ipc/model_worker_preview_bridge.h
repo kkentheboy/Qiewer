@@ -363,7 +363,12 @@ public:
             keyed = currentKeyedMutex_;
         }
         if (!keyed) return;
-        const HRESULT acquired = keyed->AcquireSync(1u, 0u);
+        // A control message is rendered by the worker before it hands key 1 back
+        // to the host.  A zero-time probe races that hand-off on every drag tick,
+        // leaving the completed worker frame without a later host repaint.  Bound
+        // the wait to one interactive frame; this remains host presentation work
+        // and does not transfer mode/generation authority to the worker.
+        const HRESULT acquired = keyed->AcquireSync(1u, 16u);
         if (acquired != S_OK) return;
         legacy_.Render();
         keyed->ReleaseSync(0u);

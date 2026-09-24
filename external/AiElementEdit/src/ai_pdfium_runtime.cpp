@@ -126,6 +126,7 @@ std::shared_ptr<PdfiumApi> PdfiumApi::Load(std::wstring& error) {
     LoadOptional(api->module, "FPDFText_CountChars", api->textCountChars);
     LoadOptional(api->module, "FPDFText_GetUnicode", api->textGetUnicode);
     LoadOptional(api->module, "FPDFText_GetText", api->textGetText);
+    LoadOptional(api->module, "FPDFText_GetCharBox", api->textGetCharBox);
     LoadOptional(api->module, "FPDFPage_GetMediaBox", api->pageGetMediaBox);
     LoadOptional(api->module, "FPDFPage_SetMediaBox", api->pageSetMediaBox);
     LoadOptional(api->module, "FPDFPage_GetCropBox", api->pageGetCropBox);

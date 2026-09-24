@@ -26,6 +26,10 @@ need("normalThumbnailBrowserState_.hoverItem" in MAIN and
      "UpdateNormalThumbnailBrowserHover" in MAIN and
      "if (hovered)" in MAIN,
      "normal thumbnail hover feedback is missing")
+close_finalizer = MAIN.split("bool FinalizeNormalThumbnailBrowserCloseIfReady(bool invalidate = true) {", 1)[1].split(
+    "void BeginNormalThumbnailBrowserTransition(bool closing) {", 1)[0]
+need("UpdateToolbarState();\n        if (invalidate) InvalidateImageViewport();" in close_finalizer,
+     "thumbnail close can leave native edit controls disabled on the ticker path")
 need("key == VK_ESCAPE && workspaceMode_ == WorkspaceMode::Normal" in MAIN and
      "closedThumbnailBrowser" in MAIN,
      "Escape does not close normal and compare thumbnail browsers")

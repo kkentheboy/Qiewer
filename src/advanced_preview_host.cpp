@@ -74,6 +74,14 @@ void AdvancedPreviewHost::Shutdown() noexcept {
         }
         exportBusy_.store(false, std::memory_order_release);
     }
+    // ViewerApp can bind this bridge to its process-level coordinator.  Release
+    // that external registration while ViewerApp still owns the coordinator;
+    // the bridge destructor is only a fallback and may otherwise run after an
+    // external owner has already been destroyed.
+    //
+    // BindResourceBudget(nullptr) is idempotent, so repeated Shutdown calls
+    // (including the destructor path) cannot double-unregister the owner.
+    bridge_.BindResourceBudget(nullptr);
     if (owner_ && completionMessage_ != 0u) {
         MSG message{};
         while (PeekMessageW(&message, owner_, completionMessage_, completionMessage_, PM_REMOVE)) {

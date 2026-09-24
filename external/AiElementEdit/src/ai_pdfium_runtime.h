@@ -63,6 +63,7 @@ struct PdfiumApi final {
     using TextCountCharsFn = int (__stdcall*)(FPDF_TEXTPAGE);
     using TextGetUnicodeFn = unsigned int (__stdcall*)(FPDF_TEXTPAGE, int);
     using TextGetTextFn = int (__stdcall*)(FPDF_TEXTPAGE, int, int, unsigned short*);
+    using TextGetCharBoxFn = int (__stdcall*)(FPDF_TEXTPAGE, int, double*, double*, double*, double*);
     using TextObjGetTextFn = unsigned long (__stdcall*)(FPDF_PAGEOBJECT, FPDF_TEXTPAGE, unsigned short*, unsigned long);
     using TextObjGetFontSizeFn = FPDF_BOOL (__stdcall*)(FPDF_PAGEOBJECT, float*);
     using TextObjGetTextRenderModeFn = int (__stdcall*)(FPDF_PAGEOBJECT);
@@ -138,6 +139,7 @@ struct PdfiumApi final {
     TextCountCharsFn textCountChars = nullptr;
     TextGetUnicodeFn textGetUnicode = nullptr;
     TextGetTextFn textGetText = nullptr;
+    TextGetCharBoxFn textGetCharBox = nullptr;
     TextObjGetTextFn textObjGetText = nullptr;
     TextObjGetFontSizeFn textObjGetFontSize = nullptr;
     TextObjGetTextRenderModeFn textObjGetTextRenderMode = nullptr;

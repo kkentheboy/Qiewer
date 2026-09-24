@@ -40,6 +40,19 @@ required = {
     "JPEG candidates require dimensions": "candidate.width == 0u || candidate.height == 0u" in worker,
     "ORF reports embedded preview edge": "UINT* actualEdge = nullptr" in raw_worker_header,
     "ORF main viewport rejects undersized embedded preview": "!orfPath || embeddedPreviewEdge >= requestedEdge" in main,
+    "RAW transient failure kinds": all(token in main for token in (
+        "TransientTimeout", "TransientProcessFailure", "TransientOutputFailure", "StableUnsupported")),
+    "RAW transient failure backoff bounded": "kTransientBackoffMs = 1500ull" in main,
+    "RAW failure TTL classified": "RawFailureTtlMs(it->second.kind)" in main,
+    "RAW timeout classified transient": "failureKind = RawFailureKind::TransientTimeout" in main,
+    "RAW output decode classified transient": "RawFailureKind::TransientOutputFailure" in main,
+    "preview worker classifies process/output failures": all(token in worker for token in (
+        "RawWorkerFailureKind::ProcessFailure", "RawWorkerFailureKind::OutputFailure")),
+    "legacy persistent RAW failures not trusted": "ReadPersistentFailure" not in worker and
+        "WritePersistentFailure" not in worker and
+        "legacyPersistentFailure" in worker,
+    "RAW preview diagnostics include sizing and timing": all(token in main for token in (
+        'L" fileBytes="', 'L" embedded="', 'L" elapsedMs="', 'L" timeout="')),
 }
 for name, ok in required.items():
     if not ok:

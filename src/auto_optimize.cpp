@@ -384,47 +384,6 @@ float ApplyToneCurve(float relativeL, const ToneCurveContext& context) {
     return MonotoneCurve(normalized, context.x, context.y, context.slopes);
 }
 
-struct MsgpEstimate {
-    bool found = false;
-    std::array<float, 2> ab{0.0f, 0.0f};
-    float confidence = 0.0f;
-};
-
-MsgpEstimate EstimateMsgp(
-    const DecodedImage& source,
-    const std::vector<BYTE>& pixels,
-    BYTE alphaThreshold) {
-    MsgpEstimate estimate;
-    const std::size_t pixelCount = static_cast<std::size_t>(source.width) * source.height;
-    const std::size_t step = std::max<std::size_t>(1u, pixelCount / 100000u);
-    double sumA = 0.0, sumB = 0.0;
-    std::size_t count = 0;
-    for (std::size_t index = 0; index < pixelCount; index += step) {
-        const std::size_t offset = index * 4u;
-        if (pixels[offset + 3] < alphaThreshold) continue;
-        const BYTE alpha = pixels[offset + 3];
-        const float b = UnpremultiplyChannel(pixels[offset + 0], alpha);
-        const float g = UnpremultiplyChannel(pixels[offset + 1], alpha);
-        const float r = UnpremultiplyChannel(pixels[offset + 2], alpha);
-        const float maxC = std::max({r, g, b}), minC = std::min({r, g, b});
-        const float chroma = maxC - minC;
-        const float luma = 0.299f * r + 0.587f * g + 0.114f * b;
-        if (chroma < 0.08f && luma > 0.15f && luma < 0.90f) {
-            const Lab lab = RgbToLab(r, g, b);
-            sumA += lab.a;
-            sumB += lab.b;
-            ++count;
-        }
-    }
-    if (count >= 64) {
-        estimate.found = true;
-        estimate.ab[0] = static_cast<float>(sumA / count);
-        estimate.ab[1] = static_cast<float>(sumB / count);
-        estimate.confidence = std::clamp(static_cast<float>(count) / 500.0f, 0.3f, 1.0f);
-    }
-    return estimate;
-}
-
 float HistogramPercentile(const std::array<std::uint64_t, kHistogramBins>& histogram, float percentile) {
     std::uint64_t total = 0;
     for (const auto value : histogram) total += value;

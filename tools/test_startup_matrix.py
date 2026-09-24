@@ -10,11 +10,67 @@ import subprocess
 import sys
 import time
 
-from test_close_repro_telemetry import metrics
-from test_gui_stress import find_window, user32, WM_CLOSE
+from test_gui_stress import (
+    PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_VM_READ,
+    find_window,
+    kernel32,
+    process_metrics,
+    psapi,
+    responsive,
+    user32,
+    WM_CLOSE,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+kernel32.GetProcessIoCounters.argtypes = [wintypes.HANDLE, ctypes.POINTER(IO_COUNTERS)]
+kernel32.GetProcessIoCounters.restype = wintypes.BOOL
+
+
+def metrics(pid: int, _hwnd: int) -> dict[str, int]:
+    """Collect the process counters used by the startup matrix.
+
+    The matrix does not need window telemetry.  Keep its established
+    ``metrics(pid, hwnd)`` call shape while deriving its counters from the
+    maintained GUI-stress helper, so this entry point stays self-contained.
+    """
+    working_set, peak_working_set, handle_count = process_metrics(pid)
+    result = {
+        "working_set_bytes": working_set,
+        "peak_working_set_bytes": peak_working_set,
+        "handle_count": handle_count,
+    }
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+    if not handle:
+        return result
+    try:
+        counters = PROCESS_MEMORY_COUNTERS_EX()
+        counters.cb = ctypes.sizeof(counters)
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            result["private_bytes"] = int(counters.PrivateUsage)
+        io = IO_COUNTERS()
+        if kernel32.GetProcessIoCounters(handle, ctypes.byref(io)):
+            result["read_bytes"] = int(io.ReadTransferCount)
+            result["write_bytes"] = int(io.WriteTransferCount)
+            result["other_io_bytes"] = int(io.OtherTransferCount)
+    finally:
+        kernel32.CloseHandle(handle)
+    return result
 
 user32.SendMessageTimeoutW.argtypes = [
     wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
@@ -44,6 +100,33 @@ def qiewer_windows_for_pid(pid: int) -> list[int]:
         user32.GetClassNameW(hwnd, buffer, len(buffer)) and
         buffer.value == "QiewerWindow"
     ]
+
+
+def responsive_qiewer_windows_for_pids(pids: set[int]) -> dict[int, int]:
+    """Return the first responsive Qiewer window for every pending PID.
+
+    Secondary startup is measured from each process's launch to *its own*
+    ready HWND.  Enumerating all pending PIDs in one pass avoids turning the
+    earlier process's observation time into latency for later processes.
+    """
+    found: dict[int, int] = {}
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def callback(hwnd: int, _: int) -> bool:
+        process_id = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+        pid = int(process_id.value)
+        if pid not in pids or not user32.IsWindow(hwnd):
+            return True
+        buffer = ctypes.create_unicode_buffer(64)
+        if not user32.GetClassNameW(hwnd, buffer, len(buffer)):
+            return True
+        if buffer.value == "QiewerWindow" and responsive(hwnd):
+            found.setdefault(pid, hwnd)
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found
 
 
 WM_APP = 0x8000
@@ -117,7 +200,7 @@ def multi_case(
     exe: Path,
     count: int,
     image: Path,
-    forwarded_image: Path,
+    secondary_image: Path,
     output: list[dict[str, object]],
 ) -> None:
     first_started_perf = time.perf_counter()
@@ -138,43 +221,56 @@ def multi_case(
         for _ in range(max(1, count - 1)):
             secondary_started = time.perf_counter()
             process = subprocess.Popen(
-                [str(exe), str(forwarded_image)],
+                [str(exe), str(secondary_image)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL)
             secondaries.append(process)
             secondary_started_perf[process.pid] = secondary_started
         case["secondary_pids"] = [process.pid for process in secondaries]
-        # Poll the secondary processes together. Waiting for them sequentially
-        # inflates the later forward_ms samples by time spent waiting on earlier
-        # processes and makes the performance gate noisy under multi-launch stress.
-        secondary_results_by_pid: dict[int, dict[str, object]] = {}
+        # A normal file launch owns an independent Browse window.  Only the
+        # explicit --compare-files entry point transfers into a Compare session;
+        # treating ordinary secondary launches as single-instance forwarding
+        # falsely turns the intended multi-window workflow into a timeout.
+        # Observe every secondary in one polling loop.  Do not call the
+        # per-PID blocking find_window() helper here: its wait for an earlier
+        # PID used to inflate the later PID's launch-to-window sample.
+        secondary_items = {process.pid: {"pid": process.pid} for process in secondaries}
         pending = {process.pid: process for process in secondaries}
-        deadline = time.perf_counter() + 12.0
-        while pending and time.perf_counter() < deadline:
-            for pid, process in list(pending.items()):
-                exit_code = process.poll()
-                if exit_code is None:
+        secondary_watchdog = time.perf_counter() + 8.0
+        while pending and time.perf_counter() < secondary_watchdog:
+            ready_windows = responsive_qiewer_windows_for_pids(set(pending))
+            for pid, hwnd in ready_windows.items():
+                if pid not in pending:
                     continue
-                secondary_results_by_pid[pid] = {
-                    "pid": pid,
-                    "exit_code": exit_code,
-                    "forward_ms": round((time.perf_counter() - secondary_started_perf[pid]) * 1000.0, 3),
-                    "window_count": len(qiewer_windows_for_pid(pid)),
-                }
+                ready_timestamp = time.perf_counter()
+                item = secondary_items[pid]
+                item["window_found"] = True
+                item["launch_timestamp"] = secondary_started_perf[pid]
+                item["ready_timestamp"] = ready_timestamp
+                item["secondary_window_ms"] = round(
+                    (ready_timestamp - secondary_started_perf[pid]) * 1000.0, 3)
+                item["window_count"] = len(qiewer_windows_for_pid(pid))
+                item["responsive"] = True
+                # Resource collection is intentionally after ready_timestamp:
+                # process/private-byte/I/O sampling must not pollute latency.
+                item["metrics"] = metrics(pid, hwnd)
                 del pending[pid]
+            for pid, process in list(pending.items()):
+                if process.poll() is not None:
+                    item = secondary_items[pid]
+                    item["window_found"] = False
+                    item["window_error"] = f"process exited before QiewerWindow ready: {process.returncode}"
+                    del pending[pid]
             if pending:
-                time.sleep(0.01)
-        for pid, process in pending.items():
-            process.kill()
-            process.wait(timeout=5)
-            secondary_results_by_pid[pid] = {
-                "pid": pid,
-                "exit_code": process.returncode,
-                "forward_ms": round((time.perf_counter() - secondary_started_perf[pid]) * 1000.0, 3),
-                "watchdog": True,
-                "window_count": len(qiewer_windows_for_pid(pid)),
-            }
-        case["secondary_results"] = [secondary_results_by_pid[p.pid] for p in secondaries]
+                time.sleep(0.005)
+        if pending:
+            case["secondary_observation_watchdog"] = True
+            for pid in pending:
+                item = secondary_items[pid]
+                item["window_found"] = False
+                item["window_error"] = "timeout waiting for responsive QiewerWindow"
+        secondary_results = [secondary_items[process.pid] for process in secondaries]
+        case["secondary_results"] = secondary_results
         time.sleep(0.5)
         case["first_still_running"] = first.poll() is None
         case["first_window_count"] = len(qiewer_windows_for_pid(first.pid))
@@ -200,12 +296,12 @@ def main() -> int:
     corpus = ROOT / "test_artifacts" / "stress_corpus"
     source = corpus / "png" / "root_photo_source.png"
     if not source.is_file():
-        print("[INFO] stress corpus is not shipped in the clean project; generating it on demand...")
-        generator = ROOT / "tools" / "generate_stress_corpus.py"
-        completed = subprocess.run([sys.executable, str(generator)], cwd=ROOT, check=False)
-        if completed.returncode != 0 or not source.is_file():
-            print("[ERROR] failed to generate test_artifacts/stress_corpus")
+        fixture = ROOT / "tools" / "test_assets" / "pbr_fixture" / "Fixture_BaseColor.png"
+        if not fixture.is_file():
+            print(f"[ERROR] missing startup fixture: {fixture}")
             return 2
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fixture, source)
     paths = corpus / "startup_paths"
     paths.mkdir(parents=True, exist_ok=True)
     spaced = paths / "space path.png"
@@ -256,11 +352,11 @@ def main() -> int:
         float(case["initial_image_ms"]) for case in cases
         if case.get("kind") == "single" and "initial_image_ms" in case
     ]
-    forwarded_samples = [
-        float(item["forward_ms"])
+    secondary_window_samples = [
+        float(item["secondary_window_ms"])
         for case in cases if case.get("kind") == "multi"
         for item in case.get("secondary_results", [])
-        if isinstance(item, dict) and "forward_ms" in item
+        if isinstance(item, dict) and "secondary_window_ms" in item
     ]
     performance_summary = {
         "startup_window_ms": {
@@ -275,11 +371,11 @@ def main() -> int:
             "max": max(initial_image_samples) if initial_image_samples else None,
             "mean": round(sum(initial_image_samples) / len(initial_image_samples), 3) if initial_image_samples else None,
         },
-        "secondary_forward_ms": {
-            "samples": len(forwarded_samples),
-            "min": min(forwarded_samples) if forwarded_samples else None,
-            "max": max(forwarded_samples) if forwarded_samples else None,
-            "mean": round(sum(forwarded_samples) / len(forwarded_samples), 3) if forwarded_samples else None,
+        "secondary_window_ms": {
+            "samples": len(secondary_window_samples),
+            "min": min(secondary_window_samples) if secondary_window_samples else None,
+            "max": max(secondary_window_samples) if secondary_window_samples else None,
+            "mean": round(sum(secondary_window_samples) / len(secondary_window_samples), 3) if secondary_window_samples else None,
         },
     }
 
@@ -293,10 +389,10 @@ def main() -> int:
     failures = []
     startup_limit_text = os.environ.get("QIEWER_STARTUP_MAX_WINDOW_MS", "").strip()
     image_limit_text = os.environ.get("QIEWER_STARTUP_MAX_INITIAL_IMAGE_MS", "").strip()
-    forward_limit_text = os.environ.get("QIEWER_SECONDARY_FORWARD_MAX_MS", "").strip()
+    secondary_window_limit_text = os.environ.get("QIEWER_SECONDARY_WINDOW_MAX_MS", "").strip()
     startup_limit = float(startup_limit_text) if startup_limit_text else None
     image_limit = float(image_limit_text) if image_limit_text else None
-    forward_limit = float(forward_limit_text) if forward_limit_text else None
+    secondary_window_limit = float(secondary_window_limit_text) if secondary_window_limit_text else None
     for case in cases:
         if case.get("watchdog") or case.get("exit_code") not in (None, 0):
             failures.append(case)
@@ -318,11 +414,14 @@ def main() -> int:
                 failures.append(case)
             if case.get("first_close", {}).get("watchdog") or case.get("first_close", {}).get("exit_code") != 0:
                 failures.append(case)
-            if any(item.get("watchdog") or item.get("exit_code") != 0
-                   for item in case.get("secondary_results", [])):
+            if any(not item.get("window_found") or item.get("window_count") != 1 or
+                   not item.get("responsive") for item in case.get("secondary_results", [])):
                 failures.append(case)
-            if forward_limit is not None and any(
-                    isinstance(item.get("forward_ms"), (int, float)) and item["forward_ms"] > forward_limit
+            if any(item.get("watchdog") or item.get("exit_code") != 0
+                   for item in case.get("secondary_cleanup", [])):
+                failures.append(case)
+            if secondary_window_limit is not None and any(
+                    isinstance(item.get("secondary_window_ms"), (int, float)) and item["secondary_window_ms"] > secondary_window_limit
                     for item in case.get("secondary_results", [])):
                 failures.append(case)
     print(json.dumps({"output": str(output.relative_to(ROOT)), "cases": len(cases),

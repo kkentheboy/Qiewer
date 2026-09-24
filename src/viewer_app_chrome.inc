@@ -143,18 +143,21 @@
             (startupToolbarPreferencePending_ && startupHasInitialPath_));
     }
 
-// PR04: app-owned resource-budget observation only. The coordinator stores no
-// cache objects and has no eviction/scheduling authority. The existing GPU cache
-// remains the sole owner; this registration is statistics + soft quota only.
-    std::vector<fasticc::ResourceBudgetSnapshot> RefreshResourceBudgetMetrics() {
-        return resourceBudgetCoordinator_.RefreshUsage();
-    }
+    ULONGLONG resourceBudgetLastRefreshAt_ = 0u;
 
-    fasticc::ResourceBudgetCoordinator resourceBudgetCoordinator_;
-    fasticc::ResourceBudgetOwnerId gpuResourceBudgetOwner_ =
-        resourceBudgetCoordinator_.RegisterOwner({
-            "viewer.gpu-frame-cache",
-            static_cast<std::size_t>(
-                fasticc::runtime::kMaximumCacheMegabytes * 1024ull * 1024ull * 28ull / 100ull),
-            [this]() { return imageCache_.GpuCacheBytesSnapshot(); },
-            {}});
+    void ServiceResourceBudgetObservation(ULONGLONG now) {
+        if (now - resourceBudgetLastRefreshAt_ < 2000u) return;
+        resourceBudgetLastRefreshAt_ = now;
+        const auto snapshots = resourceBudgetCoordinator_.RefreshUsage();
+        bool pressure = false;
+        for (const auto& snapshot : snapshots) {
+            if (snapshot.OverSoftQuota()) { pressure = true; break; }
+        }
+        const std::size_t reclaimedOwners = pressure ? resourceBudgetCoordinator_.RequestSoftReclaim() : 0u;
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(L"RESOURCE_BUDGET",
+                L"owners=" + std::to_wstring(snapshots.size()) +
+                L" pressure=" + std::to_wstring(pressure ? 1 : 0) +
+                L" reclaimCallbacks=" + std::to_wstring(reclaimedOwners));
+        }
+    }

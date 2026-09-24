@@ -47,6 +47,7 @@ constexpr std::uint32_t kMaxQueryChars = 16u * 1024u;
 constexpr std::uint32_t kMaxErrorChars = 4u * 1024u;
 constexpr std::uint32_t kMaxSnippetChars = 1024u;
 constexpr std::uint32_t kMaxSnippetCount = 32u;
+constexpr std::uint32_t kMaxSearchGeometryMatches = 512u;
 constexpr std::uint64_t kDefaultRenderCacheQuota = 128ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMaximumRenderCacheQuota = 512ull * 1024ull * 1024ull;
 
@@ -84,6 +85,18 @@ struct SearchResultPayload final {
     std::uint64_t matchCount = 0u;
     std::uint32_t snippetCount = 0u;
     std::uint32_t textChars = 0u;
+    std::uint32_t geometryCount = 0u;
+    std::uint32_t reserved = 0u;
+};
+struct SearchGeometryRecord final {
+    std::uint32_t pageIndex = 0u;
+    std::uint32_t startChar = 0u;
+    std::uint32_t charCount = 0u;
+    std::uint32_t reserved = 0u;
+    float left = 0.0f;
+    float top = 0.0f;
+    float right = 0.0f;
+    float bottom = 0.0f;
 };
 struct BoolResultPayload final { std::uint8_t value = 0u; std::uint8_t reserved[7]{}; };
 
@@ -98,6 +111,7 @@ static_assert(std::is_trivially_copyable_v<DescriptorResultPayload>);
 static_assert(std::is_trivially_copyable_v<SurfaceReadyPayload>);
 static_assert(std::is_trivially_copyable_v<BlobReadyPayload>);
 static_assert(std::is_trivially_copyable_v<SearchResultPayload>);
+static_assert(std::is_trivially_copyable_v<SearchGeometryRecord>);
 static_assert(std::is_trivially_copyable_v<BoolResultPayload>);
 
 constexpr fasticc::ipc::MessageType WireType(MessageType type) noexcept {
