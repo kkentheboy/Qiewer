@@ -10,8 +10,8 @@ def section(start: str, end: str) -> str:
     return MAIN[first:MAIN.index(end, first)]
 
 
-key_h = section("if (!control && key == 'H'", '// Ignore WM_KEYDOWN auto-repeat')
-assert "IsCompareVisualMode()" in key_h, 'H must be available in compression comparison'
+key_d = section("if (!control && key == 'D'", '// Ignore WM_KEYDOWN auto-repeat')
+assert "IsCompareVisualMode()" in key_d, 'D must be available in compression comparison'
 
 heatmap = section('bool BeginCompareDifferencePreview()', 'void RefreshCompareInspectionStateAfterMutation')
 assert '!IsCompareVisualMode()' in heatmap, 'heatmap generation must accept compression comparison'
@@ -58,7 +58,7 @@ assert custom_dialog.index('BeginCompressionCompareTransition(sourcePath, curren
 
 guidance = section('void DrawModeGuidance', 'void HandleKeyUp')
 compression_hint = guidance[guidance.index('workspaceMode_ == WorkspaceMode::CompressionCompare'):]
-assert 'hint = L"按住 H — 差异热力图";' in compression_hint, 'compression hint must retain only H'
+assert 'hint = L"按住 D — 差异热力图";' in compression_hint, 'compression hint must retain only D'
 assert 'I — 同步取色' not in compression_hint.split('} else if (IsCompareVisualMode())', 1)[0], \
     'compression hint must not offer compare-only sampler guidance'
 

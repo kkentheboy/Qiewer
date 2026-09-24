@@ -85,7 +85,7 @@ assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
-keys = body('if (editWorkspaceRuntime_.Active()) {', '// H is a true hold preview in Compare')
+keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
 assert 'QueueEditSessionSave' in keys and 'RequestExitEditWorkspace' in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 
