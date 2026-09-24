@@ -74,7 +74,9 @@ Automated baseline: **4.5.200 Candidate pending local Windows validation**. This
 - Trigger a new recipe preview before a previous preview completes; verify only the current result commits.
 - Close the app during preview/save and verify worker cleanup.
 - Enter Edit repeatedly with UI animations enabled: the left rail background and its five buttons must move as one visual; button text/icons must never precede the panel or pop in late.
-- Hold `H` in Edit: show the black-to-red difference heatmap and restore the rendered edit on key-up.
+- Hold `D` in Edit or Compare: show the black-to-white difference heatmap and restore the image on key-up.
+- Press `H` in browse or compare: hide or restore the format label and file information; thumbnail browser labels, badges and tooltips remain unchanged.
+- Press `C` while browsing a raster image: enter Edit crop/scale; confirming and saving, or exiting, returns to browsing.
 - Press `Ctrl+H`: toggle all edit effects off for original inspection; press again to restore the exact edited preview without changing history/dirty state.
 
 ## G. PSD Quick Edit / AI Element Edit

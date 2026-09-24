@@ -173,7 +173,8 @@ constexpr wchar_t kHelpText[] =
     L"快捷键\r\n"
     L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
-    L"• 对比：按住 H——黑红差异热力图，松开恢复；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+    L"• 浏览时按 C 直接进入编辑的裁剪缩放；确认保存或退出后返回浏览。\r\n"
+    L"• 对比：按住 D——黑白差异热力图，松开恢复；H——隐藏/显示浏览与对比画面的格式和文件信息，缩略图页不受影响；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
 // Performance/storage tuning is a product runtime policy (runtime_tuning.h),
 // not a user preference. Legacy INI keys are simply ignored by this UI.
@@ -1725,9 +1726,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
 
             AddSectionCard(*state, L"模式内安全键", 16, 300, 728, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"编辑 / 裁剪 / 打码：Enter 确认，Esc 退出；这些会改变模式状态的键保持固定，避免改键后无法退出。",
+            AddLabel(*state, L"浏览：C 直达编辑裁剪缩放，完成或退出后回浏览。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
                 32, 326, 676);
-            AddLabel(*state, L"对比：H 按住差异热力图；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+            AddLabel(*state, L"对比：D 按住差异热力图；H 切换浏览/对比信息（缩略图页不变）；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
                 32, 358, 676);
             AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 398, 146, 30, kIdShortcutReset);

@@ -8530,8 +8530,9 @@ private:
                     // WM_KEYUP can be lost when Alt-Tab/mouse activation moves focus
                     // away while I is held. Never leave the sampler toggle latched.
                     colorSamplerToggleKeyDown_ = false;
-                    compareDifferenceKeyDown_ = false;
-                    if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(true);
+                    HandleKeyUp('D');
+                    fileDetailsToggleKeyDown_ = false;
+                    editOriginalToggleKeyDown_ = false;
                     navigationState_.fast = false;
                     navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
@@ -17952,7 +17953,10 @@ void RefreshUiFeedbackTicker() {
                 if (notification == BN_CLICKED) RequestExitEditWorkspace();
                 break;
             case kEditorSave:
-                if (notification == BN_CLICKED) QueueEditSessionSave(true, true, true);
+                if (notification == BN_CLICKED) {
+                    if (quickCropEntry_ && cropHasSelection_) ConfirmCrop();
+                    else QueueEditSessionSave(true, true, true);
+                }
                 break;
             case kEditorSaveCopy:
                 if (notification == BN_CLICKED) QueueEditSessionSave(true, false, false);
@@ -21631,6 +21635,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawComparePaneInfo(int pane, const D2D1_RECT_F& side) {
+        if (fileDetailsHidden_) return;
         if (workspaceMode_ == WorkspaceMode::CompressionCompare) return;
         if (!renderTarget_ || !imageInfoTextFormat_ || pane < 0 || pane >= ComparePaneCount()) return;
         float infoOpacity = 1.0f;
@@ -24121,6 +24126,7 @@ void RefreshUiFeedbackTicker() {
     void DrawCurrentImageInfo(const D2D1_RECT_F&) {
         currentImageInfoHitRect_ = D2D1::RectF();
         currentImageFormatBadgeRect_ = D2D1::RectF();
+        if (fileDetailsHidden_) { SyncAdvancedPreviewToolbarOcclusion(); return; }
         if (!renderTarget_ || !imageInfoTextFormat_ ||
             workspaceMode_ != WorkspaceMode::Normal || IsCompareVisualMode() ||
             SequenceActive() || IsChromaMode() || pdfRuntime_.DocumentActive()) { SyncAdvancedPreviewToolbarOcclusion(); return; }
@@ -25152,10 +25158,10 @@ void RefreshUiFeedbackTicker() {
             hint = L"单击取色 — 移除/恢复可叠加 — Ctrl+Z 撤销\n0 适应 — 1 实际 — +/- 缩放\nEnter 应用 — Esc 撤销/退出";
         } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
             // Compression review is deliberately a two-image, non-navigable
-            // comparison. Its only inspection shortcut is the H hold preview.
-            hint = L"按住 H — 差异热力图";
+            // comparison. Its only inspection shortcut is the D hold preview.
+            hint = L"按住 D — 差异热力图";
         } else if (IsCompareVisualMode()) {
-            hint = L"按住 H 差异热力图 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
+            hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
         }
         if (hint.empty()) {
             modeGuidanceRect_ = D2D1::RectF();
@@ -26072,17 +26078,20 @@ void RefreshUiFeedbackTicker() {
 
     void HandleKeyUp(WPARAM key) {
         if (fasticc::ShortcutVirtualKey(settings_.shortcutColorSampler) == static_cast<std::uint8_t>(key & 0xffu)) colorSamplerToggleKeyDown_ = false;
-        if (key == 'H') {
+        if (key == 'D') {
             compareDifferenceKeyDown_ = false;
             if (compareDifferencePreviewActive_) ClearCompareDifferencePreview(true);
             editDifferenceKeyDown_ = false;
-            editOriginalToggleKeyDown_ = false;
             if (editDifferencePreviewActive_) {
                 editDifferencePreviewActive_ = false;
                 editDifferenceImage_.reset();
                 SafeRelease(editDifferenceBitmap_);
                 InvalidateImageViewport();
             }
+        }
+        if (key == 'H') {
+            editOriginalToggleKeyDown_ = false;
+            fileDetailsToggleKeyDown_ = false;
         }
         if (key == VK_SPACE && holdOriginalView_) {
             holdOriginalView_ = false;
@@ -26176,6 +26185,15 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (!control && key == 'H' && !IsTextEntryFocused()) {
+            if (ViewportThumbnailBrowserActive()) return;
+            if (fileDetailsToggleKeyDown_) return;
+            fileDetailsToggleKeyDown_ = true;
+            fileDetailsHidden_ = !fileDetailsHidden_;
+            UpdateTitle();
+            InvalidateImageViewport();
+            return;
+        }
 
         if (pdfRuntime_.DocumentActive()) {
             if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
@@ -26311,20 +26329,20 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (editWorkspaceRuntime_.Active()) {
-            // Reuse the shared difference module in Edit. H is hold-to-heatmap;
+            // Reuse the shared difference module in Edit. D is hold-to-heatmap;
             // Ctrl+H is a display-only original/result toggle and never changes
             // edit state, history, dirty state, or the rendered candidate pixels.
-            if (key == 'H') {
-                if (control) {
-                    if (editOriginalToggleKeyDown_) return;
-                    editOriginalToggleKeyDown_ = true;
-                    ToggleEditOriginalInspection();
-                } else {
-                    if (editDifferenceKeyDown_) return;
-                    editDifferenceKeyDown_ = true;
-                    if (!BeginEditDifferencePreview()) {
-                        ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
-                    }
+            if (control && key == 'H') {
+                if (editOriginalToggleKeyDown_) return;
+                editOriginalToggleKeyDown_ = true;
+                ToggleEditOriginalInspection();
+                return;
+            }
+            if (!control && key == 'D') {
+                if (editDifferenceKeyDown_) return;
+                editDifferenceKeyDown_ = true;
+                if (!BeginEditDifferencePreview()) {
+                    ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
                 }
                 return;
             }
@@ -26334,8 +26352,17 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             if (control && key == 'Y') { RedoEditSessionState(); return; }
-            if (control && key == 'S') { QueueEditSessionSave(true, true, true); return; }
+            if (control && key == 'S') {
+                if (quickCropEntry_ && cropHasSelection_) ConfirmCrop();
+                else QueueEditSessionSave(true, true, true);
+                return;
+            }
+            if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
             if (key == VK_ESCAPE) {
+                if (quickCropEntry_) {
+                    RequestExitEditWorkspace();
+                    return;
+                }
                 if (editActiveTool_ != fasticc::EditTool::None) {
                     SelectEditTool(fasticc::EditTool::None);
                 } else {
@@ -26344,7 +26371,7 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             if (key == VK_RETURN && editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_) {
-                CommitEditorCropState(); return;
+                ConfirmCrop(); return;
             }
             if (key == '0') { SetFitMode(); return; }
             if (key == '1') { SetActualSize(); return; }
@@ -26355,9 +26382,9 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        // H is a true hold preview in Compare: press to replace every visible
-        // pane with a black->red difference heatmap, release to restore photos.
-        if (!control && key == 'H' && IsCompareVisualMode()) {
+        // D is a true hold preview in Compare: press to replace every visible
+        // pane with a black-to-white difference heatmap, release to restore photos.
+        if (!control && key == 'D' && IsCompareVisualMode()) {
             if (compareDifferenceKeyDown_) return;
             compareDifferenceKeyDown_ = true;
             if (!BeginCompareDifferencePreview()) {
@@ -26451,6 +26478,11 @@ void RefreshUiFeedbackTicker() {
         if (!control && key == 'F' &&
             (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
             ToggleViewportThumbnailBrowserAtCursor();
+            return;
+        }
+        if (!control && key == 'C' && workspaceMode_ == WorkspaceMode::Normal &&
+            !normalThumbnailBrowserState_.visible) {
+            EnterQuickCrop();
             return;
         }
         if (HandleConfiguredNormalShortcut(key)) return;
@@ -31787,6 +31819,7 @@ void RefreshUiFeedbackTicker() {
         if (!pendingEditWorkspaceRequestPath_.empty() &&
             (requestedPath.empty() || !SamePath(FullPath(requestedPath), pendingEditWorkspaceRequestPath_))) {
             pendingEditWorkspaceRequestPath_.clear();
+            quickCropEntry_ = false;
         }
         PrepareToolbarForBrowseContent(requestedPath);
         UpdateTitle();
@@ -34140,7 +34173,7 @@ void RefreshUiFeedbackTicker() {
             return {};
         }
 
-        // H is a hold-to-inspect gesture, so the heatmap must appear immediately.
+        // D is a hold-to-inspect gesture, so the heatmap must appear immediately.
         // A bounded 1600px working edge is enough for a full-pane difference view
         // while avoiding a synchronous 40-60MP CPU pass on camera originals.
         constexpr UINT kDifferenceMaximumEdge = 1600u;
@@ -34195,8 +34228,8 @@ void RefreshUiFeedbackTicker() {
                 const BYTE intensity = static_cast<BYTE>(std::clamp(difference, 0, 255));
                 const std::size_t outputOffset =
                     (static_cast<std::size_t>(y) * outputWidth + x) * 4u;
-                heatmap->srgbPixels[outputOffset + 0u] = 0u;
-                heatmap->srgbPixels[outputOffset + 1u] = 0u;
+                heatmap->srgbPixels[outputOffset + 0u] = intensity;
+                heatmap->srgbPixels[outputOffset + 1u] = intensity;
                 heatmap->srgbPixels[outputOffset + 2u] = intensity;
                 heatmap->srgbPixels[outputOffset + 3u] = 255u;
             }
@@ -34263,7 +34296,7 @@ void RefreshUiFeedbackTicker() {
             selected.right / std::max(1.0f, static_cast<float>(currentImage_->width)), 0.0f, 1.0f);
         crop.bottom = std::clamp(
             selected.bottom / std::max(1.0f, static_cast<float>(currentImage_->height)), 0.0f, 1.0f);
-        // H is a presentation-only inspection gesture. Never run the crop recipe
+        // D is a presentation-only inspection gesture. Never run the crop recipe
         // against a 40-100 MP native buffer on the UI thread just to build a
         // diagnostic heatmap. Bound the geometry source first, then reuse the
         // EditSession crop/rotation seam. Crop scale changes output pixel count,
@@ -34366,7 +34399,7 @@ void RefreshUiFeedbackTicker() {
 
         // The overwhelmingly common case is a two-pane same-size comparison.
         // Difference is symmetric, so build/upload it once and share the exact
-        // same heatmap between both panes. This keeps H effectively instant.
+        // same heatmap between both panes. This keeps D effectively instant.
         if (ComparePaneCount() == 2) {
             const std::size_t firstIndex = CompareStorageIndexForPane(0);
             const std::size_t secondIndex = CompareStorageIndexForPane(1);
@@ -34431,7 +34464,7 @@ void RefreshUiFeedbackTicker() {
 
     void RefreshCompareInspectionStateAfterMutation() {
         if (workspaceMode_ != WorkspaceMode::Compare) return;
-        // H is a hold gesture. If a pane finishes loading/upgrading or the visible
+        // D is a hold gesture. If a pane finishes loading/upgrading or the visible
         // role layout changes while the key is still down, refresh the heatmap
         // instead of leaving a stale diagnostic frame on screen.
         if (compareDifferenceKeyDown_) {
@@ -36244,10 +36277,10 @@ void RefreshUiFeedbackTicker() {
         UpdateCropDimensionsDisplay();
     }
 
-    void CommitEditorCropState() {
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return;
-        if (!cropHasSelection_) return;
-        if (!ReadCropScaleFactor(true, true)) return;
+    bool CommitEditorCropState() {
+        if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform || !currentImage_) return false;
+        if (!cropHasSelection_) return false;
+        if (!ReadCropScaleFactor(true, true)) return false;
         const D2D1_RECT_F selected = NormalizeRect(cropRectImage_);
         auto& crop = editWorkspaceRuntime_.Session().State().crop;
         crop.enabled = true;
@@ -36261,6 +36294,7 @@ void RefreshUiFeedbackTicker() {
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         UpdateToolbarState();
         UpdateTitle();
+        return true;
     }
 
     void InitializeEditorMaskTool() {
@@ -36335,6 +36369,7 @@ void RefreshUiFeedbackTicker() {
 
     void SelectEditTool(fasticc::EditTool tool) {
         if (!editWorkspaceRuntime_.Active() || tool == editActiveTool_) return;
+        if (tool != fasticc::EditTool::CropTransform) quickCropEntry_ = false;
         BeginToolbarContentTransition();
         ClearEditorToolTransientState();
         editActiveTool_ = tool;
@@ -36480,11 +36515,25 @@ void RefreshUiFeedbackTicker() {
         const std::wstring current = FullPath(CurrentSourcePath());
         if (current.empty() || !SamePath(current, pendingEditWorkspaceRequestPath_)) {
             pendingEditWorkspaceRequestPath_.clear();
+            quickCropEntry_ = false;
             return;
         }
         if (!IsCurrentImageReadyForEditing()) return;
         pendingEditWorkspaceRequestPath_.clear();
-        EnterEditWorkspace();
+        if (EnterEditWorkspace() && quickCropEntry_) SelectEditTool(fasticc::EditTool::CropTransform);
+    }
+
+    void EnterQuickCrop() {
+        if (editWorkspaceRuntime_.Active() || workspaceMode_ != WorkspaceMode::Normal ||
+            IsCompareVisualMode() || SequenceActive() || CurrentBrowseContentIsModel()) return;
+        const std::wstring source = CurrentSourcePath();
+        if (source.empty() || IsPsdExtension(source) || IsAiExtension(source)) return;
+        quickCropEntry_ = true;
+        if (EnterEditWorkspace()) {
+            SelectEditTool(fasticc::EditTool::CropTransform);
+        } else if (pendingEditWorkspaceRequestPath_.empty()) {
+            quickCropEntry_ = false;
+        }
     }
 
     bool EnterEditWorkspace() {
@@ -36688,6 +36737,7 @@ void RefreshUiFeedbackTicker() {
         editWorkspaceExitVisualStartedAt_ = 0u;
         editHistoryScrollOffset_ = 0.0f;
         editActiveTool_ = fasticc::EditTool::None;
+        quickCropEntry_ = false;
         ClearEditInspectionBitmaps(true);
         editWorkspaceRuntime_.Session().Reset();
         const std::wstring originalDiskPath = editWorkspaceRuntime_.ResetWorkspace();
@@ -38333,10 +38383,16 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ConfirmCrop() {
-        if (!IsCropMode() || !cropHasSelection_ || !IsCurrentImageReadyForEditing() ||
+        if (!IsCropMode() || !cropHasSelection_ ||
+            (!editWorkspaceRuntime_.Active() && !IsCurrentImageReadyForEditing()) ||
             IsCompareVisualMode()) return;
         if (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform) {
-            CommitEditorCropState();
+            if (!CommitEditorCropState()) return;
+            if (quickCropEntry_) {
+                editWorkspaceRuntime_.RequestExitAfterSave();
+                if (!QueueEditSessionSave(true, true, true)) editWorkspaceRuntime_.CancelExitAfterSave();
+                return;
+            }
             RefreshEditSessionPreview();
             InvalidateImageViewport();
             return;
@@ -47855,17 +47911,22 @@ void StartCustomCompression() {
     }
 
     void UpdateTitle() {
+        const auto displayName = [this](const std::wstring& name) {
+            if (!fileDetailsHidden_) return name;
+            const std::filesystem::path path(name);
+            return path.has_extension() ? path.stem().wstring() : name;
+        };
         if (workspaceMode_ == WorkspaceMode::Compare) {
             const std::wstring name = CompareSourceDisplayName(CompareRoleIndex(CompareRole::Original));
             if (!name.empty()) {
-                std::wstring title = name + (dirty_ ? L" *" : L"");
+                std::wstring title = displayName(name) + (dirty_ ? L" *" : L"");
                 SetWindowTextW(hwnd_, title.c_str());
                 return;
             }
         }
         if (files_.empty() || currentIndex_ >= files_.size()) {
             if (currentImage_ && !transientSourceDisplayName_.empty()) {
-                std::wstring title = transientSourceDisplayName_ + (dirty_ ? L" *" : L"");
+                std::wstring title = displayName(transientSourceDisplayName_) + (dirty_ ? L" *" : L"");
                 SetWindowTextW(hwnd_, title.c_str());
             } else {
                 SetWindowTextW(hwnd_, L"Qiewer");
@@ -47879,7 +47940,7 @@ void StartCustomCompression() {
             !displayedSourceIdentityPath_.empty()
             ? displayedSourceIdentityPath_ : files_[currentIndex_];
         const std::wstring filename = std::filesystem::path(titlePath).filename().wstring();
-        std::wstring title = filename + (dirty_ ? L" *" : L"");
+        std::wstring title = displayName(filename) + (dirty_ ? L" *" : L"");
         if (recipeSave_.HasFailedSaves()) {
             title += L"  [保存失败 " + std::to_wstring(recipeSave_.FailedSaveCount()) + L"]";
         }
@@ -50646,6 +50707,8 @@ private:
     std::wstring lastMetadataHudText_;
     std::wstring lastMetadataHudFormat_;
     bool currentImageInfoExpanded_ = false;
+    bool fileDetailsHidden_ = false;
+    bool fileDetailsToggleKeyDown_ = false;
     bool currentImageInfoExpansionAnimating_ = false;
     float currentImageInfoExpansionFrom_ = 0.0f;
     ULONGLONG currentImageInfoExpansionStartedAt_ = 0u;
@@ -51181,6 +51244,7 @@ private:
     bool editBrowseFrameRestoredForExit_ = false;
     bool editBrowseReloadAfterExit_ = false;
     fasticc::EditTool editActiveTool_ = fasticc::EditTool::None;
+    bool quickCropEntry_ = false;
     // Once this session overwrites the source, keep the pre-commit disk image
     // as the immutable full-resolution Original until the workspace exits.
     EditorParameterKind editorParameterScrubKind_ = EditorParameterKind::None;
