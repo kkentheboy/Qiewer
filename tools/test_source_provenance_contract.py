@@ -52,8 +52,8 @@ require(revision.get("QIEWER_GIT_DIRTY") == expected_dirty,
         "generated SOURCE_REVISION dirty state mismatch")
 
 packer_source = PACKER_PATH.read_text(encoding="utf-8")
-require('root / "out" / "packages" / f"Qiewer_Source_v' in packer_source,
-        "default package output must live under out/packages")
+require('output = root / f"Qiewer_Source_v' in packer_source,
+        "default package output must live in the repository root")
 
 # Exercise the real archive path on a tiny synthetic Git checkout. This avoids
 # coupling the contract to locale-specific filenames elsewhere in the repository.
