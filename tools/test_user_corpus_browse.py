@@ -237,6 +237,23 @@ def window_title(user32, hwnd: int) -> str:
     return buffer.value
 
 
+def ensure_english_keyboard_layout(user32, hwnd: int | None = None) -> None:
+    """Ensure the active layout is English (US) so keystrokes like 'F' are not intercepted by IME."""
+    try:
+        klf = 0x00000001 | 0x00000100  # KLF_ACTIVATE | KLF_SETFORPROCESS
+        hkl_us = user32.LoadKeyboardLayoutW("00000409", klf)
+        if hkl_us:
+            user32.ActivateKeyboardLayout(hkl_us, 0)
+            if hwnd:
+                user32.PostMessageW(hwnd, 0x0050, 0, hkl_us)  # WM_INPUTLANGCHANGEREQUEST
+                try:
+                    ctypes.windll.imm32.ImmAssociateContext(hwnd, None)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def activate_window(user32, hwnd: int) -> None:
     # Restoring a maximized window turns it into a smaller normal window.
     # Only restore an iconified window; leave the user's maximized geometry
@@ -259,6 +276,7 @@ def activate_window(user32, hwnd: int) -> None:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
         user32.SetFocus(hwnd)
+        ensure_english_keyboard_layout(user32, hwnd)
         time.sleep(0.12)
         if user32.GetForegroundWindow() != hwnd:
             # Use one real title-bar click as the same focus action a person
@@ -285,6 +303,7 @@ def human_key_press(user32, hwnd: int, key: int, *, focus: bool = True, hold_ms:
     """Send one ordinary human tap, not an unrealistically short 4 ms pulse."""
     if focus:
         activate_window(user32, hwnd)
+    ensure_english_keyboard_layout(user32, hwnd)
     user32.keybd_event(key, 0, 0, 0)
     time.sleep(max(0.020, hold_ms / 1000.0))
     user32.keybd_event(key, 0, KEYEVENTF_KEYUP, 0)
@@ -2104,6 +2123,7 @@ def main() -> int:
     if os.name != "nt":
         print("[ERROR] required local user-corpus acceptance requires Windows")
         return 2
+    ensure_english_keyboard_layout(ctypes.windll.user32)
     if args.exe is None:
         print("usage: test_user_corpus_browse.py <Qiewer.exe> [--profile b-formal|installed-full]")
         return 2
