@@ -249,6 +249,7 @@ def multi_case(
                 item["ready_timestamp"] = ready_timestamp
                 item["secondary_window_ms"] = round(
                     (ready_timestamp - secondary_started_perf[pid]) * 1000.0, 3)
+                item["forward_ms"] = item["secondary_window_ms"]
                 item["window_count"] = len(qiewer_windows_for_pid(pid))
                 item["responsive"] = True
                 # Resource collection is intentionally after ready_timestamp:
