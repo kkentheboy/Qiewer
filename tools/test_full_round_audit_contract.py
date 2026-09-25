@@ -4,7 +4,7 @@ import sys
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
 checks = {
-    'ipc version bumped': 'constexpr std::uint32_t kCompareIpcVersion = 2u;' in main and 'Qiewer.CompareRunning.v2' in main,
+    'ipc version bumped': 'constexpr std::uint32_t kCompareIpcVersion = 3u;' in main and 'Qiewer.CompareRunning.v2' in main,
     'strict foreground comparator': 'if (left.hwnd == right.hwnd) return false;' in main,
     'taskbar host has distinct admission': 'if (!CanBecomeExternalCompareSession()) {' in main and 'IsEligibleForCompareTransfer(bool ignoreLease = false)' in main,
     'busy compare does not forward': 'if (autoCompareTransferActive_) {\n            ShowToast(L"正在合并其他 Qiewer 窗口，请稍候");\n            return;' in main,

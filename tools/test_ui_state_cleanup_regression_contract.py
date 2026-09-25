@@ -92,7 +92,10 @@ checks['capture loss finalizes sequence seek'] = (
     'SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);' in capture and
     'RefreshSequencePlaybackMode();' in capture
 )
-checks['capture loss closes annotation move'] = 'EndEditorAnnotationMove();' in capture
+checks['capture loss cancels annotation move'] = (
+    'CancelEditorAnnotationMove();' in capture and
+    'ConfirmEditorAnnotationMove();' not in capture
+)
 checks['capture loss clears active temp/split drag state'] = all(token in capture for token in (
     'ResetTemporaryGroupPointerState(false);', 'splitHoverBoundary_.reset();',
     'HandleSplitCaptureChanged();'

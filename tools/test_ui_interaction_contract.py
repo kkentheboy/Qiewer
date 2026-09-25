@@ -214,8 +214,8 @@ require('ComparePaneExplicitThumbnailBrowser(browserPane)' in left_down and
         'compare viewport thumbnail click does not fill the pane under the pointer')
 
 # Geometry/visual regressions found after the first UI refactor.
-require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterCropMode()') and
-        'centerX' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterCropMode()'),
+require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterQuickCrop()') and
+        'centerX' in block(main, 'void SetCropAspectPreset(CropAspectPreset preset)', 'void EnterQuickCrop()'),
         'crop aspect switching still resets composition instead of preserving center/area')
 require('DragQueryPoint(drop, &dropPoint)' in main and
         'ComparePaneAtPoint(point.x, point.y)' in main and

@@ -633,7 +633,7 @@ def main() -> int:
         "kButtonOptimizeStrengthToggle", "autoOptimizeBitmap_",
         "DrawStrengthPopupBackground", "QueueSequencePrefetch",
         "sequenceSession_.AllFramesResident()", "IsSequenceFrameGpuReady",
-        "ScaleImage",
+        "ConfirmEditorCrop",
         # 4.3.2 verification: edit/source identity, rollback, cancellation,
         # display-profile history refresh, and allocation-safe async startup.
         "currentImageMatchesSource_", "imageMatchesSource",

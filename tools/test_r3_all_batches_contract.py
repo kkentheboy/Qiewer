@@ -47,7 +47,7 @@ need("Windows.Media.Ocr" in ocr and "OcrEngine" in ocr and "ocrEngine" in settin
 need("ToggleGifPlayback" in main and "StepGifFrame" in main and "ExportCurrentAnimationFrame" in main, "animated playback controls missing")
 need("compareCurtainActive_" in main and "DrawCompareCurtainView" in main and "垂直幕帘" in main, "Compare Curtain presentation missing")
 need("PdfTextMatchRect" in pdf and "DrawPdfSearchHighlights" in pdf and "CurrentSearchMatch" in pdf, "PDF search geometry/highlight missing")
-need("gesturePanActive_" in main and "WM_GESTURE" in main and "0.40f" in main, "touch/overscroll authority reuse missing")
+need("gesturePanActive_" in main and "WM_GESTURE" in main and "OverscrollState" in main and "ComputeUnlockedPanBounds" in main, "touch/overscroll authority reuse missing")
 
 # Product 15 / Maintenance 2-3
 need("DXGI_FORMAT_R16G16B16A16_FLOAT" in preview and "DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709" in preview and "advancedColorOutput_" in preview, "Advanced Color scRGB output path missing")

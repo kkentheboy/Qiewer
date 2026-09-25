@@ -50,6 +50,22 @@ kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 kernel32.GetProcessHandleCount.restype = wintypes.BOOL
+kernel32.CreateProcessW.argtypes = [
+    wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+    wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+    ctypes.c_void_p, ctypes.c_void_p,
+]
+kernel32.CreateProcessW.restype = wintypes.BOOL
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+user32.OpenInputDesktop.restype = wintypes.HANDLE
+user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+user32.SetThreadDesktop.restype = wintypes.BOOL
 
 
 class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
@@ -145,7 +161,77 @@ def process_metrics(pid: int) -> tuple[int, int, int]:
         kernel32.CloseHandle(handle)
 
 
-def close_process(process: subprocess.Popen[bytes], hwnd: int, timeout: float = 22.0) -> None:
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class Win32Process:
+    def __init__(self, pi: PROCESS_INFORMATION) -> None:
+        self.pid = pi.dwProcessId
+        self._hProcess = pi.hProcess
+        self._hThread = pi.hThread
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        code = wintypes.DWORD()
+        if kernel32.GetExitCodeProcess(self._hProcess, ctypes.byref(code)) and code.value == 259:
+            return None
+        self.returncode = code.value
+        return self.returncode
+
+    def kill(self) -> None:
+        kernel32.TerminateProcess(self._hProcess, 1)
+        self.returncode = 1
+
+    def wait(self, timeout: float = 3.0) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        res = kernel32.WaitForSingleObject(self._hProcess, int(timeout * 1000))
+        if res == 0x00000102:
+            raise subprocess.TimeoutExpired(cmd=str(self.pid), timeout=timeout)
+        code = wintypes.DWORD()
+        kernel32.GetExitCodeProcess(self._hProcess, ctypes.byref(code))
+        self.returncode = code.value
+        return self.returncode
+
+    def __del__(self) -> None:
+        if hasattr(self, "_hThread") and self._hThread:
+            kernel32.CloseHandle(self._hThread)
+        if hasattr(self, "_hProcess") and self._hProcess:
+            kernel32.CloseHandle(self._hProcess)
+
+
+def close_process(process: subprocess.Popen[bytes] | Win32Process, hwnd: int, timeout: float = 22.0) -> None:
     if process.poll() is not None:
         raise AssertionError(f"Qiewer exited unexpectedly: {process.returncode}")
     ctypes.set_last_error(0)
@@ -172,7 +258,25 @@ def close_process(process: subprocess.Popen[bytes], hwnd: int, timeout: float = 
         raise AssertionError(f"Qiewer exit code after WM_CLOSE: {process.returncode:#x}")
 
 
-def launch(exe: Path, image: Path) -> tuple[subprocess.Popen[bytes], int]:
+def launch(exe: Path, image: Path) -> tuple[subprocess.Popen[bytes] | Win32Process, int]:
+    hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
+    if hdesk:
+        user32.SetThreadDesktop(hdesk)
+
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(STARTUPINFOW)
+    si.lpDesktop = "WinSta0\\Default"
+    pi = PROCESS_INFORMATION()
+    cmd = f'"{exe}" "{image}"'
+    if kernel32.CreateProcessW(None, cmd, None, None, False, 0, None, None, ctypes.byref(si), ctypes.byref(pi)):
+        proc = Win32Process(pi)
+        hwnd = find_window(proc.pid)
+        if not responsive(hwnd):
+            proc.kill()
+            proc.wait(timeout=3)
+            raise AssertionError("Qiewer window is not responding after launch")
+        return proc, hwnd
+
     process = subprocess.Popen(
         [str(exe), str(image)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )

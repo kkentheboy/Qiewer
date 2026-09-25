@@ -10,6 +10,7 @@
 #include <shlwapi.h>
 #include <algorithm>
 #include <cwctype>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <initializer_list>
@@ -99,6 +100,32 @@ struct ComApartment {
     }
 };
 
+bool AcquireTopLevelShellView(
+    IDispatch* dispatch,
+    IServiceProvider** serviceProviderOut,
+    IShellBrowser** shellBrowserOut,
+    IShellView** shellViewOut) {
+    if (serviceProviderOut) *serviceProviderOut = nullptr;
+    if (shellBrowserOut) *shellBrowserOut = nullptr;
+    if (shellViewOut) *shellViewOut = nullptr;
+    if (!dispatch || !serviceProviderOut || !shellBrowserOut || !shellViewOut) return false;
+    IServiceProvider* serviceProvider = nullptr;
+    IShellBrowser* shellBrowser = nullptr;
+    IShellView* shellView = nullptr;
+    if (FAILED(dispatch->QueryInterface(IID_PPV_ARGS(&serviceProvider))) || !serviceProvider ||
+        FAILED(serviceProvider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) || !shellBrowser ||
+        FAILED(shellBrowser->QueryActiveShellView(&shellView)) || !shellView) {
+        ReleaseCom(shellView);
+        ReleaseCom(shellBrowser);
+        ReleaseCom(serviceProvider);
+        return false;
+    }
+    *serviceProviderOut = serviceProvider;
+    *shellBrowserOut = shellBrowser;
+    *shellViewOut = shellView;
+    return true;
+}
+
 std::wstring NormalizeFolderPath(const std::wstring& input) {
     if (input.empty()) return {};
     DWORD required = GetFullPathNameW(input.c_str(), 0u, nullptr, nullptr);
@@ -156,6 +183,125 @@ void SortImagePathsNaturally(std::vector<std::wstring>& files) {
 // service a bulk enumeration request.
 constexpr std::size_t kMaximumExplorerLiveOrderItems = 512u;
 
+bool KnownFolderPath(REFKNOWNFOLDERID id, std::wstring& path) {
+    path.clear();
+    PWSTR value = nullptr;
+    const HRESULT hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, nullptr, &value);
+    if (SUCCEEDED(hr) && value) path.assign(value);
+    if (value) CoTaskMemFree(value);
+    return !path.empty();
+}
+
+bool IsDesktopPhysicalDirectory(const std::wstring& directory) {
+    const std::wstring target = NormalizeFolderPath(directory);
+    if (target.empty()) return false;
+    std::wstring userDesktop, publicDesktop;
+    if (KnownFolderPath(FOLDERID_Desktop, userDesktop) && NormalizeFolderPath(userDesktop) == target) return true;
+    if (KnownFolderPath(FOLDERID_PublicDesktop, publicDesktop) && NormalizeFolderPath(publicDesktop) == target) return true;
+    return false;
+}
+
+struct DesktopVisualItem {
+    std::wstring path;
+    POINT position{};
+    std::size_t shellIndex = 0u;
+    bool positionValid = false;
+};
+
+bool ReadDesktopViewVisualOrder(
+    const std::wstring& directory,
+    std::vector<std::wstring>& orderedPaths,
+    const std::function<bool()>& shouldCancel) {
+    orderedPaths.clear();
+    if (!IsDesktopPhysicalDirectory(directory) || (shouldCancel && shouldCancel())) return false;
+    ComApartment apartment;
+    if (!apartment.usable()) return false;
+    IShellWindows* shellWindows = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+            IID_PPV_ARGS(&shellWindows))) || !shellWindows) return false;
+
+    VARIANT location{};
+    VARIANT root{};
+    VariantInit(&location);
+    VariantInit(&root);
+    long desktopHwnd = 0;
+    IDispatch* dispatch = nullptr;
+    const HRESULT found = shellWindows->FindWindowSW(
+        &location, &root, SWC_DESKTOP, &desktopHwnd, SWFO_NEEDDISPATCH, &dispatch);
+    VariantClear(&location);
+    VariantClear(&root);
+    if (FAILED(found) || !dispatch) {
+        ReleaseCom(shellWindows);
+        return false;
+    }
+
+    IServiceProvider* serviceProvider = nullptr;
+    IShellBrowser* shellBrowser = nullptr;
+    IShellView* shellView = nullptr;
+    IFolderView* folderView = nullptr;
+    IShellFolder* shellFolder = nullptr;
+    bool ok = AcquireTopLevelShellView(dispatch, &serviceProvider, &shellBrowser, &shellView) &&
+        SUCCEEDED(shellView->QueryInterface(IID_PPV_ARGS(&folderView))) && folderView &&
+        SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(&shellFolder))) && shellFolder;
+    std::vector<DesktopVisualItem> items;
+    if (ok) {
+        int count = 0;
+        if (FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count <= 0 ||
+            static_cast<std::size_t>(count) > kMaximumExplorerLiveOrderItems) {
+            ok = false;
+        } else {
+            items.reserve(static_cast<std::size_t>(count));
+            for (int i = 0; i < count; ++i) {
+                if (shouldCancel && shouldCancel()) { ok = false; break; }
+                PITEMID_CHILD child = nullptr;
+                if (FAILED(folderView->Item(i, &child)) || !child) continue;
+                DesktopVisualItem item{};
+                item.shellIndex = static_cast<std::size_t>(i);
+                item.positionValid = SUCCEEDED(folderView->GetItemPosition(child, &item.position));
+                STRRET strRet{};
+                if (SUCCEEDED(shellFolder->GetDisplayNameOf(child, SHGDN_FORPARSING, &strRet))) {
+                    wchar_t pathBuf[32768]{};
+                    if (SUCCEEDED(StrRetToBufW(&strRet, child, pathBuf, static_cast<UINT>(std::size(pathBuf))))) {
+                        item.path = pathBuf;
+                    }
+                }
+                CoTaskMemFree(child);
+                if (!item.path.empty()) items.push_back(std::move(item));
+            }
+        }
+    }
+    if (ok && !items.empty()) {
+        const bool allPositionsValid = std::all_of(items.begin(), items.end(),
+            [](const DesktopVisualItem& item) { return item.positionValid; });
+        if (!allPositionsValid) {
+            // Never treat a failed GetItemPosition as the real (0,0) desktop
+            // coordinate. Let the caller fall back to the normal shell order.
+            ok = false;
+        }
+    }
+    if (ok && !items.empty()) {
+        // Desktop icons are arranged in vertical columns by Explorer. Position is
+        // the visual authority; shell enumeration index is only a stable tie-breaker.
+        constexpr LONG kPositionTolerance = 20;
+        std::stable_sort(items.begin(), items.end(), [](const DesktopVisualItem& a, const DesktopVisualItem& b) {
+            if (std::abs(a.position.x - b.position.x) > kPositionTolerance) return a.position.x < b.position.x;
+            if (std::abs(a.position.y - b.position.y) > kPositionTolerance) return a.position.y < b.position.y;
+            return a.shellIndex < b.shellIndex;
+        });
+        orderedPaths.reserve(items.size());
+        for (auto& item : items) orderedPaths.push_back(std::move(item.path));
+    }
+
+    ReleaseCom(shellFolder);
+    ReleaseCom(folderView);
+    ReleaseCom(shellView);
+    ReleaseCom(shellBrowser);
+    ReleaseCom(serviceProvider);
+    ReleaseCom(dispatch);
+    ReleaseCom(shellWindows);
+    return ok && !orderedPaths.empty();
+}
+
 bool ReadExplorerViewItemOrder(
     const std::wstring& directory,
     std::vector<std::wstring>& orderedPaths,
@@ -199,10 +345,7 @@ bool ReadExplorerViewItemOrder(
         PIDLIST_ABSOLUTE folderPidl = nullptr;
         bool matched = false;
 
-        if (SUCCEEDED(dispatch->QueryInterface(IID_PPV_ARGS(&serviceProvider))) && serviceProvider &&
-            SUCCEEDED(serviceProvider->QueryService(
-                SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) && shellBrowser &&
-            SUCCEEDED(shellBrowser->QueryActiveShellView(&shellView)) && shellView &&
+        if (AcquireTopLevelShellView(dispatch, &serviceProvider, &shellBrowser, &shellView) &&
             SUCCEEDED(shellView->QueryInterface(IID_PPV_ARGS(&folderView))) && folderView &&
             SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(&shellFolder))) && shellFolder &&
             SUCCEEDED(shellFolder->QueryInterface(IID_PPV_ARGS(&persistedFolder))) && persistedFolder &&
@@ -345,10 +488,7 @@ bool ReadExplorerSortColumns(
         PIDLIST_ABSOLUTE folderPidl = nullptr;
         bool matched = false;
 
-        if (SUCCEEDED(dispatch->QueryInterface(IID_PPV_ARGS(&serviceProvider))) && serviceProvider &&
-            SUCCEEDED(serviceProvider->QueryService(
-                SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) && shellBrowser &&
-            SUCCEEDED(shellBrowser->QueryActiveShellView(&shellView)) && shellView &&
+        if (AcquireTopLevelShellView(dispatch, &serviceProvider, &shellBrowser, &shellView) &&
             SUCCEEDED(shellView->QueryInterface(IID_PPV_ARGS(&folderView))) && folderView &&
             SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(&shellFolder))) && shellFolder &&
             SUCCEEDED(shellFolder->QueryInterface(IID_PPV_ARGS(&persistedFolder))) && persistedFolder &&
@@ -492,6 +632,24 @@ void SortImagePathsByExplorerColumns(
     }
 }
 
+bool ApplyExplorerLiveOrder(
+    std::vector<std::wstring>& files,
+    const std::vector<std::wstring>& orderedPaths) {
+    if (orderedPaths.empty()) return false;
+    std::unordered_map<std::wstring, std::size_t> rank;
+    rank.reserve(orderedPaths.size());
+    for (std::size_t i = 0; i < orderedPaths.size(); ++i) rank.emplace(NormalizeFilePath(orderedPaths[i]), i);
+    std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
+        const auto itL = rank.find(NormalizeFilePath(left));
+        const auto itR = rank.find(NormalizeFilePath(right));
+        if (itL != rank.end() && itR != rank.end()) return itL->second < itR->second;
+        if (itL != rank.end()) return true;
+        if (itR != rank.end()) return false;
+        return CompareNaturalFileNames(left, right, false) < 0;
+    });
+    return true;
+}
+
 bool SortImagePathsByExplorerView(
     std::vector<std::wstring>& files,
     const std::wstring& directory,
@@ -504,27 +662,15 @@ bool SortImagePathsByExplorerView(
         return false;
     }
     std::vector<std::wstring> orderedPaths;
+    if (IsDesktopPhysicalDirectory(directory) &&
+        ReadDesktopViewVisualOrder(directory, orderedPaths, shouldCancel) && !orderedPaths.empty()) {
+        if (shouldCancel && shouldCancel()) return false;
+        return ApplyExplorerLiveOrder(files, orderedPaths);
+    }
+    orderedPaths.clear();
     if (ReadExplorerViewItemOrder(directory, orderedPaths, shouldCancel) && !orderedPaths.empty()) {
         if (shouldCancel && shouldCancel()) return false;
-
-        std::unordered_map<std::wstring, std::size_t> rank;
-        rank.reserve(orderedPaths.size());
-        for (std::size_t i = 0; i < orderedPaths.size(); ++i) {
-            rank.emplace(NormalizeFilePath(orderedPaths[i]), i);
-        }
-
-        std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = rank.find(NormalizeFilePath(left));
-            auto itR = rank.find(NormalizeFilePath(right));
-            if (itL != rank.end() && itR != rank.end()) {
-                return itL->second < itR->second;
-            }
-            if (itL != rank.end()) return true;
-            if (itR != rank.end()) return false;
-            return CompareNaturalFileNames(left, right, false) < 0;
-        });
-
-        return true;
+        return ApplyExplorerLiveOrder(files, orderedPaths);
     }
 
     if (shouldCancel && shouldCancel()) return false;
