@@ -781,6 +781,14 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_cache_ownership_contract.py")
     add_test(NAME QiewerImageLoadOwnershipContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_image_load_ownership_contract.py")
+    add_test(NAME QiewerRunningImagePanelContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_running_image_panel_contract.py")
+    add_test(NAME QiewerDeleteFeedbackContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_delete_feedback_contract.py")
+    add_test(NAME QiewerOverscrollRuntimeContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_overscroll_runtime_contract.py")
+    add_test(NAME QiewerDesktopExplorerOrderContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_desktop_explorer_order_contract.py")
     add_test(NAME QiewerRestoreDependencyGate
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_restore_dependency_gate.py")
     add_test(NAME QiewerTestReachabilityAudit

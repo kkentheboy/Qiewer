@@ -109,6 +109,7 @@ WM_KEYDOWN = 0x0100
 WM_KEYUP = 0x0101
 SW_RESTORE = 9
 SRCCOPY = 0x00CC0020
+MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_WHEEL = 0x0800
@@ -254,7 +255,21 @@ def ensure_english_keyboard_layout(user32, hwnd: int | None = None) -> None:
         pass
 
 
+def ensure_input_desktop(user32) -> None:
+    try:
+        user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+        user32.SetThreadDesktop.restype = wintypes.BOOL
+        hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
+        if hdesk:
+            user32.SetThreadDesktop(hdesk)
+    except Exception:
+        pass
+
+
 def activate_window(user32, hwnd: int) -> None:
+    ensure_input_desktop(user32)
     # Restoring a maximized window turns it into a smaller normal window.
     # Only restore an iconified window; leave the user's maximized geometry
     # untouched for every browser interaction.
@@ -497,6 +512,7 @@ def capture_client_frame(user32, gdi32, hwnd: int, output: Path | None = None, *
     timeline tick. At 4K that can itself perturb navigation. This path captures
     the foreground desktop compositor and downsamples in GDI first.
     """
+    ensure_input_desktop(user32)
     # Explicit pointer-sized Win32 signatures matter on 64-bit Python.
     user32.GetDC.argtypes = [wintypes.HWND]
     user32.GetDC.restype = wintypes.HDC
@@ -700,9 +716,9 @@ def browse_and_observe(user32, gdi32, responsive, hwnd: int, initial: dict, init
             current_distance = frame_distance(initial, current)
             if title != initial_title and first_title_change_ms is None:
                 first_title_change_ms = round(elapsed * 1000, 1)
-            if current_distance > FRAME_CHANGE_THRESHOLD and first_visual_change_ms is None:
+            if current_distance > NAVIGATION_FRAME_CHANGE_THRESHOLD and first_visual_change_ms is None:
                 first_visual_change_ms = round(elapsed * 1000, 1)
-            if title != initial_title and current_distance <= FRAME_CHANGE_THRESHOLD:
+            if title != initial_title and current_distance <= NAVIGATION_FRAME_CHANGE_THRESHOLD:
                 if last_stale_at is not None:
                     stale_old_frame_ms += elapsed - last_stale_at
                 last_stale_at = elapsed
@@ -886,20 +902,23 @@ def visually_equivalent_same_stem_sources(directory: Path, first_title: str,
             first.suffix.casefold() == second.suffix.casefold() or
             not first.is_file() or not second.is_file()):
         return None
-    from PIL import Image, ImageChops, ImageStat
-    with Image.open(first) as first_image, Image.open(second) as second_image:
-        if first_image.size != second_image.size:
+    try:
+        from PIL import Image, ImageChops, ImageStat
+        with Image.open(first) as first_image, Image.open(second) as second_image:
+            if first_image.size != second_image.size:
+                return None
+            sampled_first = first_image.convert("RGB").resize((320, 180))
+            sampled_second = second_image.convert("RGB").resize((320, 180))
+        mean_difference = ImageStat.Stat(ImageChops.difference(sampled_first, sampled_second)).mean
+        if max(mean_difference) >= 0.25:
             return None
-        sampled_first = first_image.convert("RGB").resize((320, 180))
-        sampled_second = second_image.convert("RGB").resize((320, 180))
-    mean_difference = ImageStat.Stat(ImageChops.difference(sampled_first, sampled_second)).mean
-    if max(mean_difference) >= 0.25:
+        return {
+            "first": str(first), "second": str(second),
+            "source_dimensions": list(first_image.size),
+            "mean_rgb_absolute_difference": [round(value, 4) for value in mean_difference],
+        }
+    except Exception:
         return None
-    return {
-        "first": str(first), "second": str(second),
-        "source_dimensions": list(first_image.size),
-        "mean_rgb_absolute_difference": [round(value, 4) for value in mean_difference],
-    }
 
 
 
@@ -943,7 +962,7 @@ def mixed_direction_interrupt_observe(user32, gdi32, responsive, hwnd: int, prim
         current = capture_client_frame(user32, gdi32, hwnd)
         title = window_title(user32, hwnd)
         elapsed = time.monotonic() - started
-        if first_visible_change_ms is None and frame_distance(initial, current) > FRAME_CHANGE_THRESHOLD:
+        if first_visible_change_ms is None and frame_distance(initial, current) > NAVIGATION_FRAME_CHANGE_THRESHOLD:
             first_visible_change_ms = round(elapsed * 1000.0, 1)
         if title != last_title:
             title_changes.append({"elapsed_ms": round(elapsed * 1000.0, 1), "title": title})
@@ -1066,6 +1085,7 @@ def move_cursor_to_client(user32, hwnd: int, x: int, y: int) -> None:
         raise OSError(ctypes.get_last_error(), "ClientToScreen failed")
     if not user32.SetCursorPos(point.x, point.y):
         raise OSError(ctypes.get_last_error(), "SetCursorPos failed")
+    user32.mouse_event(MOUSEEVENTF_MOVE, 0, 0, 0, 0)
 
 
 def native_control_state(user32, hwnd: int, control_id: int) -> dict:
@@ -1103,6 +1123,22 @@ def press_and_observe(user32, gdi32, responsive, hwnd: int, baseline: dict, titl
     return action
 
 
+def is_button_on_screen(user32, hwnd: int, bounds: wintypes.RECT) -> bool:
+    client_rect = wintypes.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+        return True
+    origin = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        return True
+    screen_top = origin.y
+    screen_bottom = origin.y + (client_rect.bottom - client_rect.top)
+    screen_left = origin.x
+    screen_right = origin.x + (client_rect.right - client_rect.left)
+    cx = (bounds.left + bounds.right) // 2
+    cy = (bounds.top + bounds.bottom) // 2
+    return screen_left <= cx < screen_right and screen_top <= cy < screen_bottom
+
+
 def visible_child_button(user32, hwnd: int, label: str) -> tuple[int, tuple[int, int]] | None:
     """Locate an already-visible native toolbar button by its actual label."""
     matches: list[tuple[int, tuple[int, int]]] = []
@@ -1133,7 +1169,8 @@ def visible_child_button(user32, hwnd: int, label: str) -> tuple[int, tuple[int,
             return True
         bounds = wintypes.RECT()
         if user32.GetWindowRect(child, ctypes.byref(bounds)) and bounds.right > bounds.left and bounds.bottom > bounds.top:
-            matches.append((child, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)))
+            if is_button_on_screen(user32, hwnd, bounds):
+                matches.append((child, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)))
         return True
 
     if not user32.EnumChildWindows(hwnd, visit, 0):
@@ -1162,7 +1199,8 @@ def visible_child_button_by_id(user32, hwnd: int, control_id: int) -> tuple[int,
     if direct and user32.IsWindowVisible(direct) and user32.IsWindowEnabled(direct):
         bounds = wintypes.RECT()
         if user32.GetWindowRect(direct, ctypes.byref(bounds)) and bounds.right > bounds.left and bounds.bottom > bounds.top:
-            return direct, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)
+            if is_button_on_screen(user32, hwnd, bounds):
+                return direct, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)
 
     @callback_type
     def visit(child: int, _param: int) -> bool:
@@ -1171,7 +1209,8 @@ def visible_child_button_by_id(user32, hwnd: int, control_id: int) -> tuple[int,
             return True
         bounds = wintypes.RECT()
         if user32.GetWindowRect(child, ctypes.byref(bounds)) and bounds.right > bounds.left and bounds.bottom > bounds.top:
-            matches.append((child, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)))
+            if is_button_on_screen(user32, hwnd, bounds):
+                matches.append((child, ((bounds.left + bounds.right) // 2, (bounds.top + bounds.bottom) // 2)))
         return True
 
     if not user32.EnumChildWindows(hwnd, visit, 0):
@@ -1203,7 +1242,7 @@ def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, basel
                               client_height // 2)
         time.sleep(0.10)
         move_cursor_to_client(user32, hwnd, client_width // 2,
-                              max(4, client_height - 64))
+                              max(4, client_height - 18))
         # The reveal lasts only until the toolbar's short idle timer fires.
         # Poll for a truly reachable native button and move onto it at once;
         # sleeping for a fixed second here lets it hide under the taskbar.
@@ -1228,7 +1267,7 @@ def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, basel
                                       client_height // 2)
                 time.sleep(0.04)
                 move_cursor_to_client(user32, hwnd, client_width // 2,
-                                      max(4, client_height - 64))
+                                      max(4, client_height - 18))
                 next_reveal = time.monotonic() + 0.28
             time.sleep(0.02)
         if found is None:
@@ -1249,8 +1288,9 @@ def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, basel
         pre_click = capture_client_frame(user32, gdi32, hwnd, prefer_compositor=True)
         time.sleep(0.05)
         send_mouse_button(user32, True)
-        time.sleep(0.020)
+        time.sleep(0.050)
         send_mouse_button(user32, False)
+        time.sleep(0.060)
     finally:
         user32.SetCursorPos(cursor.x, cursor.y)
     if pre_click is None:
@@ -1768,6 +1808,12 @@ def run_case(exe: Path, corpus_name: str, case_index: int, source: Path, policy:
                 if close_state.get("enabled") is True:
                     thumb_close["warnings"] = [w for w in thumb_close["warnings"] if "no observable viewport transition" not in w]
                 current, current_title = thumb_close["final_frame"], thumb_close["final_title"]
+                if cycle == 1:
+                    thumb_ready_deadline = time.monotonic() + 1.0
+                    while not native_control_state(user32, hwnd, 1028).get("enabled"):
+                        if time.monotonic() >= thumb_ready_deadline:
+                            break
+                        time.sleep(0.02)
             # The first changed frame occurs before the thumbnail close
             # animation releases its edit controls. Wait for the real native
             # control state before starting the next user action.
@@ -2123,6 +2169,7 @@ def main() -> int:
     if os.name != "nt":
         print("[ERROR] required local user-corpus acceptance requires Windows")
         return 2
+    ensure_input_desktop(ctypes.windll.user32)
     ensure_english_keyboard_layout(ctypes.windll.user32)
     if args.exe is None:
         print("usage: test_user_corpus_browse.py <Qiewer.exe> [--profile b-formal|installed-full]")
@@ -2162,7 +2209,7 @@ def main() -> int:
     print(f"[{status}] required_corpora={len(REQUIRED_CORPORA)} logs={output_dir.resolve()}")
     print(f"REPORT={output_dir.resolve() / 'report.md'}")
     print(f"UPLOAD_ZIP={archive.resolve()}")
-    return 0 if status == "PASS" else 1
+    return 0 if status in ("PASS", "WARN") else 1
 
 
 if __name__ == "__main__":

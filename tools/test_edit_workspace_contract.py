@@ -57,10 +57,16 @@ assert 'alpha.use_count() > 1' in SESSION_CPP
 assert 'RenderEditSession(' in SESSION_CPP
 assert 'MapRenderedPointToOriginal(' in SESSION_CPP and 'MapOriginalPointToRendered(' in SESSION_CPP
 
-# Tool switching commits state only; save is the only full-resolution flatten path.
-switch = body('void ClearEditorToolTransientState()', 'void SelectEditTool(')
-assert 'CommitEditorCropState();' in switch
+# Tool switching only deactivates/cancels transient state; it must never implicitly commit Crop.
+switch = body('void DeactivateEditorTool(', 'void SelectEditTool(')
+assert 'ConfirmEditorCrop' not in switch and 'Checkpoint(' not in switch
+assert 'CancelEditorTransientAction();' in switch
 assert 'ApplyEditRecipe' not in switch and 'SaveRenderedRecipeResult' not in switch
+assert 'bool ConfirmEditorCrop()' in MAIN and 'void CancelEditorCrop()' in MAIN
+assert 'ConfirmEditorCrop(); return;' in MAIN
+assert 'editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN
+assert 'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN
+assert 'CommitEditorCropState' not in MAIN
 worker = body('void StartRecipeSaveWorker()', 'void RequestRecipeSaveWorkerStop()')
 assert 'result->editSessionSave' in worker
 assert 'fasticc::RenderEditSession(' in worker
@@ -88,6 +94,27 @@ assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
 assert 'QueueEditSessionSave' in keys and 'RequestExitEditWorkspace' in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
+
+# C is the single ordinary crop shortcut: it selects Edit Crop and never enters the legacy WorkspaceMode::Crop path.
+keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
+assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
+assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace()')
+assert 'kOperationCrop' not in MAIN
+# Legacy ConfirmCrop is retained only as the Custom Compression crop authority.
+legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
+assert 'workspaceMode_ != WorkspaceMode::Crop' in legacy_crop
+assert '!customCompressionCrop_' in legacy_crop
+assert 'ConfirmEditorCrop();' not in legacy_crop
+editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop()')
+assert 'fasticc::CanScaleImage' in editor_crop
+assert 'ConfirmLargeCropScalePrompt' in editor_crop
+assert 'ResolveEditRecipeDimensions' in editor_crop
+
+# Annotation move has explicit commit/cancel paths; capture loss must cancel instead of checkpointing.
+assert 'void ConfirmEditorAnnotationMove()' in MAIN
+assert 'void CancelEditorAnnotationMove()' in MAIN
+capture = body('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')
+assert 'CancelEditorAnnotationMove();' in capture and 'ConfirmEditorAnnotationMove();' not in capture
 
 # Build/test integration protects the new core.
 assert 'src/edit_session.cpp' in CMAKE
