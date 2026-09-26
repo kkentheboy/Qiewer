@@ -1,24 +1,22 @@
 param(
-    [Parameter(Mandatory=$true)][ValidateSet('Deploy','Rollback','Inspect','Verify')][string]$Mode,
+    [Parameter(Mandatory=$true)][ValidateSet('Deploy','Rollback','Inspect','Verify','Enable','Disable')][string]$Mode,
     [string]$BuildDir
 )
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-# A managed Git worktree shares the primary checkout's .git directory. Always
-# deploy into that checkout, even when this script/build lives in another tree.
 $commonGitDir = (& git -C $root rev-parse --path-format=absolute --git-common-dir 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $commonGitDir) { throw "Cannot locate the primary Qiewer checkout from $root" }
-$fixedRoot = [IO.Path]::GetFullPath((Split-Path ([IO.Path]::GetFullPath([string]$commonGitDir)) -Parent))
-$primary = (& git -C $fixedRoot rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or
-    -not ([IO.Path]::GetFullPath([string]$primary)).Equals($fixedRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Git common directory does not identify a Qiewer checkout: $commonGitDir"
-}
-$run = Join-Path $fixedRoot 'dev_run'
+$repoTop = [IO.Path]::GetFullPath((Split-Path ([IO.Path]::GetFullPath([string]$commonGitDir)) -Parent))
+
+# Fixed development runtime location in standard per-user local app directory
+$fixedRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\QiewerDev'))
+$run = $fixedRoot
 $good = Join-Path $run 'last_good'
 $nextGood = Join-Path $run '.last_good.next'
 $incoming = Join-Path $run '.incoming'
+$switchScript = Join-Path $root 'installer\qiewer-dev-switch.ps1'
+
 $runtimeNames = @(
     'Qiewer.exe', 'QiewerAiPreviewHost.exe', 'QiewerModelPreviewHost.exe',
     'QiewerModelWorker.exe', 'QiewerPdfWorker.exe', 'pdfium.dll', 'libraw.dll',
@@ -31,7 +29,7 @@ $runtimeNames = @(
 function Assert-LocalPath([string]$Path, [string]$Base) {
     $full = [IO.Path]::GetFullPath($Path)
     if (-not $full.StartsWith($Base + [IO.Path]::DirectorySeparatorChar,
-            [StringComparison]::OrdinalIgnoreCase)) {
+            [StringComparison]::OrdinalIgnoreCase) -and -not $full.Equals($Base, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Path must stay inside $Base`: $full"
     }
     return $full
@@ -42,7 +40,7 @@ function Assert-NotRunning {
     foreach ($process in @(Get-Process -Name Qiewer -ErrorAction SilentlyContinue)) {
         try { $path = $process.Path } catch { $path = $null }
         if ($path -and $path.Equals($target, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "Qiewer is running from dev_run (PID $($process.Id)). Close it and retry; no process was stopped."
+            throw "Qiewer runtime is running from fixed dev path (PID $($process.Id)). Close it and retry; no process was stopped."
         }
     }
     if (Test-Path -LiteralPath $target) {
@@ -51,7 +49,7 @@ function Assert-NotRunning {
                 [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
             $stream.Dispose()
         } catch {
-            throw "dev_run\Qiewer.exe is locked. Close Qiewer and retry; no files were changed."
+            throw "$target is locked. Close Qiewer and retry; no files were changed."
         }
     }
 }
@@ -76,7 +74,7 @@ function Copy-ActiveBundle([string]$To) {
     foreach ($name in $runtimeNames) {
         $source = Join-Path $run $name
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-            throw "Current dev_run bundle is incomplete: $source"
+            throw "Current bundle is incomplete: $source"
         }
     }
     Copy-Bundle $run $To
@@ -95,6 +93,14 @@ function Remove-ControlledDirectory([string]$Path) {
     if (Test-Path -LiteralPath $full) { Remove-Item -LiteralPath $full -Recurse -Force }
 }
 
+if ($Mode -in @('Enable', 'Disable')) {
+    if (-not (Test-Path -LiteralPath $switchScript -PathType Leaf)) {
+        throw "Missing switch helper: $switchScript"
+    }
+    & $switchScript -Mode $Mode
+    exit $LASTEXITCODE
+}
+
 if ($Mode -eq 'Inspect') {
     Write-Output "SourceRoot=$root"
     Write-Output "FixedRoot=$fixedRoot"
@@ -104,6 +110,10 @@ if ($Mode -eq 'Inspect') {
         if (Test-Path -LiteralPath $path) {
             Write-Output "$name SHA256=$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
         } else { Write-Output "$name absent" }
+    }
+    if (Test-Path -LiteralPath $switchScript -PathType Leaf) {
+        Write-Output "`n[ProgID Association Status]:"
+        & $switchScript -Mode Status
     }
     exit 0
 }
@@ -121,7 +131,6 @@ if ($Mode -eq 'Rollback') {
     if (-not (Test-Path -LiteralPath (Join-Path $good 'Qiewer.exe'))) {
         throw 'No last_good bundle is available.'
     }
-    # Keep the last_good bundle available for another retry. The registered path stays fixed.
     Copy-Bundle $good $run
     Write-Output "Rolled back to $run\Qiewer.exe"
     exit 0
@@ -148,10 +157,10 @@ if ($LASTEXITCODE -ne 0 -or -not $sourceCommon -or -not $sourceTop -or
     -not ([IO.Path]::GetFullPath([string]$sourceTop)).Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) {
     throw "Build directory is not from this Qiewer repository's primary checkout or a registered worktree: $build"
 }
-# NMake's Qiewer target is defined at the CMake root with OUTPUT_NAME Qiewer.
-# The explicit build directory, never a filesystem search, determines this path.
+
 $exe = Join-Path $build 'Qiewer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Qiewer target output missing: $exe" }
+
 if ($Mode -eq 'Verify') {
     $fixedExe = Join-Path $run 'Qiewer.exe'
     if (-not (Test-Path -LiteralPath $fixedExe -PathType Leaf)) { throw "Fixed runtime missing: $fixedExe" }

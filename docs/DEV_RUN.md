@@ -1,17 +1,28 @@
 # Fixed development runtime
 
-`dev_run/` is the ignored, fixed location for manual file association tests. It is
-separate from `build/`, `out/`, `dist/`, installer staging, and PR builds. The
-scripts do not change the formal installer or its release/CI flow.
-The location is always in the primary Git checkout (the parent of the shared
-`.git` directory), including when a build or this script runs from a registered
-Git worktree.
+`%LOCALAPPDATA%\Programs\QiewerDev\` is the dedicated, fixed location for manual runtime and file association verification. It is completely decoupled from `build/`, `out/`, `dist/`, worktrees, and code checkouts.
 
-## Deploy after internal validation
+The mechanism avoids creating secondary application identities or modifying Windows `UserChoice` or Explorer `OpenWithList` MRU tables. Instead, it relies on Windows `HKEY_CLASSES_ROOT` (HKCR) merge rules: creating an open command under `HKCU\Software\Classes\<ProgId>\shell\open\command` overrides the formal installation's `HKLM` command for the current user while preserving existing file associations and `UserChoice` without hash conflicts.
 
-Build and test in the ordinary build directory. Once that specific candidate
-passes the relevant internal checks, deploy it with its explicit CMake build
-directory (NMake, Release):
+## 12 Formal ProgIDs
+
+The development switch manages only the 12 ProgIDs defined by the formal installer (`installer/Qiewer_core.iss`):
+- `Qiewer.Image` (JPG, PNG, BMP, GIF, WEBP, TIFF, HEIC, AVIF, etc.)
+- `Qiewer.PSD` (PSD, PSB)
+- `Qiewer.AI` (Adobe Illustrator)
+- `Qiewer.PDF` (PDF document)
+- `Qiewer.FBX` (3D FBX)
+- `Qiewer.OBJ` (3D OBJ)
+- `Qiewer.STL` (3D STL)
+- `Qiewer.GLB` (3D GLB)
+- `Qiewer.GLTF` (3D GLTF)
+- `Qiewer.HDR` (High Dynamic Range)
+- `Qiewer.EXR` (OpenEXR)
+- `Qiewer.PIC` (Softimage PIC)
+
+## Daily PR workflow
+
+Every PR continues to build and validate in its ordinary `build/` or `out/` directory. Once the candidate passes internal gates and targeted contracts, deploy the validated Release bundle to the fixed directory:
 
 ```powershell
 $RepoRoot = (Resolve-Path (git rev-parse --show-toplevel)).Path
@@ -19,64 +30,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Depl
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Verify -BuildDir (Join-Path $RepoRoot 'build')
 ```
 
-The script derives `Qiewer.exe` from that build directory and the root Qiewer
-target's NMake output. It never searches for a newest EXE. It stages the main
-EXE, runtime DLLs, four helper EXEs, Restore runtime and face cascades, then
-checks each copied file. `Qiewer.last_good.exe` and `last_good/` retain the
-previous complete working bundle before replacement. A running or locked
-`dev_run/Qiewer.exe` stops deployment with an error; no process is terminated.
-The first deployment has no previous fixed version; the next deployment creates
-the first `last_good` backup.
-For a registered worktree, pass its actual build directory to both commands;
-the script checks that the build belongs to the same Git repository and verifies
-the fixed EXE against that worktree's Qiewer target output.
+- `Deploy` checks that the fixed `Qiewer.exe` is not running or locked, preserves the prior bundle in `last_good/`, and copies all validated runtime files (`Qiewer.exe`, helpers, DLLs, and cascades).
+- `Verify` ensures that the deployed `Qiewer.exe` SHA256 exactly matches the validated build output.
+- `Rollback` restores the complete prior bundle from `last_good/`.
+- If the development runtime is already enabled, double-clicking any file in Explorer immediately executes the newly deployed build. You do not need to redo file associations on each PR.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Inspect
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Rollback
 ```
 
-Rollback restores the complete prior bundle to the same fixed path. Windows
-registration needs no change after a deploy or rollback.
+## Enable / Disable Development Runtime
 
-## Development identity
-
-First inspect the installed formal Qiewer's current `Capabilities` list, then
-register the development entry for that exact extension set:
+Enabling and disabling the development runtime are explicit, symmetric actions:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/qiewer-dev-associations.ps1 -Mode Inspect
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/qiewer-dev-associations.ps1 -Mode Register
+# Enable: overrides HKCU open commands for the 12 formal ProgIDs -> %LOCALAPPDATA%\Programs\QiewerDev\Qiewer.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Enable
+
+# Disable: removes HKCU overrides, restoring automatic fallback to C:\Program Files\Qiewer\Qiewer.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Disable
 ```
 
-`Register` requires a deployed EXE. It adds `Qiewer Development` to the current
-user's RegisteredApplications, creates distinct `Qiewer.Dev.*` ProgIDs pointing
-to `dev_run/Qiewer.exe`, and advertises them through per-extension
-`OpenWithProgids`. This follows the discoverability part of the formal installer's
-`RegisterCapability` logic. The formal `qiewer-associations.ps1` handles
-`UserChoice` and therefore is not called here. The development script never
-changes `UserChoice`, extension default values, HKLM, or HKCR. Choose Qiewer
-Development as a default manually in Windows once, if desired.
-
-To switch the currently advertised format set to the development app in one
-operation, inspect the current choices and then apply the bulk default change:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/qiewer-dev-defaults.ps1 -Mode Inspect
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/qiewer-dev-defaults.ps1 -Mode Apply
-```
-
-The bulk operation uses the same bundled PS-SFTA helper as the formal installer.
-It saves the previous per-extension defaults in ignored
-`dev_run/previous_default_apps.json` before changing any default. Later PR
-deployments only replace the fixed runtime files and do not reselect defaults.
-To restore the saved defaults, run `-Mode Restore`; it changes only extensions
-that still point to the development ProgID, leaving later manual choices alone.
-Restore defaults before unregistering the development app.
-
-Rerun `Register` after changing the formal installer's selected formats. To
-remove only this development registration:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File installer/qiewer-dev-associations.ps1 -Mode Unregister
-```
+- `Enable` requires a verified `Qiewer.exe` in `%LOCALAPPDATA%\Programs\QiewerDev\`. It records a snapshot of preexisting HKCU keys before writing overrides.
+- `Disable` only undoes entries created or modified by this mechanism. Preexisting keys and custom commands are preserved.
+- `Inspect` reports the active status of each ProgID and highlights any format whose current `UserChoice` points outside `Qiewer.*` (e.g., custom third-party associations) so they can be reviewed without script interference.
