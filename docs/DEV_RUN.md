@@ -14,8 +14,9 @@ passes the relevant internal checks, deploy it with its explicit CMake build
 directory (NMake, Release):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Deploy -BuildDir 'C:\Users\Ken\Desktop\Qiewer\build'
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Verify -BuildDir 'C:\Users\Ken\Desktop\Qiewer\build'
+$RepoRoot = (Resolve-Path (git rev-parse --show-toplevel)).Path
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Deploy -BuildDir (Join-Path $RepoRoot 'build')
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Verify -BuildDir (Join-Path $RepoRoot 'build')
 ```
 
 The script derives `Qiewer.exe` from that build directory and the root Qiewer
