@@ -314,6 +314,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.overwriteOriginal = document.GetInt(L"Editing", L"OverwriteOriginal", 0) != 0;
     settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
     settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
+    settings.fileDetailsHidden = document.GetInt(L"Viewing", L"FileDetailsHidden", 0) != 0;
     settings.toolbarShowOnStartup = defaultsRevision >= 510 &&
         document.GetInt(L"Viewing", L"ToolbarShowOnStartup", 0) != 0;
     settings.toolbarAutoHideEnabled = document.GetInt(L"Viewing", L"ToolbarAutoHideEnabled", 1) != 0;
@@ -403,6 +404,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Editing", L"OverwriteOriginal", settings.overwriteOriginal ? L"1" : L"0");
     document.Set(L"Editing", L"RotateAutoSave", settings.rotateAutoSave ? L"1" : L"0");
     document.Set(L"Viewing", L"AutoFit", settings.autoFit ? L"1" : L"0");
+    document.Set(L"Viewing", L"FileDetailsHidden", settings.fileDetailsHidden ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
@@ -464,7 +466,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(autoOptimizeStrength); QIEWER_MERGE_FIELD(autoOptimizeLuminanceStrength);
     QIEWER_MERGE_FIELD(autoOptimizeColorStrength); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
-    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
+    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
     QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
@@ -641,10 +643,10 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
             CloseHandle(empty);
         }
         struct Field { const wchar_t* section; const wchar_t* key; };
-        static constexpr std::array<Field, 45> fields = {{
+        static constexpr std::array<Field, 46> fields = {{
             {L"Playback", L"DefaultFps"}, {L"Playback", L"AutoLoop"}, {L"Editing", L"CropJpegQuality"},
             {L"Compression", L"QuickJpegQuality"}, {L"Compression", L"QuickPngQuality"}, {L"Editing", L"OverwriteOriginal"},
-            {L"Editing", L"RotateAutoSave"}, {L"Viewing", L"AutoFit"}, {L"Viewing", L"ToolbarShowOnStartup"},
+            {L"Editing", L"RotateAutoSave"}, {L"Viewing", L"AutoFit"}, {L"Viewing", L"FileDetailsHidden"}, {L"Viewing", L"ToolbarShowOnStartup"},
             {L"Viewing", L"ToolbarAutoHideEnabled"}, {L"Viewing", L"ToolbarAutoHideSeconds"}, {L"Interaction", L"RightMouseGestures"},
             {L"Interaction", L"ShowGestureResultHint"}, {L"Interaction", L"PreserveTemporaryGroup"}, {L"Interaction", L"CompareDefaultSync"},
             {L"Viewing", L"RememberZoomMode"}, {L"Interaction", L"ConfirmDelete"}, {L"Interaction", L"AutoRefreshExternalChanges"},

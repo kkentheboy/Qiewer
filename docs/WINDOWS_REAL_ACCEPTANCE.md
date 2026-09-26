@@ -75,7 +75,7 @@ Automated baseline: **4.5.200 Candidate pending local Windows validation**. This
 - Close the app during preview/save and verify worker cleanup.
 - Enter Edit repeatedly with UI animations enabled: the left rail background and its five buttons must move as one visual; button text/icons must never precede the panel or pop in late.
 - Hold `D` in Edit or Compare: show the black-to-white difference heatmap and restore the image on key-up.
-- Press `H` in browse or compare: hide or restore the format label and file information; thumbnail browser labels, badges and tooltips remain unchanged.
+- Press `H` in browse or compare: hide or restore the format label and file information; close and reopen Qiewer to confirm the last hidden state remains. Thumbnail browser labels, badges and tooltips remain unchanged.
 - Press `C` while browsing a raster image: enter Edit crop/scale; confirming and saving, or exiting, returns to browsing.
 - Press `Ctrl+H`: toggle all edit effects off for original inspection; press again to restore the exact edited preview without changing history/dirty state.
 

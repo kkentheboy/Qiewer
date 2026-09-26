@@ -6940,6 +6940,7 @@ public:
     HRESULT Initialize(HINSTANCE instance) {
         instance_ = instance;
         settings_ = fasticc::LoadSettings();
+        fileDetailsHidden_ = settings_.fileDetailsHidden;
         advancedPreviewHost_.BindResourceBudget(&resourceBudgetCoordinator_);
         sequenceSession_.SetFps(settings_.lastSequenceFps);
         autoOptimizeStrength_ = settings_.autoOptimizeStrength;
@@ -27151,6 +27152,8 @@ void RefreshUiFeedbackTicker() {
             if (fileDetailsToggleKeyDown_) return;
             fileDetailsToggleKeyDown_ = true;
             fileDetailsHidden_ = !fileDetailsHidden_;
+            settings_.fileDetailsHidden = fileDetailsHidden_;
+            QueueSettingsSave();
             UpdateTitle();
             InvalidateImageViewport();
             return;

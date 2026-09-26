@@ -36,6 +36,7 @@ struct AppSettings {
     bool overwriteOriginal = false;
     bool rotateAutoSave = false;
     bool autoFit = true;
+    bool fileDetailsHidden = false;
     bool toolbarShowOnStartup = false;
     bool toolbarAutoHideEnabled = true;
     double toolbarAutoHideSeconds = 0.25;

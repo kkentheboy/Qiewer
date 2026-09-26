@@ -47,9 +47,11 @@ int main() {
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
     CHECK(parsed.autoOptimizeStrength == 100 && parsed.toolbarAutoHideSeconds == 0.25);
+    CHECK(!parsed.fileDetailsHidden);
 
     AppSettings roundTrip;
     roundTrip.lastSequenceFps = 144;
+    roundTrip.fileDetailsHidden = true;
     roundTrip.ocrSecretId = L"id";
     roundTrip.ocrSecretKey = L"plain-pure-test";
     roundTrip.normalWindowPlacementValid = true;
@@ -61,6 +63,7 @@ int main() {
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
+    CHECK(decodedRoundTrip.fileDetailsHidden);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);
     CHECK(bytes.size() == kWindowPlacementRecordSize);
@@ -79,6 +82,7 @@ int main() {
     disk.lastSequenceFps = 60;
     disk.normalWindowWidth = 1700;
     current.cropJpegQuality = 77;
+    current.fileDetailsHidden = true;
     current.normalWindowLeft = 111;
     current.normalWindowTop = 222;
     current.normalWindowWidth = 900;
@@ -86,6 +90,7 @@ int main() {
     current.normalWindowDpi = 120;
     const AppSettings merged = MergeSettings(current, &baseline, disk);
     CHECK(merged.lastSequenceFps == 60 && merged.cropJpegQuality == 77);
+    CHECK(merged.fileDetailsHidden);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
 
     AppSettings concurrentResult;
@@ -119,6 +124,7 @@ int main() {
     AppSettings persisted;
     persisted.lastSequenceFps = 72;
     persisted.cropJpegQuality = 86;
+    persisted.fileDetailsHidden = true;
     persisted.ocrSecretKey = L"unit-secret-not-plaintext";
     if (!store.Save(persisted)) {
         std::fwprintf(stderr, L"Save initial failed; GetLastError=%lu storeError=%lu cwd=%ls\\n",
@@ -134,6 +140,7 @@ int main() {
     SettingsPersistenceStore reader(options);
     const AppSettings loaded = reader.Load();
     CHECK(loaded.lastSequenceFps == 72 && loaded.cropJpegQuality == 86);
+    CHECK(loaded.fileDetailsHidden);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
     CHECK(WritePrivateProfileStringW(L"General", L"UnknownFutureKey", L"preserve-me",
         options.settingsPath.c_str()) != FALSE);
