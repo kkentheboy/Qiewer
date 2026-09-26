@@ -2,7 +2,7 @@
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
-Status: **PENDING REAL-MACHINE EXECUTION**
+Status: **Current manual/system-integration acceptance contract**
 
 This document is the current real-machine acceptance contract for host-state, installed-shell and visual/manual behavior that automation does not replace.
 
