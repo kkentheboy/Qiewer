@@ -49,9 +49,9 @@ Qiewer already had RAW process isolation. The RAW worker performs LibRaw open/un
 Current behavior:
 
 - RawCore produces scene/working-linear RGB;
-- PR06 production switch uses RawCore for supported input;
+- supported production RAW input uses RawCore;
 - unsupported/fault paths retain the guarded legacy LibRaw processed-RGB fallback;
-- PR06B optionally uses CUDA for prepared RawCore work and falls back to the frozen CPU implementation when CUDA is unavailable/fails;
+- prepared RawCore work may use optional CUDA acceleration and falls back to the frozen CPU implementation when CUDA is unavailable/fails;
 - RAW worker does not own Viewer navigation or display-generation authority.
 
 For a conservatively detected all-neutral ARW embedded JPEG, the same isolated
@@ -86,7 +86,7 @@ Worker side:
 
 `tools/pdf_backend_worker.cpp` uses the existing `PdfDocumentSession` and text backend to execute open/page descriptor/render/text/search work and maintain a bounded worker-local render cache.
 
-The ordinary backend is still **WinRT `Windows.Data.Pdf`** (`src/pdf_document.cpp`). PR13 moved backend work behind a worker façade; it did not replace the backend with PDFium.
+The ordinary backend is **WinRT `Windows.Data.Pdf`** (`src/pdf_document.cpp`) behind the worker façade; that execution boundary does not replace the backend with PDFium.
 
 ## 7. AI PDFium is a separate boundary
 
