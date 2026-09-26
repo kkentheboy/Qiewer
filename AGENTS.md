@@ -5,7 +5,7 @@
 
 ## Architecture First
 - `docs/QIEWER_ARCHITECTURE_STANDARD.md` 是当前仓库最高架构标准；长期架构修改必须以 Final HEAD 代码事实和该标准为准。
-- `docs/README.md` 是当前文档导航入口；`docs/history/` 只保存历史证据，不得覆盖 Current Authority。
+- `docs/README.md` 是当前文档导航入口；只有其中 `Current Authority` 明确列出的文档才属于当前 Authority，不能因文件位于 `docs/` 根目录就自动视为当前标准；`docs/history/` 只保存历史证据，不得覆盖 Current Authority。
 - 修改 Runtime / Cache / Surface / Document / Color / Worker 前，先读对应的 `docs/QIEWER_OWNERSHIP_MATRIX.md`、`QIEWER_DATA_AND_COLOR_CONTRACT.md`、`QIEWER_RESOURCE_AND_ASYNC_RULES.md`、`QIEWER_DOCUMENT_MODEL.md`、`QIEWER_PROCESS_BOUNDARY.md`、`QIEWER_DEVELOPMENT_RULES.md`。
 - 禁止建立第二 writable authority、Global Decode Scheduler 或 Global CacheManager；Worker 不自动成为 Session Owner；Generation 只能由原 Runtime/Session authority 递增/失效。
 - 架构代码变化必须同步更新受影响的 current docs；`docs/history/` 及明确标记 Historical/Superseded 的文档不得当作当前标准。
