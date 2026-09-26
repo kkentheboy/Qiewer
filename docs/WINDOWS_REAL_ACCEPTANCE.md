@@ -1,10 +1,10 @@
-# Qiewer 4.5.200 - Final Windows Real-Machine Acceptance
+# Qiewer Final Windows Real-Machine Acceptance
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
 Status: **PENDING REAL-MACHINE EXECUTION**
 
-Automated baseline: **4.5.200 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
+This document is the current real-machine acceptance contract for host-state, installed-shell and visual/manual behavior that automation does not replace.
 
 ## Safety boundary
 
@@ -108,7 +108,7 @@ Automated baseline: **4.5.200 Candidate pending local Windows validation**. This
 - Its evidence is foreground-window keyboard input where the current desktop permits it, otherwise explicitly labelled controlled key down/up input to the exact Qiewer window. It records a non-ML client-frame timeline, title-to-first-visible-frame latency, settle time, stale-prior-frame duration, client geometry, toolbar-band structure, process memory/handles/OS-thread count, and clean close. It does not claim semantic toolbar correctness, colour correctness, or preview/full-resolution decode-thread roles without an approved UI/runtime trace contract.
 - Validate ordinary startup when another Qiewer instance exists if that path is supported.
 
-## J. Explorer thumbnail / association integration
+## K. Explorer thumbnail / association integration
 
 Only after installation through the intended package/integration path:
 
@@ -119,14 +119,14 @@ Only after installation through the intended package/integration path:
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
 
-## K. 4K / DPI / multi-display
+## L. 4K / DPI / multi-display
 
 - 100%, 125%, 150%, 175% and 200% DPI where practical.
 - Move the window between monitors with different DPI.
 - Check toolbar/layout, context panels, editor child windows, PDF gallery, Compare panes and D2D rendering.
 - Verify no control clipping, stale coordinates, unexpected scaling or blank surfaces.
 
-## L. Animation / state cleanup
+## M. Animation / state cleanup
 
 - F/thumbnail-browser transition if enabled by the current product behavior.
 - edit enter/exit transitions.
@@ -134,7 +134,7 @@ Only after installation through the intended package/integration path:
 - Compare mode transitions.
 - Rapidly interrupt transitions with navigation, resize and mode changes; verify no residual overlays/controls.
 
-## M. Shutdown / process cleanup
+## N. Shutdown / process cleanup
 
 - Close during ordinary idle state.
 - Close during image decode/prefetch.
