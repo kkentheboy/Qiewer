@@ -34,6 +34,28 @@ Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A ro
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
 
+## Async lifecycle execution detail
+
+This table is part of the same ownership Authority. It expands executor/request lifecycle details without creating a second ownership matrix.
+
+| Async area | Begin / request owner | Cancel / supersede owner | Currentness / commit authority | Worker/executor | Shutdown owner |
+| --- | --- | --- | --- | --- | --- |
+| ordinary foreground/upgrade/prefetch | `ImageLoadRuntime` + `ViewerPipelineRuntime` | load/pipeline runtime | `ViewerPipelineRuntime`/current load generation | existing decode lanes | ViewerApp/runtime lifecycle |
+| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated below-normal feedback worker; shared-pool work at `Normal` | `ViewerApp` |
+| Compare pane loads / sequential Native warm-up | `CompareSessionRuntime` / Compare async runtime | Compare runtime | Compare generation/ticket + pane identity; quality intent remains separate from queued/decoding state | shared decode infrastructure, one admitted Native upgrade at a time | Compare runtime/ViewerApp |
+| Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
+| PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |
+| PDF text/search/gallery/export | `PdfSessionRuntime` | corresponding PdfSession generation/token | matching PdfSession generation and UI state | PDF worker/backend async | PdfSessionRuntime + worker client |
+| raster edit preview | `EditWorkspaceRuntime` | workspace runtime | workspace/session current revision/request | recipe preview workers | `EditWorkspaceRuntime` |
+| recipe save | `RecipeSaveRuntime` | save runtime | save generation/request bookkeeping | save worker | `RecipeSaveRuntime` |
+| folder scan | `FolderBrowseRuntime` | folder owner | folder generation/fingerprint | scan worker | `FolderBrowseRuntime` |
+| temporary group thumbnails | `TemporaryGroupRuntime` | temporary-group owner | group generation/current item | thumbnail/decode worker | `TemporaryGroupRuntime` |
+| OCR | existing OCR owner | OCR owner | OCR request/current source | OCR worker | OCR owner/ViewerApp |
+| RAW full decode | Host RAW load owner + RAW worker client | Host/worker process cancellation/lifetime | Host image-load/current-source generation | RAW worker; LibRaw unpack + RawCore/legacy fallback | Host RAW owner/client process lifecycle |
+| 3D model/environment work | `AdvancedPreviewHost` | host queue/reset/navigation | `AdvancedPreviewHost::CompletionStillCurrent` / path+generation | `QiewerModelWorker` through `ModelWorkerPreviewBridge` | `AdvancedPreviewHost` / `ModelWorkerClient` |
+| AI import/render | existing AiElementEdit capability | existing AI owner | existing AI document/session/current request | existing AI backend/worker + retained renderer | existing AI capability |
+| PSD structure shadow | caller/PSD capability | caller | caller; snapshot is read-only | `CurrentBackend` | caller |
+
 Ordinary-image async clarification:
 
 - `ViewerPipelineRuntime` remains the only request-eligibility/commit gate for foreground, upgrade and prefetch tickets.
