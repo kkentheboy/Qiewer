@@ -14,6 +14,7 @@ This directory separates current Authority from historical implementation eviden
 - `QIEWER_THUMBNAIL_AND_BADGE_CONTRACT.md` — thumbnail and badge behavior.
 - `WINDOWS_REAL_ACCEPTANCE.md` — manual/system-integration acceptance that automation cannot replace.
 - `BUILD_AND_CI_LESSONS.md` — confirmed reusable build/CI failure patterns; not product-state Authority.
+- `DEV_RUN.md` — fixed development runtime deployment, rollback and per-user Open With registration.
 
 Other documents kept directly in `docs/` are current subsystem contracts or current architecture references used by source/tests.
 

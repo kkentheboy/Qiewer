@@ -12,5 +12,6 @@
 /validate_after_capture.log
 /.codex/
 /out/
+/dev_run/
 /_pr00_worktree/
 *.zip
