@@ -5,8 +5,8 @@
 
 ## Architecture First
 - `docs/QIEWER_ARCHITECTURE_STANDARD.md` 是当前仓库最高架构标准；长期架构修改必须以 Final HEAD 代码事实和该标准为准。
-- `docs/README.md` 是当前文档导航入口；`docs/history/` 只保存历史证据，不得覆盖 Current Authority。
-- 修改 Runtime / Cache / Surface / Document / Color / Worker 前，先读对应的 `docs/QIEWER_OWNERSHIP_MATRIX.md`、`QIEWER_DATA_AND_COLOR_CONTRACT.md`、`QIEWER_RESOURCE_AND_ASYNC_RULES.md`、`QIEWER_DOCUMENT_MODEL.md`、`QIEWER_PROCESS_BOUNDARY.md`、`QIEWER_DEVELOPMENT_RULES.md`。
+- `docs/README.md` 是当前文档导航入口；只有其中 `Current Authority` 明确列出的文档才属于当前 Authority，不能因文件位于 `docs/` 根目录就自动视为当前标准；`docs/history/` 只保存历史证据，不得覆盖 Current Authority。
+- 按变更 scope 读取最小必要 Authority：Runtime / Cache / Async 读 `docs/QIEWER_OWNERSHIP_MATRIX.md` 与 `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`；Surface / Color 读 `docs/QIEWER_DATA_AND_COLOR_CONTRACT.md`；Document / History 读 `docs/QIEWER_DOCUMENT_MODEL.md`；Worker / Process 读 `docs/QIEWER_PROCESS_BOUNDARY.md`；跨架构或框架规则修改再读 `docs/QIEWER_ARCHITECTURE_STANDARD.md` 与 `docs/QIEWER_DEVELOPMENT_RULES.md`。
 - 禁止建立第二 writable authority、Global Decode Scheduler 或 Global CacheManager；Worker 不自动成为 Session Owner；Generation 只能由原 Runtime/Session authority 递增/失效。
 - 架构代码变化必须同步更新受影响的 current docs；`docs/history/` 及明确标记 Historical/Superseded 的文档不得当作当前标准。
 - 子目录 `AGENTS.md` 可以增加更具体规则，但不得覆盖本文件的 Architecture、Thumbnail 或 Shell 安全边界。
@@ -36,9 +36,8 @@
 - `docs/BUILD_AND_CI_LESSONS.md` 只记录已经确认、以后可复用的失败模式和根因；不要把一次性状态写进去。
 
 ## 缩略图视觉契约
-- 现有 3D 模型格式小标是所有格式小标的唯一视觉基准；所有格式必须复用 `src/thumbnail_badge.h`，禁止 Provider 各自复制样式。
-- 新格式只增加格式文字和约定色；横向/方形/竖向视觉尺度一致，不为 EXR/HDR 单独设计尺寸规则。
-- 修改共享小标时只改共享实现，并同时验证模型、文档、动图、EXR、HDR；不得改变缩略图内容、宽高比、Alpha 或色彩管理。
+- Thumbnail Provider 与 Baked Badge 的格式参与、视觉、共享实现和缓存刷新规则以 `docs/QIEWER_THUMBNAIL_AND_BADGE_CONTRACT.md` 为唯一 Current Authority；不得在 Provider、AGENTS 或其他文档复制第二套格式/样式 whitelist。
+- 子目录规则与 Thumbnail 契约不得突破下方 Shell 集成安全边界。
 
 ## Shell 集成规则
 - Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证，未检查 CLSID、DLL 路径/版本、ProgID、`TypeOverlay` 前不得先归因缓存。
@@ -64,8 +63,8 @@
 
 ## 验证与交付
 - 共享小标、注册路由、Provider 版本或缓存修订号变化时必须新增/更新契约测试。
-- 使用真实 EXR、HDR、AI 及其他受影响样本做独立宿主验证，不能只测合成样本。
-- 打包前依次执行源码校验、定向契约、Provider 探针、编译、完整测试集。
+- 涉及文件解码、Provider、色彩或格式行为时，必须使用受影响格式的真实样本；涉及 EXR/HDR/AI 时不得只用合成样本。
+- 验证阶段、分类与执行入口以 `tools/validation_policy.json` 和 `tools/run_validation.ps1` 为 Authority；workflow / BAT / AGENTS 不再复制另一套固定执行顺序。
 - 静态检查、编译、独立宿主、受控启动、安装包、真实 Explorer 外观分别报告，禁止互相代替。
 - 只有安装后的正式包在 Explorer 中完成受影响文件验收，才能报告视觉通过；否则明确标记待验收。
 - 凡是交给用户通过本地主工作区 `dev_run/Qiewer.exe` 人工验收的改动，不论在 PR、工作分支或 `main` 上构建，主 Agent 都必须在交付前对本轮实际构建目录运行 `tools/dev_run.ps1 -Mode Deploy -BuildDir <本轮构建目录>` 和 `-Mode Verify -BuildDir <本轮构建目录>`；脚本从共享 Git 目录定位主工作区，独立 worktree 的构建也必须部署到同一固定目录。编译或推送成功不等于已部署，不得让用户手动复制临时 EXE。

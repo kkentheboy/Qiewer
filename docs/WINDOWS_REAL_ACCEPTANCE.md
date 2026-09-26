@@ -1,10 +1,10 @@
-# Qiewer 4.5.200 - Final Windows Real-Machine Acceptance
+# Qiewer Final Windows Real-Machine Acceptance
 
 This is the final manual/system-integration Gate. It is deliberately separate from MSVC Build, Source Validation and CTest.
 
-Status: **PENDING REAL-MACHINE EXECUTION**
+Status: **Current manual/system-integration acceptance contract**
 
-Automated baseline: **4.5.200 Candidate pending local Windows validation**. This document covers host-state, installed-shell and visual/manual behavior that automation does not replace.
+This document is the current real-machine acceptance contract for host-state, installed-shell and visual/manual behavior that automation does not replace.
 
 ## Safety boundary
 
@@ -102,13 +102,13 @@ Automated baseline: **4.5.200 Candidate pending local Windows validation**. This
 ## J. Required local user-corpus browse acceptance
 
 - Before reporting a local installed-package `MACHINE_PASS`, run `tools/test_installed_user_corpus_browse.py` against the installed `Qiewer.exe`.
-- The script always exercises both `C:\Users\Ken\Desktop\testfile` and `H:\照片\20260327皖南`; either unavailable corpus or a failure prevents a PASS result.
+- The required local corpora are defined by `tools/test_user_corpus_browse.py` (`REQUIRED_CORPORA`); every required corpus must be available and pass. Absolute machine paths are runner implementation/configuration detail and are not duplicated as Authority in this document.
 - This is a local-machine acceptance step and must not be added to CI, ordinary builds, or Release scripts.
 - `testfile` is a bounded six-format browse acceptance: raster, RAW, layered document, PDF, HDR/EXR, and one 3D model. The five browseable cases use a short browse sequence paced by the active Windows typematic settings; the 3D case uses toolbar-reveal observation and a foreground model-orbit drag, never arrow navigation. `皖南` is a two-case representative browse acceptance, not a repeated stress route.
 - Its evidence is foreground-window keyboard input where the current desktop permits it, otherwise explicitly labelled controlled key down/up input to the exact Qiewer window. It records a non-ML client-frame timeline, title-to-first-visible-frame latency, settle time, stale-prior-frame duration, client geometry, toolbar-band structure, process memory/handles/OS-thread count, and clean close. It does not claim semantic toolbar correctness, colour correctness, or preview/full-resolution decode-thread roles without an approved UI/runtime trace contract.
 - Validate ordinary startup when another Qiewer instance exists if that path is supported.
 
-## J. Explorer thumbnail / association integration
+## K. Explorer thumbnail / association integration
 
 Only after installation through the intended package/integration path:
 
@@ -119,14 +119,14 @@ Only after installation through the intended package/integration path:
 - The installed shell audit must explicitly report effective direct/SystemFileAssociations routes for `.hdr`, `.gif`, `.fbx`, `.glb`, `.gltf`, `.obj`, `.stl`, and the real-default-program `.pdf` TypeOverlay policy. Provider evidence includes the effective CLSID and installed versioned/hash filename identity.
 - Verify install/upgrade/uninstall restoration rules on Qiewer-owned values.
 
-## K. 4K / DPI / multi-display
+## L. 4K / DPI / multi-display
 
 - 100%, 125%, 150%, 175% and 200% DPI where practical.
 - Move the window between monitors with different DPI.
 - Check toolbar/layout, context panels, editor child windows, PDF gallery, Compare panes and D2D rendering.
 - Verify no control clipping, stale coordinates, unexpected scaling or blank surfaces.
 
-## L. Animation / state cleanup
+## M. Animation / state cleanup
 
 - F/thumbnail-browser transition if enabled by the current product behavior.
 - edit enter/exit transitions.
@@ -134,7 +134,7 @@ Only after installation through the intended package/integration path:
 - Compare mode transitions.
 - Rapidly interrupt transitions with navigation, resize and mode changes; verify no residual overlays/controls.
 
-## M. Shutdown / process cleanup
+## N. Shutdown / process cleanup
 
 - Close during ordinary idle state.
 - Close during image decode/prefetch.

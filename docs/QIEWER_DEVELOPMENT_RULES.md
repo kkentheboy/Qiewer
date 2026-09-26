@@ -32,11 +32,11 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 26. **Prefer extension over parallel frameworks.** New work extends the existing Runtime / Session / Service / Policy owner unless a dedicated architecture Gate proves the current owner cannot carry the responsibility.
 27. **One policy, one authority.** Format lists, badge participation, release-validation targets, installer effective sources and Restore authority identifiers must not be independently duplicated. Derived lists are generated or contract-checked against the authority.
 28. **Helpers never become state owners by convenience.** A helper/service/adapter may execute, convert, cache or transport, but may not acquire UI/session/history/generation/persistent ownership merely because the call path is convenient.
-29. **Repository root stays entry-only.** Test fixtures live under `tools/tests/fixtures/<subsystem>/`; runtime/test outputs live in ignored output directories. Patches, logs, screenshots and ad-hoc comparison images are not source-root assets.
+29. **Repository root stays entry-only.** Shared formal fixtures live under `tools/test_assets/`; subsystem-only fixtures may live in that subsystem's `tests/fixtures/`; runtime/test outputs live in ignored output directories. Patches, logs, screenshots and ad-hoc comparison images are not source-root assets.
 30. **New subsystem files require an owner and a home.** Before adding more than a few production files, identify the existing owner and subsystem directory; do not grow a second flat framework in root, `src/main.cpp`, or `tools/`.
 31. **Completed plans stop being current authority.** Finished migration/audit/plan documents are marked Historical/Superseded; only current architecture/contract documents may define ongoing behavior.
 
-## Dependency status at PR14 baseline
+## Dependency status
 
 Adopted/current:
 

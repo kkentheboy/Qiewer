@@ -2,7 +2,7 @@
 
 ## 1. 适用范围与核心定位
 
-本文件是 Qiewer 仓库中关于 **缩略图提供者 (Thumbnail Provider)**、**画面内置格式小标 (Baked Badge)**、**默认启动关联 (Default App)** 与 **系统程序角标 (TypeOverlay)** 的最高契约规范。
+本文件是 Qiewer 仓库中关于 **缩略图提供者 (Thumbnail Provider)** 与 **画面内置格式小标 (Baked Badge)** 的最高子系统契约；**默认启动关联 (Default App)** 与 **系统程序角标 (TypeOverlay)** 的 ownership、写入与恢复边界必须同时服从根目录 `AGENTS.md` 的 Shell 集成规则，本文件不得扩大该权限。
 
 ### 核心定义与红线原则
 1. **缩略图接管 (Thumbnail Provider Takeover)**：Qiewer 注册 COM Thumbnail Handler 为 Windows Shell 提供解码。核心诉求是色彩管理（CMYK / ICC）、高动态浮点（HDR / EXR）以及 3D / RAW 等 Windows 原生无法正确渲染的格式。
@@ -12,8 +12,9 @@
 3. **系统程序角标 (TypeOverlay / Program Overlay)**：Windows Explorer 在缩略图右下角叠加的默认启动程序图标。
    - 🚨 **最高红线：任何情况下都绝对禁止使用 Qiewer 自身的 Logo 图标作为缩略图角标！**
 4. **默认启动与角标归还契约**：
-   - **若安装时勾选了默认启动**：表明由 Qiewer 负责打开，此时不显示其他第三方软件的角标；同时**自身也绝不上贴 Qiewer Logo 角标**（`TypeOverlay` 设为空 `""`），缩略图右下角保持完全纯净；**卸载时必须将系统原有的默认打开程序和原生角标完整还原**。
-   - **若安装时未勾选默认启动**（如 PSD、PSB、AI、EXR）：**绝对不得抹去其他软件的角标**，完整保留并放行原生软件（如 Adobe Photoshop 的 Ps 标、Adobe Illustrator 的 Ai 标）的原生系统角标。
+   - 实际默认程序必须按根目录 `AGENTS.md` 判定：优先 `UserChoice\\ProgId`，否则使用扩展名真实默认 ProgID；`OpenWithProgids` 只能表示可选程序，绝不能当作真实默认程序。
+   - Qiewer 只能按根 `AGENTS.md` 的既定条件处理自己拥有的 `TypeOverlay` suppression；**非空第三方 `TypeOverlay` 永远优先，绝不得覆盖、清空或据此宣称 Qiewer 已接管默认程序**。
+   - **任何情况下都不使用 Qiewer Logo 作为缩略图角标**。关闭接管、真实默认程序变化或卸载时，只恢复 Qiewer 自己曾写入且仍由 Qiewer 持有的值，不覆盖用户或第三方后续选择。
 
 ---
 
@@ -27,7 +28,7 @@
    - **HDR**：
      - 画面小标：**有（青蓝 HDR 标）**。
      - 默认启动：**是**（默认关联为 Qiewer 查看）。
-     - 右下角角标：**无角标**（清空 `TypeOverlay`，绝无 Qiewer Logo）。
+     - 右下角角标：**遵循根 `AGENTS.md` Shell policy**；仅处理 Qiewer-owned suppression，非空第三方 `TypeOverlay` 保留，绝无 Qiewer Logo。
    - **EXR**（归入 PSD 一类，作为专业影像流程）：
      - 画面小标：**有（青蓝 EXR 标）**。
      - 默认启动：**否**（归为 PSD 一类，交由 Photoshop 等专业软件处理）。
@@ -35,7 +36,7 @@
 3. **普通位图与特种位图 (.bmp / .tif / .tiff / .heic / .avif / .jxr)**：
    - 画面小标：**新增蓝色格式小标**。
    - 默认启动：**是**。
-   - 右下角角标：**无角标**（清空自身角标，绝无 Qiewer Logo；卸载时还原）。
+   - 右下角角标：**遵循根 `AGENTS.md` Shell policy**；仅处理 Qiewer-owned suppression，非空第三方 `TypeOverlay` 保留，绝无 Qiewer Logo。
    - **PNG 专属契约（绝对无小标）**：`.png` 作为通用位图、UI 资产、透明贴图及 Windows 系统快捷方式 / PWA / Web App 软件图标的最主要格式，**坚决取消画面小标，保持 100% 纯净直出**。若给 PNG 加内置格式小标，会导致 Windows 任务栏（如 ChatGPT PWA 应用图标）、开始菜单、Alt+Tab 任务切换器中的软件原生 Logo 像素被严重污染印上 "PNG" 蓝标。
 4. **文档 (PDF)**：
    - 画面小标：**有（红色 PDF 标）**。
@@ -50,29 +51,29 @@
 
 ## 3. 全量格式四列表格（最新契约）
 
-| 序号 | 格式分类 | 格式扩展名 | 是否有小标 (画面内置) | 是否默认启动 (全新安装默认) | 是否抹去其他软件的小标 (右下角角标) |
+| 序号 | 格式分类 | 格式扩展名 | 是否有小标 (画面内置) | 是否默认启动 (全新安装默认) | TypeOverlay policy (右下角角标) |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| 1 | **专业设计** | `.psd` / `.psb` | **无** (纯净画面) | **否** (安装不默认勾选) | **否 (保留原生 Photoshop 角标，无 Logo)** |
-| 2 | 专业设计 | `.ai` | **无** (纯净画面) | **否** (安装不默认勾选) | **否 (保留原生 Illustrator 角标，无 Logo)** |
-| 3 | **高动态图像** | `.exr` | **有 (青蓝 EXR 标)** | **否** (归入 PSD 类，不默认接管) | **否 (保留原生 Photoshop 角标，无 Logo)** |
-| 4 | 高动态图像 | `.hdr` | **有 (青蓝 HDR 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 5 | 高动态图像 | `.pic` | **有 (青蓝 PIC 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 6 | **文档** | `.pdf` | **有 (红色 PDF 标)** | **否** (安装不默认勾选) | **否 (保留原生 Acrobat 等角标，无 Logo)** |
-| 7 | **动图与矢量** | `.gif` / `.webp` | **有 (橙黄动图标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 8 | 动图与矢量 | `.svg` / `.ico` | **有 (蓝色标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 9 | **3D 模型** | `.fbx` / `.obj` / `.stl` / `.glb` / `.gltf` | **有 (深灰 3D 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 10 | **相机 RAW** | `.cr2` / `.cr3` / `.crw` (佳能) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 11 | 相机 RAW | `.nef` / `.nrw` (尼康) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 12 | 相机 RAW | `.arw` / `.srf` / `.sr2` (索尼) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 13 | 相机 RAW | `.dng` (数码负片) | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 14 | 相机 RAW | 其余 21 种 RAW | **有 (大写格式标)** | **否** (安装不默认勾选) | **否 (保留原生角标，无 Logo)** |
-| 15 | **静态位图** | `.png` | **无** (纯净画面，免任务栏/PWA应用图标污染) | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 16 | 静态位图 | `.bmp` / `.dib` / `.rle` | **有 (蓝色 BMP 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 17 | 静态位图 | `.tif` / `.tiff` | **有 (蓝色 TIF 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 18 | 静态位图 | `.heic` / `.heif` | **有 (蓝色 HEIC 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 19 | 静态位图 | `.avif` | **有 (蓝色 AVIF 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 20 | 静态位图 | `.jxr` / `.wdp` / `.hdp` | **有 (蓝色 JXR 标)** | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
-| 21 | 静态位图 | `.jpg` / `.jpeg` / `.jpe` / `.jfif` | **无** (纯净画面) | **是** (默认勾选) | **是 (无其他角标，且绝不显示 Qiewer Logo)** |
+| 1 | **专业设计** | `.psd` / `.psb` | **无** (纯净画面) | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 2 | 专业设计 | `.ai` | **无** (纯净画面) | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 3 | **高动态图像** | `.exr` | **有 (青蓝 EXR 标)** | **否** (归入 PSD 类，不默认接管) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 4 | 高动态图像 | `.hdr` | **有 (青蓝 HDR 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 5 | 高动态图像 | `.pic` | **有 (青蓝 PIC 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 6 | **文档** | `.pdf` | **有 (红色 PDF 标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 7 | **动图与矢量** | `.gif` / `.webp` | **有 (橙黄动图标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 8 | 动图与矢量 | `.svg` / `.ico` | **有 (蓝色标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 9 | **3D 模型** | `.fbx` / `.obj` / `.stl` / `.glb` / `.gltf` | **有 (深灰 3D 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 10 | **相机 RAW** | `.cr2` / `.cr3` / `.crw` (佳能) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 11 | 相机 RAW | `.nef` / `.nrw` (尼康) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 12 | 相机 RAW | `.arw` / `.srf` / `.sr2` (索尼) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 13 | 相机 RAW | `.dng` (数码负片) | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 14 | 相机 RAW | 其余 21 种 RAW | **有 (大写格式标)** | **否** (安装不默认勾选) | **保留真实默认程序的非空第三方 TypeOverlay；无 Qiewer Logo** |
+| 15 | **静态位图** | `.png` | **无** (纯净画面，免任务栏/PWA应用图标污染) | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 16 | 静态位图 | `.bmp` / `.dib` / `.rle` | **有 (蓝色 BMP 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 17 | 静态位图 | `.tif` / `.tiff` | **有 (蓝色 TIF 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 18 | 静态位图 | `.heic` / `.heif` | **有 (蓝色 HEIC 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 19 | 静态位图 | `.avif` | **有 (蓝色 AVIF 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 20 | 静态位图 | `.jxr` / `.wdp` / `.hdp` | **有 (蓝色 JXR 标)** | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
+| 21 | 静态位图 | `.jpg` / `.jpeg` / `.jpe` / `.jfif` | **无** (纯净画面) | **是** (默认勾选) | **遵循根 `AGENTS.md`：仅处理 Qiewer-owned suppression；非空第三方值保留；无 Qiewer Logo** |
 
 ---
 

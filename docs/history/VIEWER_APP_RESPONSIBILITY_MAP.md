@@ -1,5 +1,7 @@
 # ViewerApp Responsibility Map — PR01
 
+Status: **Historical / Superseded**. This file records the PR01 physical split and is not Current Authority.
+
 PR01 is a pure physical split. `ViewerApp` remains the single Win32 composition root; runtime/session owners and all mutable state remain where they were.
 
 - Baseline `src/main.cpp`: 48534 lines

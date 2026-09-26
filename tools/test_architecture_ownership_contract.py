@@ -9,14 +9,14 @@ PDF_RUNTIME = (ROOT / 'src' / 'pdf_session_runtime.h').read_text(encoding='utf-8
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
 ARCH = ROOT / 'docs' / 'QIEWER_ARCHITECTURE_STANDARD.md'
 LEDGER = ROOT / 'docs' / 'history' / 'PHASE0_10_MIGRATION_LEDGER.md'
-ASYNC_MATRIX = ROOT / 'docs' / 'ASYNC_OWNERSHIP_MATRIX.md'
+OWNERSHIP = ROOT / 'docs' / 'QIEWER_OWNERSHIP_MATRIX.md'
 
-# Phase 0/10 is retained historical evidence; current ownership authority remains ARCH/ASYNC_MATRIX.
-for path in (ARCH, LEDGER, ASYNC_MATRIX):
+# Phase 0/10 is retained historical evidence; current ownership authority remains ARCH/OWNERSHIP.
+for path in (ARCH, LEDGER, OWNERSHIP):
     assert path.exists(), f'architecture evidence missing: {path.relative_to(ROOT)}'
 arch_text = ARCH.read_text(encoding='utf-8')
 ledger_text = LEDGER.read_text(encoding='utf-8')
-async_text = ASYNC_MATRIX.read_text(encoding='utf-8')
+ownership_text = OWNERSHIP.read_text(encoding='utf-8')
 for token in ('ViewerPipelineRuntime', 'CompareSessionRuntime', 'PdfSessionRuntime',
               'SequenceSessionRuntime', 'EditWorkspaceRuntime', 'RecipeSaveRuntime'):
     assert token in arch_text, f'architecture owner undocumented: {token}'
@@ -32,7 +32,7 @@ for token in (
     '| PDF document open/page | `PdfSessionRuntime`',
     '| recipe save | `RecipeSaveRuntime`',
 ):
-    assert token in async_text, f'async ownership row undocumented: {token}'
+    assert token in ownership_text, f'async ownership row undocumented: {token}'
 
 # Browse session has one source of truth for burst count, direction and fast mode.
 for dead in ('navigationBurstCount_', 'lastNavigationDirection_', 'fastNavigationMode_'):

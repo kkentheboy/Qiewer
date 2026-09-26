@@ -98,13 +98,6 @@
 6. 候选源码稳定后再执行 Clean Release + Source Validation + Full CTest。
 7. 最终才把 GitHub self-hosted Gate 当作验收，不把它当作逐个语法错误的调试器。
 
-## PR00 已确认结果（2026-08-28）
-
-- 根因修复后：Release Build `PASS`
-- Source Validation `PASS`
-- Full CTest `98/98 PASS`
-- 该结果来自 PR00 最终候选源码，不是未转换原始源码。
-
 ## 已踩坑 07：Windows 内存 Soak 测试将单个物理页提交（4 KiB）误判为持续内存泄漏
 
 **实际发生：PR24 / Main Gate Run 34027769294**
