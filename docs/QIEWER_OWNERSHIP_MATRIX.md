@@ -56,6 +56,16 @@ This table is part of the same ownership Authority. It expands executor/request 
 | AI import/render | existing AiElementEdit capability | existing AI owner | existing AI document/session/current request | existing AI backend/worker + retained renderer | existing AI capability |
 | PSD structure shadow | caller/PSD capability | caller | caller; snapshot is read-only | `CurrentBackend` | caller |
 
+Async lifecycle invariants:
+
+- Begin captures the existing owner's request identity/generation.
+- Cancellation belongs to that owner; a worker cannot mint a replacement generation.
+- Worker completion is data, not authority.
+- Commit validates generation plus capability-specific path/page/pane/object identity.
+- Shutdown invalidates/cancels before resources/threads/processes disappear.
+- Shared `GenerationTag` and IPC `RequestId` are transported metadata, not new state owners.
+- `ResourceBudgetCoordinator` reclaim callbacks may cause an owner to evict resources, but the coordinator does not become that async/cache owner.
+
 Ordinary-image async clarification:
 
 - `ViewerPipelineRuntime` remains the only request-eligibility/commit gate for foreground, upgrade and prefetch tickets.
