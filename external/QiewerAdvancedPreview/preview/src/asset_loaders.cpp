@@ -322,7 +322,6 @@ static bool IsImageExt(const std::wstring& ext) {
     return ext==L".png"||ext==L".jpg"||ext==L".jpeg"||ext==L".bmp"||ext==L".tif"||ext==L".tiff"||ext==L".tga"||ext==L".dds";
 }
 
-static bool IsPbrTextureFile(const std::wstring& path) { return IsImageExt(LowerExt(path)); }
 bool LoadTexturePreview(const std::wstring& path,TextureImagePtr& out,std::wstring& error){out=LoadTextureFile(path);if(!out||out->empty()){error=L"无法解码这张 TGA/DDS 图片。";return false;}return true;}
 
 // ---- ufbx ------------------------------------------------------------------

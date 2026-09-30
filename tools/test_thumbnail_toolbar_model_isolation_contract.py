@@ -44,9 +44,7 @@ need("if (CurrentFileUsesStandaloneViewer()) return;" in MAIN,
      "standalone PDF/model view still permits sequential navigation")
 need("BrowseContentKindForPath(files_[targetIndex]) == BrowseContentKind::Image2D" in MAIN,
      "image navigation does not skip model files")
-need("void NavigateToFromThumbnail(size_t index)" in MAIN and
-     "thumbnailContentTypeChangeAuthorized_" not in MAIN and
-     "BrowseContentKindForPath(files_[i]) != BrowseContentKind::Image2D" in MAIN,
-     "thumbnail browser still exposes standalone PDF/model content types")
+need("OpenNormalThumbnailBrowserItem" in MAIN and "NavigateThumbnailBrowserToFolder" in MAIN,
+     "thumbnail browser must retain live item-open and folder-navigation authority")
 
 print("PASS: startup toolbar, thumbnail transition, compare sync, and model isolation contract")

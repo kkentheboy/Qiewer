@@ -11,13 +11,11 @@ int main() {
     recipe.revision = 7u;
     runtime.ReplaceRecipe(recipe);
     runtime.NextRecipePreviewGeneration();
-    runtime.RequestExitAfterSave();
 
     assert(runtime.Active());
     assert(runtime.SourcePath() == L"image.png");
     assert(runtime.Recipe().revision == 7u);
     assert(runtime.CurrentRecipePreviewGeneration() == 1u);
-    assert(runtime.ExitAfterSave());
 
     fasticc::FileIdentityRecord fallbackA{};
     fallbackA.valid = true;

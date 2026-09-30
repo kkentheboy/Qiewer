@@ -1,8 +1,8 @@
 #pragma once
 
-#include "compression_runtime.h"
 #include "edit_recipe.h"
 #include "edit_session.h"
+#include "edit_commit_coordinator.h"
 #include "file_identity.h"
 #include "image_types.h"
 #include "settings.h"
@@ -32,7 +32,8 @@ struct RecipeSaveAsyncResult {
     std::shared_ptr<DecodedImage> undoPreview;
     EditRecipe recipe;
     bool editSessionSave = false;
-    bool markEditSessionSavedOnSuccess = false;
+    std::uint64_t editCommitId = 0u;
+    EditCommitRequest editCommitRequest{};
     EditSessionState editSessionState{};
     AppSettings saveSettings;
     std::shared_ptr<DecodedImage> rendered;
@@ -42,8 +43,8 @@ struct RecipeSaveAsyncResult {
     bool diskSaveAttempted = false;
     bool diskSaved = false;
     std::wstring outputPath;
-    CompressionSourceIdentity sourceIdentity{};
     FileIdentityRecord sourceFileIdentity{};
+    SourceRevisionToken sourceToken{};
     std::wstring backupPath;
     bool sourceRecycledAfterConversion = false;
     std::wstring warning;
@@ -70,6 +71,18 @@ struct RecipeSaveCompletionAccounting {
     bool latestForSource = false;
 };
 
+struct RecipeSavePostActionRegistration {
+    std::uint64_t generation = 0u;
+    std::uint64_t revision = 0u;
+    std::uint64_t authority = 0u;
+    EditCommitPostAction action{};
+};
+
+struct RecipeSaveDrainPostActionRegistration {
+    std::uint64_t authority = 0u;
+    EditCommitPostAction action{};
+};
+
 // Owns asynchronous edit-recipe disk-save scheduling/accounting. ViewerApp still
 // performs the actual full-resolution render and Win32/WIC disk commit, but it
 // no longer receives mutable queue/thread/generation/failure containers.
@@ -88,6 +101,60 @@ public:
         return queuedRevisions_.find(source) != queuedRevisions_.end();
     }
 
+    bool AttachPostActionToLatest(
+        const std::wstring& source,
+        std::uint64_t revision,
+        const EditCommitPostAction& action,
+        std::uint64_t authority) {
+        if (action.kind == EditCommitPostActionKind::None || authority == 0u) return false;
+        const auto queued = queuedRevisions_.find(source);
+        const auto generation = latestGenerationBySource_.find(source);
+        if (queued == queuedRevisions_.end() || queued->second != revision ||
+            generation == latestGenerationBySource_.end() || generation->second == 0u) {
+            return false;
+        }
+        pendingPostActions_[source] = RecipeSavePostActionRegistration{
+            generation->second, revision, authority, action};
+        return true;
+    }
+
+    std::optional<RecipeSavePostActionRegistration> TakePostAction(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t revision) {
+        const auto found = pendingPostActions_.find(source);
+        if (found == pendingPostActions_.end() || found->second.generation != generation ||
+            found->second.revision != revision) {
+            return std::nullopt;
+        }
+        RecipeSavePostActionRegistration action = std::move(found->second);
+        pendingPostActions_.erase(found);
+        return action;
+    }
+
+    bool ArmDrainPostAction(
+        const EditCommitPostAction& action,
+        std::uint64_t authority) {
+        if (action.kind == EditCommitPostActionKind::None || authority == 0u || !HasPending()) return false;
+        drainPostAction_ = RecipeSaveDrainPostActionRegistration{authority, action};
+        return true;
+    }
+
+    std::optional<RecipeSaveDrainPostActionRegistration> TakeDrainPostActionIfDrained(
+        unsigned int remaining) {
+        if (remaining != 0u || !drainPostAction_) return std::nullopt;
+        RecipeSaveDrainPostActionRegistration action = std::move(*drainPostAction_);
+        drainPostAction_.reset();
+        return action;
+    }
+
+    bool HasDrainPostAction() const noexcept { return drainPostAction_.has_value(); }
+
+    void CancelPostActions() {
+        pendingPostActions_.clear();
+        drainPostAction_.reset();
+    }
+
     RecipeSaveSubmissionAuthority BeginSubmission(
         const std::wstring& source, std::uint64_t revision, bool clearFailed = true) {
         RecipeSaveSubmissionAuthority authority;
@@ -98,6 +165,7 @@ public:
         token->store(authority.generation, std::memory_order_release);
         authority.token = token;
         queuedRevisions_[source] = revision;
+        pendingPostActions_.erase(source);
         if (clearFailed) failedSaves_.erase(source);
         return authority;
     }
@@ -164,6 +232,8 @@ public:
             dropped = queue_.size();
             queue_.clear();
             queuedRevisions_.clear();
+            pendingPostActions_.clear();
+            drainPostAction_.reset();
         }
         if (dropped != 0u) pendingCount_.fetch_sub(static_cast<unsigned int>(dropped), std::memory_order_acq_rel);
         queueCondition_.notify_all();
@@ -210,6 +280,8 @@ private:
     std::atomic<unsigned int> pendingCount_{0u};
     std::unordered_map<std::wstring, std::uint64_t> queuedRevisions_;
     std::unordered_map<std::wstring, std::uint64_t> latestGenerationBySource_;
+    std::unordered_map<std::wstring, RecipeSavePostActionRegistration> pendingPostActions_;
+    std::optional<RecipeSaveDrainPostActionRegistration> drainPostAction_;
     std::unordered_map<std::wstring, FailedRecipeSaveSnapshot> failedSaves_;
     std::deque<std::unique_ptr<RecipeSaveAsyncResult>> queue_;
     mutable std::mutex queueMutex_;

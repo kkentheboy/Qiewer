@@ -2,11 +2,8 @@
 
 namespace fasticc {
 
-bool CanUseLosslessSourceTransform(
-    bool imageMatchesSource,
-    bool autoOptimizeEnabled,
-    int autoOptimizeStrength) {
-    return imageMatchesSource && (!autoOptimizeEnabled || autoOptimizeStrength <= 0);
+bool CanUseLosslessSourceTransform(bool imageMatchesSource) {
+    return imageMatchesSource;
 }
 
 SavePolicyDecision ResolveSavePolicy(const SavePolicyInput& input) {

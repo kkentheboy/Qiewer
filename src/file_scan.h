@@ -16,6 +16,7 @@ struct FolderFileFingerprint {
     std::wstring path;
     std::uint64_t fileSize = 0u;
     std::uint64_t modified = 0u;
+    std::uint64_t created = 0u;
 };
 
 struct FolderScanSnapshot {

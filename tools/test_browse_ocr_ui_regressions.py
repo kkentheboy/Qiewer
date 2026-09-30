@@ -15,10 +15,12 @@ need('CreateCompatibleBitmap(' in main and 'BitBlt(screenDc' in main, 'context p
 need('InvalidateContextPopupItem(previousHover);' in main and 'InvalidateContextPopupItem(hover);' in main,
      'context popup hover still invalidates the whole popup')
 
-# Toolbar strength slot is fixed even while hidden.
-need('Always reserve the Strength slot' in main and 'if (!showStrength) rowWidth -=' not in main,
-     'strength button still recenters the normal toolbar')
-need('place(strengthToggleButton_' in main, 'strength slot is not positioned while hidden')
+# Retired strength-control slot remains inert geometry so cleanup cannot recenter the accepted toolbar.
+need('Preserve the retired strength-control slot as inert spacing' in main and
+     'optimizeStrengthGap + buttonSize' in main,
+     'retired strength slot no longer preserves normal-toolbar geometry')
+need('strengthToggleButton_' not in main and 'place(strengthToggleButton_' not in main,
+     'retired strength control returned to the normal toolbar')
 
 # OCR is a stable split workspace: image left, readable/copyable content right.
 need('bool OcrOverlay::BeginWorkspace' in overlay and 'mask_' not in overlay and

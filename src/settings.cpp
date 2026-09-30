@@ -152,7 +152,7 @@ constexpr wchar_t kHelpText[] =
     L"• 任务栏右键 Qiewer 可把资源管理器中的图片追加到当前对比的空分栏；对比最多显示 4 个分栏。\r\n"
     L"• Ctrl + ← / →——执行显式成组导航；只在按键时按当前分栏关系寻找对应图片，不建立或保存版本集合。\r\n"
     L"• 普通单图浏览时，从资源管理器把图片拖到画面左 / 右 / 上 / 下边缘——进入对应方向的双图对比。\r\n"
-    L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图；第一格“+”仍用于手动选文件，图片较多时在空分栏内滚轮浏览。\r\n"
+    L"• 空分栏会直接显示当前原图所在文件夹的图片缩略图；不再占用“添加文件”卡片，图片较多时在空分栏内滚轮浏览。\r\n"
     L"• 拖当前分栏图片到另一分栏——交换；同步按钮——联动缩放与漫游。\r\n\r\n"
 
     L"OCR\r\n"
@@ -174,7 +174,7 @@ constexpr wchar_t kHelpText[] =
     L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
     L"• 浏览时按 C 直接进入编辑的裁剪缩放；确认保存或退出后返回浏览。\r\n"
-    L"• 对比：按住 D——黑白差异热力图，松开恢复；H——隐藏/显示浏览与对比画面的格式和文件信息，缩略图页不受影响；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
+    L"• 对比：按住 D——黑白差异热力图，松开恢复；H——统一隐藏/显示浏览与对比画面的文件信息；缩略图页侧栏与该状态同步展开/收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
 // Performance/storage tuning is a product runtime policy (runtime_tuning.h),
 // not a user preference. Legacy INI keys are simply ignored by this UI.
@@ -1537,7 +1537,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 hwnd, nullptr, state->instance, nullptr);
             if (state->tooltipWindow) {
                 SendMessageW(state->tooltipWindow, TTM_SETMAXTIPWIDTH, 0, ScaleForSettings(*state, 420));
-                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+                SendMessageW(state->tooltipWindow, TTM_SETDELAYTIME, TTDT_RESHOW, 500);
             }
 
             // General: behavior first, then interaction.  Keep technical/performance
@@ -1728,7 +1729,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             AddSectionCard(*state, L"模式内安全键", 16, 300, 728, 148, kSettingsShortcutTab);
             AddLabel(*state, L"浏览：C 直达编辑裁剪缩放，完成或退出后回浏览。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
                 32, 326, 676);
-            AddLabel(*state, L"对比：D 按住差异热力图；H 切换浏览/对比信息（缩略图页不变）；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+            AddLabel(*state, L"对比：D 按住差异热力图；H 统一切换浏览/对比信息并同步展开/收起缩略图侧栏；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
                 32, 358, 676);
             AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 398, 146, 30, kIdShortcutReset);

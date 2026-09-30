@@ -3,7 +3,7 @@ project(Qiewer LANGUAGES C CXX)
 
 enable_testing()
 
-set(QIEWER_VERSION "4.5.200")
+set(QIEWER_VERSION "4.5.201")
 
 # Normal configure/build is intentionally offline. The clean build + installer
 # action may bootstrap missing pinned dependencies before deleting its build tree.
@@ -315,6 +315,8 @@ if(WIN32)
         src/viewer_pipeline_runtime.cpp
         src/ui_motion_runtime.cpp
         src/file_identity.cpp
+        src/file_commit_transaction.cpp
+        src/operation_gate.cpp
         src/atomic_file_writer.cpp
         src/context_popup_layout.cpp
         src/toolbar_layout.cpp
@@ -337,6 +339,7 @@ if(WIN32)
         ${QIEWER_RESTORE_ENGINE_SOURCE}
         src/editor_integration.cpp
         src/edit_workspace_runtime.cpp
+        src/edit_commit_coordinator.cpp
         src/qiewer_document.h
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
@@ -745,6 +748,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_compression_compare_inspection_contract.py")
     add_test(NAME QiewerEditWorkspaceContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_edit_workspace_contract.py")
+    add_test(NAME QiewerThumbnailBrowserUiRevisionContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_thumbnail_browser_ui_revision_contract.py")
     add_test(NAME QiewerPsdUnifiedEditWorkspaceContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_psd_unified_edit_workspace_contract.py")
     add_test(NAME QiewerAiP0ViewportExportFlickerContract
@@ -755,6 +760,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_timer_id_uniqueness_contract.py")
     add_test(NAME QiewerCommonAsyncAuthorityContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_common_async_authority_contract.py")
+    add_test(NAME QiewerAsyncCommitAuthorityContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_commit_authority_contract.py")
     add_test(NAME QiewerAsyncLifecycleContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_async_lifecycle_contract.py")
     add_test(NAME QiewerArchitectureOwnershipContract
@@ -791,6 +798,50 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_desktop_explorer_order_contract.py")
     add_test(NAME QiewerRestoreDependencyGate
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_restore_dependency_gate.py")
+    add_test(NAME QiewerHumanRevision008Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_008_contract.py")
+    add_test(NAME QiewerHumanRevision009Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_009_contract.py")
+    add_test(NAME QiewerHumanRevision010Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_010_contract.py")
+    add_test(NAME QiewerHumanRevision011Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_011_contract.py")
+    add_test(NAME QiewerHumanRevision012Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_012_contract.py")
+    add_test(NAME QiewerHumanRevision013Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_013_contract.py")
+    add_test(NAME QiewerHumanRevision014Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_014_contract.py")
+    add_test(NAME QiewerHumanRevision015Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_015_contract.py")
+    add_test(NAME QiewerHumanRevision016Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_016_contract.py")
+    add_test(NAME QiewerDeadCodeCleanup017Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_dead_code_cleanup_017_contract.py")
+    add_test(NAME QiewerDeadCodeCleanup018Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_dead_code_cleanup_018_contract.py")
+    add_test(NAME QiewerHumanRevision019Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_019_contract.py")
+    add_test(NAME QiewerHumanRevision019R1Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_019_r1_contract.py")
+    add_test(NAME QiewerEditCommitAuthorityContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_edit_commit_authority_contract.py")
+    add_test(NAME QiewerHumanRevision020Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_020_contract.py")
+    add_test(NAME QiewerHumanRevision021Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_021_contract.py")
+    add_test(NAME QiewerFileCommitAuthorityContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_file_commit_authority_contract.py")
+    add_test(NAME QiewerHumanRevision022Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_022_contract.py")
+    add_test(NAME QiewerOperationGateAuthorityContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_operation_gate_authority_contract.py")
+    add_test(NAME QiewerHumanRevision023Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_023_contract.py")
+    add_test(NAME QiewerArchitectureBypassAuditContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_architecture_bypass_audit_contract.py")
+    add_test(NAME QiewerHumanRevision024Contract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_human_revision_024_contract.py")
     add_test(NAME QiewerTestReachabilityAudit
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/audit_test_reachability.py")
     add_test(NAME QiewerR3AllBatchesContract
@@ -1088,6 +1139,9 @@ add_executable(QiewerFolderBrowseRuntimeTests
 )
 target_compile_features(QiewerFolderBrowseRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerFolderBrowseRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+    target_link_libraries(QiewerFolderBrowseRuntimeTests PRIVATE shlwapi)
+endif()
 if(MSVC)
     set_property(TARGET QiewerFolderBrowseRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerFolderBrowseRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
@@ -1166,6 +1220,50 @@ else()
     target_compile_options(QiewerSequenceRuntimeStateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerSequenceRuntimeStateTests COMMAND QiewerSequenceRuntimeStateTests)
+
+add_executable(QiewerEditCommitCoordinatorTests
+    tools/tests/test_edit_commit_coordinator.cpp
+    src/edit_commit_coordinator.cpp
+    src/file_identity.cpp
+)
+target_compile_features(QiewerEditCommitCoordinatorTests PRIVATE cxx_std_17)
+target_include_directories(QiewerEditCommitCoordinatorTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerEditCommitCoordinatorTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerEditCommitCoordinatorTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerEditCommitCoordinatorTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerEditCommitCoordinatorTests COMMAND QiewerEditCommitCoordinatorTests)
+
+add_executable(QiewerFileCommitTransactionTests
+    tools/tests/test_file_commit_transaction.cpp
+    src/file_commit_transaction.cpp
+    src/file_identity.cpp
+)
+target_compile_features(QiewerFileCommitTransactionTests PRIVATE cxx_std_17)
+target_include_directories(QiewerFileCommitTransactionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerFileCommitTransactionTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerFileCommitTransactionTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerFileCommitTransactionTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerFileCommitTransactionTests COMMAND QiewerFileCommitTransactionTests)
+
+add_executable(QiewerOperationGateTests
+    tools/tests/test_operation_gate.cpp
+    src/operation_gate.cpp
+)
+target_compile_features(QiewerOperationGateTests PRIVATE cxx_std_17)
+target_include_directories(QiewerOperationGateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerOperationGateTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerOperationGateTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerOperationGateTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerOperationGateTests COMMAND QiewerOperationGateTests)
 
 add_executable(QiewerEditWorkspaceRuntimeTests
     tools/tests/test_edit_workspace_runtime.cpp
@@ -1496,6 +1594,9 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerPdfAsyncRuntimeTests
     QiewerSequenceRuntimeStateTests
     QiewerEditWorkspaceRuntimeTests
+    QiewerEditCommitCoordinatorTests
+    QiewerFileCommitTransactionTests
+    QiewerOperationGateTests
     QiewerAsyncLifecycleTests
     QiewerBrowseNavigationStateTests
     QiewerContextPopupLayoutTests

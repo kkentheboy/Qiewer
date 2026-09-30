@@ -77,7 +77,6 @@ for token, label in (
     ('temporaryGroupHoverIndex_.reset()', 'temporary group hover'),
     ('temporaryGroupHoverControl_ = TemporaryGroupControl::None', 'temporary group control hover'),
     ('splitHoverBoundary_.reset()', 'split hover'),
-    ('strengthSliderHovered_ = -1', 'strength hover'),
 ):
     checks[f'clears {label}'] = token in hover_clear
 checks['workspace boundary clears guidance popup'] = (
@@ -87,7 +86,7 @@ checks['workspace boundary clears guidance popup'] = (
 )
 
 capture = block(MAIN, 'case WM_CAPTURECHANGED: {', 'case WM_CLOSE:')
-checks['capture loss finalizes strength drag'] = 'EndStrengthSliderDrag();' in capture
+checks['retired strength drag capture path is absent'] = 'EndStrengthSliderDrag();' not in capture
 checks['capture loss finalizes sequence seek'] = (
     'SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);' in capture and
     'RefreshSequencePlaybackMode();' in capture

@@ -20,13 +20,15 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <cwctype>
 #include <utility>
 #include <vector>
 struct ID2D1Bitmap;
 namespace fasticc {
 enum class CompareRole : std::uint8_t { Compare1=0, Compare2=1, Compare3=2, Original=3 };
 enum class CompareLayout { TwoVertical, TwoHorizontal, ThreeColumns, FourGrid };
-enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation };
+enum class CompareLoadReason : std::uint8_t { Drop, Paste, Thumbnail, ManualOpen, Navigation, Exclusion };
 enum class CompareQualityIntent : std::uint8_t { ProxyAcceptable, NativePreferred, NativeRequired };
 enum class CompareUpgradeState : std::uint8_t { Idle, Queued, Decoding, Ready, Failed };
 struct CompareLoadRequest {
@@ -89,6 +91,51 @@ struct CompareSessionCacheEntry {
 class CompareSessionRuntime {
 public:
     static constexpr std::size_t kPaneCount=4u;
+    static constexpr std::size_t kCandidatePoolLimit=64u;
+
+    // Compare keeps at most four visible panes, but may retain lightweight file-path
+    // candidates for session-only replacement. Hidden candidates are never decoded
+    // until promoted into a visible role.
+    void ConfigureCandidatePool(const std::vector<std::wstring>& paths) {
+        candidatePool_.clear();
+        excludedCandidateKeys_.clear();
+        for (const auto& path : paths) AppendCandidate(path);
+    }
+    bool AppendCandidate(const std::wstring& path) {
+        if (path.empty() || candidatePool_.size() >= kCandidatePoolLimit) return false;
+        const std::wstring key = CandidateKey(path);
+        if (key.empty()) return false;
+        for (const auto& existing : candidatePool_) {
+            if (CandidateKey(existing) == key) return true;
+        }
+        candidatePool_.push_back(path);
+        return true;
+    }
+    bool ExcludeCandidate(const std::wstring& path) {
+        const std::wstring key = CandidateKey(path);
+        if (key.empty()) return false;
+        excludedCandidateKeys_.insert(key);
+        return true;
+    }
+    bool CandidateExcluded(const std::wstring& path) const {
+        const std::wstring key = CandidateKey(path);
+        return !key.empty() && excludedCandidateKeys_.find(key) != excludedCandidateKeys_.end();
+    }
+    std::optional<std::wstring> NextEligibleCandidate(const std::vector<std::wstring>& visiblePaths) const {
+        std::unordered_set<std::wstring> visibleKeys;
+        for (const auto& path : visiblePaths) {
+            const auto key = CandidateKey(path);
+            if (!key.empty()) visibleKeys.insert(key);
+        }
+        for (const auto& candidate : candidatePool_) {
+            const auto key = CandidateKey(candidate);
+            if (key.empty() || excludedCandidateKeys_.count(key) != 0u || visibleKeys.count(key) != 0u) continue;
+            return candidate;
+        }
+        return std::nullopt;
+    }
+    const std::vector<std::wstring>& CandidatePool() const noexcept { return candidatePool_; }
+    void ClearCandidatePool() noexcept { candidatePool_.clear(); excludedCandidateKeys_.clear(); }
 
     // Layout bookkeeping belongs to the Compare session; ViewerApp may only request layout actions.
     CompareLayout Layout() const noexcept { return layout_; }
@@ -432,6 +479,10 @@ public:
         actualSizePending_[first]=false; actualSizePending_[second]=false;
         std::swap(qualityIntent_[first],qualityIntent_[second]);
         std::swap(upgradeState_[first],upgradeState_[second]);
+        std::swap(zoomFactor_[first],zoomFactor_[second]);
+        std::swap(centerU_[first],centerU_[second]);
+        std::swap(centerV_[first],centerV_[second]);
+        std::swap(actualSizePending_[first],actualSizePending_[second]);
     }
 
     std::array<ID2D1Bitmap*,4>& PaneBitmap() noexcept { return paneBitmap_; }
@@ -612,6 +663,14 @@ public:
     void MarkPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=true; }
     void ClearPendingPrefixAfterFolderScan() noexcept { pendingPrefixAfterFolderScan_=false; }
 private:
+    static std::wstring CandidateKey(const std::wstring& path) {
+        std::wstring key = std::filesystem::path(path).lexically_normal().wstring();
+        std::transform(key.begin(), key.end(), key.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+        });
+        return key;
+    }
+
     static std::size_t SessionEntryBytes(const CompareSessionCacheEntry& entry) noexcept {
         std::size_t total=SessionImageByteSize(entry.proxy);
         if(entry.native && entry.native.get()!=entry.proxy.get()) total+=SessionImageByteSize(entry.native);
@@ -652,6 +711,8 @@ private:
     std::array<CompareLoadReason,4> pendingReasonByRole_{CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen,CompareLoadReason::ManualOpen};
     CompareFamilyNavigationPlan familyNavigationPlan_{};
     std::unordered_map<std::wstring,CompareSessionCacheEntry> sessionCache_;
+    std::vector<std::wstring> candidatePool_;
+    std::unordered_set<std::wstring> excludedCandidateKeys_;
     std::size_t sessionCacheBytes_=0u;
     std::uint64_t sessionCacheUseCounter_=0u;
     bool directRecallSession_=false, recallValid_=false;

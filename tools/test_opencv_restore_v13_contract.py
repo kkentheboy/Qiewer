@@ -69,9 +69,12 @@ assert "luminanceStrength >= 0.999999f && colorStrength >= 0.999999f" in adapter
 assert "exact official Restore SDK result" in adapter
 assert "SDK/runtime failure is fail-open to the exact current source" in adapter
 assert "RestoreSdkRunStatus::Cancelled" in adapter
-assert "int autoOptimizeStrength = 100;" in settings_h
+assert "autoOptimizeStrength" not in settings_h
 assert 'DefaultsRevision", L"530"' in settings
-assert "constexpr int defaultValue = 100;" in main
+assert "autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f};" in main
+assert "autoState.strength = 0.80f;" in main
+assert "autoState.luminanceStrength = 1.0f;" in main
+assert "autoState.colorStrength = 1.0f;" in main
 
 assert "f890af16dae6cee008c23e730e57a4d709ec0b2b" in stage
 assert "restore_sdk_shared" in stage

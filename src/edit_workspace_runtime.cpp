@@ -37,7 +37,6 @@ void EditWorkspaceRuntime::BeginWorkspace(
 
     active_ = true;
     saveBusy_ = false;
-    exitAfterSave_ = false;
 }
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {
@@ -53,7 +52,6 @@ std::wstring EditWorkspaceRuntime::ResetWorkspace() {
     sourceIdentity_ = {};
     sourcePath_.clear();
     saveBusy_ = false;
-    exitAfterSave_ = false;
     std::wstring originalDiskPath = std::move(originalDiskPath_);
     originalDiskPath_.clear();
     return originalDiskPath;
@@ -90,12 +88,6 @@ bool EditWorkspaceRuntime::DeliverPrepareIfCurrent(
     const UiAsyncTicket& ticket,
     const std::function<bool()>& deliver) const {
     return prepareGate_.DeliverIfCurrent(ticket, deliver);
-}
-
-bool EditWorkspaceRuntime::ConsumeExitAfterSave() noexcept {
-    if (!exitAfterSave_) return false;
-    exitAfterSave_ = false;
-    return true;
 }
 
 bool EditWorkspaceRuntime::AdoptOriginalDiskPath(std::wstring path) {

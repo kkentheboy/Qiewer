@@ -11,7 +11,7 @@ required = [
     'StartRunningImagePanelAction(RunningImagePanelRequestKind::Compare)',
     'PostMessageW(result->windows[i].hwnd, WM_CLOSE, 0, 0)',
     'BeginAutoCompareFromOtherWindows(&result->windows)',
-    'distinctPaths.size() <= kStartupCompareMaximumItems',
+    'distinctPaths.size() <= kCompareCandidatePoolMaximumItems',
     'ThumbnailBitmapForPath(item.path)', 'EnqueuePrefetchCandidates(paths, false, kThumbnailPreviewEdge, false, true)',
     'RegisterWindowMessageW(L"Qiewer.RunningImageWindowsChanged.v1")',
     'runningImageHostPublishedPath_', 'StabilizeRunningImagePanelOrder(',

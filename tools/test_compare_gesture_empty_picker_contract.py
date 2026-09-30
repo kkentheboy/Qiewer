@@ -35,15 +35,15 @@ ordered('!ExtractClosedGestureLoop(temporaryGroupGestureTrail_).empty()',
         'workspaceMode_ == WorkspaceMode::Normal && RightCompareGestureDirectionMatches(x, y)')
 
 require('struct CompareEmptyPickerLayout', 'empty compare pane must have an adaptive thumbnail layout')
-require('const std::size_t totalItems = candidateCount + 1u;', 'first empty-pane tile must be included in shared grid capacity')
-require('DrawThumbnailCardLabel(cell, L"添加文件"', 'add-file tile must be visibly labelled')
-require('CompareEmptyPickerCandidateIndices()', 'picker must source candidates from the current folder list')
+require('const std::size_t totalItems = candidateCount;', 'thumbnail grids must contain only actual image candidates')
+if 'DrawThumbnailCardLabel(cell, L"添加文件"' in MAIN:
+    raise AssertionError('thumbnail browser must not reintroduce the add-file tile')
+require('CompareEmptyPickerCandidateIndices(int pane)', 'picker must source and rank candidates for the active compare pane')
 require('result.push_back(i);', 'folder items must populate the picker')
 require('ThumbnailBitmapForPath(path)', 'picker must reuse the nonblocking thumbnail cache')
 require('HandleCompareEmptyPickerWheel', 'empty-pane thumbnail grid must scroll when it overflows')
-require('StartCompareLoad(files_[fileIndex], pane, CompareLoadReason::Thumbnail);',
-        'clicking a folder thumbnail must load it directly into the empty pane')
-require('OpenDialog(pane);', 'plus tile must preserve the original file-picker behavior')
+require('StartCompareLoad(selectedPath, pane, CompareLoadReason::Thumbnail);',
+        'clicking an image thumbnail from the browsed directory must load it directly into the empty pane')
 require('for (auto& state : compareThumbnailBrowserStates_) state.prefetchPending = true;',
         'resize/layout changes must allow newly visible picker thumbnails to prefetch')
 require('EnqueuePrefetchCandidates(paths, false, kThumbnailPreviewEdge, false, true);',
@@ -82,7 +82,7 @@ preview = MAIN[preview_start:preview_end]
 if 'EdgeCompareDropZone::Left' in preview:
     raise AssertionError('rightward gesture preview must not place the original in the right half')
 
-if '向右拖动' not in SETTINGS or '视口宽度 32%' not in SETTINGS or '第一格“+”' not in SETTINGS:
+if '向右拖动' not in SETTINGS or '视口宽度 32%' not in SETTINGS or '空分栏会直接显示' not in SETTINGS:
     raise AssertionError('help must document the hidden right-drag gesture and empty-pane thumbnail picker')
 
 print('PASS: compare gesture + empty pane picker contract')

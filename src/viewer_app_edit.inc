@@ -171,25 +171,13 @@
 
 // PR01_MOVED: EditorToolRailAnimatedRect
     D2D1_RECT_F EditorToolRailAnimatedRect() const noexcept {
-        const D2D1_RECT_F finalRect = EditorToolRailRect();
-        const float travel = finalRect.right - finalRect.left + UiF(18.0f);
-        if (editWorkspaceExitVisualActive_ && editWorkspaceExitVisualStartedAt_ != 0u) {
-            const ULONGLONG elapsed = GetTickCount64() - editWorkspaceExitVisualStartedAt_;
-            const float p = EaseInOutCubic(static_cast<float>(elapsed) /
-                static_cast<float>(std::max<UINT>(1u, kEditWorkspaceExitVisualDurationMs)));
-            const float offset = travel * p;
-            return D2D1::RectF(
-                finalRect.left - offset, finalRect.top,
-                finalRect.right - offset, finalRect.bottom);
-        }
-        if (!editWorkspaceEnterVisualActive_ || editWorkspaceEnterVisualStartedAt_ == 0u) return finalRect;
-        const ULONGLONG elapsed = GetTickCount64() - editWorkspaceEnterVisualStartedAt_;
-        const float p = EaseOutCubic(static_cast<float>(elapsed) /
-            static_cast<float>(std::max<UINT>(1u, kEditWorkspaceEnterVisualDurationMs)));
-        const float offset = travel * (1.0f - p);
-        return D2D1::RectF(
-            finalRect.left - offset, finalRect.top,
-            finalRect.right - offset, finalRect.bottom);
+        // The rail contains live child HWNDs. Sliding those controls frame-by-frame
+        // exposes their white host slots before every button repaints, which reads as
+        // an asynchronous/unfinished animation. Keep the rail atomic instead: geometry
+        // is final before the first visible frame, and Esc hides it immediately while
+        // the canvas/bottom-bar exit transition can continue independently.
+        if (editWorkspaceExitVisualActive_) return D2D1::RectF();
+        return EditorToolRailRect();
     }
 
 // PR01_MOVED: EditorOptionDesiredWidthDip
@@ -197,7 +185,7 @@
         switch (editActiveTool_) {
             case fasticc::EditTool::AutoOptimize: return 330.0f;
             case fasticc::EditTool::ColorAdjustment: return 760.0f;
-            case fasticc::EditTool::CropTransform: return 700.0f;
+            case fasticc::EditTool::CropTransform: return 540.0f;
             case fasticc::EditTool::Mask: return 660.0f;
             case fasticc::EditTool::Annotation: return 520.0f;
             case fasticc::EditTool::None:

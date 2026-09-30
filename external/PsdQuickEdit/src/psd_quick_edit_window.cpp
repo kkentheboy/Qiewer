@@ -4557,14 +4557,6 @@ std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
     return std::nullopt;
 }
 
-std::optional<psdtext::RgbRaster> NativeCompositedImagePreview(
-    const std::unordered_set<size_t>* transparentReplacementLayers,
-    std::string& note) {
-    auto native = NativeImagePreviewBase(note);
-    if (!native) return std::nullopt;
-    CompositeImageEditsInto(*native, transparentReplacementLayers);
-    return native;
-}
 
 void ReleasePreviewD2DTarget() {
     g_previewD2dOutlineBrush.Reset();
@@ -5923,10 +5915,6 @@ void RestoreCurrentContainer() {
     RebuildImagePreviewCache();
 }
 
-bool RasterHasTransparency(const psdtext::ImageRaster& r) {
-    for (size_t i = 3; i < r.rgba.size(); i += 4) if (r.rgba[i] != 255) return true;
-    return false;
-}
 
 void PrepareReplacementForCurrentImage(const std::wstring& path) {
     if (!g_doc || g_selectedImageLayer < 0 ||

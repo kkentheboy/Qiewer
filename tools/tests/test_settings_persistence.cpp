@@ -46,7 +46,7 @@ int main() {
     const AppSettings parsed = DecodeSettingsIni(document);
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
-    CHECK(parsed.autoOptimizeStrength == 100 && parsed.toolbarAutoHideSeconds == 0.25);
+    CHECK(parsed.toolbarAutoHideSeconds == 0.25);
     CHECK(!parsed.fileDetailsHidden);
 
     AppSettings roundTrip;
@@ -61,6 +61,9 @@ int main() {
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
+    CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
+    CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
+    CHECK(serialized.find(L"AutoOptimizeColorStrength") == std::wstring::npos);
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
     CHECK(decodedRoundTrip.fileDetailsHidden);

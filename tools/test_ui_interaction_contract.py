@@ -11,6 +11,7 @@ compression = (ROOT / 'src/custom_compression_ui.cpp').read_text(encoding='utf-8
 edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
+operation_gate = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.cpp').exists() else ''
 
 failures = []
 def require(condition, message):
@@ -24,7 +25,7 @@ def block(text, start_token, end_token):
     end = text.find(end_token, start + len(start_token))
     return text[start:] if end < 0 else text[start:end]
 
-# Hotkey routing / input focus / press-hold original.
+# Hotkey routing / input focus.
 require('bool IsTextEntryFocused() const noexcept' in main,
         'text-entry focus guard is missing')
 require('bool BlockGlobalShortcutInNestedMode' in main,
@@ -35,16 +36,15 @@ require('(std::uintptr_t{1} << 30u)' in main and 'navigationKeyAutoRepeat_' in m
         'navigation ribbon does not distinguish real WM_KEYDOWN auto-repeat from manual taps')
 require('navigationProcessPersistentRibbon_' in main and 'NavigationMetadataBandTravelMs' in main,
         'navigation ribbon persistent/cadence visual state is missing')
-require('BeginHoldOriginalPreview()' in main and 'holdOriginalView_' in main,
-        'press-hold original preview is missing')
-require('autoOptimizeBitmap_ && !holdOriginalView_' in main,
-        'optimized overlay is not suppressed while holding original')
 ctrl_o_region = block(main, "if (BlockGlobalShortcutInNestedMode(key, control)) return;", "if (IsChromaMode())")
 require('SetSequencePreviewEnabled(false)' not in ctrl_o_region,
         'Ctrl+O still silently exits sequence mode')
 require('CanReplaceCurrentSource(&replaceReason)' in block(main, 'void OpenPath(', 'void QueueFolderScan('),
         'OpenPath does not route through the source-replacement guard')
-require('SequenceActive() || IsSequenceWorkspace()' in block(main, 'bool CanReplaceCurrentSource(', 'bool PrepareActiveWorkspaceForWindowClose('),
+replace_guard = block(main, 'bool CanReplaceCurrentSource(', 'bool PrepareActiveWorkspaceForWindowClose(')
+require('SequenceActive() || IsSequenceWorkspace()' in replace_guard or
+        ('CanReplaceSource()' in replace_guard and
+         'state_.sequenceActive || state_.sequenceWorkspace' in operation_gate),
         'sequence mode is missing from source-replacement protection')
 handle_key = block(main, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
 sequence_keys = block(handle_key, 'if (SequenceActive()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
@@ -52,7 +52,7 @@ for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()',
     require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
 require("R/Delete/Open/Save/Undo" in sequence_keys,
         'sequence keyboard guard does not document swallowed browse/edit keys')
-compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', 'if (key == VK_SPACE && BeginHoldOriginalPreview())')
+compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', "if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V')")
 require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
         'compare keyboard routing is not self-contained')
 require('PrepareActiveWorkspaceForWindowClose()' in main and
@@ -76,8 +76,21 @@ require('const double activeAspect = ActiveCropAspect();' in main,
         'crop dragging does not use the active preset aspect')
 require('for (int third = 1; third <= 2; ++third)' in main,
         'crop thirds grid is missing')
-require('L"确认裁剪缩放"' in main and 'L"取消"' in main and 'kEditCropScale' in main,
-        'crop-scale visible confirm/cancel/factor controls are missing')
+require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in main,
+        'crop aspect selector does not advertise its dropdown interaction')
+toolbar_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
+quick_crop_layout = block(toolbar_layout, 'if (effectiveMode == WorkspaceMode::Crop)', 'if (compareWorkspace)')
+require('place(customCropCancelButton_' in quick_crop_layout and 'place(customCropConfirmButton_' in quick_crop_layout,
+        'quick crop must expose explicit cancel/confirm actions')
+require('cropScaleLabelButton_' not in quick_crop_layout and 'cropScaleEdit_' not in quick_crop_layout and
+        'cropScaleUnitButton_' not in quick_crop_layout,
+        'visible quick-crop toolbar must not expose output multiplier controls')
+edit_crop_layout = block(toolbar_layout, '} else if (editActiveTool_ == fasticc::EditTool::CropTransform)', '} else if (editActiveTool_ == fasticc::EditTool::Mask)')
+require('editorCropCancelButton_' in edit_crop_layout and 'editorCropConfirmButton_' in edit_crop_layout,
+        'edit crop option row must expose cancel/confirm actions')
+require('cropScaleLabelButton_' not in edit_crop_layout and 'cropScaleEdit_' not in edit_crop_layout and
+        'cropScaleUnitButton_' not in edit_crop_layout,
+        'edit crop option row must not expose output multiplier controls')
 
 # Compare: one unified session. Original uses role-specific label "原图 A", comparison roles use "图片 B"/"图片 C"/"图片 D".
 require('case CompareRole::Original: return L"原图 A";' in main,
@@ -87,11 +100,11 @@ require('case CompareRole::Compare1: return L"图片 B";' in main,
 require('CompareSessionKind' not in main and 'compareSessionKind_' not in main and
         'role += L" · 锁定";' not in main,
         'legacy AutoMerged compare lock/session state returned')
-require('DrawThumbnailCardLabel(cell, L"添加文件"' in main and 'DrawCompareEmptyPicker' in main,
-        'empty compare-pane thumbnail/add affordance is missing')
+require('DrawCompareEmptyPicker' in main and 'DrawThumbnailCardLabel(cell, L"添加文件"' not in main,
+        'empty compare-pane thumbnail browser must not reintroduce the removed add-file tile')
 require('ComparePaneIsEmptyReplaceable(pane)' in main and 'HitCompareEmptyPicker' in main and
-        'OpenDialog(pane);' in main and 'StartCompareLoad(files_[fileIndex], pane, CompareLoadReason::Thumbnail);' in main,
-        'replaceable empty compare roles are not clickable through add/folder thumbnails')
+        'StartCompareLoad(selectedPath, pane, CompareLoadReason::Thumbnail);' in main,
+        'replaceable empty compare roles are not clickable through folder thumbnails')
 require('void OpenDialog(int compareTargetPane = -1)' in main,
         'OpenDialog cannot target a comparison pane')
 
@@ -119,10 +132,10 @@ require('id == kButtonOpen' in block(main, 'bool IsCommandAllowedDuringSequenceB
         'Open is blocked while sequence buffering is active')
 
 delete_hotkey = block(main, 'case VK_DELETE:', 'case VK_F11:')
-require('!compression_.busy && !autoOptimizeBusy_' in delete_hotkey and
-        'recipeSave_.PendingCount() == 0u' in delete_hotkey and
-        'activeFileCommitCount_.load(std::memory_order_acquire) == 0u' in delete_hotkey,
-        'destructive Delete hotkey is not protected from async source owners')
+require('CurrentOperationGate().CanDelete().allowed' in delete_hotkey and
+        'state_.recipeSaveBusy' in operation_gate and
+        'state_.fileCommitBusy' in operation_gate,
+        'destructive Delete hotkey is not protected by the shared async-source OperationGate')
 
 # Visual-state semantics: no retired Selection destructive toolbar action remains.
 require('const bool dangerAction = false;' in main,
@@ -132,12 +145,17 @@ require('Cancel/Exit stays neutral on the original light toolbar theme.' in main
 require('RGB(66, 119, 164)' not in main and 'D2D1::ColorF(0.0f, 0.47f, 0.84f)' not in main and 'COLOR_HIGHLIGHT' not in main,
         'legacy/system blue active accent remains in the main UI')
 
-# Auto-optimize: numeric visibility.
-require('autoOptimizeStrength_, autoOptimizeLuminanceStrength_, autoOptimizeColorStrength_' in main,
-        'auto-optimize numeric slider values are not rendered')
-require('StrengthThumbX(int index)' in main and 'L"效果强度"' in main and
-        '按住 Space 查看原图' in main,
-        'auto-optimize panel is not the horizontal side-panel interaction')
+# Auto-optimize: current EditWorkspace parameter controls and route.
+require('editorAutoStrengthButton_' in main and 'editorAutoLuminanceButton_' in main and
+        'editorAutoColorButton_' in main,
+        'EditWorkspace auto-optimize numeric controls are missing')
+require('SetControlTextIfChanged(editorAutoStrengthButton_, L"强度 "' in main and
+        'SetControlTextIfChanged(editorAutoLuminanceButton_, L"明暗 "' in main and
+        'SetControlTextIfChanged(editorAutoColorButton_, L"颜色 "' in main,
+        'EditWorkspace auto-optimize values are not rendered')
+require('case kButtonAutoOptimize:' in main and 'EnterEditWorkspace();' in main and
+        'bool EnsureEditorAutoOptimizePlan()' in main,
+        'main Auto Optimize entry is not routed through EditWorkspace')
 
 # Thumbnail navigation clarity: 4.5.97+ uses the in-canvas F browser, not the retired bottom strip.
 require('ToggleViewportThumbnailBrowserAtCursor' in main and 'DrawNormalThumbnailBrowser' in main and
@@ -189,10 +207,13 @@ for function_name, end_marker in ((
         'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)'),
         ('void FlipCurrent(bool horizontal)', 'void DisarmFlipToggle()')):
     segment = block(main, function_name, end_marker)
-    require('workspaceMode_ != WorkspaceMode::Normal' in segment,
+    require('workspaceMode_ != WorkspaceMode::Normal' in segment or
+            ('CanMutateImage()' in segment and '!state_.normalWorkspace' in operation_gate),
             f'direct edit entry lacks normal-workspace guard: {function_name}')
+edit_entry = block(main, 'bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepareTerminal(')
 require('bool EnterEditWorkspace()' in main and
-        'workspaceMode_ != WorkspaceMode::Normal' in block(main, 'bool EnterEditWorkspace()', 'void ExitEditWorkspace'),
+        ('workspaceMode_ != WorkspaceMode::Normal' in edit_entry or
+         ('CanEnterEdit()' in edit_entry and '!state_.normalWorkspace' in operation_gate)),
         'edit workspace direct-entry guard is missing')
 require('if (enabled && (workspaceMode_ != WorkspaceMode::Normal || clipboardPasteBusy_)) return;' in main,
         'sequence direct-entry guard is missing')
@@ -210,7 +231,7 @@ require('workspaceMode_ == WorkspaceMode::Normal' in viewport_browser and
         'viewport thumbnail browser direct-entry guards are incomplete')
 left_down = block(main, 'void HandleLeftButtonDown(int x, int y)', 'void HandleLeftButtonUp')
 require('ComparePaneExplicitThumbnailBrowser(browserPane)' in left_down and
-        'StartCompareLoad(files_[fileIndex], browserPane, CompareLoadReason::Thumbnail)' in left_down,
+        'StartCompareLoad(selectedPath, browserPane, CompareLoadReason::Thumbnail)' in left_down,
         'compare viewport thumbnail click does not fill the pane under the pointer')
 
 # Geometry/visual regressions found after the first UI refactor.
@@ -269,7 +290,7 @@ require('justLeftRevealZone' in main and
         'ScheduleToolbarAutoHideAfterIdle(justLeftRevealZone)' in main,
         'motion outside the reveal zone can still postpone hiding indefinitely')
 require('0.985f * opacity' not in block(main, 'void DrawToolbarBackground()',
-                                       'void DrawStrengthPopupBackground()'),
+                                       'void MoveToolbarControlsForAnimation(float previousProgress)'),
         'toolbar panel still alpha-fades independently from native child buttons')
 toolbar_animation = block(main, 'void MoveToolbarControlsForAnimation(float previousProgress)',
                           'bool ToolbarPanelContainsPoint(')
@@ -344,8 +365,9 @@ require(compression.find('0, L"BUTTON", L"取消"') < compression.find('0, L"BUT
         'custom compression action order is not cancel-left / primary-right')
 nc_paint = block(edit_centering, 'case WM_NCPAINT:', 'case WM_ERASEBKGND:')
 require('DefSubclassProc(hwnd, message, wParam, lParam)' in nc_paint and
-        'GetWindowDC' not in nc_paint and 'FillRect' not in nc_paint,
-        'centered edit subclass still paints over the native unfocused border')
+        'WS_BORDER' in nc_paint and 'WS_EX_CLIENTEDGE' in nc_paint and
+        'GetWindowDC' in nc_paint and 'FillRect' in nc_paint and 'WM_CTLCOLOREDIT' in nc_paint,
+        'centered borderless edits must repair non-client padding while native bordered edits keep the native painter')
 quick_compression = block(main, 'void StartCompression()', 'void HandleCompressionReady(')
 require('if (!savedFileValid && !png && !cancelled())' in quick_compression and
         'hr = EncodeImageToFile(' in quick_compression and
@@ -387,7 +409,7 @@ require('FileIdentityRecord displayedSourceIdentity_' in main and
         'DisplayedSourceStillMatchesDisk' in main and
         '原文件在当前画面加载后已被其他程序修改或替换' in main,
         'destructive save lacks edit-session source identity protection')
-save_current = block(main, 'bool SaveCurrentEdits(bool notifyUser = true)', 'void InitializeCropRect()')
+save_current = block(main, 'bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})', 'void ReapCompareUpgradeThreads()')
 require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
         'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
 load_current = block(main, 'void LoadCurrent(bool finalTargetFastFallback = false)', 'void Navigate(int direction)')
@@ -406,9 +428,10 @@ require('currentImageMatchesSource_ && !displayedSourceIdentityPath_.empty()' in
         'edit readiness can accept old presented pixels under a new requested source')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
-require('result->sourceFileIdentity = sourceFileIdentity;' in recipe_queue and
-        'SameFileIdentity(result.sourceFileIdentity, QueryFileIdentity(source))' in recipe_save,
-        'background recipe save is not anchored to the identity that produced the displayed pixels')
+require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_queue and
+        'result.sourceToken.MatchesFile(source, currentSourceIdentity)' in recipe_save and
+        'result.sourceToken.MatchesSubmission(' in recipe_save,
+        'background recipe save is not anchored to the source revision token that produced the displayed pixels')
 rotate = block(main, 'void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
 require('rotateExpectedSourceIdentity = displayedSourceIdentity_;' in rotate and
         rotate.count('const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;') == 2,

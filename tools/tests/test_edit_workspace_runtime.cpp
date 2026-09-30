@@ -62,14 +62,9 @@ int main() {
         "complete prepare should clear bookkeeping");
 
     runtime.MarkSaveQueued();
-    runtime.RequestExitAfterSave();
-    Check(runtime.SaveBusy() && runtime.ExitAfterSave(), "save/exit request should be runtime-owned");
+    Check(runtime.SaveBusy(), "save busy state should be runtime-owned");
     runtime.MarkSaveFailed();
-    Check(!runtime.SaveBusy() && !runtime.ExitAfterSave(), "save failure should clear save/exit state");
-
-    runtime.RequestExitAfterSave();
-    Check(runtime.ConsumeExitAfterSave(), "requested exit should be consumable exactly once");
-    Check(!runtime.ConsumeExitAfterSave(), "exit request should be cleared after consume");
+    Check(!runtime.SaveBusy(), "save failure should clear save busy state");
 
     Check(runtime.AdoptOriginalDiskPath(L"backup.png"), "first backup path should be adopted");
     Check(!runtime.AdoptOriginalDiskPath(L"other.png"), "existing backup path must not be replaced");

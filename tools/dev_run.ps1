@@ -152,9 +152,40 @@ $sourceRoot = [IO.Path]::GetFullPath($cmakeHome.Groups[1].Value.Trim())
 $build = Assert-LocalPath $build $sourceRoot
 $sourceCommon = (& git -C $sourceRoot rev-parse --path-format=absolute --git-common-dir 2>$null)
 $sourceTop = (& git -C $sourceRoot rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $sourceCommon -or -not $sourceTop -or
-    -not ([IO.Path]::GetFullPath([string]$sourceCommon)).Equals([IO.Path]::GetFullPath([string]$commonGitDir), [StringComparison]::OrdinalIgnoreCase) -or
-    -not ([IO.Path]::GetFullPath([string]$sourceTop)).Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase)) {
+$registeredSource = $false
+if ($LASTEXITCODE -eq 0 -and $sourceCommon -and $sourceTop) {
+    $registeredSource = ([IO.Path]::GetFullPath([string]$sourceCommon)).Equals(
+        [IO.Path]::GetFullPath([string]$commonGitDir), [StringComparison]::OrdinalIgnoreCase) -and
+        ([IO.Path]::GetFullPath([string]$sourceTop)).Equals($sourceRoot, [StringComparison]::OrdinalIgnoreCase)
+}
+# A validated ZIP Candidate has no Git worktree of its own. Bind that exception
+# to its persisted source archive and cumulative-patch authority before copying.
+$candidateSource = $false
+if (-not $registeredSource) {
+    $persistRoot = [IO.Path]::GetFullPath((Split-Path (Split-Path $sourceRoot -Parent) -Parent))
+    $statePath = Join-Path $persistRoot 'TASK_STATE.json'
+    $outRoot = Join-Path $repoTop 'out'
+    if ((Test-Path -LiteralPath $statePath -PathType Leaf) -and
+        $persistRoot.StartsWith($outRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+        $candidateSource = $sourceRoot.Equals(
+            [IO.Path]::GetFullPath((Join-Path $persistRoot 'candidate\Qiewer')),
+            [StringComparison]::OrdinalIgnoreCase) -and
+            $sourceRoot.Equals([IO.Path]::GetFullPath([string]$state.CANDIDATE_PATH),
+                [StringComparison]::OrdinalIgnoreCase) -and
+            $persistRoot.Equals([IO.Path]::GetFullPath([string]$state.PERSIST_ROOT),
+                [StringComparison]::OrdinalIgnoreCase) -and
+            (Test-Path -LiteralPath ([string]$state.SOURCE_ARCHIVE) -PathType Leaf) -and
+            (Test-Path -LiteralPath ([string]$state.FINAL_CUMULATIVE_PATCH_PATH) -PathType Leaf)
+        if ($candidateSource) {
+            $candidateSource = (Get-FileHash -LiteralPath ([string]$state.SOURCE_ARCHIVE) -Algorithm SHA256).Hash -eq
+                    [string]$state.SOURCE_ARCHIVE_SHA256 -and
+                (Get-FileHash -LiteralPath ([string]$state.FINAL_CUMULATIVE_PATCH_PATH) -Algorithm SHA256).Hash -eq
+                    [string]$state.FINAL_CUMULATIVE_PATCH_SHA256
+        }
+    }
+}
+if (-not $registeredSource -and -not $candidateSource) {
     throw "Build directory is not from this Qiewer repository's primary checkout or a registered worktree: $build"
 }
 

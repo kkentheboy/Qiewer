@@ -27,8 +27,6 @@ need("PrefixRuleActive()" not in MAIN[MAIN.index("std::wstring CompareRuleSuffix
      "pane suffix still depends on a version-group activation state")
 need("role = suffix.empty() ? paneLetter : paneLetter + L\"_\" + suffix;" in MAIN,
      "compare pane badge no longer exposes its own filename suffix")
-need("constexpr std::size_t kStartupCompareMaximumItems = 4u;" in MAIN,
-     "ordinary startup Compare is not limited to four visible panes")
 need("paths.size() < 4u" in THUMBNAIL, "Explorer Compare no longer respects the four-pane bound")
 for token in ("ComparePoolItem", "comparePoolItems_", "comparePoolSession_", "对比临时区"):
     need(token not in MAIN and token not in SETTINGS, f"retired hidden compare pool returned: {token}")

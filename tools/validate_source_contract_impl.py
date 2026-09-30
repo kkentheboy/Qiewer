@@ -602,6 +602,7 @@ def main() -> int:
        "extent.cy + verticalPadding," in extract_function(main_cpp, "bool MeasureOperationMenuItem("):
         failures.append("MSVC LONG/int std::max mismatch remains in operation-menu measurement")
     sequence_cpp = (SRC / "sequence_runtime.cpp").read_text(encoding="utf-8")
+    operation_gate_cpp = read_text_if_present(SRC / "operation_gate.cpp")
     sequence_session_h = (SRC / "sequence_session_runtime.h").read_text(encoding="utf-8")
     stale_constants = (
         "kSequencePrefetchCount", "kSequenceInitialBufferFrames",
@@ -627,11 +628,10 @@ def main() -> int:
         "ShowSettingsDialog", "ScanImageFolder",
         # Phase 6: DPI and compact context-sensitive toolbar.
         "WM_DPICHANGED", "UpdateToolbarState", "kSequenceToolbarHeight",
-        # 4.3: parent-drawn floating strength overlay, absolute sequence cache,
-        # antialiased vector glyphs, and non-destructive two-times upscaling.
-        "StrengthPopupRect", "StrengthTrackRect", "StrengthValueFromPoint",
-        "kButtonOptimizeStrengthToggle", "autoOptimizeBitmap_",
-        "DrawStrengthPopupBackground", "QueueSequencePrefetch",
+        # 4.3/current: EditWorkspace-owned auto optimize, absolute sequence cache,
+        # antialiased vector glyphs, and current crop/edit integration.
+        "EnsureEditorAutoOptimizePlan", "editorAutoStrengthButton_", "editorAutoLuminanceButton_",
+        "editorAutoColorButton_", "QueueQuickEditSaveAndExit", "QueueSequencePrefetch",
         "sequenceSession_.AllFramesResident()", "IsSequenceFrameGpuReady",
         "ConfirmEditorCrop",
         # 4.3.2 verification: edit/source identity, rollback, cancellation,
@@ -838,7 +838,7 @@ def main() -> int:
     if "InstallCrashDiagnostics" not in main_cpp or "AppendDiagnosticLog" not in main_cpp:
         failures.append("RAW/navigation diagnostics are not installed")
 
-    save_current_44 = extract_function(main_cpp, "bool SaveCurrentEdits(bool notifyUser = true)")
+    save_current_44 = extract_function(main_cpp, "bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})")
     for token in ("HasMeaningfulAlpha", "formatConversion", "replaceSourceAfterFormatChange",
                   "MovePathToRecycleBin", "QueueFolderScan"):
         if token not in save_current_44:
@@ -971,8 +971,15 @@ def main() -> int:
             failures.append(f"adaptive viewport thumbnail browser regression: missing {token}")
     if "RGB(164, 164, 164)" not in main_cpp:
         failures.append("disabled toolbar glyph/text gray regressed")
-    if "int autoOptimizeStrength = 100" not in (SRC / "settings.h").read_text(encoding="utf-8"):
-        failures.append("auto optimize canonical Restore V13 default strength is not 100")
+    settings_header_459 = (SRC / "settings.h").read_text(encoding="utf-8")
+    if "autoOptimizeStrength" in settings_header_459:
+        failures.append("retired normal-browser auto optimize strength setting remains")
+    editor_auto_plan_459 = extract_function(main_cpp, "bool EnsureEditorAutoOptimizePlan()")
+    for token in ("autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f}",
+                  "autoState.strength = 0.80f", "autoState.luminanceStrength = 1.0f",
+                  "autoState.colorStrength = 1.0f"):
+        if token not in editor_auto_plan_459:
+            failures.append(f"current EditWorkspace auto optimize default regression: {token}")
     if "RestoreChromaKeySelection" not in chroma_cpp or "ChromaKeyCombineMode" not in recipe_header:
         failures.append("chroma +/- accumulate/subtract implementation is incomplete")
     if "subtractRemoval / currentRemoval" not in chroma_cpp:
@@ -1028,10 +1035,11 @@ def main() -> int:
             "currentImage_->IsAnimated()" not in refresh_sequence or
             "animationSrgbFrames.size() > 1u" not in refresh_sequence):
         failures.append("sequence availability does not require a decoded current source or expose decoded animation frames")
-    if ("DefaultsRevision" not in settings_cpp or
-            "defaultsRevision < 530 && optimizeStrength == 80 && optimizeLuminance == 80 && optimizeColor == 80" not in settings_cpp or
-            'DefaultsRevision", L"530"' not in settings_cpp):
-        failures.append("Restore V13 80/80/80-to-100/100/100 default migration is missing")
+    if ("DefaultsRevision" not in settings_cpp or 'DefaultsRevision", L"530"' not in settings_cpp):
+        failures.append("settings defaults revision 530 is missing")
+    for retired_key in ("AutoOptimizeStrength", "AutoOptimizeLuminanceStrength", "AutoOptimizeColorStrength"):
+        if retired_key in settings_cpp:
+            failures.append(f"retired normal-browser Auto Optimize settings key remains: {retired_key}")
     if "RequestFullForAction" in main_cpp or "PendingFullAction" in main_cpp:
         failures.append("explicit edits still promote the browsing proxy into a Full UI image")
     for token in ("HeavyImageOperationWithinBudget", "无法重新取得完整分辨率源图",
@@ -1068,7 +1076,9 @@ def main() -> int:
         failures.append("entering Global/Local does not restore the remembered +/- mode")
     handle_key_4511 = extract_function(main_cpp, "void HandleKey(")
     navigate_4511 = extract_function(main_cpp, "void Navigate(int direction)")
-    if "IsChromaMode()" not in handle_key_4511 or "IsChromaMode()" not in navigate_4511:
+    navigate_chroma_locked = "IsChromaMode()" in navigate_4511 or (
+        "CanNavigate()" in navigate_4511 and "state_.chromaMode" in operation_gate_cpp)
+    if "IsChromaMode()" not in handle_key_4511 or not navigate_chroma_locked:
         failures.append("keyboard/navigation is not locked during chroma sessions")
     if "WM_LBUTTONDBLCLK" not in main_cpp or "CropRectToScreen()" not in main_cpp or \
             "ConfirmCrop();" not in main_cpp:
@@ -1107,18 +1117,14 @@ def main() -> int:
     if direct_wic < 0 or sanitize < 0 or direct_wic > sanitize:
         failures.append("healthy JPEG fast path must run before ICC sanitization fallback")
 
-    strength_popup = extract_function(main_cpp, "void DrawStrengthPopupBackground()")
-    if "FillRoundedRectangle(\n                D2D1::RoundedRect(rect" in strength_popup:
-        failures.append("strength popup background is still tied to the old rounded panel style")
-    sequence_toggle = extract_function(main_cpp, "void SetSequencePreviewEnabled(")
-    if "strengthPopupVisible_ = false;" not in sequence_toggle:
-        failures.append("sequence mode does not close the floating strength popup")
+    for retired_auto_ui in ("DrawStrengthPopupBackground", "strengthPopupVisible_",
+                            "strengthToggleButton_", "EndStrengthSliderDrag"):
+        if retired_auto_ui in main_cpp:
+            failures.append(f"retired normal-browser Auto Optimize popup remains: {retired_auto_ui}")
     legacy_thumbnail_state = main_cpp + read_text_if_present(SRC / "split_ui.inc")
     if "thumbnailStripVisible_" in legacy_thumbnail_state or "splitPreviousThumbnailVisible_" in legacy_thumbnail_state:
         failures.append("retired bottom thumbnail-strip state still survives in main/split/selection UI")
     compare_toggle = extract_function(main_cpp, "void ToggleCompareMode()")
-    if "SetStrengthPopupVisible(false);" not in compare_toggle:
-        failures.append("compare mode does not close the floating strength popup")
 
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
     for token in (
@@ -1129,7 +1135,7 @@ def main() -> int:
 
     display_body = extract_function(main_cpp, "void DisplayLoadedImage(")
     apply_body = extract_function(main_cpp, "void ApplyEditedImage(")
-    save_body = extract_function(main_cpp, "bool SaveCurrentEdits(bool notifyUser = true)")
+    save_body = extract_function(main_cpp, "bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})")
     reset_body = extract_function(main_cpp, "void ResetEditSession()")
     if "currentImageMatchesSource_ = true" not in display_body:
         failures.append("loaded source is not marked as matching disk")
@@ -1260,14 +1266,15 @@ def main() -> int:
     if ("DisplayedSourceStillMatchesDisk" not in main_cpp or
             "原文件在当前画面加载后已被其他程序修改或替换" not in main_cpp):
         failures.append("destructive save can overwrite a source changed by another application")
-    save_current_body = extract_function(main_cpp, "bool SaveCurrentEdits(bool notifyUser = true)")
+    save_current_body = extract_function(main_cpp, "bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})")
     if "(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay" not in save_current_body:
         failures.append("recipe save-as-copy can re-decode a source changed after the displayed edit began")
     recipe_queue_body = extract_function(main_cpp, "bool QueueRecipeSaveSnapshot(")
     recipe_save_body = extract_function(main_cpp, "bool SaveRenderedRecipeResult(")
-    if ("result->sourceFileIdentity = sourceFileIdentity" not in recipe_queue_body or
-            "SameFileIdentity(result.sourceFileIdentity, QueryFileIdentity(source))" not in recipe_save_body):
-        failures.append("background recipe save is not anchored to the displayed source identity")
+    if ("result->sourceToken.sourceIdentity = sourceFileIdentity" not in recipe_queue_body or
+            "result.sourceToken.MatchesFile(source, currentSourceIdentity)" not in recipe_save_body or
+            "result.sourceToken.MatchesSubmission(" not in recipe_save_body):
+        failures.append("background recipe save is not anchored to the displayed source revision token")
     rotate_body = extract_function(main_cpp, "void RotateCurrent(bool clockwise)")
     if ("rotateExpectedSourceIdentity = displayedSourceIdentity_" not in rotate_body or
             rotate_body.count("const FileIdentityRecord expectedIdentity = rotateExpectedSourceIdentity;") != 2):
@@ -1339,8 +1346,10 @@ def main() -> int:
 
     save_policy = (SRC / "save_policy.cpp").read_text(encoding="utf-8")
     require_tokens("save/source transform policy", save_policy, (
-        "CanUseLosslessSourceTransform", "imageMatchesSource",
-        "autoOptimizeStrength <= 0"), failures)
+        "CanUseLosslessSourceTransform(bool imageMatchesSource)",
+        "return imageMatchesSource;"), failures)
+    if "autoOptimizeEnabled" in save_policy or "autoOptimizeStrength" in save_policy:
+        failures.append("save/source transform policy still depends on retired legacy Auto Optimize state")
 
     preview_proxy = (SRC / "preview_proxy.cpp").read_text(encoding="utf-8")
     require_tokens("2560 preview proxy", preview_proxy, (
@@ -1449,7 +1458,8 @@ def main() -> int:
         failures.append("compare/normal toolbars are not isolated by the unified workspace mode")
     if "DrawCurrentImageInfo" not in main_cpp or "FormatFileSize" not in main_cpp:
         failures.append("bottom-right resolution/file-size overlay is missing")
-    if "BuildSiblingTemporaryPath" not in main_cpp or "Windows 错误代码" not in main_cpp:
+    file_commit_tx = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
+    if "BuildSiblingTemporaryPath" not in main_cpp or "Windows 错误代码" not in main_cpp + file_commit_tx:
         failures.append("save path robustness/diagnostic regression")
     if "CancelSpeculativePrefetch();" not in load_current_4510 or \
             "CancelForegroundDecoderSynchronousIo();" not in load_current_4510:
@@ -1563,23 +1573,20 @@ def main() -> int:
     if "add_test(NAME QiewerUiInteractionContract" not in cmake or "test_ui_interaction_contract.py" not in cmake:
         failures.append("UI interaction contract test is not wired into CTest")
 
-    # 4.5.14 compare/compression/selection/operation-menu/three-strength regressions.
+    # 4.5.14/current compare/compression/selection/operation-menu/editor-auto regressions.
     for token in ("WorkspaceMode::Compare", "WorkspaceMode::CompressionCompare",
                   "kButtonOperations", "ShowOperationsMenu", "OperationAvailable"):
         if token not in main_cpp:
             failures.append(f"4.5.14 workspace/operation integration missing: {token}")
-    for token in ("autoOptimizeLuminanceStrength_", "autoOptimizeColorStrength_",
-                  'L"效果强度"', 'L"明暗"', 'L"颜色"', "ComposeAutoOptimizeComponents"):
+    for token in ("editorAutoStrengthButton_", "editorAutoLuminanceButton_", "editorAutoColorButton_",
+                  'L"强度 "', 'L"明暗 "', 'L"颜色 "', "EnsureEditorAutoOptimizePlan"):
         if token not in main_cpp:
-            failures.append(f"4.5.14 three-strength control missing: {token}")
-    strength_setter = extract_function(main_cpp, "void SetAutoOptimizeStrengthValue(")
-    for token in ("const float ratio = static_cast<float>(value) / static_cast<float>(oldMaster)",
-                  "autoOptimizeLuminanceStrength_ = value",
-                  "autoOptimizeColorStrength_ = value"):
-        if token not in strength_setter:
-            failures.append(f"4.5.21 master/detail strength invariant missing: {token}")
-    if "std::max(autoOptimizeStrength_, value)" in strength_setter:
-        failures.append("4.5.21 child strength sliders still move the master slider")
+            failures.append(f"current EditWorkspace three-strength control missing: {token}")
+    editor_auto_plan_4514 = extract_function(main_cpp, "bool EnsureEditorAutoOptimizePlan()")
+    for token in ("autoState.enabled = true", "autoState.strength = 0.80f",
+                  "autoState.luminanceStrength = 1.0f", "autoState.colorStrength = 1.0f"):
+        if token not in editor_auto_plan_4514:
+            failures.append(f"current EditWorkspace Auto Optimize state missing: {token}")
     for token in ("EditOperationKind::Invert", "BuildInvertedImage", "kOperationInvert"):
         if token not in main_cpp + (SRC / "edit_recipe.cpp").read_text(encoding="utf-8"):
             failures.append(f"4.5.14 invert integration missing: {token}")
@@ -1601,29 +1608,29 @@ def main() -> int:
     operation_hover = extract_function(main_cpp, "void HandleOperationMenuHover(")
     if "ShowOperationReasonTooltip" not in operation_hover or "OperationAvailable" not in operation_hover:
         failures.append("disabled 操作 menu items do not expose a hover reason")
-    for token in ("kEditCropScale", "cropScaleFactor_ = 1.0", "ConfirmLargeCropScalePrompt",
-                  "scaledWidth64 > 10000u || scaledHeight64 > 10000u", "parsed >= 1.0"):
-        if token not in main_cpp:
-            failures.append(f"crop-scale workflow regression: missing {token}")
     cmake_crop_scale = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for retired in ("std::clamp(cropScaleFactor_, 1.0, 8.0)", "std::clamp(parsed, 1.0, 8.0)",
-                    'L"放大 ×2"', "kOperationUpscale2x", "upscaleBusy_", "image_upscale.cpp"):
+    if "next.scale = 1.0;" not in main_cpp or "crop.scale = 1.0;" not in main_cpp:
+        failures.append("crop workflow must remain fixed at 1x output scale")
+    for retired in ("kEditCropScale", "kButtonCropScaleLabel", "kButtonCropScaleUnit",
+                    "cropScaleFactor_", "ConfirmLargeCropScalePrompt", "ReadCropScaleFactor",
+                    "std::clamp(parsed, 1.0, 8.0)", 'L"放大 ×2"', "kOperationUpscale2x",
+                    "upscaleBusy_", "image_upscale.cpp"):
         if retired in main_cpp or retired in cmake_crop_scale:
-            failures.append(f"retired fixed-2x crop-scale path remains: {retired}")
+            failures.append(f"retired crop output-scale path remains: {retired}")
     if (SRC / "image_upscale.cpp").exists() or (SRC / "image_upscale.h").exists():
         failures.append("retired fixed-2x image_upscale module still exists")
 
     # 4.5.19 audited interaction/performance fixes.
-    strength_setter_4519 = extract_function(main_cpp, "void SetAutoOptimizeStrengthValue(")
     sequence_state_4519 = extract_function(main_cpp, "void UpdateToolbarState()")
     compression_4519 = extract_function(main_cpp, "void StartCompression()")
     if any(token in main_cpp for token in (
             "AutoOptimizeCacheEntry", "RestoreAutoOptimizeFromCache",
             "StoreAutoOptimizeCacheEntry", "autoOptimizeCache_")):
         failures.append("retired write-only auto-optimize cache remains in product source")
-    if ("if (optimizeStrengthDragActive_)" not in strength_setter_4519 or
-            "autoOptimizeCompositePending_ = true" not in strength_setter_4519):
-        failures.append("4.5.19 strength drag still recomputes during mouse movement")
+    if any(token in main_cpp for token in (
+            "optimizeStrengthDragActive_", "autoOptimizeCompositePending_",
+            "RefreshAutoOptimizeDragPreview", "SetAutoOptimizeStrengthValue")):
+        failures.append("retired normal-browser Auto Optimize drag path remains")
     auto_optimize_cpp = (SRC / "auto_optimize.cpp").read_text(encoding="utf-8")
     if "BuildAutoOptimizeComponents" not in main_cpp + auto_optimize_cpp:
         failures.append("4.5.19 combined auto-optimize component pass missing")
@@ -1714,7 +1721,7 @@ def main() -> int:
     if 'PostMessageW(hwnd_, WM_CLOSE' in extract_function(main_cpp, "void HandleKey("):
         failures.append("4.5.21 ESC can still close Qiewer from normal browsing")
     for token in ('ToggleCompareFitAndActual', 'ComparePaneActualProxyScale', 'RefreshContextTooltips',
-                  'kDragPreviewEdge = 720u', 'RefreshAutoOptimizeDragPreview(false)'):
+                  'EnsureEditorAutoOptimizePlan()'):
         if token not in main_cpp:
             failures.append(f"4.5.21 interaction responsiveness/control missing: {token}")
     for dead in ('StartAutoOptimizeVisualTransition', 'RunIsolatedCustomPngBatchEncode',
@@ -1822,10 +1829,13 @@ def main() -> int:
         failures.append("4.5.22 monitor-profile refresh still recreates compare bitmaps twice")
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
+    file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     for token in ("CreateHardLinkW", "CopyFileW"):
-        if token not in backup_4522:
-            failures.append(f"reversible delete backup missing: {token}")
-    if "kSynchronousBackupCopyLimit" in backup_4522:
+        if token not in file_commit_4522:
+            failures.append(f"reversible delete backup missing from FileCommitTransaction: {token}")
+    if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
+        failures.append("reversible delete backup bypasses FileCommitTransaction")
+    if "kSynchronousBackupCopyLimit" in file_commit_4522:
         failures.append("delete Undo silently drops large non-hardlink files again")
     shutdown_4522 = extract_function(main_cpp, "void CancelShutdownSynchronousIo()")
     for token in ("CancelAllDecoderSynchronousIo()", "folderBrowse_.ScanWorkerNativeHandle()",
@@ -2009,9 +2019,12 @@ def main() -> int:
         if token not in png_splice_4530:
             failures.append(f"4.5.30 PNG IDAT splice guard missing: {token}")
     edit_4530 = extract_function(main_cpp, "void EditCurrentImage(")
-    for token in ("pendingExternalEditAfterSavePath_", "SaveCurrentEdits", "放弃修改并打开外部编辑器"):
+    for token in ("ViewerSaveRequest", "EditCommitPostActionKind::OpenExternalEditor",
+                  "SaveCurrentEdits", "放弃修改并打开外部编辑器"):
         if token not in edit_4530:
             failures.append(f"4.5.30 dirty external-edit transaction missing: {token}")
+    if "pendingExternalEditAfterSavePath_" in main_cpp:
+        failures.append("dirty external-edit still uses an ad-hoc pending-after-save global")
     settings_open_4530 = extract_function(main_cpp, "void OpenSettings(")
     settings_detection_4534 = extract_function(settings_cpp, "void StartSettingsEditorDetection(")
     settings_detection_async = (
@@ -2036,7 +2049,11 @@ def main() -> int:
             "InvalidateRect(hwnd_, nullptr" in display_4531:
         failures.append("4.5.31 normal image display still repaints the whole toolbar")
     toolbar_4531 = extract_function(main_cpp, "void UpdateToolbarState(")
-    if "IsCurrentImageVisuallyEditable()" not in toolbar_4531:
+    toolbar_uses_stable_edit_presentation = (
+        "IsCurrentImageVisuallyEditable()" in toolbar_4531 or
+        ("CanPresentEditControls()" in toolbar_4531 and
+         "state.currentImageVisuallyEditable = IsCurrentImageVisuallyEditable()" in main_cpp))
+    if not toolbar_uses_stable_edit_presentation:
         failures.append("4.5.31 toolbar still flickers on foreground decode state")
     invert_4531 = extract_function(main_cpp, "void InvertCurrentImage(")
     for token in ("EditOperationKind::Invert", "beforeFirstInvert", "RestoreSnapshot(beforeFirstInvert)"):
@@ -2069,7 +2086,7 @@ def main() -> int:
             failures.append(f"4.5.32 stale Adobe editor path repair missing: {token}")
     invert_4532 = extract_function(main_cpp, "void InvertCurrentImage(")
     for token in ("invertToggleArmed_", "invertToggleUndoDepth_", "invertToggleRecipeRevision_",
-                  "invertToggleDirty_", "invertToggleImageMatchesSource_", "DisarmInvertToggle"):
+                  "invertToggleDirty_", "DisarmInvertToggle"):
         if token not in invert_4532:
             failures.append(f"4.5.32 double-invert exact-state guard missing: {token}")
     png_worker_4532 = extract_function(main_cpp, "static HRESULT RunIsolatedPngReencode(")
@@ -2246,27 +2263,28 @@ def main() -> int:
         if token not in main_cpp:
             failures.append(f"4.5.34 single-source workspace state missing: {token}")
 
-    for token in ("struct CompressionTransaction", "struct CompressionSourceIdentity",
-                  "volumeSerialNumber", "fileIndex", "QueryCompressionSourceIdentity",
-                  "SameCompressionSourceIdentity"):
+    for token in ("struct CompressionTransaction", "FileIdentityRecord sourceIdentity"):
         if token not in compression_runtime_h_4534 + compression_runtime_cpp_4534:
             failures.append(f"4.5.34 compression runtime module missing: {token}")
     for token in ("CompressionTransaction compression_", "compression_.Clear()"):
         if token not in main_cpp:
             failures.append(f"4.5.34 compression transaction integration missing: {token}")
-    if "struct CompressionTransaction" in main_cpp or "struct CompressionSourceIdentity" in main_cpp:
-        failures.append("4.5.34 compression runtime structs are duplicated in main.cpp")
+    if "struct CompressionTransaction" in main_cpp or "CompressionSourceIdentity" in main_cpp:
+        failures.append("compression runtime identity/state is duplicated in main.cpp")
+    if any(token in compression_runtime_h_4534 + compression_runtime_cpp_4534
+           for token in ("CompressionSourceIdentity", "QueryCompressionSourceIdentity", "SameCompressionSourceIdentity")):
+        failures.append("compression runtime returned to a parallel file-identity authority")
     custom_start_4534 = extract_function(main_cpp, "void StartCustomCompressionFromCrop(")
     quick_start_4534 = extract_function(main_cpp, "void StartCompression(")
     compression_ready_4534 = extract_function(main_cpp, "void HandleCompressionReady(")
     compression_confirm_4534 = extract_function(main_cpp, "void ConfirmCompression(")
     for name, body in (("custom", custom_start_4534), ("quick", quick_start_4534)):
-        if "QueryCompressionSourceIdentity" not in body or "compression_.sourceIdentity = identity" not in body:
-            failures.append(f"4.5.34 {name} compression does not snapshot source identity")
-    if "SameCompressionSourceIdentity" not in compression_ready_4534:
-        failures.append("4.5.34 compression result can enter compare after source file changed")
-    if "SameCompressionSourceIdentity" not in compression_confirm_4534:
-        failures.append("4.5.34 final compression commit does not re-check source identity")
+        if "QueryFileIdentity" not in body or "compression_.sourceIdentity = identity" not in body:
+            failures.append(f"{name} compression does not snapshot canonical source identity")
+    if "SameFileIdentity" not in compression_ready_4534:
+        failures.append("compression result can enter compare after source file changed")
+    if "SameFileIdentity" not in compression_confirm_4534:
+        failures.append("final compression commit does not re-check canonical source identity")
     for token in ("ConfirmPngToJpegPrompt", "!HasMeaningfulAlpha(*currentImage_)",
                   "forceQuickCompressionJpeg_ = true", "StartCompression();"):
         if token not in compression_ready_4534:
@@ -2315,8 +2333,7 @@ def main() -> int:
     operation_available_4534 = extract_function(main_cpp, "bool OperationAvailable(")
 
     for token in ("TooltipId::QuickCompression", "TooltipId::CustomCompression",
-                  "TooltipId::AutoOptimize", "TooltipId::OptimizeMaster",
-                  "TooltipId::OptimizeLuminance", "TooltipId::OptimizeColor",
+                  "TooltipId::AutoOptimize",
                   "TooltipId::CustomUnitPixels", "TooltipId::CustomUnitCentimeters",
                   "TooltipId::SettingsAssociations", "TooltipId::SettingsClearCache"):
         if token not in tooltip_catalog_4534:
@@ -2336,10 +2353,11 @@ def main() -> int:
     if 'L"COMBOBOX"' in custom_ui_4534 or "CB_GETCURSEL" in custom_ui_4534:
         failures.append("4.5.36 px/cm selector regressed to a combo box")
     update_tooltips_4534 = extract_function(main_cpp, "void RefreshContextTooltips()")
-    for token in ("TooltipId::AutoOptimize", "TooltipId::OptimizeMaster",
-                  "TooltipId::OptimizeLuminance", "TooltipId::OptimizeColor"):
-        if token not in update_tooltips_4534:
-            failures.append(f"4.5.34 auto-optimize tooltip is not catalog-backed: {token}")
+    if "TooltipId::AutoOptimize" not in update_tooltips_4534:
+        failures.append("4.5.34 Auto Optimize entry tooltip is not catalog-backed")
+    for retired_tip in ("TooltipId::OptimizeMaster", "TooltipId::OptimizeLuminance", "TooltipId::OptimizeColor"):
+        if retired_tip in tooltip_catalog_4534 or retired_tip in update_tooltips_4534:
+            failures.append(f"retired normal-browser Auto Optimize tooltip remains: {retired_tip}")
     if "comparePanUsesLeft_" in main_cpp:
         failures.append("4.5.34 dead legacy comparePanUsesLeft_ state returned")
     if "defaultSequenceFps" in settings_h + settings_cpp + main_cpp:
@@ -2376,9 +2394,10 @@ def main() -> int:
     if "InstallDiskCommitUndoBoundary" not in recipe_ready_4535:
         failures.append("4.5.36 recipe overwrite still does not install a disk undo boundary")
     compression_confirm_4535 = extract_function(main_cpp, "void ConfirmCompression()")
-    for token in ("CreateUndoBackup", "InstallDiskCommitUndoBoundary", "SameCompressionSourceIdentity"):
+    for token in ("CreateUndoBackup", "InstallDiskCommitUndoBoundary",
+                  "FileCommitTransaction::PublishNew", "SameFileIdentity"):
         if token not in compression_confirm_4535:
-            failures.append(f"4.5.36 compression commit/undo protection missing: {token}")
+            failures.append(f"compression commit/undo protection missing: {token}")
     png_worker_test_4535 = read_text_if_present(ROOT / "tools" / "test_png_worker.py")
     if "--stress" not in png_worker_test_4535 or "stress_rgba_6mp.png" not in png_worker_test_4535:
         failures.append("4.5.36 PNG worker test does not include the multi-megapixel stress path")
@@ -2476,8 +2495,9 @@ def main() -> int:
         failures.append("4.5.36 cache identity cannot detect same-size/same-mtime in-place NTFS rewrites")
     compression_identity_4536 = (ROOT / "src" / "compression_runtime.h").read_text(encoding="utf-8") + \
         (ROOT / "src" / "compression_runtime.cpp").read_text(encoding="utf-8")
-    if "changeTime" not in compression_identity_4536 or "QueryFileIdentity(path)" not in compression_identity_4536:
-        failures.append("4.5.36 compression source identity does not reuse the shared NTFS-aware identity query")
+    if "FileIdentityRecord sourceIdentity" not in compression_identity_4536 or \
+            "CompressionSourceIdentity" in compression_identity_4536:
+        failures.append("compression source identity does not use the shared FileIdentityRecord authority")
     operation_menu_4536 = extract_function(main_cpp, "void ShowOperationsMenu()")
     rounded_popup_4536 = extract_function(main_cpp, "void ShowRoundedContextPopup(")
     popup_proc_4536 = extract_function(main_cpp, "LRESULT ContextPopupWndProc(")
@@ -2516,18 +2536,22 @@ def main() -> int:
         if token not in main_cpp:
             failures.append(f"4.5.36 ICC refactor accidentally removed required PSD/RAW helper: {token}")
     create_undo_4535 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
-    if "CreateHardLinkW" not in create_undo_4535 or "siblingRoot / uniqueLeaf()" not in create_undo_4535:
-        failures.append("4.5.36 large-file Undo no longer uses a same-volume hard-link checkpoint")
-    for token in ("SameFileIdentityIgnoringChangeTime", "QueryFileQuickFingerprint",
-                  "sourceIdentityAfterBackup"):
-        if token not in create_undo_4535:
-            failures.append(f"4.5.36 Undo backup transition guard missing: {token}")
-    if "SetFileAttributesW(\n                sibling.c_str()" in create_undo_4535:
-        failures.append("4.5.36 Undo hard-link checkpoint can still alter attributes on the user's original file")
-    if 'L".qiewer_undo"' not in create_undo_4535 or "is_directory(siblingRoot" not in create_undo_4535:
-        failures.append("4.5.36 Undo hard-link container is not isolated in a validated sibling directory")
-    if "DeleteFileW(sibling.c_str())" in create_undo_4535 or "sequence.fetch_add" not in create_undo_4535:
-        failures.append("4.5.36 Undo checkpoint naming can collide and delete an older hard-link backup")
+    file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
+    if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
+        failures.append("Undo backup bridge bypasses FileCommitTransaction")
+    if "CreateHardLinkW" not in file_commit_4535 or "siblingRoot / UniqueBackupLeaf()" not in file_commit_4535:
+        failures.append("large-file Undo no longer uses a same-volume hard-link checkpoint")
+    for token in ("SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"):
+        if token not in file_commit_4535:
+            failures.append(f"Undo backup transition guard missing from FileCommitTransaction: {token}")
+    if "sourceIdentityAfterBackup" not in create_undo_4535:
+        failures.append("Undo backup bridge no longer returns the post-checkpoint source identity")
+    if "SetFileAttributesW(sibling.c_str()" in file_commit_4535:
+        failures.append("Undo hard-link checkpoint can still alter attributes on the user's original file")
+    if 'L".qiewer_undo"' not in file_commit_4535 or "is_directory(siblingRoot" not in file_commit_4535:
+        failures.append("Undo hard-link container is not isolated in a validated sibling directory")
+    if "DeleteFileW(sibling.c_str())" in file_commit_4535 or "sequence.fetch_add" not in file_commit_4535:
+        failures.append("Undo checkpoint naming can collide and delete an older hard-link backup")
     attach_undo_4535 = extract_function(main_cpp, "void AttachBackupToLatestUndo(")
     if "committedIdentity = QueryFileIdentity(original)" not in attach_undo_4535:
         failures.append("4.5.36 rotation/direct-save disk Undo lacks external-file modification guard")
@@ -2590,8 +2614,8 @@ def main() -> int:
     if 'L" · 预览"' in compare_info_4537:
         failures.append("compare file info still exposes the transient preview label")
     paint_4537 = extract_function(main_cpp, "void Paint()")
-    if "? autoOptimizeBitmap_ : bitmap_" not in paint_4537:
-        failures.append("auto optimize paint still risks drawing the original before the optimized frame")
+    if "autoOptimizeBitmap_" in paint_4537 or "else if (bitmap_)" not in paint_4537:
+        failures.append("normal paint path still depends on retired Auto Optimize bitmap state")
     for token in ("StartWebpPhotoshopConversion", "GUID_ContainerFormatJpeg",
                   "kMessageExternalEditPrepared", "IsPhotoshopExecutable"):
         if token not in main_cpp:

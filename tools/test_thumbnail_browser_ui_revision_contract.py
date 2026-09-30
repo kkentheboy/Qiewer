@@ -1,0 +1,150 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MAIN = (ROOT / 'src' / 'main.cpp').read_text(encoding='utf-8')
+FOLDER = (ROOT / 'src' / 'folder_browse_runtime.h').read_text(encoding='utf-8')
+
+
+def require(token: str, reason: str, source: str = MAIN) -> None:
+    if token not in source:
+        raise AssertionError(f'{reason}: missing {token!r}')
+
+
+# Top controls expand/collapse in-place. Native popup menus are deliberately retired.
+require('const bool opening = !normalThumbnailFilterExpanded_' if False else 'const bool opening=!normalThumbnailFilterExpanded_', 'filter button must toggle its inline panel through centralized popup lifecycle')
+require('const bool opening=!normalThumbnailSortExpanded_', 'sort button must toggle its inline panel through centralized popup lifecycle')
+require('CloseThumbnailPopupPanels(false);', 'filter/sort toggle must centrally retire native popup controls')
+require('D2D1_RECT_F searchButton{};', 'Explorer-style top search needs a dedicated submit target')
+require('layout.searchButton = D2D1::RectF', 'search button must be separate from the native search edit')
+require('LayoutThumbnailSearchEdit();', 'native top search edit must be laid out with the thumbnail chrome')
+if 'ShowThumbnailFilterMenu(' in MAIN or 'ShowThumbnailSortMenu(' in MAIN:
+    raise AssertionError('thumbnail filter/sort must not fall back to native popup-menu helpers')
+require('DrawThumbnailFilterPanel(chrome,progress);', 'inline filter panel must be painted')
+require('DrawThumbnailSortPanel(chrome,progress);', 'inline sort panel must be painted')
+
+# Sidebar has one visibility authority shared with normal file info and a short slide animation.
+require('void SetFileDetailsAndThumbnailSidebarHidden(bool hidden)', 'shared file-info/sidebar visibility authority is missing')
+require('SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);', 'H/sidebar toggle must use the shared visibility authority')
+require('kThumbnailSidebarTransitionDurationMs = 150', 'sidebar slide must stay short/simple')
+require('EaseOutCubic(t)', 'sidebar slide must use eased progress')
+require('(layout.canvas.bottom - contentTop - toggleHeight) * 0.5f', 'normal sidebar handle must be vertically centered')
+require('(layout.canvas.bottom - contentTop - toggleHeight) * 0.5f', 'compare sidebar handle must use the same centered formula')
+
+# Hierarchy and pinned original-information card.
+require('D2D1_RECT_F addressBar{};', 'thumbnail chrome must expose an Explorer-style address bar')
+require('DrawThumbnailText(ThumbnailCommittedDirectory(),D2D1::RectF(chrome.addressBar', 'current path must move to the top address bar')
+require('BuildThumbnailSidebarTreeRows', 'sidebar must build Explorer-like hierarchy rows')
+require('thumbnailTreeLevels', 'thumbnail worker must provide sibling levels for the active path')
+if 'L"最近文件夹"' in MAIN:
+    raise AssertionError('recent-folder section must be removed; frequent folders are the only auxiliary list')
+require('L"收藏夹"', 'favorites heading is missing')
+require('ThumbnailSidebarFavoriteRows', 'favorites must merge pinned folders with non-duplicate frequent folders')
+if 'L"常用文件夹"' in MAIN:
+    raise AssertionError('frequent folders must be appended under Favorites rather than rendered as a separate section')
+require('GetLogicalDriveStringsW', 'sidebar root level must enumerate sibling Windows drive roots')
+require('ThumbnailLogicalDriveRoots()', 'sidebar tree must use the logical-drive root list')
+require('const D2D1_RECT_F card=D2D1::RectF(chrome.sidebar.left+UiF(12),chrome.sidebar.bottom-cardHeight-UiF(12)',
+        'normal original-info card must stay pinned to sidebar bottom-left')
+require('L"原图信息"', 'pinned original-image information title is missing')
+
+# Removed add-file tile. The browser now mixes real child folders and real image candidates.
+if 'DrawThumbnailCardLabel(cell, L"添加文件"' in MAIN:
+    raise AssertionError('removed add-file tile returned')
+require('std::vector<std::wstring> thumbnailDirectories;', 'thumbnail-only folder scan must return child directories')
+require('const std::vector<std::wstring>& ThumbnailBrowserChildFolders() const noexcept',
+        'thumbnail browser needs one child-folder source for sidebar and grid')
+require('DrawThumbnailFolderGlyph(imageRect, progress);', 'normal thumbnail grid must render folder cells')
+require('NavigateThumbnailBrowserToFolder(folders[item], true);', 'normal thumbnail folder cell must be navigable')
+require('const std::size_t totalItems = folders.size() + candidates.size();',
+        'grid geometry must include child folders as real items')
+
+# Breadcrumbs must not duplicate a drive/root entry, and current-image information must use already-loaded dimensions.
+require('if (parent.empty() || parent == current) break;', 'breadcrumb ascent must stop before duplicating a filesystem root')
+require('result.erase(std::unique(result.begin(), result.end()', 'breadcrumb list must de-duplicate equivalent paths')
+require('ThumbnailReferenceDimensions(infoPath)', 'normal info card must use loaded/source dimensions without a fake reading state')
+require('ThumbnailReferenceDimensions(infoPath, preferredImage)', 'compare info card must use its loaded pane image dimensions')
+if '分辨率读取中' in MAIN:
+    raise AssertionError('visible info card must not show a misleading resolution-reading placeholder for an already loaded image')
+
+# Folder changes are presentation-atomic: keep the old tree/grid until the new worker result commits.
+require('normalThumbnailBrowseCommittedDirectory_', 'sidebar needs a committed directory separate from pending navigation')
+require('normalThumbnailBrowseTreeLevels_ = std::move(result->thumbnailTreeLevels);',
+        'folder tree must swap atomically with the scan result')
+if 'normalThumbnailBrowseFolders_.clear();\n            InvalidateNormalThumbnailBrowserCandidateCache();' in MAIN:
+    raise AssertionError('folder navigation must not clear sidebar/grid before async scan commit')
+
+# Thumbnail -> large-image transition must not switch from thumbnail to full bitmap mid-animation.
+require('transitionUsesCommittedBitmap', 'thumbnail close transition needs a frozen bitmap-source choice')
+require('transitionInitialPathGeneration', 'thumbnail close must stay bound to the selected async path request')
+require('folderBrowse_.InitialPathResolvePending()', 'thumbnail close must hold the selected proxy while the selected path is still resolving')
+require('normalThumbnailBrowserState_.transitionUsesCommittedBitmap &&',
+        'normal thumbnail transition must freeze the selected presentation source')
+require('compareThumbnailBrowserStates_[roleIndex].transitionUsesCommittedBitmap &&',
+        'compare thumbnail transition must freeze the selected presentation source')
+
+# Hover feedback is required across chrome, popup choices, folder rows and grid cards.
+require('bool ThumbnailChromeHovered(const D2D1_RECT_F& rect) const', 'shared thumbnail hover authority is missing')
+require('ThumbnailPopupHovered(r)', 'filter/sort popup choices need popup-owned hover feedback')
+require('const bool hovered = !normalThumbnailBrowserState_.closing', 'normal thumbnail cards need hover feedback')
+require('compareThumbnailBrowserStates_[roleIndex].hoverItem && *compareThumbnailBrowserStates_[roleIndex].hoverItem==item', 'compare thumbnail cards need hover feedback')
+
+# Compare thumbnail browsers use the same chrome and only one pane owns an expanded popup/search surface.
+require('BuildCompareThumbnailBrowserChromeLayout(int pane)', 'compare thumbnail mode needs matching chrome')
+require('DrawCompareThumbnailBrowserChrome(int pane, float progress)', 'compare thumbnail chrome painter is missing')
+require('thumbnailChromeActiveComparePane_', 'compare popup/search ownership is missing')
+require('const bool ownsExpandedChrome = thumbnailChromeActiveComparePane_ == pane;',
+        'compare popup/search must belong to one pane instead of duplicating in every pane')
+require('const auto& folders = ThumbnailBrowserChildFolders();', 'compare thumbnail grid/sidebar must share child-folder data')
+require('NavigateThumbnailBrowserToFolder(folders[item], true);', 'compare thumbnail folder cells must be navigable')
+require('QueueThumbnailDirectoryScan(directory, false, true);', 'opening a compare picker must hydrate the pane folder asynchronously')
+
+# Similarity must be reference-dependent and richer than dHash-only ordering.
+require('std::array<std::uint8_t, 64> luminanceGrid{};', 'similarity signature needs coarse luminance geometry', FOLDER)
+require('std::array<std::uint16_t, 18> colorHistogram{};', 'similarity signature needs coarse colour histogram', FOLDER)
+require('hashScore * 35ull + luminanceScore * 35ull + colorScore * 20ull + aspectScore * 10ull',
+        'similarity rank must blend independent image features')
+require('if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueVisibleThumbnailSimilarityWork();',
+        'opening/re-prefetching a browser with similarity enabled must queue the current reference')
+require('referenceImage = compareSession_.PaneImage()[storageIndex];',
+        'compare similarity should prefer the actual pane image as its reference')
+
+print('PASS: thumbnail browser Human Direction UI/similarity revision contract')
+
+# UI-polish pass: top chrome is Explorer-like: stable address + always-visible borderless search.
+require('D2D1_RECT_F searchField{};', 'thumbnail chrome needs a dedicated search-field rect')
+require('D2D1_RECT_F addressBar{};', 'thumbnail chrome needs a dedicated address-bar rect')
+require('CreateWindowExW(0, L"EDIT"', 'search edit must not use the legacy WS_EX_CLIENTEDGE frame')
+require('EM_SETCUEBANNER', 'search edit needs a current-folder cue banner')
+
+# Sidebar animation should not recompute grid columns every animation frame.
+require('const float gridVisibility = thumbnailSidebarAnimationActive_', 'sidebar slide needs a stable grid-layout authority')
+require('thumbnailSidebarAnimationFrom_ >= 0.5f ? 1.0f : 0.0f', 'grid must hold one layout during the sidebar slide')
+
+# Explorer-like tree rows use dedicated chevron/folder glyphs and neutral hover; accent is selection-only.
+require('void DrawThumbnailSidebarChevron', 'sidebar tree needs a real chevron glyph helper')
+require('void DrawThumbnailSidebarFolderIcon', 'sidebar tree needs a real folder glyph helper')
+require('D2D1::ColorF(0.91f,0.92f,0.93f,0.92f*progress)', 'hover feedback must be neutral rather than orange')
+if 'const std::wstring prefix=treeRow.expanded?L"⌄  ":L"›  ";' in MAIN:
+    raise AssertionError('text-character folder tree arrows must be retired')
+
+# The pinned file-info card is deliberately compact, and similarity progress is a thin progress bar.
+require('ThumbnailSidebarInfoCardHeightForLayout', 'original-info card height must be content-aware')
+require('const float cardHeight=infoCardHeight;', 'normal/compare original-info cards must use the measured dynamic height')
+require('const float ratio=source.empty()?0.0f', 'normal similarity progress needs a compact progress-bar ratio')
+require('QueueCompareThumbnailSimilarityWork(pane)', 'compare similarity progress must remain asynchronously hydrated')
+
+# Folder navigation remembers per-directory scroll position rather than always throwing the user to row zero.
+require('RememberThumbnailDirectoryScrollPosition()', 'folder navigation must save the outgoing scroll position')
+require('RestoredThumbnailScrollRow(normalThumbnailBrowseCommittedDirectory_)', 'normal folder return must restore scroll position')
+require('compareThumbnailScrollByDirectory_', 'compare folder return must keep per-role scroll position')
+
+# Progressive similarity results are batched to prevent cards continuously reshuffling under the pointer.
+require('kThumbnailSimilarityRerankIntervalMs = 120', 'similarity rerank must be throttled')
+require('void CommitThumbnailSimilarityRerank()', 'similarity rerank needs one batched commit path')
+require('normalThumbnailSimilarityLastRerankAt_', 'similarity rerank must track its last visual commit')
+
+# Sort UI is expressed as criterion + direction instead of a 16-button wall.
+require('kThumbnailSortVisualChoices', 'sort panel needs compact criterion/direction choices')
+require('ThumbnailSortVisualState()', 'sort panel needs one visual state mapper')
+if 'std::array<const wchar_t*,16> labels' in MAIN:
+    raise AssertionError('legacy 16-choice sort wall must be retired')

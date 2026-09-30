@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import tempfile
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +35,20 @@ def run(*args: str, cwd: Path) -> None:
     subprocess.run(args, cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+@contextmanager
+def fixture_git_context():
+    # The archive Candidate's G0 check can use a task-local Git index. Its
+    # environment must not make this synthetic fixture resolve that index.
+    names = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    saved = {name: os.environ.pop(name, None) for name in names}
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is not None:
+                os.environ[name] = value
+
+
 spec = importlib.util.spec_from_file_location("qiewer_pack_source", PACKER_PATH)
 require(spec is not None and spec.loader is not None, "cannot load pack_source.py")
 if spec is None or spec.loader is None:
@@ -57,7 +73,7 @@ require('output = root / f"Qiewer_Source_v' in packer_source,
 
 # Exercise the real archive path on a tiny synthetic Git checkout. This avoids
 # coupling the contract to locale-specific filenames elsewhere in the repository.
-with tempfile.TemporaryDirectory(prefix="qiewer-provenance-") as tmp:
+with fixture_git_context(), tempfile.TemporaryDirectory(prefix="qiewer-provenance-") as tmp:
     fixture = Path(tmp) / "fixture"
     fixture.mkdir()
     (fixture / "resources").mkdir()
