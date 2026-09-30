@@ -67,5 +67,5 @@
 - 验证阶段、分类与执行入口以 `tools/validation_policy.json` 和 `tools/run_validation.ps1` 为 Authority；workflow / BAT / AGENTS 不再复制另一套固定执行顺序。
 - 静态检查、编译、独立宿主、受控启动、安装包、真实 Explorer 外观分别报告，禁止互相代替。
 - 只有安装后的正式包在 Explorer 中完成受影响文件验收，才能报告视觉通过；否则明确标记待验收。
-- 凡是交给用户通过本地固定开发版 `%LOCALAPPDATA%\Programs\QiewerDev\Qiewer.exe` 人工验收的改动，不论在 PR、工作分支或 `main` 上构建，主 Agent 都必须在交付前对本轮实际构建目录运行 `tools/dev_run.ps1 -Mode Deploy -BuildDir <本轮构建目录>` 和 `-Mode Verify -BuildDir <本轮构建目录>`；系统通过 HKCU 覆盖正式版 ProgID 保持开发运行时生效，不需要每个 PR 重做文件关联。编译或推送成功不等于已部署，不得让用户手动复制临时 EXE。
-- 部署以本轮已完成的内部编译和相关验证为前提；用户明确要求跳过 Gate 或测试时，仍须按其要求完成构建与部署，不得把中途编译产物当作最终产物。部署前若固定运行版正在运行或文件被锁定，明确报告并等待用户关闭；不得默认结束进程。只有核对部署成功后才能告知用户可从固定 EXE 人工验收。
+- Task 要求人工验收或返回 `HUMAN_REVIEW_REQUIRED` 时，必须先把本轮已验证的完整运行包部署到 `%LOCALAPPDATA%\Programs\QiewerDev\Qiewer.exe`，再对同一构建目录运行 `tools/dev_run.ps1 -Mode Verify -BuildDir <本轮构建目录>`，核对固定 EXE 与本轮构建的 SHA256；ZIP 隔离 Candidate 也适用。此类 Task 授权仅为交付写入固定 dev 目录，不授权注册表或系统级操作；不得改让用户运行 Candidate/build EXE。
+- 部署以本轮已完成的内部编译和相关验证为前提，使用 `tools/dev_run.ps1 -Mode Deploy -BuildDir <本轮构建目录>`；用户明确要求跳过 Gate 或测试时，仍须按其要求完成构建与部署，不得把中途编译产物当作最终产物。工具不支持隔离 Candidate 时，在不削弱来源、锁定、`last_good` 和哈希校验的前提下解决；未完成 Deploy/Verify 不得报告可人工验收。固定运行版正在运行或文件被锁定时，报告并等待用户关闭，不得默认结束进程。
