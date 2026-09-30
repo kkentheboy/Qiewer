@@ -1220,24 +1220,6 @@ HRESULT DecodeWicRawFullToFile(const std::wstring& source, const std::wstring& o
     return hr;
 }
 
-bool ExtractShellThumbnailToBytes(const std::wstring& source, std::vector<BYTE>& output, UINT edge) {
-    output.clear();
-    IShellItem* item = nullptr;
-    IShellItemImageFactory* imageFactory = nullptr;
-    HBITMAP bitmap = nullptr;
-    HRESULT hr = SHCreateItemFromParsingName(source.c_str(), nullptr, IID_PPV_ARGS(&item));
-    if (SUCCEEDED(hr)) hr = item->QueryInterface(IID_PPV_ARGS(&imageFactory));
-    if (SUCCEEDED(hr)) {
-        const SIZE size{static_cast<LONG>(std::clamp(edge, 512u, 4096u)),
-                        static_cast<LONG>(std::clamp(edge, 512u, 4096u))};
-        hr = imageFactory->GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_RESIZETOFIT, &bitmap);
-    }
-    const bool ok = SUCCEEDED(hr) && bitmap && EncodeHBitmapPngToBytes(bitmap, output);
-    if (bitmap) DeleteObject(bitmap);
-    if (imageFactory) imageFactory->Release();
-    if (item) item->Release();
-    return ok;
-}
 
 
 // Long-lived RAW worker servers were intentionally removed.  Embedded previews

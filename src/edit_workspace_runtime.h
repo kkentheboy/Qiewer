@@ -80,7 +80,6 @@ public:
     bool PrepareBusy() const noexcept { return prepareBusy_; }
     std::uint64_t PrepareGeneration() const noexcept { return prepareGeneration_; }
     bool SaveBusy() const noexcept { return saveBusy_; }
-    bool ExitAfterSave() const noexcept { return exitAfterSave_; }
 
     UiAsyncTicket BeginPrepare(std::wstring sourceIdentity);
     void CancelPrepare();
@@ -93,10 +92,7 @@ public:
 
     void MarkSaveQueued() noexcept { saveBusy_ = true; }
     void MarkSaveComplete() noexcept { saveBusy_ = false; }
-    void MarkSaveFailed() noexcept { saveBusy_ = false; exitAfterSave_ = false; }
-    void RequestExitAfterSave() noexcept { exitAfterSave_ = true; }
-    void CancelExitAfterSave() noexcept { exitAfterSave_ = false; }
-    bool ConsumeExitAfterSave() noexcept;
+    void MarkSaveFailed() noexcept { saveBusy_ = false; }
 
     DocumentSession& Session() noexcept { return session_; }
     const DocumentSession& Session() const noexcept { return session_; }
@@ -192,7 +188,6 @@ private:
     FileIdentityRecord sourceIdentity_{};
     std::wstring sourcePath_;
     std::wstring originalDiskPath_;
-    bool exitAfterSave_ = false;
     bool saveBusy_ = false;
     std::shared_ptr<DecodedImage> recipeSourceImage_;
     EditRecipe recipe_{};

@@ -315,6 +315,12 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.rotateAutoSave = defaultsRevision >= 470 && document.GetInt(L"Editing", L"RotateAutoSave", 0) != 0;
     settings.autoFit = document.GetInt(L"Viewing", L"AutoFit", 1) != 0;
     settings.fileDetailsHidden = document.GetInt(L"Viewing", L"FileDetailsHidden", 0) != 0;
+    settings.thumbnailSidebarExpanded = document.GetInt(L"Viewing", L"ThumbnailSidebarExpanded", 1) != 0;
+    settings.thumbnailSidebarWidth = ClampInt(document, L"Viewing", L"ThumbnailSidebarWidth", 280, 240, 340);
+    settings.thumbnailSortMode = ClampInt(document, L"Viewing", L"ThumbnailSortMode", 0, 0, 16);
+    settings.thumbnailRecentFolders = document.Get(L"Viewing", L"ThumbnailRecentFolders");
+    settings.thumbnailFrequentFolders = document.Get(L"Viewing", L"ThumbnailFrequentFolders");
+    settings.thumbnailFavoriteFolders = document.Get(L"Viewing", L"ThumbnailFavoriteFolders");
     settings.toolbarShowOnStartup = defaultsRevision >= 510 &&
         document.GetInt(L"Viewing", L"ToolbarShowOnStartup", 0) != 0;
     settings.toolbarAutoHideEnabled = document.GetInt(L"Viewing", L"ToolbarAutoHideEnabled", 1) != 0;
@@ -350,19 +356,6 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.openLastSessionOnStartup = document.GetInt(L"Session", L"OpenLastOnStartup", 0) != 0;
     settings.autoSaveEdits = document.GetInt(L"Editing", L"AutoSaveEdits", 0) != 0;
     settings.replaceSourceAfterFormatChange = document.GetInt(L"Editing", L"ReplaceSourceAfterFormatChange", 0) != 0;
-    int optimizeStrength = document.GetInt(L"Editing", L"AutoOptimizeStrength", 100);
-    int optimizeLuminance = ClampInt(document, L"Editing", L"AutoOptimizeLuminanceStrength", optimizeStrength, 0, 100);
-    int optimizeColor = ClampInt(document, L"Editing", L"AutoOptimizeColorStrength", optimizeStrength, 0, 100);
-    // 4.5.147: Restore V13 at 100/100 is the canonical product output. Migrate only
-    // the old factory-default triplet; preserve every other user-authored combination.
-    if (defaultsRevision < 530 && optimizeStrength == 80 && optimizeLuminance == 80 && optimizeColor == 80) {
-        optimizeStrength = 100;
-        optimizeLuminance = 100;
-        optimizeColor = 100;
-    }
-    settings.autoOptimizeStrength = std::clamp(optimizeStrength, 0, 100);
-    settings.autoOptimizeLuminanceStrength = optimizeLuminance;
-    settings.autoOptimizeColorStrength = optimizeColor;
     settings.chromaLastCombineMode = ClampInt(document, L"Editing", L"ChromaLastCombineMode", 0, 0, 2);
     settings.browseSortMode = ClampInt(document, L"Viewing", L"BrowseSortMode", 0, 0, 6);
     settings.wheelBehavior = ClampInt(document, L"Interaction", L"WheelBehavior", 0, 0, 2);
@@ -405,6 +398,12 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Editing", L"RotateAutoSave", settings.rotateAutoSave ? L"1" : L"0");
     document.Set(L"Viewing", L"AutoFit", settings.autoFit ? L"1" : L"0");
     document.Set(L"Viewing", L"FileDetailsHidden", settings.fileDetailsHidden ? L"1" : L"0");
+    document.Set(L"Viewing", L"ThumbnailSidebarExpanded", settings.thumbnailSidebarExpanded ? L"1" : L"0");
+    QIEWER_STORE(L"Viewing", L"ThumbnailSidebarWidth", thumbnailSidebarWidth);
+    QIEWER_STORE(L"Viewing", L"ThumbnailSortMode", thumbnailSortMode);
+    document.Set(L"Viewing", L"ThumbnailRecentFolders", settings.thumbnailRecentFolders);
+    document.Set(L"Viewing", L"ThumbnailFrequentFolders", settings.thumbnailFrequentFolders);
+    document.Set(L"Viewing", L"ThumbnailFavoriteFolders", settings.thumbnailFavoriteFolders);
     document.Set(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
@@ -434,9 +433,6 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Session", L"OpenLastOnStartup", settings.openLastSessionOnStartup ? L"1" : L"0");
     document.Set(L"Editing", L"AutoSaveEdits", settings.autoSaveEdits ? L"1" : L"0");
     document.Set(L"Editing", L"ReplaceSourceAfterFormatChange", settings.replaceSourceAfterFormatChange ? L"1" : L"0");
-    QIEWER_STORE(L"Editing", L"AutoOptimizeStrength", autoOptimizeStrength);
-    QIEWER_STORE(L"Editing", L"AutoOptimizeLuminanceStrength", autoOptimizeLuminanceStrength);
-    QIEWER_STORE(L"Editing", L"AutoOptimizeColorStrength", autoOptimizeColorStrength);
     QIEWER_STORE(L"Editing", L"ChromaLastCombineMode", chromaLastCombineMode);
     document.Set(L"Editing", L"StaticEditorExecutable", settings.staticImageEditorExecutable);
     document.Set(L"Editing", L"RawEditorExecutable", settings.rawEditorExecutable);
@@ -463,10 +459,10 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
 AppSettings MergeSettings(const AppSettings& current, const AppSettings* baseline, const AppSettings& disk) {
     AppSettings merged = baseline ? disk : current;
     QIEWER_MERGE_FIELD(lastSequenceFps); QIEWER_MERGE_FIELD(cropJpegQuality); QIEWER_MERGE_FIELD(quickJpegQuality);
-    QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(autoOptimizeStrength); QIEWER_MERGE_FIELD(autoOptimizeLuminanceStrength);
-    QIEWER_MERGE_FIELD(autoOptimizeColorStrength); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
+    QIEWER_MERGE_FIELD(quickPngQuality); QIEWER_MERGE_FIELD(chromaLastCombineMode); QIEWER_MERGE_FIELD(browseSortMode); QIEWER_MERGE_FIELD(wheelBehavior); QIEWER_MERGE_FIELD(sequenceAutoLoop);
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
-    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
+    QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode);
+    QIEWER_MERGE_FIELD(thumbnailRecentFolders); QIEWER_MERGE_FIELD(thumbnailFrequentFolders); QIEWER_MERGE_FIELD(thumbnailFavoriteFolders); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
     QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
@@ -643,7 +639,7 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
             CloseHandle(empty);
         }
         struct Field { const wchar_t* section; const wchar_t* key; };
-        static constexpr std::array<Field, 46> fields = {{
+        static constexpr std::array<Field, 43> fields = {{
             {L"Playback", L"DefaultFps"}, {L"Playback", L"AutoLoop"}, {L"Editing", L"CropJpegQuality"},
             {L"Compression", L"QuickJpegQuality"}, {L"Compression", L"QuickPngQuality"}, {L"Editing", L"OverwriteOriginal"},
             {L"Editing", L"RotateAutoSave"}, {L"Viewing", L"AutoFit"}, {L"Viewing", L"FileDetailsHidden"}, {L"Viewing", L"ToolbarShowOnStartup"},
@@ -651,8 +647,7 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
             {L"Interaction", L"ShowGestureResultHint"}, {L"Interaction", L"PreserveTemporaryGroup"}, {L"Interaction", L"CompareDefaultSync"},
             {L"Viewing", L"RememberZoomMode"}, {L"Interaction", L"ConfirmDelete"}, {L"Interaction", L"AutoRefreshExternalChanges"},
             {L"Viewing", L"UiAnimations"}, {L"Window", L"StartMaximized"}, {L"Session", L"OpenLastOnStartup"},
-            {L"Editing", L"AutoSaveEdits"}, {L"Editing", L"ReplaceSourceAfterFormatChange"}, {L"Editing", L"AutoOptimizeStrength"},
-            {L"Editing", L"AutoOptimizeLuminanceStrength"}, {L"Editing", L"AutoOptimizeColorStrength"}, {L"Editing", L"ChromaLastCombineMode"},
+            {L"Editing", L"AutoSaveEdits"}, {L"Editing", L"ReplaceSourceAfterFormatChange"}, {L"Editing", L"ChromaLastCombineMode"},
             {L"Editing", L"StaticEditorExecutable"}, {L"Editing", L"RawEditorExecutable"}, {L"Editing", L"PsdEditorExecutable"},
             {L"Editing", L"AiEditorExecutable"}, {L"Editing", L"EditorAutoDetectionCompleted"}, {L"Session", L"LastViewedPath"},
             {L"Window", L"NormalPlacementValid"}, {L"Window", L"NormalLeft"}, {L"Window", L"NormalTop"},

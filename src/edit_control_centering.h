@@ -39,13 +39,68 @@ inline LRESULT CALLBACK CenteredEditSubclassProc(
         }
         case WM_NCHITTEST:
             return HTCLIENT;
-        case WM_NCPAINT:
-            // WM_NCCALCSIZE deliberately turns the vertical padding into
-            // non-client space. Let the native EDIT control paint that whole
-            // area, including its focus/unfocused border. Painting the padding
-            // with the parent's white brush erased the top/bottom border and
-            // left two isolated black side bars until the next focus repaint.
-            return DefSubclassProc(hwnd, message, wParam, lParam);
+        case WM_NCPAINT: {
+            // WM_NCCALCSIZE moves the vertical padding into non-client space so
+            // a single-line EDIT can keep its text vertically centered. Borderless
+            // edit controls (thumbnail search + crop dimensions) have no native
+            // frame to paint there; DefWindowProc may therefore expose stale/dark
+            // compositor pixels in the top/bottom padding. Paint only that
+            // non-client padding with the same brush returned by WM_CTLCOLOREDIT.
+            // Bordered/client-edge edits keep the native non-client painter.
+            const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+            const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if ((style & WS_BORDER) != 0 || (exStyle & WS_EX_CLIENTEDGE) != 0)
+                return DefSubclassProc(hwnd, message, wParam, lParam);
+
+            RECT windowRect{};
+            RECT clientRect{};
+            if (!GetWindowRect(hwnd, &windowRect) || !GetClientRect(hwnd, &clientRect))
+                return DefSubclassProc(hwnd, message, wParam, lParam);
+
+            POINT clientOrigin{0, 0};
+            if (!ClientToScreen(hwnd, &clientOrigin))
+                return DefSubclassProc(hwnd, message, wParam, lParam);
+
+            const LONG windowWidth = std::max<LONG>(0, windowRect.right - windowRect.left);
+            const LONG windowHeight = std::max<LONG>(0, windowRect.bottom - windowRect.top);
+            const LONG clientLeft = std::clamp<LONG>(clientOrigin.x - windowRect.left, 0, windowWidth);
+            const LONG clientTop = std::clamp<LONG>(clientOrigin.y - windowRect.top, 0, windowHeight);
+            const LONG clientRight = std::clamp<LONG>(
+                clientLeft + (clientRect.right - clientRect.left), 0, windowWidth);
+            const LONG clientBottom = std::clamp<LONG>(
+                clientTop + (clientRect.bottom - clientRect.top), 0, windowHeight);
+
+            HDC dc = GetWindowDC(hwnd);
+            if (!dc) return 0;
+            HWND parent = GetParent(hwnd);
+            HBRUSH brush = nullptr;
+            if (parent) {
+                brush = reinterpret_cast<HBRUSH>(SendMessageW(
+                    parent, WM_CTLCOLOREDIT, reinterpret_cast<WPARAM>(dc),
+                    reinterpret_cast<LPARAM>(hwnd)));
+            }
+            if (!brush) brush = reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+
+            RECT strip{};
+            if (clientTop > 0) {
+                strip = RECT{0, 0, windowWidth, clientTop};
+                FillRect(dc, &strip, brush);
+            }
+            if (clientBottom < windowHeight) {
+                strip = RECT{0, clientBottom, windowWidth, windowHeight};
+                FillRect(dc, &strip, brush);
+            }
+            if (clientLeft > 0 && clientBottom > clientTop) {
+                strip = RECT{0, clientTop, clientLeft, clientBottom};
+                FillRect(dc, &strip, brush);
+            }
+            if (clientRight < windowWidth && clientBottom > clientTop) {
+                strip = RECT{clientRight, clientTop, windowWidth, clientBottom};
+                FillRect(dc, &strip, brush);
+            }
+            ReleaseDC(hwnd, dc);
+            return 0;
+        }
         case WM_ERASEBKGND: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             RECT rc{};

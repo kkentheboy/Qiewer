@@ -852,6 +852,8 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             static_cast<std::uint64_t>(data.nFileSizeLow);
         fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
             static_cast<std::uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+        fingerprint.created = (static_cast<std::uint64_t>(data.ftCreationTime.dwHighDateTime) << 32u) |
+            static_cast<std::uint64_t>(data.ftCreationTime.dwLowDateTime);
         result.fingerprints.push_back(std::move(fingerprint));
     } while (FindNextFileW(search, &data));
     const DWORD enumerationError = result.truncated ? ERROR_NO_MORE_FILES : GetLastError();
@@ -1003,6 +1005,8 @@ FolderScanSnapshot ScanImageFolder(
                 static_cast<std::uint64_t>(data.nFileSizeLow);
             fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
                 static_cast<std::uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+            fingerprint.created = (static_cast<std::uint64_t>(data.ftCreationTime.dwHighDateTime) << 32u) |
+                static_cast<std::uint64_t>(data.ftCreationTime.dwLowDateTime);
             result.fingerprints.push_back(std::move(fingerprint));
         }
     } while (FindNextFileW(search, &data));

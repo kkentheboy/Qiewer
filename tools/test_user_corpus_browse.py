@@ -1218,6 +1218,14 @@ def visible_child_button_by_id(user32, hwnd: int, control_id: int) -> tuple[int,
     return matches[0] if matches else None
 
 
+def reachable_click_target(user32, button: int, x: int, y: int) -> bool:
+    """Recheck after compositor capture, immediately before pointer input."""
+    if not user32.IsWindowVisible(button) or not user32.IsWindowEnabled(button):
+        return False
+    hit = user32.WindowFromPoint(wintypes.POINT(x, y))
+    return hit == button or bool(user32.IsChild(button, hit))
+
+
 def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, baseline: dict, title: str,
                                      label: str | None, evidence_path: Path, kind: str, *,
                                      control_id: int | None = None) -> dict:
@@ -1228,82 +1236,70 @@ def click_labeled_button_and_observe(user32, gdi32, responsive, hwnd: int, basel
         raise OSError(ctypes.get_last_error(), "GetCursorPos failed")
     pre_click: dict | None = None
     try:
-        # Wake the auto-hidden toolbar first; button discovery must reflect what
-        # a user can actually click, never a command sent directly to the HWND.
-        # The last few client pixels can overlap the Windows taskbar on a
-        # maximized high-DPI window. Use an interior point in Qiewer's reveal
-        # zone so the native button moves on-screen before probing it.
         client = wintypes.RECT()
         if not user32.GetClientRect(hwnd, ctypes.byref(client)):
             raise OSError(ctypes.get_last_error(), "GetClientRect failed")
         client_width = client.right - client.left
         client_height = client.bottom - client.top
-        move_cursor_to_client(user32, hwnd, client_width // 2,
-                              client_height // 2)
+        move_cursor_to_client(user32, hwnd, client_width // 2, client_height // 2)
         time.sleep(0.10)
-        move_cursor_to_client(user32, hwnd, client_width // 2,
-                              max(4, client_height - 18))
-        # The reveal lasts only until the toolbar's short idle timer fires.
-        # Poll for a truly reachable native button and move onto it at once;
-        # sleeping for a fixed second here lets it hide under the taskbar.
+        move_cursor_to_client(user32, hwnd, client_width // 2, max(4, client_height - 18))
         user32.WindowFromPoint.argtypes = [wintypes.POINT]
         user32.WindowFromPoint.restype = wintypes.HWND
         deadline = time.monotonic() + 1.5
         next_reveal = time.monotonic() + 0.28
         found = None
         last_hit = None
+        revalidated = False
         while time.monotonic() < deadline:
             candidate = (visible_child_button_by_id(user32, hwnd, control_id)
                          if control_id is not None else visible_child_button(user32, hwnd, label or ""))
             if candidate is not None:
-                _, (x, y) = candidate
+                button, (x, y) = candidate
                 last_hit = user32.WindowFromPoint(wintypes.POINT(x, y))
-                if last_hit == candidate[0] or user32.IsChild(candidate[0], last_hit):
-                    found = candidate
+                if reachable_click_target(user32, button, x, y):
                     user32.SetCursorPos(x, y)
-                    break
+                    captured = capture_client_frame(user32, gdi32, hwnd, prefer_compositor=True)
+                    # A reveal/hide animation may move or hide the button during
+                    # capture. A previously reachable point is not click proof.
+                    # Retry acquisition only before any input has been sent.
+                    if reachable_click_target(user32, button, x, y):
+                        pre_click = captured
+                        found = candidate
+                        revalidated = True
+                        send_mouse_button(user32, True)
+                        try:
+                            time.sleep(0.050)
+                        finally:
+                            send_mouse_button(user32, False)
+                        time.sleep(0.060)
+                        break
+                    next_reveal = time.monotonic()
             if time.monotonic() >= next_reveal:
-                move_cursor_to_client(user32, hwnd, client_width // 2,
-                                      client_height // 2)
+                move_cursor_to_client(user32, hwnd, client_width // 2, client_height // 2)
                 time.sleep(0.04)
-                move_cursor_to_client(user32, hwnd, client_width // 2,
-                                      max(4, client_height - 18))
+                move_cursor_to_client(user32, hwnd, client_width // 2, max(4, client_height - 18))
                 next_reveal = time.monotonic() + 0.28
             time.sleep(0.02)
-        if found is None:
+        if found is None or pre_click is None:
             identifier = f"id={control_id}" if control_id is not None else label
             state = native_control_state(user32, hwnd, control_id) if control_id is not None else {}
             raise RuntimeError(
                 f"reachable native button not available: {identifier}; "
                 f"last WindowFromPoint hit={int(last_hit or 0)}; state={state}"
             )
-        _, (x, y) = found
-        hit = user32.WindowFromPoint(wintypes.POINT(x, y))
-        if hit != found[0] and not user32.IsChild(found[0], hit):
-            raise RuntimeError(
-                f"native button {control_id if control_id is not None else label} "
-                f"is not reachable at its screen center ({x}, {y}); "
-                f"WindowFromPoint hit={int(hit or 0)}"
-            )
-        pre_click = capture_client_frame(user32, gdi32, hwnd, prefer_compositor=True)
-        time.sleep(0.05)
-        send_mouse_button(user32, True)
-        time.sleep(0.050)
-        send_mouse_button(user32, False)
-        time.sleep(0.060)
     finally:
         user32.SetCursorPos(cursor.x, cursor.y)
-    if pre_click is None:
-        identifier = f"id={control_id}" if control_id is not None else label
-        raise RuntimeError(f"no pre-click compositor frame for button: {identifier}")
     action = observe_viewport_change(
         user32, gdi32, responsive, hwnd, pre_click, title, evidence_path, kind,
         prefer_compositor=True,
     )
+    action["click_target_revalidated_before_input"] = revalidated
     if control_id is not None:
         action["clicked_control_id"] = control_id
         action["native_control_state_after"] = native_control_state(user32, hwnd, control_id)
     return action
+
 
 
 def model_interaction_observe(user32, gdi32, responsive, hwnd: int, baseline: dict,
@@ -2158,6 +2154,28 @@ def self_test() -> int:
             textured[off:off + 4] = bytes((value, 255 - value, value // 2, 0))
     textured_probe = texture_block_metrics(bytes(textured), width, height, 0, width, 0, height)
     assert textured_probe["textured_blocks"] >= 4
+    # A native button can hide/move after the earlier valid hit test while
+    # the compositor capture runs. Reacquire it before sending any pointer input.
+    class ClickTargetProbe:
+        visible = True
+        enabled = True
+        hit = 1014
+        def IsWindowVisible(self, button): return self.visible
+        def IsWindowEnabled(self, button): return self.enabled
+        def WindowFromPoint(self, point): return self.hit
+        def IsChild(self, button, hit): return False
+    probe = ClickTargetProbe()
+    assert reachable_click_target(probe, 1014, 1480, 1358)
+    probe.visible = False  # observed RAW failure: hidden before mouse DOWN
+    assert not reachable_click_target(probe, 1014, 1480, 1358)
+    probe.visible = True
+    probe.hit = 1  # visible but animated away from the sampled point
+    assert not reachable_click_target(probe, 1014, 1480, 1358)
+    probe.hit = 1014
+    probe.enabled = False
+    assert not reachable_click_target(probe, 1014, 1480, 1358)
+    probe.enabled = True
+    assert reachable_click_target(probe, 1014, 1480, 1358)
     print("[PASS] required local user-corpus acceptance self-test v6")
     return 0
 

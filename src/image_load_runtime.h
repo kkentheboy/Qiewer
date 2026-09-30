@@ -20,6 +20,11 @@ struct DecodeRequest {
     bool foregroundPreview = false;
     bool fastBrowsePreview = false;
     std::uint64_t upgradeEpoch = 0u;
+    // Snapshot of ViewerApp content-mutation authority when this decode was queued.
+    // Load generation identifies the file; this revision distinguishes the same
+    // file before/after a user edit so late source/native results cannot overwrite
+    // edited pixels.
+    std::uint64_t contentRevision = 0u;
     UiAsyncTicket ticket;
 };
 
@@ -27,6 +32,7 @@ struct PendingFullUpgradeRequest {
     std::wstring path;
     std::uint64_t generation = 0u;
     std::uint32_t maximumEdge = 0u;
+    std::uint64_t contentRevision = 0u;
     explicit operator bool() const noexcept { return !path.empty() && generation != 0u; }
 };
 
@@ -278,24 +284,32 @@ public:
     }
     void JoinUpgradeWorker() { if (upgradeThread_.joinable()) upgradeThread_.join(); }
 
-    void SchedulePendingFullUpgrade(std::wstring path, std::uint64_t generation, std::uint32_t maximumEdge) {
+    void SchedulePendingFullUpgrade(
+        std::wstring path,
+        std::uint64_t generation,
+        std::uint32_t maximumEdge,
+        std::uint64_t contentRevision) {
         pendingFullUpgradePath_ = std::move(path);
         pendingFullUpgradeGeneration_ = generation;
         pendingFullUpgradeEdge_ = maximumEdge;
+        pendingFullUpgradeContentRevision_ = contentRevision;
     }
     bool HasPendingFullUpgrade() const noexcept { return pendingFullUpgradeGeneration_ != 0u; }
     PendingFullUpgradeRequest TakePendingFullUpgrade() {
         PendingFullUpgradeRequest request{
-            std::move(pendingFullUpgradePath_), pendingFullUpgradeGeneration_, pendingFullUpgradeEdge_};
+            std::move(pendingFullUpgradePath_), pendingFullUpgradeGeneration_, pendingFullUpgradeEdge_,
+            pendingFullUpgradeContentRevision_};
         pendingFullUpgradePath_.clear();
         pendingFullUpgradeGeneration_ = 0u;
         pendingFullUpgradeEdge_ = 0u;
+        pendingFullUpgradeContentRevision_ = 0u;
         return request;
     }
     void ClearPendingFullUpgrade() noexcept {
         pendingFullUpgradePath_.clear();
         pendingFullUpgradeGeneration_ = 0u;
         pendingFullUpgradeEdge_ = 0u;
+        pendingFullUpgradeContentRevision_ = 0u;
     }
 
     void SetRawActualSizeUpgrade(std::wstring path, std::uint64_t generation) {
@@ -348,6 +362,7 @@ private:
     std::wstring pendingFullUpgradePath_;
     std::uint64_t pendingFullUpgradeGeneration_ = 0u;
     std::uint32_t pendingFullUpgradeEdge_ = 0u;
+    std::uint64_t pendingFullUpgradeContentRevision_ = 0u;
     std::wstring rawActualSizeUpgradePath_;
     std::uint64_t rawActualSizeUpgradeGeneration_ = 0u;
 };

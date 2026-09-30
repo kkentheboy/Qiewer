@@ -25,9 +25,6 @@ struct AppSettings {
     int cropJpegQuality = 95;
     int quickJpegQuality = 90;
     int quickPngQuality = 90;
-    int autoOptimizeStrength = 100;
-    int autoOptimizeLuminanceStrength = 100;
-    int autoOptimizeColorStrength = 100;
     int chromaLastCombineMode = 0;  // 0=Replace, 1=Add, 2=Subtract
     int browseSortMode = 0;         // 0=FollowExplorer, 1=NameAsc, 2=NameDesc, 3=ModifiedDesc, 4=ModifiedAsc, 5=SizeDesc, 6=SizeAsc
     int wheelBehavior = 0;           // 0=Zoom, 1=Previous/Next, 2=Long-image scroll
@@ -37,6 +34,12 @@ struct AppSettings {
     bool rotateAutoSave = false;
     bool autoFit = true;
     bool fileDetailsHidden = false;
+    bool thumbnailSidebarExpanded = true;
+    int thumbnailSidebarWidth = 280;
+    int thumbnailSortMode = 0;
+    std::wstring thumbnailRecentFolders;
+    std::wstring thumbnailFrequentFolders;
+    std::wstring thumbnailFavoriteFolders;
     bool toolbarShowOnStartup = false;
     bool toolbarAutoHideEnabled = true;
     double toolbarAutoHideSeconds = 0.25;

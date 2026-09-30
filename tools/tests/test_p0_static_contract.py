@@ -83,13 +83,13 @@ check('detection_.boundaries, 0' in preview_rects and
 
 # Model3D is a standalone single-file viewer, like PDF. Ordinary Next/Previous
 # and the F thumbnail wall are 2D-image-only; explicit model opens use a new Qiewer window.
-navigate = main[main.index('void Navigate(int direction)'):main.index('void NavigateToFromThumbnail')]
+navigate = main[main.index('void Navigate(int direction)'):main.index('void NavigateSingleComparePane')]
 check('if (CurrentFileUsesStandaloneViewer()) return;' in navigate and
       'const BrowseContentKind targetKind = BrowseContentKind::Image2D;' in navigate,
       'PDF/3D standalone viewers still participate in ordinary folder Next/Previous navigation')
 thumb_start = main.index('const std::vector<std::size_t>& NormalThumbnailBrowserCandidateIndices() const')
 thumb_candidates = main[thumb_start:thumb_start + 6000]
-check('BrowseContentKindForPath(files_[i]) != BrowseContentKind::Image2D' in thumb_candidates and
+check('BrowseContentKindForPath(sourceFiles[i]) != BrowseContentKind::Image2D' in thumb_candidates and
       'thumbnailContentTypeChangeAuthorized_' not in main,
       'normal F-thumbnail browser still exposes PDF/3D standalone content')
 navigate_to_start = main.index('void NavigateTo(size_t index)')

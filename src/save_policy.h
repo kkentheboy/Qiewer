@@ -36,9 +36,6 @@ struct SavePolicyDecision {
 };
 
 SavePolicyDecision ResolveSavePolicy(const SavePolicyInput& input);
-bool CanUseLosslessSourceTransform(
-    bool imageMatchesSource,
-    bool autoOptimizeEnabled,
-    int autoOptimizeStrength);
+bool CanUseLosslessSourceTransform(bool imageMatchesSource);
 
 }  // namespace fasticc

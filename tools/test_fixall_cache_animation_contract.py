@@ -110,9 +110,11 @@ assert 'StopSequenceTimer()' in wm_size
 assert 'resumeGifAfterMinimize_' in wm_size
 assert 'resumeSequenceAfterMinimize_' in wm_size
 
-# Repeated wheel adjustments defer the expensive settings flush.
-wheel = section(MAIN, 'bool HandleStrengthSliderWheel', 'bool ResetStrengthSliderFromPoint')
-assert 'QueueSettingsSave()' in wheel
+# EditWorkspace parameter wheel adjustments are session-local edits, not persisted legacy settings.
+wheel = section(MAIN, 'void StepEditorParameter(HWND control, int direction)', 'void ResetEditorParameter(HWND control)')
+assert 'SetEditorParameterValue' in wheel
+assert 'Session().Checkpoint' in wheel
+assert 'QueueSettingsSave()' not in wheel
 assert 'SaveSettings' not in wheel
 
 # Monitor-colour animation conversion is done once off the playback hot path.

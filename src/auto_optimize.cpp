@@ -245,19 +245,7 @@ inline bool InGamutLinear(float lr, float lg, float lb, float eps = 1e-6f) {
            lb >= -eps && lb <= 1.0f + eps;
 }
 
-inline std::array<float, 3> RgbToYCrCb(float r, float g, float b) {
-    const float y = 0.299f * r + 0.587f * g + 0.114f * b;
-    const float cr = (r - y) * 0.713f + 128.0f / 255.0f;
-    const float cb = (b - y) * 0.564f + 128.0f / 255.0f;
-    return {y, cr, cb};
-}
 
-inline std::array<float, 3> YCrCbToRgb(float y, float cr, float cb) {
-    const float r = y + 1.402f * (cr - 128.0f / 255.0f);
-    const float g = y - 0.344136f * (cb - 128.0f / 255.0f) - 0.714136f * (cr - 128.0f / 255.0f);
-    const float b = y + 1.772f * (cb - 128.0f / 255.0f);
-    return {Clamp01(r), Clamp01(g), Clamp01(b)};
-}
 
 void CopyStaticImageMetadata(const DecodedImage& source, DecodedImage& target) {
     target.width = source.width;

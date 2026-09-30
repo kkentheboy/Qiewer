@@ -16,12 +16,6 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
             return L"以当前图片进入统一对比；所有分栏都可替换图片，也可自动接入其他普通 Qiewer 窗口并同步缩放、平移。";
         case TooltipId::AutoOptimize:
             return L"自动调整白平衡、明暗与对比度。";
-        case TooltipId::OptimizeMaster:
-            return L"控制全部自动优化结果与原图的混合强度。";
-        case TooltipId::OptimizeLuminance:
-            return L"控制亮度、层次和对比关系的优化强度。";
-        case TooltipId::OptimizeColor:
-            return L"控制白平衡和颜色校正强度。";
         case TooltipId::CustomUnitPixels:
             return L"填写的是最大像素尺寸；原图更小时保持原有像素，不会自动放大。";
         case TooltipId::CustomUnitCentimeters:

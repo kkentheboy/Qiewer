@@ -327,7 +327,6 @@ bool D3D11PreviewRenderer::CreateTargets(unsigned w,unsigned h){
 
 void D3D11PreviewRenderer::Resize(unsigned w,unsigned h){w=std::max(1u,w);h=std::max(1u,h);if(w==width_&&h==height_&&rtv_)return;width_=w;height_=h;ClampImagePan();if(!swap_)return;ctx_->OMSetRenderTargets(0,nullptr,nullptr);rtv_.Reset();dsv_.Reset();depth_.Reset();pickDepth_.Reset();if(SUCCEEDED(swap_->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0)))CreateTargets(w,h);}
 
-static unsigned MipCount(unsigned w,unsigned h){unsigned n=1;while(w>1||h>1){w=std::max(1u,w/2);h=std::max(1u,h/2);++n;}return n;}
 
 #pragma pack(push,1)
 struct DdsPixelFormat { uint32_t size,flags,fourCC,rgbBitCount,rMask,gMask,bMask,aMask; };

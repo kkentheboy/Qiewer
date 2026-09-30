@@ -156,7 +156,8 @@ LRESULT CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
             if (state->tooltip) {
                 SendMessageW(state->tooltip, TTM_SETMAXTIPWIDTH, 0, U(420));
-                SendMessageW(state->tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 350);
+                SendMessageW(state->tooltip, TTM_SETDELAYTIME, TTDT_INITIAL, 500);
+                SendMessageW(state->tooltip, TTM_SETDELAYTIME, TTDT_RESHOW, 500);
             }
 
             const DWORD labelStyle = WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE;

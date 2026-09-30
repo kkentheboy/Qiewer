@@ -21,7 +21,7 @@ assert 'const bool showDifference = IsCompareVisualMode()' in draw, \
     'compression comparison must draw its generated heatmap bitmap'
 assert 'waitForOriginalEnter' in draw and 'CompressionResultVisualSide(finalSide)' in draw, \
     'compression result must keep its reserved right-pane presentation state'
-assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRightChrome) DrawComparePaneInfo(pane, side);' in draw, \
+assert 'suppressCompressionRightChrome' in draw and 'if (!suppressCompressionRightChrome &&' in draw and 'DrawComparePaneInfo(pane, side);' in draw, \
     'reserved compression result pane must remain fully blank before result commit'
 
 compare_side = section('D2D1_RECT_F CurrentCompareVisualSide', 'float CompareEnterVisualOpacity')
@@ -52,7 +52,7 @@ assert 'ExitCompressionCompareTransition();' in cancel, \
     'cancellation must clear staged compression transition animation state'
 
 custom_dialog = section('void StartCustomCompression()', 'void StartCustomCompressionFromCrop(')
-assert custom_dialog.index('BeginCompressionCompareTransition(sourcePath, currentImage_, sourceIdentity.basic.fileSize, true);') < \
+assert custom_dialog.index('BeginCompressionCompareTransition(sourcePath, currentImage_, sourceIdentity.fileSize, true);') < \
        custom_dialog.index('ShowCustomCompressionDialog'), \
     'custom compression must reserve the original-left/result-right layout before its settings dialog opens'
 

@@ -138,7 +138,7 @@
         return startupControlsVisible_ && (currentImage_ || IsCompareVisualMode() ||
             pdfRuntime_.DocumentActive() ||
             advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-            advancedPreviewHdrAutoPending_ || modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
+            modelStaticPreviewActive_ || modelRealtimeActivationPending_ ||
             CurrentBrowseContentIsModel() ||
             (startupToolbarPreferencePending_ && startupHasInitialPath_));
     }

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,6 +11,7 @@ SESSION_H = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 SESSION_CPP = (ROOT / 'src/edit_session.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
 CORE = (ROOT / 'tools/tests/test_core.cpp').read_text(encoding='utf-8-sig')
+OP_GATE = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8-sig')
 
 def body(signature: str, next_signature: str | None = None) -> str:
     start = MAIN.find(signature)
@@ -33,7 +34,7 @@ for retired_from_tools in ('kOperationCrop', 'kOperationInvert', 'kOperationReda
     assert retired_from_tools not in ops, retired_from_tools
 
 # Edit workspace owns five tool states, top options and session-level bottom controls.
-for token in ('L"自动优化"', 'L"颜色调整"', 'L"裁剪缩放"', 'L"抠像"', 'L"批注打码"'):
+for token in ('L"自动优化"', 'L"颜色调整"', 'L"裁剪"', 'L"抠像"', 'L"批注打码"'):
     assert token in body('void EnsureEditorWorkspaceControls()', 'void CreateToolbarButtons()'), token
 for token in ('L"退出"', 'L"保存"', 'L"保存副本"', 'L"撤回"', 'L"重做"'):
     assert token in body('void EnsureEditorWorkspaceControls()', 'void CreateToolbarButtons()'), token
@@ -71,14 +72,22 @@ worker = body('void StartRecipeSaveWorker()', 'void RequestRecipeSaveWorkerStop(
 assert 'result->editSessionSave' in worker
 assert 'fasticc::RenderEditSession(' in worker
 assert 'result->renderSourcePath' in worker
-queue = body('bool QueueEditSessionSave(', 'bool QueueRecipeSave(')
+queue = body('bool QueueEditCommit(', 'bool QueueRecipeSave(')
 assert 'editWorkspaceRuntime_.Session().State()' in queue and 'editWorkspaceRuntime_.Session().Revision()' in queue
 assert 'result->editSessionState = state;' in queue
 assert 'result->renderSourcePath = editWorkspaceRuntime_.OriginalDiskPath();' in queue
+assert 'result->editCommitRequest = request;' in queue
+assert 'editCommitCoordinator_.Begin(' in queue
 ready = body('void HandleRecipeSaveReady(', 'bool CurrentSaveCanOverwrite(')
 assert 'editWorkspaceRuntime_.Session().MarkSavedState' in ready
 assert 'editWorkspaceRuntime_.AdoptOriginalDiskPath(result->backupPath)' in ready
 assert 'BeginEditWorkspaceExitAnimation();' in ready
+assert 'commitRequest.exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess' in ready
+assert 'editWorkspaceRuntime_.Session().Revision() == result->recipeRevision' in ready
+assert '!editWorkspaceRuntime_.Session().HasUnsavedChanges()' in ready
+assert 'commitRequest.undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary' in ready
+assert 'InstallDiskCommitUndoBoundary(' in ready
+assert 'case kEditorSaveCopy:' in MAIN and 'QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());' in MAIN
 
 # Mask/annotation use original-image coordinates and remain editable objects.
 mouse = body('void HandleLeftButtonDown(', 'void HandleMouseMove(')
@@ -92,13 +101,41 @@ assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
 keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
-assert 'QueueEditSessionSave' in keys and 'RequestExitEditWorkspace' in keys
+assert 'QueueEditCommit' in keys and 'RequestExitEditWorkspace' in keys
+assert 'if (!CurrentOperationGate().CanMutateImage().allowed) {' in keys
+assert 'state.editSaveBusy = editWorkspaceRuntime_.SaveBusy();' in MAIN
+assert 'if (state_.editSaveBusy) return Block(OperationGateBlock::EditSaveBusy);' in OP_GATE
+assert "if (key == '0') { SetFitMode(); return; }" in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 
 # C is the single ordinary crop shortcut: it selects Edit Crop and never enters the legacy WorkspaceMode::Crop path.
 keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
 assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
 assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace()')
+assert 'void EnterQuickAutoOptimize()' in MAIN
+assert "if (noModifiers && key == 'O'" in MAIN
+assert "if (noModifiers && key == 'C'" in MAIN
+assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN
+assert 'QueueQuickEditSaveAndExit(QuickEditAction::Crop)' in MAIN
+assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' in MAIN
+# Auto Optimize admission is intentionally narrow: JPEG/PNG only and <= 30MP.
+assert 'kAutoOptimizeMaximumPixels = 30ull * 1000ull * 1000ull' in MAIN
+assert 'bool CurrentAutoOptimizeEligible(std::wstring* reason = nullptr) const' in MAIN
+eligibility = body('bool CurrentAutoOptimizeEligible(', 'void EnterQuickAutoOptimize()')
+for token in ('L".jpg"', 'L".jpeg"', 'L".png"', 'kAutoOptimizeMaximumPixels',
+              'L"自动优化仅支持 JPG/PNG 图片"', 'L"自动优化仅支持 30MP 以内的 JPG/PNG 图片（当前 "'):
+    assert token in eligibility, token
+quick_auto = body('void EnterQuickAutoOptimize()', 'bool EnterEditWorkspace()')
+assert 'CurrentAutoOptimizeEligible(&reason)' in quick_auto and 'ShowToast(reason, 2600u)' in quick_auto
+select_tool = body('void SelectEditTool(', 'void ClearEditBrowseFrameSnapshot()')
+assert 'tool == fasticc::EditTool::AutoOptimize' in select_tool
+assert 'CurrentAutoOptimizeEligible(&reason)' in select_tool
+assert 'SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);' in MAIN
+entry = body('bool EnterEditWorkspace()', 'void LeaveEditWorkspaceNow()')
+assert 'BeginToolbarContentTransition()' not in entry
+assert 'BeginEditWorkspacePresentationBarrier();' in entry
+assert 'CommitEditWorkspacePresentationBarrier();' in entry
+assert 'kEditWorkspaceEnterVisualDurationMs = 200' in MAIN
 assert 'kOperationCrop' not in MAIN
 # Legacy ConfirmCrop is retained only as the Custom Compression crop authority.
 legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
@@ -106,9 +143,20 @@ assert 'workspaceMode_ != WorkspaceMode::Crop' in legacy_crop
 assert '!customCompressionCrop_' in legacy_crop
 assert 'ConfirmEditorCrop();' not in legacy_crop
 editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop()')
-assert 'fasticc::CanScaleImage' in editor_crop
-assert 'ConfirmLargeCropScalePrompt' in editor_crop
+assert 'next.scale = 1.0;' in editor_crop
+assert 'ReadCropScaleFactor' not in editor_crop
+assert 'ConfirmLargeCropScalePrompt' not in editor_crop
 assert 'ResolveEditRecipeDimensions' in editor_crop
+
+# Immediate Ctrl+I is a semantic toggle, not a pointer-identity toggle. Proxy/detail replacement may change currentImage_.
+invert = body('void InvertCurrentImage()', 'void ApplyDetectedEditors(')
+assert 'currentImage_ == invertToggleResultImage_' not in invert
+assert 'undoStack_.size() == invertToggleUndoDepth_' in invert
+assert invert.index('if (invertToggleArmed_') < invert.index('if (!CurrentOperationGate().CanMutateImage().allowed) return;'), \
+    'armed Ctrl+I toggle-back must run before the shared mutation gate'
+assert 'invertToggleLoadGeneration_ == imageLoad_.CurrentGeneration()' in invert
+assert 'SamePath(invertToggleSourcePath_, CurrentSourcePath())' in invert
+assert 'contentMutationRevision_ == invertToggleContentRevision_' in invert
 
 # Annotation move has explicit commit/cancel paths; capture loss must cancel instead of checkpointing.
 assert 'void ConfirmEditorAnnotationMove()' in MAIN

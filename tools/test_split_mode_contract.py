@@ -32,8 +32,8 @@ first_group = '''        add(kOperationCompare, L"对比");
         add(kOperationSplit, L"切割拼图");
         items.push_back(ContextPopupItem{0u, L"", false, true});'''
 need(first_group in main, "切割拼图 is not in the approved 工具 workflow group")
-need('editorToolCropButton_ = CreateOwnerButton(L"裁剪缩放"' in main,
-     "裁剪缩放 is missing from the independent 编辑 workspace")
+need('editorToolCropButton_ = CreateOwnerButton(L"裁剪"' in main,
+     "裁剪 is missing from the independent 编辑 workspace")
 need("WorkspaceMode::Split" in main and '#include "split_ui.inc"' in main,
      "Split workspace/UI integration is missing")
 for source in ("src/split_detector.cpp", "src/split_session.cpp", "src/split_ui.inc"):

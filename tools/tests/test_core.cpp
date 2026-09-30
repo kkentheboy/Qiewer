@@ -583,10 +583,8 @@ void TestApngRuntime() {
 
 void TestSavePolicy() {
     using namespace fasticc;
-    CHECK(CanUseLosslessSourceTransform(true, false, 100));
-    CHECK(CanUseLosslessSourceTransform(true, true, 0));
-    CHECK(!CanUseLosslessSourceTransform(true, true, 1));
-    CHECK(!CanUseLosslessSourceTransform(false, false, 0));
+    CHECK(CanUseLosslessSourceTransform(true));
+    CHECK(!CanUseLosslessSourceTransform(false));
 
     auto decision = ResolveSavePolicy({
         SaveSourceKind::StaticRaster, true, true, false, false, true});

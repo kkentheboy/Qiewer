@@ -2,8 +2,13 @@
 
 #include "file_identity.h"
 #include "file_scan.h"
+#include "image_types.h"
 #include "ui_async_gate.h"
 
+#include <shlwapi.h>
+
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -17,8 +22,64 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <filesystem>
+#include <cwctype>
 
 namespace fasticc {
+
+enum class ThumbnailSortMode : std::uint8_t {
+    Explorer = 0, NameAscending, NameDescending, CreatedDescending, CreatedAscending,
+    ModifiedDescending, ModifiedAscending, SizeDescending, SizeAscending,
+    PixelCountDescending, PixelCountAscending, WidthDescending, WidthAscending,
+    HeightDescending, HeightAscending, ExtensionAscending, ExtensionDescending
+};
+
+enum class ThumbnailOrientationFilter : std::uint8_t { Any = 0, Landscape, Portrait, Square };
+
+struct ThumbnailFilterState {
+    std::wstring filenameQuery;
+    std::wstring extension;
+    int createdWithinDays = 0;
+    int modifiedWithinDays = 0;
+    std::uint64_t minimumBytes = 0u;
+    std::uint64_t maximumBytes = 0u;
+    std::uint32_t minimumWidth = 0u;
+    std::uint32_t maximumWidth = 0u;
+    std::uint32_t minimumHeight = 0u;
+    std::uint32_t maximumHeight = 0u;
+    std::uint64_t minimumPixels = 0u;
+    std::uint64_t maximumPixels = 0u;
+    ThumbnailOrientationFilter orientation = ThumbnailOrientationFilter::Any;
+    int aspectClass = 0; // 0=any, 1=1:1, 2=4:3, 3=3:2, 4=16:9
+    bool similarityEnabled = false;
+
+    bool Active() const noexcept {
+        return !filenameQuery.empty() || !extension.empty() || createdWithinDays > 0 || modifiedWithinDays > 0 ||
+            minimumBytes || maximumBytes || minimumWidth || maximumWidth || minimumHeight || maximumHeight ||
+            minimumPixels || maximumPixels || orientation != ThumbnailOrientationFilter::Any || aspectClass != 0;
+    }
+};
+
+struct ThumbnailFileMetadata {
+    std::uint64_t fileSize = 0u;
+    std::uint64_t modified = 0u;
+    std::uint64_t created = 0u;
+    std::uint32_t width = 0u;
+    std::uint32_t height = 0u;
+    bool dimensionsKnown = false;
+};
+
+struct ThumbnailSimilaritySignature {
+    std::uint64_t dHash = 0u;
+    // Keep a tiny luminance thumbnail in addition to dHash. dHash is intentionally
+    // contrast/edge oriented and can tie on very different photos; the 8x8 grid
+    // gives the ranker a cheap global-tone/shape signal without a full decode.
+    std::array<std::uint8_t, 64> luminanceGrid{};
+    std::array<std::uint16_t, 18> colorHistogram{};
+    std::uint64_t fileSize = 0u;
+    std::uint64_t modified = 0u;
+    bool valid = false;
+};
 
 struct FolderScanRequest {
     std::uint64_t generation = 0u;
@@ -27,6 +88,12 @@ struct FolderScanRequest {
     bool preferRasterCompanion = true;
     bool includeCurrentIfMissing = true;
     bool refresh = false;
+    bool thumbnailOnly = false;
+    // Reuse the existing folder-scan worker for optional recursive filename search.
+    // No UI-thread recursion and no second scheduler/scan authority.
+    bool thumbnailRecursiveSearch = false;
+    std::wstring thumbnailSearchQuery;
+    bool invalidateThumbnailRecursiveSearchCacheRoot = false;
     BrowseSortMode sortMode = BrowseSortMode::FollowExplorer;
     std::vector<std::pair<std::wstring, FileIdentityRecord>> refreshCacheBaselines;
 };
@@ -45,6 +112,7 @@ struct InitialPathResolveRequest {
 // cancellation authority, request queues and folder indexes.
 class FolderBrowseRuntime {
 public:
+    ~FolderBrowseRuntime() { RequestSimilarityWorkersStop(); JoinSimilarityWorkers(); }
     // ---- Scan authority / status ----
     std::uint64_t CurrentScanGeneration() const noexcept { return scanGeneration_.load(std::memory_order_acquire); }
     std::uint64_t NextScanGeneration() noexcept { return scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u; }
@@ -85,6 +153,184 @@ public:
         deferredFolderScanGeneration_ = 0u;
         deferredFolderScanMessageQueued_ = false;
         return result;
+    }
+
+    // ---- In-app thumbnail browser navigation/query state ----
+    void InitializeThumbnailNavigation(const std::wstring& directory,
+                                       const std::wstring& recentSerialized,
+                                       const std::wstring& frequentSerialized) {
+        if (thumbnailNavigationInitialized_) return;
+        thumbnailNavigationInitialized_ = true;
+        thumbnailDirectory_ = directory;
+        if (!directory.empty()) {
+            thumbnailHistory_.push_back(directory);
+            thumbnailVisitSession_ = 1u;
+            TouchRecentFolder(directory);
+        }
+        DecodeRecentFolders(recentSerialized);
+        DecodeFrequentFolders(frequentSerialized);
+    }
+    const std::wstring& ThumbnailDirectory() const noexcept { return thumbnailDirectory_; }
+    const std::vector<std::wstring>& ThumbnailRecentFolders() const noexcept { return thumbnailRecentFolders_; }
+    std::vector<std::wstring> ThumbnailFrequentFolders() const {
+        std::vector<std::pair<std::wstring,int>> ranked;
+        ranked.reserve(thumbnailFrequentCounts_.size());
+        for (const auto& entry : thumbnailFrequentCounts_) if (entry.second > 0) ranked.push_back(entry);
+        std::stable_sort(ranked.begin(), ranked.end(), [&](const auto& a, const auto& b) {
+            if (a.second != b.second) return a.second > b.second;
+            // Equal-frequency rows must not reshuffle merely because navigation
+            // touched the legacy Recent list. Use a deterministic natural path
+            // tie-break so only actual image-open counts affect ranking.
+            const std::wstring ad = thumbnailFrequentDisplay_.count(a.first) ? thumbnailFrequentDisplay_.at(a.first) : a.first;
+            const std::wstring bd = thumbnailFrequentDisplay_.count(b.first) ? thumbnailFrequentDisplay_.at(b.first) : b.first;
+            const int logical = StrCmpLogicalW(ad.c_str(), bd.c_str());
+            return logical != 0 ? logical < 0 : _wcsicmp(ad.c_str(), bd.c_str()) < 0;
+        });
+        std::vector<std::wstring> out;
+        for (const auto& entry : ranked) { if (out.size() >= 8u) break; out.push_back(entry.first); }
+        return out;
+    }
+    bool NavigateThumbnailDirectory(std::wstring directory, bool pushHistory = true) {
+        if (directory.empty()) return false;
+        directory = std::filesystem::path(directory).lexically_normal().wstring();
+        if (pushHistory) {
+            if (thumbnailHistoryCursor_ + 1u < thumbnailHistory_.size())
+                thumbnailHistory_.erase(thumbnailHistory_.begin() + static_cast<std::ptrdiff_t>(thumbnailHistoryCursor_ + 1u), thumbnailHistory_.end());
+            if (thumbnailHistory_.empty() || FolderKey(thumbnailHistory_.back()) != FolderKey(directory)) thumbnailHistory_.push_back(directory);
+            thumbnailHistoryCursor_ = thumbnailHistory_.empty() ? 0u : thumbnailHistory_.size() - 1u;
+        }
+        thumbnailDirectory_ = std::move(directory);
+        ++thumbnailVisitSession_;
+        TouchRecentFolder(thumbnailDirectory_);
+        return true;
+    }
+    std::optional<std::wstring> ThumbnailBackFolder() {
+        if (thumbnailHistory_.empty() || thumbnailHistoryCursor_ == 0u) return std::nullopt;
+        --thumbnailHistoryCursor_;
+        NavigateThumbnailDirectory(thumbnailHistory_[thumbnailHistoryCursor_], false);
+        return thumbnailDirectory_;
+    }
+    std::optional<std::wstring> ThumbnailForwardFolder() {
+        if (thumbnailHistory_.empty() || thumbnailHistoryCursor_ + 1u >= thumbnailHistory_.size()) return std::nullopt;
+        ++thumbnailHistoryCursor_;
+        NavigateThumbnailDirectory(thumbnailHistory_[thumbnailHistoryCursor_], false);
+        return thumbnailDirectory_;
+    }
+    bool ThumbnailCanGoBack() const noexcept { return !thumbnailHistory_.empty() && thumbnailHistoryCursor_ > 0u; }
+    bool ThumbnailCanGoForward() const noexcept { return !thumbnailHistory_.empty() && thumbnailHistoryCursor_ + 1u < thumbnailHistory_.size(); }
+    void RecordThumbnailFolderFileOpen(const std::wstring& directory) {
+        if (directory.empty()) return;
+        // Count actual image opens, not merely one visit per folder session.
+        // Opening three images from the same folder must contribute three uses.
+        const std::wstring key = FolderKey(directory);
+        auto found = thumbnailFrequentCounts_.find(key);
+        if (found == thumbnailFrequentCounts_.end()) thumbnailFrequentCounts_[key] = 1;
+        else ++found->second;
+        thumbnailFrequentDisplay_[key] = directory;
+        TouchRecentFolder(directory);
+    }
+    std::wstring EncodeThumbnailRecentFolders() const {
+        std::wstring out;
+        for (const auto& path : thumbnailRecentFolders_) { if (!out.empty()) out += L"|"; out += path; }
+        return out;
+    }
+    std::wstring EncodeThumbnailFrequentFolders() const {
+        std::wstring out;
+        for (const auto& entry : thumbnailFrequentCounts_) {
+            const auto display = thumbnailFrequentDisplay_.find(entry.first);
+            if (display == thumbnailFrequentDisplay_.end()) continue;
+            if (!out.empty()) out += L"|";
+            out += display->second + L"\t" + std::to_wstring(entry.second);
+        }
+        return out;
+    }
+    ThumbnailFilterState& ThumbnailFilter() noexcept { return thumbnailFilter_; }
+    const ThumbnailFilterState& ThumbnailFilter() const noexcept { return thumbnailFilter_; }
+    ThumbnailSortMode ThumbnailSort() const noexcept { return thumbnailSort_; }
+    void SetThumbnailSort(ThumbnailSortMode value) noexcept { thumbnailSort_ = value; }
+    void ClearThumbnailFilter() {
+        // Search and similarity are top-level controls, not members of the Filter
+        // pop-up. "清除全部筛选" must not silently clear either of them.
+        const std::wstring query = thumbnailFilter_.filenameQuery;
+        const bool similarity = thumbnailFilter_.similarityEnabled;
+        thumbnailFilter_ = ThumbnailFilterState{};
+        thumbnailFilter_.filenameQuery = query;
+        thumbnailFilter_.similarityEnabled = similarity;
+    }
+
+    void UpsertThumbnailMetadata(const std::wstring& path, const ThumbnailFileMetadata& metadata) {
+        if (path.empty()) return;
+        thumbnailMetadata_[FolderKey(path)] = metadata;
+    }
+    std::optional<ThumbnailFileMetadata> FindThumbnailMetadata(const std::wstring& path) const {
+        const auto found = thumbnailMetadata_.find(FolderKey(path));
+        return found == thumbnailMetadata_.end() ? std::nullopt : std::optional<ThumbnailFileMetadata>(found->second);
+    }
+    void UpdateThumbnailDimensions(const std::wstring& path, std::uint32_t width, std::uint32_t height) {
+        if (path.empty() || width == 0u || height == 0u) return;
+        auto& metadata = thumbnailMetadata_[FolderKey(path)];
+        metadata.width = width; metadata.height = height; metadata.dimensionsKnown = true;
+    }
+
+    // Similarity workers consume only already-decoded thumbnail/proxy pixels. They never
+    // touch the filesystem or invoke a full-resolution decoder.
+    void EnsureSimilarityWorkersStarted(std::function<void()> notify) {
+        std::lock_guard<std::mutex> lock(similarityMutex_);
+        similarityNotify_ = std::move(notify);
+        if (!similarityThreads_.empty()) return;
+        similarityStop_ = false;
+        for (std::size_t i = 0; i < 2u; ++i) similarityThreads_.emplace_back([this] { SimilarityWorkerLoop(); });
+    }
+    std::uint64_t AdvanceSimilarityGeneration() {
+        const auto generation = similarityGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        std::lock_guard<std::mutex> lock(similarityMutex_);
+        similarityQueue_.clear();
+        similarityQueuedKeys_.clear();
+        similarityNotificationQueued_.store(false, std::memory_order_release);
+        return generation;
+    }
+    std::uint64_t SimilarityGeneration() const noexcept { return similarityGeneration_.load(std::memory_order_acquire); }
+    void QueueSimilarity(const std::wstring& path, const std::shared_ptr<DecodedImage>& image,
+                         std::uint64_t fileSize, std::uint64_t modified, std::uint64_t generation) {
+        if (path.empty() || !image || image->width == 0u || image->height == 0u || generation != SimilarityGeneration()) return;
+        const std::wstring key = FolderKey(path);
+        {
+            std::lock_guard<std::mutex> lock(similarityMutex_);
+            const auto cached = similarityCache_.find(key);
+            if (cached != similarityCache_.end() && cached->second.valid && cached->second.fileSize == fileSize && cached->second.modified == modified) return;
+            if (similarityQueuedKeys_.count(key) != 0u) return;
+            similarityQueuedKeys_.insert(key);
+            similarityQueue_.push_back(SimilarityWork{generation, path, key, image, fileSize, modified});
+        }
+        similarityCondition_.notify_one();
+    }
+    std::optional<ThumbnailSimilaritySignature> FindSimilaritySignature(const std::wstring& path,
+        std::uint64_t fileSize, std::uint64_t modified) const {
+        std::lock_guard<std::mutex> lock(similarityMutex_);
+        const auto found = similarityCache_.find(FolderKey(path));
+        if (found == similarityCache_.end() || !found->second.valid ||
+            found->second.fileSize != fileSize || found->second.modified != modified) return std::nullopt;
+        return found->second;
+    }
+    std::size_t SimilarityReadyCount(const std::vector<std::wstring>& paths) const {
+        std::lock_guard<std::mutex> lock(similarityMutex_);
+        std::size_t ready = 0u;
+        for (const auto& path : paths) {
+            const auto meta = thumbnailMetadata_.find(FolderKey(path));
+            const auto sig = similarityCache_.find(FolderKey(path));
+            if (meta != thumbnailMetadata_.end() && sig != similarityCache_.end() && sig->second.valid &&
+                sig->second.fileSize == meta->second.fileSize && sig->second.modified == meta->second.modified) ++ready;
+        }
+        return ready;
+    }
+    void AcknowledgeSimilarityNotification() noexcept { similarityNotificationQueued_.store(false, std::memory_order_release); }
+    void RequestSimilarityWorkersStop() {
+        { std::lock_guard<std::mutex> lock(similarityMutex_); similarityStop_ = true; similarityQueue_.clear(); }
+        similarityCondition_.notify_all();
+    }
+    void JoinSimilarityWorkers() {
+        for (auto& worker : similarityThreads_) if (worker.joinable()) worker.join();
+        similarityThreads_.clear();
     }
 
     // ---- Initial-path authority / feedback ----
@@ -235,6 +481,119 @@ public:
     }
 
 private:
+    struct SimilarityWork {
+        std::uint64_t generation = 0u;
+        std::wstring path;
+        std::wstring key;
+        std::shared_ptr<DecodedImage> image;
+        std::uint64_t fileSize = 0u;
+        std::uint64_t modified = 0u;
+    };
+    static std::wstring FolderKey(const std::wstring& path) {
+        std::wstring key = std::filesystem::path(path).lexically_normal().wstring();
+        std::transform(key.begin(), key.end(), key.begin(), [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+        return key;
+    }
+    void TouchRecentFolder(const std::wstring& directory) {
+        if (directory.empty()) return;
+        const std::wstring key = FolderKey(directory);
+        thumbnailRecentFolders_.erase(std::remove_if(thumbnailRecentFolders_.begin(), thumbnailRecentFolders_.end(),
+            [&](const auto& p) { return FolderKey(p) == key; }), thumbnailRecentFolders_.end());
+        thumbnailRecentFolders_.insert(thumbnailRecentFolders_.begin(), directory);
+        if (thumbnailRecentFolders_.size() > 8u) thumbnailRecentFolders_.resize(8u);
+    }
+    void DecodeRecentFolders(const std::wstring& serialized) {
+        std::size_t start = 0u;
+        while (start <= serialized.size() && thumbnailRecentFolders_.size() < 8u) {
+            const auto end = serialized.find(L'|', start);
+            const std::wstring path = serialized.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+            if (!path.empty()) TouchRecentFolder(path);
+            if (end == std::wstring::npos) break; start = end + 1u;
+        }
+    }
+    void DecodeFrequentFolders(const std::wstring& serialized) {
+        std::size_t start = 0u;
+        while (start <= serialized.size()) {
+            const auto end = serialized.find(L'|', start);
+            const std::wstring item = serialized.substr(start, end == std::wstring::npos ? std::wstring::npos : end - start);
+            const auto tab = item.rfind(L'\t');
+            if (tab != std::wstring::npos && tab > 0u) {
+                const std::wstring path = item.substr(0u, tab);
+                try {
+                    const int count = std::max(0, std::stoi(item.substr(tab + 1u)));
+                    const std::wstring key = FolderKey(path);
+                    thumbnailFrequentCounts_[key] = count;
+                    thumbnailFrequentDisplay_[key] = path;
+                } catch (...) {}
+            }
+            if (end == std::wstring::npos) break; start = end + 1u;
+        }
+    }
+    static ThumbnailSimilaritySignature ComputeSimilarity(const SimilarityWork& work) {
+        ThumbnailSimilaritySignature signature{};
+        signature.fileSize = work.fileSize; signature.modified = work.modified;
+        if (!work.image || work.image->width == 0u || work.image->height == 0u) return signature;
+        const auto& preferred = !work.image->displayPixels.empty() ? work.image->displayPixels : work.image->srgbPixels;
+        if (preferred.size() < static_cast<std::size_t>(work.image->width) * work.image->height * 4u) return signature;
+        const auto sampleGray = [&](std::uint32_t x, std::uint32_t y) -> int {
+            x = std::min(x, work.image->width - 1u); y = std::min(y, work.image->height - 1u);
+            const std::size_t offset = (static_cast<std::size_t>(y) * work.image->width + x) * 4u;
+            return (static_cast<int>(preferred[offset]) * 29 + static_cast<int>(preferred[offset + 1u]) * 150 +
+                    static_cast<int>(preferred[offset + 2u]) * 77) >> 8;
+        };
+        std::uint64_t hash = 0u; std::size_t bit = 0u;
+        for (std::uint32_t y = 0u; y < 8u; ++y) {
+            for (std::uint32_t x = 0u; x < 8u; ++x, ++bit) {
+                const std::uint32_t yPos = (y * (work.image->height - 1u)) / 7u;
+                const std::uint32_t x0 = (x * (work.image->width - 1u)) / 8u;
+                const std::uint32_t x1 = ((x + 1u) * (work.image->width - 1u)) / 8u;
+                if (sampleGray(x0, yPos) < sampleGray(x1, yPos)) hash |= (std::uint64_t{1} << bit);
+                const std::uint32_t gridX = (x * (work.image->width - 1u)) / 7u;
+                signature.luminanceGrid[bit] = static_cast<std::uint8_t>(sampleGray(gridX, yPos));
+            }
+        }
+        signature.dHash = hash;
+        std::array<std::uint32_t,18> bins{}; std::uint32_t samples = 0u;
+        for (std::uint32_t gy = 0u; gy < 8u; ++gy) for (std::uint32_t gx = 0u; gx < 8u; ++gx) {
+            const std::uint32_t y = (gy * (work.image->height - 1u)) / 7u;
+            const std::uint32_t x = (gx * (work.image->width - 1u)) / 7u;
+            const std::size_t off = (static_cast<std::size_t>(y) * work.image->width + x) * 4u;
+            for (std::size_t channel = 0u; channel < 3u; ++channel) {
+                const std::size_t bin = std::min<std::size_t>(5u, preferred[off + channel] / 43u);
+                ++bins[channel * 6u + bin];
+            }
+            ++samples;
+        }
+        if (samples != 0u) for (std::size_t i = 0u; i < bins.size(); ++i)
+            signature.colorHistogram[i] = static_cast<std::uint16_t>((bins[i] * 65535u) / samples);
+        signature.valid = true;
+        return signature;
+    }
+    void SimilarityWorkerLoop() {
+        // Similarity is deliberately background-only; it must never compete with
+        // foreground decode/render work for interactive responsiveness.
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            SimilarityWork work;
+            {
+                std::unique_lock<std::mutex> lock(similarityMutex_);
+                similarityCondition_.wait(lock, [&] { return similarityStop_ || !similarityQueue_.empty(); });
+                if (similarityStop_) return;
+                work = std::move(similarityQueue_.front()); similarityQueue_.pop_front();
+            }
+            ThumbnailSimilaritySignature signature = ComputeSimilarity(work);
+            std::function<void()> notify;
+            {
+                std::lock_guard<std::mutex> lock(similarityMutex_);
+                similarityQueuedKeys_.erase(work.key);
+                if (work.generation != similarityGeneration_.load(std::memory_order_acquire)) continue;
+                if (signature.valid) similarityCache_[work.key] = signature;
+                if (!similarityNotificationQueued_.exchange(true, std::memory_order_acq_rel)) notify = similarityNotify_;
+            }
+            if (notify) notify();
+        }
+    }
+
     std::atomic<std::uint64_t> scanGeneration_{0u};
     UiAsyncGate scanGate_;
     std::atomic<std::uint64_t> initialPathGeneration_{0u};
@@ -258,6 +617,29 @@ private:
     std::unordered_map<std::wstring, std::wstring> rasterCompanionByStem_;
     std::unordered_map<std::wstring, std::pair<std::uint64_t, std::uint64_t>> folderFileFingerprints_;
     mutable std::mutex folderFingerprintMutex_;
+
+    bool thumbnailNavigationInitialized_ = false;
+    std::wstring thumbnailDirectory_;
+    std::vector<std::wstring> thumbnailHistory_;
+    std::size_t thumbnailHistoryCursor_ = 0u;
+    std::vector<std::wstring> thumbnailRecentFolders_;
+    std::unordered_map<std::wstring,int> thumbnailFrequentCounts_;
+    std::unordered_map<std::wstring,std::wstring> thumbnailFrequentDisplay_;
+    std::uint64_t thumbnailVisitSession_ = 1u;
+    ThumbnailFilterState thumbnailFilter_{};
+    ThumbnailSortMode thumbnailSort_ = ThumbnailSortMode::Explorer;
+    std::unordered_map<std::wstring,ThumbnailFileMetadata> thumbnailMetadata_;
+
+    mutable std::mutex similarityMutex_;
+    std::condition_variable similarityCondition_;
+    std::deque<SimilarityWork> similarityQueue_;
+    std::unordered_set<std::wstring> similarityQueuedKeys_;
+    std::unordered_map<std::wstring,ThumbnailSimilaritySignature> similarityCache_;
+    std::vector<std::thread> similarityThreads_;
+    std::function<void()> similarityNotify_;
+    std::atomic<std::uint64_t> similarityGeneration_{1u};
+    std::atomic<bool> similarityNotificationQueued_{false};
+    bool similarityStop_ = false;
     std::deque<FolderScanRequest> scanQueue_;
     mutable std::mutex scanMutex_;
     std::condition_variable scanCondition_;

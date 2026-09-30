@@ -38,6 +38,20 @@ int main() {
     runtime.EnqueueLatest(MakeResult(L"a.jpg", 1u, firstAuthority), SamePath);
     Check(runtime.PendingCount() == 1u, "first queued save must increment pending count");
 
+    fasticc::EditCommitPostAction openAfterSave;
+    openAfterSave.kind = fasticc::EditCommitPostActionKind::OpenExternalEditor;
+    openAfterSave.path = L"a.jpg";
+    Check(runtime.AttachPostActionToLatest(L"a.jpg", 1u, openAfterSave, 77u),
+          "post action must attach to an already queued exact revision");
+    Check(!runtime.TakePostAction(L"a.jpg", firstAuthority.generation + 1u, 1u).has_value(),
+          "wrong generation must not consume the queued post action");
+    auto attachedAction = runtime.TakePostAction(L"a.jpg", firstAuthority.generation, 1u);
+    Check(attachedAction.has_value() && attachedAction->authority == 77u &&
+          attachedAction->action.kind == fasticc::EditCommitPostActionKind::OpenExternalEditor,
+          "exact generation/revision must receive the structured post action");
+    Check(!runtime.TakePostAction(L"a.jpg", firstAuthority.generation, 1u).has_value(),
+          "post action must be single-consume");
+
     // Simulate the worker starting revision 1, then UI scheduling a newer revision.
     auto runningFirst = runtime.WaitTakeNext();
     Check(runningFirst && runningFirst->generation == firstAuthority.generation,
@@ -76,6 +90,10 @@ int main() {
     const auto queuedB = runtime.BeginSubmission(L"c.jpg", 11u);
     runtime.EnqueueLatest(MakeResult(L"b.jpg", 10u, queuedA), SamePath);
     runtime.EnqueueLatest(MakeResult(L"c.jpg", 11u, queuedB), SamePath);
+    fasticc::EditCommitPostAction deleteAfterSave;
+    deleteAfterSave.kind = fasticc::EditCommitPostActionKind::DeleteSource;
+    Check(runtime.AttachPostActionToLatest(L"b.jpg", 10u, deleteAfterSave, 88u),
+          "shutdown test post action must attach");
     Check(runtime.PendingCount() == 2u, "two queued sources must be counted");
     const std::size_t dropped = runtime.CancelGenerationsAndDropQueued();
     Check(dropped == 2u && runtime.PendingCount() == 0u,
@@ -84,7 +102,31 @@ int main() {
           queuedB.token->load(std::memory_order_acquire) != queuedB.generation,
           "shutdown cancellation must invalidate every source generation token");
 
+    Check(!runtime.TakePostAction(L"b.jpg", queuedA.generation, 10u).has_value(),
+          "shutdown cancellation must clear structured post actions");
+
     runtime.ClearFailedSaves();
     std::cout << "PASS: recipe save runtime behavior\n";
+
+    {
+        fasticc::RecipeSaveRuntime drainRuntime;
+        const auto submission = drainRuntime.BeginSubmission(L"drain.png", 12u);
+        auto result = std::make_unique<fasticc::RecipeSaveAsyncResult>();
+        result->sourcePath = L"drain.png";
+        result->generation = submission.generation;
+        result->recipeRevision = 12u;
+        drainRuntime.EnqueueLatest(std::move(result), [](const std::wstring& a, const std::wstring& b) { return a == b; });
+        fasticc::EditCommitPostAction close;
+        close.kind = fasticc::EditCommitPostActionKind::CloseWindow;
+        Check(drainRuntime.ArmDrainPostAction(close, 77u), "arm drain post action must succeed");
+        Check(drainRuntime.HasDrainPostAction(), "has drain post action must be true");
+        const auto accounting = drainRuntime.AccountCompletion(L"drain.png", submission.generation, 12u);
+        Check(accounting.remaining == 0u, "remaining must be zero");
+        const auto drain = drainRuntime.TakeDrainPostActionIfDrained(accounting.remaining);
+        Check(drain.has_value(), "drain post action must have value");
+        Check(drain->authority == 77u, "drain authority must match");
+        Check(drain->action.kind == fasticc::EditCommitPostActionKind::CloseWindow, "drain kind must match");
+        Check(!drainRuntime.HasDrainPostAction(), "has drain post action must be false after take");
+    }
     return 0;
 }
