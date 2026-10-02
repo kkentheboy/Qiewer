@@ -39,9 +39,6 @@ bool IsBrowseDocument(const std::wstring& path) {
     return HasExtension(path, {L".pdf"});
 }
 
-std::wstring NormalizedStem(const std::wstring& path) {
-    return ToLower(std::filesystem::path(path).stem().wstring());
-}
 
 bool EqualInsensitive(const std::wstring& left, const std::wstring& right) {
     return _wcsicmp(left.c_str(), right.c_str()) == 0;
@@ -728,16 +725,18 @@ void SortImagePathsByMode(
         return;
     }
 
-    std::unordered_map<std::wstring, const FolderFileFingerprint*> fpMap;
+    const auto casePolicy = fingerprints.empty() ? PathCasePolicy::Unknown : fingerprints.front().logicalPathKey.CasePolicy();
+    const auto sortKey = [&](const std::wstring& value) { return MakeLogicalPathKey(value, directory, casePolicy); };
+    std::unordered_map<LogicalPathKey, const FolderFileFingerprint*> fpMap;
     fpMap.reserve(fingerprints.size());
     for (const auto& fp : fingerprints) {
-        fpMap.emplace(NormalizeFilePath(fp.path), &fp);
+        fpMap.emplace(fp.logicalPathKey, &fp);
     }
 
     if (sortMode == BrowseSortMode::ModifiedTimeDescending) {
         std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(NormalizeFilePath(left));
-            auto itR = fpMap.find(NormalizeFilePath(right));
+            auto itL = fpMap.find(sortKey(left));
+            auto itR = fpMap.find(sortKey(right));
             const std::uint64_t modL = (itL != fpMap.end()) ? itL->second->modified : 0u;
             const std::uint64_t modR = (itR != fpMap.end()) ? itR->second->modified : 0u;
             if (modL != modR) return modL > modR;
@@ -748,8 +747,8 @@ void SortImagePathsByMode(
 
     if (sortMode == BrowseSortMode::ModifiedTimeAscending) {
         std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(NormalizeFilePath(left));
-            auto itR = fpMap.find(NormalizeFilePath(right));
+            auto itL = fpMap.find(sortKey(left));
+            auto itR = fpMap.find(sortKey(right));
             const std::uint64_t modL = (itL != fpMap.end()) ? itL->second->modified : 0u;
             const std::uint64_t modR = (itR != fpMap.end()) ? itR->second->modified : 0u;
             if (modL != modR) return modL < modR;
@@ -760,8 +759,8 @@ void SortImagePathsByMode(
 
     if (sortMode == BrowseSortMode::SizeDescending) {
         std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(NormalizeFilePath(left));
-            auto itR = fpMap.find(NormalizeFilePath(right));
+            auto itL = fpMap.find(sortKey(left));
+            auto itR = fpMap.find(sortKey(right));
             const std::uint64_t szL = (itL != fpMap.end()) ? itL->second->fileSize : 0u;
             const std::uint64_t szR = (itR != fpMap.end()) ? itR->second->fileSize : 0u;
             if (szL != szR) return szL > szR;
@@ -772,8 +771,8 @@ void SortImagePathsByMode(
 
     if (sortMode == BrowseSortMode::SizeAscending) {
         std::sort(files.begin(), files.end(), [&](const std::wstring& left, const std::wstring& right) {
-            auto itL = fpMap.find(NormalizeFilePath(left));
-            auto itR = fpMap.find(NormalizeFilePath(right));
+            auto itL = fpMap.find(sortKey(left));
+            auto itR = fpMap.find(sortKey(right));
             const std::uint64_t szL = (itL != fpMap.end()) ? itL->second->fileSize : 0u;
             const std::uint64_t szR = (itR != fpMap.end()) ? itR->second->fileSize : 0u;
             if (szL != szR) return szL < szR;
@@ -810,8 +809,17 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     const std::function<bool()>& shouldCancel) {
     FolderScanSnapshot result;
     result.requestedPath = currentPath;
-    const std::filesystem::path path(currentPath);
+    const std::wstring capturedCwd = FullPath(L".");
+    const auto capturedPath = MakeLogicalPathKey(currentPath, capturedCwd);
+    const std::filesystem::path path(capturedPath.empty() ? currentPath : capturedPath.DisplayPath());
     const std::filesystem::path directory = path.parent_path();
+    const auto casePolicy = QueryFolderPathCasePolicy(directory.wstring());
+    result.pathCasePolicy = casePolicy;
+    result.capturedWorkingDirectory = capturedCwd;
+    const auto stemKey = [&](const std::wstring& candidate) {
+        const std::filesystem::path value(candidate);
+        return MakeLogicalPathKey((value.parent_path() / value.stem()).wstring(), capturedCwd, casePolicy);
+    };
     const std::wstring pattern = (directory / L"*").wstring();
     std::vector<std::wstring> all;
     constexpr std::size_t kMaximumIndexedBrowseFiles = 100000u;
@@ -848,6 +856,7 @@ FolderScanSnapshot ScanImageFolderNavigationList(
         all.push_back(candidate);
         FolderFileFingerprint fingerprint;
         fingerprint.path = candidate;
+        fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
         fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
             static_cast<std::uint64_t>(data.nFileSizeLow);
         fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
@@ -865,19 +874,19 @@ FolderScanSnapshot ScanImageFolderNavigationList(
         return result;
     }
 
-    std::unordered_set<std::wstring> rasterStems;
-    std::unordered_set<std::wstring> rawStems;
+    std::unordered_set<LogicalPathKey> rasterStems;
+    std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
     for (const std::wstring& candidate : all) {
-        if (IsPreferredRaster(candidate)) rasterStems.insert(NormalizedStem(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(NormalizedStem(candidate));
+        if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
     }
-    std::unordered_map<std::wstring, std::wstring> rawByStem;
+    std::unordered_map<LogicalPathKey, std::wstring> rawByStem;
     rawByStem.reserve(rawStems.size());
     for (const std::wstring& candidate : all) {
-        if (IsRaw(candidate) && rasterStems.count(NormalizedStem(candidate)) != 0u) {
-            rawByStem.emplace(NormalizedStem(candidate), candidate);
+        if (IsRaw(candidate) && rasterStems.count(stemKey(candidate)) != 0u) {
+            rawByStem.emplace(stemKey(candidate), candidate);
         }
     }
 
@@ -890,13 +899,13 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(NormalizedStem(candidate)) != 0u) continue;
+            rasterStems.count(stemKey(candidate)) != 0u) continue;
         result.files.push_back(candidate);
     }
     if (std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
-            return SamePath(item, currentPath);
+            return MakeLogicalPathKey(item, capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
         })) {
-        result.files.push_back(currentPath);
+        result.files.push_back(path.wstring());
     }
 
     // The provisional pass must never enter Explorer COM/property handlers. For
@@ -911,13 +920,13 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
-        const auto raw = rawByStem.find(NormalizedStem(display));
+        const auto raw = rawByStem.find(stemKey(display));
         if (raw != rawByStem.end() && IsPreferredRaster(display)) asset.rawPath = raw->second;
         else if (IsRaw(display)) asset.rawPath = display;
         result.assets.push_back(std::move(asset));
     }
     for (std::size_t index = 0; index < result.files.size(); ++index) {
-        if (SamePath(result.files[index], currentPath)) {
+        if (MakeLogicalPathKey(result.files[index], capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy)) {
             result.currentIndex = index;
             break;
         }
@@ -956,8 +965,17 @@ FolderScanSnapshot ScanImageFolder(
     const std::function<bool()>& shouldCancel) {
     FolderScanSnapshot result;
     result.requestedPath = currentPath;
-    const std::filesystem::path path(currentPath);
+    const std::wstring capturedCwd = FullPath(L".");
+    const auto capturedPath = MakeLogicalPathKey(currentPath, capturedCwd);
+    const std::filesystem::path path(capturedPath.empty() ? currentPath : capturedPath.DisplayPath());
     const std::filesystem::path directory = path.parent_path();
+    const auto casePolicy = QueryFolderPathCasePolicy(directory.wstring());
+    result.pathCasePolicy = casePolicy;
+    result.capturedWorkingDirectory = capturedCwd;
+    const auto stemKey = [&](const std::wstring& candidate) {
+        const std::filesystem::path value(candidate);
+        return MakeLogicalPathKey((value.parent_path() / value.stem()).wstring(), capturedCwd, casePolicy);
+    };
     const std::wstring pattern = (directory / L"*").wstring();
     std::vector<std::wstring> all;
     constexpr std::size_t kMaximumIndexedBrowseFiles = 100000u;
@@ -1001,6 +1019,8 @@ FolderScanSnapshot ScanImageFolder(
             all.push_back(candidate);
             FolderFileFingerprint fingerprint;
             fingerprint.path = candidate;
+            fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
+            fingerprint.identity = QueryFileIdentity(candidate, true, &fingerprint.logicalPathKey);
             fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
                 static_cast<std::uint64_t>(data.nFileSizeLow);
             fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |
@@ -1034,8 +1054,8 @@ FolderScanSnapshot ScanImageFolder(
     // Build RAW/raster companion indexes in the same directory pass. The
     // preference controls whether the RAW entry is browsed separately; the
     // relationship remains available for opening/processing and paired actions.
-    std::unordered_set<std::wstring> rasterStems;
-    std::unordered_set<std::wstring> rawStems;
+    std::unordered_set<LogicalPathKey> rasterStems;
+    std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
     for (const std::wstring& candidate : all) {
@@ -1044,8 +1064,8 @@ FolderScanSnapshot ScanImageFolder(
             result.scanSucceeded = false;
             return result;
         }
-        if (IsPreferredRaster(candidate)) rasterStems.insert(NormalizedStem(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(NormalizedStem(candidate));
+        if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
     }
     const auto rasterRank = [](const std::wstring& candidate) {
         const std::wstring extension = ToLower(std::filesystem::path(candidate).extension().wstring());
@@ -1054,13 +1074,13 @@ FolderScanSnapshot ScanImageFolder(
         if (extension == L".webp") return 2;
         return 3;
     };
-    std::unordered_map<std::wstring, std::wstring> bestRasterByStem;
-    std::unordered_map<std::wstring, std::wstring> rawByStem;
+    std::unordered_map<LogicalPathKey, std::wstring> bestRasterByStem;
+    std::unordered_map<LogicalPathKey, std::wstring> rawByStem;
     bestRasterByStem.reserve(rasterStems.size());
     rawByStem.reserve(rawStems.size());
     result.rawRasterCompanionPaths.reserve(std::min(rasterStems.size(), rawStems.size()));
     for (const std::wstring& candidate : all) {
-        const std::wstring stem = NormalizedStem(candidate);
+        const LogicalPathKey stem = stemKey(candidate);
         if (IsPreferredRaster(candidate) && rawStems.count(stem) != 0u) {
             result.rawRasterCompanionPaths.push_back(candidate);
             const auto existing = bestRasterByStem.find(stem);
@@ -1082,16 +1102,16 @@ FolderScanSnapshot ScanImageFolder(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(NormalizedStem(candidate)) != 0u) {
+            rasterStems.count(stemKey(candidate)) != 0u) {
             continue;
         }
         result.files.push_back(candidate);
     }
     if (includeCurrentIfMissing &&
         std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
-            return SamePath(item, currentPath);
+            return MakeLogicalPathKey(item, capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy);
         })) {
-        result.files.push_back(currentPath);
+        result.files.push_back(path.wstring());
     }
 
     if (shouldCancel && shouldCancel()) {
@@ -1156,7 +1176,7 @@ FolderScanSnapshot ScanImageFolder(
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
-        const std::wstring stem = NormalizedStem(display);
+        const LogicalPathKey stem = stemKey(display);
         const auto raw = rawByStem.find(stem);
         if (raw != rawByStem.end() && IsPreferredRaster(display)) {
             asset.rawPath = raw->second;
@@ -1167,7 +1187,7 @@ FolderScanSnapshot ScanImageFolder(
     }
 
     for (std::size_t index = 0; index < result.files.size(); ++index) {
-        if (SamePath(result.files[index], currentPath)) {
+        if (MakeLogicalPathKey(result.files[index], capturedCwd, casePolicy) == MakeLogicalPathKey(currentPath, capturedCwd, casePolicy)) {
             result.currentIndex = index;
             break;
         }

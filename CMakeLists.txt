@@ -1109,6 +1109,7 @@ add_executable(QiewerImageCacheRuntimeTests
     tools/tests/test_image_cache_runtime.cpp
     src/file_identity.cpp
     src/ui_async_gate.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerImageCacheRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerImageCacheRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1136,11 +1137,18 @@ add_test(NAME QiewerTiledPresentationLayoutTests COMMAND QiewerTiledPresentation
 add_executable(QiewerFolderBrowseRuntimeTests
     tools/tests/test_folder_browse_runtime.cpp
     src/ui_async_gate.cpp
+    src/path_utils.cpp
+    src/file_identity.cpp
+    src/file_scan.cpp
+    src/image_format_policy.cpp
 )
 target_compile_features(QiewerFolderBrowseRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerFolderBrowseRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(QiewerFolderBrowseRuntimeTests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/integration/qiewer"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/preview/include")
 if(WIN32)
-    target_link_libraries(QiewerFolderBrowseRuntimeTests PRIVATE shlwapi)
+    target_link_libraries(QiewerFolderBrowseRuntimeTests PRIVATE shlwapi ole32 oleaut32 shell32 propsys)
 endif()
 if(MSVC)
     set_property(TARGET QiewerFolderBrowseRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -1225,6 +1233,7 @@ add_executable(QiewerEditCommitCoordinatorTests
     tools/tests/test_edit_commit_coordinator.cpp
     src/edit_commit_coordinator.cpp
     src/file_identity.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerEditCommitCoordinatorTests PRIVATE cxx_std_17)
 target_include_directories(QiewerEditCommitCoordinatorTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1240,6 +1249,7 @@ add_executable(QiewerFileCommitTransactionTests
     tools/tests/test_file_commit_transaction.cpp
     src/file_commit_transaction.cpp
     src/file_identity.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerFileCommitTransactionTests PRIVATE cxx_std_17)
 target_include_directories(QiewerFileCommitTransactionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1273,6 +1283,7 @@ add_executable(QiewerEditWorkspaceRuntimeTests
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
     src/ui_async_gate.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerEditWorkspaceRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerEditWorkspaceRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1507,6 +1518,7 @@ add_executable(QiewerCompareSessionRuntimeTests
     src/compare_async_runtime.cpp
     src/file_identity.cpp
     src/ui_async_gate.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerCompareSessionRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerCompareSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -1560,6 +1572,7 @@ add_executable(QiewerEditWorkspaceSessionStateTests
         src/qiewer_layer.h
         src/qiewer_layer_tree.h
     src/ui_async_gate.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerEditWorkspaceSessionStateTests PRIVATE cxx_std_17)
 target_include_directories(QiewerEditWorkspaceSessionStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

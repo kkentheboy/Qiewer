@@ -33,6 +33,7 @@ struct PrefetchRequest {
     std::uint64_t epoch = 0;
     bool parallelThumbnail = false;
     UiAsyncTicket ticket;
+    LogicalPathKey key;
 };
 
 struct PrefetchInFlightState {
@@ -96,14 +97,15 @@ public:
     }
 
     CpuCacheLookupResult LookupCpuImage(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         const FileIdentityRecord& currentIdentity,
         bool allowSequenceProxy = true) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cpuCache_.find(path);
         if (found == cpuCache_.end() || !found->second) return {};
         const auto storedIdentity = cacheIdentity_.find(path);
-        if (!currentIdentity.valid || storedIdentity == cacheIdentity_.end() ||
+        if (!currentIdentity.valid) return {};
+        if (storedIdentity == cacheIdentity_.end() ||
             !SameFileIdentity(currentIdentity, storedIdentity->second)) {
             EraseCpuPathLocked(path);
             return {nullptr, true};
@@ -114,11 +116,11 @@ public:
     }
 
     void StoreCpuImage(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         const std::shared_ptr<DecodedImage>& image,
         const FileIdentityRecord& identity,
         bool makeCurrent = true) {
-        if (!image) return;
+        if (!image || path.empty() || !identity.valid) return;
         std::lock_guard<std::mutex> lock(cacheMutex_);
 
         const auto storedIdentity = cacheIdentity_.find(path);
@@ -157,11 +159,9 @@ public:
         if (makeCurrent) currentCachePath_ = path;
     }
 
-    template <typename SamePathPredicate>
     void TrimCpuCache(
         std::size_t itemLimit,
-        std::size_t byteLimit,
-        SamePathPredicate&& samePath) {
+        std::size_t byteLimit) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
 
         // Residency pressure first drops Native while retaining the bounded proxy
@@ -175,7 +175,7 @@ public:
                     ? 0u : std::max<std::size_t>(1u, byteLimit / 4u);
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (!iterator->second || iterator->second->displayProxy || iterator->second->sequenceProxy) continue;
-                    if (samePath(iterator->first, currentCachePath_)) continue;
+                    if (iterator->first == currentCachePath_) continue;
                     const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
                     if (protectedItem && !allowProtected) continue;
                     const std::size_t bytes = ImageByteSize(iterator->second);
@@ -198,7 +198,7 @@ public:
             if (native == cpuCache_.end()) native = chooseNative(true, false);
             if (native == cpuCache_.end()) break;
 
-            const std::wstring path = native->first;
+            const LogicalPathKey path = native->first;
             const std::size_t beforeBytes = CpuPathBytesLocked(path);
             const auto proxy = cpuProxyCache_.find(path);
             if (proxy != cpuProxyCache_.end() && proxy->second) {
@@ -221,7 +221,7 @@ public:
                 auto selected = cpuCache_.end();
                 std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (samePath(iterator->first, currentCachePath_)) continue;
+                    if (iterator->first == currentCachePath_) continue;
                     const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
                     if (protectedItem && !allowProtected) continue;
                     const auto use = cacheLastUse_.find(iterator->first);
@@ -240,18 +240,7 @@ public:
         }
     }
 
-    template <typename SamePathPredicate>
-    std::shared_ptr<DecodedImage> FindCpuImageEquivalent(
-        const std::wstring& path,
-        SamePathPredicate&& samePath) const {
-        std::lock_guard<std::mutex> lock(cacheMutex_);
-        const auto found = std::find_if(cpuCache_.begin(), cpuCache_.end(), [&](const auto& item) {
-            return samePath(item.first, path);
-        });
-        return found == cpuCache_.end() ? nullptr : found->second;
-    }
-
-    FileIdentityRecord CachedIdentitySnapshot(const std::wstring& path) const {
+    FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cacheIdentity_.find(path);
         return found == cacheIdentity_.end() ? FileIdentityRecord{} : found->second;
@@ -261,41 +250,60 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         std::vector<std::pair<std::wstring, FileIdentityRecord>> snapshot;
         snapshot.reserve(cacheIdentity_.size());
-        for (const auto& item : cacheIdentity_) snapshot.push_back(item);
+        for (const auto& item : cacheIdentity_) snapshot.emplace_back(item.first.DisplayPath(), item.second);
         return snapshot;
     }
 
     template <typename Predicate>
     void InvalidateCpuPaths(Predicate&& predicate) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        std::vector<std::wstring> paths;
+        std::vector<LogicalPathKey> paths;
         paths.reserve(cpuCache_.size());
         for (const auto& item : cpuCache_) {
             if (predicate(item.first)) paths.push_back(item.first);
         }
         for (const auto& path : paths) EraseCpuPathLocked(path);
+        prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
+            [&](const PrefetchRequest& request) { return predicate(request.key); }), prefetchQueue_.end());
+        const auto eraseMatching = [&](auto& entries) {
+            for (auto it = entries.begin(); it != entries.end();)
+                it = predicate(it->first) ? entries.erase(it) : std::next(it);
+        };
+        eraseMatching(prefetchFailedEpoch_);
+        eraseMatching(prefetchFailureAttempts_);
+        eraseMatching(prefetchRetryAfterTick_);
+        for (auto it = sequenceFailedPaths_.begin(); it != sequenceFailedPaths_.end();) {
+            if (predicate(*it)) {
+                it = sequenceFailedPaths_.erase(it);
+                sequenceFailedCount_.fetch_sub(1u, std::memory_order_relaxed);
+            } else ++it;
+        }
+        // Keep active ownership until the original worker completes/unwinds.
         for (auto iterator = protectedCachePaths_.begin(); iterator != protectedCachePaths_.end();) {
             iterator = predicate(*iterator) ? protectedCachePaths_.erase(iterator) : std::next(iterator);
         }
         if (!currentCachePath_.empty() && predicate(currentCachePath_)) currentCachePath_.clear();
     }
 
-    template <typename SamePathPredicate>
     bool EraseSequenceProxyCpuImage(
-        const std::wstring& path,
-        SamePathPredicate&& samePath) {
+        const LogicalPathKey& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        if (!currentCachePath_.empty() && samePath(path, currentCachePath_)) return false;
+        if (!currentCachePath_.empty() && path == currentCachePath_) return false;
         const auto found = cpuCache_.find(path);
         if (found == cpuCache_.end() || !found->second || !found->second->sequenceProxy) return false;
         EraseCpuPathLocked(path);
         return true;
     }
 
-    CpuProxyLookupResult LookupInteractiveDisplayProxy(const std::wstring& path) {
+    CpuProxyLookupResult LookupInteractiveDisplayProxy(
+        const LogicalPathKey& path, const FileIdentityRecord& currentIdentity) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto identityFound = cacheIdentity_.find(path);
-        if (identityFound == cacheIdentity_.end() || !identityFound->second.valid) return {};
+        if (!currentIdentity.valid) return {};
+        if (identityFound == cacheIdentity_.end() || !SameFileIdentity(currentIdentity, identityFound->second)) {
+            EraseCpuPathLocked(path);
+            return {};
+        }
         auto proxy = cpuProxyCache_.find(path);
         if (proxy != cpuProxyCache_.end() && proxy->second && proxy->second->displayProxy) {
             cacheLastUse_[path] = ++cacheUseCounter_;
@@ -308,14 +316,15 @@ public:
     }
 
     CpuNativeLookupResult LookupNativeCpuImage(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         const FileIdentityRecord& currentIdentity) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cpuCache_.find(path);
         if (found == cpuCache_.end() || !found->second ||
             found->second->displayProxy || found->second->sequenceProxy) return {};
         const auto identityFound = cacheIdentity_.find(path);
-        if (!currentIdentity.valid || identityFound == cacheIdentity_.end() ||
+        if (!currentIdentity.valid) return {};
+        if (identityFound == cacheIdentity_.end() ||
             !SameFileIdentity(currentIdentity, identityFound->second)) {
             EraseCpuPathLocked(path);
             return {};
@@ -339,7 +348,7 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return cpuProxyCache_.size();
     }
-    void SetCurrentCachePath(std::wstring path) {
+    void SetCurrentCachePath(LogicalPathKey path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         currentCachePath_ = std::move(path);
     }
@@ -347,7 +356,7 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         currentCachePath_.clear();
     }
-    std::wstring CurrentCachePathSnapshot() const {
+    LogicalPathKey CurrentCachePathSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return currentCachePath_;
     }
@@ -396,13 +405,13 @@ public:
         return availableEdge >= requestedEdge;
     }
 
-    bool IsPrefetchFailedForEpoch(const std::wstring& path, std::uint64_t epoch) const {
+    bool IsPrefetchFailedForEpoch(const LogicalPathKey& path, std::uint64_t epoch) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchFailedEpoch_.find(path);
         return found != prefetchFailedEpoch_.end() && found->second == epoch;
     }
     bool PrefetchInFlightSatisfies(
-        const std::wstring& path, std::uint64_t epoch,
+        const LogicalPathKey& path, std::uint64_t epoch,
         std::uint32_t maximumEdge, bool sequenceProxy) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
@@ -410,23 +419,23 @@ public:
             PrefetchQualitySatisfies(found->second.maximumEdge, found->second.sequenceProxy,
                 maximumEdge, sequenceProxy);
     }
-    bool IsPrefetchPathInFlight(const std::wstring& path, std::uint64_t epoch) const {
+    bool IsPrefetchPathInFlight(const LogicalPathKey& path, std::uint64_t epoch) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
         return found != prefetchInFlight_.end() && found->second.epoch == epoch;
     }
-    bool IsPrefetchPathAnyEpochInFlight(const std::wstring& path) const {
+    bool IsPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchInFlight_.find(path) != prefetchInFlight_.end();
     }
-    bool IsSequencePrefetchFailed(const std::wstring& path) const {
+    bool IsSequencePrefetchFailed(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return sequenceFailedPaths_.find(path) != sequenceFailedPaths_.end();
     }
     std::size_t SequencePrefetchFailedCount() const noexcept {
         return sequenceFailedCount_.load(std::memory_order_relaxed);
     }
-    bool RetryWindowOpen(const std::wstring& path, std::uint64_t nowTick) const {
+    bool RetryWindowOpen(const LogicalPathKey& path, std::uint64_t nowTick) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchRetryAfterTick_.find(path);
         return found == prefetchRetryAfterTick_.end() || nowTick >= found->second;
@@ -437,7 +446,7 @@ public:
         prefetchFailureAttempts_.clear();
         prefetchRetryAfterTick_.clear();
     }
-    void ClearPrefetchFailureForPath(const std::wstring& path) {
+    void ClearPrefetchFailureForPath(const LogicalPathKey& path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
@@ -480,7 +489,7 @@ public:
         sequenceFailedCount_.store(0u, std::memory_order_relaxed);
     }
 
-    std::shared_ptr<DecodedImage> PeekCpuImage(const std::wstring& path) const {
+    std::shared_ptr<DecodedImage> PeekCpuImage(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = cpuCache_.find(path);
         return found == cpuCache_.end() ? nullptr : found->second;
@@ -488,17 +497,17 @@ public:
     // GPU-frame storage is UI/render-thread owned. The runtime owns the cache
     // bookkeeping and mutation policy; callers still own D2D AddRef/Release and
     // bitmap creation because those operations are platform/render-target specific.
-    bool HasGpuFrame(const std::wstring& path) const {
+    bool HasGpuFrame(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = gpuFrames_.find(path);
         return found != gpuFrames_.end() && found->second.bitmap != nullptr;
     }
-    bool HasNativeGpuFrame(const std::wstring& path) const {
+    bool HasNativeGpuFrame(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = nativeGpuFrames_.find(path);
         return found != nativeGpuFrames_.end() && found->second.bitmap != nullptr;
     }
-    bool HasGpuFrameEntry(const std::wstring& path) const {
+    bool HasGpuFrameEntry(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         return gpuFrames_.find(path) != gpuFrames_.end();
     }
@@ -526,21 +535,21 @@ public:
         std::lock_guard<std::mutex> lock(gpuMutex_);
         return nativeGpuBytes_;
     }
-    bool PeekGpuFrame(const std::wstring& path, GpuFrameEntry& entry) const {
+    bool PeekGpuFrame(const LogicalPathKey& path, GpuFrameEntry& entry) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = gpuFrames_.find(path);
         if (found == gpuFrames_.end()) return false;
         entry = found->second;
         return true;
     }
-    bool PeekNativeGpuFrame(const std::wstring& path, GpuFrameEntry& entry) const {
+    bool PeekNativeGpuFrame(const LogicalPathKey& path, GpuFrameEntry& entry) const {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = nativeGpuFrames_.find(path);
         if (found == nativeGpuFrames_.end()) return false;
         entry = found->second;
         return true;
     }
-    bool TouchGpuFrame(const std::wstring& path, GpuFrameEntry& entry) {
+    bool TouchGpuFrame(const LogicalPathKey& path, GpuFrameEntry& entry) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = gpuFrames_.find(path);
         if (found == gpuFrames_.end()) return false;
@@ -548,7 +557,7 @@ public:
         entry = found->second;
         return true;
     }
-    bool TouchNativeGpuFrame(const std::wstring& path, GpuFrameEntry& entry) {
+    bool TouchNativeGpuFrame(const LogicalPathKey& path, GpuFrameEntry& entry) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         const auto found = nativeGpuFrames_.find(path);
         if (found == nativeGpuFrames_.end()) return false;
@@ -559,9 +568,10 @@ public:
 
     template <typename ReleaseBitmap>
     GpuStoreResult StoreGpuFrame(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         GpuFrameEntry entry,
         ReleaseBitmap&& releaseBitmap) {
+        if (path.empty()) { if (entry.bitmap) releaseBitmap(entry.bitmap); return {}; }
         std::lock_guard<std::mutex> lock(gpuMutex_);
         auto& target = entry.nativeDetail ? nativeGpuFrames_ : gpuFrames_;
         std::size_t& qualityBytes = entry.nativeDetail ? nativeGpuBytes_ : gpuProxyBytes_;
@@ -587,7 +597,7 @@ public:
 
     template <typename ReleaseBitmap>
     GpuEvictionResult EraseGpuFrame(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
         GpuEvictionResult result;
@@ -661,13 +671,12 @@ public:
         return result;
     }
 
-    template <typename SamePathPredicate, typename ProtectedPredicate, typename ReleaseBitmap>
+    template <typename ProtectedPredicate, typename ReleaseBitmap>
     GpuEvictionResult TrimGpuFrames(
         std::size_t budget,
         std::size_t normalItemLimit,
         bool sequenceMode,
-        const std::wstring& currentPath,
-        SamePathPredicate&& samePath,
+        const LogicalPathKey& currentPath,
         ProtectedPredicate&& isProtected,
         ReleaseBitmap&& releaseBitmap) {
         std::lock_guard<std::mutex> lock(gpuMutex_);
@@ -678,7 +687,7 @@ public:
         // exceed it only when the protected current presentation itself is large.
         const std::size_t proxyFloor = sequenceMode ? 0u : budget / 2u;
         const std::size_t nativeSoftBudget = sequenceMode ? 0u : budget * 35u / 100u;
-        auto eraseNative = [&](std::unordered_map<std::wstring, GpuFrameEntry>::iterator candidate) {
+        auto eraseNative = [&](std::unordered_map<LogicalPathKey, GpuFrameEntry>::iterator candidate) {
             ++result.removedEntries;
             gpuCacheBytes_ = gpuCacheBytes_ >= candidate->second.bytes
                 ? gpuCacheBytes_ - candidate->second.bytes : 0u;
@@ -690,7 +699,7 @@ public:
         auto chooseNative = [&]() {
             auto candidate = nativeGpuFrames_.end();
             for (auto iterator = nativeGpuFrames_.begin(); iterator != nativeGpuFrames_.end(); ++iterator) {
-                if (samePath(iterator->first, currentPath)) continue;
+                if (iterator->first == currentPath) continue;
                 if (candidate == nativeGpuFrames_.end() ||
                     iterator->second.lastUse < candidate->second.lastUse) candidate = iterator;
             }
@@ -723,7 +732,7 @@ public:
             auto choose = [&](bool allowProtected) {
                 auto candidate = gpuFrames_.end();
                 for (auto iterator = gpuFrames_.begin(); iterator != gpuFrames_.end(); ++iterator) {
-                    if (samePath(iterator->first, currentPath)) continue;
+                    if (iterator->first == currentPath) continue;
                     if (!sequenceMode && iterator->second.sequence) continue;
                     if (!allowProtected && isProtected(iterator->first)) continue;
                     if (candidate == gpuFrames_.end() ||
@@ -756,54 +765,47 @@ public:
         return result;
     }
 
-    template <typename SamePathPredicate>
     void SetPrefetchProtection(
-        const std::wstring& currentPath,
-        const std::vector<std::wstring>& protectedPaths,
-        SamePathPredicate&& samePath) {
+        const LogicalPathKey& currentPath,
+        const std::vector<LogicalPathKey>& protectedPaths) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         currentCachePath_ = currentPath;
         protectedCachePaths_.clear();
         for (const auto& path : protectedPaths) {
             if (path.empty()) continue;
-            if (std::none_of(protectedCachePaths_.begin(), protectedCachePaths_.end(),
-                    [&](const std::wstring& existing) { return samePath(existing, path); })) {
-                protectedCachePaths_.insert(path);
-            }
+            protectedCachePaths_.insert(path);
         }
     }
 
-    template <typename SamePathPredicate>
     bool QueuePrefetchCandidate(
         PrefetchRequest request,
         bool cachedSatisfies,
         std::uint64_t nowTick,
         std::size_t maximumPending,
-        SamePathPredicate&& samePath,
         bool removeAnyEpoch = false) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        if (stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) || cachedSatisfies) {
+        if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) || cachedSatisfies) {
             return false;
         }
-        if (request.sequenceProxy && sequenceFailedPaths_.find(request.path) != sequenceFailedPaths_.end()) return false;
-        const auto failed = prefetchFailedEpoch_.find(request.path);
+        if (request.sequenceProxy && sequenceFailedPaths_.find(request.key) != sequenceFailedPaths_.end()) return false;
+        const auto failed = prefetchFailedEpoch_.find(request.key);
         if (!request.sequenceProxy && failed != prefetchFailedEpoch_.end() && failed->second == request.epoch) return false;
-        const auto retry = prefetchRetryAfterTick_.find(request.path);
+        const auto retry = prefetchRetryAfterTick_.find(request.key);
         if (retry != prefetchRetryAfterTick_.end() && nowTick < retry->second) return false;
-        const auto inFlight = prefetchInFlight_.find(request.path);
+        const auto inFlight = prefetchInFlight_.find(request.key);
         if (inFlight != prefetchInFlight_.end() && inFlight->second.epoch == request.epoch &&
             PrefetchQualitySatisfies(inFlight->second.maximumEdge, inFlight->second.sequenceProxy,
                 request.maximumEdge, request.sequenceProxy)) return false;
         const auto queuedSatisfies = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(),
             [&](const PrefetchRequest& queued) {
-                return samePath(queued.path, request.path) && queued.epoch == request.epoch &&
+                return queued.key == request.key && queued.epoch == request.epoch &&
                     PrefetchQualitySatisfies(queued.maximumEdge, queued.sequenceProxy,
                         request.maximumEdge, request.sequenceProxy);
             });
         if (queuedSatisfies != prefetchQueue_.end()) return false;
         prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
             [&](const PrefetchRequest& queued) {
-                return samePath(queued.path, request.path) &&
+                return queued.key == request.key &&
                     (removeAnyEpoch || queued.epoch == request.epoch);
             }), prefetchQueue_.end());
         prefetchQueue_.push_front(std::move(request));
@@ -846,13 +848,13 @@ public:
             if (stopPrefetch_) return true;
             return std::any_of(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
                 return !foregroundBlocksItem(item) && laneMatches(item) &&
-                    prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
+                    prefetchInFlight_.find(item.key) == prefetchInFlight_.end();
             });
         });
         if (stopPrefetch_) return false;
         auto iterator = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(), [&](const PrefetchRequest& item) {
             return !foregroundBlocksItem(item) && laneMatches(item) &&
-                prefetchInFlight_.find(item.path) == prefetchInFlight_.end();
+                prefetchInFlight_.find(item.key) == prefetchInFlight_.end();
         });
         if (iterator == prefetchQueue_.end()) return false;
         request = std::move(*iterator);
@@ -862,13 +864,13 @@ public:
 
     bool TryBeginPrefetch(const PrefetchRequest& request) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        if (stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
-            prefetchInFlight_.find(request.path) != prefetchInFlight_.end()) return false;
-        prefetchInFlight_[request.path] = PrefetchInFlightState{
+        if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
+            prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
+        prefetchInFlight_[request.key] = PrefetchInFlightState{
             request.epoch, request.maximumEdge, request.sequenceProxy, request.parallelThumbnail};
         return true;
     }
-    void CompletePrefetchInFlight(const std::wstring& path, std::uint64_t epoch) {
+    void CompletePrefetchInFlight(const LogicalPathKey& path, std::uint64_t epoch) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
         if (found != prefetchInFlight_.end() && found->second.epoch == epoch) {
@@ -878,7 +880,7 @@ public:
     }
 
     bool RecordPrefetchFailure(
-        const std::wstring& path,
+        const LogicalPathKey& path,
         std::uint64_t epoch,
         bool sequenceProxy,
         bool thumbnailRequest,
@@ -906,7 +908,7 @@ public:
         }
         return true;
     }
-    void RecordPrefetchSuccess(const std::wstring& path, bool sequenceProxy) {
+    void RecordPrefetchSuccess(const LogicalPathKey& path, bool sequenceProxy) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchFailedEpoch_.erase(path);
         prefetchFailureAttempts_.erase(path);
@@ -981,7 +983,7 @@ public:
 
 
 private:
-    std::size_t CpuPathBytesLocked(const std::wstring& path) const noexcept {
+    std::size_t CpuPathBytesLocked(const LogicalPathKey& path) const noexcept {
         std::size_t total = 0u;
         const auto best = cpuCache_.find(path);
         if (best != cpuCache_.end() && best->second) total += ImageByteSize(best->second);
@@ -993,7 +995,7 @@ private:
         return total;
     }
 
-    void EraseCpuPathLocked(const std::wstring& path) noexcept {
+    void EraseCpuPathLocked(const LogicalPathKey& path) noexcept {
         const std::size_t bytes = CpuPathBytesLocked(path);
         cacheBytes_ = cacheBytes_ >= bytes ? cacheBytes_ - bytes : 0u;
         cpuProxyCache_.erase(path);
@@ -1002,27 +1004,27 @@ private:
         cpuCache_.erase(path);
     }
 
-    std::unordered_map<std::wstring, std::shared_ptr<DecodedImage>> cpuCache_;
-    std::unordered_map<std::wstring, std::shared_ptr<DecodedImage>> cpuProxyCache_;
-    std::unordered_map<std::wstring, FileIdentityRecord> cacheIdentity_;
-    std::unordered_map<std::wstring, std::uint64_t> cacheLastUse_;
+    std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuCache_;
+    std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuProxyCache_;
+    std::unordered_map<LogicalPathKey, FileIdentityRecord> cacheIdentity_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> cacheLastUse_;
     std::uint64_t cacheUseCounter_ = 0u;
     std::size_t cacheBytes_ = 0u;
 
-    std::unordered_map<std::wstring, PrefetchInFlightState> prefetchInFlight_;
-    std::unordered_map<std::wstring, std::uint64_t> prefetchFailedEpoch_;
-    std::unordered_map<std::wstring, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
-    std::unordered_map<std::wstring, std::uint64_t> prefetchRetryAfterTick_;
-    std::unordered_set<std::wstring> sequenceFailedPaths_;
+    std::unordered_map<LogicalPathKey, PrefetchInFlightState> prefetchInFlight_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> prefetchFailedEpoch_;
+    std::unordered_map<LogicalPathKey, std::pair<std::uint64_t, unsigned>> prefetchFailureAttempts_;
+    std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
+    std::unordered_set<LogicalPathKey> sequenceFailedPaths_;
     std::atomic<std::size_t> sequenceFailedCount_{0u};
-    std::unordered_set<std::wstring> protectedCachePaths_;
+    std::unordered_set<LogicalPathKey> protectedCachePaths_;
     std::deque<PrefetchRequest> prefetchQueue_;
     std::atomic<std::uint64_t> prefetchEpoch_{1u};
     UiAsyncTicket prefetchBatchTicket_;
     std::atomic<bool> prefetchNotificationPending_{false};
     std::atomic<bool> prefetchFailureNotificationPending_{false};
     std::atomic<bool> prefetchUiServiceRetryNeeded_{false};
-    std::wstring currentCachePath_;
+    LogicalPathKey currentCachePath_;
     mutable std::mutex cacheMutex_;
     std::condition_variable prefetchCondition_;
     std::vector<std::thread> prefetchThreads_;
@@ -1030,8 +1032,8 @@ private:
     bool viewportPrefetchPaused_ = false;
 
     mutable std::mutex gpuMutex_;
-    std::unordered_map<std::wstring, GpuFrameEntry> gpuFrames_;
-    std::unordered_map<std::wstring, GpuFrameEntry> nativeGpuFrames_;
+    std::unordered_map<LogicalPathKey, GpuFrameEntry> gpuFrames_;
+    std::unordered_map<LogicalPathKey, GpuFrameEntry> nativeGpuFrames_;
     std::size_t gpuCacheBytes_ = 0u;
     std::size_t gpuProxyBytes_ = 0u;
     std::size_t nativeGpuBytes_ = 0u;

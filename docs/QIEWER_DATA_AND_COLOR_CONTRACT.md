@@ -129,3 +129,33 @@ Any new pixel path must answer:
 - Who owns generation/cancel/commit?
 - Does the backend really support region decode?
 - Does it preserve the ordinary fast path?
+
+## 13. Logical paths and file-version snapshots
+
+`MakeLogicalPathKey` in `path_utils` is the single process-local indexing rule
+for ordinary CPU Native/Proxy, GPU Native/Proxy, thumbnail pixel/bitmap,
+prefetch/in-flight/protection and folder fingerprint lookups. `LogicalPathKey`
+is a typed logical index; its retained `DisplayPath` is used explicitly at file
+operation boundaries. It is neither a physical file identity nor a generation.
+Existing edit preview tokens use a separate presentation namespace.
+
+Ordinary Win32 paths resolve relative inputs against the captured request/folder
+cwd, normalize separators and dot segments without crossing the drive/share
+root, and fold case only after background ingest has established insensitive
+semantics along the ancestor chain. Sensitive, reparse/unsupported and unknown
+policies use exact case. A linguistic case expansion that differs from Windows
+ordinal comparison also retains exact spelling for that name, while preserving
+the collected directory policy for other names. Ambiguous drive/root-relative
+inputs and ordinary trailing dot/space spellings have no cache key.
+Extended/device namespaces keep
+literal spelling and do not alias ordinary paths, including extended UNC and
+long paths. Hard links, symlinks and 8.3 names have no promised logical alias
+reuse; file-version validation remains independent.
+
+`FolderFileFingerprint` carries the background-acquired `FileIdentityRecord`,
+including its existing physical/fallback identity and normalized path. Size/time
+enumeration alone never establishes a trusted identity. UI cache hits read this
+snapshot without stat/open/canonicalization; missing identity means MISS and the
+existing load/scan worker replenishes it. Refresh invalidates changed paths in
+CPU/GPU/thumbnail qualities and folder snapshots; decode pre/post identity and
+the existing final generation/currentness checks remain required.

@@ -50,12 +50,12 @@ for token in (
     "imageCache_.PreparePrefetchWorkers(workerCount);",
     "imageCache_.WaitTakePrefetch(",
     "imageCache_.TryBeginPrefetch(request)",
-    "imageCache_.CompletePrefetchInFlight(request.path, request.epoch);",
+    "imageCache_.CompletePrefetchInFlight(request.key, request.epoch);",
     "imageCache_.RecordPrefetchFailure(",
-    "imageCache_.RecordPrefetchSuccess(request.path, request.sequenceProxy);",
+    "imageCache_.RecordPrefetchSuccess(request.key, request.sequenceProxy);",
     "imageCache_.TryMarkPrefetchNotificationPending(false)",
     "imageCache_.TryMarkPrefetchNotificationPending(true)",
-    "imageCache_.StoreCpuImage(request.path, image, decodedIdentity, false);",
+    "imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false);",
 ):
     assert token in worker, token
 

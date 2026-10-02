@@ -2,6 +2,15 @@
 
 Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A row identifies the writable authority; transport/adapters/workers do not inherit that authority merely because they execute work.
 
+Ordinary cache and folder indexes use the typed `LogicalPathKey` defined by
+`path_utils` (path semantics are specified in `QIEWER_DATA_AND_COLOR_CONTRACT.md`).
+`FolderBrowseRuntime` owns the folder policy attributes and trusted fingerprint
+snapshots received from background scan/load work; `ImageCacheRuntime` owns
+CPU/GPU quality residency, prefetch/in-flight and protection keyed by that value.
+Neither owner manufactures another physical identity or generation. UI lookup
+reads the folder snapshot only. Invalidation clears matching queued/failure
+bookkeeping but retains active prefetch ownership until the worker unwinds.
+
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |

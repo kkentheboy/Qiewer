@@ -1,4 +1,5 @@
 #pragma once
+#include "file_identity.h"
 
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,8 @@ struct PhotoAsset {
 };
 
 struct FolderFileFingerprint {
+    LogicalPathKey logicalPathKey;
+    FileIdentityRecord identity;
     std::wstring path;
     std::uint64_t fileSize = 0u;
     std::uint64_t modified = 0u;
@@ -20,6 +23,8 @@ struct FolderFileFingerprint {
 };
 
 struct FolderScanSnapshot {
+    PathCasePolicy pathCasePolicy = PathCasePolicy::Unknown;
+    std::wstring capturedWorkingDirectory;
     std::wstring requestedPath;
     bool scanSucceeded = false;
     bool cancelled = false;

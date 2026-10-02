@@ -1,4 +1,5 @@
 #pragma once
+#include "path_utils.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -14,6 +15,8 @@ using DWORD = std::uint32_t;
 namespace fasticc {
 
 struct FileIdentityRecord {
+    // Derived ingest metadata, independent of the physical identity below.
+    LogicalPathKey logicalPathKey;
     std::uint64_t fileSize = 0u;
     FILETIME lastWrite{};
     DWORD volumeSerialNumber = 0u;
@@ -33,7 +36,8 @@ struct FileIdentityRecord {
 // permanently uncacheable.
 FileIdentityRecord QueryFileIdentity(
     const std::wstring& path,
-    bool allowAttributeFallback = true) noexcept;
+    bool allowAttributeFallback = true,
+    const LogicalPathKey* knownLogicalKey = nullptr) noexcept;
 
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept;
 

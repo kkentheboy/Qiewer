@@ -63,10 +63,13 @@ FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
 
 FileIdentityRecord QueryFileIdentity(
     const std::wstring& path,
-    bool allowAttributeFallback) noexcept {
+    bool allowAttributeFallback,
+    const LogicalPathKey* knownLogicalKey) noexcept {
     FileIdentityRecord record;
+    const auto lexical = MakeLogicalPathKey(path, FullPath(L"."));
+    const std::wstring openPath = lexical.empty() ? path : lexical.DisplayPath();
     HANDLE file = CreateFileW(
-        path.c_str(), FILE_READ_ATTRIBUTES,
+        openPath.c_str(), FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
@@ -83,7 +86,7 @@ FileIdentityRecord QueryFileIdentity(
                 (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) |
                 static_cast<std::uint64_t>(info.nFileIndexLow);
             record.hasStableFileId = record.fileIndex != 0u;
-            record.normalizedPath = NormalizeFallbackPath(path);
+            record.normalizedPath = NormalizeFallbackPath(openPath);
             FILE_BASIC_INFO basic{};
             if (GetFileInformationByHandleEx(
                     file, FileBasicInfo, &basic, static_cast<DWORD>(sizeof(basic)))) {
@@ -93,9 +96,18 @@ FileIdentityRecord QueryFileIdentity(
             record.valid = true;
         }
         CloseHandle(file);
-        if (record.valid) return record;
+        if (record.valid) {
+            record.logicalPathKey = knownLogicalKey ? *knownLogicalKey : MakeLogicalPathKey(
+                openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
+            return record;
+        }
     }
-    return allowAttributeFallback ? QueryAttributeFallback(path) : FileIdentityRecord{};
+    if (allowAttributeFallback) {
+        record = QueryAttributeFallback(openPath);
+        if (record.valid) record.logicalPathKey = knownLogicalKey ? *knownLogicalKey : MakeLogicalPathKey(
+            openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
+    }
+    return record;
 }
 
 bool SameFileIdentity(
