@@ -74,6 +74,7 @@ Ordinary-image async clarification:
 - A terminal/success callback may retire busy state only for the exact still-current ticket. Image generation equality alone is insufficient when a later ticket exists in the same image generation.
 - Edit entry is gated by the proven presented-source identity, not by a blanket “any foreground work exists” rule. Once the current presented bitmap is proven to belong to the logical source, `ViewerApp` may retire same-source browse/detail promotion before entering `EditWorkspaceRuntime`; this cancellation does not transfer generation authority.
 - Lifecycle/resource counters and presentation/navigation serials are diagnostics only. They observe existing owners and may not participate in commit eligibility or cache eviction policy.
+- `ViewerApp` owns progressive-draft pending payloads through `UiPayloadMailbox`; message ids are transport-only. Posting failure or mailbox close releases pending ownership, and UI `Take` transfers it once to the existing final commit checks. Close occurs on actual shutdown before worker stop/window destruction; the existing worker joins still precede member destruction.
 
 Restore-specific lifecycle clarification:
 

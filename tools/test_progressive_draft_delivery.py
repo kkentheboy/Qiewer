@@ -1,0 +1,136 @@
+"""Bounded production-route check; artifacts and settings stay in the project."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import random
+import sys
+import time
+
+from PIL import Image, ImageGrab
+
+import test_gui_stress as gui
+
+
+def wait_for(process, log: Path, token: str, timeout: float = 30.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise AssertionError(f"unexpected exit {process.returncode} waiting for {token}")
+        text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+        if token in text:
+            return text
+        time.sleep(0.05)
+    raise AssertionError(f"timeout waiting for {token}; log={log}")
+
+
+
+@contextmanager
+def viewer(exe: Path, image: Path):
+    # Keep the process handle before window discovery, so even startup failure
+    # cannot leave a test-created Viewer running.
+    desktop = gui.user32.OpenInputDesktop(0, False, 0x01FF)
+    if desktop:
+        gui.user32.SetThreadDesktop(desktop)
+    process = gui.subprocess.Popen(
+        [str(exe), str(image)], stdout=gui.subprocess.DEVNULL, stderr=gui.subprocess.DEVNULL
+    )
+    hwnd = 0
+    try:
+        hwnd = gui.find_window(process.pid)
+        if not gui.responsive(hwnd):
+            raise AssertionError("Viewer is unresponsive after startup")
+        yield process, hwnd
+    finally:
+        if process.poll() is None:
+            if hwnd:
+                gui.close_process(process, hwnd)
+            else:
+                process.kill()  # Only this test-created process.
+                process.wait(timeout=3)
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print("usage: test_progressive_draft_delivery.py <Qiewer.exe> <project-artifact-directory>")
+        return 2
+    exe = Path(sys.argv[1]).resolve()
+    root = Path(sys.argv[2]).resolve()
+    project = Path(__file__).resolve().parents[1]
+    if not root.is_relative_to(project):
+        raise ValueError("artifacts must stay inside this project")
+    root.mkdir(parents=True, exist_ok=False)
+    image = root / "progressive.jpg"
+    # Transport regression, not a color/format acceptance fixture.
+    pixels = random.Random(41).randbytes(4096 * 3072 * 3)
+    Image.frombytes("RGB", (4096, 3072), pixels).save(image, quality=92, progressive=True)
+    del pixels
+    os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
+    os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
+    os.environ["QIEWER_TEST_SKIP_STARTUP_PREDECODE"] = "1"
+    os.environ.pop("QIEWER_TEST_FAIL_DRAFT_POST", None)
+    os.environ["TEMP"] = str(root)
+    os.environ["TMP"] = str(root)
+
+    normal = root / "normal"
+    normal.mkdir()
+    os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(normal)
+    with viewer(exe, image) as (process, hwnd):
+        log = normal / "Logs" / "Qiewer.log"
+        wait_for(process, log, "progressive draft committed:")
+        text = wait_for(process, log, "atomic detail upgrade committed")
+        if text.index("progressive draft committed:") >= text.index("atomic detail upgrade committed"):
+            raise AssertionError("draft did not precede detail commit")
+        wait_for(process, log, "detail ready generation=")
+        time.sleep(0.4)
+        before = ImageGrab.grab(window=hwnd)
+        before.save(normal / "after-upgrade.png")
+        # A late id after Close, a duplicate Take, or a missing id must all be
+        # harmless. Exercise the actual ViewerApp WndProc with a missing id.
+        for _ in range(8):
+            if not gui.user32.PostMessageW(hwnd, 0x8000 + 72, 0, 0):
+                raise AssertionError("could not post missing draft id")
+        if not gui.responsive(hwnd):
+            raise AssertionError("window did not drain missing ids")
+        time.sleep(0.2)
+        after = ImageGrab.grab(window=hwnd)
+        # Center excludes toolbar/title/ticker animation. Compare actual pixels.
+        w, h = before.size
+        box = (w // 3, h // 3, w * 2 // 3, h * 2 // 3)
+        center_before = before.crop(box)
+        if len(set(center_before.getdata())) < 16:
+            raise AssertionError("capture does not contain the presented image")
+        if after.size != before.size or center_before.tobytes() != after.crop(box).tobytes():
+            raise AssertionError("missing draft id changed the committed canvas")
+        after.save(normal / "after-missing-ids.png")
+
+
+    # Repeated immediate close while foreground decode may be producing drafts.
+    # Lifetime counts are proved separately by the production mailbox tests.
+    for cycle in range(4):
+        case = root / f"close-{cycle}"
+        case.mkdir()
+        os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(case)
+        with viewer(exe, image):
+            pass
+
+    failed = root / "post-failure"
+    failed.mkdir()
+    os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(failed)
+    os.environ["QIEWER_TEST_FAIL_DRAFT_POST"] = "1"
+    with viewer(exe, image) as (process, hwnd):
+        log = failed / "Logs" / "Qiewer.log"
+        wait_for(process, log, "controlled draft post failure")
+        # The terminal foreground result must still present normally.
+        text = wait_for(process, log, "reason=normal-foreground")
+        if "progressive draft committed:" in text:
+            raise AssertionError("failed draft post changed presentation")
+
+
+    print("PASS: production Draft -> detail, failed post, missing-id canvas preservation, and 4 bounded decode/close cycles")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

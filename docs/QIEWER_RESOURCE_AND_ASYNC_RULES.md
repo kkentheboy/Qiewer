@@ -171,6 +171,33 @@ Shutdown owner is the component that owns the worker/runtime lifetime. It must:
 
 No background worker may outlive the owner whose state it could commit into.
 
+### Progressive draft transport
+
+`ViewerApp` owns a narrow `UiPayloadMailbox<AsyncLoadResult>` for progressive
+drafts. It retains each unique payload before nonblocking `PostMessageW` and
+sends only a monotonic nonzero transport id. A rejected foreground ticket never
+publishes; a failed/invalid-window post erases the pending payload. `Take` moves
+ownership to the UI handler once, which retains its final foreground ticket,
+image generation, content revision, path and already-presented-quality checks.
+Transport acceptance never implies commit eligibility.
+
+After close/save protection permits actual window shutdown, the mailbox closes
+before requesting worker stop/window destruction. `WM_DESTROY` and the destructor
+also close it idempotently: unreceived payloads are released, late publishes are
+rejected and queued ids become harmless misses. Existing cancellation and worker
+joins still complete before the `ViewerApp`/mailbox lifetime ends. The mailbox
+does not own generation, session, cache or presentation state.
+
+The Release `QiewerUiAsyncGateTests` exercise the production mailbox, including
+destruction accounting, concurrent publish/close and real Win32 posting. The
+bounded local `tools/test_progressive_draft_delivery.py` additionally runs the
+Viewer Draft/detail route and compares the committed canvas after missing ids.
+Its `QIEWER_TEST_SKIP_STARTUP_PREDECODE` and `QIEWER_TEST_FAIL_DRAFT_POST` seams
+require `QIEWER_CONTROLLED_GUI_TEST`; ordinary runs retain the existing behavior.
+`QIEWER_CONTROLLED_GUI_TEST_ROOT` isolates both settings and diagnostic logs in
+the supplied project artifact directory. These are test controls, not commit
+eligibility rules or evidence of user visual acceptance.
+
 ## 11. New async path checklist
 
 Before merge, document:

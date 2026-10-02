@@ -32,6 +32,7 @@
 #include "animated_image_decode.h"
 #include "embedded_preview_decode.h"
 #include "ui_async_gate.h"
+#include "ui_payload_mailbox.h"
 #include "async_lifecycle.h"
 #include "viewer_pipeline_runtime.h"
 #include "image_load_runtime.h"
@@ -6713,6 +6714,7 @@ public:
     };
 
     ~ViewerApp() {
+        progressiveDraftMailbox_.Close();
         if (aiElementEditWindow_ && IsWindow(aiElementEditWindow_)) {
             qiewer::aiedit::ForceClose(aiElementEditWindow_);
             aiElementEditWindow_ = nullptr;
@@ -7917,7 +7919,8 @@ private:
                 return 0;
 
             case kMessageProgressiveDraftReady:
-                HandleProgressiveDraftReady(reinterpret_cast<AsyncLoadResult*>(lParam));
+                HandleProgressiveDraftReady(progressiveDraftMailbox_.Take(
+                    static_cast<std::uintptr_t>(lParam)));
                 return 0;
 
             case kMessagePrefetchReady:
@@ -9946,6 +9949,7 @@ private:
                     ClearTemporaryGroupOnFinalCloseIfNeeded();
                 }
                 shuttingDown_.store(true, std::memory_order_release);
+                progressiveDraftMailbox_.Close();
                 advancedPreviewHost_.RequestStop();
                 ++autoCompareIpcGeneration_;
                 CancelOcr();
@@ -9969,6 +9973,7 @@ private:
                 return 0;
 
             case WM_DESTROY:
+                progressiveDraftMailbox_.Close();
                 KillTimer(hwnd_, kRunningImagePanelRefreshTimerId);
                 runningImagePanelRefreshTimerArmed_ = false;
                 KillTimer(hwnd_, kRunningImagePanelCloseReconcileTimerId);
@@ -31150,7 +31155,11 @@ void RefreshUiFeedbackTicker() {
                                 ticket.cancellation.IsCancelled() ||
                                 generation != folderBrowse_.CurrentInitialPathGeneration();
                         };
-                        if (wicFactory && !shouldCancel() && IsFastPathPredecodeFormat(path)) {
+                        // Let controlled transport tests reach the real foreground
+                        // Draft route without a startup predecode winning first paint.
+                        const bool skipTestPredecode = ControlledGuiValidationMode() &&
+                            GetEnvironmentVariableW(L"QIEWER_TEST_SKIP_STARTUP_PREDECODE", nullptr, 0u) != 0u;
+                        if (wicFactory && !shouldCancel() && IsFastPathPredecodeFormat(path) && !skipTestPredecode) {
                             std::shared_ptr<DecodedImage> predecoded;
                             const UINT decodeEdge = (IsEditableExtension(path) || HasExtension(path, {L".webp"}))
                                 ? request.maximumEdge : 0u;
@@ -32650,8 +32659,7 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    void HandleProgressiveDraftReady(AsyncLoadResult* rawResult) {
-        std::unique_ptr<AsyncLoadResult> result(rawResult);
+    void HandleProgressiveDraftReady(std::unique_ptr<AsyncLoadResult> result) {
         if (!result || !result->image) return;
         const uint64_t currentGeneration = imageLoad_.CurrentGeneration();
         if (result->generation != currentGeneration ||
@@ -54786,11 +54794,17 @@ void StartCustomCompression() {
                                         draftResult->result = S_OK;
                                         draftResult->image = std::move(draftImage);
                                         viewerPipeline_.DeliverIfCurrent(fasticc::ViewerPipelineLane::Foreground, request.ticket, [this, &draftResult]() {
-                                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                                hwnd_, kMessageProgressiveDraftReady, 0,
-                                                reinterpret_cast<LPARAM>(draftResult.get()));
+                                            const bool failPostForTest = ControlledGuiValidationMode() &&
+                                                GetEnvironmentVariableW(L"QIEWER_TEST_FAIL_DRAFT_POST", nullptr, 0u) != 0u;
+                                            if (failPostForTest) {
+                                                fasticc::AppendDiagnosticLog(L"PROGRESSIVE", L"controlled draft post failure");
+                                            }
+                                            return progressiveDraftMailbox_.Publish(std::move(draftResult), [this, failPostForTest](std::uintptr_t id) {
+                                                return !failPostForTest && hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                                    hwnd_, kMessageProgressiveDraftReady, 0,
+                                                    static_cast<LPARAM>(id));
+                                            });
                                         });
-                                        draftResult.release();
                                     })
                                     : std::function<void(std::shared_ptr<DecodedImage>)>();
                                 result->result = DecodePath(
@@ -56388,6 +56402,7 @@ private:
     fasticc::FolderBrowseRuntime folderBrowse_;
 
     fasticc::ViewerPipelineRuntime viewerPipeline_;
+    fasticc::UiPayloadMailbox<AsyncLoadResult> progressiveDraftMailbox_;
     fasticc::ImageLoadRuntime imageLoad_;
     fasticc::ImageCacheRuntime imageCache_;
     std::atomic<std::uint64_t> prefetchRetiredCount_{0u};
