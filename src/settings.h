@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace fasticc {
@@ -19,6 +21,129 @@ constexpr std::uint8_t ShortcutVirtualKey(std::uint16_t binding) noexcept {
 constexpr std::uint8_t ShortcutModifiers(std::uint16_t binding) noexcept {
     return static_cast<std::uint8_t>((binding >> 8u) & 0x07u);
 }
+
+// Shortcut actions and contexts are deliberately data-only.  The window
+// dispatcher owns the side effects; this header owns the answer to whether a
+// binding means an action and whether that action is safe in the current
+// workspace.  Keeping the policy inline also lets the settings persistence
+// contract test exercise the exact production rules without linking the GUI.
+enum class ShortcutAction : std::uint8_t {
+    None,
+    Open,
+    Save,
+    Copy,
+    Invert,
+    Undo,
+    Redo,
+    Fit,
+    Actual,
+    Fullscreen,
+    ColorSampler,
+    Previous,
+    Next,
+    ToggleFileDetails,
+    ToggleThumbnailBrowser,
+    QuickCrop,
+    QuickAutoOptimize,
+    Reload,
+    Delete,
+    Paste,
+};
+
+enum class ShortcutContext : std::uint8_t {
+    Normal,
+    Thumbnail,
+    Compare,
+    Edit,
+    Pdf,
+    Sequence,
+    Model3D,
+    Ocr
+};
+
+enum class ShortcutBindingStatus : std::uint8_t {
+    Valid,
+    Empty,
+    InvalidEncoding,
+    Reserved
+};
+
+enum class ShortcutValidationIssue : std::uint8_t {
+    None,
+    Empty,
+    InvalidEncoding,
+    Reserved,
+    Duplicate
+};
+
+struct AppSettings;
+
+struct ShortcutSetValidation {
+    bool valid = true;
+    ShortcutValidationIssue issue = ShortcutValidationIssue::None;
+    std::size_t firstIndex = (std::numeric_limits<std::size_t>::max)();
+    std::size_t conflictingIndex = (std::numeric_limits<std::size_t>::max)();
+    std::uint16_t binding = 0u;
+
+    constexpr explicit operator bool() const noexcept { return valid; }
+};
+
+inline bool IsTextInputShortcutBinding(std::uint16_t binding) noexcept {
+    const std::uint8_t key = ShortcutVirtualKey(binding);
+    const std::uint8_t modifiers = ShortcutModifiers(binding);
+    const bool control = (modifiers & kShortcutModifierCtrl) != 0u;
+    const bool shift = (modifiers & kShortcutModifierShift) != 0u;
+    // These are native Edit/ComboBox commands.  Ctrl+Shift+Z is deliberately
+    // left available because it is Qiewer's default Redo binding.  This helper
+    // is intentionally separate from global reservation: the text child owns
+    // these combinations, while Normal can still use defaults such as Ctrl+C
+    // and Ctrl+Z for image actions.
+    if (control && (key == 'A' || key == 'C' || key == 'V' || key == 'X' || key == 'Y')) return true;
+    if (control && key == 'Z' && !shift) return true;
+    if (key == VK_INSERT && (control || shift)) return true;
+    if (key == VK_DELETE && shift) return true;
+    if (key == VK_BACK && control) return true;
+    // Text controls use these combinations for caret movement/selection.
+    if ((control || shift) && (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN)) return true;
+    if ((control || shift) && (key == VK_HOME || key == VK_END)) return true;
+    return false;
+}
+
+inline bool IsReservedShortcutBinding(std::uint16_t binding) noexcept {
+    const std::uint8_t key = ShortcutVirtualKey(binding);
+    const std::uint8_t modifiers = ShortcutModifiers(binding);
+    if (key == VK_ESCAPE || key == VK_RETURN) return true;
+    // Any Alt+F4 variant remains the operating-system close gesture.
+    return key == VK_F4 && (modifiers & kShortcutModifierAlt) != 0u;
+}
+
+inline ShortcutBindingStatus ValidateShortcutBinding(std::uint16_t binding) noexcept {
+    const std::uint8_t key = ShortcutVirtualKey(binding);
+    if (key == 0u) return ShortcutBindingStatus::Empty;
+    // MakeShortcutBinding uses exactly eleven bits.  Reject hand-edited INI
+    // values that contain unknown bits instead of silently normalizing them.
+    if ((binding & static_cast<std::uint16_t>(~0x07ffu)) != 0u || ShortcutModifiers(binding) > 0x07u) {
+        return ShortcutBindingStatus::InvalidEncoding;
+    }
+    return IsReservedShortcutBinding(binding)
+        ? ShortcutBindingStatus::Reserved : ShortcutBindingStatus::Valid;
+}
+
+inline bool IsShortcutBindingValid(std::uint16_t binding) noexcept {
+    return ValidateShortcutBinding(binding) == ShortcutBindingStatus::Valid;
+}
+
+inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept;
+
+inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) noexcept;
+
+inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
+    std::uint16_t binding) noexcept;
+
+inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context) noexcept;
+
+inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
+    ShortcutContext context) noexcept;
 
 struct AppSettings {
     int lastSequenceFps = 30;
@@ -97,6 +222,167 @@ struct AppSettings {
     std::wstring ocrSecretId;
     std::wstring ocrSecretKey;
 };
+
+using ShortcutMember = std::uint16_t AppSettings::*;
+struct ShortcutDefinition {
+    ShortcutAction action;
+    ShortcutMember member;
+    const wchar_t* iniKey;
+    const wchar_t* label;
+};
+inline constexpr std::array<ShortcutDefinition, 12> kShortcutDefinitions = {{
+    {ShortcutAction::Open, &AppSettings::shortcutOpen, L"Open", L"打开"},
+    {ShortcutAction::Save, &AppSettings::shortcutSave, L"Save", L"保存"},
+    {ShortcutAction::Copy, &AppSettings::shortcutCopy, L"Copy", L"复制图片"},
+    {ShortcutAction::Invert, &AppSettings::shortcutInvert, L"Invert", L"反相"},
+    {ShortcutAction::Undo, &AppSettings::shortcutUndo, L"Undo", L"撤销"},
+    {ShortcutAction::Redo, &AppSettings::shortcutRedo, L"Redo", L"重做"},
+    {ShortcutAction::Fit, &AppSettings::shortcutFit, L"Fit", L"适应窗口"},
+    {ShortcutAction::Actual, &AppSettings::shortcutActual, L"Actual", L"实际大小"},
+    {ShortcutAction::Fullscreen, &AppSettings::shortcutFullscreen, L"Fullscreen", L"全屏"},
+    {ShortcutAction::ColorSampler, &AppSettings::shortcutColorSampler, L"ColorSampler", L"取色"},
+    {ShortcutAction::Previous, &AppSettings::shortcutPrevious, L"Previous", L"上一张"},
+    {ShortcutAction::Next, &AppSettings::shortcutNext, L"Next", L"下一张"},
+}};
+
+inline std::uint16_t ShortcutBindingAt(const AppSettings& settings, std::size_t index) noexcept {
+    return index < kShortcutDefinitions.size() ? settings.*kShortcutDefinitions[index].member : 0u;
+}
+
+inline ShortcutSetValidation ValidateShortcutSet(const AppSettings& settings) noexcept {
+    ShortcutSetValidation result{};
+    for (std::size_t index = 0u; index < kShortcutDefinitions.size(); ++index) {
+        const std::uint16_t binding = ShortcutBindingAt(settings, index);
+        switch (ValidateShortcutBinding(binding)) {
+        case ShortcutBindingStatus::Valid:
+            break;
+        case ShortcutBindingStatus::Empty:
+            result.valid = false;
+            result.issue = ShortcutValidationIssue::Empty;
+            result.firstIndex = index;
+            result.binding = binding;
+            return result;
+        case ShortcutBindingStatus::InvalidEncoding:
+            result.valid = false;
+            result.issue = ShortcutValidationIssue::InvalidEncoding;
+            result.firstIndex = index;
+            result.binding = binding;
+            return result;
+        case ShortcutBindingStatus::Reserved:
+            result.valid = false;
+            result.issue = ShortcutValidationIssue::Reserved;
+            result.firstIndex = index;
+            result.binding = binding;
+            return result;
+        }
+        for (std::size_t previous = 0u; previous < index; ++previous) {
+            if (binding != ShortcutBindingAt(settings, previous)) continue;
+            result.valid = false;
+            result.issue = ShortcutValidationIssue::Duplicate;
+            result.firstIndex = previous;
+            result.conflictingIndex = index;
+            result.binding = binding;
+            return result;
+        }
+    }
+    return result;
+}
+
+inline ShortcutAction ResolveConfiguredShortcut(const AppSettings& settings,
+    std::uint16_t binding) noexcept {
+    if (binding == 0u) return ShortcutAction::None;
+    ShortcutAction result = ShortcutAction::None;
+    bool found = false;
+    const auto consider = [&](std::uint16_t candidate, ShortcutAction action) noexcept {
+        if (candidate != binding) return;
+        if (found) {
+            result = ShortcutAction::None;
+            return;
+        }
+        found = true;
+        result = action;
+    };
+    for (const auto& definition : kShortcutDefinitions) consider(settings.*definition.member, definition.action);
+    return result;
+}
+
+inline bool ShortcutActionAllowed(ShortcutAction action, ShortcutContext context) noexcept {
+    if (action == ShortcutAction::None) return false;
+    switch (context) {
+    case ShortcutContext::Normal:
+        return true;
+    case ShortcutContext::Thumbnail:
+        return action == ShortcutAction::Fullscreen || action == ShortcutAction::ToggleFileDetails ||
+            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Delete;
+    case ShortcutContext::Compare:
+        return action == ShortcutAction::Copy || action == ShortcutAction::Fit ||
+            action == ShortcutAction::Actual || action == ShortcutAction::Fullscreen ||
+            action == ShortcutAction::ColorSampler || action == ShortcutAction::ToggleFileDetails ||
+            action == ShortcutAction::ToggleThumbnailBrowser || action == ShortcutAction::Paste;
+    case ShortcutContext::Edit:
+        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
+            action == ShortcutAction::Fullscreen;
+    case ShortcutContext::Pdf:
+        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
+            action == ShortcutAction::Fullscreen || action == ShortcutAction::Previous ||
+            action == ShortcutAction::Next || action == ShortcutAction::ToggleFileDetails;
+    case ShortcutContext::Sequence:
+        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
+            action == ShortcutAction::Fullscreen || action == ShortcutAction::Previous ||
+            action == ShortcutAction::Next;
+    case ShortcutContext::Model3D:
+        return action == ShortcutAction::Fit ||
+            action == ShortcutAction::Fullscreen;
+    case ShortcutContext::Ocr:
+        return action == ShortcutAction::Fit || action == ShortcutAction::Actual ||
+            action == ShortcutAction::Fullscreen;
+    }
+    return false;
+}
+
+inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
+    ShortcutContext context) noexcept {
+    ShortcutAction action = ShortcutAction::None;
+    if (binding == MakeShortcutBinding('H')) {
+        action = ShortcutAction::ToggleFileDetails;
+    } else if (binding == MakeShortcutBinding('F')) {
+        action = ShortcutAction::ToggleThumbnailBrowser;
+    } else if (binding == MakeShortcutBinding('C')) {
+        action = ShortcutAction::QuickCrop;
+    } else if (binding == MakeShortcutBinding('O')) {
+        action = ShortcutAction::QuickAutoOptimize;
+    } else if (binding == MakeShortcutBinding('R')) {
+        action = ShortcutAction::Reload;
+    } else if (binding == MakeShortcutBinding('I')) {
+        action = ShortcutAction::ColorSampler;
+    } else if (binding == MakeShortcutBinding(VK_F11)) {
+        action = ShortcutAction::Fullscreen;
+    } else if (binding == MakeShortcutBinding(VK_DELETE)) {
+        action = ShortcutAction::Delete;
+    } else if (binding == MakeShortcutBinding('V', kShortcutModifierCtrl)) {
+        action = ShortcutAction::Paste;
+    }
+    if (action == ShortcutAction::ToggleFileDetails) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    if (action == ShortcutAction::ToggleThumbnailBrowser) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    if (action == ShortcutAction::QuickCrop || action == ShortcutAction::QuickAutoOptimize ||
+        action == ShortcutAction::Reload) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    if (action == ShortcutAction::ColorSampler) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    if (action == ShortcutAction::Delete) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    if (action == ShortcutAction::Paste) {
+        return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+    }
+    return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
+}
 
 constexpr UINT kSettingsRequestClearCaches = WM_APP + 512;
 constexpr UINT kSettingsCacheClearCompleted = WM_APP + 513;

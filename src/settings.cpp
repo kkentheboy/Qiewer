@@ -95,17 +95,16 @@ constexpr std::array<UINT, 5> kSettingsTabIds = {
     kIdSettingsTabShortcuts, kIdSettingsTabHelp
 };
 
-using ShortcutMember = std::uint16_t AppSettings::*;
-constexpr std::array<ShortcutMember, 12> kShortcutMembers = {
-    &AppSettings::shortcutOpen, &AppSettings::shortcutSave, &AppSettings::shortcutCopy,
-    &AppSettings::shortcutInvert, &AppSettings::shortcutUndo, &AppSettings::shortcutRedo,
-    &AppSettings::shortcutFit, &AppSettings::shortcutActual, &AppSettings::shortcutFullscreen,
-    &AppSettings::shortcutColorSampler, &AppSettings::shortcutPrevious, &AppSettings::shortcutNext
-};
-constexpr std::array<const wchar_t*, kShortcutMembers.size()> kShortcutLabels = {
-    L"打开", L"保存", L"复制图片", L"反相", L"撤销", L"重做",
-    L"适应窗口", L"实际大小", L"全屏", L"取色", L"上一张", L"下一张"
-};
+constexpr auto kShortcutMembers = []() constexpr {
+    std::array<ShortcutMember, kShortcutDefinitions.size()> members{};
+    for (std::size_t index = 0u; index < members.size(); ++index) members[index] = kShortcutDefinitions[index].member;
+    return members;
+}();
+constexpr auto kShortcutLabels = []() constexpr {
+    std::array<const wchar_t*, kShortcutDefinitions.size()> labels{};
+    for (std::size_t index = 0u; index < labels.size(); ++index) labels[index] = kShortcutDefinitions[index].label;
+    return labels;
+}();
 constexpr UINT kIdThumbnailStatus = 2053;
 constexpr UINT kIdThumbnailRepair = 2054;
 constexpr UINT kIdThumbnailRefresh = 2055;
@@ -173,6 +172,7 @@ constexpr wchar_t kHelpText[] =
     L"快捷键\r\n"
     L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
+    L"• 普通浏览先执行自定义组合，未命中才执行 H/F/C/I/O/R 固定操作；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
     L"• 浏览时按 C 直接进入编辑的裁剪缩放；确认保存或退出后返回浏览。\r\n"
     L"• 对比：按住 D——黑白差异热力图，松开恢复；H——统一隐藏/显示浏览与对比画面的文件信息；缩略图页侧栏与该状态同步展开/收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
@@ -412,35 +412,40 @@ void ReadShortcutControls(SettingsWindowState& state) {
 }
 
 bool ValidateShortcutControls(SettingsWindowState& state) {
-    for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
-        const std::uint16_t binding = state.edited.*kShortcutMembers[index];
-        if (ShortcutVirtualKey(binding) == 0u) {
-            const std::wstring message = std::wstring(L"“") + kShortcutLabels[index] + L"”快捷键不能为空。";
-            ShowCenteredMessageBox(state.hwnd, message.c_str(),
-                L"快捷键", MB_OK | MB_ICONWARNING);
-            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
-            return false;
+    const ShortcutSetValidation validation = ValidateShortcutSet(state.edited);
+    if (validation.valid) return true;
+    const std::size_t index = validation.firstIndex;
+    if (index >= kShortcutLabels.size()) return false;
+
+    std::wstring message;
+    const wchar_t* title = L"快捷键";
+    switch (validation.issue) {
+    case ShortcutValidationIssue::Empty:
+        message = std::wstring(L"“") + kShortcutLabels[index] + L"”快捷键不能为空。";
+        break;
+    case ShortcutValidationIssue::InvalidEncoding:
+        message = std::wstring(L"“") + kShortcutLabels[index] + L"”快捷键组合无效。";
+        title = L"快捷键格式";
+        break;
+    case ShortcutValidationIssue::Reserved:
+        message = std::wstring(L"“") + kShortcutLabels[index] +
+            L"”不能使用 Esc、Enter 或 Alt+F4；这些组合由模式安全边界或 Windows 保留。";
+        title = L"快捷键冲突";
+        break;
+    case ShortcutValidationIssue::Duplicate:
+        if (validation.conflictingIndex < kShortcutLabels.size()) {
+            message = std::wstring(L"“") + kShortcutLabels[validation.firstIndex] + L"”与“" +
+                kShortcutLabels[validation.conflictingIndex] + L"”使用了相同快捷键，请修改其中一个。";
         }
-        if (ShortcutVirtualKey(binding) == VK_F4 &&
-            (ShortcutModifiers(binding) & kShortcutModifierAlt) != 0u) {
-            const std::wstring message = std::wstring(L"“") + kShortcutLabels[index] +
-                L"”不能使用 Alt+F4；该组合保留给 Windows 关闭窗口。";
-            ShowCenteredMessageBox(state.hwnd, message.c_str(),
-                L"快捷键冲突", MB_OK | MB_ICONWARNING);
-            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
-            return false;
-        }
-        for (std::size_t previous = 0; previous < index; ++previous) {
-            if (binding != state.edited.*kShortcutMembers[previous]) continue;
-            const std::wstring message = std::wstring(L"“") + kShortcutLabels[previous] + L"”与“" +
-                kShortcutLabels[index] + L"”使用了相同快捷键，请修改其中一个。";
-            ShowCenteredMessageBox(state.hwnd, message.c_str(),
-                L"快捷键冲突", MB_OK | MB_ICONWARNING);
-            if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
-            return false;
-        }
+        title = L"快捷键冲突";
+        break;
+    case ShortcutValidationIssue::None:
+        break;
     }
-    return true;
+    if (message.empty()) message = L"快捷键设置无效，请检查后重试。";
+    ShowCenteredMessageBox(state.hwnd, message.c_str(), title, MB_OK | MB_ICONWARNING);
+    if (state.shortcutControls[index]) SetFocus(state.shortcutControls[index]);
+    return false;
 }
 
 
@@ -1727,7 +1732,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             }
 
             AddSectionCard(*state, L"模式内安全键", 16, 300, 728, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"浏览：C 直达编辑裁剪缩放，完成或退出后回浏览。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
+            AddLabel(*state, L"浏览：自定义组合优先，未命中才用 H/F/C 等固定操作。Esc、Enter、Alt+F4 保留；F11 可重设。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
                 32, 326, 676);
             AddLabel(*state, L"对比：D 按住差异热力图；H 统一切换浏览/对比信息并同步展开/收起缩略图侧栏；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
                 32, 358, 676);
@@ -2388,7 +2393,13 @@ std::wstring SettingsFilePath() {
 }
 
 AppSettings LoadSettings() {
-    return ApplicationSettingsStore().Load();
+    auto& store = ApplicationSettingsStore();
+    AppSettings settings = store.Load();
+    if (store.shortcutGroupFallbackOnLastLoad()) {
+        AppendDiagnosticLog(L"SETTINGS",
+            L"invalid or duplicate shortcut group; using validated defaults; original INI preserved");
+    }
+    return settings;
 }
 
 bool SaveSettings(AppSettings& settings) {

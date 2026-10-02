@@ -31,7 +31,8 @@ private:
 
 SettingsIniDocument ParseSettingsIni(std::wstring_view text);
 std::wstring SerializeSettingsIni(const SettingsIniDocument& document);
-AppSettings DecodeSettingsIni(const SettingsIniDocument& document);
+AppSettings DecodeSettingsIni(const SettingsIniDocument& document,
+    bool* shortcutGroupFallback = nullptr);
 SettingsIniDocument EncodeSettingsIni(const AppSettings& settings);
 
 // `baseline == nullptr` gives the same first-save behavior as SaveSettings:
@@ -63,6 +64,7 @@ public:
     bool SaveWindowPlacement(const AppSettings& settings);
     const SettingsPersistenceOptions& options() const noexcept { return options_; }
     DWORD lastError() const noexcept { return lastError_; }
+    bool shortcutGroupFallbackOnLastLoad() const noexcept { return shortcutGroupFallbackOnLastLoad_; }
 
 private:
     SettingsPersistenceOptions options_;
@@ -70,6 +72,7 @@ private:
     std::optional<AppSettings> baseline_;
     unsigned long tempSequence_ = 0u;
     DWORD lastError_ = ERROR_SUCCESS;
+    bool shortcutGroupFallbackOnLastLoad_ = false;
 };
 
 }  // namespace fasticc

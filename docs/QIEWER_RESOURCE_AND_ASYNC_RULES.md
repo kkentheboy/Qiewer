@@ -198,6 +198,22 @@ require `QIEWER_CONTROLLED_GUI_TEST`; ordinary runs retain the existing behavior
 the supplied project artifact directory. These are test controls, not commit
 eligibility rules or evidence of user visual acceptance.
 
+### Thumbnail search cancellation and PDF search input
+
+Recursive thumbnail search retains the original `FolderBrowseRuntime` scan ticket,
+token and generation. Esc/explicit query clear cancel that authority only when the
+derived recursive-request generation still identifies the current scan; unrelated
+folder refresh/navigation is preserved. The owner advances its scan generation so
+late generation-only terminal messages are rejected along with ticketed batch and
+complete messages. Cancellation may retain partial results for presentation, but
+cannot grant those results new commit eligibility. The Edit debounce is separately
+retired, including already queued timer messages.
+
+PDF search input reuses `PdfSessionRuntime::CancelTextSearch`: its cancellation token
+and search generation reject old completion, clear busy/panel/query/report state and
+retain the active document. WndProc, search/page Edit subclasses and toolbar focus
+forwarding use that operation after native IME and the actual inner PDF/OCR tool.
+
 ## 11. New async path checklist
 
 Before merge, document:

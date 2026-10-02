@@ -36,6 +36,43 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 30. **New subsystem files require an owner and a home.** Before adding more than a few production files, identify the existing owner and subsystem directory; do not grow a second flat framework in root, `src/main.cpp`, or `tools/`.
 31. **Completed plans stop being current authority.** Finished migration/audit/plan documents are marked Historical/Superseded; only current architecture/contract documents may define ongoing behavior.
 
+## Input context and shortcuts
+
+- `ViewerApp` routes native text/IME, popups and active tools before workspace
+  commands. Thumbnail input is derived from the existing Normal wall or active
+  Compare pane/picker; an applicable wall consumes unlisted browse/edit commands.
+  `R`, paste, save, Undo/Redo, invert, fit/actual and zoom cannot affect its backing
+  image. Compare thumbnail input closes only its current pane wall.
+- Thumbnail Esc closes the current popup first. A pending recursive search is
+  cancelled by `FolderBrowseRuntime` while retaining its applied query and partial
+  results; the next Esc clears that query, and a subsequent Esc closes the wall.
+  An unsubmitted draft is reverted in the native Edit and its debounce is retired.
+  With no search, owned preset filters use their existing reset before closing.
+  Custom/global filter expressions are not reset by this search operation.
+- Normal wall Delete resolves one explicit selection still present in its filtered
+  candidate order. Hover, transition paths, multiple selections and stale paths
+  are ineligible. The existing `OperationGate` and reversible `DeletePhotoAsset`
+  path remain authoritative. Successful deletion chooses the next candidate, or
+  the previous one at the end, only while the originating directory/candidate
+  revision remains current; otherwise the selection is cleared.
+- `settings.h` owns shortcut binding validation, action/context policy and fixed
+  fallback aliases. Settings UI, INI decoding and context dispatch use that policy.
+  Effective invalid/duplicate groups revert together to the verified default group
+  with diagnostics; loading does not rewrite the original INI. Esc, Enter and
+  Alt+F4 remain reserved; F11 is a valid default. Normal configured H/F/C/I/O/R
+  bindings precede fixed aliases. Modal owners keep their local safety keys;
+  other configured actions execute only within their explicit context allowlist.
+  Shortcut saves use the same definition table and preserve an invalid original
+  group on unrelated saves; an explicit group edit replaces the group atomically.
+- PDF search Esc from the search Edit, page Edit, page canvas or toolbar uses the
+  existing `CancelTextSearch` operation and keeps the document open. OCR/page
+  selection and native IME retain their inner input ownership.
+- `tools/test_input_routing.py` runs the real WndProc, control subclasses and focus
+  forwarding in a bounded controlled Viewer. Its command-entry sinks capture
+  destructive/navigation/clipboard actions, and a native Edit packet seam avoids
+  changing the machine clipboard. It uses project-local fixtures/settings and
+  closes its own process. This automated evidence does not replace visual review.
+
 ## Dependency status
 
 Adopted/current:
