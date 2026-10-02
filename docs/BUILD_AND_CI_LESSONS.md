@@ -125,3 +125,9 @@
 1. PNG 与 JPG 作为通用图像、系统快捷方式及 PWA 软件图标的核心载体，严禁加盖任何内置格式小标，必须保持 100% 纯净直出。
 2. 任何格式取消内置小标时，必须继续保留在 `ParticipatesInBadgeRefresh` 中，并同步递增 Provider 版本与缓存修订号。
 3. `RefreshOpenExplorerThumbnails` 必须显式探测并纳入用户桌面目录（`FOLDERID_Desktop`），以实际桌面图标规格强制执行 `WTS_FORCEEXTRACTION` 刷新。
+
+## 已踩坑 09：GitHub Release 下载地址不可达导致 CI 在编译前失败
+
+- PDFium 准备步骤可成功取得固定 revision 的 GitHub Release metadata，却在 `browser_download_url` 下载时报连接失败；这是依赖准备失败，不能归因产品编译或测试。
+- 同一 asset 的官方 API 支持 `Accept: application/octet-stream` 下载。直链连接失败时可改走该 API；仍需在解包/复制 DLL 前执行原有 asset digest 校验，不能借备用路径换版本、接受错误字节或跳过校验。
+- 排错应先看完整失败步骤，验证正常下载、备用下载、摘要不匹配和两路失败，再提交最小修复；不要修改 Runner 系统代理或用反复 push 来诊断网络。
