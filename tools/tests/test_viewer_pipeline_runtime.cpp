@@ -1,4 +1,5 @@
 #include "../../src/viewer_pipeline_runtime.h"
+#include "../../src/thumbnail_input_policy.h"
 
 #include <cstdio>
 
@@ -42,7 +43,29 @@ void TestWindowLifecycleInvalidatesAllLanes() {
 }
 }
 
+void TestThumbnailInputDecisions() {
+    using Escape = fasticc::ThumbnailEscapeAction;
+    CHECK(fasticc::ThumbnailEscapeDecision(true, true, true) == Escape::StopSearch);
+    CHECK(fasticc::ThumbnailEscapeDecision(false, true, false) == Escape::ClearQuery);
+    CHECK(fasticc::ThumbnailEscapeDecision(false, false, true) == Escape::RevertDraft);
+    CHECK(fasticc::ThumbnailEscapeDecision(false, false, false) == Escape::CloseWall);
+    const std::vector<std::wstring> candidates{L"a.png", L"b.png", L"c.png"};
+    const auto same = [](const auto& a, const auto& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; };
+    const auto legal = [](const auto& path) { return path.find(L".png") != std::wstring::npos; };
+    const auto target = fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"B.png"}, candidates, same, legal);
+    CHECK(target && target->path == L"b.png" && target->neighbor == L"c.png");
+    const auto last = fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"c.png"}, candidates, same, legal);
+    CHECK(last && last->neighbor == L"b.png");
+    CHECK(!fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{}, candidates, same, legal));
+    CHECK(!fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"a.png", L"b.png"}, candidates, same, legal));
+    CHECK(!fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"stale.png"}, candidates, same, legal));
+    CHECK(!fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"b.txt"}, candidates, same, legal));
+    const auto only = fasticc::ResolveThumbnailDeleteTarget(std::vector<std::wstring>{L"a.png"}, std::vector<std::wstring>{L"a.png"}, same, legal);
+    CHECK(only && only->neighbor.empty());
+}
+
 int main() {
+    TestThumbnailInputDecisions();
     TestIndependentLanes();
     TestLaneCancellationDoesNotPoisonOthers();
     TestWindowLifecycleInvalidatesAllLanes();

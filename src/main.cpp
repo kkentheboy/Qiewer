@@ -24,6 +24,7 @@
 #pragma comment(lib, "imm32.lib")
 
 #include "settings.h"
+#include "thumbnail_input_policy.h"
 #include "path_utils.h"
 #include "image_format_policy.h"
 #include "image_decode.h"
@@ -647,6 +648,7 @@ constexpr UINT kMessageRunningImagePanelReady = WM_APP + 73;
 constexpr UINT kMessageThumbnailSimilarityReady = WM_APP + 74;
 constexpr UINT kMessageThumbnailSidebarProbeReady = WM_APP + 75;
 constexpr UINT kMessageThumbnailRecursiveSearchBatchReady = WM_APP + 76;
+constexpr UINT kMessageControlledInputRoutingTest = WM_APP + 77;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -1604,6 +1606,13 @@ struct UiFlightMotion {
     }
 };
 
+struct ThumbnailDeletePresentation {
+    std::wstring path;
+    std::wstring directory;
+    std::wstring neighbor;
+    std::uint64_t candidateRevision = 0u;
+};
+
 struct DeletePhotoAsyncResult {
     std::uint64_t generation = 0u;
     bool success = false;
@@ -1617,6 +1626,10 @@ struct DeletePhotoAsyncResult {
     std::vector<std::wstring> paths;
     DeletedAssetUndoRecord undoRecord;
     std::wstring error;
+    bool fromThumbnailSelection = false;
+    std::wstring thumbnailDirectory;
+    std::wstring thumbnailNeighbor;
+    std::uint64_t thumbnailCandidateRevision = 0u;
 };
 
 struct DeletedAssetUndoAsyncResult {
@@ -7618,6 +7631,20 @@ private:
         PostMessageW(contextPopupWindow_, kMessageAcquireContextPopupCapture, 0, 0);
     }
 
+    static void TrackEditImeComposition(HWND edit, UINT message) {
+        if (message == WM_IME_STARTCOMPOSITION) SetPropW(edit, L"QiewerImeComposing", reinterpret_cast<HANDLE>(1));
+        if (message == WM_IME_ENDCOMPOSITION || message == WM_NCDESTROY) RemovePropW(edit, L"QiewerImeComposing");
+    }
+
+    static bool EditImeComposing(HWND edit) noexcept {
+        if (GetPropW(edit, L"QiewerImeComposing")) return true;
+        const HIMC context = ImmGetContext(edit);
+        if (!context) return false;
+        const bool composing = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0u) > 0;
+        ImmReleaseContext(edit, context);
+        return composing;
+    }
+
     static LRESULT CALLBACK PdfPageEditSubclassProc(
         HWND hwnd,
         UINT message,
@@ -7625,13 +7652,16 @@ private:
         LPARAM lParam) {
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->oldPdfPageEditWndProc_ : nullptr;
+        TrackEditImeComposition(hwnd, message);
         if (app) {
             if (message == WM_KEYDOWN) {
                 if (wParam == VK_RETURN) {
                     app->CommitPdfPageEdit();
                     return 0;
                 } else if (wParam == VK_ESCAPE) {
-                    app->RevertPdfPageEdit();
+                    if (EditImeComposing(hwnd)) return CallWindowProcW(original, hwnd, message, wParam, lParam);
+                    if (app->pdfRuntime_.SearchPanelActive() || app->pdfRuntime_.SearchBusy()) app->HandleKey(wParam);
+                    else app->RevertPdfPageEdit();
                     return 0;
                 }
             } else if (message == WM_KILLFOCUS) {
@@ -7645,13 +7675,15 @@ private:
         HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->oldPdfSearchEditWndProc_ : nullptr;
+        TrackEditImeComposition(hwnd, message);
         if (app && message == WM_KEYDOWN) {
             if (wParam == VK_RETURN) {
                 app->SubmitPdfSearch((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
-                app->ClosePdfSearchPanel();
+                if (EditImeComposing(hwnd)) return CallWindowProcW(original, hwnd, message, wParam, lParam);
+                app->HandleKey(wParam);
                 return 0;
             }
         }
@@ -7663,13 +7695,15 @@ private:
         HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->oldThumbnailSearchEditWndProc_ : nullptr;
+        TrackEditImeComposition(hwnd, message);
         if (app && message == WM_KEYDOWN) {
             if (wParam == VK_RETURN) {
                 app->CommitThumbnailSearchQuery();
                 return 0;
             }
             if (wParam == VK_ESCAPE) {
-                SetFocus(app->hwnd_);
+                if (EditImeComposing(hwnd)) return CallWindowProcW(original, hwnd, message, wParam, lParam);
+                app->HandleKey(wParam);
                 return 0;
             }
         }
@@ -7947,6 +7981,14 @@ private:
                 HandleThumbnailRecursiveSearchBatch(
                     reinterpret_cast<ThumbnailRecursiveSearchBatchAsyncResult*>(lParam));
                 return 0;
+
+            case kMessageControlledInputRoutingTest:
+                if (ControlledGuiValidationMode()) {
+                    if (wParam == 1u) return (!ThumbnailSearchApplied() && !thumbnailSearchDebounceArmed_ &&
+                        thumbnailSearchDraftQuery_.empty() && ThumbnailInputActive()) ? 0 : 1;
+                    return RunControlledInputRoutingTests();
+                }
+                return -1;
 
             case kMessageFolderNavigationReady:
                 HandleFolderNavigationReady(reinterpret_cast<FolderNavigationAsyncResult*>(lParam));
@@ -8691,8 +8733,13 @@ private:
                 }
                 return 0;
 
+            case WM_KILLFOCUS:
+                fileDetailsToggleKeyDown_ = false;
+                break;
+
             case WM_ACTIVATE:
                 if (LOWORD(wParam) == WA_INACTIVE) {
+                    fileDetailsToggleKeyDown_ = false;
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
                     DWORD activatedProcessId = 0u;
                     if (activatedWindow) GetWindowThreadProcessId(activatedWindow, &activatedProcessId);
@@ -8961,6 +9008,8 @@ private:
                     return 0;
                 }
                 if (wParam == kThumbnailSearchDebounceTimerId) {
+                    if (!thumbnailSearchDebounceArmed_) return 0;
+                    thumbnailSearchDebounceArmed_ = false;
                     KillTimer(hwnd_, kThumbnailSearchDebounceTimerId);
                     if (ViewportThumbnailBrowserActive() && thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) {
                         CommitThumbnailSearchQuery();
@@ -16525,6 +16574,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetWorkspaceMode(WorkspaceMode nextMode) {
         if (workspaceMode_ == nextMode) return;
+        fileDetailsToggleKeyDown_ = false;
         // A workspace boundary is also a pointer-state boundary. If a mode switch
         // happens while Windows capture is still owned by the canvas, releasing it
         // first runs WM_CAPTURECHANGED while the old workspace is still active and
@@ -19671,6 +19721,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void PasteClipboardIntoNormal() {
+        if (CaptureControlledInputAction(L"PasteNormal")) return;
         if (workspaceMode_ != WorkspaceMode::Normal) return;
         std::wstring reason;
         if (!CanReplaceCurrentSource(&reason)) {
@@ -23874,18 +23925,22 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelThumbnailSearchDebounce() {
+        thumbnailSearchDebounceArmed_ = false;
         if (hwnd_) KillTimer(hwnd_, kThumbnailSearchDebounceTimerId);
     }
 
     void ArmThumbnailSearchDebounce() {
         CancelThumbnailSearchDebounce();
         if (!hwnd_ || !ViewportThumbnailBrowserActive() || !thumbnailSearchEdit_ || !IsWindow(thumbnailSearchEdit_)) return;
+        thumbnailSearchDebounceArmed_ = true;
         if (SetTimer(hwnd_, kThumbnailSearchDebounceTimerId, kThumbnailSearchDebounceMs, nullptr) == 0u) {
+            thumbnailSearchDebounceArmed_ = false;
             CommitThumbnailSearchQuery();
         }
     }
 
     void CommitThumbnailSearchQuery() {
+        StopThumbnailRecursiveSearch();
         CancelThumbnailSearchDebounce();
         if (thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) {
             const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
@@ -24015,7 +24070,181 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(text); SafeRelease(border); SafeRelease(fill);
     }
 
+    void StopThumbnailRecursiveSearch() {
+        CancelThumbnailSearchDebounce();
+        // Identify this recursive request inside the existing scan owner; never
+        // cancel a newer directory refresh/navigation request.
+        if ((normalThumbnailRecursiveSearchActive_ || normalThumbnailRecursiveSearchPending_) &&
+            thumbnailRecursiveSearchScanGeneration_ != 0u &&
+            thumbnailRecursiveSearchScanGeneration_ == folderBrowse_.CurrentScanGeneration()) {
+            folderBrowse_.CancelScanAuthority();
+            folderBrowse_.NextScanGeneration(); // terminal messages carry generation, not a ticket
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.ClearPendingFolderPath();
+        }
+        if (!normalThumbnailRecursiveSearchPending_) return;
+        normalThumbnailRecursiveSearchPending_ = false;
+        normalThumbnailRecursiveSearchActive_ = true;
+        normalThumbnailRecursiveSearchStartedAt_ = 0u;
+        normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
+        RefreshUiFeedbackTicker();
+    }
+
+    int ThumbnailInputComparePane() const noexcept {
+        if (workspaceMode_ != WorkspaceMode::Compare || ComparePaneCount() == 0) return -1;
+        const HWND focus = GetFocus();
+        if ((focus == thumbnailSearchEdit_ || focus == thumbnailCustomFilterEdit_) &&
+            thumbnailChromeActiveComparePane_ >= 0 && thumbnailChromeActiveComparePane_ < ComparePaneCount() &&
+            ComparePaneShowsThumbnailBrowser(thumbnailChromeActiveComparePane_)) return thumbnailChromeActiveComparePane_;
+        const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+        return ComparePaneShowsThumbnailBrowser(pane) ? pane : -1;
+    }
+
+    bool ThumbnailInputActive() const noexcept {
+        return (workspaceMode_ == WorkspaceMode::Normal && normalThumbnailBrowserState_.visible) ||
+            ThumbnailInputComparePane() >= 0;
+    }
+
+    void CloseThumbnailInputOwner() {
+        if (workspaceMode_ == WorkspaceMode::Normal) ToggleViewportThumbnailBrowserAtCursor(false, true);
+        else if (const int pane = ThumbnailInputComparePane(); pane >= 0) CloseCompareThumbnailBrowser(pane);
+    }
+
+    bool HandleThumbnailSearchEscape() {
+        if (!ThumbnailInputActive()) return false;
+        const HWND focus = GetFocus();
+        if (focus && EditImeComposing(focus)) return true;
+        if (contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return true; }
+        if (normalThumbnailSortExpanded_) {
+            normalThumbnailSortExpanded_ = false;
+            InvalidateImageViewport();
+            return true;
+        }
+        if (normalThumbnailFilterExpanded_) {
+            normalThumbnailFilterExpanded_ = false;
+            HideThumbnailCustomFilterEdit();
+            InvalidateImageViewport();
+            return true;
+        }
+        const auto action = fasticc::ThumbnailEscapeDecision(normalThumbnailRecursiveSearchPending_,
+            ThumbnailSearchApplied(), thumbnailSearchDraftQuery_ != folderBrowse_.ThumbnailFilter().filenameQuery);
+        switch (action) {
+            case fasticc::ThumbnailEscapeAction::StopSearch:
+                StopThumbnailRecursiveSearch();
+                ApplyThumbnailFilterMutation();
+                RefreshThumbnailSearchVisuals();
+                break;
+            case fasticc::ThumbnailEscapeAction::ClearQuery:
+                ClearThumbnailSearchQuery();
+                break;
+            case fasticc::ThumbnailEscapeAction::RevertDraft:
+                CancelThumbnailSearchDebounce();
+                thumbnailSearchDraftQuery_ = folderBrowse_.ThumbnailFilter().filenameQuery;
+                if (thumbnailSearchEdit_) SetWindowTextW(thumbnailSearchEdit_, thumbnailSearchDraftQuery_.c_str());
+                CancelThumbnailSearchDebounce(); // native EN_CHANGE may arm it synchronously
+                RefreshThumbnailSearchVisuals();
+                break;
+            case fasticc::ThumbnailEscapeAction::CloseWall:
+                if (thumbnailCustomFilterExpression_.empty() && ThumbnailActiveFilterCount() > 0) {
+                    ApplyThumbnailFilterCommand(ThumbnailFilterReset);
+                    RefreshThumbnailSearchVisuals();
+                } else CloseThumbnailInputOwner();
+                break;
+        }
+        return true;
+    }
+
+    std::vector<std::wstring> ThumbnailInputCandidates() const {
+        std::vector<std::wstring> candidates;
+        const auto& source = NormalThumbnailBrowserSourceFiles();
+        for (const auto index : NormalThumbnailBrowserCandidateIndices()) {
+            if (index < source.size()) candidates.push_back(source[index]);
+        }
+        return candidates;
+    }
+
+    std::optional<fasticc::ThumbnailDeleteTarget> ThumbnailInputDeleteTarget() const {
+        return fasticc::ResolveThumbnailDeleteTarget(normalThumbnailSelection_, ThumbnailInputCandidates(),
+            [](const auto& left, const auto& right) { return SamePath(left, right); },
+            [this](const auto& path) { return BrowseContentKindForPath(path) == BrowseContentKind::Image2D; });
+    }
+
+    void PruneThumbnailInputSelection() {
+        const auto candidates = ThumbnailInputCandidates();
+        normalThumbnailSelection_.erase(std::remove_if(normalThumbnailSelection_.begin(), normalThumbnailSelection_.end(),
+            [&](const auto& path) {
+                return std::none_of(candidates.begin(), candidates.end(), [&](const auto& candidate) { return SamePath(path, candidate); });
+            }), normalThumbnailSelection_.end());
+        if (normalThumbnailSelection_.empty()) normalThumbnailSelectionAnchor_.reset();
+    }
+
+    void ApplyThumbnailDeletionSelection(const DeletePhotoAsyncResult& result) {
+        const bool sameContext = result.fromThumbnailSelection && workspaceMode_ == WorkspaceMode::Normal &&
+            normalThumbnailBrowserState_.visible && !folderBrowse_.FolderScanPending() &&
+            result.thumbnailCandidateRevision == normalThumbnailCandidateRevision_ &&
+            SamePath(result.thumbnailDirectory, ThumbnailCommittedDirectory());
+        const auto wasDeleted = [&](const std::wstring& path) {
+            return std::any_of(result.paths.begin(), result.paths.end(), [&](const auto& deleted) { return SamePath(path, deleted); });
+        };
+        normalThumbnailSelection_.erase(std::remove_if(normalThumbnailSelection_.begin(), normalThumbnailSelection_.end(), wasDeleted), normalThumbnailSelection_.end());
+        if (!result.fromThumbnailSelection) return;
+        const auto removeDeleted = [&](auto& paths) { paths.erase(std::remove_if(paths.begin(), paths.end(), wasDeleted), paths.end()); };
+        removeDeleted(normalThumbnailBrowseFiles_);
+        removeDeleted(normalThumbnailRecursiveSearchFiles_);
+        if (!result.deletingCurrentNormalPhoto) {
+            const auto currentPath = CurrentSourcePath();
+            removeDeleted(files_);
+            const auto current = std::find_if(files_.begin(), files_.end(), [&](const auto& path) { return SamePath(path, currentPath); });
+            if (current != files_.end()) currentIndex_ = static_cast<std::size_t>(current - files_.begin());
+        }
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        normalThumbnailSelection_.clear();
+        normalThumbnailSelectionAnchor_.reset();
+        if (sameContext && !result.thumbnailNeighbor.empty()) {
+            const auto candidates = ThumbnailInputCandidates();
+            if (std::any_of(candidates.begin(), candidates.end(), [&](const auto& path) { return SamePath(path, result.thumbnailNeighbor); })) {
+                normalThumbnailSelection_.push_back(result.thumbnailNeighbor);
+            }
+        }
+    }
+
+    bool CaptureControlledInputAction(const wchar_t* action) {
+        if (!controlledInputCapture_ || !ControlledGuiValidationMode()) return false;
+        controlledInputActions_.emplace_back(action);
+        return true;
+    }
+
+    #include "viewer_app_input_tests.inc"
+
+    bool HandleThumbnailKey(WPARAM key) {
+        if (!ThumbnailInputActive()) return false;
+        if (key == VK_ESCAPE) { HandleThumbnailSearchEscape(); return true; }
+        const auto binding = CurrentShortcutBinding(key);
+        const auto fallback = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Thumbnail);
+        if (fallback == fasticc::ShortcutAction::ToggleThumbnailBrowser) { CloseThumbnailInputOwner(); return true; }
+        if (fallback == fasticc::ShortcutAction::Fullscreen) { ToggleFullscreen(); return true; }
+        if (fallback == fasticc::ShortcutAction::Delete) {
+            if (workspaceMode_ == WorkspaceMode::Normal) {
+                const auto target = ThumbnailInputDeleteTarget();
+                if (target && CurrentOperationGate().CanDelete().allowed) {
+                    pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                        target->path, ThumbnailCommittedDirectory(), target->neighbor, normalThumbnailCandidateRevision_};
+                    if (!DeletePhotoAsset(target->path, true, -1, CompareRole::Original, true)) pendingThumbnailDeletePresentation_.reset();
+                }
+            }
+            return true;
+        }
+        const auto action = fasticc::ResolveConfiguredShortcut(settings_, binding);
+        if (action != fasticc::ShortcutAction::None) {
+            if (fasticc::ShortcutActionAllowed(action, fasticc::ShortcutContext::Thumbnail)) ExecuteShortcutAction(action, key);
+            return true;
+        }
+        if (fallback == fasticc::ShortcutAction::ToggleFileDetails) ToggleDetailsPresentationFallback();
+        return true; // Unlisted browse/edit keys cannot fall through a wall.
+    }
+
     void ClearThumbnailSearchQuery() {
+        StopThumbnailRecursiveSearch();
         EnsureThumbnailSearchEdit();
         thumbnailSearchDraftQuery_.clear();
         if (thumbnailSearchEdit_ && IsWindow(thumbnailSearchEdit_)) {
@@ -24037,11 +24266,25 @@ void RefreshUiFeedbackTicker() {
         RefreshThumbnailSearchVisuals();
     }
 
+    static LRESULT CALLBACK ThumbnailCustomFilterEditSubclassProc(
+        HWND edit, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR owner) {
+        auto* app = reinterpret_cast<ViewerApp*>(owner);
+        TrackEditImeComposition(edit, message);
+        if (message == WM_KEYDOWN && wParam == VK_ESCAPE && !EditImeComposing(edit)) {
+            app->HandleKey(wParam);
+            return 0;
+        }
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(edit, ThumbnailCustomFilterEditSubclassProc, id);
+        return DefSubclassProc(edit, message, wParam, lParam);
+    }
+
     void EnsureThumbnailCustomFilterEdit() {
         if (thumbnailCustomFilterEdit_ && IsWindow(thumbnailCustomFilterEdit_)) return;
         thumbnailCustomFilterEdit_ = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL,
             0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kThumbnailCustomFilterEdit)), instance_, nullptr);
         if (thumbnailCustomFilterEdit_) {
+            SetWindowSubclass(thumbnailCustomFilterEdit_, ThumbnailCustomFilterEditSubclassProc,
+                kThumbnailCustomFilterEdit, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(thumbnailCustomFilterEdit_, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont_), TRUE);
             SendMessageW(thumbnailCustomFilterEdit_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(Ui(8), Ui(8)));
             SendMessageW(thumbnailCustomFilterEdit_, EM_SETCUEBANNER, TRUE,
@@ -24330,6 +24573,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ApplyThumbnailFilterMutation() {
+        normalThumbnailSelection_.clear();
+        normalThumbnailSelectionAnchor_.reset();
         normalThumbnailBrowserState_.scrollRow = 0;
         normalThumbnailBrowserState_.hoverItem.reset();
         for (auto& state : compareThumbnailBrowserStates_) {
@@ -25624,6 +25869,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void InvalidateNormalThumbnailBrowserCandidateCache() noexcept {
+        ++normalThumbnailCandidateRevision_;
         normalThumbnailBrowserCandidateIndices_.clear();
         normalThumbnailBrowserCandidateCacheDirty_ = true;
     }
@@ -29675,13 +29921,16 @@ void RefreshUiFeedbackTicker() {
         return modifiers == fasticc::ShortcutModifiers(binding);
     }
 
+    std::uint16_t CurrentShortcutBinding(WPARAM key) const noexcept {
+        std::uint8_t modifiers = 0u;
+        if (GetKeyState(VK_CONTROL) & 0x8000) modifiers |= fasticc::kShortcutModifierCtrl;
+        if (GetKeyState(VK_SHIFT) & 0x8000) modifiers |= fasticc::kShortcutModifierShift;
+        if (GetKeyState(VK_MENU) & 0x8000) modifiers |= fasticc::kShortcutModifierAlt;
+        return fasticc::MakeShortcutBinding(static_cast<std::uint8_t>(key & 0xffu), modifiers);
+    }
+
     bool AnyConfiguredShortcutMatches(WPARAM key) const noexcept {
-        return ShortcutMatches(settings_.shortcutOpen, key) || ShortcutMatches(settings_.shortcutSave, key) ||
-            ShortcutMatches(settings_.shortcutCopy, key) || ShortcutMatches(settings_.shortcutInvert, key) ||
-            ShortcutMatches(settings_.shortcutUndo, key) || ShortcutMatches(settings_.shortcutRedo, key) ||
-            ShortcutMatches(settings_.shortcutFit, key) || ShortcutMatches(settings_.shortcutActual, key) ||
-            ShortcutMatches(settings_.shortcutFullscreen, key) || ShortcutMatches(settings_.shortcutColorSampler, key) ||
-            ShortcutMatches(settings_.shortcutPrevious, key) || ShortcutMatches(settings_.shortcutNext, key);
+        return fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) != fasticc::ShortcutAction::None;
     }
 
     static bool IsBrowseNavigationKey(WPARAM key) noexcept {
@@ -30019,36 +30268,74 @@ void RefreshUiFeedbackTicker() {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    bool HandleConfiguredNormalShortcut(WPARAM key) {
-        if (workspaceMode_ != WorkspaceMode::Normal || SequenceActive() || IsSequenceWorkspace()) return false;
+    void ToggleDetailsPresentationFallback() {
+        if (fileDetailsToggleKeyDown_) return;
+        fileDetailsToggleKeyDown_ = true;
+        SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);
+        UpdateTitle();
+    }
 
-        // User bindings take precedence over ordinary-browser fixed aliases. The
-        // thumbnail-browser F key is handled before this function so its first
-        // entry remains reachable; other remaps stay authoritative here.
-        if (ShortcutMatches(settings_.shortcutOpen, key)) { OpenDialog(); return true; }
-        if (ShortcutMatches(settings_.shortcutSave, key)) { SaveCurrentEdits(); return true; }
-        if (ShortcutMatches(settings_.shortcutCopy, key)) { CopyCurrentImageToClipboard(); return true; }
-        if (ShortcutMatches(settings_.shortcutInvert, key)) { InvertCurrentImage(); return true; }
-        if (ShortcutMatches(settings_.shortcutRedo, key)) { RedoLastEdit(); return true; }
-        if (ShortcutMatches(settings_.shortcutUndo, key)) { UndoLastEdit(); return true; }
-        if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return true; }
-        if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return true; }
-        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return true; }
-        if (ShortcutMatches(settings_.shortcutPrevious, key)) {
-            if (!normalThumbnailBrowserState_.visible) {
-                BeginBrowseKeyHold(key);
-                Navigate(-1);
+    void ExecuteShortcutAction(fasticc::ShortcutAction action, WPARAM key) {
+        using Action = fasticc::ShortcutAction;
+        switch (action) {
+            case Action::Open: OpenDialog(); break;
+            case Action::Save: SaveCurrentEdits(); break;
+            case Action::Copy: CopyCurrentImageToClipboard(); break;
+            case Action::Invert: InvertCurrentImage(); break;
+            case Action::Undo: UndoLastEdit(); break;
+            case Action::Redo: RedoLastEdit(); break;
+            case Action::Fit: SetFitMode(); break;
+            case Action::Actual: SetActualSize(); break;
+            case Action::Fullscreen: ToggleFullscreen(); break;
+            case Action::Previous: BeginBrowseKeyHold(key); Navigate(-1); break;
+            case Action::Next: BeginBrowseKeyHold(key); Navigate(1); break;
+            case Action::ColorSampler:
+                if (!colorSamplerToggleKeyDown_) {
+                    colorSamplerToggleKeyDown_ = true;
+                    if (colorSamplerActive_) ExitColorSampler(); else ToggleColorSampler();
+                }
+                break;
+            case Action::ToggleFileDetails: ToggleDetailsPresentationFallback(); break;
+            case Action::ToggleThumbnailBrowser: ToggleViewportThumbnailBrowserAtCursor(true); break;
+            case Action::QuickCrop: EnterQuickCrop(); break;
+            case Action::QuickAutoOptimize: EnterQuickAutoOptimize(); break;
+            case Action::Reload: ReloadCurrentFromDisk(); break;
+            default: break;
+        }
+    }
+
+    bool HandleConfiguredContextShortcut(WPARAM key, fasticc::ShortcutContext context) {
+        using Action = fasticc::ShortcutAction;
+        const auto action = fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key));
+        if (action == Action::None) return false;
+        if (!fasticc::ShortcutActionAllowed(action, context)) return true;
+        if (context == fasticc::ShortcutContext::Pdf) {
+            if (action == Action::Previous || action == Action::Next) {
+                const auto page = PdfNavigationBasePage();
+                if (action == Action::Previous && page > 0u) RequestPdfPage(page - 1u);
+                if (action == Action::Next && page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                return true;
             }
+            if (action == Action::Fit) { ResetPdfZoomToFit(); return true; }
+            if (action == Action::Actual) { pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(1.0f); }
+        } else if (context == fasticc::ShortcutContext::Sequence &&
+            (action == Action::Previous || action == Action::Next)) {
+            StepSequence(action == Action::Previous ? -1 : 1); return true;
+        } else if (context == fasticc::ShortcutContext::Model3D && action == Action::Fit) {
+            if (advancedPreviewHost_.AdvancedActive()) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+            else ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
             return true;
         }
-        if (ShortcutMatches(settings_.shortcutNext, key)) {
-            if (!normalThumbnailBrowserState_.visible) {
-                BeginBrowseKeyHold(key);
-                Navigate(1);
-            }
-            return true;
-        }
-        return false;
+        ExecuteShortcutAction(action, key);
+        return true;
+    }
+
+    bool HandleConfiguredNormalShortcut(WPARAM key) {
+        if (SequenceActive() || IsSequenceWorkspace()) return false;
+        if (workspaceMode_ == WorkspaceMode::Compare)
+            return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Compare);
+        if (workspaceMode_ != WorkspaceMode::Normal) return false;
+        return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Normal);
     }
 
     bool BlockGlobalShortcutInNestedMode(WPARAM key) {
@@ -30066,6 +30353,14 @@ void RefreshUiFeedbackTicker() {
 
     void HandleKey(WPARAM key) {
         if (compareTransferLeaseActive_) return;
+        if (key == VK_ESCAPE && IsTextEntryFocused() && EditImeComposing(GetFocus())) return;
+        if (key == VK_ESCAPE && contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return; }
+        if (IsTextEntryFocused()) {
+            const HWND focus = GetFocus();
+            if (key != VK_ESCAPE || EditImeComposing(focus)) return;
+            if (focus != thumbnailSearchEdit_ && focus != thumbnailCustomFilterEdit_ &&
+                focus != pdfSearchEdit_ && focus != pdfPageEdit_) { SetFocus(hwnd_); return; }
+        }
         if (ocrBoxSelectionActive_) {
             if (key == VK_ESCAPE) {
                 if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
@@ -30076,18 +30371,10 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
         }
-        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-        const bool noModifiers = !control && !shift && !alt;
-        if (noModifiers && key == 'H' && !IsTextEntryFocused()) {
-            if (fileDetailsToggleKeyDown_) return;
-            fileDetailsToggleKeyDown_ = true;
-            SetFileDetailsAndThumbnailSidebarHidden(!fileDetailsHidden_);
-            UpdateTitle();
-            return;
+        if (IsTextEntryFocused() && (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_)) {
+            HandleThumbnailSearchEscape(); return;
         }
-
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (pdfRuntime_.DocumentActive()) {
             if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
                 if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
@@ -30133,7 +30420,12 @@ void RefreshUiFeedbackTicker() {
                 }
                 return;
             }
-            if (key == VK_ESCAPE) { return; }
+            if (key == VK_ESCAPE) {
+                if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) ClosePdfSearchPanel();
+                return;
+            }
+            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+                fasticc::ShortcutAction::ToggleFileDetails) { ToggleDetailsPresentationFallback(); return; }
             if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
                 const std::uint32_t page = PdfNavigationBasePage();
                 if (page > 0u) RequestPdfPage(page - 1u); return;
@@ -30156,6 +30448,9 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             if (control && key == 'F') { BeginPdfTextSearch(); return; }
+            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
+            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+                fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
             return;
         }
 
@@ -30171,13 +30466,11 @@ void RefreshUiFeedbackTicker() {
                 else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
                 else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
                 else if (key == VK_F11) ToggleFullscreen();
+                else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
                 return;
             }
+            if (HandleThumbnailKey(key)) return;
             if (!control && key == 'F') { ToggleViewportThumbnailBrowserAtCursor(); return; }
-            if (normalThumbnailBrowserState_.visible) {
-                if (key == VK_ESCAPE) ToggleViewportThumbnailBrowserAtCursor(false, true);
-                return;
-            }
             if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
             if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
             if (key == VK_HOME || key == VK_END) return;
@@ -30195,6 +30488,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (advancedPreviewHost_.Browse2DActive()) {
+            if (HandleThumbnailKey(key)) return;
             if (control && key == 'O') { OpenDialog(); return; }
             if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
             if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
@@ -30305,11 +30599,14 @@ void RefreshUiFeedbackTicker() {
             if (key == '0') { SetFitMode(); return; }
             if (key == '1') { SetActualSize(); return; }
             if (key == VK_F11) { ToggleFullscreen(); return; }
+            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
             // Editing is a self-contained session. No browser/global shortcut is
             // allowed to fall through (including F thumbnail browsing, delete,
             // open, compare, split, legacy edit shortcuts, etc.).
             return;
         }
+
+        if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key)) return;
 
         // D is a true hold preview in Compare: press to replace every visible
         // pane with a black-to-white difference heatmap, release to restore photos.
@@ -30398,55 +30695,25 @@ void RefreshUiFeedbackTicker() {
                 StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
             }
             if (key == VK_F11) { ToggleFullscreen(); return; }
+            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
             // OCR owns the current image/result pair until explicitly closed.
             // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
             // mutate the master source underneath the right-hand result pane.
             return;
         }
 
-        if (!control && key == 'F' &&
-            (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
-            ToggleViewportThumbnailBrowserAtCursor();
-            return;
-        }
-        // User-configured bindings remain authoritative. Fixed one-key C/O are
-        // fallback aliases and only fire with no Ctrl/Shift/Alt modifier. This
-        // keeps Ctrl+C/Ctrl+O and custom Shift/Alt bindings from being shadowed.
+        if (HandleThumbnailKey(key)) return;
         if (HandleConfiguredNormalShortcut(key)) return;
-        if (noModifiers && key == 'C' && workspaceMode_ == WorkspaceMode::Normal &&
-            !normalThumbnailBrowserState_.visible) {
-            EnterQuickCrop();
-            return;
-        }
-        if (noModifiers && key == 'O' && workspaceMode_ == WorkspaceMode::Normal &&
-            !normalThumbnailBrowserState_.visible) {
-            EnterQuickAutoOptimize();
-            return;
-        }
-        if (key == VK_ESCAPE && workspaceMode_ == WorkspaceMode::Normal &&
-            normalThumbnailBrowserState_.visible) {
-            ToggleViewportThumbnailBrowserAtCursor(false, true);
-            return;
-        }
-        if (workspaceMode_ == WorkspaceMode::Normal && normalThumbnailBrowserState_.visible &&
-            (IsBrowseNavigationKey(key) || key == VK_HOME || key == VK_END)) {
-            // The thumbnail wall owns selection while visible. Disabled toolbar
-            // navigation must not remain reachable through keyboard shortcuts,
-            // otherwise currentIndex_ can move underneath the grid and race its
-            // close transition / selectedPath ownership.
-            return;
-        }
-        if (workspaceMode_ == WorkspaceMode::Compare) {
-            bool compareThumbnailBrowserOpen = false;
-            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
-                if (ComparePaneExplicitThumbnailBrowser(pane)) {
-                    compareThumbnailBrowserOpen = true;
-                    break;
-                }
-            }
-            if (compareThumbnailBrowserOpen &&
-                (IsBrowseNavigationKey(key) || key == VK_HOME || key == VK_END ||
-                 (control && (key == VK_LEFT || key == VK_RIGHT)))) {
+        const auto fallbackContext = workspaceMode_ == WorkspaceMode::Compare
+            ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
+        const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
+        if (!SequenceActive() && !IsSequenceWorkspace() &&
+            (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
+            using Action = fasticc::ShortcutAction;
+            if (fallback == Action::ToggleFileDetails || fallback == Action::ToggleThumbnailBrowser ||
+                (workspaceMode_ == WorkspaceMode::Normal && (fallback == Action::QuickCrop ||
+                 fallback == Action::QuickAutoOptimize || fallback == Action::Reload || fallback == Action::ColorSampler))) {
+                ExecuteShortcutAction(fallback, key);
                 return;
             }
         }
@@ -30544,7 +30811,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (SequenceActive()) {
+        if (SequenceActive() || IsSequenceWorkspace()) {
             if (key == VK_ESCAPE) { SetSequencePreviewEnabled(false); return; }
             if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
             if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
@@ -30556,6 +30823,7 @@ void RefreshUiFeedbackTicker() {
             else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
             else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
             else if (key == VK_F11) ToggleFullscreen();
+            else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
             // R/Delete/Open/Save/Undo and every other browse/edit key are owned
             // by normal browsing and are intentionally swallowed here.
             return;
@@ -30582,13 +30850,6 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (workspaceMode_ == WorkspaceMode::Compare && key == VK_ESCAPE) {
-            bool closedThumbnailBrowser = false;
-            for (int pane = 0; pane < ComparePaneCount(); ++pane) {
-                if (!ComparePaneExplicitThumbnailBrowser(pane)) continue;
-                CloseCompareThumbnailBrowser(pane);
-                closedThumbnailBrowser = true;
-            }
-            if (closedThumbnailBrowser) return;
             ExitCompareWorkspace();
             return;
         }
@@ -30695,7 +30956,8 @@ void RefreshUiFeedbackTicker() {
                 break;
 
             case 'R':
-                ReloadCurrentFromDisk();
+                if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Normal) ==
+                    fasticc::ShortcutAction::Reload) ReloadCurrentFromDisk();
                 break;
 
             case VK_ADD:
@@ -30952,6 +31214,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ReloadCurrentFromDisk() {
+        if (CaptureControlledInputAction(L"Reload")) return;
         if (workspaceMode_ != WorkspaceMode::Normal || SequenceActive()) {
             ShowToast(L"请先完成或退出当前模式，再重新载入");
             return;
@@ -31034,6 +31297,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void OpenDialog(int compareTargetPane = -1) {
+        if (CaptureControlledInputAction(L"Open")) return;
         if (IsChromaMode() || (workspaceMode_ == WorkspaceMode::Normal && clipboardPasteBusy_)) return;
         std::vector<wchar_t> buffer(32768u, L'\0');
         OPENFILENAMEW dialog{};
@@ -31525,6 +31789,7 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailRecursiveSearchDiscoveredCount_ = normalThumbnailRecursiveSearchFiles_.size();
         normalThumbnailRecursiveSearchActive_ = true;
         normalThumbnailRecursiveSearchPending_ = true;
+        thumbnailRecursiveSearchScanGeneration_ = generation;
         normalThumbnailRecursiveSearchStartedAt_ = GetTickCount64();
         normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
         InvalidateNormalThumbnailBrowserCandidateCache();
@@ -31654,6 +31919,7 @@ void RefreshUiFeedbackTicker() {
         photoAssets_ = std::move(result->snapshot.assets);
         sequenceSession_.ResetCandidateFlags(files_.size());
         InvalidateNormalThumbnailBrowserCandidateCache();
+        PruneThumbnailInputSelection();
 
         currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
         for (std::size_t index = 0; index < files_.size(); ++index) {
@@ -31852,6 +32118,7 @@ void RefreshUiFeedbackTicker() {
             SyncThumbnailSidebarToDirectory(normalThumbnailBrowseCommittedDirectory_);
             normalThumbnailBrowseOverrideActive_ = true;
             InvalidateNormalThumbnailBrowserCandidateCache();
+            PruneThumbnailInputSelection();
             normalThumbnailBrowserState_.scrollRow = RestoredThumbnailScrollRow(normalThumbnailBrowseCommittedDirectory_);
             normalThumbnailBrowserState_.prefetchPending = true;
             QueueNormalThumbnailBrowserPrefetch();
@@ -31933,6 +32200,7 @@ void RefreshUiFeedbackTicker() {
         photoAssets_ = std::move(result->snapshot.assets);
         files_ = std::move(result->snapshot.files);
         InvalidateNormalThumbnailBrowserCandidateCache();
+        PruneThumbnailInputSelection();
         sequenceSession_.SetCandidateFlags(std::move(result->snapshot.sequenceCandidates), files_.size());
         currentIndex_ = std::min(result->snapshot.currentIndex, files_.size() - 1u);
         for (std::size_t index = 0; index < files_.size(); ++index) {
@@ -36341,6 +36609,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void Navigate(int direction) {
+        if (CaptureControlledInputAction(L"Navigate")) return;
         if (workspaceMode_ != WorkspaceMode::Normal && workspaceMode_ != WorkspaceMode::Sequence) return;
         if (IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1) {
             StepSequence(direction); return;
@@ -37912,6 +38181,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void StartSmoothZoom(short wheelDelta, POINT anchorScreen) {
+        if (CaptureControlledInputAction(L"Zoom")) return;
         if (!currentImage_ || !bitmap_ || wheelDelta == 0) return;
         HideToolbarForViewportTransform();
         zoomEaseInOut_ = false;
@@ -38345,6 +38615,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SetFitMode() {
+        if (CaptureControlledInputAction(L"Fit")) return;
         ResetOverscrollRuntime(false);
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         // Fit changes only the view transform. Keep any current/in-flight RAW
@@ -38364,6 +38635,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SetActualSize() {
+        if (CaptureControlledInputAction(L"Actual")) return;
         if (!bitmap_) return;
         // 100% is defined in original pixels. Zero requests an unbounded source
         // decode instead of promoting a bounded proxy to the permanent source.
@@ -41095,6 +41367,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void EnterQuickCrop() {
+        if (CaptureControlledInputAction(L"Crop")) return;
         if (editWorkspaceRuntime_.Active() || workspaceMode_ != WorkspaceMode::Normal ||
             IsCompareVisualMode() || SequenceActive() || CurrentBrowseContentIsModel()) return;
         const std::wstring source = CurrentSourcePath();
@@ -41161,6 +41434,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void EnterQuickAutoOptimize() {
+        if (CaptureControlledInputAction(L"AutoOptimize")) return;
         if (editWorkspaceRuntime_.Active() || workspaceMode_ != WorkspaceMode::Normal ||
             IsCompareVisualMode() || SequenceActive() || CurrentBrowseContentIsModel()) return;
         std::wstring reason;
@@ -44326,6 +44600,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void UndoLastEdit() {
+        if (CaptureControlledInputAction(L"Undo")) return;
         DisarmInvertToggle();
         DisarmFlipToggle();
         const std::uint64_t editSequence = undoStack_.empty() ? 0u : undoStack_.back().actionSequence;
@@ -44465,6 +44740,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void RedoLastEdit() {
+        if (CaptureControlledInputAction(L"Redo")) return;
         DisarmInvertToggle();
         DisarmFlipToggle();
         if (redoStack_.empty()) return;
@@ -44616,8 +44892,11 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& displayPath,
         bool confirm,
         int comparePane = -1,
-        CompareRole compareRole = CompareRole::Original) {
+        CompareRole compareRole = CompareRole::Original,
+        bool fromThumbnailSelection = false) {
         if (displayPath.empty()) return false;
+        if (pendingThumbnailDeletePresentation_ && SamePath(pendingThumbnailDeletePresentation_->path, displayPath))
+            fromThumbnailSelection = true;
         const bool deletingCurrentNormalPhoto = workspaceMode_ == WorkspaceMode::Normal &&
             SamePath(displayPath, CurrentSourcePath());
         if (deletingCurrentNormalPhoto && dirty_) {
@@ -44661,6 +44940,16 @@ void RefreshUiFeedbackTicker() {
             ShowToast(OperationGateReason(deleteGate.block));
             return false;
         }
+        const auto thumbnailTarget = fromThumbnailSelection ? ThumbnailInputDeleteTarget() : std::nullopt;
+        const auto presentation = fromThumbnailSelection ? std::exchange(pendingThumbnailDeletePresentation_, std::nullopt) : std::nullopt;
+        const std::wstring thumbnailDirectory = presentation ? presentation->directory :
+            fromThumbnailSelection ? ThumbnailCommittedDirectory() : std::wstring{};
+        const std::wstring thumbnailNeighbor = presentation ? presentation->neighbor : thumbnailTarget ? thumbnailTarget->neighbor : std::wstring{};
+        const std::uint64_t thumbnailCandidateRevision = presentation ? presentation->candidateRevision : normalThumbnailCandidateRevision_;
+        if (CaptureControlledInputAction(L"Delete")) {
+            controlledInputDeleteTarget_ = displayPath;
+            return true;
+        }
         if (deletingCurrentNormalPhoto) CancelOcr();
         const std::vector<std::wstring> paths = PhotoAssetPaths(displayPath);
         if (confirm && settings_.confirmDelete) {
@@ -44698,7 +44987,8 @@ void RefreshUiFeedbackTicker() {
         try {
             auxiliaryThreads_.emplace_back(
                 [this, generation, paths, displayPath, neighbor, deleteDirection,
-                 deletingCurrentNormalPhoto, fromComparePane, comparePane, compareRole]() mutable {
+                 deletingCurrentNormalPhoto, fromComparePane, comparePane, compareRole,
+                 fromThumbnailSelection, thumbnailDirectory, thumbnailNeighbor, thumbnailCandidateRevision]() mutable {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
                     auto result = std::make_unique<DeletePhotoAsyncResult>();
@@ -44711,6 +45001,10 @@ void RefreshUiFeedbackTicker() {
                     result->fromComparePane = fromComparePane;
                     result->comparePane = comparePane;
                     result->compareRole = compareRole;
+                    result->fromThumbnailSelection = fromThumbnailSelection;
+                    result->thumbnailDirectory = thumbnailDirectory;
+                    result->thumbnailNeighbor = thumbnailNeighbor;
+                    result->thumbnailCandidateRevision = thumbnailCandidateRevision;
                     const auto cancelled = [this, generation]() {
                         return shuttingDown_.load(std::memory_order_acquire) ||
                             deletePhotoGeneration_.load(std::memory_order_acquire) != generation;
@@ -44778,6 +45072,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         PushDeletedAssetUndoRecord(std::move(result->undoRecord));
+        ApplyThumbnailDeletionSelection(*result);
         for (const auto& path : result->paths) {
             SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, path.c_str(), nullptr);
             InvalidateCachedPath(path);
@@ -44822,6 +45117,9 @@ void RefreshUiFeedbackTicker() {
             QueueFolderScan(scanTarget, scanGeneration, !result->neighbor.empty(), true);
             UpdateToolbarState();
             InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (result->fromThumbnailSelection) {
+            UpdateToolbarState();
+            InvalidateImageViewport();
         } else if (!result->neighbor.empty()) {
             folderBrowse_.SetPendingFolderPath(result->neighbor);
             QueueFolderScan(result->neighbor, folderBrowse_.NextScanGeneration());
@@ -45761,6 +46059,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelPendingPostCommitActions() {
+        pendingThumbnailDeletePresentation_.reset();
         postCommitActionAuthority_.Cancel();
         recipeSave_.CancelPostActions();
     }
@@ -45809,7 +46108,8 @@ void RefreshUiFeedbackTicker() {
                 RequestExternalEditorLaunch(effectivePath);
                 break;
             case fasticc::EditCommitPostActionKind::DeleteSource:
-                DeletePhotoAsset(effectivePath, false);
+                DeletePhotoAsset(effectivePath, false, -1, CompareRole::Original, pendingThumbnailDeletePresentation_.has_value());
+                pendingThumbnailDeletePresentation_.reset();
                 break;
             case fasticc::EditCommitPostActionKind::Navigate:
                 if (action.index >= 0 &&
@@ -45841,6 +46141,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {}) {
+        if (CaptureControlledInputAction(L"Save")) return true;
         const bool notifyUser = request.notifyUser;
         if (!dirty_) return true;
         const fasticc::OperationGateDecision saveGate = CurrentOperationGate().CanCommit();
@@ -46260,6 +46561,9 @@ void RefreshUiFeedbackTicker() {
     void PasteClipboardIntoCompareRole(CompareRole role) {
 
         if (workspaceMode_ != WorkspaceMode::Compare) return;
+        const int pane = ComparePaneForRole(role);
+        if (pane >= 0 && ComparePaneShowsThumbnailBrowser(pane)) return;
+        if (CaptureControlledInputAction(L"PasteCompare")) return;
         ImageLoadSource source;
         std::wstring error;
         if (!ReadClipboardImageSource(source, error)) {
@@ -50706,6 +51010,7 @@ void StartCustomCompression() {
     }
 
     void InvertCurrentImage() {
+        if (CaptureControlledInputAction(L"Invert")) return;
         if (workspaceMode_ != WorkspaceMode::Normal ||
             IsCropMode() || compression_.busy) return;
 
@@ -52150,6 +52455,7 @@ void StartCustomCompression() {
     }
 
     void ToggleFullscreen() {
+        if (CaptureControlledInputAction(L"Fullscreen")) return;
         if (!fullscreen_) {
             windowedStyle_ = static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_STYLE));
             windowedExStyle_ = static_cast<DWORD>(GetWindowLongPtrW(hwnd_, GWL_EXSTYLE));
@@ -55605,6 +55911,15 @@ private:
     ULONGLONG normalThumbnailRecursiveSearchLastAnimationInvalidateAt_ = 0u;
     bool normalThumbnailPointerDown_ = false;
     std::vector<std::wstring> normalThumbnailSelection_;
+    std::uint64_t normalThumbnailCandidateRevision_ = 0u;
+    std::uint64_t thumbnailRecursiveSearchScanGeneration_ = 0u;
+    bool thumbnailSearchDebounceArmed_ = false;
+    bool controlledInputCapture_ = false;
+    std::vector<std::wstring> controlledInputActions_;
+    std::wstring controlledInputDeleteTarget_;
+    // UI selection metadata only; existing commit/delete authorities still own
+    // execution and cancellation. Retained across save-before-delete continuation.
+    std::optional<ThumbnailDeletePresentation> pendingThumbnailDeletePresentation_;
     std::optional<std::size_t> normalThumbnailSelectionAnchor_;
     bool normalThumbnailMarqueeActive_ = false;
     bool normalThumbnailMarqueeMoved_ = false;

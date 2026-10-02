@@ -30,9 +30,16 @@ close_finalizer = MAIN.split("bool FinalizeNormalThumbnailBrowserCloseIfReady(bo
     "void BeginNormalThumbnailBrowserTransition(bool closing) {", 1)[0]
 need("UpdateToolbarState();\n        if (invalidate) InvalidateImageViewport();" in close_finalizer,
      "thumbnail close can leave native edit controls disabled on the ticker path")
-need("key == VK_ESCAPE && workspaceMode_ == WorkspaceMode::Normal" in MAIN and
-     "closedThumbnailBrowser" in MAIN,
-     "Escape does not close normal and compare thumbnail browsers")
+close_owner = MAIN.split("void CloseThumbnailInputOwner() {", 1)[1].split(
+    "bool HandleThumbnailSearchEscape() {", 1)[0]
+need("ToggleViewportThumbnailBrowserAtCursor(false, true)" in close_owner and
+     "ThumbnailInputComparePane()" in close_owner and "CloseCompareThumbnailBrowser(pane)" in close_owner and
+     "for (" not in close_owner,
+     "Escape must close only the current Normal/Compare thumbnail input owner")
+thumbnail_key = MAIN.split("bool HandleThumbnailKey(WPARAM key) {", 1)[1].split(
+    "void ClearThumbnailSearchQuery() {", 1)[0]
+need("key == VK_ESCAPE" in thumbnail_key and "HandleThumbnailSearchEscape()" in thumbnail_key,
+     "wall Escape must use the shared search-state route before closing")
 
 need("ConfirmManualOriginalReplacement" not in MAIN,
      "manual Original replacement confirmation still exists")

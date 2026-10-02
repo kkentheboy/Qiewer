@@ -49,6 +49,34 @@ int main() {
     CHECK(parsed.toolbarAutoHideSeconds == 0.25);
     CHECK(!parsed.fileDetailsHidden);
 
+    const AppSettings defaultShortcuts;
+    CHECK(ValidateShortcutSet(defaultShortcuts).valid);
+    CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_ESCAPE)) == ShortcutBindingStatus::Reserved);
+    CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_RETURN)) == ShortcutBindingStatus::Reserved);
+    CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_F4, kShortcutModifierAlt)) == ShortcutBindingStatus::Reserved);
+    CHECK(IsTextInputShortcutBinding(MakeShortcutBinding('C', kShortcutModifierCtrl)));
+    CHECK(IsTextInputShortcutBinding(MakeShortcutBinding('V', kShortcutModifierCtrl)));
+    CHECK(ValidateShortcutBinding(MakeShortcutBinding('C', kShortcutModifierCtrl)) == ShortcutBindingStatus::Valid);
+    CHECK(ValidateShortcutBinding(MakeShortcutBinding('Z', kShortcutModifierCtrl | kShortcutModifierShift)) == ShortcutBindingStatus::Valid);
+    CHECK(ShortcutActionAllowed(ShortcutAction::Open, ShortcutContext::Normal));
+    CHECK(!ShortcutActionAllowed(ShortcutAction::Open, ShortcutContext::Thumbnail));
+    CHECK(ShortcutActionAllowed(ShortcutAction::Fullscreen, ShortcutContext::Thumbnail));
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Normal) == ShortcutAction::ToggleFileDetails);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('F'), ShortcutContext::Thumbnail) == ShortcutAction::ToggleThumbnailBrowser);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Compare) == ShortcutAction::None);
+    CHECK(ResolveConfiguredShortcut(defaultShortcuts, defaultShortcuts.shortcutFullscreen) == ShortcutAction::Fullscreen);
+
+    AppSettings customShortcuts = defaultShortcuts;
+    customShortcuts.shortcutOpen = MakeShortcutBinding('H');
+    CHECK(ValidateShortcutSet(customShortcuts).valid);
+    CHECK(ResolveConfiguredShortcut(customShortcuts, MakeShortcutBinding('H')) == ShortcutAction::Open);
+
+    AppSettings duplicateShortcuts = defaultShortcuts;
+    duplicateShortcuts.shortcutSave = duplicateShortcuts.shortcutOpen;
+    const ShortcutSetValidation duplicateValidation = ValidateShortcutSet(duplicateShortcuts);
+    CHECK(!duplicateValidation.valid && duplicateValidation.issue == ShortcutValidationIssue::Duplicate);
+    CHECK(duplicateValidation.firstIndex == 0u && duplicateValidation.conflictingIndex == 1u);
+
     AppSettings roundTrip;
     roundTrip.lastSequenceFps = 144;
     roundTrip.fileDetailsHidden = true;
@@ -96,6 +124,21 @@ int main() {
     CHECK(merged.fileDetailsHidden);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
 
+    AppSettings diskShortcutGroup = baseline;
+    AppSettings currentShortcutGroup = baseline;
+    diskShortcutGroup.shortcutCopy = MakeShortcutBinding('H');
+    currentShortcutGroup.shortcutFullscreen = MakeShortcutBinding('H');
+    CHECK(ValidateShortcutSet(diskShortcutGroup).valid && ValidateShortcutSet(currentShortcutGroup).valid);
+    const auto mergedShortcutGroup = MergeSettings(currentShortcutGroup, &baseline, diskShortcutGroup);
+    CHECK(ValidateShortcutSet(mergedShortcutGroup).valid);
+    CHECK(mergedShortcutGroup.shortcutFullscreen == MakeShortcutBinding('H'));
+    CHECK(mergedShortcutGroup.shortcutCopy == baseline.shortcutCopy);
+    AppSettings unrelatedSettingsEdit = baseline;
+    unrelatedSettingsEdit.cropJpegQuality = 75;
+    const auto preservedShortcutGroup = MergeSettings(unrelatedSettingsEdit, &baseline, diskShortcutGroup);
+    CHECK(preservedShortcutGroup.shortcutCopy == MakeShortcutBinding('H'));
+    CHECK(preservedShortcutGroup.cropJpegQuality == 75);
+
     AppSettings concurrentResult;
     std::thread worker([&] { concurrentResult = MergeSettings(current, &baseline, disk); });
     worker.join();
@@ -123,6 +166,11 @@ int main() {
     controlledSettings.lastSequenceFps = 55;
     CHECK(controlledDefaultStore.Save(controlledSettings));
     CHECK(fs::exists(controlledRoot / L"settings.ini"));
+    wchar_t controlledOpen[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", controlledOpen,
+        static_cast<DWORD>(std::size(controlledOpen)),
+        (controlledRoot / L"settings.ini").wstring().c_str()) > 0u);
+    CHECK(std::wstring(controlledOpen) == std::to_wstring(defaultShortcuts.shortcutOpen));
     SettingsPersistenceStore store(options);
     AppSettings persisted;
     persisted.lastSequenceFps = 72;
@@ -145,6 +193,79 @@ int main() {
     CHECK(loaded.lastSequenceFps == 72 && loaded.cropJpegQuality == 86);
     CHECK(loaded.fileDetailsHidden);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
+
+    AppSettings validShortcutEdit = loaded;
+    validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
+    validShortcutEdit.shortcutSave = MakeShortcutBinding('F');
+    validShortcutEdit.shortcutCopy = MakeShortcutBinding('C');
+    CHECK(ValidateShortcutSet(validShortcutEdit).valid);
+    CHECK(reader.Save(validShortcutEdit));
+    SettingsPersistenceStore shortcutReader(options);
+    const AppSettings validShortcutLoaded = shortcutReader.Load();
+    CHECK(!shortcutReader.shortcutGroupFallbackOnLastLoad());
+    CHECK(validShortcutLoaded.shortcutOpen == MakeShortcutBinding('H'));
+    CHECK(validShortcutLoaded.shortcutSave == MakeShortcutBinding('F'));
+    CHECK(validShortcutLoaded.shortcutCopy == MakeShortcutBinding('C'));
+
+    const fs::path malformedShortcutsPath = root / L"malformed_shortcuts.ini";
+    const fs::path malformedWindowPath = root / L"malformed_shortcuts_window.bin";
+    SettingsPersistenceOptions malformedOptions = options;
+    malformedOptions.settingsPath = malformedShortcutsPath.wstring();
+    malformedOptions.windowStatePath = malformedWindowPath.wstring();
+    malformedOptions.mutexName += L".malformed";
+    malformedOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Open", L"27",
+        malformedOptions.settingsPath.c_str()) != FALSE);
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Save", L"79",
+        malformedOptions.settingsPath.c_str()) != FALSE);
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Copy", L"79",
+        malformedOptions.settingsPath.c_str()) != FALSE);
+    SettingsPersistenceStore malformedStore(malformedOptions);
+    const AppSettings malformedLoaded = malformedStore.Load();
+    CHECK(malformedStore.shortcutGroupFallbackOnLastLoad());
+    CHECK(ValidateShortcutSet(malformedLoaded).valid);
+    CHECK(malformedLoaded.shortcutOpen == defaultShortcuts.shortcutOpen);
+    CHECK(malformedLoaded.shortcutSave == defaultShortcuts.shortcutSave);
+    CHECK(malformedLoaded.shortcutCopy == defaultShortcuts.shortcutCopy);
+    wchar_t malformedRaw[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", malformedRaw,
+        static_cast<DWORD>(std::size(malformedRaw)), malformedOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(malformedRaw) == L"27");
+    AppSettings ordinaryMalformedSave = malformedLoaded;
+    ordinaryMalformedSave.lastSequenceFps = 91;
+    CHECK(malformedStore.Save(ordinaryMalformedSave));
+    wchar_t preservedMalformedRaw[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", preservedMalformedRaw,
+        static_cast<DWORD>(std::size(preservedMalformedRaw)), malformedOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(preservedMalformedRaw) == L"27");
+    wchar_t preservedMalformedSave[64]{};
+    wchar_t preservedMalformedCopy[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Save", L"", preservedMalformedSave,
+        static_cast<DWORD>(std::size(preservedMalformedSave)), malformedOptions.settingsPath.c_str()) > 0u);
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Copy", L"", preservedMalformedCopy,
+        static_cast<DWORD>(std::size(preservedMalformedCopy)), malformedOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(preservedMalformedSave) == L"79");
+    CHECK(std::wstring(preservedMalformedCopy) == L"79");
+    SettingsPersistenceStore ordinaryMalformedReader(malformedOptions);
+    const AppSettings ordinaryMalformedLoaded = ordinaryMalformedReader.Load();
+    CHECK(ordinaryMalformedReader.shortcutGroupFallbackOnLastLoad());
+    CHECK(ordinaryMalformedLoaded.lastSequenceFps == 91);
+    CHECK(ordinaryMalformedLoaded.shortcutOpen == defaultShortcuts.shortcutOpen);
+    ordinaryMalformedSave.shortcutOpen = MakeShortcutBinding('H');
+    ordinaryMalformedSave.shortcutSave = MakeShortcutBinding('F');
+    ordinaryMalformedSave.shortcutCopy = MakeShortcutBinding('C');
+    CHECK(ValidateShortcutSet(ordinaryMalformedSave).valid);
+    CHECK(malformedStore.Save(ordinaryMalformedSave));
+    SettingsPersistenceStore repairedShortcutReader(malformedOptions);
+    const AppSettings repairedShortcutLoaded = repairedShortcutReader.Load();
+    CHECK(!repairedShortcutReader.shortcutGroupFallbackOnLastLoad());
+    CHECK(repairedShortcutLoaded.shortcutOpen == MakeShortcutBinding('H'));
+    CHECK(repairedShortcutLoaded.shortcutSave == MakeShortcutBinding('F'));
+    CHECK(repairedShortcutLoaded.shortcutCopy == MakeShortcutBinding('C'));
+    wchar_t repairedRaw[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", repairedRaw,
+        static_cast<DWORD>(std::size(repairedRaw)), malformedOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(repairedRaw) == std::to_wstring(MakeShortcutBinding('H')));
     CHECK(WritePrivateProfileStringW(L"General", L"UnknownFutureKey", L"preserve-me",
         options.settingsPath.c_str()) != FALSE);
     AppSettings preserveUnknown = loaded;
@@ -190,7 +311,21 @@ int main() {
     legacyOptions.mutexName += L".legacy";
     CHECK(WritePrivateProfileStringW(L"OCR", L"SecretKey", L"legacy-plaintext",
         legacyOptions.legacySettingsPath.c_str()) != FALSE);
-    CHECK(SettingsPersistenceStore(legacyOptions).Load().ocrSecretKey == L"legacy-plaintext");
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Open", L"27",
+        legacyOptions.legacySettingsPath.c_str()) != FALSE);
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Save", L"79",
+        legacyOptions.legacySettingsPath.c_str()) != FALSE);
+    CHECK(WritePrivateProfileStringW(L"Shortcuts", L"Copy", L"79",
+        legacyOptions.legacySettingsPath.c_str()) != FALSE);
+    SettingsPersistenceStore legacyStore(legacyOptions);
+    const AppSettings migratedSettings = legacyStore.Load();
+    CHECK(migratedSettings.ocrSecretKey == L"legacy-plaintext");
+    CHECK(legacyStore.shortcutGroupFallbackOnLastLoad());
+    CHECK(migratedSettings.shortcutOpen == defaultShortcuts.shortcutOpen);
+    wchar_t migratedMalformedRaw[64]{};
+    CHECK(GetPrivateProfileStringW(L"Shortcuts", L"Open", L"", migratedMalformedRaw,
+        static_cast<DWORD>(std::size(migratedMalformedRaw)), legacyOptions.settingsPath.c_str()) > 0u);
+    CHECK(std::wstring(migratedMalformedRaw) == L"27");
     std::ifstream migratedFile(root / L"migrated.ini", std::ios::binary);
     const std::string migratedText((std::istreambuf_iterator<char>(migratedFile)), std::istreambuf_iterator<char>());
     CHECK(migratedText.find("legacy-plaintext") == std::string::npos);

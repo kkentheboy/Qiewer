@@ -1,0 +1,312 @@
+// A bounded, explicitly controlled test seam in the real ViewerApp window.
+// It sends input through WndProc/subclasses; command-entry sinks prevent disk,
+// clipboard and navigation side effects. Ordinary runs cannot invoke this seam.
+    LRESULT RunControlledInputRoutingTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || files_.empty()) return -1;
+        int failures = 0;
+        int checks = 0;
+        const auto check = [&](bool value, const wchar_t* label) {
+            ++checks;
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(L"INPUT_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto root = std::filesystem::path(CurrentSourcePath()).parent_path();
+        const std::wstring a = (root / L"A.png").wstring();
+        const std::wstring b = (root / L"B.png").wstring();
+        const std::wstring c = (root / L"C.png").wstring();
+        const auto originalSettings = settings_;
+        settings_ = fasticc::AppSettings{};
+        settings_.uiAnimations = false;
+        settings_.confirmDelete = false;
+        controlledInputCapture_ = true;
+        const auto key = [&](HWND focus, WPARAM vk, bool control = false, bool shift = false, bool alt = false) {
+            BYTE saved[256]{}; GetKeyboardState(saved);
+            BYTE state[256]{};
+            if (control) state[VK_CONTROL] = 0x80;
+            if (shift) state[VK_SHIFT] = 0x80;
+            if (alt) state[VK_MENU] = 0x80;
+            state[vk & 0xffu] = 0x80;
+            SetKeyboardState(state);
+            if (focus != hwnd_) { EnableWindow(focus, TRUE); ShowWindow(focus, SW_SHOW); }
+            SetFocus(focus);
+            SendMessageW(focus, alt ? WM_SYSKEYDOWN : WM_KEYDOWN, vk, 0);
+            SendMessageW(focus, alt ? WM_SYSKEYUP : WM_KEYUP, vk, 0);
+            SetKeyboardState(saved);
+        };
+        const auto normal = [&]() {
+            pdfRuntime_.ExitDocumentSession();
+            SetWorkspaceMode(WorkspaceMode::Normal);
+            files_ = {a, b, c}; currentIndex_ = 0u;
+            normalThumbnailBrowseFiles_ = files_;
+            normalThumbnailBrowseOverrideActive_ = true;
+            normalThumbnailBrowseCommittedDirectory_ = root.wstring();
+            normalThumbnailRecursiveSearchActive_ = false;
+            normalThumbnailRecursiveSearchPending_ = false;
+            folderBrowse_.SetFolderScanPending(false);
+            folderBrowse_.ThumbnailFilter() = {};
+            normalThumbnailBrowserState_.Reset(true);
+            normalThumbnailBrowserState_.visible = true;
+            normalThumbnailFilterExpanded_ = normalThumbnailSortExpanded_ = false;
+            thumbnailSearchIncludeSubfoldersApplied_ = true;
+            normalThumbnailSelection_.clear();
+            InvalidateNormalThumbnailBrowserCandidateCache();
+            EnsureThumbnailSearchEdit();
+            SetWindowTextW(thumbnailSearchEdit_, L"");
+            thumbnailSearchDraftQuery_.clear();
+            CancelThumbnailSearchDebounce();
+            controlledInputActions_.clear();
+            controlledInputDeleteTarget_.clear();
+        };
+        const auto compare = [&]() {
+            SetWorkspaceMode(WorkspaceMode::Compare);
+            compareSession_.CommitPaneFilePreview(0u, a, currentImage_, 0u, false);
+            compareSession_.CommitPaneFilePreview(1u, b, currentImage_, 0u, false);
+            compareSession_.SetActivePane(1);
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = true;
+            compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = true;
+            LayoutToolbarButtons();
+        };
+        for (int context = 0; context < 2; ++context) {
+            for (int focusKind = 0; focusKind < 3; ++focusKind) {
+                normal(); if (context) compare();
+                const HWND focus = focusKind == 0 ? hwnd_ : focusKind == 1 ? thumbnailSearchEdit_ : openButton_;
+                folderBrowse_.ThumbnailFilter().filenameQuery = L".png";
+                thumbnailSearchDraftQuery_ = L".png";
+                SetWindowTextW(thumbnailSearchEdit_, L".png");
+                CancelThumbnailSearchDebounce();
+                normalThumbnailRecursiveSearchFiles_ = {a, b};
+                normalThumbnailRecursiveSearchActive_ = normalThumbnailRecursiveSearchPending_ = true;
+                normalThumbnailRecursiveSearchDiscoveredCount_ = 2u;
+                const auto generation = folderBrowse_.NextScanGeneration();
+                thumbnailRecursiveSearchScanGeneration_ = generation;
+                const auto ticket = folderBrowse_.BeginScanAuthority(L"input-test-recursive");
+                const auto requestedPath = (root / L".qiewer-recursive-search-anchor.jpg").wstring();
+                folderBrowse_.SetPendingFolderPath(requestedPath);
+                folderBrowse_.SetFolderScanPending(true);
+                key(focus, VK_ESCAPE);
+                check(ticket.cancellation.IsCancelled() && !folderBrowse_.CanCommitScan(ticket), L"recursive Esc cancels owner ticket");
+                check(!normalThumbnailRecursiveSearchPending_ && normalThumbnailRecursiveSearchActive_ &&
+                    ThumbnailSearchApplied() && normalThumbnailRecursiveSearchFiles_.size() == 2u &&
+                    normalThumbnailRecursiveSearchDiscoveredCount_ == 2u, L"first Esc preserves query and partial results");
+                auto batch = std::make_unique<ThumbnailRecursiveSearchBatchAsyncResult>();
+                batch->generation = generation; batch->ticket = ticket; batch->query = L".png";
+                batch->requestedPath = requestedPath; batch->files = {c};
+                SendMessageW(hwnd_, kMessageThumbnailRecursiveSearchBatchReady, 0, reinterpret_cast<LPARAM>(batch.release()));
+                auto complete = std::make_unique<FolderScanAsyncResult>();
+                complete->generation = generation; complete->ticket = ticket;
+                complete->thumbnailRecursiveSearch = true; complete->thumbnailSearchQuery = L".png";
+                complete->snapshot.requestedPath = requestedPath; complete->snapshot.scanSucceeded = true; complete->snapshot.files = {c};
+                SendMessageW(hwnd_, kMessageFolderScanReady, 0, reinterpret_cast<LPARAM>(complete.release()));
+                HandleFolderScanTerminal(generation, false);
+                check(normalThumbnailRecursiveSearchFiles_.size() == 2u && !normalThumbnailRecursiveSearchPending_, L"late batch complete and terminal rejected");
+                key(focus, VK_ESCAPE);
+                check(!ThumbnailSearchApplied() && normalThumbnailRecursiveSearchFiles_.empty() && ThumbnailInputActive(), L"second Esc clears query and keeps current wall");
+                key(focusKind == 1 ? thumbnailSearchEdit_ : focus, VK_ESCAPE);
+                check(context ? !ComparePaneExplicitThumbnailBrowser(1) && ComparePaneExplicitThumbnailBrowser(0)
+                              : !normalThumbnailBrowserState_.visible || normalThumbnailBrowserState_.closing,
+                    L"third Esc closes only current wall");
+            }
+        }
+        normal();
+        folderBrowse_.ThumbnailFilter().filenameQuery = L".png";
+        thumbnailSearchDraftQuery_ = L".png";
+        normalThumbnailSortExpanded_ = true;
+        key(hwnd_, VK_ESCAPE);
+        check(!normalThumbnailSortExpanded_ && ThumbnailSearchApplied() && ThumbnailInputActive(), L"popup Esc keeps query and wall");
+        normalThumbnailFilterExpanded_ = true;
+        key(hwnd_, VK_ESCAPE);
+        check(!normalThumbnailFilterExpanded_ && ThumbnailSearchApplied(), L"filter popup Esc closes inner owner only");
+        EnsureThumbnailCustomFilterEdit(); normalThumbnailFilterExpanded_ = true;
+        key(thumbnailCustomFilterEdit_, VK_ESCAPE);
+        check(!normalThumbnailFilterExpanded_ && ThumbnailSearchApplied(), L"filter Edit focus routes Esc to its popup");
+        SetFocus(thumbnailSearchEdit_);
+        SendMessageW(thumbnailSearchEdit_, WM_IME_STARTCOMPOSITION, 0, 0);
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check(ThumbnailSearchApplied() && ThumbnailInputActive(), L"IME Esc does not clear query or wall");
+        // Exercise main-window forwarding while both a native composition and
+        // a separate popup exist. This test-owned popup has no command payload.
+        contextPopupWindow_ = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"input-test-popup",
+            WS_POPUP | WS_VISIBLE, 0, 0, 20, 20, hwnd_, nullptr, instance_, nullptr);
+        SetFocus(thumbnailSearchEdit_);
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(contextPopupWindow_ && IsWindowVisible(contextPopupWindow_) && ThumbnailSearchApplied(), L"native IME outranks independent popup in main routing");
+        SendMessageW(thumbnailSearchEdit_, WM_IME_ENDCOMPOSITION, 0, 0);
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(!contextPopupWindow_ && ThumbnailSearchApplied() && ThumbnailInputActive(), L"next Esc closes independent popup without changing search");
+        normal();
+        SetWindowTextW(thumbnailSearchEdit_, L"unsubmitted");
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_ && !ThumbnailSearchApplied() && ThumbnailInputActive(), L"draft Esc restores native text and cancels debounce");
+        // A queued old WM_TIMER is not allowed to submit the retired draft.
+        SendMessageW(hwnd_, WM_TIMER, kThumbnailSearchDebounceTimerId, 0);
+        check(!ThumbnailSearchApplied(), L"retired debounce message cannot commit");
+        normal();
+        normalThumbnailRecursiveSearchPending_ = true;
+        thumbnailRecursiveSearchScanGeneration_ = folderBrowse_.NextScanGeneration();
+        const auto unrelated = folderBrowse_.BeginScanAuthority(L"unrelated-folder-refresh");
+        folderBrowse_.NextScanGeneration(); folderBrowse_.SetFolderScanPending(true);
+        StopThumbnailRecursiveSearch();
+        check(folderBrowse_.CanCommitScan(unrelated) && !unrelated.cancellation.IsCancelled() && folderBrowse_.FolderScanPending(), L"search cancellation preserves unrelated refresh");
+        folderBrowse_.CancelScanAuthority(); folderBrowse_.SetFolderScanPending(false);
+        normal();
+        normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
+        key(hwnd_, VK_DELETE);
+        check(controlledInputDeleteTarget_ == b && controlledInputActions_.size() == 1u, L"Delete uses explicit B while source A and hover C");
+        for (const auto& selection : std::vector<std::vector<std::wstring>>{{}, {a,b}, {(root/L"stale.png").wstring()}}) {
+            controlledInputActions_.clear(); normalThumbnailSelection_ = selection;
+            key(openButton_, VK_DELETE);
+            check(controlledInputActions_.empty(), L"hover multi and stale selection do not delete");
+        }
+        normalThumbnailSelection_ = {b}; folderBrowse_.ThumbnailFilter().filenameQuery = L"A.png";
+        InvalidateNormalThumbnailBrowserCandidateCache(); key(hwnd_, VK_DELETE);
+        check(controlledInputActions_.empty(), L"filtered-out selection cannot delete");
+        normal(); normalThumbnailSelection_ = {b};
+        const auto deleteTarget = ThumbnailInputDeleteTarget();
+        check(deleteTarget && deleteTarget->neighbor == c, L"Delete chooses next candidate before previous");
+        DeletePhotoAsyncResult deleted{};
+        deleted.fromThumbnailSelection = true; deleted.thumbnailDirectory = root.wstring();
+        deleted.thumbnailNeighbor = c; deleted.thumbnailCandidateRevision = normalThumbnailCandidateRevision_;
+        deleted.paths = {b}; deleted.displayPath = b;
+        ApplyThumbnailDeletionSelection(deleted);
+        check(normalThumbnailSelection_ == std::vector<std::wstring>{c} && CurrentSourcePath() == a,
+            L"delete completion selects next candidate and preserves source A");
+        normal(); normalThumbnailSelection_ = {c};
+        const auto lastTarget = ThumbnailInputDeleteTarget();
+        check(lastTarget && lastTarget->neighbor == b, L"last candidate Delete chooses previous");
+        deleted.thumbnailCandidateRevision = normalThumbnailCandidateRevision_;
+        InvalidateNormalThumbnailBrowserCandidateCache();
+        ApplyThumbnailDeletionSelection(deleted);
+        check(normalThumbnailSelection_.empty(), L"changed candidate revision clears async delete selection");
+        normal(); normalThumbnailSelection_ = {b};
+        pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        ExecutePostCommitAction(MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, b), b, {});
+        check(controlledInputDeleteTarget_ == b && !pendingThumbnailDeletePresentation_, L"save-before-delete continuation retains and consumes selection presentation");
+        pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        CancelPendingPostCommitActions();
+        check(!pendingThumbnailDeletePresentation_, L"existing post-action cancellation retires selection metadata");
+        normal(); normalThumbnailSelection_ = {a};
+        settings_.autoSaveEdits = true; dirty_ = true;
+        key(hwnd_, VK_DELETE);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Save"} && pendingThumbnailDeletePresentation_,
+            L"dirty selected source enters existing save-before-delete path");
+        dirty_ = false;
+        ExecutePostCommitAction(MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, a), a, {});
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Save", L"Delete"} &&
+            controlledInputDeleteTarget_ == a && !pendingThumbnailDeletePresentation_, L"accepted save continues same selected delete target");
+        settings_.autoSaveEdits = false;
+        normal();
+        folderBrowse_.SetFolderRefreshInProgress(true); normalThumbnailSelection_ = {b};
+        key(hwnd_, VK_DELETE); check(controlledInputActions_.empty(), L"OperationGate still blocks wall Delete");
+        folderBrowse_.SetFolderRefreshInProgress(false);
+        for (int context = 0; context < 2; ++context) {
+            normal(); if (context) compare();
+            for (const auto vk : {'R','S','Z','Y','I','V','O'}) key(hwnd_, vk, vk != 'R');
+            for (const auto vk : std::array<WPARAM,4>{'0','1',VK_OEM_PLUS,VK_OEM_MINUS}) key(openButton_, vk);
+            check(controlledInputActions_.empty(), L"wall reload paste save undo invert and zoom do not penetrate");
+        }
+        normal();
+        // Capture only the clipboard packet at the native Edit boundary. Use
+        // EM_REPLACESEL for the text insertion; never read/write the machine clipboard.
+        const WNDPROC nativeEdit = oldThumbnailSearchEditWndProc_;
+        SetPropW(thumbnailSearchEdit_, L"QiewerTestNativeEditProc", reinterpret_cast<HANDLE>(nativeEdit));
+        oldThumbnailSearchEditWndProc_ = +[](HWND edit, UINT message, WPARAM w, LPARAM l) -> LRESULT {
+            const auto native = reinterpret_cast<WNDPROC>(GetPropW(edit, L"QiewerTestNativeEditProc"));
+            if (message == WM_PASTE) {
+                SendMessageW(edit, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L"text"));
+                return 0;
+            }
+            return CallWindowProcW(native, edit, message, w, l);
+        };
+        SetWindowTextW(thumbnailSearchEdit_, L"");
+        SendMessageW(thumbnailSearchEdit_, WM_PASTE, 0, 0);
+        wchar_t pasted[32]{}; GetWindowTextW(thumbnailSearchEdit_, pasted, 32);
+        oldThumbnailSearchEditWndProc_ = nativeEdit;
+        RemovePropW(thumbnailSearchEdit_, L"QiewerTestNativeEditProc");
+        check(std::wstring(pasted) == L"text" && controlledInputActions_.empty(), L"Edit paste reaches native text owner");
+        CancelThumbnailSearchDebounce();
+        for (int focusKind = 0; focusKind < 4; ++focusKind) {
+            normal(); normalThumbnailBrowserState_.Reset(true);
+            pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
+            const auto work = pdfRuntime_.BeginSearch(L"text");
+            pdfRuntime_.SetSearchPanelActive(true); LayoutToolbarButtons();
+            const HWND focus = focusKind == 0 ? pdfSearchEdit_ : focusKind == 1 ? pdfPageEdit_ : focusKind == 2 ? pdfSearchGoButton_ : hwnd_;
+            check(focus && IsWindow(focus), L"PDF focus control exists");
+            key(focus, VK_ESCAPE);
+            check(work.cancel->load() && !pdfRuntime_.SearchBusy() && !pdfRuntime_.SearchPanelActive() && pdfRuntime_.DocumentActive(), L"PDF Esc cancels search and keeps document");
+            check(!pdfRuntime_.CompleteSearch(work.searchGeneration, {}, L"", false), L"old PDF search cannot revive");
+        }
+        normal(); normalThumbnailBrowserState_.Reset(true);
+        settings_.shortcutFullscreen = fasticc::MakeShortcutBinding('H');
+        settings_.shortcutPrevious = fasticc::MakeShortcutBinding('F');
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
+        check(fasticc::ValidateShortcutSet(settings_).valid, L"H F C remap group valid");
+        key(hwnd_, 'H'); key(hwnd_, 'F'); key(hwnd_, 'C');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen",L"Navigate",L"Copy"} && !fileDetailsToggleKeyDown_, L"configured H F C execute intended actions without H latch");
+        controlledInputActions_.clear();
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_F11);
+        key(hwnd_, VK_F11);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Normal configured F11 precedes fullscreen fallback");
+        controlledInputActions_.clear();
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding('C', fasticc::kShortcutModifierAlt);
+        key(hwnd_, 'C', false, false, true);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"WM_SYSKEYDOWN resolves configured Alt binding");
+        normal(); normalThumbnailBrowserState_.Reset(true);
+        pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
+        const auto innerSearch = pdfRuntime_.BeginSearch(L"text");
+        pdfRuntime_.SetSearchPanelActive(true); pdfRuntime_.SetPageSelectionActive(true);
+        key(hwnd_, VK_ESCAPE);
+        check(!pdfRuntime_.PageSelectionActive() && pdfRuntime_.SearchPanelActive() && !innerSearch.cancel->load(), L"PDF page selection owns Esc before search");
+        key(hwnd_, VK_ESCAPE);
+        check(innerSearch.cancel->load() && pdfRuntime_.DocumentActive(), L"PDF search owns next Esc after page selection");
+        normal();
+        folderBrowse_.ThumbnailFilter().extension = L"png";
+        key(hwnd_, VK_ESCAPE);
+        check(normalThumbnailBrowserState_.visible && ThumbnailActiveFilterCount() == 0, L"owned preset filter resets before wall closes");
+        normal(); thumbnailCustomFilterExpression_ = L"*.png";
+        folderBrowse_.ThumbnailFilter().extension = L"png";
+        key(hwnd_, VK_ESCAPE);
+        check(thumbnailCustomFilterExpression_ == L"*.png" && folderBrowse_.ThumbnailFilter().extension == L"png", L"Esc preserves custom global filter expression");
+        thumbnailCustomFilterExpression_.clear();
+        normal(); compare();
+        compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+        compareSession_.SetActivePane(0); thumbnailChromeActiveComparePane_ = 1;
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check((!ComparePaneExplicitThumbnailBrowser(1) || compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].closing) && !ComparePaneExplicitThumbnailBrowser(0), L"focused Compare chrome closes its owner pane");
+        normal(); compare();
+        compareSession_.SetActivePane(0);
+        PasteClipboardIntoCompareRole(CompareRoleAtPane(1));
+        check(controlledInputActions_.empty(), L"Compare paste target wall rejects clipboard access independently of active pane");
+        normal(); compare();
+        compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(0))].visible = false;
+        compareThumbnailBrowserStates_[CompareRoleIndex(CompareRoleAtPane(1))].visible = false;
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
+        key(hwnd_, 'C');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
+        normal(); normalThumbnailBrowserState_.Reset(true);
+        pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
+        settings_ = fasticc::AppSettings{};
+        key(hwnd_, VK_F11);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen"}, L"PDF declared window fullscreen executes");
+        controlledInputActions_.clear();
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, 'Q');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
+        settings_ = fasticc::AppSettings{};
+        normal();
+        settings_.shortcutSave = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, 'Q'); check(controlledInputActions_.empty(), L"configured Save cannot bypass wall whitelist");
+        normalThumbnailBrowserState_.Reset(true); SetWorkspaceMode(WorkspaceMode::Sequence);
+        key(hwnd_, 'Q'); key(hwnd_, 'H');
+        check(controlledInputActions_.empty() && !fileDetailsToggleKeyDown_, L"modal workspace rejects configured Save and global H");
+        normal();
+        SetWindowTextW(thumbnailSearchEdit_, L"late draft");
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_, L"final draft retired before actual timer interval");
+        settings_ = originalSettings;
+        controlledInputCapture_ = false;
+        pdfRuntime_.ExitDocumentSession();
+        folderBrowse_.CancelScanAuthority(); CancelThumbnailSearchDebounce();
+        dirty_ = false;
+        fasticc::AppendDiagnosticLog(L"INPUT_TEST", L"COMPLETE checks=" + std::to_wstring(checks) + L" failures=" + std::to_wstring(failures));
+        return failures;
+    }

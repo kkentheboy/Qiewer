@@ -100,7 +100,7 @@ assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
-keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
+keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
 assert 'QueueEditCommit' in keys and 'RequestExitEditWorkspace' in keys
 assert 'if (!CurrentOperationGate().CanMutateImage().allowed) {' in keys
 assert 'state.editSaveBusy = editWorkspaceRuntime_.SaveBusy();' in MAIN
@@ -109,13 +109,18 @@ assert "if (key == '0') { SetFitMode(); return; }" in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 
 # C is the single ordinary crop shortcut: it selects Edit Crop and never enters the legacy WorkspaceMode::Crop path.
-keys = body('if (editWorkspaceRuntime_.Active()) {', '// D is a true hold preview in Compare')
+keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
 assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
 assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace()')
 assert 'void EnterQuickAutoOptimize()' in MAIN
-assert "if (noModifiers && key == 'O'" in MAIN
-assert "if (noModifiers && key == 'C'" in MAIN
+shortcut_policy = (ROOT / 'src/settings.h').read_text(encoding='utf-8-sig')
+assert "binding == MakeShortcutBinding('O')" in shortcut_policy and 'ShortcutAction::QuickAutoOptimize' in shortcut_policy
+assert "binding == MakeShortcutBinding('C')" in shortcut_policy and 'ShortcutAction::QuickCrop' in shortcut_policy
+assert 'case Action::QuickCrop: EnterQuickCrop();' in MAIN
+assert 'case Action::QuickAutoOptimize: EnterQuickAutoOptimize();' in MAIN
 assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN
+normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+assert normal_input.index('if (HandleConfiguredNormalShortcut(key)) return;') < normal_input.index('const auto fallbackContext')
 assert 'QueueQuickEditSaveAndExit(QuickEditAction::Crop)' in MAIN
 assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' in MAIN
 # Auto Optimize admission is intentionally narrow: JPEG/PNG only and <= 30MP.

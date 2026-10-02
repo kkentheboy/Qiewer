@@ -51,12 +51,42 @@ int ClampInt(const SettingsIniDocument& document, const wchar_t* section, const 
 }
 
 std::uint16_t DecodeShortcutBinding(const SettingsIniDocument& document,
-    const wchar_t* key, std::uint16_t fallback) {
-    const int raw = document.GetInt(L"Shortcuts", key, static_cast<int>(fallback));
-    if (raw <= 0 || raw > 0x07ff) return fallback;
-    const auto binding = static_cast<std::uint16_t>(raw);
-    if (ShortcutVirtualKey(binding) == 0u || ShortcutModifiers(binding) > 0x07u) return fallback;
+    const wchar_t* key, std::uint16_t fallback, bool& malformed) {
+    // A missing key is an ordinary first-run/older-version case.  A present but
+    // malformed or reserved value is different: it invalidates the complete
+    // effective shortcut group below, so one bad field cannot silently create a
+    // new collision with another user value.
+    constexpr wchar_t kMissing[] = L"\x01QIEWER_SHORTCUT_MISSING";
+    const std::wstring rawText = document.Get(L"Shortcuts", key, kMissing);
+    if (rawText == kMissing) return fallback;
+    const std::wstring value = Trim(rawText);
+    if (value.empty()) {
+        malformed = true;
+        return fallback;
+    }
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(value.c_str(), &end, 10);
+    if (!end || end == value.c_str() || *end != L'\0' || parsed > 0xfffful) {
+        malformed = true;
+        return fallback;
+    }
+    const auto binding = static_cast<std::uint16_t>(parsed);
+    if (ValidateShortcutBinding(binding) != ShortcutBindingStatus::Valid) {
+        malformed = true;
+        return fallback;
+    }
     return binding;
+}
+
+void RestoreDefaultShortcutGroup(AppSettings& settings) {
+    const AppSettings defaults;
+    for (const auto& definition : kShortcutDefinitions) settings.*definition.member = defaults.*definition.member;
+}
+
+bool ShortcutGroupChanged(const AppSettings& current, const AppSettings* baseline) noexcept {
+    if (!baseline) return true;
+    return std::any_of(kShortcutDefinitions.begin(), kShortcutDefinitions.end(),
+        [&](const auto& definition) { return current.*definition.member != baseline->*definition.member; });
 }
 
 std::wstring FormatAutoHideSeconds(double value) {
@@ -302,7 +332,8 @@ std::wstring SerializeSettingsIni(const SettingsIniDocument& document) {
     return result;
 }
 
-AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
+AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcutGroupFallback) {
+    if (shortcutGroupFallback) *shortcutGroupFallback = false;
     AppSettings settings;
     settings.lastSequenceFps = ClampInt(document, L"Playback", L"DefaultFps", 30, 1, 240);
     settings.cropJpegQuality = ClampInt(document, L"Editing", L"CropJpegQuality", 95, 60, 100);
@@ -340,18 +371,16 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document) {
     settings.confirmDelete = document.GetInt(L"Interaction", L"ConfirmDelete", 0) != 0;
     settings.autoRefreshExternalChanges = document.GetInt(L"Interaction", L"AutoRefreshExternalChanges", 1) != 0;
     settings.uiAnimations = document.GetInt(L"Viewing", L"UiAnimations", 1) != 0;
-    settings.shortcutOpen = DecodeShortcutBinding(document, L"Open", settings.shortcutOpen);
-    settings.shortcutSave = DecodeShortcutBinding(document, L"Save", settings.shortcutSave);
-    settings.shortcutCopy = DecodeShortcutBinding(document, L"Copy", settings.shortcutCopy);
-    settings.shortcutInvert = DecodeShortcutBinding(document, L"Invert", settings.shortcutInvert);
-    settings.shortcutUndo = DecodeShortcutBinding(document, L"Undo", settings.shortcutUndo);
-    settings.shortcutRedo = DecodeShortcutBinding(document, L"Redo", settings.shortcutRedo);
-    settings.shortcutFit = DecodeShortcutBinding(document, L"Fit", settings.shortcutFit);
-    settings.shortcutActual = DecodeShortcutBinding(document, L"Actual", settings.shortcutActual);
-    settings.shortcutFullscreen = DecodeShortcutBinding(document, L"Fullscreen", settings.shortcutFullscreen);
-    settings.shortcutColorSampler = DecodeShortcutBinding(document, L"ColorSampler", settings.shortcutColorSampler);
-    settings.shortcutPrevious = DecodeShortcutBinding(document, L"Previous", settings.shortcutPrevious);
-    settings.shortcutNext = DecodeShortcutBinding(document, L"Next", settings.shortcutNext);
+    bool malformedShortcutGroup = false;
+    for (const auto& definition : kShortcutDefinitions) {
+        settings.*definition.member = DecodeShortcutBinding(document, definition.iniKey,
+            settings.*definition.member, malformedShortcutGroup);
+    }
+    if (!ValidateShortcutSet(settings).valid) malformedShortcutGroup = true;
+    if (malformedShortcutGroup) {
+        RestoreDefaultShortcutGroup(settings);
+        if (shortcutGroupFallback) *shortcutGroupFallback = true;
+    }
     settings.startMaximized = document.GetInt(L"Window", L"StartMaximized", 1) != 0;
     settings.openLastSessionOnStartup = document.GetInt(L"Session", L"OpenLastOnStartup", 0) != 0;
     settings.autoSaveEdits = document.GetInt(L"Editing", L"AutoSaveEdits", 0) != 0;
@@ -417,18 +446,9 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Interaction", L"ConfirmDelete", settings.confirmDelete ? L"1" : L"0");
     document.Set(L"Interaction", L"AutoRefreshExternalChanges", settings.autoRefreshExternalChanges ? L"1" : L"0");
     document.Set(L"Viewing", L"UiAnimations", settings.uiAnimations ? L"1" : L"0");
-    document.Set(L"Shortcuts", L"Open", std::to_wstring(settings.shortcutOpen));
-    document.Set(L"Shortcuts", L"Save", std::to_wstring(settings.shortcutSave));
-    document.Set(L"Shortcuts", L"Copy", std::to_wstring(settings.shortcutCopy));
-    document.Set(L"Shortcuts", L"Invert", std::to_wstring(settings.shortcutInvert));
-    document.Set(L"Shortcuts", L"Undo", std::to_wstring(settings.shortcutUndo));
-    document.Set(L"Shortcuts", L"Redo", std::to_wstring(settings.shortcutRedo));
-    document.Set(L"Shortcuts", L"Fit", std::to_wstring(settings.shortcutFit));
-    document.Set(L"Shortcuts", L"Actual", std::to_wstring(settings.shortcutActual));
-    document.Set(L"Shortcuts", L"Fullscreen", std::to_wstring(settings.shortcutFullscreen));
-    document.Set(L"Shortcuts", L"ColorSampler", std::to_wstring(settings.shortcutColorSampler));
-    document.Set(L"Shortcuts", L"Previous", std::to_wstring(settings.shortcutPrevious));
-    document.Set(L"Shortcuts", L"Next", std::to_wstring(settings.shortcutNext));
+    for (const auto& definition : kShortcutDefinitions) {
+        document.Set(L"Shortcuts", definition.iniKey, std::to_wstring(settings.*definition.member));
+    }
     document.Set(L"Window", L"StartMaximized", settings.startMaximized ? L"1" : L"0");
     document.Set(L"Session", L"OpenLastOnStartup", settings.openLastSessionOnStartup ? L"1" : L"0");
     document.Set(L"Editing", L"AutoSaveEdits", settings.autoSaveEdits ? L"1" : L"0");
@@ -466,10 +486,12 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
     QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
-    QIEWER_MERGE_FIELD(shortcutOpen); QIEWER_MERGE_FIELD(shortcutSave); QIEWER_MERGE_FIELD(shortcutCopy);
-    QIEWER_MERGE_FIELD(shortcutInvert); QIEWER_MERGE_FIELD(shortcutUndo); QIEWER_MERGE_FIELD(shortcutRedo);
-    QIEWER_MERGE_FIELD(shortcutFit); QIEWER_MERGE_FIELD(shortcutActual); QIEWER_MERGE_FIELD(shortcutFullscreen);
-    QIEWER_MERGE_FIELD(shortcutColorSampler); QIEWER_MERGE_FIELD(shortcutPrevious); QIEWER_MERGE_FIELD(shortcutNext);
+    // Shortcuts are one validated group: fieldwise concurrent merges could
+    // create a duplicate even when both independently edited groups were valid.
+    const bool shortcutsChanged = ShortcutGroupChanged(current, baseline);
+    if (shortcutsChanged) {
+        for (const auto& definition : kShortcutDefinitions) merged.*definition.member = current.*definition.member;
+    }
     QIEWER_MERGE_FIELD(startMaximized); QIEWER_MERGE_FIELD(openLastSessionOnStartup); QIEWER_MERGE_FIELD(autoSaveEdits);
     QIEWER_MERGE_FIELD(replaceSourceAfterFormatChange); QIEWER_MERGE_FIELD(editorAutoDetectionCompleted); QIEWER_MERGE_FIELD(associationExtensionMask);
     QIEWER_MERGE_FIELD(staticImageEditorExecutable); QIEWER_MERGE_FIELD(rawEditorExecutable); QIEWER_MERGE_FIELD(psdEditorExecutable);
@@ -566,21 +588,25 @@ AppSettings SettingsPersistenceStore::Load() {
                 std::filesystem::copy_options::skip_existing, error);
         }
     }
-    AppSettings settings = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath));
+    AppSettings settings = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath),
+        &shortcutGroupFallbackOnLastLoad_);
     bool legacyPlaintext = false;
     settings.ocrSecretKey = UnprotectSecretFromStorage(settings.ocrSecretKey, &legacyPlaintext);
     ReadWindowStateFile(options_.windowStatePath, settings);
+    baseline_ = settings;
     if (acquired && legacyPlaintext && !settings.ocrSecretKey.empty()) {
         // Save performs the same DPAPI migration as the existing implementation.
         AppSettings migration = settings;
-        baseline_.reset();
+        // Keep the effective loaded snapshot as the merge baseline.  DPAPI
+        // migration is an internal persistence repair, not an explicit
+        // shortcut-group edit; an invalid raw shortcut group must remain
+        // untouched until the user changes that group.
         if (namedMutex) ReleaseMutex(namedMutex);
         if (namedMutex) CloseHandle(namedMutex);
         lock.unlock();
         Save(migration);
         return migration;
     }
-    baseline_ = settings;
     if (acquired && namedMutex) ReleaseMutex(namedMutex);
     if (namedMutex) CloseHandle(namedMutex);
     return settings;
@@ -610,6 +636,8 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
     SettingsIniDocument document = EncodeSettingsIni(merged);
     document.Set(L"OCR", L"SecretKey", protectedSecret);
     const std::filesystem::path path(options_.settingsPath);
+    const bool shortcutGroupChanged = ShortcutGroupChanged(settings,
+        baseline_ ? &*baseline_ : nullptr);
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
     if (error) { lastError_ = ERROR_PATH_NOT_FOUND; release(); return false; }
@@ -618,7 +646,8 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
             (L"settings." + std::to_wstring(GetCurrentProcessId()) + L"." +
                 std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(tempSequence_++) + L".ini")).wstring();
         DeleteFileW(temporary.c_str());
-        if (GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        const bool settingsFileExists = GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (settingsFileExists) {
             if (!CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE)) {
                 lastError_ = GetLastError(); return false;
             }
@@ -663,6 +692,16 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
                 lastError_ = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
                 ok = false;
                 break;
+            }
+        }
+        if (ok && (shortcutGroupChanged || !settingsFileExists)) {
+            for (const auto& definition : kShortcutDefinitions) {
+                const std::wstring value = document.Get(L"Shortcuts", definition.iniKey);
+                if (!WritePrivateProfileStringW(L"Shortcuts", definition.iniKey, value.c_str(), temporary.c_str())) {
+                    lastError_ = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+                    ok = false;
+                    break;
+                }
             }
         }
         // Some Windows profile-API mappings report ERROR_FILE_NOT_FOUND for the

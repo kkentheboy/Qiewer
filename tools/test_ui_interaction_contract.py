@@ -47,7 +47,7 @@ require('SequenceActive() || IsSequenceWorkspace()' in replace_guard or
          'state_.sequenceActive || state_.sequenceWorkspace' in operation_gate),
         'sequence mode is missing from source-replacement protection')
 handle_key = block(main, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
-sequence_keys = block(handle_key, 'if (SequenceActive()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
+sequence_keys = block(handle_key, 'if (SequenceActive() || IsSequenceWorkspace()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
 for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()', 'SetSequencePreviewEnabled(false)'):
     require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
 require("R/Delete/Open/Save/Undo" in sequence_keys,

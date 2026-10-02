@@ -265,6 +265,7 @@
 
 // PR01_MOVED: CopyCurrentImageToClipboard
     bool CopyCurrentImageToClipboard() {
+        if (CaptureControlledInputAction(L"Copy")) return true;
         if (!CanCopyCurrentImage()) return false;
         if (currentImage_->displayProxy || !editWorkspaceRuntime_.Recipe().Empty()) {
             QueueClipboardCopy();
