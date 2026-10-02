@@ -27,10 +27,32 @@ void TestCancelAllAndClosing() {
     runtime.SetClosing(true);
     CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::ThumbnailBatch, thumb));
 }
+void TestOldDocumentAndPageCannotPublish() {
+    fasticc::PdfAsyncRuntime runtime;
+    const auto oldOpen=runtime.Begin(fasticc::PdfAsyncKind::OpenDocument,L"old.pdf:open:1");
+    const auto oldPage=runtime.Begin(fasticc::PdfAsyncKind::PagePreview,L"old.pdf:page:1");
+    int delivered=0, published=0;
+    CHECK(runtime.DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview,oldPage,[&] { ++delivered; return true; }));
+    // A message already handed to the UI still needs the receiver's final check.
+    runtime.CancelAll();
+    const auto newOpen=runtime.Begin(fasticc::PdfAsyncKind::OpenDocument,L"new.pdf:open:2");
+    const auto newPage=runtime.Begin(fasticc::PdfAsyncKind::PagePreview,L"new.pdf:page:2");
+    if (runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview,oldPage)) ++published;
+    CHECK(delivered==1 && published==0);
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::OpenDocument,oldOpen));
+    CHECK(!runtime.DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview,oldPage,[&] { ++delivered; return true; }));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::OpenDocument,newOpen));
+    const auto newerPage=runtime.Begin(fasticc::PdfAsyncKind::PagePreview,L"new.pdf:page:3");
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview,newPage));
+    CHECK(runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview,newerPage));
+    runtime.SetClosing(true);
+    CHECK(!runtime.CanCommit(fasticc::PdfAsyncKind::PagePreview,newerPage));
+}
 }
 
 int main() {
     TestKindsStayIndependent();
     TestCancelAllAndClosing();
+    TestOldDocumentAndPageCannotPublish();
     return failures == 0 ? 0 : 1;
 }

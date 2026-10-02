@@ -107,6 +107,21 @@ Neutral nodes preserve provenance (`backendObjectId`, paint order, contributing/
 
 Document objects refer to resources; they do not require every raster/vector resource to be copied into document-owned memory. Actual pixel resources use the `ImageSurface`/resource-owner contract. External/shared/GPU lifetime remains with the producing owner/lease.
 
+Ordinary PDF page images belong to the existing `PdfSessionRuntime`, separate
+from persistent content and the worker backend. Its local cache retains at most
+32 pages. Cache hits and same-page updates refresh recency; an update cannot
+discard other pages or replace a larger raster with a smaller preview. A hit is
+complete only when its dimensions satisfy the requested edge and known page
+aspect ratio. Zoom-detail requests may reuse an adequate retained raster while
+preserving the existing view transform. A miss still uses the existing PDF
+render route; retention does not guarantee that an evicted page avoids rendering.
+
+The committed page remains the session owner's state. Only document open and
+accepted page commits publish the cache's mutex-protected current-page snapshot;
+speculative worker targets cannot change it. Opening another document, failing
+an open or exiting releases local pages and reservations. Old document results
+remain subject to the owner's generation and receiver currentness checks.
+
 A Document may contain raster, group, text, smart-object-like/provenance/fallback structures as supported by the importing adapter. Lack of a normalized representation must produce an explicit unsupported/fallback path rather than inventing fidelity.
 
 ## 8. Save authority

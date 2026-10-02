@@ -5,6 +5,7 @@
 #include "pdf_text_search.h"
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -72,19 +73,21 @@ public:
         photoshopCancel_=FreshToken(); exportCancel_=FreshToken(); textCancel_=FreshToken();
         ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
         searchBusy_=true; searchPanelActive_=false; hasText_=false; textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
+        ++generation_;
+        documentActive_=true;
         ClearPageCache();
         session_.reset();
-        documentActive_=true; pageSelectionActive_=false; pageBusy_=true;
+        pageSelectionActive_=false; pageBusy_=true;
         thumbnailBatchBusy_=false; photoshopBusy_=false; exportBusy_=false;
-        pageIndex_=initialPage; wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset();
+        CommitPageIndex(initialPage); wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset();
         displayedPreviewEdge_=0u; fit_=true; zoom_=1.0f;
         document_={}; document_.path=path;
-        return ++generation_;
+        return generation_;
     }
     void CompleteDocumentOpen(std::shared_ptr<PdfDocumentSession> session,
                               PdfDocumentDescriptor document,
                               std::uint32_t pageIndex) {
-        session_=std::move(session); document_=std::move(document); pageIndex_=pageIndex;
+        session_=std::move(session); document_=std::move(document); CommitPageIndex(pageIndex);
         pageBusy_=false; pendingPageIndex_.reset(); queuedPageRequest_.reset();
         hasText_=false; textPages_.clear(); textStatusError_.clear();
         pageSelection_.assign(document_.PageCount(), false);
@@ -92,6 +95,7 @@ public:
     void FailDocumentOpen() {
         pageBusy_=false; pendingPageIndex_.reset(); queuedPageRequest_.reset();
         documentActive_=false; session_.reset();
+        ClearPageCache();
         searchBusy_=false; hasText_=false; textPages_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
     }
     void ExitDocumentSession() {
@@ -113,7 +117,13 @@ public:
 
     // Foreground page request lifecycle.
     void CommitCachedPage(std::uint32_t pageIndex) {
-        pageIndex_=pageIndex; pendingPageIndex_.reset(); queuedPageRequest_.reset(); pageBusy_=false;
+        // A cache hit supersedes any foreground render already in flight.
+        // Retire its token/ticket before clearing busy, so its late message
+        // cannot retire or publish over a subsequent page request.
+        CancelToken(pageCancel_); pageCancel_=FreshToken();
+        ++pageRequestGeneration_; async_.Cancel(PdfAsyncKind::PagePreview);
+        CommitPageIndex(pageIndex);
+        pendingPageIndex_.reset(); queuedPageRequest_.reset(); pageBusy_=false;
     }
     void QueuePageRequest(PdfPageRequestState request) {
         queuedPageRequest_=request; pendingPageIndex_=request.pageIndex; CancelToken(pageCancel_);
@@ -137,35 +147,86 @@ public:
         pendingPageIndex_.reset();
         return completion;
     }
-    void CommitPageIndex(std::uint32_t pageIndex) noexcept { pageIndex_=pageIndex; }
+    void CommitPageIndex(std::uint32_t pageIndex) {
+        std::lock_guard<std::mutex> lock(pageCacheMutex_);
+        pageIndex_=pageIndex;
+        protectedCurrentPage_=pageIndex;
+    }
     void SetDisplayedPreviewEdge(std::uint32_t edge) noexcept { displayedPreviewEdge_=edge; }
 
     // Page cache + speculative page reservations.
     void ClearPageCache() {
         std::lock_guard<std::mutex> lock(pageCacheMutex_);
         pageCache_.clear(); pagePrefetchInFlight_.clear();
+        pageCacheUseSerial_=0u; protectedCurrentPage_.reset();
+        pageCacheGeneration_=documentActive_?std::optional<std::uint64_t>(generation_):std::nullopt;
     }
-    void StorePageCache(std::uint32_t pageIndex, std::shared_ptr<DecodedImage> image) {
+    void StorePageCache(std::uint32_t pageIndex, std::shared_ptr<DecodedImage> image,
+                        std::uint64_t documentGeneration) {
         if (!image) return;
         std::lock_guard<std::mutex> lock(pageCacheMutex_);
-        if (pageCache_.size()>=32u) pageCache_.clear();
-        pageCache_[pageIndex]=std::move(image);
+        // The generation snapshot is published by the session owner under this
+        // same lock. A late prefetch cannot repopulate a newly opened document.
+        if (documentGeneration!=pageCacheGeneration_) return;
+        const auto existing=pageCache_.find(pageIndex);
+        if (existing!=pageCache_.end()) {
+            auto& entry=existing->second;
+            // A smaller speculative preview must never replace accepted detail.
+            if (image->width>=entry.image->width && image->height>=entry.image->height)
+                entry.image=std::move(image);
+            entry.lastUseSerial=++pageCacheUseSerial_;
+            return;
+        }
+        pageCache_.emplace(pageIndex, PageCacheEntry{std::move(image),++pageCacheUseSerial_});
+        if (pageCache_.size()<=32u) return;
+        auto victim=pageCache_.end();
+        for (const bool keepNearby : {true,false}) {
+            for (auto it=pageCache_.begin(); it!=pageCache_.end(); ++it) {
+                if (protectedCurrentPage_) {
+                    const auto current=*protectedCurrentPage_;
+                    const auto page=it->first;
+                    const auto distance=page>current?page-current:current-page;
+                    if (distance==0u || (keepNearby && distance==1u)) continue;
+                }
+                if (victim==pageCache_.end() || it->second.lastUseSerial<victim->second.lastUseSerial)
+                    victim=it;
+            }
+            if (victim!=pageCache_.end()) break;
+        }
+        if (victim!=pageCache_.end()) pageCache_.erase(victim);
     }
     std::shared_ptr<DecodedImage> FindPageCache(std::uint32_t pageIndex) const {
         std::lock_guard<std::mutex> lock(pageCacheMutex_);
         const auto it=pageCache_.find(pageIndex);
-        return it==pageCache_.end()?nullptr:it->second;
+        if (it==pageCache_.end()) return nullptr;
+        it->second.lastUseSerial=++pageCacheUseSerial_;
+        return it->second.image;
     }
-    bool ReservePagePrefetch(std::uint32_t pageIndex, std::uint32_t previewEdge) {
+    static bool PageImageMeetsPreview(const DecodedImage& image, std::uint32_t previewEdge,
+                                     PdfPageDescriptor descriptor = {}) noexcept {
+        const auto edge=std::max(image.width,image.height);
+        if (image.width==0u || image.height==0u || edge<previewEdge) return false;
+        if (!descriptor.Valid()) return true;
+        // Match the backend's longest-edge fit, allowing one pixel of rounding.
+        const double longest=std::max(descriptor.widthDip,descriptor.heightDip);
+        return std::fabs(static_cast<double>(image.width)-
+                         std::max(1.0,std::round(edge*descriptor.widthDip/longest)))<=1.0 &&
+               std::fabs(static_cast<double>(image.height)-
+                         std::max(1.0,std::round(edge*descriptor.heightDip/longest)))<=1.0;
+    }
+    bool ReservePagePrefetch(std::uint32_t pageIndex, std::uint32_t previewEdge,
+                             std::uint64_t documentGeneration, PdfPageDescriptor descriptor = {}) {
         std::lock_guard<std::mutex> lock(pageCacheMutex_);
+        if (documentGeneration!=pageCacheGeneration_) return false;
         const auto cached=pageCache_.find(pageIndex);
-        const bool meets=cached!=pageCache_.end() && cached->second &&
-            std::max(cached->second->width,cached->second->height)>=previewEdge;
+        const bool meets=cached!=pageCache_.end() &&
+            PageImageMeetsPreview(*cached->second.image,previewEdge,descriptor);
         if (meets || pagePrefetchInFlight_.count(pageIndex)!=0u) return false;
         pagePrefetchInFlight_.insert(pageIndex); return true;
     }
-    void FinishPagePrefetch(std::uint32_t pageIndex) {
-        std::lock_guard<std::mutex> lock(pageCacheMutex_); pagePrefetchInFlight_.erase(pageIndex);
+    void FinishPagePrefetch(std::uint32_t pageIndex, std::uint64_t documentGeneration) {
+        std::lock_guard<std::mutex> lock(pageCacheMutex_);
+        if (documentGeneration==pageCacheGeneration_) pagePrefetchInFlight_.erase(pageIndex);
     }
 
     // Text extraction/search lifecycle.
@@ -338,6 +399,10 @@ public:
     void SetExportTotal(std::size_t value) noexcept { exportTotal_ = value; }
 
 private:
+    struct PageCacheEntry {
+        std::shared_ptr<DecodedImage> image;
+        std::uint64_t lastUseSerial=0u;
+    };
     static void CancelToken(const std::shared_ptr<std::atomic<bool>>& token) {
         if (token) token->store(true,std::memory_order_relaxed);
     }
@@ -360,7 +425,10 @@ private:
     std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>> thumbnailImages_;
     std::unordered_map<std::uint32_t,ID2D1Bitmap*> thumbnailBitmaps_;
     std::deque<std::uint32_t> thumbnailGpuPromotionQueue_; bool galleryPrefetchPending_=false;
-    std::unordered_map<std::uint32_t,std::shared_ptr<DecodedImage>> pageCache_;
+    mutable std::unordered_map<std::uint32_t,PageCacheEntry> pageCache_;
+    mutable std::uint64_t pageCacheUseSerial_=0u;
+    std::optional<std::uint32_t> protectedCurrentPage_;
+    std::optional<std::uint64_t> pageCacheGeneration_;
     std::unordered_set<std::uint32_t> pagePrefetchInFlight_; mutable std::mutex pageCacheMutex_;
     std::shared_ptr<std::atomic<bool>> prefetchCancel_=FreshToken(); std::uint64_t prefetchGeneration_=0u;
     std::shared_ptr<std::atomic<bool>> openCancel_=FreshToken();

@@ -35198,7 +35198,7 @@ void RefreshUiFeedbackTicker() {
 
 
     void StorePdfPageCache(std::uint32_t pageIndex, std::shared_ptr<DecodedImage> image) {
-        pdfRuntime_.StorePageCache(pageIndex, std::move(image));
+        pdfRuntime_.StorePageCache(pageIndex, std::move(image), pdfRuntime_.Generation());
     }
 
     std::shared_ptr<DecodedImage> FindPdfPageCache(std::uint32_t pageIndex) {
@@ -35216,17 +35216,18 @@ void RefreshUiFeedbackTicker() {
 
     void QueuePdfPagePrefetch(std::uint32_t pageIndex, std::uint32_t previewEdge = 2200u) {
         if (!pdfRuntime_.DocumentActive() || pageIndex >= pdfRuntime_.Document().PageCount() || !pdfRuntime_.Session() || shuttingDown_.load()) return;
-        if (!pdfRuntime_.ReservePagePrefetch(pageIndex, previewEdge)) return;
+        const std::uint64_t generation = pdfRuntime_.Generation();
+        if (!pdfRuntime_.ReservePagePrefetch(pageIndex, previewEdge, generation,
+                pdfRuntime_.Document().pages[pageIndex])) return;
         const auto cancel = pdfRuntime_.PageCancel();
         const auto session = pdfRuntime_.Session();
-        const std::uint64_t generation = pdfRuntime_.Generation();
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back([this, generation, pageIndex, previewEdge, session, cancel]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
-                const auto finishPrefetch = [this, pageIndex]() {
-                    pdfRuntime_.FinishPagePrefetch(pageIndex);
+                const auto finishPrefetch = [this, pageIndex, generation]() {
+                    pdfRuntime_.FinishPagePrefetch(pageIndex, generation);
                 };
                 try {
                     if (cancel && cancel->load(std::memory_order_relaxed)) {
@@ -35237,9 +35238,8 @@ void RefreshUiFeedbackTicker() {
                     std::wstring error;
                     if (session) {
                         session->RenderPreview(pageIndex, previewEdge, image, error, cancel.get());
-                        if (image && generation == pdfRuntime_.Generation()) {
-                            StorePdfPageCache(pageIndex, image);
-                        }
+                        if (image && !(cancel && cancel->load(std::memory_order_relaxed)))
+                            pdfRuntime_.StorePageCache(pageIndex, image, generation);
                     }
                 } catch (...) {
                     // Prefetch is opportunistic; foreground navigation owns errors.
@@ -35247,7 +35247,7 @@ void RefreshUiFeedbackTicker() {
                 finishPrefetch();
             });
         } catch (...) {
-            pdfRuntime_.FinishPagePrefetch(pageIndex);
+            pdfRuntime_.FinishPagePrefetch(pageIndex, generation);
         }
     }
 
@@ -35404,13 +35404,12 @@ void RefreshUiFeedbackTicker() {
         if (!preserveView && previewEdge == 2200u) previewEdge = PdfNavigationPreviewEdge();
         previewEdge = std::clamp<std::uint32_t>(previewEdge, 512u, 4096u);
 
-        if (!preserveView) {
+        {
             auto cached = FindPdfPageCache(pageIndex);
-            const std::uint32_t cachedEdge = cached
-                ? std::max(cached->width, cached->height) : 0u;
-            if (cached && cachedEdge >= previewEdge) {
+            if (cached && fasticc::PdfSessionRuntime::PageImageMeetsPreview(*cached, previewEdge,
+                    pdfRuntime_.Document().pages[pageIndex])) {
                 pdfRuntime_.CommitCachedPage(pageIndex);
-                DisplayPdfPageImage(cached, false, previewEdge);
+                DisplayPdfPageImage(cached, preserveView, previewEdge);
                 return;
             }
         }
@@ -35421,7 +35420,9 @@ void RefreshUiFeedbackTicker() {
             UpdateToolbarState(); InvalidateImageViewport();
             return;
         }
-        if (pageIndex == pdfRuntime_.PageIndex() && currentImage_ && bitmap_ && !preserveView) return;
+        if (pageIndex == pdfRuntime_.PageIndex() && currentImage_ && bitmap_ && !preserveView &&
+                fasticc::PdfSessionRuntime::PageImageMeetsPreview(*currentImage_, previewEdge,
+                    pdfRuntime_.Document().pages[pageIndex])) return;
         if (pageIndex == pdfRuntime_.PageIndex() && preserveView && previewEdge <= pdfRuntime_.DisplayedPreviewEdge()) return;
         // Adjacent-page prefetch shares the previous page token. Cancel it before
         // foreground navigation so a speculative render cannot block the requested page.

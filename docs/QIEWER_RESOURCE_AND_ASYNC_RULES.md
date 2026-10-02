@@ -112,6 +112,30 @@ When the thumbnail browser close animation finalizes from the UI ticker, the sam
 
 Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
 
+## 6.4 PDF local page residency
+
+`PdfSessionRuntime` owns the Host's 32-entry page LRU, recency serial and
+committed-current-page snapshot under its existing cache mutex. Inserting a
+33rd page evicts only the oldest page outside current/current +/- 1; if needed,
+it falls back to the oldest non-current page. The committed current page is
+never a capacity victim. The UI publishes its accepted page before storing a
+foreground result; prefetch only stores pixels and never changes business page
+state. Local bounded scanning is intentional, with no shared cache authority.
+The owner commits its page index and protection snapshot in one locked update.
+A cache-hit commit cancels the superseded page token/ticket, advances the
+existing page-request generation and supplies a fresh token for new prefetch;
+an already posted old render cannot retire the next foreground request.
+
+Prefetch carries the existing document generation. The cache checks it against
+the owner's snapshot inside the same lock as store and reservation retirement,
+so a late old-document render cannot populate new pages or remove a new
+reservation. Clear releases images/reservations and resets recency/protection;
+open/close continue to invalidate generations and cancel existing tokens.
+Lower-resolution speculative stores touch without downgrading an existing
+raster. Lookup/prefetch eligibility shares the requested-edge and known-aspect
+check. This item-count policy does not introduce a PDF byte budget or change
+worker-local quotas.
+
 ## 7. Worker ownership
 
 Worker process/thread responsibilities are deliberately narrow:
