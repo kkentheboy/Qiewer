@@ -45,7 +45,17 @@ try {
     $release = Invoke-RestMethod -Headers $headers -Uri $api
     $asset = $release.assets | Where-Object { $_.name -eq "pdfium-win-x64.tgz" } | Select-Object -First 1
     if (-not $asset) { throw "Release $tag does not contain pdfium-win-x64.tgz" }
-    Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile $archive
+    try {
+        Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile $archive
+    }
+    catch {
+        # Some runner networks can reach the API but not github.com release URLs.
+        # Use the same release asset's official binary endpoint; both routes must
+        # pass the existing digest validation below before anything is extracted.
+        Write-Warning "PDFium release URL download failed; retrying the official asset API."
+        $binaryHeaders = @{ "User-Agent" = "Qiewer-PDFium-Setup"; "Accept" = "application/octet-stream" }
+        Invoke-WebRequest -Headers $binaryHeaders -Uri $asset.url -OutFile $archive
+    }
 
     if ($asset.digest -and $asset.digest.StartsWith("sha256:")) {
         $expected = $asset.digest.Substring(7).ToLowerInvariant()

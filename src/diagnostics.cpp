@@ -42,7 +42,18 @@ std::wstring ResolveLogFolder() {
     }
     PWSTR raw = nullptr;
     std::wstring folder;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &raw)) && raw) {
+    // Controlled GUI tests already isolate settings with this root. Keep their
+    // diagnostics there too, so production-route tests do not touch user logs.
+    constexpr wchar_t testRootVariable[] = L"QIEWER_CONTROLLED_GUI_TEST_ROOT";
+    const DWORD rootLength = GetEnvironmentVariableW(testRootVariable, nullptr, 0u);
+    if (rootLength > 0u) {
+        std::vector<wchar_t> buffer(rootLength);
+        const DWORD copied = GetEnvironmentVariableW(testRootVariable, buffer.data(), rootLength);
+        if (copied > 0u && copied < rootLength) {
+            folder = (std::filesystem::path(std::wstring(buffer.data(), copied)) / L"Logs").wstring();
+        }
+    }
+    if (folder.empty() && SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &raw)) && raw) {
         folder = (std::filesystem::path(raw) / L"Qiewer" / L"Logs").wstring();
     }
     CoTaskMemFree(raw);
