@@ -44,6 +44,7 @@ def create_minimal_source_tree(root: Path) -> None:
     write_text(root / "build-a-test" / "CMakeFiles" / "test", "generated build file\n")
     write_text(root / "cmake-build-debug" / "CMakeCache.txt", "generated build cache\n")
     write_text(root / "cmake-build-debug" / "CMakeFiles" / "test", "generated build file\n")
+    write_text(root / "installer" / "_package_stage" / "opencv_world.dll", "staged dll\n")
 
 
 def main() -> int:
@@ -63,13 +64,16 @@ def main() -> int:
                 name for name in names
                 if name.startswith("Qiewer/build-a-test/")
                 or name.startswith("Qiewer/cmake-build-debug/")
+                or "installer/_package_stage" in name
             ]
             assert not forbidden, f"generated build entries packaged: {forbidden}"
             manifest = json.loads(zf.read("Qiewer/_PACKAGE_METADATA/SOURCE_MANIFEST.json"))
             manifest_paths = {entry["path"] for entry in manifest["files"]}
             assert "source.cpp" in manifest_paths, "manifest omitted source.cpp"
             assert not any(
-                path.startswith("build-a-test/") or path.startswith("cmake-build-debug/")
+                path.startswith("build-a-test/")
+                or path.startswith("cmake-build-debug/")
+                or "installer/_package_stage" in path
                 for path in manifest_paths
             ), "manifest contains generated build roots"
             revision = zf.read("Qiewer/SOURCE_REVISION.txt").decode("utf-8")

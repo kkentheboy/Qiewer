@@ -40,7 +40,7 @@ CHUNK_SIZE = 1024 * 1024
 ROOT_EXCLUDE_DIRS = {
     "build", "dist", "out", "tmp", "temp",
     "test_artifacts", "test_runtime", "test_results_3d",
-    "settings_persistence_store_test", "_package_stage", "_pr00_worktree",
+    "settings_persistence_store_test", "_pr00_worktree",
     # Source archives generate this directory themselves. Repacking an extracted
     # archive must never ingest its stale manifest as source and then write a
     # second manifest at the same ZIP path.
@@ -50,6 +50,7 @@ ROOT_EXCLUDE_DIRS = {
 ANYWHERE_EXCLUDE_DIRS = {
     ".git", ".vs", ".idea", ".codex",
     "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache",
+    "_package_stage",
 }
 
 ROOT_GENERATED_DIR_PATTERNS = (
