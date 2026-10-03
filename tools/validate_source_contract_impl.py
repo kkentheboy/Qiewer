@@ -2097,7 +2097,7 @@ def main() -> int:
     if "compression_.busy && key == VK_ESCAPE" not in handle_key_4532:
         failures.append("active compression is not cancellable with ESC")
     cancel_compression_4532 = extract_function(main_cpp, "void CancelCompression(")
-    for token in ("loadStatusOverlayText_.clear()", "compression_.Clear()"):
+    for token in ("CancelOverlayLeasesOfKind", "compression_.Clear()"):
         if token not in cancel_compression_4532:
             failures.append(f"compression cancel cleanup missing: {token}")
     save_original_4532 = extract_function(main_cpp, "bool SaveImageOverOriginal(")

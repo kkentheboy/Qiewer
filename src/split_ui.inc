@@ -674,7 +674,7 @@
         const bool needFullDecode = !redetect && current && !path.empty() &&
             (current->displayProxy || current->fromRawPreview || current->fromPsdPreview);
         splitPreparing_ = true;
-        loadStatusOverlayText_ = L"正在识别切割结构…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::SliceExport, generation, L"正在识别切割结构…");
         UpdateToolbarState();
         InvalidateImageViewport();
         ReapAuxiliaryThreads();
@@ -739,7 +739,7 @@
         } catch (...) {
             ++splitGeneration_;
             splitPreparing_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
             ShowToast(L"无法启动切割识别任务");
         }
     }
@@ -772,7 +772,7 @@
         if (!result || !IsSplitMode() || result->generation != splitGeneration_.load() ||
             result->loadGeneration != imageLoad_.CurrentGeneration() || !SamePath(result->path, CurrentSourcePath())) return;
         splitPreparing_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
         if (FAILED(result->result) || !result->image) {
             const std::wstring message = result->error.empty() ? L"无法识别当前图片的切割结构。" : result->error;
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
@@ -799,7 +799,7 @@
         ++splitGeneration_;
         splitPreparing_ = false;
         splitExporting_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
         if (GetCapture() == hwnd_) ReleaseCapture();
         splitSourceImage_.reset();
         splitSession_.Reset({});
@@ -957,7 +957,7 @@
         const std::shared_ptr<DecodedImage> source = splitSourceImage_;
         const std::uint64_t generation = ++splitGeneration_;
         splitExporting_ = true;
-        loadStatusOverlayText_ = L"正在导出切片…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::SliceExport, generation, L"正在导出切片…");
         UpdateToolbarState();
         InvalidateImageViewport();
         ReapAuxiliaryThreads();
@@ -1021,7 +1021,7 @@
         } catch (...) {
             ++splitGeneration_;
             splitExporting_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
             ShowToast(L"无法启动切片导出任务");
         }
     }
@@ -1031,7 +1031,7 @@
         if (!result || !IsSplitMode() || result->generation != splitGeneration_.load() ||
             !SamePath(result->sourcePath, CurrentSourcePath())) return;
         splitExporting_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
         if (FAILED(result->result)) {
             const std::wstring message = result->error.empty() ? L"切片导出失败。" : result->error;
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);

@@ -1080,6 +1080,22 @@ else()
 endif()
 add_test(NAME QiewerUiAsyncGateTests COMMAND QiewerUiAsyncGateTests)
 
+add_executable(QiewerPresentationOverlayLeaseTests
+    tools/tests/test_presentation_overlay_lease.cpp
+)
+target_compile_features(QiewerPresentationOverlayLeaseTests PRIVATE cxx_std_17)
+target_include_directories(QiewerPresentationOverlayLeaseTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_definitions(QiewerPresentationOverlayLeaseTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+if(MSVC)
+    set_property(TARGET QiewerPresentationOverlayLeaseTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerPresentationOverlayLeaseTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerPresentationOverlayLeaseTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerPresentationOverlayLeaseTests COMMAND QiewerPresentationOverlayLeaseTests)
+
+
 add_executable(QiewerViewerPipelineRuntimeTests
     tools/tests/test_viewer_pipeline_runtime.cpp
     src/viewer_pipeline_runtime.cpp
@@ -1663,6 +1679,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerPdfSessionRuntimeTests
     QiewerSequenceSessionRuntimeTests
     QiewerEditWorkspaceSessionStateTests
+    QiewerPresentationOverlayLeaseTests
 )
 foreach(qiewer_test_target IN LISTS QIEWER_CPP_TEST_TARGETS)
     if(MSVC)

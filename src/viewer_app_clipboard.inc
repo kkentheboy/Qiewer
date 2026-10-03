@@ -207,7 +207,7 @@
         const std::uint64_t loadGeneration = imageLoad_.CurrentGeneration();
         const std::uint64_t recipeRevision = editWorkspaceRuntime_.Recipe().revision;
         const fasticc::EditRecipe recipe = editWorkspaceRuntime_.Recipe();
-        loadStatusOverlayText_ = L"正在准备原始尺寸…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ClipboardPaste, generation, L"正在准备原始尺寸…");
         UpdateTitle();
         InvalidateImageViewport();
         ReapAuxiliaryThreads();
@@ -257,7 +257,7 @@
         } catch (...) {
             ++clipboardGeneration_;
             clipboardCopyBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
             UpdateTitle();
             InvalidateImageViewport();
         }
@@ -283,7 +283,7 @@
             result->loadGeneration != imageLoad_.CurrentGeneration() ||
             result->recipeRevision != editWorkspaceRuntime_.Recipe().revision ||
             !SamePath(result->path, CurrentSourcePath())) return;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
         if (!result->image || FAILED(result->result)) {
             const std::wstring message = result->error.empty()
                 ? L"无法准备完整分辨率图片，复制已取消。" : result->error;

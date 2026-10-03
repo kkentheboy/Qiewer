@@ -98,6 +98,7 @@
 #include "ui_display_format.h"
 #include "runtime_tuning.h"
 #include "product_policy.h"
+#include "presentation_overlay_lease.h"
 #include "png_structure.h"
 #include "png_quantizer.h"
 #include "png_perceptual.h"
@@ -832,6 +833,7 @@ struct RecipePreviewAsyncResult {
     HRESULT result = E_FAIL;
     std::shared_ptr<DecodedImage> image;
     bool stableCommitApproved = false;
+    fasticc::OverlayLease lease{};
 };
 
 
@@ -6801,6 +6803,7 @@ public:
         KillTimer(hwnd_, kToolbarAutoHideIdleTimerId);
         shutdownPhase_.store(1u, std::memory_order_release); // cancel requested
         shuttingDown_.store(true);
+        ShutdownOverlayLeaseManager();
         pdfRuntime_.ClearAllInactiveRecords();
         fasticc::CloseAsyncOwners(
             folderBrowse_, ocrAsyncGate_, monitorColorAsyncGate_, viewerPipeline_,
@@ -8741,7 +8744,7 @@ private:
                 if (static_cast<std::uint64_t>(wParam) != psdQuickEditGeneration_ ||
                     !psdQuickEditWindow_ || !qiewer::psdedit::IsWorkspace(psdQuickEditWindow_)) return 0;
                 psdQuickEditPendingReady_ = false;
-                if (loadStatusOverlayText_ == L"正在准备 PSD 编辑…") loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
                 if (lParam == 0) {
                     qiewer::psdedit::ForceClose(psdQuickEditWindow_);
                     ShowToast(L"PSD 编辑工作区打开失败");
@@ -8794,7 +8797,7 @@ private:
                 psdQuickEditWindow_ = nullptr;
                 psdQuickEditGeneration_ = 0;
                 psdQuickEditPendingReady_ = false;
-                if (loadStatusOverlayText_ == L"正在准备 PSD 编辑…") loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
                 LayoutToolbarButtons();
                 UpdateToolbarState();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -8862,9 +8865,7 @@ private:
                     // the viewer can never remain on an unloaded placeholder.
                     DispatchDeferredAdvancedPreviewBrowse();
                     CancelDelayedLoadOverlay();
-                    if (loadStatusOverlayText_ == L"快速切换完成，正在加载当前图片…") {
-                        loadStatusOverlayText_.clear();
-                    }
+                    CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                     if (toolbarAutoHideAnimating_) {
                         SetToolbarAutoHideStateImmediate(toolbarAutoHideTarget_ >= 0.5f, false);
                     }
@@ -9052,8 +9053,7 @@ private:
                     if (delayedLoadOverlayGeneration_ == imageLoad_.CurrentGeneration() &&
                         imageLoad_.IsForegroundActive() && !delayedLoadOverlayText_.empty()) {
                         delayedLoadOverlayVisible_ = true;
-                        loadStatusOverlayText_ = delayedLoadOverlayText_;
-                        InvalidateImageViewport();
+                        BeginOverlayLease(fasticc::OverlayLeaseKind::DelayedForegroundLoad, delayedLoadOverlayGeneration_, delayedLoadOverlayText_);
                     }
                     return 0;
                 }
@@ -9243,8 +9243,7 @@ private:
                     KillTimer(hwnd_, kInitialPathFeedbackTimerId);
                     if (folderBrowse_.InitialPathResolvePending() &&
                         folderBrowse_.InitialPathFeedbackGeneration() == folderBrowse_.CurrentInitialPathGeneration()) {
-                        loadStatusOverlayText_ = L"正在准备图片…";
-                        InvalidateImageViewport();
+                        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, folderBrowse_.CurrentInitialPathGeneration(), L"正在准备图片…");
                     }
                     return 0;
                 }
@@ -18189,7 +18188,7 @@ void RefreshUiFeedbackTicker() {
                 DeleteFileW(prepared.requestImagePath.c_str());
             }
             ocrBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -18227,7 +18226,7 @@ void RefreshUiFeedbackTicker() {
                 DeleteFileW(result->requestImagePath.c_str());
             }
             ocrBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -18352,7 +18351,7 @@ void RefreshUiFeedbackTicker() {
         const fasticc::UiAsyncTicket ocrTicket = ocrAsyncGate_.Begin(ocrSourceIdentity);
         ocrBusy_ = true;
         ocrRequestId_ = 0u;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -18538,7 +18537,7 @@ void RefreshUiFeedbackTicker() {
         } catch (...) {
             ++ocrGeneration_;
             ocrBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -18557,7 +18556,7 @@ void RefreshUiFeedbackTicker() {
             !ocrAsyncGate_.CanCommit(result->ticket) ||
             result->requestId != ocrRequestId_) return;
         ocrBusy_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
         if (result->imageGeneration != ocrImageGeneration_.load(std::memory_order_acquire) ||
@@ -18592,7 +18591,7 @@ void RefreshUiFeedbackTicker() {
         ocrAsyncGate_.Cancel();
         ocrRequestId_ = 0u;
         ocrBusy_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         CloseOcrWorkspace();
         ocrController_.Cancel();
     }
@@ -19631,7 +19630,7 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t generation = ++clipboardPasteGeneration_;
         clipboardPasteBusy_ = true;
         normalClipboardPendingSource_ = source;
-        loadStatusOverlayText_ = L"正在粘贴图片…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ClipboardPaste, clipboardPasteGeneration_.load(), L"正在粘贴图片…");
         UpdateToolbarState();
         UpdateTitle();
         InvalidateImageViewport();
@@ -19672,7 +19671,7 @@ void RefreshUiFeedbackTicker() {
             clipboardPasteBusy_ = false;
             normalClipboardPendingSource_.reset();
             ++clipboardPasteGeneration_;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
             UpdateToolbarState();
             ShowToast(L"无法启动剪贴板图片加载任务");
         }
@@ -19683,7 +19682,7 @@ void RefreshUiFeedbackTicker() {
         if (!result || result->generation != clipboardPasteGeneration_.load()) return;
         clipboardPasteBusy_ = false;
         normalClipboardPendingSource_.reset();
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
         if (workspaceMode_ != WorkspaceMode::Normal) return;
         if (FAILED(result->result) || !result->image) {
             UpdateToolbarState();
@@ -31571,10 +31570,7 @@ void RefreshUiFeedbackTicker() {
         if (generation != 0u && generation != folderBrowse_.InitialPathFeedbackGeneration()) return;
         KillTimer(hwnd_, kInitialPathFeedbackTimerId);
         folderBrowse_.ClearInitialPathResolvePending();
-        if (loadStatusOverlayText_ == L"正在准备图片…") {
-            loadStatusOverlayText_.clear();
-            InvalidateImageViewport();
-        }
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
     }
 
     void StartInitialPathResolveWorker() {
@@ -31696,8 +31692,7 @@ void RefreshUiFeedbackTicker() {
         CancelInitialPathResolveFeedback();
         folderBrowse_.MarkInitialPathResolvePending(generation);
         if (SetTimer(hwnd_, kInitialPathFeedbackTimerId, 180u, nullptr) == 0u) {
-            loadStatusOverlayText_ = L"正在准备图片…";
-            InvalidateImageViewport();
+            BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, generation, L"正在准备图片…");
         }
         if (!EnsureInitialPathResolveWorkerStarted()) {
             CancelInitialPathResolveFeedback(generation);
@@ -31756,7 +31751,7 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord storedIdentity = StoreCachedImage(path, image, &identity);
         ResetViewForNewImage();
         DisplayLoadedImage(image, &storedIdentity);
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         UpdateTitle();
         UpdateToolbarState();
         if (startupPresentationPending_) {
@@ -32053,9 +32048,7 @@ void RefreshUiFeedbackTicker() {
             fasticc::AppendDiagnosticLog(L"STARTUP", L"unable to start folder scan worker");
             if (refresh) {
                 folderBrowse_.SetFolderRefreshInProgress(false);
-                if (loadStatusOverlayText_ == L"正在刷新文件夹…") {
-                    loadStatusOverlayText_.clear();
-                }
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
             }
             return;
         }
@@ -32165,7 +32158,7 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetFolderScanPending(false);
         if (refresh || folderBrowse_.FolderRefreshInProgress()) {
             folderBrowse_.SetFolderRefreshInProgress(false);
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
         }
         if (normalThumbnailRecursiveSearchPending_) {
             normalThumbnailRecursiveSearchPending_ = false;
@@ -32254,7 +32247,7 @@ void RefreshUiFeedbackTicker() {
         const bool refresh = result->refresh;
         if (refresh) {
             folderBrowse_.SetFolderRefreshInProgress(false);
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);
         }
         if (!result->snapshot.scanSucceeded) {
             if (result->thumbnailRecursiveSearch) {
@@ -32990,7 +32983,7 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord* knownIdentity = nullptr,
         const std::shared_ptr<DecodedImage>& baselineOverride = nullptr) {
         CancelDelayedLoadOverlay();
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         if (!image) return;
 
         const std::shared_ptr<DecodedImage> previousImage = currentImage_;
@@ -33081,7 +33074,7 @@ void RefreshUiFeedbackTicker() {
         bool fastBrowsePreview = false) {
         if (!EnsureLoadWorkersStarted()) {
             imageLoad_.SetForegroundActive(false);
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             navigationAwaitingNewFrame_ = false;
             navigationProcessFeedbackActive_ = false;
                     RefreshUiFeedbackTicker();
@@ -33149,7 +33142,7 @@ void RefreshUiFeedbackTicker() {
         }
         RefreshCurrentImageFileInfo(identity);
 
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         CancelDelayedLoadOverlay();
         UpdateTitle();
         UpdateToolbarState();
@@ -33314,7 +33307,7 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.ClearRawActualSizeUpgrade();
         }
 
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         UpdateTitle();
         UpdateToolbarState();
         BeginImagePresentationEpoch(L"detail-upgrade");
@@ -33438,7 +33431,7 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.EndForegroundDecodeIfOwner(result->ticket);
         if (retiredForegroundDecode) {
             CancelDelayedLoadOverlay();
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             imageCache_.NotifyPrefetchWorkers();
         }
         if (!currentTarget) {
@@ -33513,7 +33506,7 @@ void RefreshUiFeedbackTicker() {
                     const bool improvesCurrent = currentImage_ && currentImage_->displayProxy &&
                         std::max(result->image->width, result->image->height) >
                         std::max(currentImage_->width, currentImage_->height);
-                    loadStatusOverlayText_.clear();
+                    CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                     if (improvesCurrent) {
                         CommitZoomDetailUpgradeAtomic(std::move(result));
                         if (lightweightBrowseBaseline && lightweightBrowseBaseline->displayProxy) {
@@ -33538,7 +33531,7 @@ void RefreshUiFeedbackTicker() {
                         ? diskBaselineImage_
                         : (replacingProxy ? currentImage_ : diskBaselineImage_);
                 if (!replacingProxy && currentImage_) return;
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 CommitZoomDetailUpgradeAtomic(std::move(result));
                 if (replacingProxy && browsingBaselineBeforeDetail) {
                     diskBaselineImage_ = browsingBaselineBeforeDetail;
@@ -33582,7 +33575,7 @@ void RefreshUiFeedbackTicker() {
                 }
                 ResetViewForNewImage(result->fastBrowsePreview);
                 DisplayLoadedImage(result->image, &storedIdentity);
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
                 // PSD/PSB browsing intentionally remains on its bounded composite.
                 // Full document decode is demand-driven by 100%/zoom/edit/export only;
@@ -33614,7 +33607,7 @@ void RefreshUiFeedbackTicker() {
                 if (rawActualSizeRequest) {
                     imageLoad_.ClearRawActualSizeUpgrade();
                 }
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 fasticc::AppendDiagnosticLog(L"UPGRADE", L"full failed generation=" +
                     std::to_wstring(result->generation) + L" path=" + result->path);
                 if (currentImage_ && currentImage_->displayProxy) {
@@ -33701,7 +33694,7 @@ void RefreshUiFeedbackTicker() {
         navigationAwaitingNewFrame_ = false;
         navigationProcessFeedbackActive_ = false;
         navigationProcessFeedbackStartedAt_ = 0u;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         QueueDeferredFolderScanMessage();
         if (!startupInitialImageRecorded_) QueueDeferredStartupInitialization();
         if (startupPresentationPending_) EnsureStartupWindowPresented();
@@ -33940,6 +33933,7 @@ void RefreshUiFeedbackTicker() {
         delayedLoadOverlayTimerArmed_ = false;
         delayedLoadOverlayVisible_ = false;
         delayedLoadOverlayFastNavigation_ = false;
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::DelayedForegroundLoad);
     }
 
     void ArmDelayedLoadOverlay(uint64_t generation, const std::wstring& text,
@@ -33951,7 +33945,7 @@ void RefreshUiFeedbackTicker() {
             // repeat, while making the eventual overlay belong to the newest file.
             delayedLoadOverlayGeneration_ = generation;
             delayedLoadOverlayText_ = text;
-            if (delayedLoadOverlayVisible_) loadStatusOverlayText_ = text;
+            if (delayedLoadOverlayVisible_) BeginOverlayLease(fasticc::OverlayLeaseKind::DelayedForegroundLoad, generation, text);
             return;
         }
         KillTimer(hwnd_, kForegroundLoadOverlayTimerId);
@@ -34130,7 +34124,7 @@ void RefreshUiFeedbackTicker() {
     void CommitPbrGeneratorParams(const qiewer::preview::pbr::Params& params) {
         if (!IsPbrPreviewActive()) return;
         imageLoad_.SetForegroundActive(true);
-        loadStatusOverlayText_ = L"正在重新生成 PBR…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在重新生成 PBR…");
         advancedPreviewHost_.SetPbrGeneratorParams(params);
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -34258,7 +34252,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         imageLoad_.SetForegroundActive(true);
-        loadStatusOverlayText_ = L"正在从当前图片生成 PBR…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在从当前图片生成 PBR…");
         UpdateToolbarState();
         InvalidateImageViewport();
         advancedPreviewHost_.RequestAdvanced(path, imageLoad_.CurrentGeneration(),
@@ -34493,7 +34487,7 @@ void RefreshUiFeedbackTicker() {
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
         modelStaticPreviewActive_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         ArmDeferredFolderScanCommitFallback();
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -34550,7 +34544,7 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         modelRealtimeActivationPending_ = true;
-        loadStatusOverlayText_ = L"正在进入实时 3D…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在进入实时 3D…");
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
         if (!modelRealtimeRequestIssued_) {
@@ -34589,7 +34583,7 @@ void RefreshUiFeedbackTicker() {
         std::wstring error;
         if (!advancedPreviewHost_.EnsureSurface(ImageCanvasRect(), error)) {
             imageLoad_.SetForegroundActive(false);
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             if (!error.empty()) SetErrorTitle(error);
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -34602,7 +34596,7 @@ void RefreshUiFeedbackTicker() {
         // a usable 2D fallback when spherical initialization is unavailable.
         imageLoad_.SetForegroundActive(true);
         advancedPreviewBrowsePending_ = true;
-        if (navigationHeldKey_ == 0) loadStatusOverlayText_ = L"正在加载二维预览…";
+        if (navigationHeldKey_ == 0) BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在加载二维预览…");
         UpdateTitle();
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
@@ -35300,7 +35294,7 @@ void RefreshUiFeedbackTicker() {
             identity.valid ? &identity : nullptr,
             panX_, panY_);
         RefreshUiFeedbackTicker();
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
     }
 
     void CancelPdfPageSelection() {
@@ -35308,8 +35302,7 @@ void RefreshUiFeedbackTicker() {
         if (pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) {
             pdfRuntime_.CancelPhotoshopOperation();
             pdfRuntime_.CancelExportOperation();
-            loadStatusOverlayText_ = L"正在取消 PDF 渲染…";
-            InvalidateImageViewport();
+            BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, pdfRuntime_.Generation(), L"正在取消 PDF 渲染…");
             return;
         }
         pdfRuntime_.CancelGalleryOperation();
@@ -35669,7 +35662,7 @@ void RefreshUiFeedbackTicker() {
                 CenterCurrentPdfSearchMatchOnViewport();
             }
         }
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         firstDrawPending_ = true;
         imageReadyQpc_ = fasticc::QueryPerformanceTicks();
         if (ocrOverlay_.IsDocumentMode()) {
@@ -35727,8 +35720,8 @@ void RefreshUiFeedbackTicker() {
 
         if (pdfRuntime_.PageBusy()) {
             pdfRuntime_.QueuePageRequest(PdfPageRequestState{pageIndex, previewEdge, preserveView});
-            loadStatusOverlayText_ = L"正在切换到 PDF 第 " + std::to_wstring(pageIndex + 1u) + L" 页…";
-            UpdateToolbarState(); InvalidateImageViewport();
+            BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, pdfRuntime_.Generation(), L"正在切换到 PDF 第 " + std::to_wstring(pageIndex + 1u) + L" 页…");
+            UpdateToolbarState();
             return;
         }
         if (knownCurrent && pageIndex == pdfRuntime_.PageIndex() && currentImage_ && bitmap_ && !preserveView &&
@@ -35745,7 +35738,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = pdfRuntime_.Document().path;
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::PagePreview, path, operationGeneration);
-        loadStatusOverlayText_ = L"正在渲染 PDF 第 " + std::to_wstring(pageIndex + 1u) + L" 页…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, operationGeneration, L"正在渲染 PDF 第 " + std::to_wstring(pageIndex + 1u) + L" 页…");
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, pageIndex,
@@ -35789,7 +35782,7 @@ void RefreshUiFeedbackTicker() {
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.AbortPageRequestStart(); loadStatusOverlayText_.clear();
+            pdfRuntime_.AbortPageRequestStart(); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -35817,7 +35810,7 @@ void RefreshUiFeedbackTicker() {
         pdfScrollIndicatorActive_ = false;
         pdfScrollIndicatorStartedAt_ = 0u;
         pdfScrollIndicatorLastActivityAt_ = 0u;
-        loadStatusOverlayText_ = L"正在打开 PDF…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, generation, L"正在打开 PDF…");
         const std::uint32_t initialPreviewEdge = PdfNavigationPreviewEdge();
         const fasticc::UiAsyncTicket ticket = BeginPdfAsyncOperation(
             fasticc::PdfAsyncKind::OpenDocument, path, generation);
@@ -35900,7 +35893,7 @@ void RefreshUiFeedbackTicker() {
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.FailDocumentOpen(); loadStatusOverlayText_.clear();
+            pdfRuntime_.FailDocumentOpen(); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         LayoutToolbarButtons(); UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -35939,7 +35932,7 @@ void RefreshUiFeedbackTicker() {
         const auto session = pdfRuntime_.Session();
         pdfRuntime_.SetPhotoshopBusy(true);
         pdfRuntime_.SetPhotoshopCompleted(0u); pdfRuntime_.SetPhotoshopTotal(selected.size());
-        loadStatusOverlayText_ = L"正在准备发送 0 / " + std::to_wstring(selected.size()) + L" 页…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, operationGeneration, L"正在准备发送 0 / " + std::to_wstring(selected.size()) + L" 页…");
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, selected,
@@ -36017,7 +36010,7 @@ void RefreshUiFeedbackTicker() {
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.SetPhotoshopBusy(false); loadStatusOverlayText_.clear();
+            pdfRuntime_.SetPhotoshopBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -36095,7 +36088,7 @@ void RefreshUiFeedbackTicker() {
         pdfRuntime_.SetExportBusy(true);
         pdfRuntime_.SetExportCompleted(0u);
         pdfRuntime_.SetExportTotal(pages.size());
-        loadStatusOverlayText_ = L"正在导出 PDF 图片 0 / " + std::to_wstring(pages.size()) + L" 页…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, operationGeneration, L"正在导出 PDF 图片 0 / " + std::to_wstring(pages.size()) + L" 页…");
 
         ReapAuxiliaryThreads();
         try {
@@ -36152,7 +36145,7 @@ void RefreshUiFeedbackTicker() {
                         })) result.release();
             });
         } catch (...) {
-            pdfRuntime_.SetExportBusy(false); loadStatusOverlayText_.clear();
+            pdfRuntime_.SetExportBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         UpdateToolbarState(); InvalidateImageViewport();
     }
@@ -36224,7 +36217,7 @@ void RefreshUiFeedbackTicker() {
         const fasticc::UiAsyncTicket ocrTicket = ocrAsyncGate_.Begin(ocrSourceIdentity);
         ocrBusy_ = true;
         ocrRequestId_ = 0u;
-        loadStatusOverlayText_ = L"正在识别 PDF 第 1 / " + std::to_wstring(totalPages) + L" 页…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::OcrProcessing, 1u, L"正在识别 PDF 第 1 / " + std::to_wstring(totalPages) + L" 页…");
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
 
@@ -36359,7 +36352,7 @@ void RefreshUiFeedbackTicker() {
         } catch (...) {
             ++ocrGeneration_;
             ocrBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
             CloseOcrWorkspace();
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -36384,13 +36377,11 @@ void RefreshUiFeedbackTicker() {
             if (result->kind == fasticc::PdfAsyncKind::PhotoshopSend) {
                 if (result->operationGeneration != pdfRuntime_.PhotoshopGeneration()) return;
                 pdfRuntime_.SetPhotoshopCompleted(result->completed); pdfRuntime_.SetPhotoshopTotal(result->total);
-                loadStatusOverlayText_ = L"正在准备发送 " + std::to_wstring(result->completed) + L" / " +
-                    std::to_wstring(result->total) + L" 页…";
+                BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, result->operationGeneration, L"正在准备发送 " + std::to_wstring(result->completed) + L" / " + std::to_wstring(result->total) + L" 页…");
             } else if (result->kind == fasticc::PdfAsyncKind::ExportPages) {
                 if (result->operationGeneration != pdfRuntime_.ExportGeneration()) return;
                 pdfRuntime_.SetExportCompleted(result->completed); pdfRuntime_.SetExportTotal(result->total);
-                loadStatusOverlayText_ = L"正在导出 PDF 图片 " + std::to_wstring(result->completed) + L" / " +
-                    std::to_wstring(result->total) + L" 页…";
+                BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, result->operationGeneration, L"正在导出 PDF 图片 " + std::to_wstring(result->completed) + L" / " + std::to_wstring(result->total) + L" 页…");
             }
             InvalidateImageViewport(); return;
         }
@@ -36400,7 +36391,7 @@ void RefreshUiFeedbackTicker() {
         switch (result->kind) {
             case fasticc::PdfAsyncKind::OpenDocument: {
                 if (!result->error.empty() || !result->session || result->document.PageCount() == 0u || !result->image) {
-                    pdfRuntime_.FailDocumentOpen(); loadStatusOverlayText_.clear();
+                    pdfRuntime_.FailDocumentOpen(); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
                     LayoutToolbarButtons(); UpdateToolbarState();
                     ShowToast(result->error.empty() ? L"无法打开 PDF" : result->error, 2200u);
                     if (!result->identityVerificationUnavailable) LoadCurrent();
@@ -36472,7 +36463,7 @@ void RefreshUiFeedbackTicker() {
                     pdfRuntime_.CommitPageIndex(result->pageIndex);
                     DisplayPdfPageImage(result->image, result->preserveView, result->previewEdge);
                 } else {
-                    loadStatusOverlayText_.clear();
+                    CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
                     if (completion.expected && !result->cancelled && !result->error.empty()) ShowToast(result->error, 1800u);
                     UpdateToolbarState(); InvalidateImageViewport();
                 }
@@ -36494,7 +36485,7 @@ void RefreshUiFeedbackTicker() {
                 InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::PhotoshopSend:
                 if (result->operationGeneration != pdfRuntime_.PhotoshopGeneration()) return;
-                pdfRuntime_.SetPhotoshopBusy(false); loadStatusOverlayText_.clear();
+                pdfRuntime_.SetPhotoshopBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
@@ -36504,7 +36495,7 @@ void RefreshUiFeedbackTicker() {
                 UpdateToolbarState(); InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::ExportPages:
                 if (result->operationGeneration != pdfRuntime_.ExportGeneration()) return;
-                pdfRuntime_.SetExportBusy(false); loadStatusOverlayText_.clear();
+                pdfRuntime_.SetExportBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
@@ -36543,7 +36534,7 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewActivationPending_ = true;
         advancedPreviewPendingMode_ = state.preferredMode;
         imageLoad_.SetForegroundActive(true);
-        loadStatusOverlayText_ = L"正在加载高级预览…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在加载高级预览…");
         RevealToolbarForAdvancedPreview();
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -36567,7 +36558,7 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewLightOrbiting_ = false;
         advancedPreviewPanning_ = false;
         if (GetCapture() == hwnd_) ReleaseCapture();
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         advancedPreviewToolbarHeldHidden_ = false;
         modelRealtimeActivationPending_ = false;
         modelRealtimeRequestIssued_ = false;
@@ -36666,7 +36657,7 @@ void RefreshUiFeedbackTicker() {
             advancedPreviewBrowsePending_ = false;
             imageLoad_.SetForegroundActive(false);
             CancelDelayedLoadOverlay();
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             if (!success || !applied) {
                 advancedPreviewHost_.HideSurface();
                 SetErrorTitle(error.empty() ? L"无法加载二维预览" : error);
@@ -36701,7 +36692,7 @@ void RefreshUiFeedbackTicker() {
             } else {
                 imageLoad_.SetForegroundActive(false);
                 CancelDelayedLoadOverlay();
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 if (!success || !applied) {
                     modelRealtimeActivationPending_ = false;
                     modelRealtimeRequestIssued_ = false;
@@ -36811,7 +36802,7 @@ void RefreshUiFeedbackTicker() {
             currentImageMatchesSource_ = false;
             ReleaseCurrentImagePresentation();
             imageLoad_.SetForegroundActive(false);
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             SetErrorTitle(L"没有可预览的图片");
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -36851,7 +36842,7 @@ void RefreshUiFeedbackTicker() {
                 currentImageMatchesSource_ = false;
                 ReleaseCurrentImagePresentation();
                 imageLoad_.SetForegroundActive(false);
-                loadStatusOverlayText_ = L"正在加载实时 3D…";
+                BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, imageLoad_.CurrentGeneration(), L"正在加载实时 3D…");
                 ArmDeferredFolderScanCommitFallback();
                 ActivateModelRealtimeFromInteraction(std::nullopt, 0.0f, false);
                 UpdateTitle();
@@ -36863,7 +36854,7 @@ void RefreshUiFeedbackTicker() {
             // Explicit standalone model opening is preview-first. Decode only a bounded
             // Shell/model preview for this model window while PreviewCore parses the
             // current asset on its worker. No GPU model is committed until interaction.
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -36879,7 +36870,7 @@ void RefreshUiFeedbackTicker() {
             // fast navigation. Once settled, EXR/HDR/PIC enter HDR 360 directly;
             // TGA/DDS remain passive 2D. HDR's in-session 2D/360 command owns
             // flat-vs-spherical viewing; Exit tears the realtime presentation down.
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -36986,7 +36977,7 @@ void RefreshUiFeedbackTicker() {
             ResetViewForNewImage(navigationState_.fast && !fullAnimatedGif);
             DisplayLoadedImage(image, &cachedIdentity);
             if (image->displayProxy) {
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
                 // A cached proxy is immediately suitable for interaction. Native
                 // quality is scheduled only after the target settles, so a cache
@@ -37007,9 +36998,8 @@ void RefreshUiFeedbackTicker() {
                 L"BENCHMARK_DIRECT_NATIVE",
                 L"mode=enabled action=foreground-full generation=" +
                     std::to_wstring(generation) + L" path=" + path);
-            loadStatusOverlayText_ = L"正在测试 Direct Native…";
+            BeginOverlayLease(fasticc::OverlayLeaseKind::DirectNativeTest, generation, L"正在测试 Direct Native…");
             UpdateToolbarState();
-            InvalidateImageViewport();
             QueueCurrentDecode(path, generation, 0u, false, false, false);
             (void)EnsureRenderTarget();
             return;
@@ -37020,7 +37010,7 @@ void RefreshUiFeedbackTicker() {
         // There is no second RAW-only debounce authority: the generation/session
         // gates coalesce superseded work and the settle timer owns final-target
         // promotion. Foreground ownership/cancellation was established above.
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         UpdateTitle();
         if (navigationState_.fast) {
             // The long-hold hint belongs to key release, never the repeat burst itself.
@@ -37036,7 +37026,7 @@ void RefreshUiFeedbackTicker() {
                 ArmDelayedLoadOverlay(generation, L"正在生成快速预览…", 220u);
             }
         } else if (navigationHeldKey_ == 0) {
-            loadStatusOverlayText_ = L"正在加载图片…";
+            BeginOverlayLease(fasticc::OverlayLeaseKind::ForegroundLoad, generation, L"正在加载图片…");
         }
         UpdateToolbarState();
         InvalidateImageViewport();
@@ -38290,7 +38280,7 @@ void RefreshUiFeedbackTicker() {
             StopSequenceTimer();
             const uint64_t generation = imageLoad_.AdvanceGeneration();
             CancelPendingPrefetchForForeground();
-            loadStatusOverlayText_ = L"正在加载序列帧…";
+            BeginOverlayLease(fasticc::OverlayLeaseKind::SequenceBuffering, generation, L"正在加载序列帧…");
             UpdateTitle();
             QueueCurrentDecode(path, generation, SequenceProxyEdge(), true);
             UpdateToolbarState();
@@ -41371,12 +41361,12 @@ void RefreshUiFeedbackTicker() {
             autoState.enabled = true;
             return true;
         }
-        loadStatusOverlayText_ = L"正在分析自动优化…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, 1u, L"正在分析自动优化…");
         InvalidateRect(hwnd_, nullptr, FALSE);
         const ULONGLONG autoOptimizePlanStartedAt = GetTickCount64();
         fasticc::AutoOptimizePlan plan{};
         if (!fasticc::BuildAutoOptimizePlan(*editWorkspaceRuntime_.OriginalPreview(), plan)) {
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
             ShowToast(L"当前图片无法生成自动优化参数");
             return false;
         }
@@ -41403,7 +41393,7 @@ void RefreshUiFeedbackTicker() {
         autoState.strength = 0.80f;
         autoState.luminanceStrength = 1.0f;
         autoState.colorStrength = 1.0f;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
         editWorkspaceRuntime_.Session().Checkpoint(L"自动优化");
         dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         return true;
@@ -42070,7 +42060,7 @@ void RefreshUiFeedbackTicker() {
             // Present one coherent editor frame (rail + option row + footer) before
             // the one-shot analysis occupies the UI thread. The progress overlay
             // belongs to that complete frame, never to an isolated rail.
-            loadStatusOverlayText_ = L"正在分析自动优化…";
+            BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, 2u, L"正在分析自动优化…");
             RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
             if (!EnsureEditorAutoOptimizePlan()) {
                 editActiveTool_ = fasticc::EditTool::None;
@@ -44672,8 +44662,8 @@ void RefreshUiFeedbackTicker() {
         deletedAssetUndoStack_.pop_back();
         auto pendingRecord = std::make_shared<DeletedAssetUndoRecord>(std::move(record));
         deletedAssetUndoBusy_ = true;
-        loadStatusOverlayText_ = L"正在恢复删除的图片…";
         const std::uint64_t generation = ++deletedAssetUndoGeneration_;
+        BeginOverlayLease(fasticc::OverlayLeaseKind::UndoRestore, generation, L"正在恢复删除的图片…");
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back(
@@ -44755,7 +44745,7 @@ void RefreshUiFeedbackTicker() {
                 });
         } catch (...) {
             deletedAssetUndoBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, generation);
             if (pendingRecord && !pendingRecord->files.empty()) {
                 deletedAssetUndoStack_.push_back(std::move(*pendingRecord));
             }
@@ -44775,7 +44765,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         deletedAssetUndoBusy_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, result->generation);
         if (!result->success) {
             deletedAssetUndoStack_.push_back(std::move(result->record));
             if (!shuttingDown_.load()) {
@@ -44809,8 +44799,9 @@ void RefreshUiFeedbackTicker() {
         if (!refreshTarget.empty()) {
             folderBrowse_.SetPendingFolderPath(refreshTarget);
             folderBrowse_.SetFolderRefreshInProgress(true);
-            loadStatusOverlayText_ = L"正在恢复删除的图片…";
-            QueueFolderScan(refreshTarget, folderBrowse_.NextScanGeneration(), true, true);
+            const std::uint64_t undoScanGen = folderBrowse_.NextScanGeneration();
+            BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, undoScanGen, L"正在恢复删除的图片…");
+            QueueFolderScan(refreshTarget, undoScanGen, true, true);
         }
         ShowToast(L"已撤销删除");
         UpdateToolbarState();
@@ -45471,8 +45462,8 @@ void RefreshUiFeedbackTicker() {
         }
 
         deletePhotoBusy_ = true;
-        loadStatusOverlayText_ = L"正在准备可撤销删除…";
         const std::uint64_t generation = ++deletePhotoGeneration_;
+        BeginOverlayLease(fasticc::OverlayLeaseKind::UserSaveAction, generation, L"正在准备可撤销删除…");
         const bool fromComparePane = comparePane >= 0;
         ReapAuxiliaryThreads();
         try {
@@ -45531,7 +45522,7 @@ void RefreshUiFeedbackTicker() {
                 });
         } catch (...) {
             deletePhotoBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, generation);
             ShowToast(L"无法启动删除任务");
             return false;
         }
@@ -45548,7 +45539,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         deletePhotoBusy_ = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, result->generation);
         if (!result->success) {
             if (result->deletingCurrentNormalPhoto) ResetDeleteVisualState();
             DeleteDeletedAssetUndoRecord(result->undoRecord);
@@ -45585,9 +45576,10 @@ void RefreshUiFeedbackTicker() {
                     ? result->displayPath : result->neighbor;
                 folderBrowse_.SetPendingFolderPath(scanTarget);
                 folderBrowse_.SetFolderRefreshInProgress(true);
-                loadStatusOverlayText_ = L"正在刷新文件夹…";
+                const std::uint64_t refreshGen = folderBrowse_.NextScanGeneration();
+                BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, refreshGen, L"正在刷新文件夹…");
                 QueueFolderScan(
-                    scanTarget, folderBrowse_.NextScanGeneration(), !result->neighbor.empty(), true);
+                    scanTarget, refreshGen, !result->neighbor.empty(), true);
                 InvalidateImageViewport();
                 return;
             }
@@ -45603,8 +45595,8 @@ void RefreshUiFeedbackTicker() {
                 ? result->displayPath : result->neighbor;
             folderBrowse_.SetPendingFolderPath(scanTarget);
             folderBrowse_.SetFolderRefreshInProgress(true);
-            loadStatusOverlayText_ = L"正在刷新文件夹…";
             const std::uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
+            BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, scanGeneration, L"正在刷新文件夹…");
             QueueFolderScan(scanTarget, scanGeneration, !result->neighbor.empty(), true);
             UpdateToolbarState();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -45943,7 +45935,7 @@ void RefreshUiFeedbackTicker() {
         recipeSave_.EnqueueLatest(
             std::move(result),
             [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); });
-        loadStatusOverlayText_ = L"正在后台生成完整质量保存结果…";
+        UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), L"正在后台生成完整质量保存结果…");
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return true;
@@ -46020,8 +46012,8 @@ void RefreshUiFeedbackTicker() {
             std::move(result),
             [](const std::wstring& left, const std::wstring& right) { return SamePath(left, right); });
         editWorkspaceRuntime_.MarkSaveQueued();
-        loadStatusOverlayText_ = safeOverwrite
-            ? L"正在生成完整质量并保存…" : L"正在生成完整质量副本…";
+        UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), safeOverwrite
+            ? L"正在生成完整质量并保存…" : L"正在生成完整质量副本…");
         UpdateToolbarState();
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -46205,7 +46197,7 @@ void RefreshUiFeedbackTicker() {
             result->sourcePath, result->generation, result->recipeRevision);
         const unsigned int remaining = completion.remaining;
         const bool isLatestForSource = completion.latestForSource;
-        if (remaining == 0u) loadStatusOverlayText_.clear();
+        UpdateAggregateRecipeSaveOverlay(remaining);
         ExecuteRecipeDrainPostActionIfReady(remaining);
         // Several auto-save revisions can finish out of order. The worker checks
         // its generation again before the atomic commit; obsolete jobs therefore
@@ -46565,7 +46557,12 @@ void RefreshUiFeedbackTicker() {
             postCommitActionAuthority_.Cancel();
             return false;
         }
-        loadStatusOverlayText_ = statusText;
+        if (closeDrainOverlayLease_.Valid()) {
+            UpdateOverlayLease(closeDrainOverlayLease_, statusText);
+        } else {
+            closeDrainOverlayLease_ = BeginOverlayLease(
+                fasticc::OverlayLeaseKind::CloseDrain, authority, statusText);
+        }
         UpdateTitle();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateToolbarState();
@@ -46576,6 +46573,10 @@ void RefreshUiFeedbackTicker() {
         const auto drainAction = recipeSave_.TakeDrainPostActionIfDrained(remaining);
         if (!drainAction || !postCommitActionAuthority_.Matches(drainAction->authority)) return;
         postCommitActionAuthority_.Complete(drainAction->authority);
+        if (closeDrainOverlayLease_.Valid()) {
+            CompleteOverlayLease(closeDrainOverlayLease_);
+            closeDrainOverlayLease_ = {};
+        }
         ExecutePostCommitAction(drainAction->action, {}, {});
     }
 
@@ -47452,10 +47453,7 @@ void RefreshUiFeedbackTicker() {
     void CancelAutoCompareTransfer() {
         ++autoCompareIpcGeneration_;
         autoCompareTransferActive_ = false;
-        if (loadStatusOverlayText_ == L"正在合并其他 Qiewer 窗口…") {
-            loadStatusOverlayText_.clear();
-            InvalidateImageViewport();
-        }
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
     }
 
     bool ForwardCompareRunningCommandToEligibleWindow() {
@@ -47564,7 +47562,7 @@ void RefreshUiFeedbackTicker() {
         std::unique_ptr<AutoCompareIpcAsyncResult> result(rawResult);
         if (!result || result->generation != autoCompareIpcGeneration_.load()) return;
         autoCompareTransferActive_ = false;
-        if (loadStatusOverlayText_ == L"正在合并其他 Qiewer 窗口…") loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserExportAction, result->generation);
         UpdateToolbarState();
         InvalidateImageViewport();
         if (workspaceMode_ != WorkspaceMode::Compare) return;
@@ -47738,7 +47736,7 @@ void RefreshUiFeedbackTicker() {
 
         const std::uint64_t generation = ++autoCompareIpcGeneration_;
         autoCompareTransferActive_ = true;
-        loadStatusOverlayText_ = L"正在合并其他 Qiewer 窗口…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::UserExportAction, generation, L"正在合并其他 Qiewer 窗口…");
         UpdateToolbarState();
         InvalidateImageViewport();
         ReapAuxiliaryThreads();
@@ -47808,7 +47806,7 @@ void RefreshUiFeedbackTicker() {
                 });
         } catch (...) {
             autoCompareTransferActive_ = false;
-            if (loadStatusOverlayText_ == L"正在合并其他 Qiewer 窗口…") loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserExportAction, generation);
             UpdateToolbarState();
             InvalidateImageViewport();
         }
@@ -50352,7 +50350,7 @@ void StartCustomCompression() {
         compression_.sourceBytes = sourceBytes;
         compression_.finalPath = finalPath;
         compression_.busy = true;
-        loadStatusOverlayText_ = L"正在按交付规格压缩…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::UserExportAction, compressionGeneration_.load(), L"正在按交付规格压缩…");
         if (workspaceMode_ != WorkspaceMode::CompressionCompare) {
             BeginCompressionCompareTransition(sourcePath, currentImage_, sourceBytes, false);
         }
@@ -50864,7 +50862,7 @@ void StartCustomCompression() {
         } catch (...) {
             ++compressionGeneration_;
             compression_.Clear();
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
             if (workspaceMode_ == WorkspaceMode::CompressionCompare) ExitCompressionCompareTransition();
             else UpdateToolbarState();
             ShowCenteredMessageBox(hwnd_, L"无法启动自定义压缩后台任务。", L"Qiewer", MB_OK | MB_ICONERROR);
@@ -50961,7 +50959,7 @@ void StartCustomCompression() {
         compression_.sourceBytes = sourceBytes;
         compression_.finalPath = finalPath;
         compression_.busy = true;
-        loadStatusOverlayText_ = L"正在压缩并生成对比预览…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::UserExportAction, compressionGeneration_.load(), L"正在压缩并生成对比预览…");
         // The pane transition has already started before any conversion prompt.
         // Keep it intact and simply upgrade its byte metadata for the worker.
         compareSession_.SetPaneFileMetadata(0u, sourceBytes, true);
@@ -51228,7 +51226,7 @@ void StartCustomCompression() {
         } catch (...) {
             ++compressionGeneration_;
             compression_.Clear();
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
             if (workspaceMode_ == WorkspaceMode::CompressionCompare) ExitCompressionCompareTransition();
             else UpdateToolbarState();
             ShowCenteredMessageBox(hwnd_, L"无法启动压缩后台任务。", L"Qiewer", MB_OK | MB_ICONERROR);
@@ -51246,7 +51244,7 @@ void StartCustomCompression() {
             if (!result->temporaryPath.empty()) DeleteFileW(result->temporaryPath.c_str());
             if (currentGeneration) {
                 compression_.Clear();
-                loadStatusOverlayText_.clear();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
                 if (workspaceMode_ == WorkspaceMode::CompressionCompare) ExitCompressionCompareTransition();
                 else { UpdateToolbarState(); InvalidateRect(hwnd_, nullptr, FALSE); }
                 if (currentSource && !sourceUnchanged) {
@@ -51258,7 +51256,7 @@ void StartCustomCompression() {
             return;
         }
         compression_.busy = false;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
         if (result->noSavings && result->error.empty()) {
             const std::wstring noSavingsReason = result->noSavingsReason.empty()
                 ? L"无损压缩后未变小，已保留原图"
@@ -51338,7 +51336,7 @@ void StartCustomCompression() {
 
     void CancelCompression() {
         ++compressionGeneration_;
-        loadStatusOverlayText_.clear();
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
         if (!compression_.temporaryPath.empty()) DeleteFileW(compression_.temporaryPath.c_str());
         compression_.Clear();
         ExitCompressionCompareTransition();
@@ -51619,8 +51617,7 @@ void StartCustomCompression() {
             editorAutoDetectionStarted_ = false;
             if (editorDetectionFeedbackActive_) {
                 editorDetectionFeedbackActive_ = false;
-                if (loadStatusOverlayText_ == L"正在检测可用编辑器…") loadStatusOverlayText_.clear();
-                InvalidateImageViewport();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::EditorDetection);
             }
         }
     }
@@ -51630,9 +51627,8 @@ void StartCustomCompression() {
         editorAutoDetectionStarted_ = false;
         if (editorDetectionFeedbackActive_) {
             editorDetectionFeedbackActive_ = false;
-            if (loadStatusOverlayText_ == L"正在检测可用编辑器…") loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::EditorDetection);
             UpdateToolbarState();
-            InvalidateImageViewport();
         }
         if (!result) return;
         if (settingsDialogOpen_) {
@@ -51707,7 +51703,7 @@ void StartCustomCompression() {
             displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, path)
                 ? displayedSourceIdentity_ : QueryFileIdentity(path);
         externalEditPrepareBusy_ = true;
-        loadStatusOverlayText_ = L"正在转换 WebP 为 JPEG…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::WebpConvert, generation, L"正在转换 WebP 为 JPEG…");
         UpdateToolbarState();
         InvalidateRect(hwnd_, nullptr, FALSE);
         ReapAuxiliaryThreads();
@@ -51782,7 +51778,7 @@ void StartCustomCompression() {
                 });
         } catch (...) {
             externalEditPrepareBusy_ = false;
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::WebpConvert, generation);
             ShowCenteredMessageBox(hwnd_, L"无法启动 WebP 转换任务。", L"Qiewer", MB_OK | MB_ICONWARNING);
             UpdateToolbarState();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -51797,9 +51793,7 @@ void StartCustomCompression() {
             return;
         }
         externalEditPrepareBusy_ = false;
-        if (loadStatusOverlayText_ == L"正在转换 WebP 为 JPEG…") {
-            loadStatusOverlayText_.clear();
-        }
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::WebpConvert, result->generation);
         UpdateToolbarState();
         InvalidateRect(hwnd_, nullptr, FALSE);
         if (!result->error.empty() || result->outputPath.empty()) {
@@ -51882,9 +51876,8 @@ void StartCustomCompression() {
         StartEditorAutoDetection(force);
         if (editorAutoDetectionStarted_) {
             editorDetectionFeedbackActive_ = true;
-            loadStatusOverlayText_ = L"正在检测可用编辑器…";
+            BeginOverlayLease(fasticc::OverlayLeaseKind::EditorDetection, 1u, L"正在检测可用编辑器…");
             UpdateToolbarState();
-            InvalidateImageViewport();
             return;
         }
         // Detection could not start (for example, thread allocation failed).
@@ -52572,7 +52565,7 @@ void StartCustomCompression() {
         const std::uint64_t generation = folderBrowse_.NextScanGeneration();
         folderBrowse_.SetPendingFolderPath(visiblePath);
         folderBrowse_.SetFolderRefreshInProgress(true);
-        loadStatusOverlayText_ = L"正在刷新文件夹…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::FolderRefresh, generation, L"正在刷新文件夹…");
         QueueFolderScan(visiblePath, generation, false, true);
         UpdateToolbarState();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -52818,7 +52811,7 @@ void StartCustomCompression() {
         // bounded composite are prepared. The existing centered processing HUD has
         // a pulsing accent, so it provides real animated feedback without creating
         // another window or blocking the UI message loop.
-        loadStatusOverlayText_ = L"正在准备 PSD 编辑…";
+        BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, psdQuickEditGeneration_, L"正在准备 PSD 编辑…");
         RefreshUiFeedbackTicker();
         InvalidateRect(hwnd_, nullptr, FALSE);
         UpdateWindow(hwnd_);
@@ -52836,7 +52829,7 @@ void StartCustomCompression() {
         options.deferShowUntilReady = true;
         psdQuickEditWindow_ = qiewer::psdedit::Open(options);
         if (!psdQuickEditWindow_) {
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
             RefreshUiFeedbackTicker();
             InvalidateRect(hwnd_, nullptr, FALSE);
             ShowToast(L"PSD 编辑工作区启动失败");
@@ -53196,7 +53189,7 @@ void StartCustomCompression() {
             ++clipboardPasteGeneration_;
             clipboardPasteBusy_ = false;
             normalClipboardPendingSource_.reset();
-            loadStatusOverlayText_.clear();
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
         }
         imageCache_.AdvancePrefetchEpoch();
         ++animationColorWindowGeneration_;
@@ -53241,6 +53234,76 @@ void StartCustomCompression() {
         }
     }
 
+    void SyncOverlayPresentation(bool forceInvalidate = false) {
+        const std::wstring reduced = overlayLeaseManager_.ReduceCurrentText();
+        if (loadStatusOverlayText_ != reduced) {
+            loadStatusOverlayText_ = reduced;
+            UpdateTitle();
+            InvalidateImageViewport();
+        } else if (forceInvalidate) {
+            InvalidateImageViewport();
+        }
+    }
+
+    fasticc::OverlayLease BeginOverlayLease(
+        fasticc::OverlayLeaseKind kind, std::uint64_t requestId, std::wstring text) {
+        const fasticc::OverlayLease lease = overlayLeaseManager_.Begin(kind, requestId, std::move(text));
+        SyncOverlayPresentation();
+        return lease;
+    }
+
+    bool UpdateOverlayLease(const fasticc::OverlayLease& lease, std::wstring text) {
+        const bool ok = overlayLeaseManager_.Update(lease, std::move(text));
+        if (ok) SyncOverlayPresentation();
+        return ok;
+    }
+
+    bool CompleteOverlayLease(const fasticc::OverlayLease& lease) {
+        const bool ok = overlayLeaseManager_.Complete(lease);
+        if (ok) SyncOverlayPresentation();
+        return ok;
+    }
+
+    bool CancelOverlayLease(const fasticc::OverlayLease& lease) {
+        return CompleteOverlayLease(lease);
+    }
+
+    void CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind kind) {
+        overlayLeaseManager_.CancelKind(kind);
+        SyncOverlayPresentation();
+    }
+
+    void CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind kind, std::uint64_t requestId) {
+        overlayLeaseManager_.CancelKindWithRequestId(kind, requestId);
+        SyncOverlayPresentation();
+    }
+
+    void ShutdownOverlayLeaseManager() {
+        overlayLeaseManager_.Shutdown();
+        SyncOverlayPresentation();
+    }
+
+    void UpdateAggregateRecipeSaveOverlay(unsigned int pendingCount, const std::wstring& specificText = {}) {
+        if (pendingCount == 0u) {
+            if (aggregateRecipeSaveLease_.Valid()) {
+                CompleteOverlayLease(aggregateRecipeSaveLease_);
+                aggregateRecipeSaveLease_ = {};
+            }
+            return;
+        }
+        std::wstring text = specificText;
+        if (text.empty()) {
+            text = pendingCount > 1u
+                ? (L"正在保存 (" + std::to_wstring(pendingCount) + L" 项)…")
+                : L"正在后台生成完整质量保存结果…";
+        }
+        if (aggregateRecipeSaveLease_.Valid()) {
+            UpdateOverlayLease(aggregateRecipeSaveLease_, std::move(text));
+        } else {
+            aggregateRecipeSaveLease_ = BeginOverlayLease(
+                fasticc::OverlayLeaseKind::UserSaveAction, pendingCount, std::move(text));
+        }
+    }
     void UpdateTitle() {
         const auto displayName = [this](const std::wstring& name) {
             if (!fileDetailsHidden_) return name;
@@ -55167,12 +55230,12 @@ void StartCustomCompression() {
         const std::uint64_t recipeRevision = editWorkspaceRuntime_.Recipe().revision;
         const fasticc::EditRecipe recipe = editWorkspaceRuntime_.Recipe();
         const std::wstring profile = monitorProfilePath_;
-        loadStatusOverlayText_ = L"正在生成高清编辑结果…";
-        UpdateTitle();
-        InvalidateImageViewport();
+        const fasticc::OverlayLease lease = BeginOverlayLease(
+            fasticc::OverlayLeaseKind::PreviewQuality, generation, L"正在生成高清编辑结果…");
         ReapRecipePreviewThreads();
         try {
             auto pending = std::make_unique<RecipePreviewAsyncResult>();
+            pending->lease = lease;
             editWorkspaceRuntime_.StartRecipePreviewWorker(
                 [this, generation, loadGeneration, recipeRevision, recipe, path, profile, maximumEdge,
                  result = std::move(pending)]() mutable {
@@ -55229,9 +55292,7 @@ void StartCustomCompression() {
                 });
         } catch (...) {
             editWorkspaceRuntime_.NextRecipePreviewGeneration();
-            loadStatusOverlayText_.clear();
-            UpdateTitle();
-            InvalidateImageViewport();
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::PreviewQuality, generation);
         }
     }
 
@@ -55277,7 +55338,7 @@ void StartCustomCompression() {
         if (!currentRequest) return;
 
         if (FAILED(result->result) || !result->image) {
-            loadStatusOverlayText_.clear();
+            CompleteOverlayLease(result->lease);
             fasticc::AppendDiagnosticLog(
                 L"EDIT_UPGRADE",
                 L"high-resolution recipe upgrade failed; keeping previous proxy path=" +
@@ -55305,7 +55366,7 @@ void StartCustomCompression() {
             result->image, &replacementBitmap, replacementTiledPresentation);
         if (FAILED(bitmapHr) || !replacementBitmap) {
             SafeRelease(replacementBitmap);
-            loadStatusOverlayText_.clear();
+            CompleteOverlayLease(result->lease);
             fasticc::AppendDiagnosticLog(
                 L"EDIT_UPGRADE",
                 L"high-resolution recipe bitmap upload failed; keeping previous proxy path=" +
@@ -55336,7 +55397,7 @@ void StartCustomCompression() {
         zoomTarget_ = newZoomTarget;
         zoomAnchorImage_ = newZoomAnchor;
         dirty_ = true;
-        loadStatusOverlayText_.clear();
+        CompleteOverlayLease(result->lease);
         ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
         normalTiledPresentation_ = std::move(replacementTiledPresentation);
@@ -56977,6 +57038,9 @@ private:
     std::wstring pendingEditWorkspaceRequestPath_;
     std::wstring saveStatusWarning_;
     std::wstring loadStatusOverlayText_;
+    fasticc::OverlayLeaseManager overlayLeaseManager_;
+    fasticc::OverlayLease aggregateRecipeSaveLease_{};
+    fasticc::OverlayLease closeDrainOverlayLease_{};
     std::wstring toastText_;
     ULONGLONG toastStartedAt_ = 0u;
     UINT toastDurationMs_ = 0u;
