@@ -794,6 +794,7 @@ struct AsyncLoadResult {
     ThumbnailPixelProvenance pixelProvenance = ThumbnailPixelProvenance::QiewerClean;
     bool mayContainBakedBadge = false;
     bool stableCommitApproved = false;
+    fasticc::RawPreviewAuthority rawPreviewAuthority = fasticc::RawPreviewAuthority::Unknown;
     fasticc::UiAsyncTicket ticket;
 };
 
@@ -21637,7 +21638,8 @@ void RefreshUiFeedbackTicker() {
     bool CacheNormalGpuBitmap(
         const std::wstring& path,
         const std::shared_ptr<DecodedImage>& image,
-        const FileIdentityRecord* knownIdentity = nullptr) {
+        const FileIdentityRecord* knownIdentity = nullptr,
+        fasticc::RawPreviewAuthority rawAuthority = fasticc::RawPreviewAuthority::Unknown) {
         if (path.empty() || !image || SequenceActive() || IsCompareVisualMode()) return false;
         const bool nativeDetail = !image->displayProxy && !image->sequenceProxy && !image->IsAnimated();
         FileIdentityRecord queriedIdentity{};
@@ -21693,6 +21695,9 @@ void RefreshUiFeedbackTicker() {
         entry.maximumDecodedEdge = image->maximumDecodedEdge;
         entry.fromPsdPreview = image->fromPsdPreview;
         entry.fromRawPreview = image->fromRawPreview;
+        entry.rawPreviewAuthority = rawAuthority != fasticc::RawPreviewAuthority::Unknown
+            ? rawAuthority
+            : imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path));
         entry.usedEmbeddedIcc = image->usedEmbeddedIcc;
         entry.ignoredBrokenIcc = image->ignoredBrokenIcc;
         entry.displayPrepared = !image->displayPixels.empty();
@@ -33216,6 +33221,13 @@ void RefreshUiFeedbackTicker() {
         // static raster detail now stays reusable for A -> B -> A instead of being
         // treated as current-image-only state. Special document/RAW paths keep
         // their existing ownership rules.
+        if (IsRawExtension(result->path)) {
+            fasticc::AppendDiagnosticLog(
+                L"RAW_FULL_UPGRADE",
+                L"fromRawPreview=" + std::to_wstring(result->image->fromRawPreview ? 1 : 0) +
+                L" size=" + std::to_wstring(result->image->width) + L"x" + std::to_wstring(result->image->height) +
+                L" path=" + result->path);
+        }
         const auto committedRoute = qiewer::integration::DecideBrowseRoute(result->path, false);
         const bool cacheOrdinaryRaster = !result->image->fromRawPreview &&
             !result->image->IsAnimated() && !IsPsdExtension(result->path) && !IsAiExtension(result->path) &&
@@ -33511,7 +33523,8 @@ void RefreshUiFeedbackTicker() {
                 }
                 return;
             }
-            const FileIdentityRecord storedIdentity = StoreCachedImage(result->path, result->image, &result->identity);
+            const FileIdentityRecord storedIdentity = StoreCachedImage(
+                result->path, result->image, &result->identity, result->rawPreviewAuthority);
             if (SequenceActive()) {
                 DisplaySequenceImage(result->path, result->image);
                 TryStartBufferedSequencePlayback();
@@ -36681,11 +36694,25 @@ void RefreshUiFeedbackTicker() {
         FileIdentityRecord cachedIdentity{};
         std::shared_ptr<DecodedImage> image = GetCachedImage(path, allowSequenceProxy, &cachedIdentity);
         if (image && IsRawExtension(path) && image->fromRawPreview) {
-            // RAW preview caches created by older/Shell paths do not carry an
-            // orientation-authority stamp. Never let one become the main-view
-            // first frame; force the current RAW-clean preview path instead.
-            image.reset();
-            cachedIdentity = {};
+            const auto rawAuthority = imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path));
+            const bool canReuse = imageCache_.CanReuseRawPreview(
+                LogicalCacheKey(path), cachedIdentity, 0u);
+            if (canReuse) {
+                fasticc::AppendDiagnosticLog(
+                    L"RAW_CACHE_HIT",
+                    L"authority=" + std::wstring(fasticc::RawPreviewAuthorityName(rawAuthority)) +
+                    L" path=" + path);
+            } else {
+                fasticc::AppendDiagnosticLog(
+                    L"RAW_PREVIEW_REJECT",
+                    L"authority=" + std::wstring(fasticc::RawPreviewAuthorityName(rawAuthority)) +
+                    L" reason=" + std::wstring(rawAuthority == fasticc::RawPreviewAuthority::LegacyShell
+                        ? L"legacy_shell_not_authoritative"
+                        : L"unvalidated_authority") +
+                    L" path=" + path);
+                image.reset();
+                cachedIdentity = {};
+            }
         }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
@@ -36756,6 +36783,9 @@ void RefreshUiFeedbackTicker() {
                 // quality is scheduled only after the target settles, so a cache
                 // hit never blocks first paint but also no longer remains the
                 // permanent quality ceiling until the user zooms.
+                if (!navigationState_.fast) {
+                    ArmCurrentFullUpgrade(250u, 0u);
+                }
             }
             return;
         }
@@ -53374,7 +53404,9 @@ void StartCustomCompression() {
         bool backgroundPrefetch = false,
         const std::function<bool()>& shouldCancel = {},
         const std::function<void(std::shared_ptr<DecodedImage>)>& onProgressiveDraft = {},
-        bool foregroundPreview = false) {
+        bool foregroundPreview = false,
+        fasticc::RawPreviewAuthority* rawAuthorityOut = nullptr) {
+        if (rawAuthorityOut) *rawAuthorityOut = fasticc::RawPreviewAuthority::Unknown;
         const auto browseRoute = qiewer::integration::DecideBrowseRoute(path, false).route;
         if (ShouldUsePreviewCoreThumbnailFallback(path, maximumEdge)) {
             return DecodePreviewCoreHdrThumbnail(
@@ -53690,6 +53722,7 @@ void StartCustomCompression() {
                         ClearRawFailure(path);
                         LogRawVisualDiagnostics(path, *developedDraft, L"libraw-color-draft", false);
                         output = std::move(developedDraft);
+                        if (rawAuthorityOut) *rawAuthorityOut = fasticc::RawPreviewAuthority::ValidatedLibRaw;
                         return S_OK;
                     }
                     if (colorDraft.cancelled || (shouldCancel && shouldCancel())) {
@@ -53713,6 +53746,13 @@ void StartCustomCompression() {
                 LogRawVisualDiagnostics(path, *output,
                     usedEmbeddedRawPreview ? L"embedded-preview" : L"isolated-preview",
                     raw.usedShellFallback);
+                if (rawAuthorityOut) {
+                    *rawAuthorityOut = usedEmbeddedRawPreview
+                        ? fasticc::RawPreviewAuthority::ValidatedEmbedded
+                        : (raw.usedShellFallback
+                            ? fasticc::RawPreviewAuthority::LegacyShell
+                            : fasticc::RawPreviewAuthority::Unknown);
+                }
                 return S_OK;
             }
             if (fastJpeg.cancelled || (shouldCancel && shouldCancel())) {
@@ -53751,6 +53791,13 @@ void StartCustomCompression() {
             LogRawVisualDiagnostics(path, *output,
                 usedEmbeddedRawPreview ? L"embedded-preview" : L"isolated-preview",
                 raw.usedShellFallback);
+            if (rawAuthorityOut) {
+                *rawAuthorityOut = usedEmbeddedRawPreview
+                    ? fasticc::RawPreviewAuthority::ValidatedEmbedded
+                    : (raw.usedShellFallback
+                        ? fasticc::RawPreviewAuthority::LegacyShell
+                        : fasticc::RawPreviewAuthority::Unknown);
+            }
             return S_OK;
         }
         RecordRawFailure(
@@ -53898,7 +53945,7 @@ void StartCustomCompression() {
                                 result->result = DecodePath(
                                     factory, request.path, request.monitorProfilePath,
                                     result->image, kFastBrowsePreviewEdge, false, gifFirstFrameOnly,
-                                    cancelled, {}, true);
+                                    cancelled, {}, true, &result->rawPreviewAuthority);
                                 if (SUCCEEDED(result->result) && result->image) {
                                     result->decodeSource = IsRawExtension(request.path)
                                         ? L"raw-clean-preview"
@@ -55164,7 +55211,7 @@ void StartCustomCompression() {
                                 return shuttingDown_.load() || generation != imageLoad_.CurrentGeneration() ||
                                     upgradeEpoch != imageLoad_.CurrentUpgradeEpoch() ||
                                     ticket.cancellation.IsCancelled();
-                            }) : E_FAIL;
+                            }, {}, false, &result->rawPreviewAuthority) : E_FAIL;
                     } catch (const std::bad_alloc&) {
                         result->result = E_OUTOFMEMORY;
                     } catch (...) {
@@ -55352,7 +55399,7 @@ void StartCustomCompression() {
                                     result->result = DecodePath(
                                         factory, request.path, request.monitorProfilePath, result->image,
                                         request.maximumEdge, request.sequenceProxy, false, cancelled, {},
-                                        request.foregroundPreview);
+                                        request.foregroundPreview, &result->rawPreviewAuthority);
                                 } else if (!result->image->srgbPixels.empty()) {
                                     const HRESULT profileHr = ConvertSrgbPixelsForMonitor(
                                         factory, result->image->width, result->image->height,
@@ -55394,7 +55441,7 @@ void StartCustomCompression() {
                                 result->result = DecodePath(
                                     factory, request.path, request.monitorProfilePath, result->image,
                                     request.maximumEdge, request.sequenceProxy, false, cancelled, onDraft,
-                                    request.foregroundPreview);
+                                    request.foregroundPreview, &result->rawPreviewAuthority);
                             }
                         } else {
                             result->result = E_FAIL;
@@ -55616,6 +55663,7 @@ void StartCustomCompression() {
                         std::shared_ptr<DecodedImage> image;
                         bool decoded = false;
                         bool explorerCachePixels = false;
+                        fasticc::RawPreviewAuthority prefetchRawAuthority = fasticc::RawPreviewAuthority::Unknown;
                         const auto cancelled = [this, ticket = request.ticket, epoch = request.epoch]() {
                             return ticket.cancellation.IsCancelled() ||
                                 shuttingDown_.load() || epoch != imageCache_.CurrentPrefetchEpoch();
@@ -55645,12 +55693,12 @@ void StartCustomCompression() {
                                     image.reset();
                                     decoded = SUCCEEDED(DecodePath(
                                         factory, request.path, profile, image, request.maximumEdge,
-                                        request.sequenceProxy, true, cancelled, {}, false)) && image;
+                                        request.sequenceProxy, true, cancelled, {}, false, &prefetchRawAuthority)) && image;
                                 }
                             } else {
                                 decoded = SUCCEEDED(DecodePath(
                                     factory, request.path, profile, image, request.maximumEdge,
-                                    request.sequenceProxy, true, cancelled, {}, false)) && image;
+                                    request.sequenceProxy, true, cancelled, {}, false, &prefetchRawAuthority)) && image;
                             }
                         } catch (...) {
                             decoded = false;
@@ -55727,7 +55775,7 @@ void StartCustomCompression() {
                             } else {
                                 // A speculative decode must not become the logical
                                 // current cache path merely because it finished first.
-                                imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false);
+                                imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false, prefetchRawAuthority);
                                 TrimCacheLocked();
                                 if (image && !request.sequenceProxy && !image->IsAnimated()) {
                                     fasticc::AppendDiagnosticLogVerbose(L"NEIGHBOUR_READY",
@@ -55880,7 +55928,8 @@ void StartCustomCompression() {
 
     FileIdentityRecord StoreCachedImage(
         const std::wstring& path, const std::shared_ptr<DecodedImage>& image,
-        const FileIdentityRecord* knownIdentity = nullptr) {
+        const FileIdentityRecord* knownIdentity = nullptr,
+        fasticc::RawPreviewAuthority rawAuthority = fasticc::RawPreviewAuthority::Unknown) {
         if (!image) return {};
         // Foreground/prefetch workers validate file identity around decode. Use
         // that worker-owned result so the UI/cache commit path never blocks on
@@ -55902,7 +55951,7 @@ void StartCustomCompression() {
                 identity.lastWrite.dwLowDateTime;
             folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
         }
-        imageCache_.StoreCpuImage(LogicalCacheKey(path), image, identity);
+        imageCache_.StoreCpuImage(LogicalCacheKey(path), image, identity, true, rawAuthority);
         TrimCacheLocked();
         return identity;
     }

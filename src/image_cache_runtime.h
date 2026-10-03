@@ -1,6 +1,7 @@
 #pragma once
 
 #include "file_identity.h"
+#include "image_rendition.h"
 #include "image_types.h"
 #include "runtime_tuning.h"
 #include "ui_async_gate.h"
@@ -61,6 +62,7 @@ struct GpuFrameEntry {
     std::uint32_t maximumDecodedEdge = 0;
     bool fromPsdPreview = false;
     bool fromRawPreview = false;
+    RawPreviewAuthority rawPreviewAuthority = RawPreviewAuthority::Unknown;
     bool usedEmbeddedIcc = false;
     bool ignoredBrokenIcc = false;
     bool displayPrepared = false;
@@ -82,6 +84,26 @@ inline bool MatchesGpuFrameVariant(
     return true;
 }
 
+inline bool CanReuseRawPreview(
+    RawPreviewAuthority authority,
+    const FileIdentityRecord& storedIdentity,
+    const FileIdentityRecord& currentIdentity,
+    std::uint32_t requestedQuality = 0u,
+    const DecodedImage* preview = nullptr) noexcept {
+    (void)requestedQuality;
+    if (authority != RawPreviewAuthority::ValidatedEmbedded &&
+        authority != RawPreviewAuthority::ValidatedLibRaw) {
+        return false;
+    }
+    if (!storedIdentity.valid || !currentIdentity.valid) return false;
+    if (!SameFileIdentity(storedIdentity, currentIdentity)) return false;
+    if (preview) {
+        if (preview->width == 0u || preview->height == 0u) return false;
+        if (preview->displayPixels.empty() && preview->srgbPixels.empty()) return false;
+    }
+    return true;
+}
+
 inline bool MatchesGpuFramePayload(
     const GpuFrameEntry& entry,
     const std::shared_ptr<DecodedImage>& image) noexcept {
@@ -89,7 +111,13 @@ inline bool MatchesGpuFramePayload(
     if (!MatchesGpuFrameVariant(entry, *image)) return false;
     auto locked = entry.payloadBinding.lock();
     if (locked) {
-        return locked.get() == image.get();
+        if (locked.get() != image.get()) return false;
+        if (entry.fromRawPreview &&
+            entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedEmbedded &&
+            entry.rawPreviewAuthority != RawPreviewAuthority::ValidatedLibRaw) {
+            return false;
+        }
+        return true;
     }
     if (entry.payloadAddress != nullptr && entry.payloadAddress != static_cast<const void*>(image.get())) {
         return false;
@@ -165,7 +193,8 @@ public:
         const LogicalPathKey& path,
         const std::shared_ptr<DecodedImage>& image,
         const FileIdentityRecord& identity,
-        bool makeCurrent = true) {
+        bool makeCurrent = true,
+        RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown) {
         if (!image || path.empty() || !identity.valid) return;
         std::lock_guard<std::mutex> lock(cacheMutex_);
 
@@ -218,6 +247,11 @@ public:
         cacheBytes_ += afterBytes;
         if (identity.valid) cacheIdentity_[path] = identity;
         else cacheIdentity_.erase(path);
+        if (rawAuthority != RawPreviewAuthority::Unknown) {
+            rawPreviewAuthority_[path] = rawAuthority;
+        } else {
+            rawPreviewAuthority_.erase(path);
+        }
         cacheLastUse_[path] = ++cacheUseCounter_;
         if (makeCurrent) currentCachePath_ = path;
     }
@@ -270,6 +304,7 @@ public:
                 cpuCache_.erase(native);
                 cacheIdentity_.erase(path);
                 cacheLastUse_.erase(path);
+                rawPreviewAuthority_.erase(path);
             }
             const std::size_t afterBytes = CpuPathBytesLocked(path);
             cacheBytes_ = cacheBytes_ >= beforeBytes ? cacheBytes_ - beforeBytes : 0u;
@@ -301,6 +336,26 @@ public:
             if (selected == cpuCache_.end()) break;
             EraseCpuPathLocked(selected->first);
         }
+    }
+
+    RawPreviewAuthority LookupRawPreviewAuthority(const LogicalPathKey& path) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = rawPreviewAuthority_.find(path);
+        return found == rawPreviewAuthority_.end() ? RawPreviewAuthority::Unknown : found->second;
+    }
+
+    bool CanReuseRawPreview(
+        const LogicalPathKey& path,
+        const FileIdentityRecord& currentIdentity,
+        std::uint32_t requestedQuality = 0u) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto authIt = rawPreviewAuthority_.find(path);
+        if (authIt == rawPreviewAuthority_.end()) return false;
+        const auto idIt = cacheIdentity_.find(path);
+        if (idIt == cacheIdentity_.end()) return false;
+        const auto imgIt = cpuCache_.find(path);
+        const DecodedImage* preview = (imgIt != cpuCache_.end() && imgIt->second) ? imgIt->second.get() : nullptr;
+        return fasticc::CanReuseRawPreview(authIt->second, idIt->second, currentIdentity, requestedQuality, preview);
     }
 
     FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
@@ -335,6 +390,8 @@ public:
         eraseMatching(prefetchFailedEpoch_);
         eraseMatching(prefetchFailureAttempts_);
         eraseMatching(prefetchRetryAfterTick_);
+        for (auto it = rawPreviewAuthority_.begin(); it != rawPreviewAuthority_.end();)
+            it = predicate(it->first) ? rawPreviewAuthority_.erase(it) : std::next(it);
         for (auto it = sequenceFailedPaths_.begin(); it != sequenceFailedPaths_.end();) {
             if (predicate(*it)) {
                 it = sequenceFailedPaths_.erase(it);
@@ -1064,6 +1121,7 @@ private:
         cpuProxyCache_.erase(path);
         cacheIdentity_.erase(path);
         cacheLastUse_.erase(path);
+        rawPreviewAuthority_.erase(path);
         cpuCache_.erase(path);
     }
 
@@ -1071,6 +1129,7 @@ private:
     std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuProxyCache_;
     std::unordered_map<LogicalPathKey, FileIdentityRecord> cacheIdentity_;
     std::unordered_map<LogicalPathKey, std::uint64_t> cacheLastUse_;
+    std::unordered_map<LogicalPathKey, RawPreviewAuthority> rawPreviewAuthority_;
     std::uint64_t cacheUseCounter_ = 0u;
     std::size_t cacheBytes_ = 0u;
 

@@ -12,8 +12,27 @@ enum class ImageRenditionQuality : std::uint8_t {
     Full
 };
 
+enum class RawPreviewAuthority : std::uint8_t {
+    Unknown,
+    LegacyShell,
+    ValidatedEmbedded,
+    ValidatedLibRaw
+};
+
+inline const wchar_t* RawPreviewAuthorityName(RawPreviewAuthority authority) noexcept {
+    switch (authority) {
+        case RawPreviewAuthority::LegacyShell: return L"LegacyShell";
+        case RawPreviewAuthority::ValidatedEmbedded: return L"ValidatedEmbedded";
+        case RawPreviewAuthority::ValidatedLibRaw: return L"ValidatedLibRaw";
+        case RawPreviewAuthority::Unknown:
+        default:
+            return L"Unknown";
+    }
+}
+
 struct ImageRenditionProvenance {
     bool fromRawPreview = false;
+    RawPreviewAuthority rawPreviewAuthority = RawPreviewAuthority::Unknown;
     bool fromPsdPreview = false;
     bool sequenceProxy = false;
     bool displayProxy = false;

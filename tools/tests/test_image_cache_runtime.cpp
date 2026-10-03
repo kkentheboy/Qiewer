@@ -393,4 +393,83 @@ int main() {
         assert(cachedPsd == img1);
         assert(cachedPsd->width == 1920 && cachedPsd->height == 1080);
     }
+
+    // B3: RAW preview reuse authority and fail-closed validation
+    {
+        // 1. CanReuseRawPreview standalone predicate tests
+        fasticc::FileIdentityRecord idA{};
+        idA.valid = true;
+        idA.normalizedPath = L"sample.arw";
+        idA.fileSize = 10000;
+        idA.lastWrite.dwLowDateTime = 1234;
+
+        fasticc::FileIdentityRecord idB = idA;
+        idB.lastWrite.dwLowDateTime = 5678; // Modified
+
+        fasticc::FileIdentityRecord invalidId{};
+
+        // Unknown authority: always false
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::Unknown, idA, idA));
+        // LegacyShell authority: always false (fail-closed, not authoritative)
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::LegacyShell, idA, idA));
+        // ValidatedEmbedded: true if same identity, false if changed/invalid
+        assert(fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA));
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idB));
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, invalidId));
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedEmbedded, invalidId, idA));
+        // ValidatedLibRaw: true if same identity, false if changed/invalid
+        assert(fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedLibRaw, idA, idA));
+        assert(!fasticc::CanReuseRawPreview(fasticc::RawPreviewAuthority::ValidatedLibRaw, idA, idB));
+
+        // 2. ImageCacheRuntime RAW authority tracking and lookup
+        fasticc::ImageCacheRuntime rawCache;
+        const auto rawKey = K(L"sample.arw");
+        auto rawImg = std::make_shared<fasticc::DecodedImage>();
+        rawImg->width = 1616;
+        rawImg->height = 1080;
+        rawImg->sourceWidth = 6000;
+        rawImg->sourceHeight = 4000;
+        rawImg->fromRawPreview = true;
+        rawImg->displayProxy = true;
+        rawImg->srgbPixels.assign(rawImg->width * rawImg->height * 4, 128);
+
+        // Store with ValidatedEmbedded authority
+        rawCache.StoreCpuImage(rawKey, rawImg, idA, false, fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey) == fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 0u));
+        assert(!rawCache.CanReuseRawPreview(rawKey, idB, 0u));
+
+        // Update with Unknown authority: erases/downgrades authority
+        auto unvalidatedImg = std::make_shared<fasticc::DecodedImage>(*rawImg);
+        rawCache.StoreCpuImage(rawKey, unvalidatedImg, idA, false, fasticc::RawPreviewAuthority::Unknown);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey) == fasticc::RawPreviewAuthority::Unknown);
+        assert(!rawCache.CanReuseRawPreview(rawKey, idA, 0u));
+
+        // 3. MatchesGpuFramePayload authority enforcement
+        fasticc::GpuFrameEntry rawGpuEntry{};
+        rawGpuEntry.width = 1616;
+        rawGpuEntry.height = 1080;
+        rawGpuEntry.payloadBinding = rawImg;
+        rawGpuEntry.payloadAddress = rawImg.get();
+        rawGpuEntry.displayProxy = true;
+        rawGpuEntry.fromRawPreview = true;
+        rawGpuEntry.sourceWidth = 6000;
+        rawGpuEntry.sourceHeight = 4000;
+
+        // With Unknown authority -> rejected
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::Unknown;
+        assert(!fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With LegacyShell authority -> rejected
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::LegacyShell;
+        assert(!fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With ValidatedEmbedded authority -> accepted
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::ValidatedEmbedded;
+        assert(fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With ValidatedLibRaw authority -> accepted
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::ValidatedLibRaw;
+        assert(fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+    }
 }
