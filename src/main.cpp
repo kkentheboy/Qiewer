@@ -26344,16 +26344,14 @@ void RefreshUiFeedbackTicker() {
         const auto& sourceFiles = NormalThumbnailBrowserSourceFiles();
         const std::size_t totalItems = folders.size() + candidates.size();
         const CompareEmptyPickerLayout layout = BuildNormalThumbnailBrowserLayout(side, totalItems);
-        const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity +
-            static_cast<std::size_t>(layout.columns));
-        std::vector<std::wstring> paths;
-        for (std::size_t item = layout.firstItem; item < lastItem; ++item) {
-            if (item < folders.size()) continue;
-            const std::size_t ordinal = item - folders.size();
-            if (ordinal >= candidates.size()) break;
-            const std::wstring& candidate = sourceFiles[candidates[ordinal]];
-            paths.push_back(ThumbnailSourcePath(candidate));
-        }
+        const std::size_t lastItem = fasticc::CalculateVisibleThumbnailPrefetchEnd(
+            totalItems, layout.firstItem, layout.visibleCapacity, layout.columns);
+        const std::vector<std::wstring> paths = fasticc::CollectVisibleThumbnailPaths(
+            layout.firstItem, lastItem, folders.size(), candidates.size(),
+            [&](std::size_t ordinal) {
+                const std::wstring& candidate = sourceFiles[candidates[ordinal]];
+                return ThumbnailSourcePath(candidate);
+            });
         if (!paths.empty()) EnqueuePrefetchCandidates(paths, false, kThumbnailPreviewEdge, false, true);
         normalThumbnailBrowserState_.prefetchPending = VisibleThumbnailPrefetchOutstanding(paths);
         if (folderBrowse_.ThumbnailFilter().similarityEnabled) QueueVisibleThumbnailSimilarityWork();
@@ -26583,12 +26581,11 @@ void RefreshUiFeedbackTicker() {
         if (!IsPointInsideRect(side, static_cast<float>(x), static_cast<float>(y))) return std::nullopt;
         const std::size_t totalItems = NormalThumbnailBrowserDisplayItemCount();
         const CompareEmptyPickerLayout layout = BuildNormalThumbnailBrowserLayout(side, totalItems);
-        const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity);
-        for (std::size_t item = layout.firstItem, visible = 0u; item < lastItem; ++item, ++visible) {
-            if (IsPointInsideRect(CompareEmptyPickerCellRect(layout, visible),
-                    static_cast<float>(x), static_cast<float>(y))) return item;
-        }
-        return std::nullopt;
+        return fasticc::ThumbnailItemAtPoint(
+            layout.firstItem, layout.visibleCapacity, totalItems,
+            static_cast<float>(x), static_cast<float>(y),
+            [&](std::size_t visible) { return CompareEmptyPickerCellRect(layout, visible); },
+            [](const D2D1_RECT_F& r, float px, float py) { return IsPointInsideRect(r, px, py); });
     }
 
     bool NormalThumbnailSelectionContains(const std::wstring& path) const {
@@ -26607,40 +26604,29 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SetNormalThumbnailSingleSelection(std::size_t item) {
-        const auto path = NormalThumbnailBrowserImagePathForItem(item);
-        if (!path) return;
-        normalThumbnailSelection_.assign(1u, *path);
-        normalThumbnailSelectionAnchor_ = item;
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Single, item,
+            [&](std::size_t i) { return NormalThumbnailBrowserImagePathForItem(i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
     void ToggleNormalThumbnailSelection(std::size_t item) {
-        const auto path = NormalThumbnailBrowserImagePathForItem(item);
-        if (!path) return;
-        const auto found = std::find_if(normalThumbnailSelection_.begin(), normalThumbnailSelection_.end(),
-            [&](const std::wstring& selected) { return SamePath(selected, *path); });
-        if (found == normalThumbnailSelection_.end()) normalThumbnailSelection_.push_back(*path);
-        else normalThumbnailSelection_.erase(found);
-        normalThumbnailSelectionAnchor_ = item;
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Toggle, item,
+            [&](std::size_t i) { return NormalThumbnailBrowserImagePathForItem(i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
     void ExtendNormalThumbnailSelection(std::size_t item) {
-        const auto path = NormalThumbnailBrowserImagePathForItem(item);
-        if (!path) return;
-        if (!normalThumbnailSelectionAnchor_) {
-            SetNormalThumbnailSingleSelection(item);
-            return;
-        }
-        const std::size_t first = std::min(*normalThumbnailSelectionAnchor_, item);
-        const std::size_t last = std::max(*normalThumbnailSelectionAnchor_, item);
-        normalThumbnailSelection_.clear();
-        for (std::size_t candidate = first; candidate <= last; ++candidate) {
-            if (const auto candidatePath = NormalThumbnailBrowserImagePathForItem(candidate)) {
-                normalThumbnailSelection_.push_back(*candidatePath);
-            }
-            if (candidate == std::numeric_limits<std::size_t>::max()) break;
-        }
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Extend, item,
+            [&](std::size_t i) { return NormalThumbnailBrowserImagePathForItem(i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
@@ -27031,33 +27017,42 @@ void RefreshUiFeedbackTicker() {
             return rect.right > rect.left && rect.bottom > rect.top &&
                 IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
         };
-        if (hitChrome(chrome.sidebarToggle)) {
+        const fasticc::ThumbnailChromeHitState hitState{
+            !thumbnailSearchDraftQuery_.empty(),
+            normalThumbnailFilterExpanded_,
+            normalThumbnailSortExpanded_,
+            ThumbnailSidebarVisibilityProgress() > 0.90f
+        };
+        const fasticc::ThumbnailChromeHitAction action = fasticc::HandleThumbnailChromeClick(
+            chrome, static_cast<float>(x), static_cast<float>(y), hitState, hitChrome);
+
+        if (action == fasticc::ThumbnailChromeHitAction::SidebarToggle) {
             ToggleThumbnailSidebar();
             return true;
         }
-        if (hitChrome(chrome.backButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::Back) {
             NavigateThumbnailBrowserHistory(false);
             return true;
         }
-        if (hitChrome(chrome.forwardButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::Forward) {
             NavigateThumbnailBrowserHistory(true);
             return true;
         }
-        if (hitChrome(chrome.refreshButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::Refresh) {
             QueueThumbnailDirectoryScan(folderBrowse_.ThumbnailDirectory(), true);
             return true;
         }
-        if (!thumbnailSearchDraftQuery_.empty() && hitChrome(chrome.searchClearButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchClear) {
             thumbnailChromeActiveComparePane_ = -1;
             ClearThumbnailSearchQuery();
             return true;
         }
-        if (hitChrome(chrome.searchRecursiveToggle)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchRecursiveToggle || hitChrome(chrome.searchRecursiveToggle)) {
             thumbnailChromeActiveComparePane_ = -1;
             ToggleThumbnailSearchSubfolders();
             return true;
         }
-        if (hitChrome(chrome.searchButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchButton || hitChrome(chrome.searchButton)) {
             thumbnailChromeActiveComparePane_ = -1;
             CloseThumbnailPopupPanels(false);
             EnsureThumbnailSearchEdit();
@@ -27067,7 +27062,7 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             return true;
         }
-        if (hitChrome(chrome.searchField)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchField) {
             thumbnailChromeActiveComparePane_ = -1;
             CloseThumbnailPopupPanels(false);
             EnsureThumbnailSearchEdit();
@@ -27076,32 +27071,32 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             return true;
         }
-        if (hitChrome(chrome.filterButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::FilterButton) {
             thumbnailChromeActiveComparePane_ = -1;
-            const bool opening = !normalThumbnailFilterExpanded_;
+            const bool opening=!normalThumbnailFilterExpanded_;
             CloseThumbnailPopupPanels(false);
-            normalThumbnailFilterExpanded_ = opening;
+            normalThumbnailFilterExpanded_=opening;
             EnsureThumbnailCustomFilterEdit();
             SetFocus(hwnd_);
             LayoutThumbnailSearchEdit();
             InvalidateImageViewport();
             return true;
         }
-        if (hitChrome(chrome.sortButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortButton) {
             thumbnailChromeActiveComparePane_ = -1;
-            const bool opening = !normalThumbnailSortExpanded_;
+            const bool opening=!normalThumbnailSortExpanded_;
             CloseThumbnailPopupPanels(false);
-            normalThumbnailSortExpanded_ = opening;
+            normalThumbnailSortExpanded_=opening;
             SetFocus(hwnd_);
             LayoutThumbnailSearchEdit();
             InvalidateImageViewport();
             return true;
         }
-        if (hitChrome(chrome.sortAscendingButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortAscending) {
             if (ThumbnailSortSupportsDirection()) SetThumbnailSortDirection(false);
             return true;
         }
-        if (hitChrome(chrome.sortDescendingButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortDescending) {
             if (ThumbnailSortSupportsDirection()) SetThumbnailSortDirection(true);
             return true;
         }
@@ -27113,28 +27108,25 @@ void RefreshUiFeedbackTicker() {
             HandleThumbnailSortPanelClick(chrome, x, y);
             return true;
         }
-        if (normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) {
-            // Explorer-style transient popup ownership: the first click outside
-            // closes the list and is not allowed to activate the surface below it.
+        if (action == fasticc::ThumbnailChromeHitAction::ClosePopups || normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) {
             CloseThumbnailPopupPanels(true);
             return true;
         }
-        if (hitChrome(chrome.similarityButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SimilarityToggle) {
             auto& filter = folderBrowse_.ThumbnailFilter();
-            const bool enabling = !filter.similarityEnabled;
-            filter.similarityEnabled = enabling;
-            if (!enabling) {
+            filter.similarityEnabled = !filter.similarityEnabled;
+            if (!filter.similarityEnabled) {
                 normalThumbnailSimilarityGeneration_ = folderBrowse_.AdvanceSimilarityGeneration();
                 normalThumbnailSimilarityRerankPending_ = false;
             }
             ApplyThumbnailFilterMutation();
             return true;
         }
-        if (hitChrome(chrome.compareButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::CompareButton) {
             if (normalThumbnailSelection_.size() >= 2u) OpenNormalThumbnailSelectionInCompare();
             return true;
         }
-        if (ThumbnailSidebarVisibilityProgress() > 0.90f && hitChrome(chrome.sidebar)) {
+        if (action == fasticc::ThumbnailChromeHitAction::Sidebar) {
             if (const auto hit = ThumbnailSidebarHitAtPoint(x, y)) {
                 if (hit->chevron) ToggleThumbnailSidebarTreeExpansion(hit->path);
                 else if (!SamePath(hit->path, folderBrowse_.ThumbnailDirectory())) NavigateThumbnailBrowserToFolder(hit->path, true);
@@ -27142,7 +27134,7 @@ void RefreshUiFeedbackTicker() {
             }
             return true;
         }
-        if (hitChrome(chrome.topBar)) return true;
+        if (action == fasticc::ThumbnailChromeHitAction::TopBarConsumed) return true;
         if (normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) {
             CloseThumbnailPopupPanels(true);
             return true;
@@ -27734,17 +27726,14 @@ void RefreshUiFeedbackTicker() {
         const std::size_t totalItems = folders.size() + candidates.size();
         const CompareEmptyPickerLayout layout = BuildCompareEmptyPickerLayout(
             pane, grid, totalItems);
-        const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity +
-            static_cast<std::size_t>(layout.columns));
-        std::vector<std::wstring> paths;
-        paths.reserve(lastItem > layout.firstItem ? lastItem - layout.firstItem : 0u);
-        for (std::size_t item = layout.firstItem; item < lastItem; ++item) {
-            if (item < folders.size()) continue;
-            const std::size_t candidateOrdinal = item - folders.size();
-            if (candidateOrdinal >= candidates.size()) break;
-            const std::wstring& candidate = sourceFiles[candidates[candidateOrdinal]];
-            paths.push_back(ThumbnailSourcePath(candidate));
-        }
+        const std::size_t lastItem = fasticc::CalculateVisibleThumbnailPrefetchEnd(
+            totalItems, layout.firstItem, layout.visibleCapacity, layout.columns);
+        const std::vector<std::wstring> paths = fasticc::CollectVisibleThumbnailPaths(
+            layout.firstItem, lastItem, folders.size(), candidates.size(),
+            [&](std::size_t ordinal) {
+                const std::wstring& candidate = sourceFiles[candidates[ordinal]];
+                return ThumbnailSourcePath(candidate);
+            });
         if (!paths.empty()) {
             // This grid is visible foreground UI, not speculative browsing. Drop
             // stale pending folder work and let the spare raster lanes fill the
@@ -27764,12 +27753,11 @@ void RefreshUiFeedbackTicker() {
         const D2D1_RECT_F side = CompareThumbnailBrowserGridRect(pane);
         const std::size_t totalItems = folders.size() + candidates.size();
         const CompareEmptyPickerLayout layout = BuildCompareEmptyPickerLayout(pane, side, totalItems);
-        const std::size_t lastItem = std::min(totalItems, layout.firstItem + layout.visibleCapacity);
-        for (std::size_t item = layout.firstItem, visible = 0u; item < lastItem; ++item, ++visible) {
-            if (IsPointInsideRect(CompareEmptyPickerCellRect(layout, visible),
-                    static_cast<float>(x), static_cast<float>(y))) return item;
-        }
-        return std::nullopt;
+        return fasticc::ThumbnailItemAtPoint(
+            layout.firstItem, layout.visibleCapacity, totalItems,
+            static_cast<float>(x), static_cast<float>(y),
+            [&](std::size_t visible) { return CompareEmptyPickerCellRect(layout, visible); },
+            [](const D2D1_RECT_F& r, float px, float py) { return IsPointInsideRect(r, px, py); });
     }
 
     std::optional<std::wstring> CompareThumbnailBrowserImagePathForItem(int pane, std::size_t item) const {
@@ -27783,37 +27771,29 @@ void RefreshUiFeedbackTicker() {
     }
 
     void SetCompareThumbnailSingleSelection(int pane, std::size_t item) {
-        const auto path = CompareThumbnailBrowserImagePathForItem(pane, item);
-        if (!path) return;
-        normalThumbnailSelection_.assign(1u, *path);
-        normalThumbnailSelectionAnchor_ = item;
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Single, item,
+            [&](std::size_t i) { return CompareThumbnailBrowserImagePathForItem(pane, i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
     void ToggleCompareThumbnailSelection(int pane, std::size_t item) {
-        const auto path = CompareThumbnailBrowserImagePathForItem(pane, item);
-        if (!path) return;
-        const auto found = std::find_if(normalThumbnailSelection_.begin(), normalThumbnailSelection_.end(),
-            [&](const std::wstring& selected) { return SamePath(selected, *path); });
-        if (found == normalThumbnailSelection_.end()) normalThumbnailSelection_.push_back(*path);
-        else normalThumbnailSelection_.erase(found);
-        normalThumbnailSelectionAnchor_ = item;
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Toggle, item,
+            [&](std::size_t i) { return CompareThumbnailBrowserImagePathForItem(pane, i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
     void ExtendCompareThumbnailSelection(int pane, std::size_t item) {
-        const auto path = CompareThumbnailBrowserImagePathForItem(pane, item);
-        if (!path) return;
-        if (!normalThumbnailSelectionAnchor_) { SetCompareThumbnailSingleSelection(pane, item); return; }
-        const std::size_t first = std::min(*normalThumbnailSelectionAnchor_, item);
-        const std::size_t last = std::max(*normalThumbnailSelectionAnchor_, item);
-        normalThumbnailSelection_.clear();
-        for (std::size_t candidate = first; candidate <= last; ++candidate) {
-            if (const auto candidatePath = CompareThumbnailBrowserImagePathForItem(pane, candidate)) {
-                normalThumbnailSelection_.push_back(*candidatePath);
-            }
-            if (candidate == std::numeric_limits<std::size_t>::max()) break;
-        }
+        fasticc::ApplyThumbnailSelection(
+            normalThumbnailSelection_, normalThumbnailSelectionAnchor_,
+            fasticc::ThumbnailSelectionGesture::Extend, item,
+            [&](std::size_t i) { return CompareThumbnailBrowserImagePathForItem(pane, i); },
+            [&](const std::wstring& a, const std::wstring& b) { return SamePath(a, b); });
         InvalidateImageViewport();
     }
 
@@ -28070,71 +28050,80 @@ void RefreshUiFeedbackTicker() {
             return rect.right > rect.left && rect.bottom > rect.top &&
                 IsPointInsideRect(rect, static_cast<float>(x), static_cast<float>(y));
         };
-        if (hitChrome(chrome.sidebarToggle)) { ToggleThumbnailSidebar(); return true; }
-        if (hitChrome(chrome.backButton)) { NavigateThumbnailBrowserHistory(false); return true; }
-        if (hitChrome(chrome.forwardButton)) { NavigateThumbnailBrowserHistory(true); return true; }
-        if (hitChrome(chrome.refreshButton)) { QueueThumbnailDirectoryScan(folderBrowse_.ThumbnailDirectory(),true); return true; }
-        if (!thumbnailSearchDraftQuery_.empty() && hitChrome(chrome.searchClearButton)) {
+        const fasticc::ThumbnailChromeHitState hitState{
+            !thumbnailSearchDraftQuery_.empty(),
+            normalThumbnailFilterExpanded_,
+            normalThumbnailSortExpanded_,
+            ThumbnailSidebarVisibilityProgress() > 0.90f
+        };
+        const fasticc::ThumbnailChromeHitAction action = fasticc::HandleThumbnailChromeClick(
+            chrome, static_cast<float>(x), static_cast<float>(y), hitState, hitChrome);
+
+        if (action == fasticc::ThumbnailChromeHitAction::SidebarToggle) { ToggleThumbnailSidebar(); return true; }
+        if (action == fasticc::ThumbnailChromeHitAction::Back) { NavigateThumbnailBrowserHistory(false); return true; }
+        if (action == fasticc::ThumbnailChromeHitAction::Forward) { NavigateThumbnailBrowserHistory(true); return true; }
+        if (action == fasticc::ThumbnailChromeHitAction::Refresh) { QueueThumbnailDirectoryScan(folderBrowse_.ThumbnailDirectory(), true); return true; }
+        if (action == fasticc::ThumbnailChromeHitAction::SearchClear) {
             ClearThumbnailSearchQuery();
             return true;
         }
-        if (hitChrome(chrome.searchRecursiveToggle)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchRecursiveToggle || hitChrome(chrome.searchRecursiveToggle)) {
             ToggleThumbnailSearchSubfolders();
             return true;
         }
-        if (hitChrome(chrome.searchButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchButton || hitChrome(chrome.searchButton)) {
             CloseThumbnailPopupPanels(false);
             EnsureThumbnailSearchEdit(); CommitThumbnailSearchQuery(); LayoutThumbnailSearchEdit();
-            if(thumbnailSearchEdit_) SetFocus(thumbnailSearchEdit_);
+            if (thumbnailSearchEdit_) SetFocus(thumbnailSearchEdit_);
             InvalidateImageViewport(); return true;
         }
-        if (hitChrome(chrome.searchField)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SearchField) {
             CloseThumbnailPopupPanels(false);
             EnsureThumbnailSearchEdit(); LayoutThumbnailSearchEdit();
-            if(thumbnailSearchEdit_) SetFocus(thumbnailSearchEdit_);
+            if (thumbnailSearchEdit_) SetFocus(thumbnailSearchEdit_);
             InvalidateImageViewport(); return true;
         }
-        if (hitChrome(chrome.filterButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::FilterButton) {
             const bool opening=!normalThumbnailFilterExpanded_; CloseThumbnailPopupPanels(false); normalThumbnailFilterExpanded_=opening;
             EnsureThumbnailCustomFilterEdit(); SetFocus(hwnd_); LayoutThumbnailSearchEdit(); InvalidateImageViewport(); return true;
         }
-        if (hitChrome(chrome.sortButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortButton) {
             const bool opening=!normalThumbnailSortExpanded_; CloseThumbnailPopupPanels(false); normalThumbnailSortExpanded_=opening;
             SetFocus(hwnd_); LayoutThumbnailSearchEdit(); InvalidateImageViewport(); return true;
         }
-        if (hitChrome(chrome.sortAscendingButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortAscending) {
             if (ThumbnailSortSupportsDirection()) SetThumbnailSortDirection(false);
             return true;
         }
-        if (hitChrome(chrome.sortDescendingButton)) {
+        if (action == fasticc::ThumbnailChromeHitAction::SortDescending) {
             if (ThumbnailSortSupportsDirection()) SetThumbnailSortDirection(true);
             return true;
         }
-        if (normalThumbnailFilterExpanded_ && hitChrome(chrome.popupPanel)) { HandleThumbnailFilterPanelClick(chrome,x,y); return true; }
-        if (normalThumbnailSortExpanded_ && hitChrome(chrome.popupPanel)) { HandleThumbnailSortPanelClick(chrome,x,y); return true; }
+        if (normalThumbnailFilterExpanded_ && hitChrome(chrome.popupPanel)) { HandleThumbnailFilterPanelClick(chrome, x, y); return true; }
+        if (normalThumbnailSortExpanded_ && hitChrome(chrome.popupPanel)) { HandleThumbnailSortPanelClick(chrome, x, y); return true; }
         if (normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) {
             CloseThumbnailPopupPanels(true);
             return true;
         }
-        if (hitChrome(chrome.similarityButton)) {
-            auto& filter=folderBrowse_.ThumbnailFilter(); filter.similarityEnabled=!filter.similarityEnabled;
-            if(!filter.similarityEnabled){ normalThumbnailSimilarityGeneration_=folderBrowse_.AdvanceSimilarityGeneration(); normalThumbnailSimilarityRerankPending_=false; }
+        if (action == fasticc::ThumbnailChromeHitAction::SimilarityToggle) {
+            auto& filter = folderBrowse_.ThumbnailFilter(); filter.similarityEnabled = !filter.similarityEnabled;
+            if (!filter.similarityEnabled) { normalThumbnailSimilarityGeneration_ = folderBrowse_.AdvanceSimilarityGeneration(); normalThumbnailSimilarityRerankPending_ = false; }
             ApplyThumbnailFilterMutation(); return true;
         }
-        if (hitChrome(chrome.compareButton)) {
-            if(normalThumbnailSelection_.size()>=2u) OpenNormalThumbnailSelectionInCompare();
+        if (action == fasticc::ThumbnailChromeHitAction::CompareButton) {
+            if (normalThumbnailSelection_.size() >= 2u) OpenNormalThumbnailSelectionInCompare();
             return true;
         }
-        if (ThumbnailSidebarVisibilityProgress()>0.90f && hitChrome(chrome.sidebar)) {
+        if (action == fasticc::ThumbnailChromeHitAction::Sidebar) {
             std::wstring sidebarInfoPath = compareSession_.PanePath()[CompareStorageIndexForPane(pane)];
             if (sidebarInfoPath.empty()) sidebarInfoPath = compareSession_.PanePath()[CompareRoleIndex(CompareRole::Original)];
-            if(const auto hit=ThumbnailSidebarHitAtPointInLayout(chrome,x,y,true,sidebarInfoPath)) {
-                if(hit->chevron) ToggleThumbnailSidebarTreeExpansion(hit->path);
-                else if(!SamePath(hit->path,folderBrowse_.ThumbnailDirectory())) NavigateThumbnailBrowserToFolder(hit->path,true);
+            if (const auto hit = ThumbnailSidebarHitAtPointInLayout(chrome, x, y, true, sidebarInfoPath)) {
+                if (hit->chevron) ToggleThumbnailSidebarTreeExpansion(hit->path);
+                else if (!SamePath(hit->path, folderBrowse_.ThumbnailDirectory())) NavigateThumbnailBrowserToFolder(hit->path, true);
             }
             return true;
         }
-        if (hitChrome(chrome.topBar)) return true;
+        if (action == fasticc::ThumbnailChromeHitAction::TopBarConsumed) return true;
         const auto& folders=ThumbnailBrowserChildFolders();
         const auto candidates=CompareEmptyPickerCandidateIndices(pane);
         const D2D1_RECT_F pickerSide=chrome.grid;

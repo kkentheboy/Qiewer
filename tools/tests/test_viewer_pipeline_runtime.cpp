@@ -64,8 +64,123 @@ void TestThumbnailInputDecisions() {
     CHECK(only && only->neighbor.empty());
 }
 
+void TestThumbnailSharedMechanics() {
+    // 1. CalculateVisibleThumbnailPrefetchEnd
+    CHECK(fasticc::CalculateVisibleThumbnailPrefetchEnd(10, 2, 4, 2) == 8);
+    CHECK(fasticc::CalculateVisibleThumbnailPrefetchEnd(5, 2, 4, 2) == 5);
+    CHECK(fasticc::CalculateVisibleThumbnailPrefetchEnd(10, 2, 4, 0) == 6);
+
+    // 2. CollectVisibleThumbnailPaths
+    const std::vector<std::wstring> candidateFiles{L"img0.jpg", L"img1.jpg", L"img2.jpg"};
+    const auto paths = fasticc::CollectVisibleThumbnailPaths(
+        0, 4, 2, candidateFiles.size(),
+        [&](std::size_t ordinal) { return candidateFiles[ordinal]; });
+    CHECK(paths.size() == 2u);
+    CHECK(paths[0] == L"img0.jpg");
+    CHECK(paths[1] == L"img1.jpg");
+
+    // Range exceeding candidate count
+    const auto pathsCapped = fasticc::CollectVisibleThumbnailPaths(
+        2, 10, 2, candidateFiles.size(),
+        [&](std::size_t ordinal) { return candidateFiles[ordinal]; });
+    CHECK(pathsCapped.size() == 3u);
+    CHECK(pathsCapped[2] == L"img2.jpg");
+
+    // 3. ThumbnailItemAtPoint
+    struct SimpleRect { float left, top, right, bottom; };
+    const auto cellRect = [](std::size_t visible) -> SimpleRect {
+        const float x = static_cast<float>(visible % 2u) * 50.0f;
+        const float y = static_cast<float>(visible / 2u) * 50.0f;
+        return SimpleRect{x, y, x + 40.0f, y + 40.0f};
+    };
+    const auto inside = [](const SimpleRect& r, float px, float py) {
+        return px >= r.left && px <= r.right && py >= r.top && py <= r.bottom;
+    };
+    // Visible capacity 4, first item 10, point (60, 10) hits visible 1 -> item 11
+    const auto hitItem = fasticc::ThumbnailItemAtPoint(10, 4, 20, 60.0f, 10.0f, cellRect, inside);
+    CHECK(hitItem && *hitItem == 11u);
+    // Point (45, 10) falls in the gap
+    const auto missItem = fasticc::ThumbnailItemAtPoint(10, 4, 20, 45.0f, 10.0f, cellRect, inside);
+    CHECK(!missItem);
+
+    // 4. ThumbnailGestureFromModifiers
+    using Gesture = fasticc::ThumbnailSelectionGesture;
+    CHECK(fasticc::ThumbnailGestureFromModifiers(false, false) == Gesture::Single);
+    CHECK(fasticc::ThumbnailGestureFromModifiers(true, false) == Gesture::Toggle);
+    CHECK(fasticc::ThumbnailGestureFromModifiers(false, true) == Gesture::Extend);
+    CHECK(fasticc::ThumbnailGestureFromModifiers(true, true) == Gesture::Extend);
+
+    // 5. ApplyThumbnailSelection
+    std::vector<std::wstring> selection;
+    std::optional<std::size_t> anchor;
+    const std::vector<std::wstring> items{L"0.png", L"1.png", L"2.png", L"3.png"};
+    const auto resolvePath = [&](std::size_t i) -> std::optional<std::wstring> {
+        if (i < items.size()) return items[i];
+        return std::nullopt;
+    };
+    const auto samePath = [](const std::wstring& a, const std::wstring& b) { return a == b; };
+
+    // Single
+    fasticc::ApplyThumbnailSelection(selection, anchor, Gesture::Single, 1, resolvePath, samePath);
+    CHECK(selection.size() == 1u && selection[0] == L"1.png" && anchor && *anchor == 1u);
+
+    // Toggle (add)
+    fasticc::ApplyThumbnailSelection(selection, anchor, Gesture::Toggle, 3, resolvePath, samePath);
+    CHECK(selection.size() == 2u && selection[1] == L"3.png" && anchor && *anchor == 3u);
+
+    // Toggle (remove)
+    fasticc::ApplyThumbnailSelection(selection, anchor, Gesture::Toggle, 1, resolvePath, samePath);
+    CHECK(selection.size() == 1u && selection[0] == L"3.png");
+
+    // Extend from anchor 3 to 1
+    anchor = 3u;
+    fasticc::ApplyThumbnailSelection(selection, anchor, Gesture::Extend, 1, resolvePath, samePath);
+    CHECK(selection.size() == 3u);
+    CHECK(selection[0] == L"1.png" && selection[1] == L"2.png" && selection[2] == L"3.png");
+
+    // 6. HandleThumbnailChromeClick
+    struct DummyChrome {
+        SimpleRect sidebarToggle{0, 0, 10, 10};
+        SimpleRect backButton{10, 0, 20, 10};
+        SimpleRect forwardButton{20, 0, 30, 10};
+        SimpleRect refreshButton{30, 0, 40, 10};
+        SimpleRect searchButton{40, 0, 50, 10};
+        SimpleRect searchRecursiveToggle{50, 0, 60, 10};
+        SimpleRect searchClearButton{60, 0, 70, 10};
+        SimpleRect searchField{70, 0, 100, 10};
+        SimpleRect addressBar{100, 0, 200, 10};
+        SimpleRect compareButton{200, 0, 210, 10};
+        SimpleRect filterButton{210, 0, 220, 10};
+        SimpleRect sortButton{220, 0, 230, 10};
+        SimpleRect sortAscendingButton{230, 0, 240, 10};
+        SimpleRect sortDescendingButton{240, 0, 250, 10};
+        SimpleRect similarityButton{250, 0, 260, 10};
+        SimpleRect popupPanel{200, 20, 300, 100};
+        SimpleRect sidebar{0, 20, 100, 200};
+        SimpleRect topBar{0, 0, 500, 20};
+    };
+    DummyChrome dummy{};
+    fasticc::ThumbnailChromeHitState hitState{};
+    const auto hitDummy = [&](const SimpleRect& r) {
+        return inside(r, 65.0f, 5.0f); // point at searchClearButton
+    };
+    // Without draft query, searchClearButton does not hit, falls back to topBar
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 65.0f, 5.0f, hitState, hitDummy) == fasticc::ThumbnailChromeHitAction::TopBarConsumed);
+    // With draft query, it hits SearchClear
+    hitState.hasDraftQuery = true;
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 65.0f, 5.0f, hitState, hitDummy) == fasticc::ThumbnailChromeHitAction::SearchClear);
+
+    // Popup clicks
+    hitState.filterExpanded = true;
+    const auto hitPopup = [&](const SimpleRect& r) {
+        return inside(r, 250.0f, 50.0f); // inside popupPanel
+    };
+    CHECK(fasticc::HandleThumbnailChromeClick(dummy, 250.0f, 50.0f, hitState, hitPopup) == fasticc::ThumbnailChromeHitAction::FilterPanel);
+}
+
 int main() {
     TestThumbnailInputDecisions();
+    TestThumbnailSharedMechanics();
     TestIndependentLanes();
     TestLaneCancellationDoesNotPoisonOthers();
     TestWindowLifecycleInvalidatesAllLanes();
