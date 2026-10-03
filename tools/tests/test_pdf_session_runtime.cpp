@@ -160,8 +160,202 @@ void TestCacheCommitSupersedesPageWork() {
     CHECK(!s.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::PagePreview,ticket,[] { return true; }));
 }
 }
+
+void TestInactiveDocumentLifecycle() {
+    PdfSessionRuntime s;
+    fasticc::FileIdentityRecord identityA{};
+    identityA.valid = true;
+    identityA.fileSize = 1024000;
+    identityA.volumeSerialNumber = 12345;
+    identityA.fileIndex = 67890;
+    identityA.hasStableFileId = true;
+    identityA.logicalPathKey = fasticc::MakeLogicalPathKey(L"docA.pdf", fasticc::FullPath(L"."));
+
+    const auto gen = s.BeginDocumentOpen(L"docA.pdf", 0u);
+    s.CommitPageIndex(17u);
+    s.SetFit(false);
+    s.SetZoom(2.5f);
+
+    auto img17 = Image(2200u);
+    auto img16 = Image(1800u);
+    s.StorePageCache(17u, img17, gen);
+    s.StorePageCache(16u, img16, gen);
+
+    // Also populate a search state to verify it is NOT preserved
+    const auto search = s.BeginSearch(L"secret");
+    CHECK(s.SearchPanelActive());
+
+    // Normal navigation exit preserving inactive record
+    s.ExitDocumentSession(true, &identityA, 120.0f, -50.0f);
+    CHECK(!s.DocumentActive());
+    CHECK(!s.Session());
+    CHECK(!s.SearchPanelActive());
+    CHECK(s.SearchQuery().empty());
+    CHECK(s.InactiveRecordCount() == 1u);
+    CHECK(s.HasInactiveRecord(L"docA.pdf"));
+    CHECK(!s.FindPageCache(17u)); // Active cache cleared
+
+    auto peeked = s.PeekInactiveRecord(L"docA.pdf", identityA);
+    CHECK(peeked.has_value());
+    CHECK(peeked->pageIndex == 17u);
+    CHECK(peeked->zoom == 2.5f);
+    CHECK(!peeked->fit);
+    CHECK(peeked->panX == 120.0f);
+    CHECK(peeked->panY == -50.0f);
+    CHECK(peeked->pages.size() == 2u);
+
+    // Return to docA and restore
+    std::uint32_t restoredPage = 0u;
+    float restoredZoom = 1.0f;
+    bool restoredFit = true;
+    float restoredPanX = 0.0f, restoredPanY = 0.0f;
+
+    CHECK(s.RestoreInactiveDocument(L"docA.pdf", identityA, 50u,
+        restoredPage, restoredZoom, restoredFit, restoredPanX, restoredPanY));
+
+    CHECK(restoredPage == 17u);
+    CHECK(restoredZoom == 2.5f);
+    CHECK(!restoredFit);
+    CHECK(restoredPanX == 120.0f);
+    CHECK(restoredPanY == -50.0f);
+    CHECK(s.PageIndex() == 17u);
+    CHECK(!s.Fit());
+    CHECK(s.Zoom() == 2.5f);
+    CHECK(s.FindPageCache(17u) == img17);
+    CHECK(s.FindPageCache(16u) == img16);
+    CHECK(s.InactiveRecordCount() == 0u); // Moved out of inactive records
+}
+
+void TestInactiveDocumentIdentityValidation() {
+    PdfSessionRuntime s;
+    fasticc::FileIdentityRecord original{};
+    original.valid = true;
+    original.fileSize = 50000;
+    original.volumeSerialNumber = 1;
+    original.fileIndex = 2;
+    original.hasStableFileId = true;
+    original.logicalPathKey = fasticc::MakeLogicalPathKey(L"ident.pdf", fasticc::FullPath(L"."));
+
+    const auto gen = s.BeginDocumentOpen(L"ident.pdf", 0u);
+    s.CommitPageIndex(5u);
+    s.StorePageCache(5u, Image(), gen);
+    s.ExitDocumentSession(true, &original, 10.0f, 20.0f);
+    CHECK(s.InactiveRecordCount() == 1u);
+
+    // 1. Unknown / invalid identity must reject
+    fasticc::FileIdentityRecord invalidIdentity{};
+    invalidIdentity.valid = false;
+    CHECK(!s.PeekInactiveRecord(L"ident.pdf", invalidIdentity).has_value());
+
+    std::uint32_t page = 0u; float zoom = 1.0f; bool fit = true; float px = 0.0f, py = 0.0f;
+    CHECK(!s.RestoreInactiveDocument(L"ident.pdf", invalidIdentity, 10u, page, zoom, fit, px, py));
+    CHECK(s.InactiveRecordCount() == 1u); // Unchanged
+
+    // 2. Changed identity (e.g. modified file size/index) must reject and drop stale record
+    fasticc::FileIdentityRecord modified = original;
+    modified.fileSize += 100;
+    CHECK(!s.PeekInactiveRecord(L"ident.pdf", modified).has_value());
+    CHECK(!s.RestoreInactiveDocument(L"ident.pdf", modified, 10u, page, zoom, fit, px, py));
+    CHECK(s.InactiveRecordCount() == 0u); // Stale record purged
+}
+
+void TestInactiveDocumentPageCountClamp() {
+    PdfSessionRuntime s;
+    fasticc::FileIdentityRecord id{};
+    id.valid = true;
+    id.fileSize = 1000;
+    id.volumeSerialNumber = 1;
+    id.fileIndex = 10;
+    id.hasStableFileId = true;
+    id.logicalPathKey = fasticc::MakeLogicalPathKey(L"clamp.pdf", fasticc::FullPath(L"."));
+
+    s.BeginDocumentOpen(L"clamp.pdf", 0u);
+    s.CommitPageIndex(25u);
+    s.ExitDocumentSession(true, &id, 0.0f, 0.0f);
+
+    // Returning to a document that now only has 10 pages must clamp pageIndex to 0
+    std::uint32_t page = 99u; float zoom = 1.0f; bool fit = true; float px = 0.0f, py = 0.0f;
+    CHECK(s.RestoreInactiveDocument(L"clamp.pdf", id, 10u, page, zoom, fit, px, py));
+    CHECK(page == 0u);
+}
+
+void TestInactiveDocumentCapacityAndTtl() {
+    PdfSessionRuntime s;
+    s.SetMaxInactiveDocuments(2u);
+
+    auto makeId = [](const std::wstring& path, std::uint64_t fileIdx) {
+        fasticc::FileIdentityRecord id{};
+        id.valid = true;
+        id.fileSize = 1000;
+        id.volumeSerialNumber = 1;
+        id.fileIndex = fileIdx;
+        id.hasStableFileId = true;
+        id.logicalPathKey = fasticc::MakeLogicalPathKey(path, fasticc::FullPath(L"."));
+        return id;
+    };
+
+    auto id1 = makeId(L"1.pdf", 1);
+    auto id2 = makeId(L"2.pdf", 2);
+    auto id3 = makeId(L"3.pdf", 3);
+
+    // Open & exit 1.pdf
+    s.BeginDocumentOpen(L"1.pdf", 0u);
+    s.ExitDocumentSession(true, &id1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    // Open & exit 2.pdf
+    s.BeginDocumentOpen(L"2.pdf", 0u);
+    s.ExitDocumentSession(true, &id2);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    CHECK(s.InactiveRecordCount() == 2u);
+    CHECK(s.HasInactiveRecord(L"1.pdf"));
+    CHECK(s.HasInactiveRecord(L"2.pdf"));
+
+    // Open & exit 3.pdf -> capacity 2 exceeded, oldest (1.pdf) must be evicted!
+    s.BeginDocumentOpen(L"3.pdf", 0u);
+    s.ExitDocumentSession(true, &id3);
+
+    CHECK(s.InactiveRecordCount() == 2u);
+    CHECK(!s.HasInactiveRecord(L"1.pdf")); // Evicted
+    CHECK(s.HasInactiveRecord(L"2.pdf"));
+    CHECK(s.HasInactiveRecord(L"3.pdf"));
+
+    // TTL expiry: set TTL to 0 seconds, trigger prune via SetMaxInactiveDocuments
+    s.SetInactiveTtl(std::chrono::seconds(0));
+    CHECK(s.InactiveRecordCount() == 0u); // Expired records pruned
+}
+
+void TestInactiveDocumentInvalidation() {
+    PdfSessionRuntime s;
+    fasticc::FileIdentityRecord id{};
+    id.valid = true;
+    id.fileSize = 1000;
+    id.volumeSerialNumber = 1;
+    id.fileIndex = 1;
+    id.hasStableFileId = true;
+    id.logicalPathKey = fasticc::MakeLogicalPathKey(L"inv.pdf", fasticc::FullPath(L"."));
+
+    s.BeginDocumentOpen(L"inv.pdf", 0u);
+    s.ExitDocumentSession(true, &id);
+    CHECK(s.HasInactiveRecord(L"inv.pdf"));
+
+    s.InvalidateInactiveRecord(L"inv.pdf");
+    CHECK(!s.HasInactiveRecord(L"inv.pdf"));
+
+    s.BeginDocumentOpen(L"inv.pdf", 0u);
+    s.ExitDocumentSession(true, &id);
+    CHECK(s.InactiveRecordCount() == 1u);
+
+    s.ClearAllInactiveRecords();
+    CHECK(s.InactiveRecordCount() == 0u);
+}
+
 int main() {
     TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
+    TestInactiveDocumentLifecycle(); TestInactiveDocumentIdentityValidation();
+    TestInactiveDocumentPageCountClamp(); TestInactiveDocumentCapacityAndTtl();
+    TestInactiveDocumentInvalidation();
     return failures==0?0:1;
 }

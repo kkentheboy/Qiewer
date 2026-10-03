@@ -690,6 +690,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_advanced_preview_shutdown_budget_contract.py")
     add_test(NAME QiewerDeferredPreview2DContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_b4_deferred_preview_2d.py")
+    add_test(NAME QiewerPdfShortReturnContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_b5_pdf_short_return.py")
     add_test(NAME QiewerUiInteractionContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ui_interaction_contract.py")
     add_test(NAME QiewerUiStateCleanupRegressionContract
@@ -1568,6 +1570,8 @@ add_executable(QiewerPdfSessionRuntimeTests
     tools/tests/test_pdf_session_runtime.cpp
     src/pdf_async_runtime.cpp
     src/ui_async_gate.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerPdfSessionRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerPdfSessionRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

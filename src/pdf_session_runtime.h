@@ -1,10 +1,13 @@
 #pragma once
 #include "image_types.h"
+#include "file_identity.h"
+#include "path_utils.h"
 #include "pdf_async_runtime.h"
 #include "pdf_document.h"
 #include "pdf_text_search.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -38,6 +41,25 @@ struct PdfTextWork {
 };
 class PdfSessionRuntime {
 public:
+    struct PageCacheEntry {
+        std::shared_ptr<DecodedImage> image;
+        std::uint64_t lastUseSerial=0u;
+    };
+    struct InactiveDocumentRecord {
+        std::wstring path;
+        LogicalPathKey pathKey;
+        FileIdentityRecord identity{};
+        std::uint32_t pageIndex=0u;
+        float zoom=1.0f;
+        bool fit=true;
+        float panX=0.0f;
+        float panY=0.0f;
+        std::unordered_map<std::uint32_t, PageCacheEntry> pages;
+        std::uint64_t lastUseSerial=0u;
+        std::chrono::steady_clock::time_point lastReturnUse{};
+        std::size_t totalBytes=0u;
+    };
+
     // ---- Read-only core session state. Mutations go through behavior methods. ----
     bool DocumentActive() const noexcept { return documentActive_; }
     bool PageBusy() const noexcept { return pageBusy_; }
@@ -98,16 +120,61 @@ public:
         ClearPageCache();
         searchBusy_=false; hasText_=false; textPages_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
     }
-    void ExitDocumentSession() {
+    void ExitDocumentSession(bool preserveInactive = false,
+                             const FileIdentityRecord* identity = nullptr,
+                             float panX = 0.0f, float panY = 0.0f) {
         CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
         CancelToken(photoshopCancel_); CancelToken(exportCancel_); CancelToken(textCancel_);
         ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
         documentActive_=false; pageSelectionActive_=false; pageBusy_=false; thumbnailBatchBusy_=false;
         photoshopBusy_=false; exportBusy_=false; searchBusy_=false; searchPanelActive_=false; hasText_=false;
         wheelRemainder_=0; pendingPageIndex_.reset(); queuedPageRequest_.reset(); textPages_.clear(); textStatusError_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
+        const std::wstring exitedPath = document_.path;
         document_={}; session_.reset(); displayedPreviewEdge_=0u; pageSelection_.clear(); selectionAnchor_.reset();
         galleryPrefetchPending_=false; thumbnailGpuPromotionQueue_.clear();
+
+        if (preserveInactive && identity && identity->valid && !exitedPath.empty()) {
+            InactiveDocumentRecord record;
+            record.path = exitedPath;
+            record.pathKey = identity->logicalPathKey.empty() ? ResolvePathKey(exitedPath) : identity->logicalPathKey;
+            record.identity = *identity;
+            record.pageIndex = pageIndex_;
+            record.zoom = zoom_;
+            record.fit = fit_;
+            record.panX = panX;
+            record.panY = panY;
+            record.lastReturnUse = std::chrono::steady_clock::now();
+
+            {
+                std::lock_guard<std::mutex> lock(pageCacheMutex_);
+                record.pages = std::move(pageCache_);
+                record.lastUseSerial = pageCacheUseSerial_;
+                pageCache_.clear();
+                pagePrefetchInFlight_.clear();
+                pageCacheUseSerial_ = 0u;
+                protectedCurrentPage_.reset();
+                pageCacheGeneration_.reset();
+            }
+
+            record.totalBytes = 0u;
+            for (const auto& pair : record.pages) {
+                record.totalBytes += CalculateImageBytes(pair.second.image.get());
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(inactiveMutex_);
+                for (auto it = inactiveRecords_.begin(); it != inactiveRecords_.end(); ++it) {
+                    if (it->pathKey == record.pathKey) {
+                        inactiveRecords_.erase(it);
+                        break;
+                    }
+                }
+                inactiveRecords_.push_back(std::move(record));
+                PruneInactiveRecordsLocked(std::chrono::steady_clock::now());
+            }
+        } else {
         ClearPageCache();
+    }
     }
     void ApplyPageDescriptors(const std::vector<std::pair<std::uint32_t,PdfPageDescriptor>>& descriptors) {
         for (const auto& entry : descriptors) {
@@ -398,11 +465,156 @@ public:
     std::size_t ExportTotal() const noexcept { return exportTotal_; }
     void SetExportTotal(std::size_t value) noexcept { exportTotal_ = value; }
 
+    static LogicalPathKey ResolvePathKey(const std::wstring& path, const LogicalPathKey* known = nullptr) {
+        if (known && !known->empty()) return *known;
+        auto key = MakeLogicalPathKey(path, L"");
+        if (key.empty()) key = MakeLogicalPathKey(path, FullPath(L"."));
+        return key;
+    }
+
+    bool HasInactiveRecord(const std::wstring& path) const {
+        const auto key = ResolvePathKey(path);
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        for (const auto& r : inactiveRecords_) {
+            if (r.pathKey == key) return true;
+        }
+        return false;
+    }
+
+    std::optional<InactiveDocumentRecord> PeekInactiveRecord(
+        const std::wstring& path,
+        const FileIdentityRecord& currentIdentity) const {
+        if (!currentIdentity.valid) return std::nullopt;
+        const auto key = ResolvePathKey(path, &currentIdentity.logicalPathKey);
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& r : inactiveRecords_) {
+            if (r.pathKey == key) {
+                if (now - r.lastReturnUse > inactiveTtl_) return std::nullopt;
+                if (SameFileIdentity(r.identity, currentIdentity)) {
+                    return r;
+                }
+                return std::nullopt;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool RestoreInactiveDocument(
+        const std::wstring& path,
+        const FileIdentityRecord& currentIdentity,
+        std::uint32_t pageCount,
+        std::uint32_t& restoredPageIndex,
+        float& restoredZoom,
+        bool& restoredFit,
+        float& restoredPanX,
+        float& restoredPanY) {
+        if (!currentIdentity.valid) return false;
+        const auto key = ResolvePathKey(path, &currentIdentity.logicalPathKey);
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = inactiveRecords_.begin(); it != inactiveRecords_.end(); ++it) {
+            if (it->pathKey == key) {
+                if (now - it->lastReturnUse > inactiveTtl_ || !SameFileIdentity(it->identity, currentIdentity)) {
+                    inactiveRecords_.erase(it);
+                    return false;
+                }
+                auto record = std::move(*it);
+                inactiveRecords_.erase(it);
+
+                restoredPageIndex = (pageCount > 0u && record.pageIndex < pageCount)
+                    ? record.pageIndex : 0u;
+                restoredZoom = std::clamp(record.zoom, 0.01f, 64.0f);
+                restoredFit = record.fit;
+                restoredPanX = record.panX;
+                restoredPanY = record.panY;
+
+                {
+                    std::lock_guard<std::mutex> cacheLock(pageCacheMutex_);
+                    pageCache_ = std::move(record.pages);
+                    pageCacheUseSerial_ = record.lastUseSerial;
+                    pageCacheGeneration_ = generation_;
+                    protectedCurrentPage_ = restoredPageIndex;
+                }
+                CommitPageIndex(restoredPageIndex);
+                fit_ = restoredFit;
+                zoom_ = restoredZoom;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void InvalidateInactiveRecord(const std::wstring& path) {
+        const auto key = ResolvePathKey(path);
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        for (auto it = inactiveRecords_.begin(); it != inactiveRecords_.end();) {
+            if (it->pathKey == key) it = inactiveRecords_.erase(it);
+            else ++it;
+        }
+    }
+
+    void ClearAllInactiveRecords() {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        inactiveRecords_.clear();
+    }
+
+    std::size_t InactiveRecordCount() const {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        return inactiveRecords_.size();
+    }
+
+    void SetMaxInactiveDocuments(std::size_t count) noexcept {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        maxInactiveDocuments_ = count;
+        PruneInactiveRecordsLocked(std::chrono::steady_clock::now());
+    }
+
+    std::size_t MaxInactiveDocuments() const noexcept {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        return maxInactiveDocuments_;
+    }
+
+    void SetInactiveTtl(std::chrono::seconds ttl) noexcept {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        inactiveTtl_ = ttl;
+        PruneInactiveRecordsLocked(std::chrono::steady_clock::now());
+    }
+
+    std::chrono::seconds InactiveTtl() const noexcept {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        return inactiveTtl_;
+    }
+
+    static std::size_t CalculateImageBytes(const DecodedImage* img) noexcept {
+        if (!img) return 0u;
+        if (!img->srgbPixels.empty()) return img->srgbPixels.size();
+        return static_cast<std::size_t>(img->width) * img->height * 4u;
+    }
+
+    std::size_t TotalActiveCacheBytes() const {
+        std::lock_guard<std::mutex> lock(pageCacheMutex_);
+        std::size_t total = 0u;
+        for (const auto& pair : pageCache_) {
+            total += CalculateImageBytes(pair.second.image.get());
+        }
+        return total;
+    }
+
+    std::size_t TotalInactiveBytes() const {
+        std::lock_guard<std::mutex> lock(inactiveMutex_);
+        std::size_t total = 0u;
+        for (const auto& r : inactiveRecords_) {
+            total += r.totalBytes;
+        }
+        return total;
+    }
+
+    std::size_t TotalCachedBytes() const {
+        return TotalActiveCacheBytes() + TotalInactiveBytes();
+    }
+
 private:
-    struct PageCacheEntry {
-        std::shared_ptr<DecodedImage> image;
-        std::uint64_t lastUseSerial=0u;
-    };
     static void CancelToken(const std::shared_ptr<std::atomic<bool>>& token) {
         if (token) token->store(true,std::memory_order_relaxed);
     }
@@ -438,6 +650,27 @@ private:
     std::shared_ptr<std::atomic<bool>> exportCancel_=FreshToken();
     std::shared_ptr<std::atomic<bool>> textCancel_=FreshToken();
     std::uint64_t searchGeneration_=0u;
+    void PruneInactiveRecordsLocked(std::chrono::steady_clock::time_point now) {
+        for (auto it = inactiveRecords_.begin(); it != inactiveRecords_.end();) {
+            if (now - it->lastReturnUse > inactiveTtl_) {
+                it = inactiveRecords_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (inactiveRecords_.size() > maxInactiveDocuments_) {
+            auto oldest = inactiveRecords_.begin();
+            for (auto it = inactiveRecords_.begin() + 1; it != inactiveRecords_.end(); ++it) {
+                if (it->lastReturnUse < oldest->lastReturnUse) oldest = it;
+            }
+            inactiveRecords_.erase(oldest);
+        }
+    }
+
+    mutable std::mutex inactiveMutex_;
+    std::vector<InactiveDocumentRecord> inactiveRecords_;
+    std::size_t maxInactiveDocuments_ = 2u;
+    std::chrono::seconds inactiveTtl_{30};
     std::size_t photoshopCompleted_=0u, photoshopTotal_=0u, exportCompleted_=0u, exportTotal_=0u;
 };
 } // namespace fasticc

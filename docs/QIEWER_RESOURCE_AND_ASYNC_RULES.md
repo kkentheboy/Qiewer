@@ -138,6 +138,14 @@ raster. Lookup/prefetch eligibility shares the requested-edge and known-aspect
 check. This item-count policy does not introduce a PDF byte budget or change
 worker-local quotas.
 
+When navigating away from a PDF session under normal browsing, `PdfSessionRuntime` moves
+its page working set and view bookmark into an `InactiveDocumentRecord` bounded by LRU
+(maximum 2 inactive documents, 30s idle TTL). The backend `PdfDocumentSession` is released
+immediately to free worker threads and COM resources (preventing false worker retention).
+Upon short-term return with matching verified `FileIdentityRecord`, the document is re-opened
+for fresh structural metadata, but already-cached page rasters skip `RenderPreview`, allowing
+instant return without redundant decoding.
+
 ## 6.5 DeferredPreview2D retained CPU working set
 
 `AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):

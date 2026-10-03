@@ -1666,6 +1666,7 @@ struct EditWorkspacePreparedResult {
 
 struct PdfAsyncResult {
     fasticc::PdfAsyncKind kind = fasticc::PdfAsyncKind::FolderPreview;
+    bool reusedFromInactive = false;
     std::uint64_t generation = 0u;
     fasticc::UiAsyncTicket ticket;
     // Operation generation is independent from the document lifetime. It keeps
@@ -6795,6 +6796,7 @@ public:
         KillTimer(hwnd_, kToolbarAutoHideIdleTimerId);
         shutdownPhase_.store(1u, std::memory_order_release); // cancel requested
         shuttingDown_.store(true);
+        pdfRuntime_.ClearAllInactiveRecords();
         fasticc::CloseAsyncOwners(
             folderBrowse_, ocrAsyncGate_, monitorColorAsyncGate_, viewerPipeline_,
             pdfRuntime_.Async(), compareSession_.Async(), temporaryGroupRuntime_, editWorkspaceRuntime_);
@@ -31373,6 +31375,9 @@ void RefreshUiFeedbackTicker() {
             }
         }
         imageCache_.InvalidateCpuPaths(pathMatches);
+        for (const auto& path : paths) {
+            pdfRuntime_.InvalidateInactiveRecord(path);
+        }
     }
 
     void InvalidateCachedPath(const std::wstring& path) {
@@ -31389,6 +31394,9 @@ void RefreshUiFeedbackTicker() {
         if (clipboardPasteBusy_) {
             ShowToast(L"正在粘贴剪贴板图片，请稍候");
             return;
+        }
+        if (pdfRuntime_.DocumentActive()) {
+            pdfRuntime_.InvalidateInactiveRecord(CurrentSourcePath());
         }
         if (files_.empty() || currentIndex_ >= files_.size()) return;
         if (!ConfirmSaveOrDiscardEdits()) return;
@@ -35240,6 +35248,24 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
+    void ExitPdfDocument(bool preserveInactive = true) {
+        if (!pdfRuntime_.DocumentActive()) return;
+        CancelPdfAsyncOperations();
+        if (pdfRuntime_.PageSelectionActive()) {
+            ExitPdfPageSelectionImmediate();
+        }
+        ClearPdfThumbnailCache();
+        fasticc::FileIdentityRecord identity{};
+        if (preserveInactive) {
+            identity = FastFileIdentity(pdfRuntime_.Document().path);
+        }
+        pdfRuntime_.ExitDocumentSession(
+            preserveInactive && identity.valid,
+            identity.valid ? &identity : nullptr,
+            panX_, panY_);
+        loadStatusOverlayText_.clear();
+    }
+
     void CancelPdfPageSelection() {
         if (!pdfRuntime_.PageSelectionActive()) return;
         if (pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy()) {
@@ -35710,6 +35736,9 @@ void RefreshUiFeedbackTicker() {
 
     void EnterPdfDocument(const std::wstring& path, std::uint32_t initialPage = 0u) {
         if (path.empty() || !fasticc::IsPdfDocumentPath(path) || shuttingDown_.load()) return;
+        if (pdfRuntime_.DocumentActive() && !SamePath(pdfRuntime_.Document().path, path)) {
+            ExitPdfDocument(true);
+        }
         CancelPendingForegroundPresentation();
         CancelPdfAsyncOperations();
         if (advancedPreviewHost_.AdvancedActive()) ExitAdvancedPreview();
@@ -35723,6 +35752,20 @@ void RefreshUiFeedbackTicker() {
         HideThumbnailSearchEdit();
         ClearPdfThumbnailCache();
         BeginToolbarContentTransition();
+
+        const fasticc::FileIdentityRecord currentIdentity = FastFileIdentity(path);
+        const auto inactiveOpt = pdfRuntime_.PeekInactiveRecord(path, currentIdentity);
+        std::shared_ptr<fasticc::DecodedImage> candidateCachedImage;
+        if (inactiveOpt) {
+            if (initialPage == 0u) {
+                initialPage = inactiveOpt->pageIndex;
+            }
+            const auto pageIt = inactiveOpt->pages.find(initialPage);
+            if (pageIt != inactiveOpt->pages.end() && pageIt->second.image) {
+                candidateCachedImage = pageIt->second.image;
+            }
+        }
+
         const std::uint64_t generation = pdfRuntime_.BeginDocumentOpen(path, initialPage);
         pdfScrollIndicatorActive_ = false;
         pdfScrollIndicatorStartedAt_ = 0u;
@@ -35735,7 +35778,7 @@ void RefreshUiFeedbackTicker() {
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back([this, generation, ticket, path, initialPage,
-                    initialPreviewEdge, cancel]() {
+                    initialPreviewEdge, cancel, candidateCachedImage]() {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 auto result = std::make_unique<PdfAsyncResult>();
                 result->kind = fasticc::PdfAsyncKind::OpenDocument;
@@ -35757,9 +35800,26 @@ void RefreshUiFeedbackTicker() {
                         result->document.pages[result->pageIndex] = descriptor;
                         result->pageDescriptors.emplace_back(result->pageIndex, descriptor);
                     }
-                    if (result->error.empty())
+                    if (result->error.empty()) {
+                        if (candidateCachedImage && result->pageIndex == initialPage &&
+                            fasticc::PdfSessionRuntime::PageImageMeetsPreview(*candidateCachedImage, result->previewEdge, descriptor)) {
+                            result->image = candidateCachedImage;
+                            result->reusedFromInactive = true;
+                            fasticc::AppendDiagnosticLog(
+                                L"PDF_RETURN_REUSE",
+                                L"action=reuse_cached_page path=" + path +
+                                L" page=" + std::to_wstring(result->pageIndex));
+                        } else {
                         result->session->RenderPreview(result->pageIndex, result->previewEdge,
                             result->image, result->error, cancel.get(), true);
+                            if (candidateCachedImage) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"PDF_RETURN_REUSE",
+                                    L"action=render_upgrade path=" + path +
+                                    L" page=" + std::to_wstring(result->pageIndex));
+                            }
+                        }
+                    }
                 }
                 if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
                 if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::OpenDocument, ticket, [this, &result]() {
@@ -36262,7 +36322,7 @@ void RefreshUiFeedbackTicker() {
             pdfRuntime_.ApplyPageDescriptors(descriptors);
         };
         switch (result->kind) {
-            case fasticc::PdfAsyncKind::OpenDocument:
+            case fasticc::PdfAsyncKind::OpenDocument: {
                 if (!result->error.empty() || !result->session || result->document.PageCount() == 0u || !result->image) {
                     pdfRuntime_.FailDocumentOpen(); loadStatusOverlayText_.clear();
                     LayoutToolbarButtons(); UpdateToolbarState();
@@ -36271,9 +36331,30 @@ void RefreshUiFeedbackTicker() {
                 }
                 pdfRuntime_.CompleteDocumentOpen(std::move(result->session), std::move(result->document), result->pageIndex);
                 applyDescriptors(result->pageDescriptors);
+
+                std::uint32_t restoredPage = result->pageIndex;
+                float restoredZoom = 1.0f;
+                bool restoredFit = true;
+                float restoredPanX = 0.0f, restoredPanY = 0.0f;
+                const fasticc::FileIdentityRecord identity = FastFileIdentity(result->path);
+                const bool restored = pdfRuntime_.RestoreInactiveDocument(
+                    result->path, identity, pdfRuntime_.Document().PageCount(),
+                    restoredPage, restoredZoom, restoredFit, restoredPanX, restoredPanY);
+
                 DisplayPdfPageImage(result->image, false, result->previewEdge);
+                if (restored) {
+                    pdfRuntime_.SetFit(restoredFit);
+                    pdfRuntime_.SetZoom(restoredZoom);
+                    fitMode_ = restoredFit;
+                    actualZoom_ = restoredZoom;
+                    zoomTarget_ = restoredZoom;
+                    panX_ = restoredPanX;
+                    panY_ = restoredPanY;
+                    ClampPan();
+                }
                 QueuePdfTextDocumentExtraction();
                 LayoutToolbarButtons(); UpdateToolbarState(); return;
+            }
             case fasticc::PdfAsyncKind::PagePreview: {
                 if (result->operationGeneration != pdfRuntime_.PageRequestGeneration()) return;
                 applyDescriptors(result->pageDescriptors);
@@ -36581,6 +36662,9 @@ void RefreshUiFeedbackTicker() {
         pendingModelLightOrbitDx_ = pendingModelLightOrbitDy_ = 0.0f;
         pendingModelPreviewCommand_.reset();
         modelStaticPreviewActive_ = false;
+        if (pdfRuntime_.DocumentActive() && !fasticc::IsPdfDocumentPath(requestedPath)) {
+            ExitPdfDocument(true);
+        }
         // Keep the previous complete presentation and its identity while the new
         // logical target loads. Edit paths are blocked by currentImageMatchesSource_.
         // The window title reflects the accepted logical target immediately.

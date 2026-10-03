@@ -122,6 +122,15 @@ speculative worker targets cannot change it. Opening another document, failing
 an open or exiting releases local pages and reservations. Old document results
 remain subject to the owner's generation and receiver currentness checks.
 
+When navigating away from an active PDF document (B5 short-return policy), `PdfSessionRuntime`
+preserves a bounded `InactiveDocumentRecord` (capped at 2 inactive documents, 30s TTL).
+The record retains the verified `LogicalPathKey`, `FileIdentityRecord`, last-viewed `pageIndex`,
+view bookmark (`zoom`, `fit`, `pan`), and the decoded CPU page working set. The active backend
+session is fully closed and released upon exit, avoiding false retention of worker sessions.
+Returning to the same PDF re-opens the document through the backend to obtain authorative
+metadata (increasing open count), but skips rendering when the cached page meets requested quality
+(render count stays constant), restoring the page index and view bookmarks immediately.
+
 A Document may contain raster, group, text, smart-object-like/provenance/fallback structures as supported by the importing adapter. Lack of a normalized representation must produce an explicit unsupported/fallback path rather than inventing fidelity.
 
 ## 8. Save authority
