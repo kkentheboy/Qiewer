@@ -24,6 +24,10 @@ MANUAL_GATES = {
     "test_png_corpus.py": "External PNG corpus acceptance; requires local corpus assets.",
     "test_png_worker.py": "Local PNG worker/corpus diagnostic utility.",
     "test_png_edit_save.py": "Local PNG edit/save corpus acceptance utility.",
+    "test_raster_viewport_navigation.py": "Bounded production browse test with real samples and project-local settings.",
+    "test_fast_thumbnail_settle.py": "Interactive test exercising Shell cached thumbnail feedback followed by settled raster decode.",
+    "test_b2_psd_gpu_cache.py": "Interactive production PSD composite load and return GPU cache verification test.",
+    "test_b3_raw_preview_cache.py": "Interactive production RAW preview reuse and return GPU cache verification test.",
 }
 
 

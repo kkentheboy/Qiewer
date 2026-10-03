@@ -318,11 +318,32 @@ static TextureImagePtr LoadTextureMemory(const void* data,size_t size,const std:
     return LoadWicMemory(data,size,label);
 }
 
+static std::atomic<std::uint64_t> gHdrDecodeCount{0};
+static std::atomic<std::uint64_t> gTextureDecodeCount{0};
+
+LoaderMetrics GetLoaderMetrics() {
+    LoaderMetrics m;
+    m.hdrDecodeCount = gHdrDecodeCount.load(std::memory_order_relaxed);
+    m.textureDecodeCount = gTextureDecodeCount.load(std::memory_order_relaxed);
+    m.totalBrowse2DDecodeCount = m.hdrDecodeCount + m.textureDecodeCount;
+    return m;
+}
+
+void ResetLoaderMetrics() {
+    gHdrDecodeCount.store(0, std::memory_order_relaxed);
+    gTextureDecodeCount.store(0, std::memory_order_relaxed);
+}
+
 static bool IsImageExt(const std::wstring& ext) {
     return ext==L".png"||ext==L".jpg"||ext==L".jpeg"||ext==L".bmp"||ext==L".tif"||ext==L".tiff"||ext==L".tga"||ext==L".dds";
 }
 
-bool LoadTexturePreview(const std::wstring& path,TextureImagePtr& out,std::wstring& error){out=LoadTextureFile(path);if(!out||out->empty()){error=L"无法解码这张 TGA/DDS 图片。";return false;}return true;}
+bool LoadTexturePreview(const std::wstring& path,TextureImagePtr& out,std::wstring& error){
+    gTextureDecodeCount.fetch_add(1, std::memory_order_relaxed);
+    out=LoadTextureFile(path);
+    if(!out||out->empty()){error=L"无法解码这张 TGA/DDS 图片。";return false;}
+    return true;
+}
 
 // ---- ufbx ------------------------------------------------------------------
 
@@ -992,7 +1013,14 @@ static bool LoadRadianceHdr(const std::wstring&path,HdrImageData&out,std::wstrin
     }catch(const std::bad_alloc&){error=L"HDR 解码内存不足。";return false;}catch(...){error=L"HDR 解码失败。";return false;}
 }
 
-bool LoadHdrImage(const std::wstring&path,HdrImageData&out,std::wstring&formatLabel,std::wstring&error,const pbr::CancelFn& cancelled){const std::wstring ext=LowerExt(path);if(ext==L".exr"){formatLabel=L"EXR";return LoadExrFile(path,out,error,cancelled);}if(ext==L".hdr"||ext==L".pic"){formatLabel=L"HDR";return LoadRadianceHdr(path,out,error,cancelled);}error=L"不支持的 HDR 图像格式。";return false;}
+bool LoadHdrImage(const std::wstring&path,HdrImageData&out,std::wstring&formatLabel,std::wstring&error,const pbr::CancelFn& cancelled){
+    gHdrDecodeCount.fetch_add(1, std::memory_order_relaxed);
+    const std::wstring ext=LowerExt(path);
+    if(ext==L".exr"){formatLabel=L"EXR";return LoadExrFile(path,out,error,cancelled);}
+    if(ext==L".hdr"||ext==L".pic"){formatLabel=L"HDR";return LoadRadianceHdr(path,out,error,cancelled);}
+    error=L"不支持的 HDR 图像格式。";
+    return false;
+}
 
 static bool ProbeExrEnvironment(const std::wstring& path,bool& explicitLatLong,bool& ratioHint) {
     explicitLatLong=false;ratioHint=false;try {const std::string utf8=WideToUtf8(path);OPENEXR_IMF_NAMESPACE::InputFile file(utf8.c_str());const auto dw=file.header().dataWindow();const int64_t w=(int64_t)dw.max.x-dw.min.x+1,h=(int64_t)dw.max.y-dw.min.y+1;if(w<=0||h<=0||w>(int64_t)kMaxHdrPreviewEdge||h>(int64_t)kMaxHdrPreviewEdge||static_cast<uint64_t>(w)*static_cast<uint64_t>(h)>kMaxHdrPreviewPixels)return false;explicitLatLong=HeaderHasLatLongEnvmap(file.header());ratioHint=std::abs((double)w/(double)h-2.0)<0.08;return true;} catch (...) { return false; }

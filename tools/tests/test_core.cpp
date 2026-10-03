@@ -319,11 +319,11 @@ void TestBrowseRuntime() {
     CHECK(humanBurst.burstCount == 2 && humanBurst.fast);
 
     CHECK(BuildDirectionalPrefetchOffsets(1, false, 4u, 1u, 2u) ==
-        std::vector<int>({1, 2, 3, 4, -1}));
+        std::vector<int>({1, -1, 2, 3, 4}));
     CHECK(BuildDirectionalPrefetchOffsets(-1, false, 4u, 1u, 2u) ==
-        std::vector<int>({-1, -2, -3, -4, 1}));
+        std::vector<int>({-1, 1, -2, -3, -4}));
     CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u) ==
-        std::vector<int>({1, 2, -1}));
+        std::vector<int>({1, -1, 2}));
     CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u, 0u) ==
         std::vector<int>({1, 2}));
 

@@ -1,19 +1,23 @@
-﻿#pragma once
+#pragma once
 
 #include <windows.h>
 
 #include <qiewer_preview/preview_session.h>
+#include "file_identity.h"
 #include "ipc/model_worker_preview_bridge.h"
+#include "path_utils.h"
 #include "qiewer_preview_route.h"
 
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace fasticc {
@@ -59,7 +63,31 @@ public:
     void OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation);
     void RequestProbe(const std::wstring& path, std::uint64_t generation);
     bool EnsureSurface(const RECT& viewport, std::wstring& error);
-    void RequestBrowse2D(const std::wstring& path, std::uint64_t generation);
+    void RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
+                         const FileIdentityRecord& identity = {});
+
+    struct Browse2DRetainedRecord {
+        LogicalPathKey key;
+        std::wstring path;
+        FileIdentityRecord identity{};
+        qiewer::preview::Browse2DCpuPayload payload{};
+        std::size_t cpuBytes = 0;
+        std::uint64_t lastUse = 0;
+    };
+
+    void SetIdentityResolver(std::function<FileIdentityRecord(const std::wstring&)> resolver) {
+        identityResolver_ = std::move(resolver);
+    }
+    void SetKeyResolver(std::function<LogicalPathKey(const std::wstring&)> resolver) {
+        keyResolver_ = std::move(resolver);
+    }
+    LogicalPathKey MakeKey(const std::wstring& path) const;
+    std::size_t Retained2DCpuBytes() const;
+    std::size_t Retained2DRecordCount() const;
+    void SetMaxRetained2DRecords(std::size_t count);
+    void SetMaxRetained2DCpuBytes(std::size_t bytes);
+    void InvalidateRetained2D(const std::wstring& path);
+    void ClearRetained2D();
     void RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                          qiewer::preview::AdvancedPreviewMode mode,
                          bool forceSelectedAsBaseColor = false,
@@ -146,7 +174,12 @@ private:
         qiewer::preview::PreviewShape pbrShape = qiewer::preview::PreviewShape::Sphere;
         bool stageOnly = false;
         std::optional<qiewer::preview::PreparedPreview> stagedPrepared;
+        FileIdentityRecord identity{};
     };
+
+    void TrimRetained2DLocked(const std::wstring& currentPath);
+    void StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
+                         const qiewer::preview::Browse2DCpuPayload& payload);
 
     static LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     bool EnsureWorker();
@@ -190,6 +223,15 @@ private:
     mutable std::mutex exportThreadMutex_;
     std::thread exportThread_;
     std::atomic<bool> exportBusy_{false};
+
+    std::function<FileIdentityRecord(const std::wstring&)> identityResolver_;
+    std::function<LogicalPathKey(const std::wstring&)> keyResolver_;
+    mutable std::mutex retainedMutex_;
+    std::unordered_map<LogicalPathKey, Browse2DRetainedRecord> retained2D_;
+    std::uint64_t retainedLastUseCounter_ = 0;
+    std::size_t maxRetainedNonCurrent_ = 2;
+    std::size_t maxRetainedCpuBytes_ = 128u * 1024u * 1024u;
+    std::size_t currentRetainedCpuBytes_ = 0;
 };
 
 } // namespace fasticc

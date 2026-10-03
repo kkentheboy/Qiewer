@@ -1,4 +1,5 @@
 #include "advanced_preview_host.h"
+#include "diagnostics.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -97,6 +98,7 @@ void AdvancedPreviewHost::Shutdown() noexcept {
     parentOverlaySurfaceHeight_ = 0;
     parentOverlayOcclusionActive_ = false;
     initialized_ = false;
+    ClearRetained2D();
 }
 
 void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
@@ -193,9 +195,123 @@ bool AdvancedPreviewHost::EnsureSurface(const RECT& viewport, std::wstring& erro
     return true;
 }
 
-void AdvancedPreviewHost::RequestBrowse2D(const std::wstring& path, std::uint64_t generation) {
+void AdvancedPreviewHost::RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
+                                         const FileIdentityRecord& identity) {
     if (!surfaceReady_) return;
-    Queue(WorkRequest{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None});
+    FileIdentityRecord resolved = identity;
+    if (!resolved.valid && identityResolver_) {
+        resolved = identityResolver_(path);
+    }
+    WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
+    request.identity = resolved;
+    Queue(std::move(request));
+}
+
+LogicalPathKey AdvancedPreviewHost::MakeKey(const std::wstring& path) const {
+    if (keyResolver_) return keyResolver_(path);
+    return MakeLogicalPathKey(path, L"");
+}
+
+std::size_t AdvancedPreviewHost::Retained2DCpuBytes() const {
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    return currentRetainedCpuBytes_;
+}
+
+std::size_t AdvancedPreviewHost::Retained2DRecordCount() const {
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    return retained2D_.size();
+}
+
+void AdvancedPreviewHost::SetMaxRetained2DRecords(std::size_t count) {
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    maxRetainedNonCurrent_ = count;
+    TrimRetained2DLocked(currentPath_);
+}
+
+void AdvancedPreviewHost::SetMaxRetained2DCpuBytes(std::size_t bytes) {
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    maxRetainedCpuBytes_ = bytes;
+    TrimRetained2DLocked(currentPath_);
+}
+
+void AdvancedPreviewHost::InvalidateRetained2D(const std::wstring& path) {
+    const LogicalPathKey key = MakeKey(path);
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    auto it = retained2D_.find(key);
+    if (it != retained2D_.end()) {
+        currentRetainedCpuBytes_ -= it->second.cpuBytes;
+        retained2D_.erase(it);
+    }
+}
+
+void AdvancedPreviewHost::ClearRetained2D() {
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    retained2D_.clear();
+    currentRetainedCpuBytes_ = 0;
+}
+
+void AdvancedPreviewHost::TrimRetained2DLocked(const std::wstring& currentPath) {
+    const LogicalPathKey currentKey = MakeKey(currentPath);
+    while (true) {
+        std::size_t nonCurrentCount = 0;
+        Browse2DRetainedRecord* oldest = nullptr;
+        for (auto& [k, rec] : retained2D_) {
+            if (k != currentKey) {
+                ++nonCurrentCount;
+                if (!oldest || rec.lastUse < oldest->lastUse) {
+                    oldest = &rec;
+                }
+            }
+        }
+        if (!oldest) break;
+        if (nonCurrentCount <= maxRetainedNonCurrent_ && currentRetainedCpuBytes_ <= maxRetainedCpuBytes_) {
+            break;
+        }
+        fasticc::AppendDiagnosticLog(
+            L"DEFERRED_2D_EVICT",
+            L"path=" + oldest->path +
+            L" freed_bytes=" + std::to_wstring(oldest->cpuBytes) +
+            L" total_bytes=" + std::to_wstring(currentRetainedCpuBytes_ - oldest->cpuBytes) +
+            L" reason=budget");
+        currentRetainedCpuBytes_ -= oldest->cpuBytes;
+        retained2D_.erase(oldest->key);
+    }
+}
+
+void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
+                                          const qiewer::preview::Browse2DCpuPayload& payload) {
+    if (payload.empty()) return;
+    const std::size_t bytes = payload.ByteSize();
+    const LogicalPathKey key = MakeKey(path);
+    std::lock_guard<std::mutex> lock(retainedMutex_);
+    if (bytes > maxRetainedCpuBytes_) {
+        TrimRetained2DLocked(path);
+        fasticc::AppendDiagnosticLog(
+            L"DEFERRED_2D_OVERSIZE",
+            L"path=" + path + L" bytes=" + std::to_wstring(bytes) +
+            L" budget=" + std::to_wstring(maxRetainedCpuBytes_));
+        return;
+    }
+    auto it = retained2D_.find(key);
+    if (it != retained2D_.end()) {
+        currentRetainedCpuBytes_ -= it->second.cpuBytes;
+        it->second.identity = identity;
+        it->second.payload = payload;
+        it->second.cpuBytes = bytes;
+        it->second.lastUse = ++retainedLastUseCounter_;
+        currentRetainedCpuBytes_ += bytes;
+    } else {
+        Browse2DRetainedRecord rec;
+        rec.key = key;
+        rec.path = path;
+        rec.identity = identity;
+        rec.payload = payload;
+        rec.cpuBytes = bytes;
+        rec.lastUse = ++retainedLastUseCounter_;
+        retained2D_.emplace(key, std::move(rec));
+        currentRetainedCpuBytes_ += bytes;
+    }
+    TrimRetained2DLocked(path);
 }
 
 void AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_t generation,
@@ -277,11 +393,63 @@ void AdvancedPreviewHost::WorkerMain() {
                     completion->kind = CompletionKind::Probe;
                     completion->success = completion->probe.valid;
                     break;
-                case WorkKind::Browse2D:
+                case WorkKind::Browse2D: {
                     completion->kind = CompletionKind::Browse2D;
-                    completion->success = bridge_.PrepareBrowse2DFor(
-                        request.path, request.generation, completion->prepared, completion->error, cancelled);
+                    const LogicalPathKey key = MakeKey(request.path);
+                    Browse2DRetainedRecord cached;
+                    bool cacheHit = false;
+                    {
+                        std::lock_guard<std::mutex> lock(retainedMutex_);
+                        auto it = retained2D_.find(key);
+                        if (it != retained2D_.end()) {
+                            if (!request.identity.valid) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=unknown_identity path=" + request.path);
+                            } else if (!SameFileIdentity(it->second.identity, request.identity)) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=identity_mismatch path=" + request.path);
+                                currentRetainedCpuBytes_ -= it->second.cpuBytes;
+                                retained2D_.erase(it);
+                            } else {
+                                it->second.lastUse = ++retainedLastUseCounter_;
+                                cached = it->second;
+                                cacheHit = true;
+                            }
+                        } else {
+                            fasticc::AppendDiagnosticLog(
+                                L"DEFERRED_2D_MISS",
+                                L"reason=not_cached path=" + request.path);
+                        }
+                    }
+
+                    if (cacheHit) {
+                        fasticc::AppendDiagnosticLog(
+                            L"DEFERRED_2D_CPU_HIT",
+                            L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
+                        completion->success = bridge_.PrepareFromCpuFor(
+                            cached.payload, request.generation, request.path,
+                            completion->prepared, completion->error);
+                    } else {
+                        qiewer::preview::Browse2DCpuPayload payload;
+                        const bool decoded = bridge_.DecodeBrowse2DFor(
+                            request.path, payload, completion->error, cancelled);
+                        if (decoded && !payload.empty()) {
+                            FileIdentityRecord resolvedIdentity = request.identity;
+                            if (!resolvedIdentity.valid) {
+                                resolvedIdentity = QueryFileIdentity(request.path);
+                            }
+                            StoreRetained2D(request.path, resolvedIdentity, payload);
+                            completion->success = bridge_.PrepareFromCpuFor(
+                                payload, request.generation, request.path,
+                                completion->prepared, completion->error);
+                        } else {
+                            completion->success = false;
+                        }
+                    }
                     break;
+                }
                 case WorkKind::Advanced:
                     completion->kind = CompletionKind::Advanced;
                     if (request.stagedPrepared) {

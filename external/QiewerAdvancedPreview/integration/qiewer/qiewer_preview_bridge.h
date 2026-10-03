@@ -21,6 +21,15 @@ public:
     // Worker-safe adapters: capture path + Qiewer generation at dispatch time
     // instead of reading mutable UI-thread current state while decoding.
     qiewer::preview::PreviewProbeResult ProbeLightweight(const std::wstring& path) const;
+    bool DecodeBrowse2DFor(const std::wstring& path,
+                           qiewer::preview::Browse2DCpuPayload& outPayload,
+                           std::wstring& error,
+                           const qiewer::preview::pbr::CancelFn& cancelled = {}) const;
+    bool PrepareFromCpuFor(const qiewer::preview::Browse2DCpuPayload& payload,
+                           std::uint64_t generation,
+                           const std::wstring& sourcePath,
+                           qiewer::preview::PreparedPreview& out,
+                           std::wstring& error) const;
     bool PrepareBrowse2DFor(const std::wstring& path, std::uint64_t generation,
                             qiewer::preview::PreparedPreview& out, std::wstring& error,
                             const qiewer::preview::pbr::CancelFn& cancelled = {}) const;

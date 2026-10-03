@@ -83,6 +83,23 @@ public:
         return legacy_.ProbeLightweight(path);
     }
 
+    bool DecodeBrowse2DFor(
+        const std::wstring& path,
+        qiewer::preview::Browse2DCpuPayload& outPayload,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        return legacy_.DecodeBrowse2DFor(path, outPayload, error, cancelled);
+    }
+
+    bool PrepareFromCpuFor(
+        const qiewer::preview::Browse2DCpuPayload& payload,
+        std::uint64_t generation,
+        const std::wstring& sourcePath,
+        qiewer::preview::PreparedPreview& out,
+        std::wstring& error) const {
+        return legacy_.PrepareFromCpuFor(payload, generation, sourcePath, out, error);
+    }
+
     bool PrepareBrowse2DFor(
         const std::wstring& path,
         std::uint64_t generation,

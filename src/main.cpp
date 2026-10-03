@@ -7915,6 +7915,12 @@ private:
                 if (currentDpi_ == 0) currentDpi_ = 96;
                 RecreateTimelineTextFormat();
                 advancedPreviewHost_.Initialize(hwnd_, instance_, kMessageAdvancedPreviewReady);
+                advancedPreviewHost_.SetIdentityResolver([this](const std::wstring& path) {
+                    return CachedFolderIdentity(path);
+                });
+                advancedPreviewHost_.SetKeyResolver([this](const std::wstring& path) {
+                    return LogicalCacheKey(path);
+                });
                 {
                     GESTURECONFIG gestures[2]{};
                     gestures[0].dwID = GID_ZOOM;

@@ -51,6 +51,21 @@ qiewer::preview::PreviewProbeResult QiewerPreviewBridge::ProbeLightweight(const 
     return qiewer::preview::ProbeFileLightweight(path);
 }
 
+bool QiewerPreviewBridge::DecodeBrowse2DFor(const std::wstring& path,
+                                            qiewer::preview::Browse2DCpuPayload& outPayload,
+                                            std::wstring& error,
+                                            const qiewer::preview::pbr::CancelFn& cancelled) const {
+    return session_.DecodeBrowse2D(path, outPayload, error, cancelled);
+}
+
+bool QiewerPreviewBridge::PrepareFromCpuFor(const qiewer::preview::Browse2DCpuPayload& payload,
+                                            std::uint64_t generation,
+                                            const std::wstring& sourcePath,
+                                            qiewer::preview::PreparedPreview& out,
+                                            std::wstring& error) const {
+    return session_.PrepareFromCpu(payload, generation, sourcePath, out, error);
+}
+
 bool QiewerPreviewBridge::PrepareBrowse2DFor(const std::wstring& path, std::uint64_t generation,
                                                qiewer::preview::PreparedPreview& out,
                                                std::wstring& error,

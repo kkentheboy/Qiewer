@@ -133,5 +133,40 @@ struct HdrImageData {
     bool empty() const { return width <= 0 || height <= 0 || rgba16.empty(); }
 };
 
+struct Browse2DCpuPayload {
+    enum class Kind : std::uint8_t { None, Hdr, Texture };
+    Kind kind = Kind::None;
+    std::wstring formatLabel;
+    std::shared_ptr<const HdrImageData> hdr;
+    TextureImagePtr texture;
+
+    bool empty() const {
+        if (kind == Kind::Hdr) return !hdr || hdr->empty();
+        if (kind == Kind::Texture) return !texture || texture->empty();
+        return true;
+    }
+
+    std::size_t ByteSize() const {
+        if (kind == Kind::Hdr && hdr) {
+            return sizeof(HdrImageData) + hdr->rgba16.size() * sizeof(uint16_t);
+        }
+        if (kind == Kind::Texture && texture) {
+            return sizeof(TextureImageData) + texture->rgba8.size() + texture->encoded.size();
+        }
+        return 0;
+    }
+
+    int Width() const {
+        if (kind == Kind::Hdr && hdr) return hdr->width;
+        if (kind == Kind::Texture && texture) return texture->width;
+        return 0;
+    }
+
+    int Height() const {
+        if (kind == Kind::Hdr && hdr) return hdr->height;
+        if (kind == Kind::Texture && texture) return texture->height;
+        return 0;
+    }
+};
 
 } // namespace qiewer::preview

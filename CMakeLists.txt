@@ -688,6 +688,8 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/tools/validate_source.py")
     add_test(NAME QiewerAdvancedPreviewShutdownBudgetContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_advanced_preview_shutdown_budget_contract.py")
+    add_test(NAME QiewerDeferredPreview2DContract
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_b4_deferred_preview_2d.py")
     add_test(NAME QiewerUiInteractionContract
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_ui_interaction_contract.py")
     add_test(NAME QiewerUiStateCleanupRegressionContract
@@ -1120,6 +1122,38 @@ else()
     target_compile_options(QiewerImageCacheRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerImageCacheRuntimeTests COMMAND QiewerImageCacheRuntimeTests)
+
+add_executable(QiewerDeferredPreview2DTests
+    tools/tests/test_deferred_preview_2d.cpp
+    src/advanced_preview_host.cpp
+    src/diagnostics.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
+)
+target_compile_features(QiewerDeferredPreview2DTests PRIVATE cxx_std_17)
+target_compile_definitions(QiewerDeferredPreview2DTests PRIVATE
+    UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+target_include_directories(QiewerDeferredPreview2DTests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/preview/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/integration/qiewer"
+)
+target_link_libraries(QiewerDeferredPreview2DTests PRIVATE
+    Qiewer::PreviewBridge
+    d3d11
+    dxgi
+    user32
+    gdi32
+    ole32
+    shlwapi
+)
+if(MSVC)
+    set_property(TARGET QiewerDeferredPreview2DTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerDeferredPreview2DTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerDeferredPreview2DTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerDeferredPreview2DTests COMMAND QiewerDeferredPreview2DTests)
 
 add_executable(QiewerTiledPresentationLayoutTests
     tools/tests/test_tiled_presentation_layout.cpp
@@ -1600,6 +1634,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerViewerPipelineRuntimeTests
     QiewerImageLoadRuntimeTests
     QiewerImageCacheRuntimeTests
+    QiewerDeferredPreview2DTests
     QiewerTiledPresentationLayoutTests
     QiewerFolderBrowseRuntimeTests
     QiewerTemporaryGroupRuntimeTests

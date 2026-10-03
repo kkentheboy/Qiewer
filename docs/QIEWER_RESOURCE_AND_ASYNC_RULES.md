@@ -138,6 +138,16 @@ raster. Lookup/prefetch eligibility shares the requested-edge and known-aspect
 check. This item-count policy does not introduce a PDF byte budget or change
 worker-local quotas.
 
+## 6.5 DeferredPreview2D retained CPU working set
+
+`AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
+
+- **Two-phase decouple**: The PreviewCore pipeline cleanly decouples CPU decoding (`DecodeBrowse2D`) from GPU presentation upload (`PrepareFromCpu`). CPU payloads contain immutable decoded pixel/texture buffers (`HdrImageData` or `TextureImageData`) independent of D3D11 device contexts.
+- **Identity & key validation**: Retained records are keyed by logical cache key (normalized lower-case absolute path) and stamped with the source file's `FileIdentityRecord` (size, write-time, file ID). On request, identity is checked against the folder cache or disk. A matching record avoids disk I/O and re-decoding (`DEFERRED_2D_CPU_HIT`), directly uploading the retained CPU payload to GPU.
+- **Cache-miss & change invalidation**: An unknown, absent, or modified file identity triggers a clean miss (`DEFERRED_2D_MISS`), re-decodes the source image, and overwrites the retained entry with the updated identity and payload.
+- **Bounded LRU & memory budget**: The retained working set is bounded by count (up to 2 non-current records, plus 1 active current record) and total CPU memory budget (default 128 MB). When either budget is exceeded, `TrimRetained2DLocked` evicts the oldest non-current record (`DEFERRED_2D_EVICT`). A single oversized payload logs `DEFERRED_2D_OVERSIZE` and trims existing non-current records. The active current file record is protected from capacity eviction.
+- **Navigation retention & teardown**: File switching via `OnCurrentFileChanged` retains the CPU working set across ordinary navigation, enabling near-instant backward/forward return without re-decoding. Complete destruction via `Shutdown()` or `ClearRetained2D()` releases all CPU payloads and resets byte accounting.
+
 ## 7. Worker ownership
 
 Worker process/thread responsibilities are deliberately narrow:
