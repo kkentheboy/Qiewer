@@ -45,6 +45,9 @@ public:
         bool stageOnly = false;
         std::uint64_t serial = 0;
         std::wstring error;
+        // Captured by the background owner. The UI compares this with its
+        // read-only snapshot so commit never needs synchronous file I/O.
+        FileIdentityRecord identity{};
         qiewer::preview::PreparedPreview prepared{};
     };
 
@@ -81,6 +84,9 @@ public:
     void SetKeyResolver(std::function<LogicalPathKey(const std::wstring&)> resolver) {
         keyResolver_ = std::move(resolver);
     }
+    void SetPathPolicyPublisher(std::function<void(const LogicalPathKey&)> publisher) {
+        pathPolicyPublisher_ = std::move(publisher);
+    }
     LogicalPathKey MakeKey(const std::wstring& path) const;
     std::size_t Retained2DCpuBytes() const;
     std::size_t Retained2DRecordCount() const;
@@ -88,6 +94,12 @@ public:
     void SetMaxRetained2DCpuBytes(std::size_t bytes);
     void InvalidateRetained2D(const std::wstring& path);
     void ClearRetained2D();
+#ifndef NDEBUG
+    // Test-only owner seam. Production insertion remains worker-owned; this
+    // lets the retained-record tests exercise eviction without a D3D window.
+    void StoreRetained2DForTest(const std::wstring& path, const FileIdentityRecord& identity,
+                                const qiewer::preview::Browse2DCpuPayload& payload);
+#endif
     void RequestAdvanced(const std::wstring& path, std::uint64_t generation,
                          qiewer::preview::AdvancedPreviewMode mode,
                          bool forceSelectedAsBaseColor = false,
@@ -99,9 +111,11 @@ public:
                                 std::uint64_t generation);
 
     bool ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
-                         const std::wstring& currentPath);
+                         const std::wstring& currentPath,
+                         const FileIdentityRecord& currentIdentity = {});
     bool CompletionStillCurrent(const Completion& completion, std::uint64_t currentGeneration,
-                                const std::wstring& currentPath) const;
+                                const std::wstring& currentPath,
+                                const FileIdentityRecord& currentIdentity = {}) const;
 
     void Resize(const RECT& viewport, bool allowGpuResize = true);
     // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise
@@ -177,9 +191,13 @@ private:
         FileIdentityRecord identity{};
     };
 
-    void TrimRetained2DLocked(const std::wstring& currentPath);
+    void TrimRetained2DLocked();
     void StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
                          const qiewer::preview::Browse2DCpuPayload& payload);
+    FileIdentityRecord ResolveWorkerIdentity(const WorkRequest& request) const;
+    static FileIdentityRecord QueryWorkerIdentity(const std::wstring& path);
+    LogicalPathKey CurrentPathKeySnapshot() const;
+    void EraseRetained2DLocked(const LogicalPathKey& key);
 
     static LRESULT CALLBACK SurfaceWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     bool EnsureWorker();
@@ -226,6 +244,9 @@ private:
 
     std::function<FileIdentityRecord(const std::wstring&)> identityResolver_;
     std::function<LogicalPathKey(const std::wstring&)> keyResolver_;
+    std::function<void(const LogicalPathKey&)> pathPolicyPublisher_;
+    mutable std::mutex currentStateMutex_;
+    LogicalPathKey currentPathKey_;
     mutable std::mutex retainedMutex_;
     std::unordered_map<LogicalPathKey, Browse2DRetainedRecord> retained2D_;
     std::uint64_t retainedLastUseCounter_ = 0;

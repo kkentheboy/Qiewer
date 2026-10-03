@@ -2,10 +2,10 @@
 
 Verifies:
 1. First browse of a genuine Sony ARW extracts in-process embedded preview with ValidatedEmbedded authority.
-2. Background full develop finishes and logs RAW_FULL_UPGRADE.
+2. Accepted embedded preview detail is written back to both CPU and GPU caches.
 3. Return navigation A -> B -> A hits resident validated RAW preview (RAW_CACHE_HIT) and GPU bitmap (GPU_HIT).
 4. No redundant foreground decode on return navigation.
-5. Unvalidated preview entries log RAW_PREVIEW_REJECT and fail-closed to fresh decode.
+Unknown/legacy/quality rejection is exercised by ImageCacheRuntime behavior tests.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS_DIR = ROOT / "test_artifacts" / "b3-verification"
+ARTIFACTS_DIR = ROOT / "test_artifacts" / f"b3-verification-{time.time_ns()}"
 FIXTURES_DIR = ARTIFACTS_DIR / "fixtures"
 RUN_DIR = ARTIFACTS_DIR / "run"
 LOG_DIR = RUN_DIR / "Logs"
@@ -75,8 +75,6 @@ def run_test() -> int:
         print(f"[FAIL] Qiewer.exe not found at {EXE_PATH}")
         return 1
 
-    if ARTIFACTS_DIR.exists():
-        shutil.rmtree(ARTIFACTS_DIR, ignore_errors=True)
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -127,6 +125,7 @@ def run_test() -> int:
     user32.PostMessageW(hwnd, WM_KEYUP, VK_RIGHT, 0)
     time.sleep(1.5)
 
+    return_start_index = len(parse_diagnostic_logs(LOG_FILE))
     # Return to sample_a (VK_LEFT, completes A -> B -> A)
     print("[INFO] Navigating Left -> sample_a (A -> B -> A return)")
     user32.PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0)
@@ -161,6 +160,7 @@ def run_test() -> int:
     gpu_hits = [r for r in records if r["tag"] == "GPU_HIT"]
     gpu_uploads = [r for r in records if r["tag"] == "GPU_UPLOAD"]
     raw_upgrades = [r for r in records if r["tag"] == "RAW_FULL_UPGRADE"]
+    preview_upgrades = [r for r in records if r["tag"] == "RAW_PREVIEW_UPGRADE"]
     raw_first_frames = [r for r in records if r["tag"] == "RAW_FIRST_FRAME"]
     raw_fg_decodes = [r for r in records if r["tag"] == "RAW_FG" and "decode begin" in r["message"]]
 
@@ -189,6 +189,14 @@ def run_test() -> int:
 
     if len(gpu_hits) == 0:
         failures.append("No GPU_HIT events found on return navigation")
+    returns = records[return_start_index:]
+    return_fg_decodes = [r for r in returns if r["tag"] == "RAW_FG" and "decode begin" in r["message"]]
+    if return_fg_decodes:
+        failures.append("RAW foreground preview decoded again on return")
+    if not any("sample_b.ARW" in r["message"] and "size=2560x1707" in r["message"] for r in preview_upgrades):
+        failures.append("No accepted larger preview for sample B")
+    if not any("sample_b.ARW" in r["message"] and "size=2560x1707" in r["message"] for r in gpu_hits):
+        failures.append("Return to sample B did not reuse the accepted larger GPU preview")
 
     result = {
         "status": "PASS" if not failures else "FAIL",
@@ -198,6 +206,10 @@ def run_test() -> int:
         "gpu_uploads": len(gpu_uploads),
         "raw_upgrades": len(raw_upgrades),
         "raw_fg_decodes": len(raw_fg_decodes),
+        "preview_upgrades": len(preview_upgrades),
+        "return_fg_decodes": len(return_fg_decodes),
+        "artifacts": str(ARTIFACTS_DIR),
+        "visual_acceptance": "NOT_TESTED",
     }
 
     result_file = ARTIFACTS_DIR / "results.json"

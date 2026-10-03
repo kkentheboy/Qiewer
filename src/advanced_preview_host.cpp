@@ -102,13 +102,18 @@ void AdvancedPreviewHost::Shutdown() noexcept {
 }
 
 void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
+    const LogicalPathKey key = MakeKey(path);
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
     }
-    currentPath_ = path;
-    currentGeneration_ = generation;
+    {
+        std::lock_guard<std::mutex> lock(currentStateMutex_);
+        currentPath_ = path;
+        currentGeneration_ = generation;
+        currentPathKey_ = key;
+    }
     pbrForceSelectedAsBaseColor_ = false;
     stagedAdvanced_.reset();
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
@@ -225,13 +230,13 @@ std::size_t AdvancedPreviewHost::Retained2DRecordCount() const {
 void AdvancedPreviewHost::SetMaxRetained2DRecords(std::size_t count) {
     std::lock_guard<std::mutex> lock(retainedMutex_);
     maxRetainedNonCurrent_ = count;
-    TrimRetained2DLocked(currentPath_);
+    TrimRetained2DLocked();
 }
 
 void AdvancedPreviewHost::SetMaxRetained2DCpuBytes(std::size_t bytes) {
     std::lock_guard<std::mutex> lock(retainedMutex_);
     maxRetainedCpuBytes_ = bytes;
-    TrimRetained2DLocked(currentPath_);
+    TrimRetained2DLocked();
 }
 
 void AdvancedPreviewHost::InvalidateRetained2D(const std::wstring& path) {
@@ -250,8 +255,24 @@ void AdvancedPreviewHost::ClearRetained2D() {
     currentRetainedCpuBytes_ = 0;
 }
 
-void AdvancedPreviewHost::TrimRetained2DLocked(const std::wstring& currentPath) {
-    const LogicalPathKey currentKey = MakeKey(currentPath);
+LogicalPathKey AdvancedPreviewHost::CurrentPathKeySnapshot() const {
+    std::lock_guard<std::mutex> lock(currentStateMutex_);
+    return currentPathKey_;
+}
+
+void AdvancedPreviewHost::EraseRetained2DLocked(const LogicalPathKey& key) {
+    if (key.empty()) return;
+    const auto it = retained2D_.find(key);
+    if (it == retained2D_.end()) return;
+    currentRetainedCpuBytes_ -= it->second.cpuBytes;
+    retained2D_.erase(it);
+}
+
+void AdvancedPreviewHost::TrimRetained2DLocked() {
+    // The protected key is the host's actual current navigation target.  Never
+    // derive it from a worker request: a stale decode must not protect itself
+    // from eviction after navigation moved elsewhere.
+    const LogicalPathKey currentKey = CurrentPathKeySnapshot();
     while (true) {
         std::size_t nonCurrentCount = 0;
         Browse2DRetainedRecord* oldest = nullptr;
@@ -263,33 +284,92 @@ void AdvancedPreviewHost::TrimRetained2DLocked(const std::wstring& currentPath) 
                 }
             }
         }
-        if (!oldest) break;
-        if (nonCurrentCount <= maxRetainedNonCurrent_ && currentRetainedCpuBytes_ <= maxRetainedCpuBytes_) {
-            break;
+        if (nonCurrentCount > maxRetainedNonCurrent_ && oldest) {
+            fasticc::AppendDiagnosticLog(
+                L"DEFERRED_2D_EVICT",
+                L"path=" + oldest->path +
+                L" freed_bytes=" + std::to_wstring(oldest->cpuBytes) +
+                L" total_bytes=" + std::to_wstring(currentRetainedCpuBytes_ - oldest->cpuBytes) +
+                L" reason=count");
+            EraseRetained2DLocked(oldest->key);
+            continue;
         }
-        fasticc::AppendDiagnosticLog(
-            L"DEFERRED_2D_EVICT",
-            L"path=" + oldest->path +
-            L" freed_bytes=" + std::to_wstring(oldest->cpuBytes) +
-            L" total_bytes=" + std::to_wstring(currentRetainedCpuBytes_ - oldest->cpuBytes) +
-            L" reason=budget");
-        currentRetainedCpuBytes_ -= oldest->cpuBytes;
-        retained2D_.erase(oldest->key);
+        if (currentRetainedCpuBytes_ <= maxRetainedCpuBytes_) break;
+        if (oldest) {
+            fasticc::AppendDiagnosticLog(
+                L"DEFERRED_2D_EVICT",
+                L"path=" + oldest->path +
+                L" freed_bytes=" + std::to_wstring(oldest->cpuBytes) +
+                L" total_bytes=" + std::to_wstring(currentRetainedCpuBytes_ - oldest->cpuBytes) +
+                L" reason=budget");
+            EraseRetained2DLocked(oldest->key);
+            continue;
+        }
+
+        // A current record may itself exceed a newly reduced owner quota. It
+        // can still be displayed by the renderer, but must not be retained as
+        // CPU working set under that quota.
+        if (!currentKey.empty()) {
+            const auto current = retained2D_.find(currentKey);
+            if (current != retained2D_.end()) {
+                fasticc::AppendDiagnosticLog(
+                    L"DEFERRED_2D_OVERSIZE",
+                    L"path=" + current->second.path +
+                    L" bytes=" + std::to_wstring(current->second.cpuBytes) +
+                    L" budget=" + std::to_wstring(maxRetainedCpuBytes_) +
+                    L" reason=current_budget");
+                EraseRetained2DLocked(currentKey);
+            }
+        }
+        break;
     }
 }
 
 void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
                                           const qiewer::preview::Browse2DCpuPayload& payload) {
-    if (payload.empty()) return;
+    if (payload.empty() || !identity.valid) return;
     const std::size_t bytes = payload.ByteSize();
     const LogicalPathKey key = MakeKey(path);
+    if (key.empty()) {
+        fasticc::AppendDiagnosticLog(
+            L"DEFERRED_2D_MISS",
+            L"reason=empty_logical_key path=" + path);
+        return;
+    }
     std::lock_guard<std::mutex> lock(retainedMutex_);
     if (bytes > maxRetainedCpuBytes_) {
-        TrimRetained2DLocked(path);
+        const LogicalPathKey currentKey = CurrentPathKeySnapshot();
+        if (!currentKey.empty() && key == currentKey) {
+            // The decoded payload is the active presentation's real CPU
+            // working set even though it is intentionally not retained. Free
+            // every inactive record now so the owner does not carry two small
+            // records alongside a current oversize decode. Keep the current
+            // record protected; after navigation changes currentKey, normal
+            // trimming may evict it.
+            for (auto it = retained2D_.begin(); it != retained2D_.end();) {
+                if (it->first == currentKey) {
+                    ++it;
+                    continue;
+                }
+                fasticc::AppendDiagnosticLog(
+                    L"DEFERRED_2D_EVICT",
+                    L"path=" + it->second.path +
+                    L" freed_bytes=" + std::to_wstring(it->second.cpuBytes) +
+                    L" total_bytes=" + std::to_wstring(currentRetainedCpuBytes_ - it->second.cpuBytes) +
+                    L" reason=current_oversize");
+                currentRetainedCpuBytes_ -= it->second.cpuBytes;
+                it = retained2D_.erase(it);
+            }
+        } else {
+            TrimRetained2DLocked();
+        }
         fasticc::AppendDiagnosticLog(
             L"DEFERRED_2D_OVERSIZE",
             L"path=" + path + L" bytes=" + std::to_wstring(bytes) +
-            L" budget=" + std::to_wstring(maxRetainedCpuBytes_));
+            L" budget=" + std::to_wstring(maxRetainedCpuBytes_) +
+            L" reason=" + (key == currentKey ? L"current_budget" : L"record_budget") +
+            L" current_cpu_residual=" + std::to_wstring(key == currentKey ? bytes : 0u) +
+            L" retained_cpu_bytes=" + std::to_wstring(currentRetainedCpuBytes_));
         return;
     }
     auto it = retained2D_.find(key);
@@ -311,7 +391,33 @@ void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileId
         retained2D_.emplace(key, std::move(rec));
         currentRetainedCpuBytes_ += bytes;
     }
-    TrimRetained2DLocked(path);
+    TrimRetained2DLocked();
+}
+
+#ifndef NDEBUG
+void AdvancedPreviewHost::StoreRetained2DForTest(
+    const std::wstring& path, const FileIdentityRecord& identity,
+    const qiewer::preview::Browse2DCpuPayload& payload) {
+    StoreRetained2D(path, identity, payload);
+}
+#endif
+
+FileIdentityRecord AdvancedPreviewHost::QueryWorkerIdentity(const std::wstring& path) {
+    // This is deliberately called only from WorkerMain.  UI callers receive a
+    // folder-scan snapshot and must remain no-I/O; the background owner may use
+    // the existing FileIdentity authority to fill an unknown snapshot.
+    return QueryFileIdentity(path);
+}
+
+FileIdentityRecord AdvancedPreviewHost::ResolveWorkerIdentity(const WorkRequest& request) const {
+    // A UI snapshot is useful for the no-I/O commit check, but it is not the
+    // worker's source of truth for a cache lookup: it may have gone stale
+    // between enqueue and execution.  Always take the current filesystem
+    // identity on the worker before consulting retained CPU data.  An invalid
+    // result deliberately remains a MISS; a later retry can use a newly
+    // available identity without trusting the old snapshot.
+    (void)request.identity;
+    return QueryWorkerIdentity(request.path);
 }
 
 void AdvancedPreviewHost::RequestAdvanced(const std::wstring& path, std::uint64_t generation,
@@ -395,23 +501,33 @@ void AdvancedPreviewHost::WorkerMain() {
                     break;
                 case WorkKind::Browse2D: {
                     completion->kind = CompletionKind::Browse2D;
+                    FileIdentityRecord identityBefore = ResolveWorkerIdentity(request);
+                    completion->identity = identityBefore;
+                    // Publish the worker's known directory policy before indexing.
+                    // A fast first decode can finish before the folder scan does.
+                    if (identityBefore.valid && pathPolicyPublisher_)
+                        pathPolicyPublisher_(identityBefore.logicalPathKey);
                     const LogicalPathKey key = MakeKey(request.path);
+                    {
+                        std::lock_guard<std::mutex> lock(currentStateMutex_);
+                        if (currentGeneration_ == request.generation && currentPath_ == request.path)
+                            currentPathKey_ = key;
+                    }
                     Browse2DRetainedRecord cached;
                     bool cacheHit = false;
                     {
                         std::lock_guard<std::mutex> lock(retainedMutex_);
                         auto it = retained2D_.find(key);
                         if (it != retained2D_.end()) {
-                            if (!request.identity.valid) {
+                            if (!identityBefore.valid) {
                                 fasticc::AppendDiagnosticLog(
                                     L"DEFERRED_2D_MISS",
                                     L"reason=unknown_identity path=" + request.path);
-                            } else if (!SameFileIdentity(it->second.identity, request.identity)) {
+                            } else if (!SameFileIdentity(it->second.identity, identityBefore)) {
                                 fasticc::AppendDiagnosticLog(
                                     L"DEFERRED_2D_MISS",
                                     L"reason=identity_mismatch path=" + request.path);
-                                currentRetainedCpuBytes_ -= it->second.cpuBytes;
-                                retained2D_.erase(it);
+                                EraseRetained2DLocked(key);
                             } else {
                                 it->second.lastUse = ++retainedLastUseCounter_;
                                 cached = it->second;
@@ -425,25 +541,138 @@ void AdvancedPreviewHost::WorkerMain() {
                     }
 
                     if (cacheHit) {
-                        fasticc::AppendDiagnosticLog(
-                            L"DEFERRED_2D_CPU_HIT",
-                            L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
+                        // The GPU preparation is part of the untrusted window:
+                        // a replacement can happen while the CPU payload is
+                        // being uploaded.  Do not qualify this as a hit until
+                        // the post-prepare identity check has completed.
                         completion->success = bridge_.PrepareFromCpuFor(
                             cached.payload, request.generation, request.path,
                             completion->prepared, completion->error);
+                        if (!completion->success) break;
+                        if (cancelled()) {
+                            completion->success = false;
+                            completion->error = L"二维预览已取消。";
+                            break;
+                        }
+                        if (completion->prepared.image.texture) {
+                            D3D11_TEXTURE2D_DESC desc{};
+                            completion->prepared.image.texture->GetDesc(&desc);
+                            fasticc::AppendDiagnosticLog(
+                                L"DEFERRED_2D_GPU_PREPARE",
+                                L"path=" + request.path + L" stage=cache_hit width=" +
+                                std::to_wstring(desc.Width) + L" height=" + std::to_wstring(desc.Height) +
+                                L" format=" + std::to_wstring(static_cast<unsigned>(desc.Format)) +
+                                L" mips=" + std::to_wstring(desc.MipLevels) +
+                                L" array=" + std::to_wstring(desc.ArraySize) +
+                                L" samples=" + std::to_wstring(desc.SampleDesc.Count));
+                        }
+                        const FileIdentityRecord identityAfter = QueryWorkerIdentity(request.path);
+                        if (!identityAfter.valid) {
+                            fasticc::AppendDiagnosticLog(
+                                L"DEFERRED_2D_MISS",
+                                L"reason=unknown_identity_after_prepare path=" + request.path);
+                            // Unknown is a fail-closed MISS, not proof that a
+                            // previously verified record changed. Preserve it
+                            // for a later retry once the background identity
+                            // source becomes available again.
+                            completion->identity = {};
+                            completion->success = false;
+                            completion->error = L"文件身份尚未可用，稍后重试二维预览。";
+                            break;
+                        }
+                        if (!SameFileIdentity(identityBefore, identityAfter)) {
+                            fasticc::AppendDiagnosticLog(
+                                L"DEFERRED_2D_MISS",
+                                L"reason=identity_changed_after_prepare path=" + request.path);
+                            std::lock_guard<std::mutex> lock(retainedMutex_);
+                            EraseRetained2DLocked(key);
+                            completion->identity = {};
+                            completion->success = false;
+                            completion->error = L"文件在二维预览准备期间发生变化。";
+                            break;
+                        }
+                        completion->identity = identityAfter;
+                        fasticc::AppendDiagnosticLog(
+                            L"DEFERRED_2D_CPU_HIT",
+                            L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
                     } else {
+                        fasticc::AppendDiagnosticLog(
+                            L"DEFERRED_2D_DECODE",
+                            L"path=" + request.path + L" reason=cache_miss");
                         qiewer::preview::Browse2DCpuPayload payload;
                         const bool decoded = bridge_.DecodeBrowse2DFor(
                             request.path, payload, completion->error, cancelled);
                         if (decoded && !payload.empty()) {
-                            FileIdentityRecord resolvedIdentity = request.identity;
-                            if (!resolvedIdentity.valid) {
-                                resolvedIdentity = QueryFileIdentity(request.path);
+                            if (cancelled()) {
+                                completion->success = false;
+                                completion->error = L"二维预览已取消。";
+                                break;
                             }
-                            StoreRetained2D(request.path, resolvedIdentity, payload);
-                            completion->success = bridge_.PrepareFromCpuFor(
+                            const bool prepared = bridge_.PrepareFromCpuFor(
                                 payload, request.generation, request.path,
                                 completion->prepared, completion->error);
+                            if (!prepared) {
+                                completion->success = false;
+                                break;
+                            }
+                            if (cancelled()) {
+                                completion->success = false;
+                                completion->error = L"二维预览已取消。";
+                                break;
+                            }
+                            if (completion->prepared.image.texture) {
+                                D3D11_TEXTURE2D_DESC desc{};
+                                completion->prepared.image.texture->GetDesc(&desc);
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_GPU_PREPARE",
+                                    L"path=" + request.path + L" stage=decode width=" +
+                                    std::to_wstring(desc.Width) + L" height=" + std::to_wstring(desc.Height) +
+                                    L" format=" + std::to_wstring(static_cast<unsigned>(desc.Format)) +
+                                    L" mips=" + std::to_wstring(desc.MipLevels) +
+                                    L" array=" + std::to_wstring(desc.ArraySize) +
+                                    L" samples=" + std::to_wstring(desc.SampleDesc.Count));
+                            }
+                            const FileIdentityRecord identityAfter = QueryWorkerIdentity(request.path);
+                            if (!identityAfter.valid) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=unknown_identity_after_prepare path=" + request.path);
+                                completion->identity = {};
+                                completion->success = false;
+                                completion->error = L"文件身份尚未可用，稍后重试二维预览。";
+                                break;
+                            }
+                            if (identityBefore.valid && !SameFileIdentity(identityBefore, identityAfter)) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=identity_changed_after_prepare path=" + request.path);
+                                std::lock_guard<std::mutex> lock(retainedMutex_);
+                                EraseRetained2DLocked(key);
+                                completion->identity = {};
+                                completion->success = false;
+                                completion->error = L"文件在二维预览准备期间发生变化。";
+                                break;
+                            }
+                            // An unknown pre-decode identity is sufficient for
+                            // a cold display once the post-decode snapshot is
+                            // valid, but it is not sufficient to publish a
+                            // retained record: the payload could have been
+                            // decoded before the file became identifiable.
+                            if (identityBefore.valid) {
+                                StoreRetained2D(request.path, identityAfter, payload);
+                                completion->identity = identityAfter;
+                            } else {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=unknown_identity_before_decode_not_retained path=" + request.path);
+                                // The after snapshot cannot prove which file
+                                // version produced a decode that started while
+                                // the worker identity was unknown.  It may be
+                                // shown as a cold surface, but must not stamp
+                                // that surface with a new source identity.
+                                completion->identity = {};
+                            }
+                            completion->success = true;
                         } else {
                             completion->success = false;
                         }
@@ -493,32 +722,51 @@ void AdvancedPreviewHost::WorkerMain() {
 }
 
 bool AdvancedPreviewHost::SameCurrent(const std::wstring& path, std::uint64_t generation) const {
+    std::lock_guard<std::mutex> lock(currentStateMutex_);
     return generation == currentGeneration_ && NormalizePath(path) == NormalizePath(currentPath_);
 }
 
 bool AdvancedPreviewHost::CompletionStillCurrent(
     const Completion& completion,
     std::uint64_t currentGeneration,
-    const std::wstring& currentPath) const {
+    const std::wstring& currentPath,
+    const FileIdentityRecord& currentIdentity) const {
     if (!SameCurrent(currentPath, currentGeneration) ||
         completion.generation != currentGeneration ||
         NormalizePath(completion.path) != NormalizePath(currentPath)) {
         return false;
     }
     if (completion.kind == CompletionKind::Export) return true;
+    // A failed Browse2D completion must still reach the UI so it can clear its
+    // pending/busy state. For a successful result, a valid UI snapshot that
+    // disagrees with a valid worker result rejects the commit. Either side may
+    // be unknown for a cold surface; that surface carries no source authority
+    // and must not turn a completed load into an unbounded pending state.
+    if (completion.kind == CompletionKind::Browse2D && completion.success &&
+        completion.identity.valid && currentIdentity.valid &&
+        !SameFileIdentity(completion.identity, currentIdentity)) {
+        return false;
+    }
     return completion.serial != 0u &&
         completion.serial == workSerial_.load(std::memory_order_acquire);
 }
 
 bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t currentGeneration,
-                                           const std::wstring& currentPath) {
-    if (!CompletionStillCurrent(completion, currentGeneration, currentPath)) return false;
+                                           const std::wstring& currentPath,
+                                           const FileIdentityRecord& currentIdentity) {
+    if (!CompletionStillCurrent(completion, currentGeneration, currentPath, currentIdentity)) return false;
     if (completion.kind == CompletionKind::Export) return completion.success;
     if (completion.hasProbe) {
         bridge_.ApplyProbe(std::move(completion.probe), currentGeneration, currentPath);
     }
     if (completion.kind == CompletionKind::Probe) return true;
     if (!completion.success) return false;
+    // A cold decode may begin while the background identity source is
+    // unavailable.  It can still commit its prepared surface, but its empty
+    // identity deliberately leaves the UI without source authority; the
+    // receiver must not stamp this presentation as a newly verified file.
+    if (completion.kind == CompletionKind::Browse2D && currentIdentity.valid &&
+        completion.identity.valid && !SameFileIdentity(completion.identity, currentIdentity)) return false;
     if (completion.kind == CompletionKind::Advanced && completion.stageOnly) {
         stagedAdvanced_.emplace(std::move(completion));
         return true;

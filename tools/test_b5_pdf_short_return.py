@@ -57,7 +57,10 @@ def check_main_integration() -> None:
 
     must_contain(content, "bool reusedFromInactive = false;", "main.cpp (PdfAsyncResult)")
     must_contain(content, "void ExitPdfDocument(bool preserveInactive = true)", "main.cpp")
-    must_contain(content, "pdfRuntime_.PeekInactiveRecord(path, currentIdentity);", "main.cpp")
+    must_contain(content, "pdfRuntime_.PeekInactiveRecord(path, identityBefore);", "main.cpp worker open")
+    must_contain(content, "SameFileIdentity(identityBefore, identityAfter)", "PDF pre/post-open identity")
+    must_contain(content, "result->reusedFromInactive && !restored", "PDF rejected restore cannot display candidate")
+    must_contain(content, "pdfRuntime_.MaintainCache();", "existing UI maintenance")
     must_contain(content, "pdfRuntime_.RestoreInactiveDocument(", "main.cpp")
     must_contain(content, "action=reuse_cached_page", "main.cpp")
     must_contain(content, "action=render_upgrade", "main.cpp")

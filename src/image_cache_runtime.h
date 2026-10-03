@@ -90,19 +90,37 @@ inline bool CanReuseRawPreview(
     const FileIdentityRecord& currentIdentity,
     std::uint32_t requestedQuality = 0u,
     const DecodedImage* preview = nullptr) noexcept {
-    (void)requestedQuality;
     if (authority != RawPreviewAuthority::ValidatedEmbedded &&
         authority != RawPreviewAuthority::ValidatedLibRaw) {
         return false;
     }
     if (!storedIdentity.valid || !currentIdentity.valid) return false;
     if (!SameFileIdentity(storedIdentity, currentIdentity)) return false;
-    if (preview) {
-        if (preview->width == 0u || preview->height == 0u) return false;
-        if (preview->displayPixels.empty() && preview->srgbPixels.empty()) return false;
-    }
+    if (!preview || !preview->fromRawPreview || !preview->displayProxy) return false;
+    if (preview->width == 0u || preview->height == 0u) return false;
+
+    const std::uint64_t pixelCount = static_cast<std::uint64_t>(preview->width) *
+        static_cast<std::uint64_t>(preview->height);
+    if (pixelCount > (std::numeric_limits<std::uint64_t>::max)() / 4u) return false;
+    const std::uint64_t required64 = pixelCount * 4u;
+    if (required64 > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) return false;
+    const std::size_t required = static_cast<std::size_t>(required64);
+    // A trusted preview must contain both the source sRGB bytes and the complete
+    // monitor-prepared display buffer. An absent/short display buffer means that
+    // the producer did not complete color preparation and must fail closed.
+    if (preview->srgbPixels.size() < required || preview->displayPixels.size() < required) return false;
+
+    const std::uint32_t decodedEdge = (std::max)(preview->width, preview->height);
+    if (requestedQuality != 0u && decodedEdge < requestedQuality) return false;
+    if (preview->sourceWidth != 0u && preview->width > preview->sourceWidth) return false;
+    if (preview->sourceHeight != 0u && preview->height > preview->sourceHeight) return false;
     return true;
 }
+
+struct RawPreviewAuthoritySlot {
+    std::weak_ptr<const DecodedImage> payload;
+    RawPreviewAuthority authority = RawPreviewAuthority::Unknown;
+};
 
 inline bool MatchesGpuFramePayload(
     const GpuFrameEntry& entry,
@@ -247,9 +265,18 @@ public:
         cacheBytes_ += afterBytes;
         if (identity.valid) cacheIdentity_[path] = identity;
         else cacheIdentity_.erase(path);
-        if (rawAuthority != RawPreviewAuthority::Unknown) {
-            rawPreviewAuthority_[path] = rawAuthority;
-        } else {
+        // Authority belongs to the actual RAW preview payload, not to the path
+        // as a whole. A native/full image may coexist with a retained preview;
+        // storing that native slot with the default Unknown authority must not
+        // erase the retained preview's trust. Conversely, every new RAW
+        // preview, including an Unknown/Shell result, replaces the slot so a
+        // stale validated payload can never authorize a different object.
+        if (image->fromRawPreview) {
+            rawPreviewAuthority_[path] = RawPreviewAuthoritySlot{
+                std::weak_ptr<const DecodedImage>(image), rawAuthority};
+        } else if (proxyQuality) {
+            // A non-RAW proxy now occupies the proxy quality slot. Do not leave
+            // a RAW authority attached to that path for a later lookup.
             rawPreviewAuthority_.erase(path);
         }
         cacheLastUse_[path] = ++cacheUseCounter_;
@@ -338,10 +365,17 @@ public:
         }
     }
 
-    RawPreviewAuthority LookupRawPreviewAuthority(const LogicalPathKey& path) const {
+    RawPreviewAuthority LookupRawPreviewAuthority(
+        const LogicalPathKey& path,
+        const DecodedImage* payload = nullptr) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = rawPreviewAuthority_.find(path);
-        return found == rawPreviewAuthority_.end() ? RawPreviewAuthority::Unknown : found->second;
+        if (found == rawPreviewAuthority_.end()) return RawPreviewAuthority::Unknown;
+        const auto retained = found->second.payload.lock();
+        if (!retained || (payload != nullptr && retained.get() != payload)) {
+            return RawPreviewAuthority::Unknown;
+        }
+        return found->second.authority;
     }
 
     bool CanReuseRawPreview(
@@ -355,7 +389,10 @@ public:
         if (idIt == cacheIdentity_.end()) return false;
         const auto imgIt = cpuCache_.find(path);
         const DecodedImage* preview = (imgIt != cpuCache_.end() && imgIt->second) ? imgIt->second.get() : nullptr;
-        return fasticc::CanReuseRawPreview(authIt->second, idIt->second, currentIdentity, requestedQuality, preview);
+        const auto retained = authIt->second.payload.lock();
+        if (!retained || retained.get() != preview) return false;
+        return fasticc::CanReuseRawPreview(
+            authIt->second.authority, idIt->second, currentIdentity, requestedQuality, preview);
     }
 
     FileIdentityRecord CachedIdentitySnapshot(const LogicalPathKey& path) const {
@@ -598,6 +635,7 @@ public:
         cpuProxyCache_.clear();
         cacheIdentity_.clear();
         cacheLastUse_.clear();
+        rawPreviewAuthority_.clear();
         cacheBytes_ = 0u;
         protectedCachePaths_.clear();
         prefetchQueue_.clear();
@@ -1129,7 +1167,7 @@ private:
     std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuProxyCache_;
     std::unordered_map<LogicalPathKey, FileIdentityRecord> cacheIdentity_;
     std::unordered_map<LogicalPathKey, std::uint64_t> cacheLastUse_;
-    std::unordered_map<LogicalPathKey, RawPreviewAuthority> rawPreviewAuthority_;
+    std::unordered_map<LogicalPathKey, RawPreviewAuthoritySlot> rawPreviewAuthority_;
     std::uint64_t cacheUseCounter_ = 0u;
     std::size_t cacheBytes_ = 0u;
 

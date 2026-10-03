@@ -87,8 +87,12 @@ bool PdfWorkerClient::WorkerAliveLocked() const noexcept {
 void PdfWorkerClient::ResetWorkerLocked() noexcept {
     commandWrite_.Reset();
     responseRead_.Reset();
-    process_.Reset();
     job_.Reset();
+    // Job teardown is asynchronous. Keep our child handle until its backend
+    // has actually exited, otherwise an immediate same-path open/replace can
+    // still see the old PDF stream locked after ReleaseSession returned.
+    if (process_) (void)WaitForSingleObject(process_.Get(), 1000u);
+    process_.Reset();
     processId_ = 0u;
 }
 
@@ -718,8 +722,43 @@ CallStatus PdfWorkerClient::HasTextLocked(
 CallStatus PdfWorkerClient::Open(
     const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
     const std::atomic<bool>* cancel, std::uint64_t generation) {
+    return Open(path, pageCount, error, cancel, generation, nullptr);
+}
+
+CallStatus PdfWorkerClient::Open(
+    const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
+    const std::atomic<bool>* cancel, std::uint64_t generation, std::uint64_t* sessionLease) {
     std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(OpenLocked(path, pageCount, error, cancel, generation));
+    error.clear();
+    if (sessionLease) *sessionLease = 0u;
+    // An obsolete queued open must not tear down a newer live session after
+    // it finally acquires the transport lock.
+    if (cancel && cancel->load(std::memory_order_relaxed)) return CallStatus::Cancelled;
+    currentSessionLease_ = 0u;
+    // A Host document open requests fresh metadata, including same-path return.
+    // Reset the execution-local single document instead of retaining its stream.
+    ResetWorkerLocked();
+    CallStatus status = OpenLocked(path, pageCount, error, cancel, generation);
+    if (RetryableTransportFailureLocked(status, error)) {
+        ResetWorkerLocked();
+        status = OpenLocked(path, pageCount, error, cancel, generation);
+    }
+    if (status == CallStatus::Success) {
+        currentSessionLease_ = ++sessionLeaseSerial_;
+        if (sessionLease) *sessionLease = currentSessionLease_;
+    } else if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed) {
+        ResetWorkerLocked();
+    }
+    return status;
+}
+
+void PdfWorkerClient::ReleaseSession(std::uint64_t sessionLease) noexcept {
+    std::lock_guard<std::mutex> lock(ioMutex_);
+    // A late old wrapper must never close a more recently opened document.
+    if (sessionLease != 0u && sessionLease == currentSessionLease_) {
+        ResetWorkerLocked();
+        currentSessionLease_ = 0u;
+    }
 }
 
 CallStatus PdfWorkerClient::PageDescriptor(

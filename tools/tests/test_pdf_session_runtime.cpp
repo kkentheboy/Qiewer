@@ -49,6 +49,7 @@ void TestLifecycle() {
 }
 void TestSingleEvictionAndTouch() {
     PdfSessionRuntime s;
+    s.SetCacheByteBudget(1024u*1024u*1024u); // Isolate item LRU from byte-pressure tests below.
     const auto generation=s.BeginDocumentOpen(L"lru.pdf",100u);
     for (std::uint32_t page=0; page<32u; ++page) s.StorePageCache(page,Image(),generation);
     const auto first=s.FindPageCache(0u);
@@ -62,6 +63,7 @@ void TestSingleEvictionAndTouch() {
 }
 void TestFullCacheUpdateAndQuality() {
     PdfSessionRuntime s;
+    s.SetCacheByteBudget(1024u*1024u*1024u);
     const auto generation=s.BeginDocumentOpen(L"quality.pdf",100u);
     for (std::uint32_t page=0; page<32u; ++page) s.StorePageCache(page,Image(),generation);
     const auto high=Image(3000u);
@@ -87,6 +89,7 @@ void TestFullCacheUpdateAndQuality() {
 }
 void TestProtectionAndReset() {
     PdfSessionRuntime s;
+    s.SetCacheByteBudget(1024u*1024u*1024u);
     auto generation=s.BeginDocumentOpen(L"protected.pdf",1u);
     for (std::uint32_t page=0; page<33u; ++page) s.StorePageCache(page,Image(),generation);
     CHECK(!s.FindPageCache(3u)); // 0/1/2 are protected even though they are oldest.
@@ -161,6 +164,14 @@ void TestCacheCommitSupersedesPageWork() {
 }
 }
 
+void CompleteTrustedOpen(PdfSessionRuntime& runtime, const std::wstring& path,
+    const fasticc::FileIdentityRecord& identity, std::uint32_t count=50u) {
+    fasticc::PdfDocumentDescriptor descriptor{};
+    descriptor.path=path;
+    descriptor.pages.resize(count);
+    runtime.CompleteDocumentOpen(nullptr, std::move(descriptor), 0u, identity);
+}
+
 void TestInactiveDocumentLifecycle() {
     PdfSessionRuntime s;
     fasticc::FileIdentityRecord identityA{};
@@ -172,6 +183,7 @@ void TestInactiveDocumentLifecycle() {
     identityA.logicalPathKey = fasticc::MakeLogicalPathKey(L"docA.pdf", fasticc::FullPath(L"."));
 
     const auto gen = s.BeginDocumentOpen(L"docA.pdf", 0u);
+    CompleteTrustedOpen(s, L"docA.pdf", identityA);
     s.CommitPageIndex(17u);
     s.SetFit(false);
     s.SetZoom(2.5f);
@@ -237,6 +249,7 @@ void TestInactiveDocumentIdentityValidation() {
     original.logicalPathKey = fasticc::MakeLogicalPathKey(L"ident.pdf", fasticc::FullPath(L"."));
 
     const auto gen = s.BeginDocumentOpen(L"ident.pdf", 0u);
+    CompleteTrustedOpen(s, L"ident.pdf", original, 10u);
     s.CommitPageIndex(5u);
     s.StorePageCache(5u, Image(), gen);
     s.ExitDocumentSession(true, &original, 10.0f, 20.0f);
@@ -270,13 +283,14 @@ void TestInactiveDocumentPageCountClamp() {
     id.logicalPathKey = fasticc::MakeLogicalPathKey(L"clamp.pdf", fasticc::FullPath(L"."));
 
     s.BeginDocumentOpen(L"clamp.pdf", 0u);
+    CompleteTrustedOpen(s, L"clamp.pdf", id, 26u);
     s.CommitPageIndex(25u);
     s.ExitDocumentSession(true, &id, 0.0f, 0.0f);
 
-    // Returning to a document that now only has 10 pages must clamp pageIndex to 0
+    // Changed page count is a cold-open miss; old pages and bookmark cannot be restored.
     std::uint32_t page = 99u; float zoom = 1.0f; bool fit = true; float px = 0.0f, py = 0.0f;
-    CHECK(s.RestoreInactiveDocument(L"clamp.pdf", id, 10u, page, zoom, fit, px, py));
-    CHECK(page == 0u);
+    CHECK(!s.RestoreInactiveDocument(L"clamp.pdf", id, 10u, page, zoom, fit, px, py));
+    CHECK(s.InactiveRecordCount() == 0u);
 }
 
 void TestInactiveDocumentCapacityAndTtl() {
@@ -300,11 +314,13 @@ void TestInactiveDocumentCapacityAndTtl() {
 
     // Open & exit 1.pdf
     s.BeginDocumentOpen(L"1.pdf", 0u);
+    CompleteTrustedOpen(s, L"1.pdf", id1);
     s.ExitDocumentSession(true, &id1);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
     // Open & exit 2.pdf
     s.BeginDocumentOpen(L"2.pdf", 0u);
+    CompleteTrustedOpen(s, L"2.pdf", id2);
     s.ExitDocumentSession(true, &id2);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
@@ -314,6 +330,7 @@ void TestInactiveDocumentCapacityAndTtl() {
 
     // Open & exit 3.pdf -> capacity 2 exceeded, oldest (1.pdf) must be evicted!
     s.BeginDocumentOpen(L"3.pdf", 0u);
+    CompleteTrustedOpen(s, L"3.pdf", id3);
     s.ExitDocumentSession(true, &id3);
 
     CHECK(s.InactiveRecordCount() == 2u);
@@ -337,6 +354,7 @@ void TestInactiveDocumentInvalidation() {
     id.logicalPathKey = fasticc::MakeLogicalPathKey(L"inv.pdf", fasticc::FullPath(L"."));
 
     s.BeginDocumentOpen(L"inv.pdf", 0u);
+    CompleteTrustedOpen(s, L"inv.pdf", id);
     s.ExitDocumentSession(true, &id);
     CHECK(s.HasInactiveRecord(L"inv.pdf"));
 
@@ -344,11 +362,90 @@ void TestInactiveDocumentInvalidation() {
     CHECK(!s.HasInactiveRecord(L"inv.pdf"));
 
     s.BeginDocumentOpen(L"inv.pdf", 0u);
+    CompleteTrustedOpen(s, L"inv.pdf", id);
     s.ExitDocumentSession(true, &id);
     CHECK(s.InactiveRecordCount() == 1u);
 
     s.ClearAllInactiveRecords();
     CHECK(s.InactiveRecordCount() == 0u);
+}
+
+void TestOpenedIdentityAndSharedBudget() {
+    PdfSessionRuntime s;
+    fasticc::FileIdentityRecord original{};
+    original.valid=true; original.hasStableFileId=true;
+    original.fileIndex=1; original.fileSize=256;
+    original.logicalPathKey=fasticc::MakeLogicalPathKey(L"bytes.pdf", fasticc::FullPath(L"."));
+    auto makeImage=[] {
+        auto image=Image(8u); image->height=8u;
+        image->srgbPixels.resize(256u); image->displayPixels.resize(256u);
+        return image;
+    };
+    auto generation=s.BeginDocumentOpen(L"bytes.pdf",0u);
+    CompleteTrustedOpen(s,L"bytes.pdf",original);
+    auto image=makeImage();
+    CHECK(PdfSessionRuntime::CalculateImageBytes(image.get())==512u);
+    s.StorePageCache(0u,image,generation);
+    auto replaced=original; ++replaced.fileIndex;
+    s.ExitDocumentSession(true,&replaced);
+    CHECK(s.InactiveRecordCount()==0u); // Never stamp old pixels with exit-time identity.
+    generation=s.BeginDocumentOpen(L"bytes.pdf",0u);
+    s.StorePageCache(0u,image,generation);
+    s.ExitDocumentSession(true,&original);
+    CHECK(s.InactiveRecordCount()==0u); // Unknown opened identity cannot become trusted at exit.
+
+    generation=s.BeginDocumentOpen(L"bytes.pdf",0u);
+    CompleteTrustedOpen(s,L"bytes.pdf",original);
+    s.StorePageCache(0u,image,generation);
+    s.ExitDocumentSession(true,&original);
+    CHECK(s.TotalCachedBytes()==512u);
+    s.SetCacheByteBudget(700u);
+    generation=s.BeginDocumentOpen(L"active.pdf",0u);
+    CompleteTrustedOpen(s,L"active.pdf",replaced);
+    s.CommitPageIndex(0u);
+    s.StorePageCache(0u,makeImage(),generation);
+    CHECK(s.TotalCachedBytes()==512u && s.InactiveRecordCount()==0u);
+    s.StorePageCache(1u,makeImage(),generation);
+    CHECK(s.FindPageCache(0u) && !s.FindPageCache(1u));
+    s.SetCacheByteBudget(128u);
+    CHECK(s.TotalCachedBytes()==512u && s.FindPageCache(0u)); // Only current page may be oversize.
+    s.ExitDocumentSession(true,&replaced);
+    CHECK(s.TotalCachedBytes()==0u); // Oversize becomes reclaimable on exit.
+    s.SetCacheByteBudget(2048u);
+    generation=s.BeginDocumentOpen(L"bytes.pdf",0u);
+    CompleteTrustedOpen(s,L"bytes.pdf",original);
+    s.StorePageCache(0u,image,generation);
+    s.ExitDocumentSession(true,&original);
+    s.SetInactiveTtl(std::chrono::seconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+    s.MaintainCache();
+    CHECK(s.TotalCachedBytes()==0u && s.InactiveRecordCount()==0u);
+}
+
+void TestInactiveDirectoryPolicyInvalidation() {
+    for (const auto policy : {fasticc::PathCasePolicy::Insensitive, fasticc::PathCasePolicy::Sensitive}) {
+        PdfSessionRuntime s;
+        const auto cwd = fasticc::FullPath(L".");
+        s.SetKeyResolver([cwd, policy](const std::wstring& path) {
+            return fasticc::MakeLogicalPathKey(path, cwd, policy);
+        });
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.logicalPathKey = fasticc::MakeLogicalPathKey(L"Policy.PDF", cwd, policy);
+        identity.fileSize = 100u;
+        identity.volumeSerialNumber = 1u;
+        identity.fileIndex = 2u;
+        identity.hasStableFileId = true;
+        s.BeginDocumentOpen(L"Policy.PDF", 0u);
+        CompleteTrustedOpen(s, L"Policy.PDF", identity);
+        s.ExitDocumentSession(true, &identity);
+        CHECK(s.HasInactiveRecord(L"Policy.PDF"));
+        CHECK(s.HasInactiveRecord(L"policy.pdf") == (policy == fasticc::PathCasePolicy::Insensitive));
+        s.InvalidateInactiveRecord(L"policy.pdf");
+        CHECK(s.InactiveRecordCount() == (policy == fasticc::PathCasePolicy::Insensitive ? 0u : 1u));
+        s.InvalidateInactiveRecord(L"Policy.PDF");
+        CHECK(s.InactiveRecordCount() == 0u);
+    }
 }
 
 int main() {
@@ -357,5 +454,7 @@ int main() {
     TestInactiveDocumentLifecycle(); TestInactiveDocumentIdentityValidation();
     TestInactiveDocumentPageCountClamp(); TestInactiveDocumentCapacityAndTtl();
     TestInactiveDocumentInvalidation();
+    TestOpenedIdentityAndSharedBudget();
+    TestInactiveDirectoryPolicyInvalidation();
     return failures==0?0:1;
 }

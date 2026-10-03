@@ -70,13 +70,33 @@ def check_advanced_preview_host() -> None:
     must_contain(host_h, "TrimRetained2DLocked", "advanced_preview_host.h")
     must_contain(host_h, "SetIdentityResolver", "advanced_preview_host.h")
     must_contain(host_h, "SetKeyResolver", "advanced_preview_host.h")
+    must_contain(host_h, "FileIdentityRecord identity", "advanced_preview_host.h")
+    must_contain(host_h, "currentIdentity = {}", "advanced_preview_host.h")
+    must_contain(host_h, "CurrentPathKeySnapshot", "advanced_preview_host.h")
 
     host_cpp = (ROOT / "src/advanced_preview_host.cpp").read_text(encoding="utf-8-sig")
     must_contain(host_cpp, "DEFERRED_2D_CPU_HIT", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "DEFERRED_2D_GPU_PREPARE", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "DEFERRED_2D_DECODE", "advanced_preview_host.cpp")
     must_contain(host_cpp, "DEFERRED_2D_MISS", "advanced_preview_host.cpp")
     must_contain(host_cpp, "DEFERRED_2D_EVICT", "advanced_preview_host.cpp")
     must_contain(host_cpp, "DEFERRED_2D_OVERSIZE", "advanced_preview_host.cpp")
     must_contain(host_cpp, "TrimRetained2DLocked", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "QueryWorkerIdentity(request.path)", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "identity_changed_after_prepare", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "unknown_identity_after_prepare", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "unknown_identity_before_decode_not_retained", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "reason=current_budget", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "current_cpu_residual", "advanced_preview_host.cpp")
+    must_contain(host_cpp, "retained_cpu_bytes", "advanced_preview_host.cpp")
+
+    resolve_idx = host_cpp.find("FileIdentityRecord AdvancedPreviewHost::ResolveWorkerIdentity")
+    if resolve_idx < 0:
+        fail("Missing worker identity resolution")
+    resolve_end = host_cpp.find("FileIdentityRecord AdvancedPreviewHost::QueryWorkerIdentity", resolve_idx)
+    resolve_body = host_cpp[resolve_idx:resolve_end]
+    if "request.identity.valid" in resolve_body:
+        fail("worker lookup must not trust a stale UI identity snapshot")
 
     # OnCurrentFileChanged must NOT clear retained2D_
     on_change_idx = host_cpp.find("void AdvancedPreviewHost::OnCurrentFileChanged")
@@ -102,6 +122,17 @@ def check_main_wiring() -> None:
     must_contain(main_cpp, "advancedPreviewHost_.SetKeyResolver", "main.cpp")
 
 
+def check_behavior_tests() -> None:
+    path = ROOT / "tools/tests/test_deferred_preview_2d.cpp"
+    content = path.read_text(encoding="utf-8-sig")
+    must_contain(content, "StoreRetained2DForTest", str(path))
+    must_contain(content, "SetMaxRetained2DCpuBytes(1u)", str(path))
+    must_contain(content, "CompletionStillCurrent", str(path))
+    must_contain(content, "coldCompletion.identity = {}", str(path))
+    must_contain(content, "RequestStop", str(path))
+    must_contain(content, "hdrDecodeCount == 2u", str(path))
+
+
 def main() -> None:
     check_preview_asset()
     check_asset_loaders()
@@ -109,6 +140,7 @@ def main() -> None:
     check_bridges()
     check_advanced_preview_host()
     check_main_wiring()
+    check_behavior_tests()
     print("Deferred preview 2D CPU working set contract: PASS")
 
 

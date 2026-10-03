@@ -122,6 +122,13 @@ Restore-specific lifecycle clarification:
   a new runtime artifact id without changing semantic history or render
   identity.
 
+PDF short-return CPU pages and bookmarks remain `PdfSessionRuntime` state and share
+its active-page byte budget. The opened file identity is immutable for those pages;
+background reopen verifies it before the UI restores them. `PdfWorkerClient` owns
+transport lifetime only. Deferred 2D retained pixels remain `AdvancedPreviewHost`
+resources; its actual current navigation target determines eviction protection.
+Neither retained cache introduces a new navigation or generation owner.
+
 ## Rules
 
 1. Only the Current owner/writer may mutate the state in its row.

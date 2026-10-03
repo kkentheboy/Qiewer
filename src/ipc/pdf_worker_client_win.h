@@ -28,6 +28,9 @@ public:
 
     CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
+        const std::atomic<bool>* cancel, std::uint64_t generation, std::uint64_t* sessionLease);
+    void ReleaseSession(std::uint64_t sessionLease) noexcept;
     CallStatus PageDescriptor(const std::wstring& path, std::uint32_t pageIndex,
         PdfPageDescriptor& descriptor, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
@@ -82,6 +85,9 @@ private:
     UniqueWinHandle job_{};
     DWORD processId_ = 0u;
     std::uint64_t requestId_ = 0u;
+    // Transport lifetime only; never a Viewer/PDF generation authority.
+    std::uint64_t sessionLeaseSerial_ = 0u;
+    std::uint64_t currentSessionLease_ = 0u;
     std::uint64_t desiredCacheQuota_ = kDefaultRenderCacheQuota;
 #endif
 };

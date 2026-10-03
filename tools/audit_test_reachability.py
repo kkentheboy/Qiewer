@@ -28,6 +28,7 @@ MANUAL_GATES = {
     "test_fast_thumbnail_settle.py": "Interactive test exercising Shell cached thumbnail feedback followed by settled raster decode.",
     "test_b2_psd_gpu_cache.py": "Interactive production PSD composite load and return GPU cache verification test.",
     "test_b3_raw_preview_cache.py": "Interactive production RAW preview reuse and return GPU cache verification test.",
+    "test_b4_deferred_return_gui.py": "Controlled EXR/HDR/PIC/TGA/DDS return and same-path replacement verification; requires real EXR/HDR corpus paths and a desktop.",
 }
 
 

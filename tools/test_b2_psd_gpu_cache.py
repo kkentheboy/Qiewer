@@ -21,7 +21,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-ARTIFACTS_DIR = ROOT / "test_artifacts" / "b2-verification"
+ARTIFACTS_DIR = ROOT / "test_artifacts" / f"b2-verification-{time.time_ns()}"
 FIXTURES_DIR = ARTIFACTS_DIR / "fixtures"
 RUN_DIR = ARTIFACTS_DIR / "run"
 LOG_DIR = RUN_DIR / "Logs"
@@ -90,8 +90,6 @@ def run_test() -> int:
         return 1
 
     # Prepare directories
-    if ARTIFACTS_DIR.exists():
-        shutil.rmtree(ARTIFACTS_DIR, ignore_errors=True)
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -106,8 +104,8 @@ def run_test() -> int:
         shutil.copyfile(REAL_PSD_SOURCE, sample_real)
         print(f"[INFO] Using real production PSD: {sample_real} ({sample_real.stat().st_size} bytes)")
     else:
-        create_raw_psd(sample_real, 1200, 800, 0, 255, 0)
-        print("[WARN] Real PSD not found, using synthesized third sample")
+        print(f"[FAIL] Required real PSD sample not found: {REAL_PSD_SOURCE}")
+        return 1
 
     env = os.environ.copy()
     env["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(RUN_DIR)
@@ -147,6 +145,7 @@ def run_test() -> int:
     user32.PostMessageW(hwnd, WM_KEYUP, VK_RIGHT, 0)
     time.sleep(0.8)
 
+    return_start_index = len(parse_diagnostic_logs(LOG_FILE))
     # Return to sample_b (VK_LEFT)
     print("[INFO] Navigating Left -> sample_b")
     user32.PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0)
@@ -158,6 +157,12 @@ def run_test() -> int:
     user32.PostMessageW(hwnd, WM_KEYDOWN, VK_LEFT, 0)
     user32.PostMessageW(hwnd, WM_KEYUP, VK_LEFT, 0)
     time.sleep(0.6)
+
+    # Return to the real composite too, after its accepted detail commit.
+    for _ in range(2):
+        user32.PostMessageW(hwnd, WM_KEYDOWN, VK_RIGHT, 0)
+        user32.PostMessageW(hwnd, WM_KEYUP, VK_RIGHT, 0)
+        time.sleep(0.6)
 
     # Close Qiewer gracefully
     user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
@@ -191,6 +196,13 @@ def run_test() -> int:
         failures.append("No PSD_CACHE_HIT events found; A-B-A return failed to hit CPU cache")
     if len(gpu_uploads) == 0:
         failures.append("No GPU_UPLOAD events found; CacheNormalGpuBitmap was not called")
+    returns = records[return_start_index:]
+    return_decodes = [r for r in returns if r["tag"] == "SOURCE_DECODE"]
+    if return_decodes:
+        failures.append("Return navigation decoded a resident composite again")
+    for sample in ("sample_a.psd", "sample_b.psd", "sample_real.psd"):
+        if not any(r["tag"] == "GPU_HIT" and sample in r["message"] for r in returns):
+            failures.append(f"No GPU cache hit on return to {sample}")
 
     # Verify that returning to sample_a hit CPU cache without duplicate source decode
     a_hits = [r for r in psd_hits if "sample_a.psd" in r["message"] or "sample_a" in r["line"]]
@@ -206,6 +218,9 @@ def run_test() -> int:
         "gpu_hits": len(gpu_hits),
         "source_decodes": len(source_decodes),
         "has_real_sample": has_real_sample,
+        "return_source_decodes": len(return_decodes),
+        "artifacts": str(ARTIFACTS_DIR),
+        "visual_acceptance": "NOT_TESTED",
     }
     (ARTIFACTS_DIR / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
 
