@@ -256,6 +256,14 @@ cancellation; no input debounce is added. Cache hit requires identity and curren
 viewport quality, and accepted bounded upgrades are stored in the existing proxy
 slot before future navigation reuse.
 
+Ordinary Fit-ready CPU cache hits enter the existing foreground presentation path
+directly. Missing GPU residency is handled by cooperative bitmap upload with the
+existing foreground ticket/generation, bounded slices and cancellation; the previous
+complete frame remains until atomic handoff. The native-cache feedback detour remains
+available for specialized formats and non-Fit detail cases, not for already-ready Fit.
+Browse settle recognizes a still-current foreground presentation owner and lets its
+staging complete without replacing the generation or restarting the same upload.
+
 A verified Explorer source initially reads about 512 paths around the opened
 item, filling unused head/tail quota on the other side. Approaching an edge queues
 about 256 additional paths independently of the full local scan. Retained paths

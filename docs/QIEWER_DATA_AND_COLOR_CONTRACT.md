@@ -182,6 +182,13 @@ logical path, trusted identity and owner budgets; a late smaller ordinary proxy
 cannot downgrade a larger resident proxy for that source version. Eviction still
 permits a cold decode and the existing 720-pixel FastView fallback.
 
+A trusted, resident Fit rendition that already proves Viewport Ready supplies the
+first accepted frame on navigation, including a Native cache hit with no GPU bitmap.
+Large uploads keep the previous complete presentation until the existing cooperative
+foreground staging is complete; they must not introduce a low-quality first frame
+solely because the cached pixels are Native. Cold or insufficient cache entries and
+specialized format/detail policies retain their existing feedback routes.
+
 Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
 percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure
 work, including parallel ICC tasks; they do not grant quality or commit eligibility.

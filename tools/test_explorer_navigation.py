@@ -29,6 +29,7 @@ def main() -> int:
     process = subprocess.Popen([str(exe), str(images / "0003.jpg")], env=env)
     log = run / "Logs/Qiewer.log"
     hwnd = 0
+    worst_response_ms = 0.0
     try:
         hwnd = gui.find_window(process.pid)
 
@@ -37,15 +38,19 @@ def main() -> int:
             return log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
 
         def wait(predicate, description, timeout=20):
+            nonlocal worst_response_ms
             until = time.monotonic() + timeout
             while time.monotonic() < until:
                 value = text()
+                started = time.monotonic()
+                assert gui.responsive(hwnd), f"UI unresponsive while waiting for {description}"
+                worst_response_ms = max(worst_response_ms, (time.monotonic() - started) * 1000)
                 if predicate(value):
                     return value
                 time.sleep(0.03)
             raise AssertionError(f"timeout: {description}; {log}")
 
-        def step(key, target):
+        def step(key, target, resident_first_frame=False):
             time.sleep(0.35)
             before = len(text())
             gui.user32.PostMessageW(hwnd, gui.WM_KEYDOWN, key, 0)
@@ -53,6 +58,31 @@ def main() -> int:
             value = wait(lambda value: "[NAV_INPUT]" in value[before:], "accepted navigation")
             lines = [line for line in value[before:].splitlines() if "[NAV_INPUT]" in line]
             assert lines[-1].endswith(target), f"wrong neighbour: {lines[-1]} expected {target}"
+            if resident_first_frame:
+                value = wait(lambda value: any("cooperative foreground staging" in line and target in line
+                                              for line in value[before:].splitlines()), "resident upload starts")
+                assert not any("[NAV_FIRST_PRESENT]" in line and target in line
+                               for line in value[before:].splitlines()), "upload already completed before settle test"
+                # Deliver the real settle timer while the current presentation is
+                # staged, so timer/upload overlap does not depend on machine speed.
+                gui.user32.PostMessageW(hwnd, 0x0113, 106, 0)
+                wait(lambda value: any("settle retains cooperative upload" in line and target in line
+                                      for line in value[before:].splitlines()), "settle retains current staging owner")
+                value = wait(lambda value: any(target in line and (
+                    "[NAV_FIRST_PRESENT]" in line or
+                    ("[NAV_FEEDBACK]" in line and "present generation=" in line and "current=1" in line))
+                    for line in value[before:].splitlines()), "resident target first presentation")
+                first = next(line for line in value[before:].splitlines() if target in line and (
+                    "[NAV_FIRST_PRESENT]" in line or
+                    ("[NAV_FEEDBACK]" in line and "present generation=" in line and "current=1" in line)))
+                assert "[NAV_FIRST_PRESENT]" in first and "viewportReady=1" in first, (
+                    f"already predecoded neighbour first presented low-quality feedback: {first}")
+                assert not any("[SOURCE_DECODE]" in line and "background=0" in line and target in line
+                               for line in value[before:].splitlines()), "resident hit restarted source decode"
+                assert any("cooperative foreground staging" in line and target in line
+                           for line in value[before:].splitlines()), "large resident upload protection was not exercised"
+                assert sum("cooperative foreground staging" in line and target in line
+                           for line in value[before:].splitlines()) == 1, "settle restarted the same resident upload"
             wait(lambda value: any("[VIEWPORT_READY]" in line and target in line
                                   for line in value[before:].splitlines()), "target viewport ready")
             assert gui.responsive(hwnd)
@@ -72,7 +102,32 @@ def main() -> int:
             raise AssertionError("host did not apply owned Explorer sort")
 
         wait(lambda value: "[VIEWPORT_READY]" in value and "[ORDER_WINDOW_HIT]" in value, "verified initial source")
-        step(gui.VK_RIGHT, "0004.jpg")
+        wait(lambda value: all(any("[NEIGHBOUR_READY]" in line and name in line
+                                  for line in value.splitlines()) for name in ("0002.jpg", "0004.jpg")),
+             "both immediate real JPEG neighbours predecoded")
+        step(gui.VK_RIGHT, "0004.jpg", resident_first_frame=True)
+        # Interrupt an actual CPU-resident/GPU-cold neighbour upload. The prior
+        # complete frame must remain usable and an obsolete staging ticket must
+        # never become a later presentation after the return navigation.
+        wait(lambda value: any("[NEIGHBOUR_READY]" in line and "0005.jpg" in line
+                              for line in value.splitlines()), "next CPU-resident large neighbour")
+        time.sleep(0.35)
+        before = len(text())
+        gui.user32.PostMessageW(hwnd, gui.WM_KEYDOWN, gui.VK_RIGHT, 0)
+        gui.user32.PostMessageW(hwnd, 0x0101, gui.VK_RIGHT, 0)
+        value = wait(lambda value: any("cooperative foreground staging" in line and "0005.jpg" in line
+                                      for line in value[before:].splitlines()), "large neighbour staging starts")
+        assert not any("[NAV_FIRST_PRESENT]" in line and "0005.jpg" in line
+                       for line in value[before:].splitlines()), "upload finished before cancellation was exercised"
+        gui.user32.PostMessageW(hwnd, gui.WM_KEYDOWN, gui.VK_LEFT, 0)
+        gui.user32.PostMessageW(hwnd, 0x0101, gui.VK_LEFT, 0)
+        value = wait(lambda value: any("[NAV_FIRST_PRESENT]" in line and "0004.jpg" in line and "viewportReady=1" in line
+                                      for line in value[before:].splitlines()), "return supersedes pending upload")
+        time.sleep(0.4)
+        lines = text()[before:].splitlines()
+        accepted_return = next(i for i, line in enumerate(lines) if "[NAV_INPUT]" in line and "0004.jpg" in line)
+        assert not any("0005.jpg" in line and ("[NAV_COMMIT]" in line or "[NAV_FIRST_PRESENT]" in line)
+                       for line in lines[accepted_return + 1:]), "cancelled upload presented stale neighbour"
         sort("descending")
         step(gui.VK_RIGHT, "0003.jpg")
         step(gui.VK_LEFT, "0004.jpg")
@@ -137,6 +192,11 @@ def main() -> int:
         step(gui.VK_LEFT, "0002.jpg")
         assert text().count("[ORDER_WINDOW_REFRESH]") >= 3, "sort reversals did not refresh"
         (root / "result.json").write_text(json.dumps({"result": "PASS", "startup_sort_reversal": True,
+            "resident_neighbour_first_frame_viewport_ready": True,
+            "resident_neighbour_no_foreground_redecode": True,
+            "cooperative_upload_cancelled_by_navigation": True,
+            "settle_during_cooperative_upload_preserves_owner": True,
+            "worst_sampled_ui_response_ms": worst_response_ms,
             "actual_internal_open_dialog": True, "internal_open_sort_reversal": True,
             "viewport_ready_each_target": True, "user_visual_acceptance": "NOT_RUN"}, indent=2), encoding="utf-8")
         print("PASS: actual Open dialog and both-direction navigation follow Explorer sort reversals; viewport targets ready")

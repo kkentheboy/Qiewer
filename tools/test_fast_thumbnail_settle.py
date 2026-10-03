@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from PIL import ImageGrab
+from PIL import ImageChops, ImageGrab, ImageStat
 import test_gui_stress as gui
 
 
@@ -70,18 +70,42 @@ def main() -> int:
                    and "edge=0 " not in line and "edge=720 " not in line for line in lines), "no bounded source decode"
         assert any("atomic detail upgrade committed" in line and target in line for line in lines)
         time.sleep(0.3)
-        ImageGrab.grab(window=hwnd).save(root / "settled.png")
+        reference = ImageGrab.grab(window=hwnd).convert("RGB")
+        reference.save(root / "settled.png")
         # Both directions and returning to the repaired target must keep quality.
         for key in (gui.VK_LEFT, gui.VK_RIGHT):
             before = len(text())
             gui.user32.PostMessageW(hwnd, gui.WM_KEYDOWN, key, 0)
             gui.user32.PostMessageW(hwnd, 0x0101, key, 0)
-            value = wait(lambda value: "[VIEWPORT_READY]" in value[before:], "reverse and return ready")
+            def target_presented(value):
+                lines = value[before:].splitlines()
+                inputs = [line for line in lines if "[NAV_INPUT]" in line]
+                if not inputs:
+                    return False
+                destination = inputs[-1].split(" path=", 1)[1]
+                if any("[VIEWPORT_READY]" in line and destination in line for line in lines):
+                    return True
+                # Diagnostics intentionally drop lines rather than block the UI.
+                # For return to the already-verified source, require both a cache
+                # hit and an actual presented-frame event; confirm pixels below.
+                return destination == target and any("[NAV_CACHE]" in line and "hit=1" in line
+                    and destination in line for line in lines) and any("[NAV_PRESENT]" in line
+                    and destination in line for line in lines)
+
+            value = wait(target_presented, "reverse and return ready")
             assert gui.responsive(hwnd)
             time.sleep(0.4)
+        returned = ImageGrab.grab(window=hwnd).convert("RGB")
+        returned.save(root / "returned.png")
+        width, height = reference.size
+        region = (width // 4, height // 4, 3 * width // 4, 3 * height // 4)
+        delta = ImageChops.difference(reference.crop(region), returned.crop(region))
+        returned_pixel_error = max(ImageStat.Stat(delta).mean)
+        assert returned_pixel_error <= 1.0, f"return lost the verified settled quality: pixel error {returned_pixel_error}"
         (root / "result.json").write_text(json.dumps({"result": "PASS", "target": target,
             "existing_explorer_cache_exercised": True, "settled_source_decode": True,
-            "reverse_and_return_ready": True, "user_visual_acceptance": "NOT_RUN"},
+            "reverse_and_return_ready": True, "returned_mean_pixel_error": returned_pixel_error,
+            "user_visual_acceptance": "NOT_RUN"},
             ensure_ascii=False, indent=2), encoding="utf-8")
         print("PASS: real Explorer cached thumbnail promotes to source viewport quality; left/right return ready")
     finally:

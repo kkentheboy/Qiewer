@@ -9171,7 +9171,14 @@ private:
                         ArmBrowseSettleTimer(120u);
                         return 0;
                     }
-                    const bool finalTargetNeedsForeground = navigationState_.fast &&
+                    // The current target may already own a cooperative upload.
+                    // Settling must not cancel it and stage the same cached pixels again.
+                    const bool currentPresentationRunning = IsCurrentPendingForeground();
+                    if (currentPresentationRunning) {
+                        fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"settle retains cooperative upload generation=" +
+                            std::to_wstring(pendingForeground_.generation) + L" source=" + pendingForeground_.path);
+                    }
+                    const bool finalTargetNeedsForeground = navigationState_.fast && !currentPresentationRunning &&
                         (!currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size() ||
                          !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
                     // The exact target may already be decoding in the bounded
@@ -9204,7 +9211,7 @@ private:
                         // mints the replacement generation; ImageLoadRuntime and
                         // ViewerPipelineRuntime remain the only lifecycle/commit owners.
                         LoadCurrent(true);
-                    } else {
+                    } else if (!currentPresentationRunning) {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                     DispatchDeferredAdvancedPreviewBrowse();
@@ -32596,6 +32603,10 @@ void RefreshUiFeedbackTicker() {
 
     void CancelPendingForegroundPresentation() {
         if (!pendingForeground_.active) return;
+        fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"cancel cooperative upload generation=" +
+            std::to_wstring(pendingForeground_.generation) + L" currentGeneration=" +
+            std::to_wstring(imageLoad_.CurrentGeneration()) + L" rows=" +
+            std::to_wstring(pendingForeground_.uploadedRows) + L" source=" + pendingForeground_.path);
         KillTimer(hwnd_, kCooperativePresentationTimerId);
         imageLoad_.EndForegroundPresentationIfOwner(pendingForeground_.ticket);
         SafeRelease(pendingForeground_.stagingBitmap);
@@ -32709,6 +32720,9 @@ void RefreshUiFeedbackTicker() {
 
         currentImage_ = previousImage;
         currentImageMatchesSource_ = previousMatchesSource;
+        fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"cooperative foreground staging generation=" +
+            std::to_wstring(pendingForeground_.generation) + L" rows=" + std::to_wstring(firstSliceRows) +
+            L"/" + std::to_wstring(image->height) + L" source=" + displayedPath);
         SetTimer(hwnd_, kCooperativePresentationTimerId, 0, nullptr);
         return true;
     }
@@ -32719,6 +32733,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (!IsCurrentPendingForeground()) {
+            fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"stale cooperative owner generation=" +
+                std::to_wstring(pendingForeground_.generation) + L" source=" + pendingForeground_.path);
             CancelPendingForegroundPresentation();
             return;
         }
@@ -32797,6 +32813,8 @@ void RefreshUiFeedbackTicker() {
             CancelPendingForegroundPresentation();
             return;
         }
+        fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"complete cooperative upload generation=" +
+            std::to_wstring(pendingForeground_.generation) + L" source=" + pendingForeground_.path);
         const std::wstring path = pendingForeground_.path;
         const std::shared_ptr<DecodedImage> image = pendingForeground_.image;
         const FileIdentityRecord identity = pendingForeground_.identity;
@@ -36670,8 +36688,13 @@ void RefreshUiFeedbackTicker() {
             const bool hasReusableGpuBitmap = !SequenceActive() && !IsCompareVisualMode() &&
                 AcquireNormalGpuBitmap(path, image, &cachedGpuBitmap, &cachedIdentity);
             SafeRelease(cachedGpuBitmap);
+            // A trusted Fit-ready cache hit is already the first-frame quality.
+            // DisplayLoadedImage retains the prior complete frame while its existing
+            // cooperative upload stages large bitmaps; no low-quality detour is needed.
+            const bool cachedViewportReady = fitMode_ && OrdinaryRasterViewportPolicy(path) &&
+                RasterReadyForViewport(image);
             if (navigationState_.fast && !fullAnimatedGif && !hasReusableGpuBitmap &&
-                CachedImageNeedsBoundedFastFeedback(image)) {
+                !cachedViewportReady && CachedImageNeedsBoundedFastFeedback(image)) {
                 auto cachedQuality = std::make_unique<AsyncLoadResult>();
                 cachedQuality->generation = generation;
                 cachedQuality->path = path;
