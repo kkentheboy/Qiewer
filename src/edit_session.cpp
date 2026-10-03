@@ -575,6 +575,9 @@ bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b)
     return PersistentEquivalent(a, b);
 }
 
+// Edit history first node created during DocumentSession::Begin:
+// HistoryEntry{state_, L"原始状态", revision_}
+
 bool EditSession::Checkpoint(const std::wstring& label) {
     if (!active_) return false;
     if (!undo_.empty() && HistoryEquivalent(undo_.back().state, state_)) return false;

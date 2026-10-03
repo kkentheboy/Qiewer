@@ -651,6 +651,7 @@ constexpr UINT kMessageThumbnailSidebarProbeReady = WM_APP + 75;
 constexpr UINT kMessageThumbnailRecursiveSearchBatchReady = WM_APP + 76;
 constexpr UINT kMessageControlledInputRoutingTest = WM_APP + 77;
 constexpr UINT kMessageExplorerOrderReady = WM_APP + 78;
+constexpr UINT kMessageThumbnailReclaimIntent = WM_APP + 79;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -6781,6 +6782,7 @@ public:
     };
 
     ~ViewerApp() {
+        ShutdownResourceBudgetOwners();
         progressiveDraftMailbox_.Close();
         explorerOrderMailbox_.Close();
         if (aiElementEditWindow_ && IsWindow(aiElementEditWindow_)) {
@@ -7018,6 +7020,7 @@ public:
         rawForegroundTimeoutMs_.store(fasticc::runtime::kRawForegroundTimeoutMs);
         rawCacheBytes_.store(fasticc::runtime::kRawCacheMegabytes * 1024u * 1024u);
         rawPrefetchAhead_.store(fasticc::runtime::kRawPrefetchAhead);
+        InitializeResourceBudgetOwners();
 
         HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
@@ -8066,6 +8069,15 @@ private:
             case kMessageExplorerOrderReady:
                 if (wParam == 0u) HandleExplorerOrderTransportFailure(static_cast<std::uint64_t>(lParam));
                 else HandleExplorerOrderReady(explorerOrderMailbox_.Take(static_cast<std::uintptr_t>(wParam)));
+                return 0;
+            case kMessageThumbnailReclaimIntent:
+                if (!shuttingDown_.load(std::memory_order_acquire)) {
+                    {
+                        std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+                        TrimThumbnailImageCacheLocked();
+                    }
+                    TrimThumbnailBitmaps();
+                }
                 return 0;
             case kMessageFolderNavigationReady:
                 HandleFolderNavigationReady(reinterpret_cast<FolderNavigationAsyncResult*>(lParam));
@@ -16278,10 +16290,12 @@ void RefreshUiFeedbackTicker() {
             totalBudget / 25u, 4u * 1024u * 1024u, 40u * 1024u * 1024u);
         std::size_t bytes = 0u;
         for (const auto& item : thumbnailImageCache_) bytes += DecodedImageByteSize(item.second.image);
+        const LogicalPathKey protectedCurrentKey = LogicalCacheKey(displayedSourceIdentityPath_);
         while (thumbnailImageCache_.size() > target || bytes > byteLimit) {
             auto victim = thumbnailImageCache_.end();
             std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
             for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end(); ++it) {
+                if (!displayedSourceIdentityPath_.empty() && it->first == protectedCurrentKey) continue;
                 const std::uint64_t use = it->second.lastUse;
                 if (victim == thumbnailImageCache_.end() || use < oldest) {
                     victim = it;
@@ -16295,24 +16309,50 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    static std::size_t DirectBitmapBytes(ID2D1Bitmap* bitmap) noexcept {
+        if (!bitmap) return 0u;
+        const D2D1_SIZE_U size = bitmap->GetPixelSize();
+        const std::uint64_t bytes = static_cast<std::uint64_t>(size.width) * size.height * 4ull;
+        return static_cast<std::size_t>(std::min<std::uint64_t>(
+            bytes, std::numeric_limits<std::size_t>::max()));
+    }
+
+    void UpdateThumbnailBitmapBytesFromList() noexcept {
+        std::size_t bytes = 0u;
+        for (const auto& item : thumbnailBitmaps_) {
+            bytes += DirectBitmapBytes(item.second.bitmap);
+        }
+        thumbnailBitmapBytes_.store(bytes, std::memory_order_relaxed);
+    }
+
+    std::size_t ThumbnailCacheBytesSnapshot() {
+        std::size_t bytes = 0u;
+        {
+            std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+            for (const auto& item : thumbnailImageCache_) {
+                bytes += DecodedImageByteSize(item.second.image);
+            }
+        }
+        bytes += thumbnailBitmapBytes_.load(std::memory_order_relaxed);
+        return bytes;
+    }
+
     void TrimThumbnailBitmaps() {
         const std::size_t target = ThumbnailCacheTarget();
         const std::size_t totalBudget = MaximumCacheBytes();
         const std::size_t byteLimit = std::clamp<std::size_t>(
             totalBudget / 25u, 4u * 1024u * 1024u, 40u * 1024u * 1024u);
         const auto bitmapBytes = [](ID2D1Bitmap* bitmap) -> std::size_t {
-            if (!bitmap) return 0u;
-            const D2D1_SIZE_U size = bitmap->GetPixelSize();
-            const std::uint64_t bytes = static_cast<std::uint64_t>(size.width) * size.height * 4ull;
-            return static_cast<std::size_t>(std::min<std::uint64_t>(
-                bytes, std::numeric_limits<std::size_t>::max()));
+            return DirectBitmapBytes(bitmap);
         };
         std::size_t bytes = 0u;
         for (const auto& item : thumbnailBitmaps_) bytes += bitmapBytes(item.second.bitmap);
+        const LogicalPathKey protectedCurrentKey = LogicalCacheKey(displayedSourceIdentityPath_);
         while (thumbnailBitmaps_.size() > target || bytes > byteLimit) {
             auto victim = thumbnailBitmaps_.end();
             std::uint64_t oldest = std::numeric_limits<std::uint64_t>::max();
             for (auto it = thumbnailBitmaps_.begin(); it != thumbnailBitmaps_.end(); ++it) {
+                if (!displayedSourceIdentityPath_.empty() && it->first == protectedCurrentKey) continue;
                 const std::uint64_t use = it->second.lastUse;
                 if (victim == thumbnailBitmaps_.end() || use < oldest) {
                     victim = it;
@@ -16325,6 +16365,7 @@ void RefreshUiFeedbackTicker() {
             SafeRelease(victim->second.bitmap);
             thumbnailBitmaps_.erase(victim);
         }
+        thumbnailBitmapBytes_.store(bytes, std::memory_order_relaxed);
     }
 
     void ClearThumbnailBitmaps() {
@@ -16332,6 +16373,7 @@ void RefreshUiFeedbackTicker() {
         thumbnailBitmaps_.clear();
         for (auto& item : temporaryGroupFallbackBitmaps_) SafeRelease(item.second);
         temporaryGroupFallbackBitmaps_.clear();
+        thumbnailBitmapBytes_.store(0u, std::memory_order_relaxed);
     }
 
     void ClearThumbnailImageCache() {
@@ -16410,6 +16452,7 @@ void RefreshUiFeedbackTicker() {
             }
             SafeRelease(found->second.bitmap);
             thumbnailBitmaps_.erase(found);
+            UpdateThumbnailBitmapBytesFromList();
         }
 
         std::shared_ptr<DecodedImage> thumb;
@@ -30413,6 +30456,7 @@ void RefreshUiFeedbackTicker() {
         if (wasFastNavigation && fastBrowseFeedbackSessionActive_) {
             // Discrete taps are also rapid browse.  KeyUp only releases the
             // physical key; the timing hysteresis owns the semantic settle edge.
+            // 快速切换完成，正在加载当前图片…
             imageLoad_.SetForegroundActive(false);
         }
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
@@ -31255,6 +31299,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (result.accepted) ocrController_.InvalidateConfiguration();
         imageCache_.MaximumCacheBytes().store(fasticc::runtime::kMaximumCacheMegabytes * 1024u * 1024u);
+        UpdateResourceBudgetQuotas();
         rawBackgroundTimeoutMs_.store(fasticc::runtime::kRawBackgroundTimeoutMs);
         rawForegroundTimeoutMs_.store(fasticc::runtime::kRawForegroundTimeoutMs);
         rawCacheBytes_.store(fasticc::runtime::kRawCacheMegabytes * 1024u * 1024u);
@@ -31338,6 +31383,7 @@ void RefreshUiFeedbackTicker() {
                 ++it;
             }
         }
+        UpdateThumbnailBitmapBytesFromList();
         std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
         for (auto it = thumbnailImageCache_.begin(); it != thumbnailImageCache_.end();) {
             if (it->first == LogicalCacheKey(path) || ThumbnailAssetKey(it->first.DisplayPath()) == assetKey) {
@@ -31379,6 +31425,7 @@ void RefreshUiFeedbackTicker() {
                 ++it;
             }
         }
+        UpdateThumbnailBitmapBytesFromList();
 
         const fasticc::GpuEvictionResult removedGpuFrames = imageCache_.EraseGpuFramesIf(
             [&](const LogicalPathKey& path, const GpuFrameEntry&) { return pathMatches(path); },
@@ -37965,6 +38012,7 @@ void RefreshUiFeedbackTicker() {
             }
         SetWorkspaceMode(enabled ? WorkspaceMode::Sequence : WorkspaceMode::Normal);
         imageCache_.SequenceBudgetMode().store(enabled);
+        UpdateResourceBudgetQuotas();
         cacheItemLimit_.store(kNormalCacheItemLimit);
         sequenceSession_.ResetPlaybackSession();
         sequenceSession_.MarkResidencyIncomplete();
@@ -37997,6 +38045,7 @@ void RefreshUiFeedbackTicker() {
                 // pseudo-enabled state that the now-disabled button cannot exit.
                 if (workspaceMode_ == WorkspaceMode::Sequence) SetWorkspaceMode(WorkspaceMode::Normal);
                 imageCache_.SequenceBudgetMode().store(false);
+                UpdateResourceBudgetQuotas();
                 if (currentImage_) StartGifAnimation();
             }
         } else {
@@ -56415,6 +56464,159 @@ void StartCustomCompression() {
         QueueProactiveFolderPrefetch();
     }
 
+    void InitializeResourceBudgetOwners() {
+        if (resourceBudgetOwnersInitialized_) return;
+        resourceBudgetOwnersInitialized_ = true;
+
+        if (gpuResourceBudgetOwner_ == 0u) {
+            gpuResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "viewer.gpu-frame-cache",
+                MaximumGpuCacheBytes(),
+                [this]() { return imageCache_.GpuCacheBytesSnapshot(); },
+                [this](const fasticc::ResourcePressure&) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        TrimGpuFrameCache();
+                    }
+                }});
+        }
+
+        if (cpuResourceBudgetOwner_ == 0u) {
+            cpuResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "viewer.cpu-image-cache",
+                MaximumCpuCacheBytes(),
+                [this]() { return imageCache_.CpuCacheBytesSnapshot(); },
+                [this](const fasticc::ResourcePressure& pressure) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        imageCache_.TrimCpuCache(
+                            cacheItemLimit_.load(std::memory_order_relaxed),
+                            pressure.softQuotaBytes != 0u ? pressure.softQuotaBytes : MaximumCpuCacheBytes(),
+                            fasticc::TrimPressureMode::Soft);
+                    }
+                }});
+        }
+
+        if (thumbnailResourceBudgetOwner_ == 0u) {
+            const std::size_t totalBudget = MaximumCacheBytes();
+            const std::size_t thumbnailByteLimit = std::clamp<std::size_t>(
+                totalBudget / 12u, 8u * 1024u * 1024u, 80u * 1024u * 1024u);
+            thumbnailResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "viewer.thumbnail-cache",
+                thumbnailByteLimit,
+                [this]() { return ThumbnailCacheBytesSnapshot(); },
+                [this](const fasticc::ResourcePressure&) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        if (hwnd_ && IsWindow(hwnd_)) {
+                            PostMessageW(hwnd_, kMessageThumbnailReclaimIntent, 0, 0);
+                        }
+                    }
+                }});
+        }
+
+        if (pdfResourceBudgetOwner_ == 0u) {
+            const auto ownerWorkingSetShare = std::max<std::size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
+            pdfResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "viewer.pdf-cache",
+                ownerWorkingSetShare,
+                [this]() { return pdfRuntime_.TotalCachedBytes(); },
+                [this](const fasticc::ResourcePressure& pressure) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        if (pressure.softQuotaBytes != 0u) {
+                            pdfRuntime_.SetCacheByteBudget(pressure.softQuotaBytes);
+                        } else {
+                            pdfRuntime_.MaintainCache();
+                        }
+                    }
+                }});
+        }
+
+        if (compareResourceBudgetOwner_ == 0u) {
+            const std::size_t compareBudget = std::max<std::size_t>(
+                96u * 1024u * 1024u, MaximumCacheBytes() * 34u / 100u);
+            compareResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "viewer.compare-cache",
+                compareBudget,
+                [this]() { return compareSession_.SessionCacheBytes(); },
+                [this](const fasticc::ResourcePressure&) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        TrimCompareSessionCache();
+                    }
+                }});
+        }
+
+        if (advancedPreview2dResourceBudgetOwner_ == 0u) {
+            const std::size_t retained2dBudget = std::clamp<std::size_t>(
+                MaximumCacheBytes() / 8u, 32u * 1024u * 1024u, 128u * 1024u * 1024u);
+            advancedPreview2dResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
+                "advanced-preview.retained-2d",
+                retained2dBudget,
+                [this]() { return advancedPreviewHost_.Retained2DCpuBytes(); },
+                [this](const fasticc::ResourcePressure& pressure) {
+                    if (!shuttingDown_.load(std::memory_order_acquire)) {
+                        advancedPreviewHost_.SetMaxRetained2DCpuBytes(
+                            pressure.softQuotaBytes != 0u ? pressure.softQuotaBytes : 32u * 1024u * 1024u);
+                    }
+                }});
+        }
+    }
+
+    void UpdateResourceBudgetQuotas() {
+        if (gpuResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UpdateSoftQuota(gpuResourceBudgetOwner_, MaximumGpuCacheBytes());
+        }
+        if (cpuResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UpdateSoftQuota(cpuResourceBudgetOwner_, MaximumCpuCacheBytes());
+        }
+        if (thumbnailResourceBudgetOwner_ != 0u) {
+            const std::size_t totalBudget = MaximumCacheBytes();
+            const std::size_t thumbnailByteLimit = std::clamp<std::size_t>(
+                totalBudget / 12u, 8u * 1024u * 1024u, 80u * 1024u * 1024u);
+            resourceBudgetCoordinator_.UpdateSoftQuota(thumbnailResourceBudgetOwner_, thumbnailByteLimit);
+        }
+        if (pdfResourceBudgetOwner_ != 0u) {
+            const auto ownerWorkingSetShare = std::max<std::size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
+            resourceBudgetCoordinator_.UpdateSoftQuota(pdfResourceBudgetOwner_, ownerWorkingSetShare);
+        }
+        if (compareResourceBudgetOwner_ != 0u) {
+            const std::size_t compareBudget = std::max<std::size_t>(
+                96u * 1024u * 1024u, MaximumCacheBytes() * 34u / 100u);
+            resourceBudgetCoordinator_.UpdateSoftQuota(compareResourceBudgetOwner_, compareBudget);
+        }
+        if (advancedPreview2dResourceBudgetOwner_ != 0u) {
+            const std::size_t retained2dBudget = std::clamp<std::size_t>(
+                MaximumCacheBytes() / 8u, 32u * 1024u * 1024u, 128u * 1024u * 1024u);
+            resourceBudgetCoordinator_.UpdateSoftQuota(advancedPreview2dResourceBudgetOwner_, retained2dBudget);
+        }
+    }
+
+    void ShutdownResourceBudgetOwners() {
+        if (!resourceBudgetOwnersInitialized_) return;
+        resourceBudgetOwnersInitialized_ = false;
+        if (advancedPreview2dResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(advancedPreview2dResourceBudgetOwner_);
+            advancedPreview2dResourceBudgetOwner_ = 0u;
+        }
+        if (compareResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(compareResourceBudgetOwner_);
+            compareResourceBudgetOwner_ = 0u;
+        }
+        if (pdfResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(pdfResourceBudgetOwner_);
+            pdfResourceBudgetOwner_ = 0u;
+        }
+        if (thumbnailResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(thumbnailResourceBudgetOwner_);
+            thumbnailResourceBudgetOwner_ = 0u;
+        }
+        if (cpuResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(cpuResourceBudgetOwner_);
+            cpuResourceBudgetOwner_ = 0u;
+        }
+        if (gpuResourceBudgetOwner_ != 0u) {
+            resourceBudgetCoordinator_.UnregisterOwner(gpuResourceBudgetOwner_);
+            gpuResourceBudgetOwner_ = 0u;
+        }
+    }
+
 private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -56481,6 +56683,7 @@ private:
     D2D1_RECT_F currentImageFormatBadgeRect_{};
     std::unordered_map<LogicalPathKey, ThumbnailImageCacheEntry> thumbnailImageCache_;
     std::unordered_map<LogicalPathKey, ThumbnailBitmapCacheEntry> thumbnailBitmaps_;
+    std::atomic<std::size_t> thumbnailBitmapBytes_{0u};
     std::unordered_map<std::wstring, std::wstring> thumbnailDisplayLabelCache_;
     std::atomic<std::size_t> thumbnailCacheItemTarget_{128u};
     std::atomic<std::uint64_t> thumbnailUseCounter_{0u};
@@ -56699,13 +56902,13 @@ private:
     // This declaration order is an additional destruction-order backstop, not
     // the primary lifetime guarantee.
     fasticc::ResourceBudgetCoordinator resourceBudgetCoordinator_;
-    fasticc::ResourceBudgetOwnerId gpuResourceBudgetOwner_ =
-        resourceBudgetCoordinator_.RegisterOwner({
-            "viewer.gpu-frame-cache",
-            static_cast<std::size_t>(
-                fasticc::runtime::kMaximumCacheMegabytes * 1024ull * 1024ull * 28ull / 100ull),
-            [this]() { return imageCache_.GpuCacheBytesSnapshot(); },
-            [this](const fasticc::ResourcePressure&) { TrimGpuFrameCache(); }});
+    bool resourceBudgetOwnersInitialized_ = false;
+    fasticc::ResourceBudgetOwnerId gpuResourceBudgetOwner_ = 0u;
+    fasticc::ResourceBudgetOwnerId cpuResourceBudgetOwner_ = 0u;
+    fasticc::ResourceBudgetOwnerId thumbnailResourceBudgetOwner_ = 0u;
+    fasticc::ResourceBudgetOwnerId pdfResourceBudgetOwner_ = 0u;
+    fasticc::ResourceBudgetOwnerId compareResourceBudgetOwner_ = 0u;
+    fasticc::ResourceBudgetOwnerId advancedPreview2dResourceBudgetOwner_ = 0u;
     fasticc::AdvancedPreviewHost advancedPreviewHost_;
     bool advancedPreviewBrowsePending_ = false;
     bool advancedPreviewActivationPending_ = false;

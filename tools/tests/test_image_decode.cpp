@@ -169,6 +169,84 @@ int main() {
     CHECK(budgetCoordinator.RequestSoftReclaim() == 1u);
     CHECK(budgetCoordinator.Snapshot().empty());
 
+    // Multi-owner coordination across cache subsystems (CPU, GPU, Thumbnail, PDF, Compare, Retained 2D)
+    {
+        ResourceBudgetCoordinator multiCoordinator;
+        std::size_t cpuUsage = 500u;
+        std::size_t gpuUsage = 200u;
+        std::size_t thumbUsage = 150u;
+        std::size_t pdfUsage = 80u;
+        std::size_t compareUsage = 300u;
+        std::size_t preview2dUsage = 40u;
+
+        std::size_t cpuReclaims = 0u;
+        std::size_t gpuReclaims = 0u;
+        std::size_t thumbReclaims = 0u;
+        std::size_t pdfReclaims = 0u;
+        std::size_t compareReclaims = 0u;
+        std::size_t preview2dReclaims = 0u;
+
+        auto idCpu = multiCoordinator.RegisterOwner({
+            "viewer.cpu-frame-cache", 400u, [&]() { return cpuUsage; },
+            [&](const ResourcePressure& p) { ++cpuReclaims; cpuUsage = p.softQuotaBytes; }});
+        auto idGpu = multiCoordinator.RegisterOwner({
+            "viewer.gpu-frame-cache", 250u, [&]() { return gpuUsage; },
+            [&](const ResourcePressure& p) { ++gpuReclaims; gpuUsage = p.softQuotaBytes; }});
+        auto idThumb = multiCoordinator.RegisterOwner({
+            "viewer.thumbnail-cache", 100u, [&]() { return thumbUsage; },
+            [&](const ResourcePressure& p) { ++thumbReclaims; thumbUsage = p.softQuotaBytes; }});
+        auto idPdf = multiCoordinator.RegisterOwner({
+            "viewer.pdf-cache", 100u, [&]() { return pdfUsage; },
+            [&](const ResourcePressure& p) { ++pdfReclaims; pdfUsage = p.softQuotaBytes; }});
+        auto idCompare = multiCoordinator.RegisterOwner({
+            "viewer.compare-cache", 200u, [&]() { return compareUsage; },
+            [&](const ResourcePressure& p) { ++compareReclaims; compareUsage = p.softQuotaBytes; }});
+        auto id2D = multiCoordinator.RegisterOwner({
+            "advanced-preview.retained-2d", 50u, [&]() { return preview2dUsage; },
+            [&](const ResourcePressure& p) { ++preview2dReclaims; preview2dUsage = p.softQuotaBytes; }});
+
+        auto initialSnap = multiCoordinator.RefreshUsage();
+        CHECK(initialSnap.size() == 6u);
+        // cpu (500 > 400), thumb (150 > 100), compare (300 > 200) are over quota.
+        // gpu (200 <= 250), pdf (80 <= 100), preview2d (40 <= 50) are within quota.
+        CHECK(multiCoordinator.RequestSoftReclaim() == 3u);
+        CHECK(cpuReclaims == 1u);
+        CHECK(gpuReclaims == 0u);
+        CHECK(thumbReclaims == 1u);
+        CHECK(pdfReclaims == 0u);
+        CHECK(compareReclaims == 1u);
+        CHECK(preview2dReclaims == 0u);
+
+        // After reclaim simulated usage drops to soft quota
+        CHECK(cpuUsage == 400u);
+        CHECK(thumbUsage == 100u);
+        CHECK(compareUsage == 200u);
+
+        // Subsequent reclaim with no overage calls nothing
+        CHECK(multiCoordinator.RequestSoftReclaim() == 0u);
+
+        // Dynamic quota update: raising thumbnail quota from 100 to 200
+        thumbUsage = 180u;
+        CHECK(multiCoordinator.UpdateSoftQuota(idThumb, 200u));
+        CHECK(multiCoordinator.RequestSoftReclaim() == 0u);
+
+        // Lowering GPU quota from 250 to 150 triggers GPU reclaim
+        CHECK(multiCoordinator.UpdateSoftQuota(idGpu, 150u));
+        CHECK(multiCoordinator.RequestSoftReclaim() == 1u);
+        CHECK(gpuReclaims == 1u);
+        CHECK(gpuUsage == 150u);
+
+        // Clean unregistration
+        CHECK(multiCoordinator.UnregisterOwner(idCpu));
+        CHECK(multiCoordinator.UnregisterOwner(idGpu));
+        CHECK(multiCoordinator.UnregisterOwner(idThumb));
+        CHECK(multiCoordinator.UnregisterOwner(idPdf));
+        CHECK(multiCoordinator.UnregisterOwner(idCompare));
+        CHECK(multiCoordinator.UnregisterOwner(id2D));
+        CHECK(!multiCoordinator.UnregisterOwner(idCpu));
+        CHECK(multiCoordinator.Snapshot().empty());
+    }
+
     // Metrics vocabulary is frozen here for later RAW/PSD/AI/Region/IPC and
     // LargeRaster instrumentation. Recording remains opt-in at the actual owner.
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::RawPreviewDecode, 1.0);
