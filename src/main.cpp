@@ -18458,20 +18458,11 @@ void RefreshUiFeedbackTicker() {
                             } else {
                                 std::shared_ptr<DecodedImage> ocrSource = sourceImage;
                                 if (sourceIsPdfPage && !regional && pdfOcrSession && !cancelled()) {
-                                    std::atomic<bool> pdfOcrCancel{false};
-                                    std::atomic<bool> stopMirror{false};
-                                    std::thread mirror([&]() {
-                                        while (!stopMirror.load(std::memory_order_relaxed)) {
-                                            if (cancelled()) { pdfOcrCancel.store(true, std::memory_order_relaxed); break; }
-                                            Sleep(20u);
-                                        }
-                                    });
                                     std::shared_ptr<DecodedImage> sharperPage;
                                     std::wstring pdfOcrError;
                                     pdfOcrSession->RenderPreview(pdfOcrPageIndex, kPdfOcrPrimaryEdge,
-                                        sharperPage, pdfOcrError, &pdfOcrCancel);
-                                    stopMirror.store(true, std::memory_order_relaxed);
-                                    if (mirror.joinable()) mirror.join();
+                                        sharperPage, pdfOcrError,
+                                        fasticc::PdfCancellationProbe([&cancelled]() { return cancelled(); }));
                                     if (sharperPage && !cancelled()) ocrSource = std::move(sharperPage);
                                 }
                                 if (regional) {
@@ -36294,19 +36285,10 @@ void RefreshUiFeedbackTicker() {
                         }
 
                         if (!foundInCache && !cancelled()) {
-                            std::atomic<bool> pdfCancel{false};
-                            std::atomic<bool> stopMirror{false};
-                            std::thread mirror([&]() {
-                                while (!stopMirror.load(std::memory_order_relaxed)) {
-                                    if (cancelled()) { pdfCancel.store(true, std::memory_order_relaxed); break; }
-                                    Sleep(20u);
-                                }
-                            });
                             std::shared_ptr<DecodedImage> renderedPage;
                             std::wstring renderErr;
-                            pdfOcrSession->RenderPreview(page, 3200u, renderedPage, renderErr, &pdfCancel);
-                            stopMirror.store(true, std::memory_order_relaxed);
-                            if (mirror.joinable()) mirror.join();
+                            pdfOcrSession->RenderPreview(page, 3200u, renderedPage, renderErr,
+                                fasticc::PdfCancellationProbe([&cancelled]() { return cancelled(); }));
 
                             if (renderedPage && !cancelled()) {
                                 wchar_t tempDirectory[MAX_PATH + 1]{};
@@ -53792,27 +53774,17 @@ void StartCustomCompression() {
             const std::uint32_t edge = maximumEdge == 0u ? 2048u :
                 std::clamp<std::uint32_t>(maximumEdge, 128u, 4096u);
             std::wstring pdfError;
-            std::atomic<bool> pdfDecodeCancel{false};
-            std::atomic<bool> stopCancelMirror{false};
-            std::thread cancelMirror;
-            if (shouldCancel) {
-                cancelMirror = std::thread([&]() {
-                    while (!stopCancelMirror.load(std::memory_order_relaxed)) {
-                        if (shouldCancel()) { pdfDecodeCancel.store(true, std::memory_order_relaxed); break; }
-                        Sleep(20u);
-                    }
-                });
-            }
+            fasticc::PdfCancellationProbe pdfProbe(
+                shouldCancel ? std::function<bool()>([shouldCancel]() { return shouldCancel(); })
+                             : std::function<bool()>{});
             const bool rendered = fasticc::RenderPdfPagePreview(path, 0u, edge, output,
-                pdfError, &pdfDecodeCancel);
-            stopCancelMirror.store(true, std::memory_order_relaxed);
-            if (cancelMirror.joinable()) cancelMirror.join();
+                pdfError, pdfProbe);
             if (!rendered || !output) {
                 output.reset();
-                return pdfDecodeCancel.load(std::memory_order_relaxed)
+                return (pdfProbe() || (shouldCancel && shouldCancel()))
                     ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
             }
-            if ((shouldCancel && shouldCancel()) || pdfDecodeCancel.load(std::memory_order_relaxed)) {
+            if (shouldCancel && shouldCancel()) {
                 output.reset();
                 return HRESULT_FROM_WIN32(ERROR_CANCELLED);
             }

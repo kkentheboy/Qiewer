@@ -27,24 +27,44 @@ public:
     PdfWorkerClient& operator=(const PdfWorkerClient&) = delete;
 
     CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+    CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation, std::uint64_t* sessionLease);
     CallStatus Open(const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
         const std::atomic<bool>* cancel, std::uint64_t generation, std::uint64_t* sessionLease);
     void ReleaseSession(std::uint64_t sessionLease) noexcept;
     CallStatus PageDescriptor(const std::wstring& path, std::uint32_t pageIndex,
         PdfPageDescriptor& descriptor, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+    CallStatus PageDescriptor(const std::wstring& path, std::uint32_t pageIndex,
+        PdfPageDescriptor& descriptor, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus RenderPreview(const std::wstring& path, std::uint32_t pageIndex,
+        std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& image, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
     CallStatus RenderPreview(const std::wstring& path, std::uint32_t pageIndex,
         std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& image, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     CallStatus RenderPng(const std::wstring& path, std::uint32_t pageIndex,
         const std::wstring& outputPath, std::uint32_t targetDpi, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+    CallStatus RenderPng(const std::wstring& path, std::uint32_t pageIndex,
+        const std::wstring& outputPath, std::uint32_t targetDpi, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus ExtractTextPages(const std::wstring& path, std::vector<std::wstring>& pages,
+        std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
     CallStatus ExtractTextPages(const std::wstring& path, std::vector<std::wstring>& pages,
         std::wstring& error, const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     CallStatus SearchText(const std::wstring& path, const std::wstring& query,
         PdfTextSearchReport& report, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
+    CallStatus SearchText(const std::wstring& path, const std::wstring& query,
+        PdfTextSearchReport& report, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
+    CallStatus HasText(const std::wstring& path, bool& hasText, std::wstring& error,
+        const PdfCancellationProbe& probe, std::uint64_t generation = 0u);
     CallStatus HasText(const std::wstring& path, bool& hasText, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr, std::uint64_t generation = 0u);
     bool SetCacheQuota(std::uint64_t bytes, std::wstring& error);
@@ -55,13 +75,13 @@ private:
     PdfWorkerClient() = default;
     ~PdfWorkerClient();
 #ifdef _WIN32
-    CallStatus OpenLocked(const std::wstring&, std::uint32_t&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus PageDescriptorLocked(const std::wstring&, std::uint32_t, PdfPageDescriptor&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus RenderPreviewLocked(const std::wstring&, std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus RenderPngLocked(const std::wstring&, std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus ExtractTextPagesLocked(const std::wstring&, std::vector<std::wstring>&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus SearchTextLocked(const std::wstring&, const std::wstring&, PdfTextSearchReport&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
-    CallStatus HasTextLocked(const std::wstring&, bool&, std::wstring&, const std::atomic<bool>*, std::uint64_t);
+    CallStatus OpenLocked(const std::wstring&, std::uint32_t&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus PageDescriptorLocked(const std::wstring&, std::uint32_t, PdfPageDescriptor&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus RenderPreviewLocked(const std::wstring&, std::uint32_t, std::uint32_t, std::shared_ptr<DecodedImage>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus RenderPngLocked(const std::wstring&, std::uint32_t, const std::wstring&, std::uint32_t, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus ExtractTextPagesLocked(const std::wstring&, std::vector<std::wstring>&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus SearchTextLocked(const std::wstring&, const std::wstring&, PdfTextSearchReport&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
+    CallStatus HasTextLocked(const std::wstring&, bool&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     bool DisabledByEnvironment() const noexcept;
     bool EnsureWorkerLocked(std::wstring&);
     bool LaunchWorkerLocked(std::wstring&);
@@ -69,14 +89,14 @@ private:
     void ResetWorkerLocked() noexcept;
     void AppendWorkerExitDiagnosticLocked(std::wstring&) const;
     bool WriteExact(HANDLE, const void*, DWORD, std::wstring&) const;
-    bool ReadExact(HANDLE, void*, DWORD, const std::atomic<bool>*, std::wstring&);
-    bool ReadHeader(HANDLE, fasticc::ipc::MessageHeader&, std::uint64_t, const std::atomic<bool>*, std::wstring&);
+    bool ReadExact(HANDLE, void*, DWORD, const PdfCancellationProbe&, std::wstring&);
+    bool ReadHeader(HANDLE, fasticc::ipc::MessageHeader&, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
     RequestId NextRequestIdLocked() noexcept;
     bool SendHeaderLocked(MessageType, std::uint64_t, std::uint32_t, RequestId, std::wstring&);
     template <typename Payload>
     bool SendPathLocked(MessageType, std::uint64_t, const Payload&, const std::wstring&, RequestId, std::wstring&);
-    CallStatus ReadResultLocked(RequestId, std::uint64_t, const std::atomic<bool>*, std::wstring&);
-    CallStatus ReadErrorLocked(const fasticc::ipc::MessageHeader&, const std::atomic<bool>*, std::wstring&);
+    CallStatus ReadResultLocked(RequestId, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
+    CallStatus ReadErrorLocked(const fasticc::ipc::MessageHeader&, const PdfCancellationProbe&, std::wstring&);
     bool RetryableTransportFailureLocked(CallStatus, const std::wstring&) const noexcept;
     mutable std::mutex ioMutex_;
     UniqueWinHandle commandWrite_{};

@@ -204,6 +204,15 @@ bool TestFreshWorkerOpenAndLateRelease(const std::filesystem::path& path) {
     if (fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Open(
         path.wstring(),cancelledPageCount,error,&cancelledOpen) !=
         fasticc::ipc::pdfworker::CallStatus::Cancelled) return false;
+    // C5: Verify PdfCancellationProbe directly cancels Open and RenderPreview without mirror thread.
+    fasticc::PdfCancellationProbe cancellingProbe([]() { return true; });
+    std::uint32_t probeCancelledPageCount = 0u;
+    if (fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Open(
+        path.wstring(), probeCancelledPageCount, error, cancellingProbe) !=
+        fasticc::ipc::pdfworker::CallStatus::Cancelled) return false;
+    std::shared_ptr<fasticc::DecodedImage> cancelledProbeImage;
+    std::wstring probeError;
+    if (fresh->RenderPreview(0u, 192u, cancelledProbeImage, probeError, cancellingProbe, true)) return false;
     std::shared_ptr<fasticc::DecodedImage> image;
     if (!fresh->RenderPreview(4u,192u,image,error,nullptr,true) || !image) return false;
     if (!fasticc::ipc::pdfworker::PdfWorkerClient::Shared().CrashProbeForTest(error)) return false;
