@@ -321,5 +321,60 @@ int main(){
     ok &= artifactCache.Store(keyA, firstLum, firstColor).artifactId == oversizedRef.artifactId;
     ok &= artifactCache.Find(oversizedRef) != nullptr;
 
+    // C2: CropTransformState flips & point mapping
+    CropTransformState cropFlip{};
+    ok &= cropFlip.IsIdentity();
+    cropFlip.flipHorizontal = true;
+    cropFlip.flipVertical = true;
+    ok &= !cropFlip.IsIdentity();
+    CropTransformState cropFlip2 = cropFlip;
+    ok &= CropStateEqual(cropFlip, cropFlip2);
+    cropFlip2.flipHorizontal = false;
+    ok &= !CropStateEqual(cropFlip, cropFlip2);
+    const auto mappedOrig = MapRenderedPointToOriginal(0.2f, 0.3f, cropFlip);
+    const auto mappedBack = MapOriginalPointToRendered(mappedOrig.u, mappedOrig.v, cropFlip);
+    ok &= std::fabs(mappedBack.u - 0.2f) < 1e-4f && std::fabs(mappedBack.v - 0.3f) < 1e-4f;
+
+    // C2: Session reversible flips & inverts (clean toggle-back)
+    EditSession sessionFlip;
+    sessionFlip.Begin(100, 100);
+    ok &= !sessionFlip.HasUnsavedChanges();
+    sessionFlip.State().crop.flipHorizontal = true;
+    ok &= sessionFlip.Checkpoint(L"水平翻转");
+    ok &= sessionFlip.HasUnsavedChanges();
+    sessionFlip.State().crop.flipHorizontal = false;
+    ok &= sessionFlip.Checkpoint(L"水平翻转");
+    ok &= !sessionFlip.HasUnsavedChanges();
+
+    sessionFlip.State().color.invert = true;
+    ok &= sessionFlip.Checkpoint(L"反相");
+    ok &= sessionFlip.HasUnsavedChanges();
+    sessionFlip.State().color.invert = false;
+    ok &= sessionFlip.Checkpoint(L"反相");
+    ok &= !sessionFlip.HasUnsavedChanges();
+
+    // C2: S1/S2 late save completion & undo semantics
+    EditSession sessionSave;
+    sessionSave.Begin(100, 100);
+    sessionSave.State().color.exposureEv = 1.0f;
+    ok &= sessionSave.Checkpoint(L"S1");
+    const auto stateS1 = sessionSave.State();
+    const auto revS1 = sessionSave.Revision();
+    sessionSave.State().color.exposureEv = 2.0f;
+    ok &= sessionSave.Checkpoint(L"S2");
+    ok &= sessionSave.HasUnsavedChanges();
+
+    // Late completion of S1 save: current state is S2, so must remain dirty!
+    sessionSave.MarkSavedState(stateS1, revS1);
+    ok &= sessionSave.HasUnsavedChanges();
+
+    // Undo back to S1: matches saved state, so clean!
+    ok &= sessionSave.Undo();
+    ok &= !sessionSave.HasUnsavedChanges();
+
+    // Redo to S2: dirty again!
+    ok &= sessionSave.Redo();
+    ok &= sessionSave.HasUnsavedChanges();
+
     if(!ok){std::cerr<<"edit history self-test FAILED\n";return 1;} std::cout<<"edit history self-test PASSED\n"; return 0;
 }

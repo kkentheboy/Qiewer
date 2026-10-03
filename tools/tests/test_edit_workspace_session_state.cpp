@@ -53,5 +53,34 @@ int main() {
     // NormalizeFallbackPath case-folding check
     assert(fasticc::NormalizeFallbackPath(L"C:\\Test\\Image.JPG") ==
            fasticc::NormalizeFallbackPath(L"c:\\test\\image.jpg"));
+
+    // C2: EnsureRasterEditSession initializes session without workspace active mode
+    fasticc::EditWorkspaceRuntime quickRuntime;
+    assert(!quickRuntime.Active());
+    assert(!quickRuntime.HasActiveSession());
+
+    auto dummyImg = std::make_shared<fasticc::DecodedImage>();
+    dummyImg->width = 200u;
+    dummyImg->height = 100u;
+    quickRuntime.EnsureRasterEditSession(dummyImg, L"c:\\quick.png", fallbackA);
+    assert(!quickRuntime.Active()); // Workspace mode NOT active
+    assert(quickRuntime.HasActiveSession()); // But session is active!
+    assert(quickRuntime.Session().SourceWidth() == 200u);
+    assert(quickRuntime.Session().SourceHeight() == 100u);
+
+    // Quick edit mutation
+    quickRuntime.Session().State().crop.flipHorizontal = true;
+
+    // Subsequent BeginWorkspace for same source reuses the active session!
+    quickRuntime.BeginWorkspace(dummyImg, L"c:\\quick.png", fallbackA);
+    assert(quickRuntime.Active());
+    assert(quickRuntime.HasActiveSession());
+    assert(quickRuntime.Session().State().crop.flipHorizontal == true); // Quick Flip preserved!
+
+    // ResetWorkspace cleanly clears both workspace and session
+    quickRuntime.ResetWorkspace();
+    assert(!quickRuntime.Active());
+    assert(!quickRuntime.HasActiveSession());
+
     return 0;
 }

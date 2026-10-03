@@ -41451,11 +41451,14 @@ void RefreshUiFeedbackTicker() {
         }
 
         const auto& current = editWorkspaceRuntime_.Session().State().crop;
+        next.flipHorizontal = current.flipHorizontal;
+        next.flipVertical = current.flipVertical;
         const auto close = [](double a, double b) { return std::fabs(a - b) <= 0.000001; };
         const bool changed = current.enabled != next.enabled ||
             !close(current.left, next.left) || !close(current.top, next.top) ||
             !close(current.right, next.right) || !close(current.bottom, next.bottom) ||
-            !close(current.scale, next.scale) || !close(current.rotationDegrees, next.rotationDegrees);
+            !close(current.scale, next.scale) || !close(current.rotationDegrees, next.rotationDegrees) ||
+            current.flipHorizontal != next.flipHorizontal || current.flipVertical != next.flipVertical;
         if (changed) {
             editWorkspaceRuntime_.Session().State().crop = next;
             editWorkspaceRuntime_.Session().Checkpoint(L"裁剪");
@@ -42006,13 +42009,16 @@ void RefreshUiFeedbackTicker() {
             return AiElementEditActive();
         }
         CancelBrowseQualityWorkForEdit();
-        if (dirty_ || !editWorkspaceRuntime_.Recipe().Empty()) {
-            ShowToast(L"请先保存或撤回当前旧式编辑，再进入编辑工作区");
-            return false;
-        }
         const std::wstring source = CurrentSourcePath();
         const std::shared_ptr<DecodedImage> sourceImage = currentImage_;
         if (source.empty() || !sourceImage) return false;
+
+        const bool reusingExistingSession = editWorkspaceRuntime_.Session().Active() &&
+            SamePath(editWorkspaceRuntime_.SourcePath(), source);
+        if (!reusingExistingSession && (dirty_ || !editWorkspaceRuntime_.Recipe().Empty())) {
+            ShowToast(L"请先保存或撤回当前旧式编辑，再进入编辑工作区");
+            return false;
+        }
 
         // Keep the last complete browse presentation visible until every editor
         // surface has final content/geometry.  The barrier is committed only after
@@ -42022,9 +42028,11 @@ void RefreshUiFeedbackTicker() {
         // Edit entry is a UI state transition, not an image reload. Preserve the
         // already-present browse frame and expose editor controls immediately.
         CaptureEditBrowseFrameSnapshot(currentImageMatchesSource_);
-        editWorkspaceRuntime_.Session().Begin(
-            sourceImage->sourceWidth ? sourceImage->sourceWidth : sourceImage->width,
-            sourceImage->sourceHeight ? sourceImage->sourceHeight : sourceImage->height);
+        if (!reusingExistingSession) {
+            editWorkspaceRuntime_.Session().Begin(
+                sourceImage->sourceWidth ? sourceImage->sourceWidth : sourceImage->width,
+                sourceImage->sourceHeight ? sourceImage->sourceHeight : sourceImage->height);
+        }
         editWorkspaceRuntime_.BeginWorkspace(
             sourceImage, source,
             displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, source)
@@ -42033,7 +42041,7 @@ void RefreshUiFeedbackTicker() {
         editActiveTool_ = fasticc::EditTool::None;
 
         currentImageMatchesSource_ = false;
-        dirty_ = false;
+        dirty_ = reusingExistingSession ? editWorkspaceRuntime_.Session().HasUnsavedChanges() : false;
         editWorkspaceExitVisualActive_ = false;
         editWorkspaceExitVisualStartedAt_ = 0u;
         editWorkspaceEnterVisualActive_ = false;
@@ -43670,6 +43678,27 @@ void RefreshUiFeedbackTicker() {
         if (!CurrentOperationGate().CanMutateImage().allowed || files_.empty() ||
             currentIndex_ >= files_.size()) return;
 
+        if (editWorkspaceRuntime_.Session().Active()) {
+            if (horizontal) {
+                editWorkspaceRuntime_.Session().State().crop.flipHorizontal =
+                    !editWorkspaceRuntime_.Session().State().crop.flipHorizontal;
+            } else {
+                editWorkspaceRuntime_.Session().State().crop.flipVertical =
+                    !editWorkspaceRuntime_.Session().State().crop.flipVertical;
+            }
+            if (editWorkspaceRuntime_.Session().State().crop.flipHorizontal ||
+                editWorkspaceRuntime_.Session().State().crop.flipVertical) {
+                editWorkspaceRuntime_.Session().State().crop.enabled = true;
+            }
+            editWorkspaceRuntime_.Session().Checkpoint(horizontal ? L"水平翻转" : L"垂直翻转");
+            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+            RefreshEditSessionPreview();
+            StartFlipVisualAnimation(horizontal);
+            UpdateToolbarState();
+            UpdateTitle();
+            return;
+        }
+
         // A second identical flip immediately restores the complete state from
         // before the first flip, so a reversible pair does not leave a dirty edit.
         if (flipToggleArmed_ && flipToggleHorizontal_ == horizontal && !undoStack_.empty() &&
@@ -44554,9 +44583,11 @@ void RefreshUiFeedbackTicker() {
         clipboardCopyBusy_ = false;
         dirty_ = false;
         currentImageMatchesSource_ = false;
-        editOutputKind_ = EditOutputKind::General;
         editWorkspaceRuntime_.ClearRecipeSourceImage();
         editWorkspaceRuntime_.ClearRecipe();
+        if (!editWorkspaceRuntime_.Active()) {
+            editWorkspaceRuntime_.ResetWorkspace();
+        }
         ClearEditHistory();
         // These are owner-drawn child windows. Resetting the edit state changes
         // their active appearance, but invalidating the main client does not
@@ -46279,7 +46310,7 @@ void RefreshUiFeedbackTicker() {
             if (!output.empty()) InvalidateCachedPath(output);
             result->rendered.reset();
 
-            const bool sameSession = editWorkspaceRuntime_.Active() &&
+            const bool sameSession = editWorkspaceRuntime_.Session().Active() &&
                 SamePath(editWorkspaceRuntime_.SourcePath(), result->sourcePath);
             const bool commitMatches = EditCommitMatches(*result);
             const fasticc::EditCommitRequest commitRequest = result->editCommitRequest;
@@ -51503,6 +51534,18 @@ void StartCustomCompression() {
         if (workspaceMode_ != WorkspaceMode::Normal ||
             IsCropMode() || compression_.busy) return;
 
+        if (editWorkspaceRuntime_.Session().Active()) {
+            editWorkspaceRuntime_.Session().State().color.invert =
+                !editWorkspaceRuntime_.Session().State().color.invert;
+            editWorkspaceRuntime_.Session().Checkpoint(L"反相");
+            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+            RefreshEditSessionPreview();
+            UpdateToolbarState();
+            UpdateTitle();
+            InvalidateImageViewport();
+            return;
+        }
+
         // Only cancel the immediately preceding invert if the complete undoable
         // state still matches the result produced by that invert. Newer recipe/content
         // mutations must prevent an older invert from being treated as a toggle-back.
@@ -55396,7 +55439,9 @@ void StartCustomCompression() {
         actualZoom_ = newActualZoom;
         zoomTarget_ = newZoomTarget;
         zoomAnchorImage_ = newZoomAnchor;
-        dirty_ = true;
+        if (editWorkspaceRuntime_.Session().Active()) {
+            dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        }
         CompleteOverlayLease(result->lease);
         ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
