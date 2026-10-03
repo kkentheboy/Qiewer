@@ -174,6 +174,19 @@ struct CpuNativeLookupResult {
     FileIdentityRecord identity{};
 };
 
+struct TrimOutcome {
+    std::size_t beforeBytes = 0u;
+    std::size_t afterBytes = 0u;
+    std::size_t stillOverBytes = 0u;
+
+    bool OverLimit() const noexcept { return stillOverBytes != 0u; }
+};
+
+enum class TrimPressureMode {
+    Soft,
+    Hard
+};
+
 // Owns the normal decoded-image cache, speculative prefetch scheduler state and
 // rendered-frame cache. The window coordinates policy, but the cache's mutable
 // storage, worker resources and cancellation epoch no longer belong to ViewerApp.
@@ -207,14 +220,29 @@ public:
         return {found->second, false};
     }
 
-    void StoreCpuImage(
+    bool StoreCpuImage(
         const LogicalPathKey& path,
         const std::shared_ptr<DecodedImage>& image,
         const FileIdentityRecord& identity,
         bool makeCurrent = true,
         RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown) {
-        if (!image || path.empty() || !identity.valid) return;
+        if (!image || path.empty() || !identity.valid) return false;
         std::lock_guard<std::mutex> lock(cacheMutex_);
+
+        const bool proxyQuality = image->displayProxy || image->sequenceProxy;
+        const bool isCurrentTarget = makeCurrent || path == currentCachePath_ ||
+            (!activePresentationPath_.empty() && path == activePresentationPath_);
+
+        if (!proxyQuality && !isCurrentTarget) {
+            const std::size_t limit = maximumCacheBytes_.load();
+            if (cacheBytes_ > limit) {
+                return false;
+            }
+            const std::size_t imageBytes = ImageByteSize(image);
+            if (imageBytes > limit / 2u && cacheBytes_ + imageBytes > limit * 120u / 100u) {
+                return false;
+            }
+        }
 
         const auto storedIdentity = cacheIdentity_.find(path);
         if (storedIdentity != cacheIdentity_.end() && storedIdentity->second.valid && identity.valid &&
@@ -223,7 +251,6 @@ public:
         }
 
         const std::size_t beforeBytes = CpuPathBytesLocked(path);
-        const bool proxyQuality = image->displayProxy || image->sequenceProxy;
         auto existing = cpuCache_.find(path);
         if (proxyQuality) {
             const auto resident = cpuProxyCache_.find(path);
@@ -240,7 +267,7 @@ public:
                 // A late FastView or smaller proxy must not downgrade a resident Viewport Ready slot.
                 cacheLastUse_[path] = ++cacheUseCounter_;
                 if (makeCurrent) currentCachePath_ = path;
-                return;
+                return true;
             }
             // Retain the proxy even if a full-size version was cached: it's a
             // fast-browse/pressure fallback and must not be overwritten by Full.
@@ -281,14 +308,23 @@ public:
         }
         cacheLastUse_[path] = ++cacheUseCounter_;
         if (makeCurrent) currentCachePath_ = path;
+        return true;
     }
 
-    void TrimCpuCache(
+    TrimOutcome TrimCpuCache(
         std::size_t itemLimit,
-        std::size_t byteLimit) {
+        std::size_t byteLimit,
+        TrimPressureMode pressureMode = TrimPressureMode::Soft) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
+        const std::size_t beforeBytes = cacheBytes_;
 
-        // Residency pressure first drops Native while retaining the bounded proxy
+        auto isCurrentOrActive = [&](const LogicalPathKey& path) noexcept {
+            if (path == currentCachePath_) return true;
+            if (!activePresentationPath_.empty() && path == activePresentationPath_) return true;
+            return false;
+        };
+
+        // 1. Native eviction/downgrade: First drop Native while retaining the bounded proxy
         // whenever one exists. This is the central two-level cache invariant.
         while (cacheBytes_ > byteLimit) {
             auto chooseNative = [&](bool allowProtected, bool oversizeOnly) {
@@ -299,9 +335,10 @@ public:
                     ? 0u : std::max<std::size_t>(1u, byteLimit / 4u);
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (!iterator->second || iterator->second->displayProxy || iterator->second->sequenceProxy) continue;
-                    if (iterator->first == currentCachePath_) continue;
-                    const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
-                    if (protectedItem && !allowProtected) continue;
+                    if (isCurrentOrActive(iterator->first)) continue;
+                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
+                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
+                    if ((isNeighbour || isProtected) && !allowProtected) continue;
                     const std::size_t bytes = ImageByteSize(iterator->second);
                     if (oversizeOnly && bytes <= oversizeThreshold) continue;
                     const auto use = cacheLastUse_.find(iterator->first);
@@ -323,7 +360,7 @@ public:
             if (native == cpuCache_.end()) break;
 
             const LogicalPathKey path = native->first;
-            const std::size_t beforeBytes = CpuPathBytesLocked(path);
+            const std::size_t beforeItemBytes = CpuPathBytesLocked(path);
             const auto proxy = cpuProxyCache_.find(path);
             if (proxy != cpuProxyCache_.end() && proxy->second) {
                 native->second = proxy->second;
@@ -333,22 +370,88 @@ public:
                 cacheLastUse_.erase(path);
                 rawPreviewAuthority_.erase(path);
             }
-            const std::size_t afterBytes = CpuPathBytesLocked(path);
-            cacheBytes_ = cacheBytes_ >= beforeBytes ? cacheBytes_ - beforeBytes : 0u;
-            cacheBytes_ += afterBytes;
+            const std::size_t afterItemBytes = CpuPathBytesLocked(path);
+            cacheBytes_ = cacheBytes_ >= beforeItemBytes ? cacheBytes_ - beforeItemBytes : 0u;
+            cacheBytes_ += afterItemBytes;
         }
 
-        // Item pressure is path-count pressure. Once Native has already been
-        // trimmed, remove the least-recent whole path while keeping current/protected
-        // entries as long as possible.
+        // 2. Whole-path/proxy eviction when bytes still exceed limit (fixes the all-proxy break gap).
+        // Eviction order:
+        //   Tier 1: Unprotected, non-neighbour entries (ordinary LRU).
+        //   Tier 2: Protected distant prefetch (e.g. +2 in protectedCachePaths_ but not neighbourCachePaths_).
+        //   Tier 3: Non-current +/-1 neighbour Viewport Ready entries (reclaimable under hard pressure or residual overage).
+        // Current presentation and current proxy floor are strictly immune.
+        const bool isHard = (pressureMode == TrimPressureMode::Hard);
+        while (cacheBytes_ > byteLimit) {
+            if (!isHard && cpuCache_.size() <= 1u && !isCurrentOrActive(cpuCache_.begin()->first)) {
+                break;
+            }
+            auto chooseEntryToEvict = [&]() {
+                // Tier 1: Unprotected, non-neighbour
+                auto bestCandidate = cpuCache_.end();
+                std::uint64_t bestUse = (std::numeric_limits<std::uint64_t>::max)();
+                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
+                    if (isCurrentOrActive(iterator->first)) continue;
+                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
+                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
+                    if (isNeighbour || isProtected) continue;
+                    const auto use = cacheLastUse_.find(iterator->first);
+                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
+                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
+                        bestCandidate = iterator;
+                        bestUse = useValue;
+                    }
+                }
+                if (bestCandidate != cpuCache_.end()) return bestCandidate;
+
+                // Tier 2: Protected distant prefetch (not +/-1 neighbour)
+                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
+                    if (isCurrentOrActive(iterator->first)) continue;
+                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
+                    if (isNeighbour) continue;
+                    const auto use = cacheLastUse_.find(iterator->first);
+                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
+                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
+                        bestCandidate = iterator;
+                        bestUse = useValue;
+                    }
+                }
+                if (bestCandidate != cpuCache_.end()) return bestCandidate;
+
+                // Tier 3: +/-1 neighbour Viewport Ready (only under hard pressure)
+                if (isHard) {
+                    for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
+                    if (isCurrentOrActive(iterator->first)) continue;
+                    const auto use = cacheLastUse_.find(iterator->first);
+                    const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
+                    if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
+                        bestCandidate = iterator;
+                        bestUse = useValue;
+                    }
+                    }
+                }
+                return bestCandidate;
+            };
+
+            auto candidate = chooseEntryToEvict();
+            if (candidate == cpuCache_.end()) {
+                // Only current presentation or immutable floor remains; stop and report residual overage.
+                break;
+            }
+            EraseCpuPathLocked(candidate->first);
+        }
+
+        // 3. Item count pressure (path-count limit)
         while (cpuCache_.size() > itemLimit) {
-            auto choosePath = [&](bool allowProtected) {
+            auto choosePath = [&](bool allowProtected, bool allowNeighbours) {
                 auto selected = cpuCache_.end();
                 std::uint64_t selectedUse = (std::numeric_limits<std::uint64_t>::max)();
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
-                    if (iterator->first == currentCachePath_) continue;
-                    const bool protectedItem = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
-                    if (protectedItem && !allowProtected) continue;
+                    if (isCurrentOrActive(iterator->first)) continue;
+                    const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
+                    const bool isProtected = protectedCachePaths_.find(iterator->first) != protectedCachePaths_.end();
+                    if (isNeighbour && !allowNeighbours) continue;
+                    if (isProtected && !allowProtected) continue;
                     const auto use = cacheLastUse_.find(iterator->first);
                     const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
                     if (selected == cpuCache_.end() || useValue < selectedUse) {
@@ -358,11 +461,18 @@ public:
                 }
                 return selected;
             };
-            auto selected = choosePath(false);
-            if (selected == cpuCache_.end()) selected = choosePath(true);
+            auto selected = choosePath(false, false);
+            if (selected == cpuCache_.end()) selected = choosePath(true, false);
+            if (selected == cpuCache_.end()) selected = choosePath(true, true);
             if (selected == cpuCache_.end()) break;
             EraseCpuPathLocked(selected->first);
         }
+
+        TrimOutcome outcome;
+        outcome.beforeBytes = beforeBytes;
+        outcome.afterBytes = cacheBytes_;
+        outcome.stillOverBytes = cacheBytes_ > byteLimit ? (cacheBytes_ - byteLimit) : 0u;
+        return outcome;
     }
 
     RawPreviewAuthority LookupRawPreviewAuthority(
@@ -439,6 +549,9 @@ public:
         for (auto iterator = protectedCachePaths_.begin(); iterator != protectedCachePaths_.end();) {
             iterator = predicate(*iterator) ? protectedCachePaths_.erase(iterator) : std::next(iterator);
         }
+        for (auto iterator = neighbourCachePaths_.begin(); iterator != neighbourCachePaths_.end();) {
+            iterator = predicate(*iterator) ? neighbourCachePaths_.erase(iterator) : std::next(iterator);
+        }
         if (!currentCachePath_.empty() && predicate(currentCachePath_)) currentCachePath_.clear();
     }
 
@@ -504,6 +617,18 @@ public:
     std::size_t CpuProxyCountSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return cpuProxyCache_.size();
+    }
+    void SetActivePresentationPath(LogicalPathKey path) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        activePresentationPath_ = std::move(path);
+    }
+    void ClearActivePresentationPath() {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        activePresentationPath_.clear();
+    }
+    LogicalPathKey ActivePresentationPathSnapshot() const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        return activePresentationPath_;
     }
     void SetCurrentCachePath(LogicalPathKey path) {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -637,7 +762,9 @@ public:
         cacheLastUse_.clear();
         rawPreviewAuthority_.clear();
         cacheBytes_ = 0u;
+        activePresentationPath_.clear();
         protectedCachePaths_.clear();
+        neighbourCachePaths_.clear();
         prefetchQueue_.clear();
         // Preserve prefetchInFlight_ until worker cancellation unwinds.
         prefetchFailedEpoch_.clear();
@@ -929,7 +1056,26 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         currentCachePath_ = currentPath;
         protectedCachePaths_.clear();
+        neighbourCachePaths_.clear();
         for (const auto& path : protectedPaths) {
+            if (path.empty()) continue;
+            protectedCachePaths_.insert(path);
+        }
+    }
+
+    void SetPrefetchProtection(
+        const LogicalPathKey& currentPath,
+        const std::vector<LogicalPathKey>& neighbourPaths,
+        const std::vector<LogicalPathKey>& additionalProtectedPaths) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        currentCachePath_ = currentPath;
+        neighbourCachePaths_.clear();
+        for (const auto& path : neighbourPaths) {
+            if (path.empty()) continue;
+            neighbourCachePaths_.insert(path);
+        }
+        protectedCachePaths_.clear();
+        for (const auto& path : additionalProtectedPaths) {
             if (path.empty()) continue;
             protectedCachePaths_.insert(path);
         }
@@ -1177,6 +1323,8 @@ private:
     std::unordered_map<LogicalPathKey, std::uint64_t> prefetchRetryAfterTick_;
     std::unordered_set<LogicalPathKey> sequenceFailedPaths_;
     std::atomic<std::size_t> sequenceFailedCount_{0u};
+    LogicalPathKey activePresentationPath_;
+    std::unordered_set<LogicalPathKey> neighbourCachePaths_;
     std::unordered_set<LogicalPathKey> protectedCachePaths_;
     std::deque<PrefetchRequest> prefetchQueue_;
     std::atomic<std::uint64_t> prefetchEpoch_{1u};

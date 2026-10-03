@@ -307,7 +307,7 @@ struct PdfDocumentSession::Impl {
         return true;
     }
 
-    bool Invoke(const std::atomic<bool>* externalCancel,
+    bool Invoke(const PdfCancellationProbe& probe,
         std::function<bool(const std::atomic<bool>*)> work,
         bool highPriority = false) {
         auto localCancel = std::make_shared<std::atomic<bool>>(false);
@@ -321,7 +321,7 @@ struct PdfDocumentSession::Impl {
             return false;
         }
         for (;;) {
-            if (externalCancel && externalCancel->load(std::memory_order_relaxed)) {
+            if (probe && probe()) {
                 localCancel->store(true, std::memory_order_relaxed);
             }
             if (future.wait_for(std::chrono::milliseconds(25)) == std::future_status::ready) {
@@ -348,7 +348,7 @@ PdfDocumentSession::PdfDocumentSession(std::unique_ptr<Impl> impl) : impl_(std::
 PdfDocumentSession::~PdfDocumentSession() { if (impl_) impl_->Stop(); }
 
 std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
-    const std::wstring& path, std::wstring& error, const std::atomic<bool>* cancel) {
+    const std::wstring& path, std::wstring& error, const PdfCancellationProbe& probe) {
     error.clear();
     if (!IsPdfDocumentPath(path)) {
         error = L"不是 PDF 文件";
@@ -398,7 +398,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
     {
         std::unique_lock<std::mutex> lock(raw->mutex);
         while (!raw->ready) {
-            if (cancel && cancel->load(std::memory_order_relaxed)) raw->openCancel.store(true);
+            if (probe && probe()) raw->openCancel.store(true);
             raw->condition.wait_for(lock, std::chrono::milliseconds(25));
         }
         if (!raw->openOk) {
@@ -411,6 +411,12 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
     return std::shared_ptr<PdfDocumentSession>(new PdfDocumentSession(std::move(impl)));
 }
 
+std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
+    const std::wstring& path, std::wstring& error, const std::atomic<bool>* cancel) {
+    if (!cancel) return Open(path, error, PdfCancellationProbe{});
+    return Open(path, error, PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
 std::uint32_t PdfDocumentSession::PageCount() const noexcept {
     return impl_ ? impl_->pageCount : 0u;
 }
@@ -421,23 +427,30 @@ const std::wstring& PdfDocumentSession::Path() const noexcept {
 }
 
 bool PdfDocumentSession::PageDescriptor(std::uint32_t pageIndex, PdfPageDescriptor& out,
-    std::wstring& error, const std::atomic<bool>* cancel, bool highPriority) {
+    std::wstring& error, const PdfCancellationProbe& probe, bool highPriority) {
     out = {};
     error.clear();
     if (!impl_ || pageIndex >= PageCount()) { error = L"PDF 页码无效"; return false; }
-    return impl_->Invoke(cancel, [this, pageIndex, &out, &error](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, pageIndex, &out, &error](const std::atomic<bool>* localCancel) {
         if (localCancel && localCancel->load()) { error = L"已取消"; return false; }
         return ReadPageDescriptor(impl_->document, pageIndex, out, error);
     }, highPriority);
 }
 
+bool PdfDocumentSession::PageDescriptor(std::uint32_t pageIndex, PdfPageDescriptor& out,
+    std::wstring& error, const std::atomic<bool>* cancel, bool highPriority) {
+    if (!cancel) return PageDescriptor(pageIndex, out, error, PdfCancellationProbe{}, highPriority);
+    return PageDescriptor(pageIndex, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), highPriority);
+}
+
 bool PdfDocumentSession::RenderPreview(std::uint32_t pageIndex, std::uint32_t maximumEdge,
-    std::shared_ptr<DecodedImage>& out, std::wstring& error, const std::atomic<bool>* cancel,
+    std::shared_ptr<DecodedImage>& out, std::wstring& error, const PdfCancellationProbe& probe,
     bool highPriority) {
     out.reset();
     error.clear();
     if (!impl_ || pageIndex >= PageCount()) { error = L"PDF 页码无效"; return false; }
-    return impl_->Invoke(cancel, [this, pageIndex, maximumEdge, &out, &error](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, pageIndex, maximumEdge, &out, &error](const std::atomic<bool>* localCancel) {
         PdfPageDescriptor descriptor{};
         if (!ReadPageDescriptor(impl_->document, pageIndex, descriptor, error)) return false;
         std::uint32_t w = 0u, h = 0u;
@@ -448,17 +461,25 @@ bool PdfDocumentSession::RenderPreview(std::uint32_t pageIndex, std::uint32_t ma
     }, highPriority);
 }
 
+bool PdfDocumentSession::RenderPreview(std::uint32_t pageIndex, std::uint32_t maximumEdge,
+    std::shared_ptr<DecodedImage>& out, std::wstring& error, const std::atomic<bool>* cancel,
+    bool highPriority) {
+    if (!cancel) return RenderPreview(pageIndex, maximumEdge, out, error, PdfCancellationProbe{}, highPriority);
+    return RenderPreview(pageIndex, maximumEdge, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), highPriority);
+}
+
 bool PdfDocumentSession::RenderPreviewBatch(const std::vector<std::uint32_t>& pageIndices,
     std::uint32_t maximumEdge,
     std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
     std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>* descriptors,
-    std::wstring& error, const std::atomic<bool>* cancel) {
+    std::wstring& error, const PdfCancellationProbe& probe) {
     out.clear();
     if (descriptors) descriptors->clear();
     error.clear();
     if (pageIndices.empty()) return true;
     if (!impl_) { error = L"PDF 文档会话不可用"; return false; }
-    return impl_->Invoke(cancel, [this, &pageIndices, maximumEdge, &out, descriptors, &error](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, &pageIndices, maximumEdge, &out, descriptors, &error](const std::atomic<bool>* localCancel) {
         out.reserve(pageIndices.size());
         if (descriptors) descriptors->reserve(pageIndices.size());
         for (const auto pageIndex : pageIndices) {
@@ -479,11 +500,21 @@ bool PdfDocumentSession::RenderPreviewBatch(const std::vector<std::uint32_t>& pa
     });
 }
 
+bool PdfDocumentSession::RenderPreviewBatch(const std::vector<std::uint32_t>& pageIndices,
+    std::uint32_t maximumEdge,
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
+    std::vector<std::pair<std::uint32_t, PdfPageDescriptor>>* descriptors,
+    std::wstring& error, const std::atomic<bool>* cancel) {
+    if (!cancel) return RenderPreviewBatch(pageIndices, maximumEdge, out, descriptors, error, PdfCancellationProbe{});
+    return RenderPreviewBatch(pageIndices, maximumEdge, out, descriptors, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
 bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
-    std::uint32_t targetDpi, std::wstring& error, const std::atomic<bool>* cancel) {
+    std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe) {
     error.clear();
     if (!impl_ || pageIndex >= PageCount()) { error = L"PDF 页码无效"; return false; }
-    return impl_->Invoke(cancel, [this, pageIndex, &outputPath, targetDpi, &error](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, pageIndex, &outputPath, targetDpi, &error](const std::atomic<bool>* localCancel) {
         PdfPageDescriptor descriptor{};
         if (!ReadPageDescriptor(impl_->document, pageIndex, descriptor, error)) return false;
         std::uint32_t w = 0u, h = 0u;
@@ -494,15 +525,22 @@ bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& 
     });
 }
 
+bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
+    std::uint32_t targetDpi, std::wstring& error, const std::atomic<bool>* cancel) {
+    if (!cancel) return RenderPng(pageIndex, outputPath, targetDpi, error, PdfCancellationProbe{});
+    return RenderPng(pageIndex, outputPath, targetDpi, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
 bool PdfDocumentSession::RenderPagesPng(
     const std::vector<std::pair<std::uint32_t, std::wstring>>& pagesAndOutputs,
     std::uint32_t targetDpi, std::wstring& error,
-    const std::atomic<bool>* cancel,
+    const PdfCancellationProbe& probe,
     const std::function<void(std::size_t, std::size_t)>& progress) {
     error.clear();
     if (pagesAndOutputs.empty()) return true;
     if (!impl_) { error = L"PDF 文档会话不可用"; return false; }
-    return impl_->Invoke(cancel, [this, &pagesAndOutputs, targetDpi, &error, &progress](const std::atomic<bool>* localCancel) {
+    return impl_->Invoke(probe, [this, &pagesAndOutputs, targetDpi, &error, &progress](const std::atomic<bool>* localCancel) {
         for (std::size_t i = 0; i < pagesAndOutputs.size(); ++i) {
             if (localCancel && localCancel->load(std::memory_order_relaxed)) { error = L"已取消"; return false; }
             const auto pageIndex = pagesAndOutputs[i].first;
@@ -520,6 +558,16 @@ bool PdfDocumentSession::RenderPagesPng(
     });
 }
 
+bool PdfDocumentSession::RenderPagesPng(
+    const std::vector<std::pair<std::uint32_t, std::wstring>>& pagesAndOutputs,
+    std::uint32_t targetDpi, std::wstring& error,
+    const std::atomic<bool>* cancel,
+    const std::function<void(std::size_t, std::size_t)>& progress) {
+    if (!cancel) return RenderPagesPng(pagesAndOutputs, targetDpi, error, PdfCancellationProbe{}, progress);
+    return RenderPagesPng(pagesAndOutputs, targetDpi, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), progress);
+}
+
 bool IsPdfDocumentPath(const std::wstring& path) noexcept {
     try {
         std::wstring ext = std::filesystem::path(path).extension().wstring();
@@ -533,41 +581,82 @@ bool IsPdfDocumentPath(const std::wstring& path) noexcept {
 }
 
 bool LoadPdfDocumentDescriptor(const std::wstring& path, PdfDocumentDescriptor& out,
-    std::wstring& error, const std::atomic<bool>* cancel) {
+    std::wstring& error, const PdfCancellationProbe& probe) {
     out = {};
-    auto session = PdfDocumentSession::Open(path, error, cancel);
+    auto session = PdfDocumentSession::Open(path, error, probe);
     if (!session) return false;
     out.path = path;
     out.pages.resize(session->PageCount());
     if (!out.pages.empty()) {
         PdfPageDescriptor first{};
-        if (session->PageDescriptor(0u, first, error, cancel)) out.pages[0] = first;
-        else if (cancel && cancel->load()) { out = {}; return false; }
+        if (session->PageDescriptor(0u, first, error, probe)) out.pages[0] = first;
+        else if (probe && probe()) { out = {}; return false; }
         else error.clear(); // PageCount is still valid; remaining metadata is lazy.
     }
     return true;
 }
 
+bool LoadPdfDocumentDescriptor(const std::wstring& path, PdfDocumentDescriptor& out,
+    std::wstring& error, const std::atomic<bool>* cancel) {
+    if (!cancel) return LoadPdfDocumentDescriptor(path, out, error, PdfCancellationProbe{});
+    return LoadPdfDocumentDescriptor(path, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
+bool RenderPdfPagePreview(const std::wstring& path, std::uint32_t pageIndex,
+    std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& out,
+    std::wstring& error, const PdfCancellationProbe& probe) {
+    auto session = PdfDocumentSession::Open(path, error, probe);
+    return session && session->RenderPreview(pageIndex, maximumEdge, out, error, probe);
+}
+
 bool RenderPdfPagePreview(const std::wstring& path, std::uint32_t pageIndex,
     std::uint32_t maximumEdge, std::shared_ptr<DecodedImage>& out,
     std::wstring& error, const std::atomic<bool>* cancel) {
-    auto session = PdfDocumentSession::Open(path, error, cancel);
-    return session && session->RenderPreview(pageIndex, maximumEdge, out, error, cancel);
+    if (!cancel) return RenderPdfPagePreview(path, pageIndex, maximumEdge, out, error, PdfCancellationProbe{});
+    return RenderPdfPagePreview(path, pageIndex, maximumEdge, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
+bool RenderPdfPagePreviewBatch(const std::wstring& path,
+    const std::vector<std::uint32_t>& pageIndices, std::uint32_t maximumEdge,
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
+    std::wstring& error, const PdfCancellationProbe& probe) {
+    auto session = PdfDocumentSession::Open(path, error, probe);
+    return session && session->RenderPreviewBatch(pageIndices, maximumEdge, out, nullptr, error, probe);
 }
 
 bool RenderPdfPagePreviewBatch(const std::wstring& path,
     const std::vector<std::uint32_t>& pageIndices, std::uint32_t maximumEdge,
     std::vector<std::pair<std::uint32_t, std::shared_ptr<DecodedImage>>>& out,
     std::wstring& error, const std::atomic<bool>* cancel) {
-    auto session = PdfDocumentSession::Open(path, error, cancel);
-    return session && session->RenderPreviewBatch(pageIndices, maximumEdge, out, nullptr, error, cancel);
+    if (!cancel) return RenderPdfPagePreviewBatch(path, pageIndices, maximumEdge, out, error, PdfCancellationProbe{});
+    return RenderPdfPagePreviewBatch(path, pageIndices, maximumEdge, out, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
+bool RenderPdfPagePng(const std::wstring& path, std::uint32_t pageIndex,
+    const std::wstring& outputPath, std::uint32_t targetDpi,
+    std::wstring& error, const PdfCancellationProbe& probe) {
+    auto session = PdfDocumentSession::Open(path, error, probe);
+    return session && session->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
 }
 
 bool RenderPdfPagePng(const std::wstring& path, std::uint32_t pageIndex,
     const std::wstring& outputPath, std::uint32_t targetDpi,
     std::wstring& error, const std::atomic<bool>* cancel) {
-    auto session = PdfDocumentSession::Open(path, error, cancel);
-    return session && session->RenderPng(pageIndex, outputPath, targetDpi, error, cancel);
+    if (!cancel) return RenderPdfPagePng(path, pageIndex, outputPath, targetDpi, error, PdfCancellationProbe{});
+    return RenderPdfPagePng(path, pageIndex, outputPath, targetDpi, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }));
+}
+
+bool RenderPdfPagesPng(const std::wstring& path,
+    const std::vector<std::pair<std::uint32_t, std::wstring>>& pagesAndOutputs,
+    std::uint32_t targetDpi, std::wstring& error,
+    const PdfCancellationProbe& probe,
+    const std::function<void(std::size_t, std::size_t)>& progress) {
+    auto session = PdfDocumentSession::Open(path, error, probe);
+    return session && session->RenderPagesPng(pagesAndOutputs, targetDpi, error, probe, progress);
 }
 
 bool RenderPdfPagesPng(const std::wstring& path,
@@ -575,8 +664,9 @@ bool RenderPdfPagesPng(const std::wstring& path,
     std::uint32_t targetDpi, std::wstring& error,
     const std::atomic<bool>* cancel,
     const std::function<void(std::size_t, std::size_t)>& progress) {
-    auto session = PdfDocumentSession::Open(path, error, cancel);
-    return session && session->RenderPagesPng(pagesAndOutputs, targetDpi, error, cancel, progress);
+    if (!cancel) return RenderPdfPagesPng(path, pagesAndOutputs, targetDpi, error, PdfCancellationProbe{}, progress);
+    return RenderPdfPagesPng(path, pagesAndOutputs, targetDpi, error,
+        PdfCancellationProbe([cancel]() { return cancel->load(std::memory_order_relaxed); }), progress);
 }
 
 } // namespace fasticc

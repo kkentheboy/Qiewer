@@ -19,7 +19,7 @@ checks = {
         "if (!EnsureFolderScanWorkerStarted())" in MAIN
         and "if (refresh) {" in MAIN
         and "folderBrowse_.SetFolderRefreshInProgress(false);" in MAIN
-        and "loadStatusOverlayText_.clear();" in MAIN
+        and "CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::FolderRefresh);" in MAIN
     ),
     "navigation has no competing RAW debounce authority": (
         "kRawNavigationDebounceTimerId" not in MAIN

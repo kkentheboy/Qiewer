@@ -55,7 +55,7 @@ for token in (
     "imageCache_.RecordPrefetchSuccess(request.key, request.sequenceProxy);",
     "imageCache_.TryMarkPrefetchNotificationPending(false)",
     "imageCache_.TryMarkPrefetchNotificationPending(true)",
-    "imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false);",
+    "imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false",
 ):
     assert token in worker, token
 

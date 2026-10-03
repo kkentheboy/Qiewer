@@ -520,4 +520,125 @@ int main() {
         rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::ValidatedLibRaw;
         assert(fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
     }
+
+    // C3: Resource Pressure, Two-Level Byte Trim and Viewport-Ready Neighbour Priorities
+    {
+        auto MakeImage = [](std::size_t bytes, bool proxy) {
+            auto img = std::make_shared<fasticc::DecodedImage>();
+            img->displayProxy = proxy;
+            img->srgbPixels.resize(bytes / 2u);
+            img->displayPixels.resize(bytes - bytes / 2u);
+            return img;
+        };
+
+        // 1. All-proxy byte pressure when item count is not exceeded (fixes the old break gap)
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"cur"), MakeImage(100u, true), identity, true);
+            cache.StoreCpuImage(K(L"p1"), MakeImage(100u, true), identity, false);
+            cache.StoreCpuImage(K(L"p2"), MakeImage(100u, true), identity, false);
+            cache.StoreCpuImage(K(L"p3"), MakeImage(100u, true), identity, false);
+            assert(cache.CpuCacheCountSnapshot() == 4u);
+            assert(cache.CpuCacheBytesSnapshot() == 400u);
+
+            // Item limit is 10 (not exceeded), but byte limit is 250
+            const auto outcome = cache.TrimCpuCache(10u, 250u, fasticc::TrimPressureMode::Soft);
+            assert(outcome.afterBytes <= 250u);
+            assert(!outcome.OverLimit());
+            assert(cache.PeekCpuImage(K(L"cur")) != nullptr); // Current image preserved
+            assert(cache.CpuCacheCountSnapshot() <= 3u); // Oldest non-current proxies evicted
+        }
+
+        // 2. Native + proxy pressure: Native downgrades first; if bytes still high, non-current proxies evict
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"cur"), MakeImage(50u, true), identity, true);
+
+            // Storing both proxy and native for p1 and p2
+            cache.StoreCpuImage(K(L"p1"), MakeImage(50u, true), identity, false);
+            cache.StoreCpuImage(K(L"p1"), MakeImage(500u, false), identity, false);
+            cache.StoreCpuImage(K(L"p2"), MakeImage(50u, true), identity, false);
+            cache.StoreCpuImage(K(L"p2"), MakeImage(500u, false), identity, false);
+            assert(cache.CpuNativeCountSnapshot() == 2u);
+            assert(cache.CpuCacheBytesSnapshot() == 50u + (50u + 500u) + (50u + 500u)); // 1150u
+
+            // Pressure drops Native first, preserving proxies
+            const auto outcome1 = cache.TrimCpuCache(10u, 600u, fasticc::TrimPressureMode::Soft);
+            assert(outcome1.afterBytes == 150u);
+            assert(cache.CpuNativeCountSnapshot() == 0u);
+            assert(cache.PeekCpuImage(K(L"p1")) != nullptr);
+            assert(cache.PeekCpuImage(K(L"p2")) != nullptr);
+
+            // Further pressure below remaining proxy bytes triggers LRU whole-path proxy eviction
+            const auto outcome2 = cache.TrimCpuCache(10u, 80u, fasticc::TrimPressureMode::Soft);
+            assert(outcome2.afterBytes <= 100u);
+            assert(cache.PeekCpuImage(K(L"cur")) != nullptr); // Current is preserved
+        }
+
+        // 3. B1.5 Viewport Ready neighbour priority: +/-1 neighbours preserved under soft pressure
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"cur"), MakeImage(100u, true), identity, true);
+            cache.StoreCpuImage(K(L"nb1"), MakeImage(100u, true), identity, false);
+            cache.StoreCpuImage(K(L"nb1"), MakeImage(400u, false), identity, false);
+            cache.StoreCpuImage(K(L"dist2"), MakeImage(100u, true), identity, false);
+            cache.StoreCpuImage(K(L"unprot"), MakeImage(100u, true), identity, false);
+
+            cache.SetPrefetchProtection(K(L"cur"), {K(L"nb1")}, {K(L"dist2")});
+            assert(cache.CpuCacheBytesSnapshot() == 800u);
+
+            // Soft pressure drops native first: nb1 native dropped, nb1 proxy kept
+            cache.TrimCpuCache(10u, 450u, fasticc::TrimPressureMode::Soft);
+            assert(cache.CpuNativeCountSnapshot() == 0u);
+            assert(cache.PeekCpuImage(K(L"nb1")) != nullptr);
+
+            // Continued soft pressure drops unprotected and distant prefetch, but retains +/-1 neighbour
+            cache.TrimCpuCache(10u, 250u, fasticc::TrimPressureMode::Soft);
+            assert(cache.PeekCpuImage(K(L"unprot")) == nullptr); // unprot dropped
+            assert(cache.PeekCpuImage(K(L"dist2")) == nullptr);  // distant prefetch dropped
+            assert(cache.PeekCpuImage(K(L"nb1")) != nullptr);    // neighbour Viewport Ready kept!
+            assert(cache.PeekCpuImage(K(L"cur")) != nullptr);
+
+            // Hard pressure authorizes reclaiming +/-1 neighbour, but current floor remains
+            const auto outcomeHard = cache.TrimCpuCache(10u, 50u, fasticc::TrimPressureMode::Hard);
+            assert(cache.PeekCpuImage(K(L"nb1")) == nullptr);
+            assert(cache.PeekCpuImage(K(L"cur")) != nullptr);
+            assert(outcomeHard.stillOverBytes == 50u); // 100u - 50u
+        }
+
+        // 4. Direction reversal: old +2 prefetch becomes unprotected and evicts normally
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"page2"), MakeImage(100u, true), identity, true);
+            cache.StoreCpuImage(K(L"page3"), MakeImage(100u, true), identity, false);
+            cache.StoreCpuImage(K(L"page4"), MakeImage(100u, true), identity, false);
+
+            // Moving right
+            cache.SetPrefetchProtection(K(L"page2"), {K(L"page3")}, {K(L"page4")});
+
+            // Turn left: page0 and page1 become protected; page3 and page4 lose protection
+            cache.SetPrefetchProtection(K(L"page2"), {K(L"page1")}, {K(L"page0")});
+            cache.TrimCpuCache(10u, 150u, fasticc::TrimPressureMode::Soft);
+            assert(cache.PeekCpuImage(K(L"page4")) == nullptr); // old direction +2 prefetch evicted
+            assert(cache.PeekCpuImage(K(L"page2")) != nullptr); // current retained
+        }
+
+        // 5. Current oversize: does not hang, preserves current image, stillOverBytes reported, non-current Native admission restricted
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.MaximumCacheBytes().store(300u);
+            cache.StoreCpuImage(K(L"cur"), MakeImage(500u, false), identity, true);
+            assert(cache.CpuCacheBytesSnapshot() == 500u);
+
+            const auto outcome = cache.TrimCpuCache(10u, 300u, fasticc::TrimPressureMode::Soft);
+            assert(outcome.afterBytes == 500u);
+            assert(outcome.stillOverBytes == 200u);
+            assert(cache.PeekCpuImage(K(L"cur")) != nullptr); // current not evicted
+
+            // Non-current big native admission rejected when cache is already over budget
+            const bool admitted = cache.StoreCpuImage(K(L"other"), MakeImage(400u, false), identity, false);
+            assert(!admitted);
+            assert(cache.PeekCpuImage(K(L"other")) == nullptr);
+        }
+    }
 }

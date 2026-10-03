@@ -80,6 +80,8 @@ struct CropTransformState {
     float bottom = 1.0f;
     double scale = 1.0;
     float rotationDegrees = 0.0f;
+    bool flipHorizontal = false;
+    bool flipVertical = false;
 
     bool IsIdentity() const noexcept;
     void Reset() noexcept;
@@ -118,6 +120,14 @@ struct EditSessionState {
 // Unique writable action/history authority for the active document. PR07 evolves
 // the existing EditSession in place rather than creating a second session state.
 class DocumentSession {
+private:
+    struct HistoryEntry {
+        EditSessionState state;
+        std::wstring label;
+        std::uint64_t revision = 0u;
+        std::uint64_t historyNodeId = 0u;
+    };
+
 public:
     struct HistoryItem {
         std::wstring label;
@@ -125,7 +135,23 @@ public:
         std::uint64_t historyNodeId = 0u;
     };
 
-    void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight);
+    void Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
+        active_ = true;
+        sourceWidth_ = sourceWidth;
+        sourceHeight_ = sourceHeight;
+        state_ = {};
+        savedState_ = state_;
+        undo_.clear();
+        redo_.clear();
+        revision_ = 0u;
+        savedRevision_ = 0u;
+        lastHistoryLabel_.clear();
+        nextHistoryNodeId_ = 1u;
+        currentHistoryNodeId_ = nextHistoryNodeId_++;
+        stateVersion_ = 1u;
+        undo_.push_back(HistoryEntry{state_, L"原始状态", revision_});
+        undo_.back().historyNodeId = currentHistoryNodeId_;
+    }
     void Reset() noexcept {
         active_ = false;
         sourceWidth_ = sourceHeight_ = 0u;
@@ -172,13 +198,6 @@ public:
     std::uint64_t StateVersion() const noexcept { return stateVersion_; }
 
 private:
-    struct HistoryEntry {
-        EditSessionState state;
-        std::wstring label;
-        std::uint64_t revision = 0u;
-        std::uint64_t historyNodeId = 0u;
-    };
-
     bool active_ = false;
     std::uint32_t sourceWidth_ = 0u;
     std::uint32_t sourceHeight_ = 0u;
@@ -199,6 +218,7 @@ private:
 using EditSession = DocumentSession;
 
 bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept;
+bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept;
 // These are deliberately separate semantic seams.  History deduplication and
 // saved-state/dirty comparison happen to share the same state payload today,
 // but must not be coupled through an implementation-named general equality.

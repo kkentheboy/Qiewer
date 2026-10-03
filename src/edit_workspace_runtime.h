@@ -74,9 +74,14 @@ public:
         std::shared_ptr<DecodedImage> originalPreview,
         std::wstring sourcePath,
         FileIdentityRecord sourceIdentity);
+    void EnsureRasterEditSession(
+        std::shared_ptr<DecodedImage> sourceImage,
+        std::wstring sourcePath,
+        FileIdentityRecord sourceIdentity);
     std::wstring ResetWorkspace();
 
     bool Active() const noexcept { return active_; }
+    bool HasActiveSession() const noexcept { return session_.Active(); }
     bool PrepareBusy() const noexcept { return prepareBusy_; }
     std::uint64_t PrepareGeneration() const noexcept { return prepareGeneration_; }
     bool SaveBusy() const noexcept { return saveBusy_; }

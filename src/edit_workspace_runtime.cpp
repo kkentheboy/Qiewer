@@ -6,16 +6,22 @@
 
 namespace fasticc {
 
-void EditWorkspaceRuntime::BeginWorkspace(
-    std::shared_ptr<DecodedImage> originalPreview,
+void EditWorkspaceRuntime::EnsureRasterEditSession(
+    std::shared_ptr<DecodedImage> sourceImage,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
+    if (session_.Active() && !sourcePath_.empty() &&
+        SamePath(sourcePath_, sourcePath) &&
+        (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
+        if (!originalPreview_ && sourceImage) originalPreview_ = sourceImage;
+        return;
+    }
     CancelPrepare();
     closing_.store(false, std::memory_order_release);
     CancelRestoreRequest();
     ClearRenderedPreviewCache();
     contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
-    originalPreview_ = std::move(originalPreview);
+    originalPreview_ = std::move(sourceImage);
     sourcePath_ = std::move(sourcePath);
     sourceIdentity_ = std::move(sourceIdentity);
     originalDiskPath_.clear();
@@ -34,9 +40,26 @@ void EditWorkspaceRuntime::BeginWorkspace(
             if (nextDocumentId_ == 0u) nextDocumentId_ = 1u;
         }
     }
-
-    active_ = true;
+    const std::uint32_t sWidth = originalPreview_ ? (originalPreview_->sourceWidth ? originalPreview_->sourceWidth : originalPreview_->width) : 0u;
+    const std::uint32_t sHeight = originalPreview_ ? (originalPreview_->sourceHeight ? originalPreview_->sourceHeight : originalPreview_->height) : 0u;
+    session_.Begin(sWidth, sHeight);
     saveBusy_ = false;
+}
+
+void EditWorkspaceRuntime::BeginWorkspace(
+    std::shared_ptr<DecodedImage> originalPreview,
+    std::wstring sourcePath,
+    FileIdentityRecord sourceIdentity) {
+    if (session_.Active() && !sourcePath_.empty() &&
+        SamePath(sourcePath_, sourcePath) &&
+        (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
+        active_ = true;
+        saveBusy_ = false;
+        if (!originalPreview_ && originalPreview) originalPreview_ = std::move(originalPreview);
+        return;
+    }
+    EnsureRasterEditSession(std::move(originalPreview), std::move(sourcePath), std::move(sourceIdentity));
+    active_ = true;
 }
 
 std::wstring EditWorkspaceRuntime::ResetWorkspace() {

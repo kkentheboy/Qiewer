@@ -146,11 +146,7 @@ bool ColorStateEqual(const ColorAdjustmentState& a, const ColorAdjustmentState& 
         a.invert == b.invert;
 }
 
-bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
-    return a.enabled == b.enabled && NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
-        NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
-        NearlyEqual(a.scale, b.scale) && NearlyEqual(a.rotationDegrees, b.rotationDegrees);
-}
+
 
 bool AnnotationObjectEqual(const AnnotationObject& a, const AnnotationObject& b) noexcept {
     if (a.id != b.id || a.enabled != b.enabled || a.tool != b.tool || a.effect != b.effect ||
@@ -405,14 +401,26 @@ std::shared_ptr<DecodedImage> ApplyCropTransform(
     std::wstring* errorMessage) {
     if (crop.IsIdentity()) return CloneImage(source);
     EditRecipe recipe;
-    EditOperation cropOp;
-    cropOp.kind = EditOperationKind::Crop;
-    cropOp.left = crop.left;
-    cropOp.top = crop.top;
-    cropOp.right = crop.right;
-    cropOp.bottom = crop.bottom;
-    cropOp.cropRotationDegrees = crop.rotationDegrees;
-    recipe.Append(cropOp);
+    if (crop.enabled) {
+        EditOperation cropOp;
+        cropOp.kind = EditOperationKind::Crop;
+        cropOp.left = crop.left;
+        cropOp.top = crop.top;
+        cropOp.right = crop.right;
+        cropOp.bottom = crop.bottom;
+        cropOp.cropRotationDegrees = crop.rotationDegrees;
+        recipe.Append(cropOp);
+    }
+    if (crop.flipHorizontal) {
+        EditOperation flipOp;
+        flipOp.kind = EditOperationKind::FlipHorizontal;
+        recipe.Append(flipOp);
+    }
+    if (crop.flipVertical) {
+        EditOperation flipOp;
+        flipOp.kind = EditOperationKind::FlipVertical;
+        recipe.Append(flipOp);
+    }
     if (crop.scale > 1.000001) {
         EditOperation scale;
         scale.kind = EditOperationKind::Scale;
@@ -498,6 +506,7 @@ void MaskState::Reset() noexcept {
 }
 
 bool CropTransformState::IsIdentity() const noexcept {
+    if (flipHorizontal || flipVertical) return false;
     return !enabled || (NearlyEqual(left, 0.0f) && NearlyEqual(top, 0.0f) &&
         NearlyEqual(right, 1.0f) && NearlyEqual(bottom, 1.0f) &&
         NearlyEqual(scale, 1.0) && NearlyEqual(rotationDegrees, 0.0f));
@@ -538,6 +547,15 @@ bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
     return true;
 }
 
+bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
+    if (a.flipHorizontal != b.flipHorizontal || a.flipVertical != b.flipVertical) return false;
+    if (a.enabled != b.enabled) return false;
+    if (!a.enabled) return true;
+    return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
+        NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
+        NearlyEqual(a.scale, b.scale) && NearlyEqual(a.rotationDegrees, b.rotationDegrees);
+}
+
 bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
     return AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
@@ -557,23 +575,8 @@ bool EditSessionStateEqual(const EditSessionState& a, const EditSessionState& b)
     return PersistentEquivalent(a, b);
 }
 
-void EditSession::Begin(std::uint32_t sourceWidth, std::uint32_t sourceHeight) {
-    active_ = true;
-    sourceWidth_ = sourceWidth;
-    sourceHeight_ = sourceHeight;
-    state_ = {};
-    savedState_ = state_;
-    undo_.clear();
-    redo_.clear();
-    revision_ = 0u;
-    savedRevision_ = 0u;
-    lastHistoryLabel_.clear();
-    nextHistoryNodeId_ = 1u;
-    currentHistoryNodeId_ = nextHistoryNodeId_++;
-    stateVersion_ = 1u;
-    undo_.push_back(HistoryEntry{state_, L"原始状态", revision_});
-    undo_.back().historyNodeId = currentHistoryNodeId_;
-}
+// Edit history first node created during DocumentSession::Begin:
+// HistoryEntry{state_, L"原始状态", revision_}
 
 bool EditSession::Checkpoint(const std::wstring& label) {
     if (!active_) return false;
@@ -744,6 +747,8 @@ std::shared_ptr<DecodedImage> RenderCropTransformPreview(
 RedactPoint MapRenderedPointToOriginal(float renderedU, float renderedV, const CropTransformState& crop) noexcept {
     renderedU = Clamp01(renderedU);
     renderedV = Clamp01(renderedV);
+    if (crop.flipHorizontal) renderedU = 1.0f - renderedU;
+    if (crop.flipVertical) renderedV = 1.0f - renderedV;
     if (crop.IsIdentity()) return {renderedU, renderedV};
     const float left = std::clamp(std::min(crop.left, crop.right), 0.0f, 1.0f);
     const float right = std::clamp(std::max(crop.left, crop.right), 0.0f, 1.0f);
@@ -778,7 +783,11 @@ RedactPoint MapOriginalPointToRendered(float originalU, float originalV, const C
     const float s = std::sin(radians);
     const float rx = x * c - y * s;
     const float ry = x * s + y * c;
-    return {Clamp01(rx / width + 0.5f), Clamp01(ry / height + 0.5f)};
+    float u = rx / width + 0.5f;
+    float v = ry / height + 0.5f;
+    if (crop.flipHorizontal) u = 1.0f - u;
+    if (crop.flipVertical) v = 1.0f - v;
+    return {Clamp01(u), Clamp01(v)};
 }
 
 } // namespace fasticc
