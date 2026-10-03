@@ -23,6 +23,7 @@ bool ShouldFallback(CallStatus status) noexcept {
 struct PdfDocumentSession::Impl {
     std::wstring path;
     std::uint32_t pageCount = 0u;
+    std::uint64_t sessionLease = 0u;
     std::shared_ptr<PdfDocumentSessionInProcess> fallback;
     mutable std::mutex fallbackMutex;
 
@@ -37,7 +38,9 @@ struct PdfDocumentSession::Impl {
 };
 
 PdfDocumentSession::PdfDocumentSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-PdfDocumentSession::~PdfDocumentSession() = default;
+PdfDocumentSession::~PdfDocumentSession() {
+    if (impl_) PdfWorkerClient::Shared().ReleaseSession(impl_->sessionLease);
+}
 
 bool IsPdfDocumentPath(const std::wstring& path) noexcept {
     return IsPdfDocumentPathInProcess(path);
@@ -52,12 +55,14 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
     }
 
     std::uint32_t pageCount = 0u;
+    std::uint64_t sessionLease = 0u;
     const CallStatus remote =
-        PdfWorkerClient::Shared().Open(path, pageCount, error, cancel, 0u);
+        PdfWorkerClient::Shared().Open(path, pageCount, error, cancel, 0u, &sessionLease);
     if (remote == CallStatus::Success) {
         auto impl = std::make_unique<Impl>();
         impl->path = path;
         impl->pageCount = pageCount;
+        impl->sessionLease = sessionLease;
         return std::shared_ptr<PdfDocumentSession>(new PdfDocumentSession(std::move(impl)));
     }
     if (!ShouldFallback(remote)) return {};

@@ -189,7 +189,16 @@ if (-not $registeredSource -and -not $candidateSource) {
     throw "Build directory is not from this Qiewer repository's primary checkout or a registered worktree: $build"
 }
 
-$exe = Join-Path $build 'Qiewer.exe'
+# NMake may keep runnable outputs in a child directory when another build is
+# still open. Resolve that declared output without weakening source ownership.
+$runtimeOutput = [regex]::Match($cacheText, '(?m)^CMAKE_RUNTIME_OUTPUT_DIRECTORY:(?:PATH|STRING|UNINITIALIZED)=(.+)$')
+$runtimeBuild = $build
+if ($runtimeOutput.Success -and $runtimeOutput.Groups[1].Value.Trim()) {
+    $outputPath = $runtimeOutput.Groups[1].Value.Trim()
+    if (-not [IO.Path]::IsPathRooted($outputPath)) { $outputPath = Join-Path $build $outputPath }
+    $runtimeBuild = Assert-LocalPath $outputPath $build
+}
+$exe = Join-Path $runtimeBuild 'Qiewer.exe'
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Qiewer target output missing: $exe" }
 
 if ($Mode -eq 'Verify') {
@@ -210,7 +219,7 @@ try {
     foreach ($name in $runtimeNames) {
         $source = if ($name -in @('restore_sdk.dll','restore_runtime_manifest.txt')) {
             Join-Path $sourceRoot "_deps\restore-sdk-runtime\$name"
-        } else { Join-Path $build $name }
+        } else { Join-Path $runtimeBuild $name }
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing validated runtime: $source" }
         $destination = Join-Path $incoming $name
         New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null

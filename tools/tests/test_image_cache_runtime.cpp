@@ -1,13 +1,180 @@
 #include "image_cache_runtime.h"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <algorithm>
 #include <cassert>
 #include <cwctype>
 #include <string>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 
+namespace {
+fasticc::LogicalPathKey K(const std::wstring& path) {
+    return fasticc::MakeLogicalPathKey(path, L"C:\\cache-tests", fasticc::PathCasePolicy::Insensitive);
+}
+
+std::shared_ptr<fasticc::DecodedImage> MakeRawPreview(UINT width = 16u, UINT height = 8u) {
+    auto image = std::make_shared<fasticc::DecodedImage>();
+    image->width = width;
+    image->height = height;
+    image->sourceWidth = width * 4u;
+    image->sourceHeight = height * 4u;
+    image->maximumDecodedEdge = (std::max)(width, height);
+    image->fromRawPreview = true;
+    image->displayProxy = true;
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
+    image->srgbPixels.assign(bytes, 128u);
+    image->displayPixels.assign(bytes, 129u);
+    return image;
+}
+}
 int main() {
     fasticc::ImageCacheRuntime runtime;
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
+
+    {
+        fasticc::ImageCacheRuntime cache;
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.normalizedPath = L"viewport";
+        const auto key = K(L"viewport");
+        auto ready = std::make_shared<fasticc::DecodedImage>();
+        ready->width = 1600; ready->height = 1200;
+        ready->sourceWidth = 8000; ready->sourceHeight = 6000; ready->displayProxy = true;
+        cache.StoreCpuImage(key, ready, identity, false);
+        auto fast = std::make_shared<fasticc::DecodedImage>(*ready);
+        fast->width = 720; fast->height = 540;
+        cache.StoreCpuImage(key, fast, identity, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, identity).image == ready);
+        auto native = std::make_shared<fasticc::DecodedImage>(*ready);
+        native->displayProxy = false; native->width = 8000; native->height = 6000;
+        cache.StoreCpuImage(key, native, identity, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, identity).image == ready);
+        assert(cache.LookupNativeCpuImage(key, identity).image == native);
+        auto replacement = identity; replacement.fileSize = 999;
+        cache.StoreCpuImage(key, fast, replacement, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, replacement).image == fast);
+        assert(!cache.LookupNativeCpuImage(key, replacement).image);
+    }
+
+    // Two accepted pixel payloads stay distinct in sensitive/unknown domains.
+    {
+        fasticc::ImageCacheRuntime cache;
+        fasticc::FileIdentityRecord first{};
+        first.valid = true; first.hasStableFileId = true; first.fileIndex = 1u;
+        auto second = first; second.fileIndex = 2u;
+        auto red = std::make_shared<fasticc::DecodedImage>(); red->srgbPixels = {0u, 0u, 255u, 255u};
+        auto blue = std::make_shared<fasticc::DecodedImage>(); blue->srgbPixels = {255u, 0u, 0u, 255u};
+        const auto a = fasticc::MakeLogicalPathKey(L"C:\\sensitive\\A.jpg", L"C:\\", fasticc::PathCasePolicy::Sensitive);
+        const auto b = fasticc::MakeLogicalPathKey(L"C:\\sensitive\\a.jpg", L"C:\\", fasticc::PathCasePolicy::Sensitive);
+        cache.StoreCpuImage(a, red, first, false); cache.StoreCpuImage(b, blue, second, false);
+        assert(cache.CpuCacheCountSnapshot() == 2u);
+        assert(cache.LookupCpuImage(a, first).image == red && cache.LookupCpuImage(b, second).image == blue);
+        assert(!cache.LookupCpuImage(a, {}).image);
+        assert(cache.LookupCpuImage(a, first).image == red); // Unknown doesn't evict valid residency.
+        auto proxy = std::make_shared<fasticc::DecodedImage>(*red); proxy->displayProxy = true;
+        cache.StoreCpuImage(a, proxy, first, false);
+        assert(cache.LookupInteractiveDisplayProxy(a, first).image == proxy);
+        assert(!cache.LookupCpuImage(a, second).image); // External replacement invalidates every CPU quality.
+        assert(!cache.LookupInteractiveDisplayProxy(a, second).image);
+        assert(!cache.PeekCpuImage(a));
+        cache.StoreCpuImage(K(L"photo.jpg"), red, first, false);
+        cache.StoreCpuImage(K(L"./PHOTO.JPG"), proxy, first, false);
+        assert(cache.LookupCpuImage(K(L"C:/CACHE-tests/x/../photo.jpg"), first).image == red);
+        cache.SetCurrentCachePath(K(L"PHOTO.JPG"));
+        cache.TrimCpuCache(0u, 0u);
+        assert(cache.PeekCpuImage(K(L"photo.jpg")) == proxy || cache.PeekCpuImage(K(L"photo.jpg")) == red);
+        int released = 0;
+        const auto release = [&](ID2D1Bitmap*) { ++released; };
+        fasticc::GpuFrameEntry gpu; gpu.bitmap = reinterpret_cast<ID2D1Bitmap*>(1u); gpu.identity = first;
+        cache.StoreGpuFrame(K(L"photo.jpg"), gpu, release);
+        cache.StoreGpuFrame(K(L"PHOTO.JPG"), gpu, release);
+        assert(cache.GpuFrameCount() == 1u && released == 1);
+        gpu.nativeDetail = true; cache.StoreGpuFrame(K(L"./photo.jpg"), gpu, release);
+        assert(cache.GpuFrameCount() == 2u);
+        cache.EraseGpuFrame(K(L"C:/cache-tests/PHOTO.jpg"), release);
+        assert(!cache.HasAnyGpuFrames() && released == 3);
+        fasticc::PrefetchRequest one; one.path = L"C:\\cache-tests\\photo.jpg"; one.key = K(one.path); one.epoch = cache.CurrentPrefetchEpoch();
+        auto two = one; two.path = L"C:/CACHE-TESTS/./PHOTO.JPG"; two.key = K(two.path);
+        assert(cache.QueuePrefetchCandidate(one, false, 0u, 8u));
+        assert(!cache.QueuePrefetchCandidate(two, false, 0u, 8u));
+        assert(cache.TryBeginPrefetch(one) && !cache.TryBeginPrefetch(two));
+        cache.CompletePrefetchInFlight(two.key, two.epoch);
+        assert(cache.InFlightPrefetchCount() == 0u);
+        assert(cache.TryBeginPrefetch(one));
+        cache.RecordPrefetchFailure(one.key, one.epoch, true, false, 0u);
+        cache.InvalidateCpuPaths([&](const auto& candidate) { return candidate == two.key; });
+        assert(cache.PendingPrefetchCount() == 0u && cache.InFlightPrefetchCount() == 1u);
+        assert(!cache.IsPrefetchFailedForEpoch(two.key, two.epoch) && cache.SequencePrefetchFailedCount() == 0u);
+        cache.CompletePrefetchInFlight(two.key, two.epoch);
+        assert(cache.InFlightPrefetchCount() == 0u);
+    }
+
+    // Real file replacement and snapshot-only lookup. The fixture lives in this build tree.
+    {
+        const auto directory = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"b1-paths";
+        std::filesystem::create_directories(directory);
+        const auto path = directory / L"photo.bmp";
+        const auto write = [&](const std::filesystem::path& outputPath, unsigned char pixel) {
+            // A valid 1x1, 24-bit BMP, with one padded pixel row.
+            const unsigned char header[] = { 'B','M',58,0,0,0,0,0,0,0,54,0,0,0,40,0,0,0,1,0,0,0,1,0,0,0,1,0,24,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+            std::ofstream output(outputPath, std::ios::binary | std::ios::trunc);
+            output.write(reinterpret_cast<const char*>(header), sizeof(header));
+            const unsigned char row[] = {pixel, 0, 0, 0};
+            output.write(reinterpret_cast<const char*>(row), sizeof(row));
+            assert(output.good());
+        };
+        write(path, 255u);
+        const auto before = fasticc::QueryFileIdentity(path.wstring());
+        assert(before.valid && !before.logicalPathKey.empty());
+        assert(before.logicalPathKey.CasePolicy() == fasticc::PathCasePolicy::Insensitive);
+        fasticc::ImageCacheRuntime cache;
+        auto pixels = std::make_shared<fasticc::DecodedImage>(); pixels->srgbPixels = {255u,0u,0u,255u};
+        cache.StoreCpuImage(before.logicalPathKey, pixels, before);
+        const auto alias = fasticc::MakeLogicalPathKey((directory / L"./PHOTO.BMP").wstring(), L"C:\\", before.logicalPathKey.CasePolicy());
+        assert(cache.LookupCpuImage(alias, before).image == pixels);
+        const auto replacement = directory / L"replacement.bmp";
+        write(replacement, 0u);
+        assert(MoveFileExW(replacement.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH));
+        const auto after = fasticc::QueryFileIdentity(path.wstring());
+        assert(after.valid && !fasticc::SameFileIdentity(before, after));
+        // Supplying an old snapshot deliberately still finds pixels: lookup does no implicit filesystem query.
+        assert(cache.LookupCpuImage(alias, before).image == pixels);
+        assert(!cache.LookupCpuImage(alias, after).image && !cache.PeekCpuImage(alias));
+    }
+
+    // Optional native NTFS case-sensitivity fixture, limited to this build's files.
+    {
+        const auto directory = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"b1-sensitive";
+        std::filesystem::create_directories(directory);
+        HANDLE handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        FILE_CASE_SENSITIVE_INFO flags{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+        const bool enabled = handle != INVALID_HANDLE_VALUE && SetFileInformationByHandle(handle, FileCaseSensitiveInfo, &flags, sizeof(flags));
+        const DWORD error = enabled ? ERROR_SUCCESS : GetLastError();
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        if (enabled) {
+            std::ofstream(directory / L"A.bmp", std::ios::binary | std::ios::trunc).put('A');
+            std::ofstream(directory / L"a.bmp", std::ios::binary | std::ios::trunc).put('a');
+            const auto upper = fasticc::QueryFileIdentity((directory / L"A.bmp").wstring());
+            const auto lower = fasticc::QueryFileIdentity((directory / L"a.bmp").wstring());
+            assert(upper.valid && lower.valid && !fasticc::SameFileIdentity(upper, lower));
+            assert(upper.logicalPathKey.CasePolicy() == fasticc::PathCasePolicy::Sensitive);
+            assert(lower.logicalPathKey.CasePolicy() == fasticc::PathCasePolicy::Sensitive);
+            fasticc::ImageCacheRuntime cache;
+            auto a = std::make_shared<fasticc::DecodedImage>(); a->srgbPixels = {1u,0u,0u,255u};
+            auto b = std::make_shared<fasticc::DecodedImage>(); b->srgbPixels = {2u,0u,0u,255u};
+            cache.StoreCpuImage(upper.logicalPathKey, a, upper); cache.StoreCpuImage(lower.logicalPathKey, b, lower);
+            assert(cache.CpuCacheCountSnapshot() == 2u);
+            assert(cache.LookupCpuImage(upper.logicalPathKey, upper).image == a);
+            assert(cache.LookupCpuImage(lower.logicalPathKey, lower).image == b);
+            std::cout << "CASE_SENSITIVE_DIRECTORY=PASS\n";
+        } else std::cout << "CASE_SENSITIVE_DIRECTORY=NOT_TESTED error=" << error << "\n";
+    }
 
     runtime.SetViewportPrefetchPaused(true);
     assert(runtime.IsViewportPrefetchPaused());
@@ -21,57 +188,49 @@ int main() {
     identity.hasStableFileId = true;
     identity.volumeSerialNumber = 7u;
     identity.fileIndex = 11u;
-    runtime.StoreCpuImage(L"a", image, identity);
-    assert(runtime.PeekCpuImage(L"a") == image);
-    assert(runtime.FindCpuImageEquivalent(
-        L"A", [](const std::wstring& left, const std::wstring& right) {
-            std::wstring a = left, b = right;
-            for (auto& c : a) c = static_cast<wchar_t>(std::towlower(c));
-            for (auto& c : b) c = static_cast<wchar_t>(std::towlower(c));
-            return a == b;
-        }) == image);
-    assert(runtime.CachedIdentitySnapshot(L"a").valid);
+    runtime.StoreCpuImage(K(L"a"), image, identity);
+    assert(runtime.PeekCpuImage(K(L"a")) == image);
+    assert(runtime.LookupCpuImage(K(L"A"), identity).image == image);
+    assert(runtime.CachedIdentitySnapshot(K(L"a")).valid);
     assert(runtime.CacheIdentitySnapshot().size() == 1u);
 
     auto proxy = std::make_shared<fasticc::DecodedImage>();
     proxy->displayProxy = true;
     proxy->srgbPixels.resize(64u);
-    runtime.StoreCpuImage(L"proxy", proxy, identity, false);
-    const fasticc::CpuProxyLookupResult proxyLookup = runtime.LookupInteractiveDisplayProxy(L"proxy");
+    runtime.StoreCpuImage(K(L"proxy"), proxy, identity, false);
+    const fasticc::CpuProxyLookupResult proxyLookup = runtime.LookupInteractiveDisplayProxy(K(L"proxy"), identity);
     assert(proxyLookup.image == proxy);
     assert(proxyLookup.identity.valid);
 
     const std::size_t nativeCountBeforeDualResidency = runtime.CpuNativeCountSnapshot();
     auto native = std::make_shared<fasticc::DecodedImage>();
     native->srgbPixels.resize(256u);
-    runtime.StoreCpuImage(L"proxy", native, identity, false);
-    assert(runtime.PeekCpuImage(L"proxy") == native);
-    assert(runtime.LookupInteractiveDisplayProxy(L"proxy").image == proxy);
-    const fasticc::CpuNativeLookupResult nativeLookup = runtime.LookupNativeCpuImage(L"proxy", identity);
+    runtime.StoreCpuImage(K(L"proxy"), native, identity, false);
+    assert(runtime.PeekCpuImage(K(L"proxy")) == native);
+    assert(runtime.LookupInteractiveDisplayProxy(K(L"proxy"), identity).image == proxy);
+    const fasticc::CpuNativeLookupResult nativeLookup = runtime.LookupNativeCpuImage(K(L"proxy"), identity);
     assert(nativeLookup.image == native);
     assert(nativeLookup.identity.valid);
     assert(runtime.CpuNativeCountSnapshot() == nativeCountBeforeDualResidency + 1u);
     assert(runtime.CpuProxyCountSnapshot() == 1u);
-    runtime.TrimCpuCache(8u, 100u,
-        [](const std::wstring& left, const std::wstring& right) { return left == right; });
-    assert(runtime.PeekCpuImage(L"proxy") == proxy);
-    assert(runtime.LookupInteractiveDisplayProxy(L"proxy").image == proxy);
+    runtime.TrimCpuCache(8u, 100u);
+    assert(runtime.PeekCpuImage(K(L"proxy")) == proxy);
+    assert(runtime.LookupInteractiveDisplayProxy(K(L"proxy"), identity).image == proxy);
     assert(runtime.CpuNativeCountSnapshot() == nativeCountBeforeDualResidency);
 
     auto sequenceProxy = std::make_shared<fasticc::DecodedImage>();
     sequenceProxy->sequenceProxy = true;
     sequenceProxy->srgbPixels.resize(48u);
-    runtime.StoreCpuImage(L"seq-proxy", sequenceProxy, identity, false);
+    runtime.StoreCpuImage(K(L"seq-proxy"), sequenceProxy, identity, false);
     assert(runtime.EraseSequenceProxyCpuImage(
-        L"seq-proxy", [](const std::wstring& left, const std::wstring& right) { return left == right; }));
-    assert(runtime.PeekCpuImage(L"seq-proxy") == nullptr);
+        K(L"seq-proxy")));
+    assert(runtime.PeekCpuImage(K(L"seq-proxy")) == nullptr);
 
-    runtime.InvalidateCpuPaths([](const std::wstring& path) { return path == L"proxy"; });
-    assert(runtime.PeekCpuImage(L"proxy") == nullptr);
+    runtime.InvalidateCpuPaths([](const fasticc::LogicalPathKey& path) { return path == K(L"proxy"); });
+    assert(runtime.PeekCpuImage(K(L"proxy")) == nullptr);
     runtime.RecalculateCpuBytes();
     runtime.TrimCpuCache(
-        1u, 1024u,
-        [](const std::wstring& left, const std::wstring& right) { return left == right; });
+        1u, 1024u);
 
     runtime.MarkPrefetchUiServiceRetryNeeded();
     assert(runtime.PrefetchUiServiceRetryNeeded());
@@ -80,11 +239,11 @@ int main() {
 
     fasticc::PrefetchRequest request;
     request.path = L"prefetch-a";
+    request.key = K(L"prefetch-a");
     request.epoch = runtime.CurrentPrefetchEpoch();
     request.maximumEdge = 720u;
     assert(runtime.QueuePrefetchCandidate(
-        request, false, 0u, 8u,
-        [](const std::wstring& left, const std::wstring& right) { return left == right; }));
+        request, false, 0u, 8u));
     assert(runtime.PendingPrefetchCount() == 1u);
 
     fasticc::PrefetchRequest taken;
@@ -94,25 +253,25 @@ int main() {
     assert(runtime.PendingPrefetchCount() == 0u);
     assert(runtime.TryBeginPrefetch(taken));
     assert(runtime.InFlightPrefetchCount() == 1u);
-    assert(runtime.IsPrefetchPathInFlight(taken.path, taken.epoch));
-    runtime.CompletePrefetchInFlight(taken.path, taken.epoch);
+    assert(runtime.IsPrefetchPathInFlight(taken.key, taken.epoch));
+    runtime.CompletePrefetchInFlight(taken.key, taken.epoch);
     assert(runtime.InFlightPrefetchCount() == 0u);
 
     // Visible thumbnail failures get five retries and become terminal on six.
     for (unsigned attempt = 0; attempt < 5u; ++attempt) {
-        assert(runtime.RecordPrefetchFailure(L"retry", taken.epoch, false, true, attempt * 3000u));
-        assert(!runtime.IsPrefetchFailedForEpoch(L"retry", taken.epoch));
+        assert(runtime.RecordPrefetchFailure(K(L"retry"), taken.epoch, false, true, attempt * 3000u));
+        assert(!runtime.IsPrefetchFailedForEpoch(K(L"retry"), taken.epoch));
     }
-    assert(runtime.RecordPrefetchFailure(L"retry", taken.epoch, false, true, 20000u));
-    assert(runtime.IsPrefetchFailedForEpoch(L"retry", taken.epoch));
-    runtime.ClearPrefetchFailureForPath(L"retry");
-    assert(!runtime.IsPrefetchFailedForEpoch(L"retry", taken.epoch));
+    assert(runtime.RecordPrefetchFailure(K(L"retry"), taken.epoch, false, true, 20000u));
+    assert(runtime.IsPrefetchFailedForEpoch(K(L"retry"), taken.epoch));
+    runtime.ClearPrefetchFailureForPath(K(L"retry"));
+    assert(!runtime.IsPrefetchFailedForEpoch(K(L"retry"), taken.epoch));
 
-    assert(runtime.RecordPrefetchFailure(L"seq", taken.epoch, true, false, 0u));
-    assert(runtime.IsSequencePrefetchFailed(L"seq"));
+    assert(runtime.RecordPrefetchFailure(K(L"seq"), taken.epoch, true, false, 0u));
+    assert(runtime.IsSequencePrefetchFailed(K(L"seq")));
     assert(runtime.SequencePrefetchFailedCount() == 1u);
-    runtime.RecordPrefetchSuccess(L"seq", true);
-    assert(!runtime.IsSequencePrefetchFailed(L"seq"));
+    runtime.RecordPrefetchSuccess(K(L"seq"), true);
+    assert(!runtime.IsSequencePrefetchFailed(K(L"seq")));
     assert(runtime.SequencePrefetchFailedCount() == 0u);
 
     assert(runtime.TryMarkPrefetchNotificationPending(false));
@@ -123,10 +282,10 @@ int main() {
 
     fasticc::PrefetchRequest stale;
     stale.path = L"stale";
+    stale.key = K(L"stale");
     stale.epoch = runtime.CurrentPrefetchEpoch();
     assert(runtime.QueuePrefetchCandidate(
-        stale, false, 0u, 8u,
-        [](const std::wstring& left, const std::wstring& right) { return left == right; }));
+        stale, false, 0u, 8u));
     assert(runtime.PendingPrefetchCount() == 1u);
     runtime.ResetPrefetchForNewEpoch({});
     assert(runtime.PendingPrefetchCount() == 0u);
@@ -151,10 +310,10 @@ int main() {
         return entry;
     };
 
-    runtime.StoreGpuFrame(L"proxy-a", makeGpu(1u, 8000u), releaseBitmap);
-    runtime.StoreGpuFrame(L"proxy-b", makeGpu(2u, 8000u), releaseBitmap);
-    runtime.StoreGpuFrame(L"native-old", makeGpu(3u, 10000u, true), releaseBitmap);
-    runtime.StoreGpuFrame(L"native-current", makeGpu(4u, 20000u, true), releaseBitmap);
+    runtime.StoreGpuFrame(K(L"proxy-a"), makeGpu(1u, 8000u), releaseBitmap);
+    runtime.StoreGpuFrame(K(L"proxy-b"), makeGpu(2u, 8000u), releaseBitmap);
+    runtime.StoreGpuFrame(K(L"native-old"), makeGpu(3u, 10000u, true), releaseBitmap);
+    runtime.StoreGpuFrame(K(L"native-current"), makeGpu(4u, 20000u, true), releaseBitmap);
     assert(runtime.GpuProxyBytesSnapshot() == 16000u);
     assert(runtime.NativeGpuBytesSnapshot() == 30000u);
     assert(runtime.GpuCacheBytesSnapshot() == 46000u);
@@ -163,15 +322,14 @@ int main() {
     // evict the bounded Proxy base below the reserved floor. Non-current Native
     // is reclaimed first and both 8K proxies remain resident here.
     const fasticc::GpuEvictionResult trimmed = runtime.TrimGpuFrames(
-        20000u, 3u, false, L"native-current",
-        [](const std::wstring& left, const std::wstring& right) { return left == right; },
-        [](const std::wstring&) { return false; },
+        20000u, 3u, false, K(L"native-current"),
+        [](const fasticc::LogicalPathKey&) { return false; },
         releaseBitmap);
     assert(trimmed.removedEntries == 1u);
-    assert(!runtime.HasNativeGpuFrame(L"native-old"));
-    assert(runtime.HasNativeGpuFrame(L"native-current"));
-    assert(runtime.HasGpuFrame(L"proxy-a"));
-    assert(runtime.HasGpuFrame(L"proxy-b"));
+    assert(!runtime.HasNativeGpuFrame(K(L"native-old")));
+    assert(runtime.HasNativeGpuFrame(K(L"native-current")));
+    assert(runtime.HasGpuFrame(K(L"proxy-a")));
+    assert(runtime.HasGpuFrame(K(L"proxy-b")));
     assert(runtime.GpuProxyBytesSnapshot() == 16000u);
     assert(runtime.NativeGpuBytesSnapshot() == 20000u);
     assert(runtime.GpuCacheBytesSnapshot() == 36000u);
@@ -185,9 +343,181 @@ int main() {
     assert(runtime.NativeGpuBytesSnapshot() == 0u);
     assert(released == 4);
 
-    runtime.StoreGpuFrame(L"seq", makeGpu(5u, 4096u, false, true), releaseBitmap);
+    runtime.StoreGpuFrame(K(L"seq"), makeGpu(5u, 4096u, false, true), releaseBitmap);
     const fasticc::GpuEvictionResult sequenceCleared = runtime.ClearGpuFrames(releaseBitmap);
     assert(sequenceCleared.removedEntries == 1u);
     assert(sequenceCleared.removedReadySequenceFrames == 1u);
     assert(released == 5);
+    // B2: Payload binding & rendition metadata validation
+    {
+        auto img1 = std::make_shared<fasticc::DecodedImage>();
+        img1->width = 1920; img1->height = 1080;
+        img1->sourceWidth = 3840; img1->sourceHeight = 2160;
+        img1->maximumDecodedEdge = 1920;
+        img1->fromPsdPreview = true;
+        img1->displayProxy = true;
+        img1->displayPixels = {1, 2, 3, 4};
+
+        fasticc::GpuFrameEntry gpuEntry{};
+        gpuEntry.bitmap = reinterpret_cast<ID2D1Bitmap*>(10u);
+        gpuEntry.width = 1920;
+        gpuEntry.height = 1080;
+        gpuEntry.bytes = 1920 * 1080 * 4;
+        gpuEntry.payloadBinding = img1;
+        gpuEntry.payloadAddress = img1.get();
+        gpuEntry.displayProxy = true;
+        gpuEntry.sourceWidth = 3840;
+        gpuEntry.sourceHeight = 2160;
+        gpuEntry.maximumDecodedEdge = 1920;
+        gpuEntry.fromPsdPreview = true;
+        gpuEntry.displayPrepared = true;
+
+        // Matches identical payload
+        assert(fasticc::MatchesGpuFramePayload(gpuEntry, img1));
+
+        // Different accepted image object with same dimensions must NOT match
+        auto img2 = std::make_shared<fasticc::DecodedImage>(*img1);
+        assert(img2.get() != img1.get());
+        assert(!fasticc::MatchesGpuFramePayload(gpuEntry, img2));
+
+        // Variant mismatch: full resolution composite vs proxy
+        auto imgComposite = std::make_shared<fasticc::DecodedImage>(*img1);
+        imgComposite->displayProxy = false;
+        assert(!fasticc::MatchesGpuFrameVariant(gpuEntry, *imgComposite));
+        assert(!fasticc::MatchesGpuFramePayload(gpuEntry, imgComposite));
+
+        // B2: PSD CPU cache downgrade protection
+        fasticc::ImageCacheRuntime psdCache;
+        fasticc::FileIdentityRecord psdId{};
+        psdId.valid = true;
+        psdId.normalizedPath = L"document.psd";
+        const auto psdKey = K(L"document.psd");
+
+        // Store high-resolution composite (1920x1080)
+        psdCache.StoreCpuImage(psdKey, img1, psdId, false);
+        assert(psdCache.LookupCpuImage(psdKey, psdId).image == img1);
+
+        // Attempt to store a late FastView / smaller proxy (720x405)
+        auto smallerPsd = std::make_shared<fasticc::DecodedImage>(*img1);
+        smallerPsd->width = 720;
+        smallerPsd->height = 405;
+        smallerPsd->maximumDecodedEdge = 720;
+        psdCache.StoreCpuImage(psdKey, smallerPsd, psdId, false);
+
+        // Must NOT downgrade the existing 1920x1080 composite!
+        auto cachedPsd = psdCache.LookupCpuImage(psdKey, psdId).image;
+        assert(cachedPsd == img1);
+        assert(cachedPsd->width == 1920 && cachedPsd->height == 1080);
+    }
+
+    // B3: RAW preview reuse authority and fail-closed validation
+    {
+        fasticc::FileIdentityRecord idA{};
+        idA.valid = true;
+        idA.normalizedPath = L"sample.arw";
+        idA.fileSize = 10000;
+        idA.lastWrite.dwLowDateTime = 1234;
+
+        fasticc::FileIdentityRecord idB = idA;
+        idB.lastWrite.dwLowDateTime = 5678; // Modified
+
+        fasticc::FileIdentityRecord invalidId{};
+
+        auto rawImg = MakeRawPreview();
+
+        // Unknown authority: always false
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::Unknown, idA, idA, 0u, rawImg.get()));
+        // LegacyShell authority: always false (fail-closed, not authoritative)
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::LegacyShell, idA, idA, 0u, rawImg.get()));
+        // Validated authorities require the same identity, complete source and
+        // monitor-prepared buffers, and enough decoded edge for the request.
+        assert(fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 16u, rawImg.get()));
+        assert(fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedLibRaw, idA, idA, 0u, rawImg.get()));
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 17u, rawImg.get()));
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idB, 0u, rawImg.get()));
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, invalidId, 0u, rawImg.get()));
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, invalidId, idA, 0u, rawImg.get()));
+
+        auto incompleteDisplay = std::make_shared<fasticc::DecodedImage>(*rawImg);
+        incompleteDisplay->displayPixels.pop_back();
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, incompleteDisplay.get()));
+        auto incompleteSrgb = std::make_shared<fasticc::DecodedImage>(*rawImg);
+        incompleteSrgb->srgbPixels.pop_back();
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, incompleteSrgb.get()));
+        auto unprepared = std::make_shared<fasticc::DecodedImage>(*rawImg);
+        unprepared->displayPixels.clear();
+        assert(!fasticc::CanReuseRawPreview(
+            fasticc::RawPreviewAuthority::ValidatedEmbedded, idA, idA, 0u, unprepared.get()));
+
+        // 2. Authority follows the retained preview payload across a native
+        // slot and trim; a new Unknown preview replaces the old trust.
+        fasticc::ImageCacheRuntime rawCache;
+        const auto rawKey = K(L"sample.arw");
+        rawCache.StoreCpuImage(rawKey, rawImg, idA, false, fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
+            fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 0u));
+        assert(!rawCache.CanReuseRawPreview(rawKey, idA, 17u));
+        assert(!rawCache.CanReuseRawPreview(rawKey, idB, 0u));
+
+        auto rawNative = MakeRawPreview(32u, 16u);
+        rawNative->fromRawPreview = false;
+        rawNative->displayProxy = false;
+        rawCache.StoreCpuImage(rawKey, rawNative, idA, false);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
+            fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.PeekCpuImage(rawKey) == rawNative);
+        rawCache.TrimCpuCache(8u, 1u);
+        assert(rawCache.PeekCpuImage(rawKey) == rawImg);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
+            fasticc::RawPreviewAuthority::ValidatedEmbedded);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 16u));
+
+        auto unvalidatedImg = MakeRawPreview();
+        rawCache.StoreCpuImage(rawKey, unvalidatedImg, idA, false, fasticc::RawPreviewAuthority::Unknown);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
+            fasticc::RawPreviewAuthority::Unknown);
+        assert(rawCache.LookupRawPreviewAuthority(rawKey, unvalidatedImg.get()) ==
+            fasticc::RawPreviewAuthority::Unknown);
+        assert(!rawCache.CanReuseRawPreview(rawKey, idA, 0u));
+
+        // 3. MatchesGpuFramePayload authority enforcement
+        fasticc::GpuFrameEntry rawGpuEntry{};
+        rawGpuEntry.width = rawImg->width;
+        rawGpuEntry.height = rawImg->height;
+        rawGpuEntry.payloadBinding = rawImg;
+        rawGpuEntry.payloadAddress = rawImg.get();
+        rawGpuEntry.displayProxy = true;
+        rawGpuEntry.fromRawPreview = true;
+        rawGpuEntry.sourceWidth = rawImg->sourceWidth;
+        rawGpuEntry.sourceHeight = rawImg->sourceHeight;
+        rawGpuEntry.maximumDecodedEdge = rawImg->maximumDecodedEdge;
+        rawGpuEntry.displayPrepared = !rawImg->displayPixels.empty();
+
+        // With Unknown authority -> rejected
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::Unknown;
+        assert(!fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With LegacyShell authority -> rejected
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::LegacyShell;
+        assert(!fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With ValidatedEmbedded authority -> accepted
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::ValidatedEmbedded;
+        assert(fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+
+        // With ValidatedLibRaw authority -> accepted
+        rawGpuEntry.rawPreviewAuthority = fasticc::RawPreviewAuthority::ValidatedLibRaw;
+        assert(fasticc::MatchesGpuFramePayload(rawGpuEntry, rawImg));
+    }
 }

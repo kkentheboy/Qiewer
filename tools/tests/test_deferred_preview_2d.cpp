@@ -1,0 +1,270 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <cassert>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "advanced_preview_host.h"
+#include "file_identity.h"
+#include "path_utils.h"
+#include <qiewer_preview/asset_loaders.h>
+#include <qiewer_preview/preview_session.h>
+
+using namespace fasticc;
+using namespace qiewer::preview;
+
+static void TestBrowse2DCpuPayloadBasics() {
+    Browse2DCpuPayload emptyPayload;
+    assert(emptyPayload.empty());
+    assert(emptyPayload.ByteSize() == 0u);
+    assert(emptyPayload.Width() == 0);
+    assert(emptyPayload.Height() == 0);
+
+    auto hdr = std::make_shared<HdrImageData>();
+    hdr->width = 128;
+    hdr->height = 64;
+    hdr->rgba16.resize(128 * 64 * 4, 0x3c00u);
+    Browse2DCpuPayload hdrPayload;
+    hdrPayload.kind = Browse2DCpuPayload::Kind::Hdr;
+    hdrPayload.formatLabel = L"EXR";
+    hdrPayload.hdr = hdr;
+
+    assert(!hdrPayload.empty());
+    assert(hdrPayload.Width() == 128);
+    assert(hdrPayload.Height() == 64);
+    assert(hdrPayload.ByteSize() >= 128 * 64 * 4 * sizeof(uint16_t));
+
+    auto tex = std::make_shared<TextureImageData>();
+    tex->width = 256;
+    tex->height = 256;
+    tex->storage = TextureStorage::Rgba8;
+    tex->rgba8.resize(256 * 256 * 4, 255u);
+    Browse2DCpuPayload texPayload;
+    texPayload.kind = Browse2DCpuPayload::Kind::Texture;
+    texPayload.formatLabel = L"TGA";
+    texPayload.texture = tex;
+
+    assert(!texPayload.empty());
+    assert(texPayload.Width() == 256);
+    assert(texPayload.Height() == 256);
+    assert(texPayload.ByteSize() >= 256 * 256 * 4);
+    std::cout << "PASS: TestBrowse2DCpuPayloadBasics\n";
+}
+
+static void TestLoaderMetricsAndDecodeBrowse2D() {
+    ResetLoaderMetrics();
+    const auto initial = GetLoaderMetrics();
+    assert(initial.hdrDecodeCount == 0u);
+    assert(initial.textureDecodeCount == 0u);
+    assert(initial.totalBrowse2DDecodeCount == 0u);
+
+    PreviewSession session;
+    Browse2DCpuPayload payload;
+    std::wstring error;
+    std::filesystem::path samplePath;
+    const auto workingDirectory = std::filesystem::current_path();
+    for (const auto& root : {workingDirectory, workingDirectory / L"..", workingDirectory / L"../.."}) {
+        const auto candidate = root / L"tools/test_assets/pbr_fixture/Fixture_Environment.hdr";
+        std::error_code ec;
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            samplePath = candidate;
+            break;
+        }
+    }
+    assert(!samplePath.empty());
+    const std::wstring sample = samplePath.wstring();
+
+    // Use the repository's real HDR fixture so this exercises the production
+    // loader and its decode counter without manufacturing a synthetic image.
+    assert(session.DecodeBrowse2D(sample, payload, error));
+    assert(!payload.empty());
+    assert(payload.kind == Browse2DCpuPayload::Kind::Hdr);
+    assert(GetLoaderMetrics().hdrDecodeCount == 1u);
+    assert(GetLoaderMetrics().totalBrowse2DDecodeCount == 1u);
+
+    // A direct second session decode is still a source decode; retained-host
+    // hit tests below cover the path that avoids invoking this loader.
+    payload = {};
+    assert(session.DecodeBrowse2D(sample, payload, error));
+    assert(!payload.empty());
+    assert(GetLoaderMetrics().hdrDecodeCount == 2u);
+    assert(GetLoaderMetrics().totalBrowse2DDecodeCount == 2u);
+
+    // Decoding unsupported extension fails cleanly
+    assert(!session.DecodeBrowse2D(L"C:\\test.png", payload, error));
+    assert(payload.empty());
+    assert(GetLoaderMetrics().totalBrowse2DDecodeCount == 2u);
+
+    std::cout << "PASS: TestLoaderMetricsAndDecodeBrowse2D\n";
+}
+
+static FileIdentityRecord TestIdentity(const std::wstring& path, std::uint64_t fileIndex) {
+    FileIdentityRecord identity;
+    identity.logicalPathKey = LogicalPathKey::PresentationToken(path);
+    identity.fileSize = 128u;
+    identity.volumeSerialNumber = 7u;
+    identity.fileIndex = fileIndex;
+    identity.hasStableFileId = true;
+    identity.valid = true;
+    return identity;
+}
+
+static Browse2DCpuPayload TestPayload(std::size_t bytes) {
+    auto image = std::make_shared<TextureImageData>();
+    image->width = 1;
+    image->height = 1;
+    image->storage = TextureStorage::Rgba8;
+    image->rgba8.resize(bytes, 0x7fu);
+    Browse2DCpuPayload payload;
+    payload.kind = Browse2DCpuPayload::Kind::Texture;
+    payload.formatLabel = L"test-retained";
+    payload.texture = std::move(image);
+    return payload;
+}
+
+static void TestRetainedCacheBudgetAndEviction() {
+    AdvancedPreviewHost host;
+    host.SetKeyResolver([](const std::wstring& path) {
+        return LogicalPathKey::PresentationToken(path);
+    });
+    host.ClearRetained2D();
+    assert(host.Retained2DRecordCount() == 0u);
+    assert(host.Retained2DCpuBytes() == 0u);
+
+    host.SetMaxRetained2DRecords(2);
+    host.SetMaxRetained2DCpuBytes(128 * 1024 * 1024);
+
+    const std::wstring a = L"A.hdr";
+    const std::wstring b = L"B.tga";
+    const std::wstring c = L"C.dds";
+    const std::wstring d = L"D.hdr";
+    const auto identityA = TestIdentity(a, 1u);
+    const auto identityB = TestIdentity(b, 2u);
+    const auto identityC = TestIdentity(c, 3u);
+    const auto identityD = TestIdentity(d, 4u);
+    const auto payloadA = TestPayload(16u);
+    const auto payloadB = TestPayload(32u);
+    const auto payloadC = TestPayload(48u);
+    const auto payloadD = TestPayload(64u);
+
+    // Unknown identity is never enough to publish a retained record.
+    host.OnCurrentFileChanged(a, 1u);
+    host.StoreRetained2DForTest(a, FileIdentityRecord{}, payloadA);
+    assert(host.Retained2DRecordCount() == 0u);
+
+    // The current record is protected while at most two inactive records are
+    // retained.  A is current; B and C are the inactive LRU set.
+    host.StoreRetained2DForTest(a, identityA, payloadA);
+    host.StoreRetained2DForTest(b, identityB, payloadB);
+    host.StoreRetained2DForTest(c, identityC, payloadC);
+    assert(host.Retained2DRecordCount() == 3u);
+
+    // Touch B, navigate away, and add D.  A is now the oldest inactive
+    // record and must be evicted; the new current D remains protected.
+    host.StoreRetained2DForTest(b, identityB, payloadB);
+    host.OnCurrentFileChanged(d, 2u);
+    host.StoreRetained2DForTest(d, identityD, payloadD);
+    assert(host.Retained2DRecordCount() == 3u);
+    // Invalidation is a public observation point: a no-op for A proves the
+    // oldest inactive record was the one evicted, leaving B/C/D present.
+    host.InvalidateRetained2D(a);
+    assert(host.Retained2DRecordCount() == 3u);
+
+    // A byte budget evicts inactive records first, then removes a current
+    // record that is itself over a newly reduced quota.
+    host.SetMaxRetained2DCpuBytes(payloadD.ByteSize());
+    assert(host.Retained2DRecordCount() == 1u);
+    assert(host.Retained2DCpuBytes() == payloadD.ByteSize());
+    host.SetMaxRetained2DCpuBytes(1u);
+    assert(host.Retained2DRecordCount() == 0u);
+    assert(host.Retained2DCpuBytes() == 0u);
+
+    // An oversize current decode is displayed by its caller but is never
+    // inserted as a second retained CPU record. Its actual working-set size
+    // forces inactive records out immediately; the current record stays
+    // protected until navigation makes it inactive.
+    host.SetMaxRetained2DCpuBytes(4096u);
+    host.OnCurrentFileChanged(a, 3u);
+    host.StoreRetained2DForTest(a, identityA, payloadA);
+    host.StoreRetained2DForTest(b, identityB, payloadB);
+    host.StoreRetained2DForTest(c, identityC, payloadC);
+    assert(host.Retained2DRecordCount() == 3u);
+    host.StoreRetained2DForTest(a, identityA, TestPayload(8192u));
+    assert(host.Retained2DRecordCount() == 1u);
+    assert(host.Retained2DCpuBytes() == payloadA.ByteSize());
+    host.OnCurrentFileChanged(d, 4u);
+    host.SetMaxRetained2DCpuBytes(1u);
+    assert(host.Retained2DRecordCount() == 0u);
+    assert(host.Retained2DCpuBytes() == 0u);
+
+    // Completion identity is part of the final no-I/O qualification.  A
+    // changed file identity rejects the old completion even at the same path
+    // and generation.
+    host.SetMaxRetained2DCpuBytes(128 * 1024 * 1024);
+    host.OnCurrentFileChanged(a, 5u);
+    AdvancedPreviewHost::Completion completion;
+    completion.kind = AdvancedPreviewHost::CompletionKind::Browse2D;
+    completion.path = a;
+    completion.generation = 5u;
+    completion.serial = 5u;
+    completion.success = true;
+    completion.identity = identityA;
+    assert(host.CompletionStillCurrent(completion, 5u, a, identityA));
+    assert(host.CompletionStillCurrent(completion, 5u, a, {}));
+    assert(!host.CompletionStillCurrent(completion, 5u, a, TestIdentity(a, 99u)));
+    // A cold frame whose worker identity was unknown may reach the surface,
+    // but the empty identity must remain currentness-safe and cannot become a
+    // source stamp through the UI receiver.
+    AdvancedPreviewHost::Completion coldCompletion;
+    coldCompletion.kind = completion.kind;
+    coldCompletion.path = completion.path;
+    coldCompletion.generation = completion.generation;
+    coldCompletion.serial = completion.serial;
+    coldCompletion.success = true;
+    coldCompletion.identity = {};
+    assert(host.CompletionStillCurrent(coldCompletion, 5u, a, identityA));
+    AdvancedPreviewHost::Completion failedCompletion;
+    failedCompletion.kind = completion.kind;
+    failedCompletion.path = completion.path;
+    failedCompletion.generation = completion.generation;
+    failedCompletion.serial = completion.serial;
+    failedCompletion.success = false;
+    failedCompletion.identity = {};
+    assert(host.CompletionStillCurrent(failedCompletion, 5u, a, {}));
+
+    // Cancellation/navigation only removes pending work.  A completed valid
+    // retained record remains available until normal budget invalidation.
+    host.StoreRetained2DForTest(a, identityA, payloadA);
+    const auto retainedBytes = host.Retained2DCpuBytes();
+    host.RequestStop();
+    assert(host.Retained2DRecordCount() == 1u);
+    assert(host.Retained2DCpuBytes() == retainedBytes);
+
+    // Verify initial clean state
+    assert(host.Retained2DRecordCount() == 1u);
+    assert(host.Retained2DCpuBytes() == retainedBytes);
+
+    // Test InvalidateRetained2D
+    host.InvalidateRetained2D(a);
+    assert(host.Retained2DRecordCount() == 0u);
+
+    // Test ClearRetained2D
+    host.ClearRetained2D();
+    assert(host.Retained2DRecordCount() == 0u);
+    assert(host.Retained2DCpuBytes() == 0u);
+
+    std::cout << "PASS: TestRetainedCacheBudgetAndEviction\n";
+}
+
+int main() {
+    TestBrowse2DCpuPayloadBasics();
+    TestLoaderMetricsAndDecodeBrowse2D();
+    TestRetainedCacheBudgetAndEviction();
+    std::cout << "All DeferredPreview2D tests PASSED.\n";
+    return 0;
+}

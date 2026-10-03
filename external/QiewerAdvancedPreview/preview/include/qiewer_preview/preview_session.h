@@ -72,6 +72,11 @@ public:
 
     PreviewProbeResult Probe(const std::wstring& path) const;
 
+    bool DecodeBrowse2D(const std::wstring& path, Browse2DCpuPayload& outPayload,
+                        std::wstring& error, const pbr::CancelFn& cancelled = {}) const;
+    bool PrepareFromCpu(const Browse2DCpuPayload& payload, std::uint64_t generation,
+                        const std::wstring& sourcePath, PreparedPreview& out,
+                        std::wstring& error) const;
     bool PrepareBrowse2D(const std::wstring& path, std::uint64_t generation,
                          PreparedPreview& out, std::wstring& error,
                          const pbr::CancelFn& cancelled = {}) const;

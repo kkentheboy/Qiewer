@@ -96,6 +96,8 @@ It expresses relative urgency to an existing owner. It must not be used to intro
 - CPU keeps the bounded interactive Proxy independently from a same-identity Native result. Fast navigation may present Proxy first; when the target settles, Native lookup is checked before arming another full decode. A Native hit is presentation work, not decode work, and uses the existing stable-presentation gate.
 - When the final browse target already has a current bounded FastView decode, the settle timer gives that request a short remaining budget before falling back to foreground. It must not cancel and restart the same expensive decoder just because key release occurred. During this handoff, the window title remains paired with the displayed image and advances when the matching target frame commits.
 - GPU keeps Proxy and Native-recent entries in separate quality slots and separate byte accounting. Native-recent uses a soft budget; normal browsing reserves a Proxy floor. If the protected current Native is itself larger than its soft share, total GPU residency may temporarily exceed the nominal cache target rather than evicting the Proxy base below that floor.
+- GPU frame entries bind to the exact DecodedImage payload instance (payloadBinding / payloadAddress) and rendition variant parameters (display proxy, dimensions, maximum decoded edge, preview source, ICC flags). Reusing cached D2D bitmaps requires matching payload identity and variant metadata; dimension equality alone is insufficient. Detail replacement (such as PSD/PSB composite load completion) updates both CPU image cache and active GPU presentation cache to guarantee consistent write-back on fast return navigation.
+- RAW preview reuse authority: RAW preview frames are only eligible for main-view caching and return reuse when stamped with validated authority (`RawPreviewAuthority::ValidatedEmbedded` for in-process container-extracted previews with container EXIF orientation and monitor color transform, or `RawPreviewAuthority::ValidatedLibRaw` for verified LibRaw color drafts). Shell thumbnail fallbacks (`LegacyShell`) or unvalidated previews (`Unknown`) are never authoritative for main viewing; any unvalidated or corrupt entry fails closed to fresh decode (`RAW_PREVIEW_REJECT`). Authority binds to the exact retained preview payload independently of the Native slot. Validated previews require matching `FileIdentityRecord`, complete source/display buffers and sufficient initial preview quality. Failed monitor preparation and WIC fallback without proven container orientation remain Unknown. Accepted preview upgrades publish to both CPU and GPU caches (`RAW_PREVIEW_UPGRADE`); actual sensor development is observed separately (`RAW_FULL_UPGRADE`).
 - Decode-peak admission is separate from residency. Source color-model provenance may raise the safety estimate (for example CMYK/YCCK), but it does not create a Direct-Native routing rule.
 - HEIC/HEIF/AVIF and other existing bounded/specialized foreground routes remain on that route until format-specific Direct-Native A/B evidence validates a change. MP alone is not routing authority.
 - These policies do not mint generation/tickets and do not create a Global CacheManager or Global Decode Scheduler.
@@ -133,8 +135,31 @@ reservation. Clear releases images/reservations and resets recency/protection;
 open/close continue to invalidate generations and cancel existing tokens.
 Lower-resolution speculative stores touch without downgrading an existing
 raster. Lookup/prefetch eligibility shares the requested-edge and known-aspect
-check. This item-count policy does not introduce a PDF byte budget or change
-worker-local quotas.
+check. Active and inactive CPU pages additionally share the existing owner's assigned
+byte budget, accounting for source and display buffers. Worker-local quotas remain separate.
+
+When navigating away from a PDF session under normal browsing, `PdfSessionRuntime` moves
+its page working set and view bookmark into an `InactiveDocumentRecord` bounded by LRU
+(maximum 2 inactive documents, 30s idle TTL). The backend `PdfDocumentSession` is released
+on exit; final remote wrapper release closes its owned worker transport and backend.
+Transport leases are execution-lifetime bookkeeping, not a second document generation.
+Explicit opens obtain fresh metadata even for the same path; an older wrapper's late
+release cannot close the newer open. COM/session release may finish on the existing
+auxiliary thread so normal UI navigation does not wait for worker I/O.
+Upon short-term return with matching verified `FileIdentityRecord`, the document is re-opened
+for fresh structural metadata, but already-cached page rasters skip `RenderPreview`, allowing
+instant return without redundant decoding.
+
+## 6.5 DeferredPreview2D retained CPU working set
+
+`AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
+
+- **Two-phase decouple**: The PreviewCore pipeline cleanly decouples CPU decoding (`DecodeBrowse2D`) from GPU presentation upload (`PrepareFromCpu`). CPU payloads contain immutable decoded pixel/texture buffers (`HdrImageData` or `TextureImageData`) independent of D3D11 device contexts.
+- **Identity & key validation**: Retained records use B1 `LogicalPathKey` semantics and bind immutable CPU payloads to the source `FileIdentityRecord`. Background snapshots before and after decode/upload must agree; changed identities cannot retain or commit pixels. A valid record skips source decoding (`DEFERRED_2D_CPU_HIT`) and rebuilds GPU presentation. UI commit compares the completion identity with its existing folder snapshot without filesystem I/O.
+- **Cache-miss & change invalidation**: Unknown identity is a clean miss (`DEFERRED_2D_MISS`), never a trusted retained hit. A successfully decoded cold frame is retained only with verified pre/post identity. Existing path invalidation also removes the retained record.
+- **Directory policy ingestion**: The background identity query publishes its known `LogicalPathKey` directory case policy to the existing `FolderBrowseRuntime` before the host indexes a payload. The current protected key is refreshed only for the same navigation generation/path. Fast first decodes therefore use the same key as the later folder scan without introducing another key authority.
+- **Bounded LRU & memory budget**: The retained working set is bounded by count (currently up to 2 non-current records, plus 1 active current record) and an owner-local share of the existing CPU cache budget. `TrimRetained2DLocked` evicts oldest non-current records (`DEFERRED_2D_EVICT`). A single oversized current payload can display without adding a retained record, and frees inactive records (`DEFERRED_2D_OVERSIZE`). Its transient CPU residual is reported separately from retained bytes. GPU preparation diagnostics report the actual texture descriptor and upload stage; process working set/private bytes are observed separately and are not claimed as exact driver allocation.
+- **Navigation retention & teardown**: File switching via `OnCurrentFileChanged` retains the CPU working set across ordinary navigation, enabling near-instant backward/forward return without re-decoding. Complete destruction via `Shutdown()` or `ClearRetained2D()` releases all CPU payloads and resets byte accounting.
 
 ## 7. Worker ownership
 
@@ -237,6 +262,54 @@ PDF search input reuses `PdfSessionRuntime::CancelTextSearch`: its cancellation 
 and search generation reject old completion, clear busy/panel/query/report state and
 retain the active document. WndProc, search/page Edit subclasses and toolbar focus
 forwarding use that operation after native IME and the actual inner PDF/OCR tool.
+
+### Ordinary raster browse priorities and Explorer path windows
+
+The current image reaches Viewport Ready first. Confirmed immediate neighbours
+in both directions precede the next two or three directional neighbours during
+rapid navigation. Idle current Native is lower priority: it requires current and
+immediate ordinary neighbours ready, no navigation/foreground interaction and
+available existing peak-memory admission. Farther reconstructable work follows.
+This policy uses existing foreground, upgrade and prefetch lanes and budgets.
+
+Idle Native uses Background execution, preserves adjacent prefetch and commits
+only to CPU detail residency when Fit already meets viewport demand. Explicit
+100 percent/zoom/edit demand retains the existing preemption and stable commit
+path. Navigation immediately supersedes old work using existing generations,
+upgrade epochs, queue replacement, synchronous-I/O interruption and cooperative
+cancellation; no input debounce is added. Cache hit requires identity and current
+viewport quality, and accepted bounded upgrades are stored in the existing proxy
+slot before future navigation reuse.
+
+Ordinary Fit-ready CPU cache hits enter the existing foreground presentation path
+directly. Missing GPU residency is handled by cooperative bitmap upload with the
+existing foreground ticket/generation, bounded slices and cancellation; the previous
+complete frame remains until atomic handoff. The native-cache feedback detour remains
+available for specialized formats and non-Fit detail cases, not for already-ready Fit.
+Browse settle recognizes a still-current foreground presentation owner and lets its
+staging complete without replacing the generation or restarting the same upload.
+
+A verified Explorer source initially reads about 512 paths around the opened
+item, filling unused head/tail quota on the other side. Approaching an edge queues
+about 256 additional paths independently of the full local scan. Retained paths
+stay bounded and use B1 keys to align with the local folder index. Total view size
+alone never rejects the source. Extension rechecks source folder/focus/selection,
+sort/group, item count and the previous current index/path, including after reads.
+Failure, closed source or an exhausted known order boundary falls back explicitly
+to local order; accepted navigation is preserved. These sizes are adjustable
+policy values, not product invariants or numbers of images to predecode.
+New navigation bursts also validate source metadata on the existing order executor;
+unchanged sorting retains the window without rereading paths/identities. Changed
+sort/group metadata reacquires a bounded window around the viewer current item.
+Explicit internal Open follows the sole matching Explorer directory view. Locating
+an unselected current item may stream view-order PIDLs in cancellable batches;
+it retains neither a full-folder path snapshot nor COM objects. Startup provenance
+still requires its captured source and selected/focused opened item.
+
+`tools/test_raster_viewport_navigation.py` runs bounded project-local real-sample
+checks with the existing controlled-GUI mode. That mode also excludes cross-window
+image-panel polling, so a probe cannot read pictures from unrelated running
+Viewers. Automated log assertions do not constitute human visual acceptance.
 
 ## 11. New async path checklist
 

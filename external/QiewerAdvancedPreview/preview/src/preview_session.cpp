@@ -37,33 +37,65 @@ PreviewProbeResult PreviewSession::Probe(const std::wstring& path) const {
     return ProbeFileLightweight(path);
 }
 
-bool PreviewSession::PrepareBrowse2D(const std::wstring& path, std::uint64_t generation,
-                                     PreparedPreview& out, std::wstring& error,
-                                     const pbr::CancelFn& cancelled) const {
-    out = {};
+bool PreviewSession::DecodeBrowse2D(const std::wstring& path, Browse2DCpuPayload& outPayload,
+                                    std::wstring& error, const pbr::CancelFn& cancelled) const {
+    outPayload = {};
     const auto ext = ProbeExtensionOnly(path);
     if (ext.browsePolicy != BrowseLoadPolicy::DeferredPreview2D) {
         error = L"当前文件不属于 PreviewCore 的二维延迟解码路径。";
         return false;
     }
-    out.kind = PreparedPreviewKind::Browse2D;
-    out.generation = generation;
-    out.sourcePath = path;
-    out.formatLabel = ext.formatLabel;
-
     if (ext.sourceKind == PreviewSourceKind::PreviewHdr2D) {
-        HdrImageData image;
-        if (!LoadHdrImage(path, image, out.formatLabel, error, cancelled)) return false;
-        if (!renderer_.PrepareHdr(image, false, out.image, error)) return false;
+        auto image = std::make_shared<HdrImageData>();
+        std::wstring label;
+        if (!LoadHdrImage(path, *image, label, error, cancelled)) return false;
+        outPayload.kind = Browse2DCpuPayload::Kind::Hdr;
+        outPayload.formatLabel = label;
+        outPayload.hdr = std::move(image);
+        return true;
     } else if (ext.sourceKind == PreviewSourceKind::PreviewTexture2D) {
         TextureImagePtr image;
         if (!LoadTexturePreview(path, image, error)) return false;
-        if (!renderer_.PrepareLdrImage(image, out.image, error)) return false;
+        outPayload.kind = Browse2DCpuPayload::Kind::Texture;
+        outPayload.formatLabel = ext.formatLabel;
+        outPayload.texture = std::move(image);
+        return true;
     } else {
         error = L"PreviewCore 二维路由不支持当前格式。";
         return false;
     }
+}
+
+bool PreviewSession::PrepareFromCpu(const Browse2DCpuPayload& payload, std::uint64_t generation,
+                                    const std::wstring& sourcePath, PreparedPreview& out,
+                                    std::wstring& error) const {
+    out = {};
+    if (payload.empty()) {
+        error = L"CPU payload 为空。";
+        return false;
+    }
+    out.kind = PreparedPreviewKind::Browse2D;
+    out.generation = generation;
+    out.sourcePath = sourcePath;
+    out.formatLabel = payload.formatLabel;
+
+    if (payload.kind == Browse2DCpuPayload::Kind::Hdr && payload.hdr) {
+        if (!renderer_.PrepareHdr(*payload.hdr, false, out.image, error)) return false;
+    } else if (payload.kind == Browse2DCpuPayload::Kind::Texture && payload.texture) {
+        if (!renderer_.PrepareLdrImage(payload.texture, out.image, error)) return false;
+    } else {
+        error = L"未知或不支持的 CPU payload 类型。";
+        return false;
+    }
     return true;
+}
+
+bool PreviewSession::PrepareBrowse2D(const std::wstring& path, std::uint64_t generation,
+                                     PreparedPreview& out, std::wstring& error,
+                                     const pbr::CancelFn& cancelled) const {
+    Browse2DCpuPayload payload;
+    if (!DecodeBrowse2D(path, payload, error, cancelled)) return false;
+    return PrepareFromCpu(payload, generation, path, out, error);
 }
 
 bool PreviewSession::PrepareAdvanced(const std::wstring& path, std::uint64_t generation,

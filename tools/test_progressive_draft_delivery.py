@@ -82,7 +82,9 @@ def main() -> int:
         text = wait_for(process, log, "atomic detail upgrade committed")
         if text.index("progressive draft committed:") >= text.index("atomic detail upgrade committed"):
             raise AssertionError("draft did not precede detail commit")
-        wait_for(process, log, "detail ready generation=")
+        # Fit is complete at Viewport Ready; this transport check does not need
+        # a separate unsolicited Native dispatch.
+        wait_for(process, log, "[VIEWPORT_READY]")
         time.sleep(0.4)
         before = ImageGrab.grab(window=hwnd)
         before.save(normal / "after-upgrade.png")

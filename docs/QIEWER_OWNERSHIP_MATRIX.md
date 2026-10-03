@@ -2,6 +2,15 @@
 
 Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A row identifies the writable authority; transport/adapters/workers do not inherit that authority merely because they execute work.
 
+Ordinary cache and folder indexes use the typed `LogicalPathKey` defined by
+`path_utils` (path semantics are specified in `QIEWER_DATA_AND_COLOR_CONTRACT.md`).
+`FolderBrowseRuntime` owns the folder policy attributes and trusted fingerprint
+snapshots received from background scan/load work; `ImageCacheRuntime` owns
+CPU/GPU quality residency, prefetch/in-flight and protection keyed by that value.
+Neither owner manufactures another physical identity or generation. UI lookup
+reads the folder snapshot only. Invalidation clears matching queued/failure
+bookkeeping but retains active prefetch ownership until the worker unwinds.
+
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
@@ -33,6 +42,26 @@ Status: **Current**. This matrix expands `QIEWER_ARCHITECTURE_STANDARD.md`. A ro
 | heavy 3D scene/render execution | model worker through `ModelWorkerPreviewBridge` | model worker scene only | bridge/host | **none**; receives Host generation | Host resets/releases worker; transport reset | worker scene/texture resources | `ModelWorkerClient` / `AdvancedPreviewHost` | Worker |
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
+
+Explorer order clarification:
+
+- `FolderBrowseRuntime` retains the transient bounded path/key/index window,
+  derived local navigation index and independent order executor. The executor
+  carries the existing folder scan ticket/generation; it creates no FolderModel
+  or generation authority. The full local scan continues independently.
+- The startup caller captures a possible Explorer HWND only when the foreground
+  process is its Explorer parent. The background reader verifies the exact live
+  view, folder, focused/selected opened file, sort/group signature and item count.
+  Explicit internal Open may bind a single matching live directory view without
+  requiring the dialog file to be Explorer-selected; two matching views remain
+  ambiguous. Subsequent bursts validate metadata off the UI thread and reacquire
+  around the current image after sort/group changes. Missing or ambiguous
+  provenance uses local sorting. COM interfaces are released
+  before delivery, including cancellation/failure paths.
+- `ViewerApp` owns order-result transport in the existing `UiPayloadMailbox` and
+  commits only under the folder ticket/generation. Shutdown closes transport,
+  cancels the folder authority and stops/joins the executor before member teardown.
+  Invalid or closed sources stop extension without rolling back accepted presentation.
 
 ## Async lifecycle execution detail
 
@@ -92,6 +121,13 @@ Restore-specific lifecycle clarification:
   A cache miss may fall back to a fresh Restore computation, which may receive
   a new runtime artifact id without changing semantic history or render
   identity.
+
+PDF short-return CPU pages and bookmarks remain `PdfSessionRuntime` state and share
+its active-page byte budget. The opened file identity is immutable for those pages;
+background reopen verifies it before the UI restores them. `PdfWorkerClient` owns
+transport lifetime only. Deferred 2D retained pixels remain `AdvancedPreviewHost`
+resources; its actual current navigation target determines eviction protection.
+Neither retained cache introduces a new navigation or generation owner.
 
 ## Rules
 

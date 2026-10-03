@@ -122,6 +122,31 @@ speculative worker targets cannot change it. Opening another document, failing
 an open or exiting releases local pages and reservations. Old document results
 remain subject to the owner's generation and receiver currentness checks.
 
+When navigating away from an active PDF document (B5 short-return policy), `PdfSessionRuntime`
+preserves a bounded `InactiveDocumentRecord` (capped at 2 inactive documents, 30s TTL).
+The record retains the verified `LogicalPathKey`, opened `FileIdentityRecord`, page count and last-viewed `pageIndex`,
+view bookmark (`zoom`, `fit`, `pan`), and the decoded CPU page working set. The active backend
+session is fully closed and released upon exit, avoiding false retention of worker sessions.
+Exit cannot restamp old pages with a newer file identity. Active and inactive page buffers
+share an owner-local byte budget, including both source and display pixels; inactive LRU
+documents are reclaimed before active non-current pages. Only the committed current page
+may exceed the budget, and becomes reclaimable on exit. Existing maintenance prunes idle TTL.
+Returning to the same PDF re-opens the document through the backend to obtain authoritative
+metadata (increasing open count), but skips rendering when the cached page meets requested quality
+(render count stays constant), restoring the page index and view bookmarks immediately.
+Background identity snapshots must agree before and after open/render and with the retained
+record. Changed page count, insufficient page quality or rejected restore uses the cold route;
+the receiver cannot display a rejected cached candidate. UI entry/exit/commit uses only
+the existing folder identity snapshot. A render upgrade preserves the bookmarked zoom's
+document scale instead of interpreting it at a different raster width.
+Active page navigation also rejects a known changed opened identity before a UI cache hit,
+and validates background render identity before committing a page. Overdue or rejected open
+results retire their backend on the existing auxiliary thread path, as does normal navigation
+exit; shutdown retains its existing synchronous owner teardown.
+Inactive lookup and invalidation resolve paths through the existing folder index policy.
+The background PDF identity query ingests the known directory policy before indexing a
+return record; case-sensitive directories keep distinct keys.
+
 A Document may contain raster, group, text, smart-object-like/provenance/fallback structures as supported by the importing adapter. Lack of a normalized representation must produce an explicit unsupported/fallback path rather than inventing fidelity.
 
 ## 8. Save authority

@@ -1,8 +1,27 @@
 #include "browse_runtime.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace fasticc {
+
+bool RasterViewportReady(std::uint32_t decodedWidth, std::uint32_t decodedHeight,
+    std::uint32_t sourceWidth, std::uint32_t sourceHeight,
+    std::uint32_t viewportWidth, std::uint32_t viewportHeight) noexcept {
+    if (!decodedWidth || !decodedHeight || !sourceWidth || !sourceHeight ||
+        !viewportWidth || !viewportHeight) return false;
+    const double scale = std::min(1.0, std::min(
+        static_cast<double>(viewportWidth) / sourceWidth,
+        static_cast<double>(viewportHeight) / sourceHeight) * 1.25);
+    // A single pixel rounding tolerance matches bounded-decoder dimension rounding.
+    return decodedWidth + 1.0 >= std::ceil(sourceWidth * scale) &&
+        decodedHeight + 1.0 >= std::ceil(sourceHeight * scale);
+}
+
+bool CanStartIdleRasterNative(bool viewportReady, bool neighboursReady,
+    bool navigating, bool foregroundActive, bool resourcesIdle) noexcept {
+    return viewportReady && neighboursReady && !navigating && !foregroundActive && resourcesIdle;
+}
 
 BrowseNavigationState AdvanceBrowseNavigation(
     BrowseNavigationState state,
@@ -68,8 +87,10 @@ std::vector<int> BuildDirectionalPrefetchOffsets(
     const std::size_t behind = fastBrowse ? fastBehind : normalBehind;
     std::vector<int> offsets;
     offsets.reserve(ahead + behind);
-    for (std::size_t i = 1; i <= ahead; ++i) offsets.push_back(forward * static_cast<int>(i));
-    for (std::size_t i = 1; i <= behind; ++i) offsets.push_back(-forward * static_cast<int>(i));
+    if (ahead) offsets.push_back(forward);
+    if (behind) offsets.push_back(-forward);
+    for (std::size_t i = 2; i <= ahead; ++i) offsets.push_back(forward * static_cast<int>(i));
+    for (std::size_t i = 2; i <= behind; ++i) offsets.push_back(-forward * static_cast<int>(i));
     return offsets;
 }
 

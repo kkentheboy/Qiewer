@@ -107,12 +107,21 @@ struct InitialPathResolveRequest {
     UINT maximumEdge = 0u;
 };
 
+struct ExplorerOrderWork {
+    std::uint64_t generation = 0u;
+    UiAsyncTicket ticket;
+    ExplorerOrderWindowRequest request;
+};
+
 // Owns folder discovery / refresh and initial-path resolution state. ViewerApp
 // decides how completed scans affect UI, while the runtime owns generations,
 // cancellation authority, request queues and folder indexes.
 class FolderBrowseRuntime {
 public:
-    ~FolderBrowseRuntime() { RequestSimilarityWorkersStop(); JoinSimilarityWorkers(); }
+    ~FolderBrowseRuntime() {
+        RequestOrderWorkerStop(); JoinOrderWorker();
+        RequestSimilarityWorkersStop(); JoinSimilarityWorkers();
+    }
     // ---- Scan authority / status ----
     std::uint64_t CurrentScanGeneration() const noexcept { return scanGeneration_.load(std::memory_order_acquire); }
     std::uint64_t NextScanGeneration() noexcept { return scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u; }
@@ -260,15 +269,15 @@ public:
 
     void UpsertThumbnailMetadata(const std::wstring& path, const ThumbnailFileMetadata& metadata) {
         if (path.empty()) return;
-        thumbnailMetadata_[FolderKey(path)] = metadata;
+        thumbnailMetadata_[KeyForPath(path)] = metadata;
     }
     std::optional<ThumbnailFileMetadata> FindThumbnailMetadata(const std::wstring& path) const {
-        const auto found = thumbnailMetadata_.find(FolderKey(path));
+        const auto found = thumbnailMetadata_.find(KeyForPath(path));
         return found == thumbnailMetadata_.end() ? std::nullopt : std::optional<ThumbnailFileMetadata>(found->second);
     }
     void UpdateThumbnailDimensions(const std::wstring& path, std::uint32_t width, std::uint32_t height) {
         if (path.empty() || width == 0u || height == 0u) return;
-        auto& metadata = thumbnailMetadata_[FolderKey(path)];
+        auto& metadata = thumbnailMetadata_[KeyForPath(path)];
         metadata.width = width; metadata.height = height; metadata.dimensionsKnown = true;
     }
 
@@ -293,7 +302,7 @@ public:
     void QueueSimilarity(const std::wstring& path, const std::shared_ptr<DecodedImage>& image,
                          std::uint64_t fileSize, std::uint64_t modified, std::uint64_t generation) {
         if (path.empty() || !image || image->width == 0u || image->height == 0u || generation != SimilarityGeneration()) return;
-        const std::wstring key = FolderKey(path);
+        const LogicalPathKey key = KeyForPath(path);
         {
             std::lock_guard<std::mutex> lock(similarityMutex_);
             const auto cached = similarityCache_.find(key);
@@ -307,7 +316,7 @@ public:
     std::optional<ThumbnailSimilaritySignature> FindSimilaritySignature(const std::wstring& path,
         std::uint64_t fileSize, std::uint64_t modified) const {
         std::lock_guard<std::mutex> lock(similarityMutex_);
-        const auto found = similarityCache_.find(FolderKey(path));
+        const auto found = similarityCache_.find(KeyForPath(path));
         if (found == similarityCache_.end() || !found->second.valid ||
             found->second.fileSize != fileSize || found->second.modified != modified) return std::nullopt;
         return found->second;
@@ -316,8 +325,8 @@ public:
         std::lock_guard<std::mutex> lock(similarityMutex_);
         std::size_t ready = 0u;
         for (const auto& path : paths) {
-            const auto meta = thumbnailMetadata_.find(FolderKey(path));
-            const auto sig = similarityCache_.find(FolderKey(path));
+            const auto meta = thumbnailMetadata_.find(KeyForPath(path));
+            const auto sig = similarityCache_.find(KeyForPath(path));
             if (meta != thumbnailMetadata_.end() && sig != similarityCache_.end() && sig->second.valid &&
                 sig->second.fileSize == meta->second.fileSize && sig->second.modified == meta->second.modified) ++ready;
         }
@@ -435,40 +444,109 @@ public:
         return true;
     }
 
+    // Transient derived order window, under the same folder scan authority.
+    // Its bounded executor runs independently of full-directory enrichment.
+    ExplorerOrderWindow& OrderWindow() noexcept { return orderWindow_; }
+    const ExplorerOrderWindow& OrderWindow() const noexcept { return orderWindow_; }
+    void SetOrderSource(std::uintptr_t window) noexcept { orderSource_ = window; }
+    std::uintptr_t OrderSource() const noexcept { return orderSource_; }
+    void SetDirectoryOrderSource(bool value) noexcept { directoryOrderSource_ = value; }
+    bool TakeDirectoryOrderSource() noexcept { return std::exchange(directoryOrderSource_, false); }
+    void BindOrderSource(std::uintptr_t window) noexcept { orderContext_.request.sourceWindowHandle = window; }
+    const ExplorerOrderWork& OrderContext() const noexcept { return orderContext_; }
+    void SetOrderContext(ExplorerOrderWork work) { orderContext_ = std::move(work); orderWindow_ = {}; }
+    void ReplaceNavigationIndex(std::unordered_map<LogicalPathKey, std::size_t> index) {
+        navigationIndex_ = std::move(index);
+    }
+    std::optional<std::size_t> FindNavigationIndex(const LogicalPathKey& key) const {
+        const auto found = navigationIndex_.find(key);
+        return found == navigationIndex_.end() ? std::nullopt : std::optional<std::size_t>(found->second);
+    }
+    template<class Worker> void StartOrderWorker(Worker&& worker) {
+        orderThread_ = std::thread(std::forward<Worker>(worker));
+    }
+    bool OrderWorkerJoinable() const noexcept { return orderThread_.joinable(); }
+    void JoinOrderWorker() { if (orderThread_.joinable()) orderThread_.join(); }
+    void RequestOrderWorkerStop() {
+        { std::lock_guard<std::mutex> lock(orderMutex_); orderStop_ = true; orderPending_.reset(); }
+        orderCondition_.notify_all();
+    }
+    void QueueOrderWork(ExplorerOrderWork work) {
+        { std::lock_guard<std::mutex> lock(orderMutex_);
+          if (orderStop_) return;
+          orderPending_ = std::move(work); }
+        orderCondition_.notify_one();
+    }
+    bool WaitTakeOrderWork(ExplorerOrderWork& work) {
+        std::unique_lock<std::mutex> lock(orderMutex_);
+        orderCondition_.wait(lock, [&] { return orderStop_ || orderPending_.has_value(); });
+        if (orderStop_) return false;
+        work = std::move(*orderPending_); orderPending_.reset(); return true;
+    }
+
     // ---- Companion index ----
     void ClearCompanionIndex() {
         rawRasterCompanionPaths_.clear();
         rasterCompanionByStem_.clear();
     }
-    void ReplaceCompanionIndex(std::unordered_set<std::wstring> rawPaths,
-                               std::unordered_map<std::wstring, std::wstring> rasterByStem) {
+    void ReplaceCompanionIndex(std::unordered_set<LogicalPathKey> rawPaths,
+                               std::unordered_map<LogicalPathKey, std::wstring> rasterByStem) {
         rawRasterCompanionPaths_ = std::move(rawPaths);
         rasterCompanionByStem_ = std::move(rasterByStem);
     }
-    bool IsRawRasterCompanion(const std::wstring& path) const {
+    bool IsRawRasterCompanion(const LogicalPathKey& path) const {
         return rawRasterCompanionPaths_.find(path) != rawRasterCompanionPaths_.end();
     }
-    std::optional<std::wstring> FindRasterCompanionByStem(const std::wstring& stem) const {
+    std::optional<std::wstring> FindRasterCompanionByStem(const LogicalPathKey& stem) const {
         const auto found = rasterCompanionByStem_.find(stem);
         if (found == rasterCompanionByStem_.end()) return std::nullopt;
         return found->second;
     }
 
     // ---- Folder file fingerprints ----
-    std::optional<std::pair<std::uint64_t, std::uint64_t>> FindFolderFingerprint(const std::wstring& key) const {
+    void AcceptFolderPathPolicy(const LogicalPathKey& key) {
+        if (key.empty()) return;
+        std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        RememberFolderPolicyLocked(key);
+    }
+    LogicalPathKey KeyForPath(const std::wstring& displayPath) const {
+        const auto exact = MakeLogicalPathKey(displayPath, capturedWorkingDirectory_);
+        if (exact.empty()) return {};
+        const auto directory = std::filesystem::path(exact.DisplayPath()).parent_path().wstring();
+        const auto directoryExact = MakeLogicalPathKey(directory, capturedWorkingDirectory_);
+        const auto directoryFolded = MakeLogicalPathKey(directory, capturedWorkingDirectory_, PathCasePolicy::Insensitive);
+        std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        auto policy = folderPathPolicies_.find(directoryExact);
+        if (policy == folderPathPolicies_.end()) policy = folderPathPolicies_.find(directoryFolded);
+        // The path itself may name a known folder (refresh/parent comparison).
+        if (policy == folderPathPolicies_.end()) policy = folderPathPolicies_.find(exact);
+        if (policy == folderPathPolicies_.end()) policy = folderPathPolicies_.find(
+            MakeLogicalPathKey(displayPath, capturedWorkingDirectory_, PathCasePolicy::Insensitive));
+        return MakeLogicalPathKey(displayPath, capturedWorkingDirectory_,
+            policy == folderPathPolicies_.end() ? PathCasePolicy::Unknown : policy->second);
+    }
+    std::optional<FolderFileFingerprint> FindFolderFingerprint(const LogicalPathKey& key) const {
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
         const auto found = folderFileFingerprints_.find(key);
         if (found == folderFileFingerprints_.end()) return std::nullopt;
         return found->second;
     }
     void ReplaceFolderFingerprints(
-        std::unordered_map<std::wstring, std::pair<std::uint64_t, std::uint64_t>> fingerprints) {
+        std::unordered_map<LogicalPathKey, FolderFileFingerprint> fingerprints) {
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        for (const auto& item : fingerprints) RememberFolderPolicyLocked(item.first);
         folderFileFingerprints_ = std::move(fingerprints);
     }
-    void UpsertFolderFingerprint(std::wstring key, std::pair<std::uint64_t, std::uint64_t> fingerprint) {
+    void UpsertFolderFingerprint(LogicalPathKey key, FolderFileFingerprint fingerprint) {
+        if (key.empty()) return;
         std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        RememberFolderPolicyLocked(key);
         folderFileFingerprints_[std::move(key)] = fingerprint;
+    }
+    void InvalidateFolderIdentity(const LogicalPathKey& key) {
+        std::lock_guard<std::mutex> lock(folderFingerprintMutex_);
+        const auto found = folderFileFingerprints_.find(key);
+        if (found != folderFileFingerprints_.end()) found->second.identity = {};
     }
 
     void SetWindowAlive(bool alive) {
@@ -481,10 +559,18 @@ public:
     }
 
 private:
+    void RememberFolderPolicyLocked(const LogicalPathKey& key) {
+        const auto directory = std::filesystem::path(key.DisplayPath()).parent_path().wstring();
+        const auto exact = MakeLogicalPathKey(directory, capturedWorkingDirectory_);
+        const auto folded = MakeLogicalPathKey(directory, capturedWorkingDirectory_, PathCasePolicy::Insensitive);
+        folderPathPolicies_.erase(exact);
+        folderPathPolicies_.erase(folded);
+        folderPathPolicies_[key.CasePolicy() == PathCasePolicy::Insensitive ? folded : exact] = key.CasePolicy();
+    }
     struct SimilarityWork {
         std::uint64_t generation = 0u;
         std::wstring path;
-        std::wstring key;
+        LogicalPathKey key;
         std::shared_ptr<DecodedImage> image;
         std::uint64_t fileSize = 0u;
         std::uint64_t modified = 0u;
@@ -613,9 +699,11 @@ private:
     bool folderRefreshInProgress_ = false;
     bool folderScanPending_ = false;
 
-    std::unordered_set<std::wstring> rawRasterCompanionPaths_;
-    std::unordered_map<std::wstring, std::wstring> rasterCompanionByStem_;
-    std::unordered_map<std::wstring, std::pair<std::uint64_t, std::uint64_t>> folderFileFingerprints_;
+    std::unordered_set<LogicalPathKey> rawRasterCompanionPaths_;
+    std::unordered_map<LogicalPathKey, std::wstring> rasterCompanionByStem_;
+    const std::wstring capturedWorkingDirectory_ = FullPath(L".");
+    std::unordered_map<LogicalPathKey, PathCasePolicy> folderPathPolicies_;
+    std::unordered_map<LogicalPathKey, FolderFileFingerprint> folderFileFingerprints_;
     mutable std::mutex folderFingerprintMutex_;
 
     bool thumbnailNavigationInitialized_ = false;
@@ -628,13 +716,13 @@ private:
     std::uint64_t thumbnailVisitSession_ = 1u;
     ThumbnailFilterState thumbnailFilter_{};
     ThumbnailSortMode thumbnailSort_ = ThumbnailSortMode::Explorer;
-    std::unordered_map<std::wstring,ThumbnailFileMetadata> thumbnailMetadata_;
+    std::unordered_map<LogicalPathKey,ThumbnailFileMetadata> thumbnailMetadata_;
 
     mutable std::mutex similarityMutex_;
     std::condition_variable similarityCondition_;
     std::deque<SimilarityWork> similarityQueue_;
-    std::unordered_set<std::wstring> similarityQueuedKeys_;
-    std::unordered_map<std::wstring,ThumbnailSimilaritySignature> similarityCache_;
+    std::unordered_set<LogicalPathKey> similarityQueuedKeys_;
+    std::unordered_map<LogicalPathKey,ThumbnailSimilaritySignature> similarityCache_;
     std::vector<std::thread> similarityThreads_;
     std::function<void()> similarityNotify_;
     std::atomic<std::uint64_t> similarityGeneration_{1u};
@@ -645,6 +733,16 @@ private:
     std::condition_variable scanCondition_;
     std::thread scanThread_;
     bool stopScanWorker_ = false;
+    bool directoryOrderSource_ = false;
+    ExplorerOrderWindow orderWindow_;
+    std::unordered_map<LogicalPathKey, std::size_t> navigationIndex_;
+    ExplorerOrderWork orderContext_;
+    std::uintptr_t orderSource_ = 0u;
+    std::thread orderThread_;
+    std::mutex orderMutex_;
+    std::condition_variable orderCondition_;
+    std::optional<ExplorerOrderWork> orderPending_;
+    bool orderStop_ = false;
 };
 
 } // namespace fasticc

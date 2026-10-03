@@ -15,6 +15,25 @@ void Check(bool value, const char* message) {
 }  // namespace
 
 int main() {
+    using fasticc::RasterViewportReady;
+    Check(RasterViewportReady(1600, 1200, 8000, 6000, 1280, 960), "Fit headroom is terminal");
+    Check(!RasterViewportReady(720, 540, 8000, 6000, 1280, 960), "FastView remains fallback");
+    Check(RasterViewportReady(600, 800, 600, 800, 1280, 960), "small native needs no overscan updecode");
+    Check(RasterViewportReady(625, 2500, 2000, 8000, 1920, 2000), "portrait demand uses both axes");
+    Check(!RasterViewportReady(1600, 1200, 8000, 6000, 2560, 1920), "resize makes old proxy insufficient");
+    Check(!RasterViewportReady(1600, 1200, 0, 0, 1280, 960), "unknown source cannot prove ready");
+    Check(!RasterViewportReady(1600, 200, 8000, 6000, 1280, 960), "edge alone cannot prove ready");
+    for (unsigned stateBits = 0; stateBits < 32; ++stateBits) {
+        const bool ready = (stateBits & 1) != 0;
+        const bool neighbours = (stateBits & 2) != 0;
+        const bool navigating = (stateBits & 4) != 0;
+        const bool foreground = (stateBits & 8) != 0;
+        const bool idle = (stateBits & 16) != 0;
+        Check(fasticc::CanStartIdleRasterNative(ready, neighbours, navigating, foreground, idle) ==
+            (stateBits == 19), "idle Native requires both immediate neighbours and idle resources");
+    }
+    const auto offsets = fasticc::BuildDirectionalPrefetchOffsets(1, true, 1, 1, 3, 1);
+    Check(offsets == std::vector<int>({1, -1, 2, 3}), "both immediate neighbours precede second neighbours");
     fasticc::BrowseNavigationState state{0u, 0, 1, false, false};
     state = fasticc::AdvanceBrowseNavigation(state, 1, 1000u, 300u);
     Check(state.lastDirection == 1, "forward direction must be retained");

@@ -26,4 +26,12 @@ bool LoadNearbyEnvironmentImage(const std::wstring& sourcePath, HdrImageData& ou
                                 std::wstring& resolvedPath, std::wstring& error,
                                 const pbr::CancelFn& cancelled = {});
 
+struct LoaderMetrics {
+    std::uint64_t hdrDecodeCount = 0;
+    std::uint64_t textureDecodeCount = 0;
+    std::uint64_t totalBrowse2DDecodeCount = 0;
+};
+LoaderMetrics GetLoaderMetrics();
+void ResetLoaderMetrics();
+
 } // namespace qiewer::preview

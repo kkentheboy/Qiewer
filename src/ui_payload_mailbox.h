@@ -11,7 +11,7 @@ namespace fasticc {
 
 // Owns payloads between nonblocking message posting and UI dispatch. Transport
 // ids have no request/currentness authority. The receiver must still validate
-// the original ticket before committing. Only progressive drafts use this.
+// the original ticket before committing. Draft and folder-order transport use this.
 template <typename Payload>
 class UiPayloadMailbox {
 public:

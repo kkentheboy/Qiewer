@@ -129,3 +129,66 @@ Any new pixel path must answer:
 - Who owns generation/cancel/commit?
 - Does the backend really support region decode?
 - Does it preserve the ordinary fast path?
+
+## 13. Logical paths and file-version snapshots
+
+`MakeLogicalPathKey` in `path_utils` is the single process-local indexing rule
+for ordinary CPU Native/Proxy, GPU Native/Proxy, thumbnail pixel/bitmap,
+prefetch/in-flight/protection and folder fingerprint lookups. `LogicalPathKey`
+is a typed logical index; its retained `DisplayPath` is used explicitly at file
+operation boundaries. It is neither a physical file identity nor a generation.
+Existing edit preview tokens use a separate presentation namespace.
+
+Ordinary Win32 paths resolve relative inputs against the captured request/folder
+cwd, normalize separators and dot segments without crossing the drive/share
+root, and fold case only after background ingest has established insensitive
+semantics along the ancestor chain. Sensitive, reparse/unsupported and unknown
+policies use exact case. A linguistic case expansion that differs from Windows
+ordinal comparison also retains exact spelling for that name, while preserving
+the collected directory policy for other names. Ambiguous drive/root-relative
+inputs and ordinary trailing dot/space spellings have no cache key.
+Extended/device namespaces keep
+literal spelling and do not alias ordinary paths, including extended UNC and
+long paths. Hard links, symlinks and 8.3 names have no promised logical alias
+reuse; file-version validation remains independent.
+
+`FolderFileFingerprint` carries the background-acquired `FileIdentityRecord`,
+including its existing physical/fallback identity and normalized path. Size/time
+enumeration alone never establishes a trusted identity. UI cache hits read this
+snapshot without stat/open/canonicalization; missing identity means MISS and the
+existing load/scan worker replenishes it. Refresh invalidates changed paths in
+CPU/GPU/thumbnail qualities and folder snapshots; decode pre/post identity and
+the existing final generation/currentness checks remain required.
+
+
+## Ordinary raster presentation and detail quality
+
+For static ordinary raster browsing in Fit mode, Presentation Terminal is an
+ICC/display-prepared rendition whose two decoded axes cover the aspect-correct
+visible viewport with 25 percent filter/overscan headroom, capped at source size.
+Unknown source dimensions, Draft, animation, sequence and edit renditions do not
+prove this terminal. A larger source alone cannot require a visible Native swap.
+Resize, DPI, orientation or display preparation may make an old proxy insufficient.
+Explorer cache-only bitmap dimensions are thumbnail dimensions, never source
+dimensions. Keep unknown source metadata unknown. Settled ordinary raster
+feedback that cannot prove Viewport Ready requests the existing bounded source
+decode even when no larger source dimensions are yet known.
+
+Native is Detail Terminal for 100 percent, actual zoom demand and pixel/edit/save
+operations. Its existing identity, currentness and stable atomic presentation
+checks remain required. Idle Native may populate the existing CPU detail slot
+without changing the accepted Fit presentation. Proxy and Native use the same
+logical path, trusted identity and owner budgets; a late smaller ordinary proxy
+cannot downgrade a larger resident proxy for that source version. Eviction still
+permits a cold decode and the existing 720-pixel FastView fallback.
+
+A trusted, resident Fit rendition that already proves Viewport Ready supplies the
+first accepted frame on navigation, including a Native cache hit with no GPU bitmap.
+Large uploads keep the previous complete presentation until the existing cooperative
+foreground staging is complete; they must not introduce a low-quality first frame
+solely because the cached pixels are Native. Cold or insufficient cache entries and
+specialized format/detail policies retain their existing feedback routes.
+
+Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
+percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure
+work, including parallel ICC tasks; they do not grant quality or commit eligibility.

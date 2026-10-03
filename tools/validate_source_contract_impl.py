@@ -899,7 +899,7 @@ def main() -> int:
     preview_cpp = (SRC / "preview_proxy.cpp").read_text(encoding="utf-8")
     preview_h = (SRC / "preview_proxy.h").read_text(encoding="utf-8")
     if ("kMessagePrefetchFailed" not in main_cpp or
-            "std::unordered_set<std::wstring> sequenceFailedPaths_" not in image_cache_runtime or
+            "std::unordered_set<LogicalPathKey> sequenceFailedPaths_" not in image_cache_runtime or
             "RecordPrefetchFailure" not in image_cache_runtime):
         failures.append("sequence prefetch failure state/backoff is missing")
     prefetch_ready = extract_function(main_cpp, "void HandlePrefetchReady()")
@@ -907,7 +907,7 @@ def main() -> int:
         failures.append("prefetch failure is still routed through the Ready handler")
     queue_sequence = extract_function(main_cpp, "void QueueSequencePrefetch(")
     if ("imageCache_.QueuePrefetchCandidate(" not in queue_sequence or
-            "sequenceFailedPaths_.find(request.path)" not in image_cache_runtime):
+            "sequenceFailedPaths_.find(request.key)" not in image_cache_runtime):
         failures.append("failed sequence frames can be immediately requeued in the same epoch")
     if "ToneCurveContext" not in auto_cpp or "BuildToneCurveContext(plan)" not in auto_cpp:
         failures.append("auto optimize tone curve is not precomputed once per image")
@@ -996,11 +996,11 @@ def main() -> int:
     deferred_prefetch_owner = (
         "ResetPrefetchForNewEpoch" in cancel_prefetch_4510 and
         "Preserve in-flight ownership until the cancelled worker unwinds" in image_cache_runtime and
-        "prefetchInFlight_.find(item.path) == prefetchInFlight_.end()" in image_cache_runtime
+        "prefetchInFlight_.find(item.key) == prefetchInFlight_.end()" in image_cache_runtime
     )
     if not deferred_prefetch_owner:
         failures.append("sequence re-entry can still be blocked by stale prefetch in-flight ownership")
-    if "std::unordered_map<std::wstring, PrefetchInFlightState> prefetchInFlight_" not in image_cache_runtime:
+    if "std::unordered_map<LogicalPathKey, PrefetchInFlightState> prefetchInFlight_" not in image_cache_runtime:
         failures.append("prefetch in-flight ownership is not epoch tagged in ImageCacheRuntime")
     else:
         require_tokens("quality-aware prefetch in-flight ownership", image_cache_runtime + main_cpp, (
@@ -1523,8 +1523,8 @@ def main() -> int:
     if "imageCache_.IsViewportPrefetchPaused()" not in thumbnail_prefetch_4513:
         failures.append("viewport thumbnail decoding no longer yields while foreground interaction owns the viewport")
     proactive_4513 = extract_function(main_cpp, "void QueueProactiveFolderPrefetch()")
-    if "kNormalPrefetchBehind, 1u" not in proactive_4513:
-        failures.append("burst browsing should prefetch only the single next directional photo")
+    if "kNormalPrefetchBehind, 3u" not in proactive_4513:
+        failures.append("burst browsing should retain a bounded three-photo directional horizon")
     for token in ("struct PhotoAsset", "displayPath", "rawPath"):
         if token not in file_scan_header:
             failures.append(f"logical RAW+JPG PhotoAsset missing: {token}")

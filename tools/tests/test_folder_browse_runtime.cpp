@@ -1,17 +1,223 @@
 #include "folder_browse_runtime.h"
+#include <exdisp.h>
+#include <shobjidl.h>
+#include <shlguid.h>
+#include <wrl/client.h>
 #include <cstdlib>
 #include <iostream>
 #include <unordered_map>
 #include <unordered_set>
+#include <filesystem>
+#include <fstream>
+
+namespace qiewer::integration {
+bool ShouldIncludeInBrowse(const std::wstring&) { return false; }
+bool ShouldRunSequenceDetection(const std::wstring&) { return false; }
+}
+namespace qiewer::preview {
+// These tests exercise BMP indexing/identity, without preview/PBR execution.
+void PrimePbrDirectoryIndex(const std::vector<std::wstring>&) {}
+}
 
 namespace { void Check(bool v, const char* m){ if(!v){ std::cerr << "FAIL: " << m << '\n'; std::exit(1);} } }
 
 int main(){
+    const auto environment = [](const wchar_t* name) {
+        wchar_t value[32768]{};
+        const auto count = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+        return count > 0u && count < std::size(value) ? std::wstring(value) : std::wstring{};
+    };
+    if (const auto path = environment(L"QIEWER_TEST_ORDER_PATH"); !path.empty()) {
+        fasticc::ExplorerOrderWindowRequest request;
+        request.currentPath = path;
+        request.directory = std::filesystem::path(path).parent_path().wstring();
+        const auto source = environment(L"QIEWER_TEST_ORDER_HWND");
+        request.sourceWindowHandle = source.empty() ? 0u : std::stoull(source);
+        if (!environment(L"QIEWER_TEST_ORDER_DIRECTORY").empty()) {
+            request.sourceWindowHandle = 0u;
+            request.discoverDirectorySource = true;
+            const auto discovered = fasticc::AcquireExplorerOrderWindow(request);
+            if (!environment(L"QIEWER_TEST_ORDER_AMBIGUOUS").empty()) {
+                Check(discovered.reason == fasticc::ExplorerOrderWindowReason::SourceWindowAmbiguous,
+                    "internal Open cannot guess between two matching Explorer directories");
+                std::cout << "DIRECTORY_SOURCE_AMBIGUOUS=PASS\n";
+            } else {
+                Check(discovered.usable() && discovered.items.size() <= 512u &&
+                    discovered.items[discovered.currentWindowOffset].displayPath == request.currentPath,
+                    "internal Open locates its current item even far from Explorer selection");
+                std::cout << "DIRECTORY_SOURCE_CURRENT_LOCATED=PASS\n";
+            }
+            return 0;
+        }
+        const auto window = fasticc::AcquireExplorerOrderWindow(request);
+        std::wcout << fasticc::ExplorerOrderWindowReasonName(window.reason) << L" reason=" <<
+            fasticc::ExplorerOrderWindowReasonDetail(window.reason) << L" total=" << window.totalItemCount <<
+            L" reads=" << window.items.size() << L" begin=" << window.windowStartIndex <<
+            L" end=" << window.windowEndIndex << L" current=" << window.currentExplorerIndex << L'\n';
+        if (!environment(L"QIEWER_TEST_ORDER_CLOSED").empty()) {
+            Check(!window.usable(), "closed source must fall back without borrowed order");
+            std::wcout << L"ORDER_FALLBACK_LOCAL reason=" << fasticc::ExplorerOrderWindowReasonDetail(window.reason) << L'\n';
+            return 0;
+        }
+        Check(window.usable(), "actual verified Explorer window must be usable");
+        const HRESULT orderCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        Check(SUCCEEDED(orderCom), "view-order comparison apartment initializes");
+        {
+            using Microsoft::WRL::ComPtr;
+            ComPtr<IShellWindows> windows;
+            Check(SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                IID_PPV_ARGS(&windows))), "view-order comparison finds Shell windows");
+            long count = 0; windows->get_Count(&count);
+            ComPtr<IFolderView> view;
+            for (long i = 0; i < count && !view; ++i) {
+                VARIANT index{}; index.vt = VT_I4; index.lVal = i;
+                ComPtr<IDispatch> dispatch; ComPtr<IWebBrowserApp> browser;
+                if (FAILED(windows->Item(index, &dispatch)) || FAILED(dispatch.As(&browser))) continue;
+                SHANDLE_PTR hwnd = 0;
+                if (FAILED(browser->get_HWND(&hwnd)) || static_cast<std::uintptr_t>(hwnd) != request.sourceWindowHandle) continue;
+                ComPtr<IServiceProvider> provider; ComPtr<IShellBrowser> shellBrowser; ComPtr<IShellView> shellView;
+                if (SUCCEEDED(dispatch.As(&provider)) &&
+                    SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) &&
+                    SUCCEEDED(shellBrowser->QueryActiveShellView(&shellView))) shellView.As(&view);
+            }
+            ComPtr<IShellItemArray> ordered;
+            Check(view && SUCCEEDED(view->Items(SVGIO_ALLVIEW | SVGIO_FLAG_VIEWORDER,
+                IID_PPV_ARGS(&ordered))), "explicit visible item order is available");
+            for (const auto& item : window.items) {
+                ComPtr<IShellItem> expected;
+                PWSTR visiblePath = nullptr;
+                Check(SUCCEEDED(ordered->GetItemAt(static_cast<DWORD>(item.explorerIndex), &expected)) &&
+                    SUCCEEDED(expected->GetDisplayName(SIGDN_FILESYSPATH, &visiblePath)), "view-order path is available");
+                const bool same = visiblePath && item.displayPath == visiblePath;
+                if (!same) std::wcerr << L"actual=" << item.displayPath << L" visible=" << (visiblePath ? visiblePath : L"null") << L'\n';
+                CoTaskMemFree(visiblePath);
+                Check(same, "bounded order must match Explorer visible order, including sort direction");
+            }
+            std::cout << "VISIBLE_ORDER_MATCH=PASS\n";
+        }
+        CoUninitialize();
+        Check(window.items.size() <= 512u, "live order acquisition is bounded");
+        Check(window.items[window.currentWindowOffset].displayPath == request.currentPath, "current path is reverse-validated");
+        Check(window.items[window.currentWindowOffset].regularFile &&
+            !window.items[window.currentWindowOffset].logicalPathKey.empty(), "window retains typed key and file kind");
+        auto invalidSource = request;
+        invalidSource.directory = std::filesystem::path(request.directory).parent_path().wstring();
+        Check(fasticc::AcquireExplorerOrderWindow(invalidSource).reason ==
+            fasticc::ExplorerOrderWindowReason::SourceDirectoryMismatch, "different directory cannot borrow source view");
+        invalidSource = request;
+        invalidSource.currentPath += L".other";
+        Check(fasticc::AcquireExplorerOrderWindow(invalidSource).reason ==
+            fasticc::ExplorerOrderWindowReason::CurrentItemMismatch, "different focused item cannot borrow source view");
+        invalidSource = request; invalidSource.sourceWindowHandle = 1;
+        Check(!fasticc::AcquireExplorerOrderWindow(invalidSource).usable(), "missing source window falls back");
+        auto probe = request;
+        probe.extend = true; probe.validateOnly = true;
+        probe.previousWindowStartIndex = window.windowStartIndex;
+        probe.previousWindowEndIndex = window.windowEndIndex;
+        probe.previousCenterIndex = window.currentExplorerIndex;
+        probe.previousCenterPath = request.currentPath;
+        probe.previousSortSignature = window.sortSignature;
+        probe.previousTotalItemCount = window.totalItemCount;
+        probe.sourceAnchorPath = window.sourceAnchorPath;
+        probe.sourceAnchorIndex = window.sourceAnchorIndex;
+        const auto metadata = fasticc::AcquireExplorerOrderWindow(probe);
+        Check(metadata.reason == fasticc::ExplorerOrderWindowReason::OrderWindowHit && metadata.items.empty(),
+            "unchanged source validates without reading another path window");
+        std::cout << "METADATA_ONLY_VALIDATION=PASS\n";
+        if (window.windowEndIndex < window.totalItemCount) {
+            request.extend = true; request.extendForward = true;
+            request.previousWindowStartIndex = window.windowStartIndex;
+            request.previousWindowEndIndex = window.windowEndIndex;
+            request.previousCenterIndex = window.items.back().explorerIndex;
+            request.previousCenterPath = window.items.back().displayPath;
+            request.previousSortSignature = window.sortSignature;
+            request.previousTotalItemCount = window.totalItemCount;
+            request.sourceAnchorPath = request.currentPath;
+            request.sourceAnchorIndex = window.currentExplorerIndex;
+            const auto extension = fasticc::AcquireExplorerOrderWindow(request);
+            Check(extension.usable(), "cross-window extension must be usable while Explorer focus stays at startup file");
+            Check(extension.items.size() <= 256u && extension.windowStartIndex == window.windowEndIndex,
+                "extension reads only the next bounded batch");
+            std::cout << "ORDER_WINDOW_EXTEND reads=" << extension.items.size() << '\n';
+            if (!environment(L"QIEWER_TEST_ORDER_MUTATE_SORT").empty()) {
+                const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                Check(SUCCEEDED(com), "live sort probe apartment initializes");
+                {
+                    using Microsoft::WRL::ComPtr;
+                    ComPtr<IShellWindows> windows;
+                    Check(SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                        IID_PPV_ARGS(&windows))), "test host finds Shell windows");
+                    long count = 0; windows->get_Count(&count);
+                    ComPtr<IFolderView2> view;
+                    for (long i = 0; i < count && !view; ++i) {
+                        VARIANT index{}; index.vt = VT_I4; index.lVal = i;
+                        ComPtr<IDispatch> dispatch; ComPtr<IWebBrowserApp> browser;
+                        if (FAILED(windows->Item(index, &dispatch)) || FAILED(dispatch.As(&browser))) continue;
+                        SHANDLE_PTR hwnd = 0;
+                        if (FAILED(browser->get_HWND(&hwnd)) || static_cast<std::uintptr_t>(hwnd) != request.sourceWindowHandle) continue;
+                        ComPtr<IServiceProvider> provider; ComPtr<IShellBrowser> shellBrowser; ComPtr<IShellView> shellView;
+                        if (SUCCEEDED(dispatch.As(&provider)) &&
+                            SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) &&
+                            SUCCEEDED(shellBrowser->QueryActiveShellView(&shellView))) shellView.As(&view);
+                    }
+                    Check(view != nullptr, "test host binds only its exact source view");
+                    int countSort = 0;
+                    Check(SUCCEEDED(view->GetSortColumnCount(&countSort)) && countSort > 0 && countSort <= 32,
+                        "test fixture has a restorable sort");
+                    std::vector<SORTCOLUMN> original(static_cast<std::size_t>(countSort));
+                    Check(SUCCEEDED(view->GetSortColumns(original.data(), countSort)), "capture original test sort");
+                    auto changed = original;
+                    changed[0].direction = changed[0].direction == SORT_ASCENDING ? SORT_DESCENDING : SORT_ASCENDING;
+                    const HRESULT set = view->SetSortColumns(changed.data(), countSort);
+                    auto validation = request; validation.validateOnly = true;
+                    const auto afterSort = fasticc::AcquireExplorerOrderWindow(validation);
+                    auto refresh = request;
+                    refresh.extend = false; refresh.refreshCurrent = true;
+                    refresh.currentPath = request.previousCenterPath;
+                    const auto refreshed = fasticc::AcquireExplorerOrderWindow(refresh);
+                    const HRESULT restore = view->SetSortColumns(original.data(), countSort);
+                    Check(SUCCEEDED(restore), "restore owned Explorer test sort before checking outcome");
+                    Check(SUCCEEDED(set) && afterSort.reason == fasticc::ExplorerOrderWindowReason::SortChanged,
+                        "actual Explorer sorting change stops extension");
+                    Check(refreshed.usable() && refreshed.items[refreshed.currentWindowOffset].displayPath == refresh.currentPath,
+                        "sort reversal reacquires around viewer current without changing Explorer selection");
+                    std::cout << "LIVE_SORT_CHANGED_REJECT=PASS REACQUIRE_CURRENT=PASS\n";
+                }
+                CoUninitialize();
+            }
+            request.previousSortSignature += L"changed";
+            Check(fasticc::AcquireExplorerOrderWindow(request).reason == fasticc::ExplorerOrderWindowReason::SortChanged,
+                "changed sort signature rejects old extension");
+        }
+        return 0;
+    }
+    for (const std::size_t count : {1u, 17u, 512u, 513u, 5000u, 50000u}) {
+        for (std::size_t index = 0; index < count; index += std::max<std::size_t>(1u, count / 97u)) {
+            const auto window = fasticc::ComputeExplorerOrderWindowRange(count, index);
+            Check(window.beginIndex <= index && window.endIndex > index && window.endIndex <= count,
+                "window always contains current index without crossing folder bounds");
+            Check(window.endIndex - window.beginIndex == std::min<std::size_t>(512u, count),
+                "head/tail spare quota fills opposite side without full enumeration");
+        }
+    }
+    Check(fasticc::ComputeExplorerOrderWindowRange(0, 0).endIndex == 0, "empty view rejects current index");
+    Check(fasticc::ComputeExplorerOrderWindowRange(5000, 5000).endIndex == 0, "out-of-range anchor rejects");
+    fasticc::ExplorerOrderWindowRequest absent;
+    Check(fasticc::AcquireExplorerOrderWindow(absent).reason == fasticc::ExplorerOrderWindowReason::NoSourceWindow,
+        "no Explorer provenance falls back locally");
     fasticc::FolderBrowseRuntime runtime;
     const auto scan = runtime.BeginScanAuthority(L"folder-A");
     Check(runtime.CanCommitScan(scan), "scan ticket should start current");
     const auto generation = runtime.NextScanGeneration();
     Check(generation == 1u && runtime.CurrentScanGeneration() == 1u, "scan generation is runtime-owned");
+    fasticc::ExplorerOrderWork orderA; orderA.generation = generation; orderA.ticket = scan;
+    orderA.request.currentPath = L"a.jpg";
+    runtime.QueueOrderWork(orderA);
+    orderA.request.currentPath = L"b.jpg"; runtime.QueueOrderWork(orderA);
+    fasticc::ExplorerOrderWork takenOrder;
+    Check(runtime.WaitTakeOrderWork(takenOrder) && takenOrder.request.currentPath == L"b.jpg",
+        "order executor is latest-only while preserving original folder generation/ticket");
+    Check(takenOrder.generation == generation && runtime.CanCommitScan(takenOrder.ticket), "order has no second generation authority");
     runtime.SetPendingFolderPath(L"folder-A");
     runtime.SetFolderScanPending(true);
     Check(runtime.PendingFolderPath() == L"folder-A" && runtime.FolderScanPending(), "folder pending state is runtime-owned");
@@ -30,16 +236,95 @@ int main(){
     const auto deferred = runtime.TakeDeferredFolderScan();
     Check(deferred && deferred->first == L"folder-A" && deferred->second == generation, "deferred scan should transfer atomically");
 
-    std::unordered_set<std::wstring> raw{L"a.raw"};
-    std::unordered_map<std::wstring,std::wstring> companions{{L"a",L"a.jpg"}};
+    const auto rawKey = runtime.KeyForPath(L"a.raw");
+    const auto stemKey = runtime.KeyForPath(L"a");
+    std::unordered_set<fasticc::LogicalPathKey> raw{rawKey};
+    std::unordered_map<fasticc::LogicalPathKey,std::wstring> companions{{stemKey,L"a.jpg"}};
     runtime.ReplaceCompanionIndex(std::move(raw), std::move(companions));
-    Check(runtime.IsRawRasterCompanion(L"a.raw"), "raw companion index is runtime-owned");
-    const auto companion = runtime.FindRasterCompanionByStem(L"a");
+    Check(runtime.IsRawRasterCompanion(rawKey), "raw companion index is runtime-owned");
+    const auto companion = runtime.FindRasterCompanionByStem(stemKey);
     Check(companion && *companion == L"a.jpg", "companion lookup should be read-only");
 
-    runtime.UpsertFolderFingerprint(L"a.jpg", {123u, 456u});
-    const auto fingerprint = runtime.FindFolderFingerprint(L"a.jpg");
-    Check(fingerprint && fingerprint->first == 123u && fingerprint->second == 456u, "fingerprint index is runtime-owned");
+    const auto key = fasticc::MakeLogicalPathKey(L"C:\\folder\\a.jpg", L"C:\\", fasticc::PathCasePolicy::Insensitive);
+    fasticc::FolderFileFingerprint record;
+    record.path = key.DisplayPath(); record.logicalPathKey = key;
+    record.fileSize = 123u; record.modified = 456u;
+    runtime.UpsertFolderFingerprint(key, record);
+    const auto sharpS = fasticc::MakeLogicalPathKey(L"C:\\folder\\ß.jpg", L"C:\\", fasticc::PathCasePolicy::Insensitive);
+    auto sharpSRecord = record; sharpSRecord.path = sharpS.DisplayPath(); sharpSRecord.logicalPathKey = sharpS;
+    runtime.UpsertFolderFingerprint(sharpS, sharpSRecord);
+    const auto alias = runtime.KeyForPath(L"c:/FOLDER/./A.jpg");
+    Check(alias == key, "background folder policy makes case/dot aliases direct keys");
+    const auto fingerprint = runtime.FindFolderFingerprint(alias);
+    Check(fingerprint && fingerprint->fileSize == 123u && fingerprint->modified == 456u, "fingerprint index is runtime-owned");
+    Check(!fingerprint->identity.valid, "enumeration metadata does not invent identity");
+    record.identity.valid = true; record.identity.hasStableFileId = true;
+    record.identity.fileIndex = 42u;
+    runtime.UpsertFolderFingerprint(key, record);
+    Check(runtime.FindFolderFingerprint(alias)->identity.fileIndex == 42u, "identity snapshot is preserved");
+    runtime.InvalidateFolderIdentity(alias);
+    Check(!runtime.FindFolderFingerprint(key)->identity.valid, "watcher invalidation removes identity eligibility");
+    const auto sensitiveA = fasticc::MakeLogicalPathKey(L"C:\\sensitive\\A.jpg", L"C:\\", fasticc::PathCasePolicy::Sensitive);
+    const auto sensitivea = fasticc::MakeLogicalPathKey(L"C:\\sensitive\\a.jpg", L"C:\\", fasticc::PathCasePolicy::Sensitive);
+    record.logicalPathKey = sensitiveA; runtime.UpsertFolderFingerprint(sensitiveA, record);
+    record.fileSize = 999u; record.logicalPathKey = sensitivea; runtime.UpsertFolderFingerprint(sensitivea, record);
+    Check(runtime.KeyForPath(sensitiveA.DisplayPath()) != runtime.KeyForPath(sensitivea.DisplayPath()), "sensitive file keys stay separate");
+    Check(runtime.FindFolderFingerprint(sensitiveA)->fileSize == 123u && runtime.FindFolderFingerprint(sensitivea)->fileSize == 999u, "two sensitive records never overwrite");
+
+    // Exercise the production directory scan as well as the owner index.
+    const auto fixture = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"b1-folder-scan";
+    std::filesystem::create_directories(fixture);
+    const HANDLE directoryHandle = CreateFileW(fixture.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    FILE_CASE_SENSITIVE_INFO flags{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+    const bool caseSensitive = directoryHandle != INVALID_HANDLE_VALUE &&
+        SetFileInformationByHandle(directoryHandle, FileCaseSensitiveInfo, &flags, sizeof(flags));
+    const DWORD policyError = caseSensitive ? ERROR_SUCCESS : GetLastError();
+    if (directoryHandle != INVALID_HANDLE_VALUE) CloseHandle(directoryHandle);
+    const auto writeBmp = [&](const wchar_t* filename, unsigned char pixel) {
+        const unsigned char header[] = { 'B','M',58,0,0,0,0,0,0,0,54,0,0,0,40,0,0,0,1,0,0,0,1,0,0,0,1,0,24,0,0,0,0,0,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0 };
+        std::ofstream output(fixture / filename, std::ios::binary | std::ios::trunc);
+        output.write(reinterpret_cast<const char*>(header), sizeof(header));
+        const unsigned char row[] = {pixel,0,0,0};
+        output.write(reinterpret_cast<const char*>(row), sizeof(row));
+        Check(output.good(), "BMP fixture write");
+    };
+    writeBmp(L"A.bmp", 255u);
+    if (caseSensitive) writeBmp(L"a.bmp", 0u);
+    const auto requested = (fixture / (caseSensitive ? L"a.bmp" : L"A.bmp")).wstring();
+    const auto scanned = fasticc::ScanImageFolder(requested, false, fasticc::BrowseSortMode::NameAscending);
+    Check(scanned.scanSucceeded && !scanned.cancelled, "production folder scan succeeds");
+    Check(scanned.files.size() == (caseSensitive ? 2u : 1u), "production scan retains separate sensitive files");
+    Check(scanned.files[scanned.currentIndex] == requested, "current index preserves exact sensitive selection");
+    fasticc::FolderBrowseRuntime scannedOwner;
+    for (const auto& entry : scanned.fingerprints) {
+        Check(entry.identity.valid && !entry.logicalPathKey.empty(), "full scan acquires trusted identity and logical key");
+        scannedOwner.UpsertFolderFingerprint(entry.logicalPathKey, entry);
+        Check(scannedOwner.FindFolderFingerprint(scannedOwner.KeyForPath(entry.path))->identity.fileIndex == entry.identity.fileIndex,
+            "scan-to-owner mapping preserves physical file identity");
+    }
+    const auto scanCwd = std::filesystem::current_path();
+    const auto relativeRequested = std::filesystem::relative(requested, scanCwd).wstring();
+    bool cwdChanged = false;
+    const auto relativeScan = fasticc::ScanImageFolder(relativeRequested, false, fasticc::BrowseSortMode::NameAscending, [&] {
+        if (!cwdChanged) { std::filesystem::current_path(fixture); cwdChanged = true; }
+        return false;
+    });
+    std::filesystem::current_path(scanCwd);
+    Check(cwdChanged && relativeScan.scanSucceeded && relativeScan.files == scanned.files,
+        "relative scan fixes execution paths before cwd changes");
+    for (const auto& entry : relativeScan.fingerprints)
+        Check(entry.identity.valid && std::filesystem::path(entry.path).is_absolute(),
+            "relative scan acquires identities using captured absolute paths");
+    const auto relativeNavigation = fasticc::ScanImageFolderNavigationList(relativeRequested, false, fasticc::BrowseSortMode::NameAscending);
+    Check(relativeNavigation.scanSucceeded && relativeNavigation.files == scanned.files,
+        "relative navigation resolves paths with the captured working directory");
+    const auto navigation = fasticc::ScanImageFolderNavigationList(requested, false, fasticc::BrowseSortMode::NameAscending);
+    Check(navigation.scanSucceeded && navigation.files.size() == scanned.files.size(), "fast navigation scan preserves logical files");
+    for (const auto& entry : navigation.fingerprints)
+        Check(!entry.identity.valid, "fast enumeration does not fabricate trusted identity");
+    std::cout << "PRODUCTION_FOLDER_SCAN=PASS CASE_SENSITIVE=" << (caseSensitive ? "PASS" : "NOT_TESTED")
+        << " error=" << policyError << '\n';
 
     const auto initial = runtime.BeginInitialPathAuthority(L"image-A");
     Check(runtime.CanCommitInitialPath(initial), "initial-path ticket should start current");

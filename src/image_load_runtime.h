@@ -26,6 +26,7 @@ struct DecodeRequest {
     // edited pixels.
     std::uint64_t contentRevision = 0u;
     UiAsyncTicket ticket;
+    bool idleDetailCache = false;
 };
 
 struct PendingFullUpgradeRequest {
@@ -33,6 +34,7 @@ struct PendingFullUpgradeRequest {
     std::uint64_t generation = 0u;
     std::uint32_t maximumEdge = 0u;
     std::uint64_t contentRevision = 0u;
+    bool idleDetailCache = false;
     explicit operator bool() const noexcept { return !path.empty() && generation != 0u; }
 };
 
@@ -288,17 +290,18 @@ public:
         std::wstring path,
         std::uint64_t generation,
         std::uint32_t maximumEdge,
-        std::uint64_t contentRevision) {
+        std::uint64_t contentRevision, bool idleDetailCache = false) {
         pendingFullUpgradePath_ = std::move(path);
         pendingFullUpgradeGeneration_ = generation;
         pendingFullUpgradeEdge_ = maximumEdge;
         pendingFullUpgradeContentRevision_ = contentRevision;
+        pendingFullUpgradeIdleDetailCache_ = idleDetailCache;
     }
     bool HasPendingFullUpgrade() const noexcept { return pendingFullUpgradeGeneration_ != 0u; }
     PendingFullUpgradeRequest TakePendingFullUpgrade() {
         PendingFullUpgradeRequest request{
             std::move(pendingFullUpgradePath_), pendingFullUpgradeGeneration_, pendingFullUpgradeEdge_,
-            pendingFullUpgradeContentRevision_};
+            pendingFullUpgradeContentRevision_, pendingFullUpgradeIdleDetailCache_};
         pendingFullUpgradePath_.clear();
         pendingFullUpgradeGeneration_ = 0u;
         pendingFullUpgradeEdge_ = 0u;
@@ -328,6 +331,7 @@ public:
     }
 
 private:
+    bool pendingFullUpgradeIdleDetailCache_ = false;
     std::atomic<std::uint64_t> generation_{0u};
     // foregroundActive_ remains the explicit/manual scheduling fence used by
     // fast-browse and preview transitions. Decode/presentation work has exact

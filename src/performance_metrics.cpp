@@ -29,6 +29,7 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::Orientation: return L"orientation";
         case PerformanceStage::Resize: return L"resize";
         case PerformanceStage::Icc: return L"icc";
+        case PerformanceStage::IccCpu: return L"icc_thread_cpu";
         case PerformanceStage::D2dUpload: return L"d2d_upload";
         case PerformanceStage::FirstDraw: return L"first_draw";
         case PerformanceStage::ZoomFrameInterval: return L"zoom_frame_interval";
@@ -130,6 +131,7 @@ std::wstring PerformanceMetrics::FormatSummary() const {
         output << StageName(static_cast<PerformanceStage>(index))
             << "{n=" << stats.count
             << ",avg=" << average
+            << ",total=" << stats.totalMilliseconds
             << ",p50=" << (sorted.empty() ? 0.0 : sorted[p50Index])
             << ",p95=" << (sorted.empty() ? 0.0 : sorted[p95Index])
             << ",p99=" << (sorted.empty() ? 0.0 : sorted[p99Index])

@@ -30,6 +30,14 @@ The Host keeps user-visible/session state:
 
 Only Host Runtime/Session authorities may mint/invalidate generations.
 
+Ordinary PDF closes its backend on final wrapper release. The single PDF worker
+transport has a lifetime lease so late release of an old wrapper cannot close a
+newer open. Explicit document open obtains fresh same-path metadata; transport
+recovery preserves the current lease's eventual cleanup obligation. This lease
+is also protected from an already-cancelled queued open: after acquiring the
+transport lock, that open returns before resetting the live backend or lease. The lease
+does not own page selection, view state, cache identity or Host generation.
+
 ## 3. Worker Authority
 
 A Worker may own only execution-local state needed to service requests:

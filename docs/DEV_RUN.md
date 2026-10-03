@@ -32,6 +32,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/dev_run.ps1 -Mode Veri
 
 - `Deploy` checks that the fixed `Qiewer.exe` is not running or locked, preserves the prior bundle in `last_good/`, and copies all validated runtime files (`Qiewer.exe`, helpers, DLLs, and cascades).
 - `Verify` ensures that the deployed `Qiewer.exe` SHA256 exactly matches the validated build output.
+- A declared `CMAKE_RUNTIME_OUTPUT_DIRECTORY` child of the validated build directory is supported by both `Deploy` and `Verify`. Complete the helper/DLL bundle in that output directory before deployment; the original Release NMake cache and source ownership checks still apply.
 - `Rollback` restores the complete prior bundle from `last_good/`.
 - If the development runtime is already enabled, double-clicking any file in Explorer immediately executes the newly deployed build. You do not need to redo file associations on each PR.
 
