@@ -169,6 +169,10 @@ visible viewport with 25 percent filter/overscan headroom, capped at source size
 Unknown source dimensions, Draft, animation, sequence and edit renditions do not
 prove this terminal. A larger source alone cannot require a visible Native swap.
 Resize, DPI, orientation or display preparation may make an old proxy insufficient.
+Explorer cache-only bitmap dimensions are thumbnail dimensions, never source
+dimensions. Keep unknown source metadata unknown. Settled ordinary raster
+feedback that cannot prove Viewport Ready requests the existing bounded source
+decode even when no larger source dimensions are yet known.
 
 Native is Detail Terminal for 100 percent, actual zoom demand and pixel/edit/save
 operations. Its existing identity, currentness and stable atomic presentation

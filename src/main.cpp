@@ -5722,8 +5722,10 @@ HRESULT DecodeExplorerCachedThumbnail(
     auto image = std::make_shared<DecodedImage>();
     image->width = width;
     image->height = height;
-    image->sourceWidth = width;
-    image->sourceHeight = height;
+    // A cached Shell bitmap has no authoritative source dimensions. Keeping
+    // its thumbnail footprint here would falsely make it a small native image.
+    image->sourceWidth = 0u;
+    image->sourceHeight = 0u;
     image->displayProxy = true;
     image->maximumDecodedEdge = std::max(width, height);
     if (SUCCEEDED(hr) && width > 0u && height > 0u) {
@@ -30234,7 +30236,9 @@ void RefreshUiFeedbackTicker() {
         if (OrdinaryRasterViewportPolicy(path)) {
             if (RasterReadyForViewport(currentImage_)) return false;
             requestedEdge = ForegroundPreviewEdgeForPath(path);
-            return sourceEdge > currentEdge;
+            // Missing source metadata in cheap feedback cannot prove completion.
+            // Decode the actual source even when its thumbnail is the only known size.
+            return true;
         }
         const bool boundedForeground = ShouldUseForegroundRasterPreview(path) || IsRawExtension(path);
         // A rapid-browse 720px proxy is already the Fast Proxy stage for ordinary
