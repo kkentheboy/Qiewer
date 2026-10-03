@@ -43,6 +43,22 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
 
+Explorer order clarification:
+
+- `FolderBrowseRuntime` retains the transient bounded path/key/index window,
+  derived local navigation index and independent order executor. The executor
+  carries the existing folder scan ticket/generation; it creates no FolderModel
+  or generation authority. The full local scan continues independently.
+- The startup caller captures a possible Explorer HWND only when the foreground
+  process is its Explorer parent. The background reader verifies the exact live
+  view, folder, focused/selected opened file, sort/group signature and item count.
+  Missing or ambiguous provenance uses local sorting. COM interfaces are released
+  before delivery, including cancellation/failure paths.
+- `ViewerApp` owns order-result transport in the existing `UiPayloadMailbox` and
+  commits only under the folder ticket/generation. Shutdown closes transport,
+  cancels the folder authority and stops/joins the executor before member teardown.
+  Source/view changes stop extension without rolling back accepted presentation.
+
 ## Async lifecycle execution detail
 
 This table is part of the same ownership Authority. It expands executor/request lifecycle details without creating a second ownership matrix.

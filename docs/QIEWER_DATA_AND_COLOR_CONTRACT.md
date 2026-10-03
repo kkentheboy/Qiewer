@@ -159,3 +159,25 @@ snapshot without stat/open/canonicalization; missing identity means MISS and the
 existing load/scan worker replenishes it. Refresh invalidates changed paths in
 CPU/GPU/thumbnail qualities and folder snapshots; decode pre/post identity and
 the existing final generation/currentness checks remain required.
+
+
+## Ordinary raster presentation and detail quality
+
+For static ordinary raster browsing in Fit mode, Presentation Terminal is an
+ICC/display-prepared rendition whose two decoded axes cover the aspect-correct
+visible viewport with 25 percent filter/overscan headroom, capped at source size.
+Unknown source dimensions, Draft, animation, sequence and edit renditions do not
+prove this terminal. A larger source alone cannot require a visible Native swap.
+Resize, DPI, orientation or display preparation may make an old proxy insufficient.
+
+Native is Detail Terminal for 100 percent, actual zoom demand and pixel/edit/save
+operations. Its existing identity, currentness and stable atomic presentation
+checks remain required. Idle Native may populate the existing CPU detail slot
+without changing the accepted Fit presentation. Proxy and Native use the same
+logical path, trusted identity and owner budgets; a late smaller ordinary proxy
+cannot downgrade a larger resident proxy for that source version. Eviction still
+permits a cold decode and the existing 720-pixel FastView fallback.
+
+Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
+percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure
+work, including parallel ICC tasks; they do not grant quality or commit eligibility.

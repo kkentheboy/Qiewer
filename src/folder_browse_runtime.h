@@ -107,12 +107,21 @@ struct InitialPathResolveRequest {
     UINT maximumEdge = 0u;
 };
 
+struct ExplorerOrderWork {
+    std::uint64_t generation = 0u;
+    UiAsyncTicket ticket;
+    ExplorerOrderWindowRequest request;
+};
+
 // Owns folder discovery / refresh and initial-path resolution state. ViewerApp
 // decides how completed scans affect UI, while the runtime owns generations,
 // cancellation authority, request queues and folder indexes.
 class FolderBrowseRuntime {
 public:
-    ~FolderBrowseRuntime() { RequestSimilarityWorkersStop(); JoinSimilarityWorkers(); }
+    ~FolderBrowseRuntime() {
+        RequestOrderWorkerStop(); JoinOrderWorker();
+        RequestSimilarityWorkersStop(); JoinSimilarityWorkers();
+    }
     // ---- Scan authority / status ----
     std::uint64_t CurrentScanGeneration() const noexcept { return scanGeneration_.load(std::memory_order_acquire); }
     std::uint64_t NextScanGeneration() noexcept { return scanGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u; }
@@ -435,6 +444,43 @@ public:
         return true;
     }
 
+    // Transient derived order window, under the same folder scan authority.
+    // Its bounded executor runs independently of full-directory enrichment.
+    ExplorerOrderWindow& OrderWindow() noexcept { return orderWindow_; }
+    const ExplorerOrderWindow& OrderWindow() const noexcept { return orderWindow_; }
+    void SetOrderSource(std::uintptr_t window) noexcept { orderSource_ = window; }
+    std::uintptr_t OrderSource() const noexcept { return orderSource_; }
+    const ExplorerOrderWork& OrderContext() const noexcept { return orderContext_; }
+    void SetOrderContext(ExplorerOrderWork work) { orderContext_ = std::move(work); orderWindow_ = {}; }
+    void ReplaceNavigationIndex(std::unordered_map<LogicalPathKey, std::size_t> index) {
+        navigationIndex_ = std::move(index);
+    }
+    std::optional<std::size_t> FindNavigationIndex(const LogicalPathKey& key) const {
+        const auto found = navigationIndex_.find(key);
+        return found == navigationIndex_.end() ? std::nullopt : std::optional<std::size_t>(found->second);
+    }
+    template<class Worker> void StartOrderWorker(Worker&& worker) {
+        orderThread_ = std::thread(std::forward<Worker>(worker));
+    }
+    bool OrderWorkerJoinable() const noexcept { return orderThread_.joinable(); }
+    void JoinOrderWorker() { if (orderThread_.joinable()) orderThread_.join(); }
+    void RequestOrderWorkerStop() {
+        { std::lock_guard<std::mutex> lock(orderMutex_); orderStop_ = true; orderPending_.reset(); }
+        orderCondition_.notify_all();
+    }
+    void QueueOrderWork(ExplorerOrderWork work) {
+        { std::lock_guard<std::mutex> lock(orderMutex_);
+          if (orderStop_) return;
+          orderPending_ = std::move(work); }
+        orderCondition_.notify_one();
+    }
+    bool WaitTakeOrderWork(ExplorerOrderWork& work) {
+        std::unique_lock<std::mutex> lock(orderMutex_);
+        orderCondition_.wait(lock, [&] { return orderStop_ || orderPending_.has_value(); });
+        if (orderStop_) return false;
+        work = std::move(*orderPending_); orderPending_.reset(); return true;
+    }
+
     // ---- Companion index ----
     void ClearCompanionIndex() {
         rawRasterCompanionPaths_.clear();
@@ -684,6 +730,15 @@ private:
     std::condition_variable scanCondition_;
     std::thread scanThread_;
     bool stopScanWorker_ = false;
+    ExplorerOrderWindow orderWindow_;
+    std::unordered_map<LogicalPathKey, std::size_t> navigationIndex_;
+    ExplorerOrderWork orderContext_;
+    std::uintptr_t orderSource_ = 0u;
+    std::thread orderThread_;
+    std::mutex orderMutex_;
+    std::condition_variable orderCondition_;
+    std::optional<ExplorerOrderWork> orderPending_;
+    bool orderStop_ = false;
 };
 
 } // namespace fasticc

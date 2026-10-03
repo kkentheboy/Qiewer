@@ -47,11 +47,12 @@ assert 'PeekNativeGpuFrame' in gpu_cache
 assert 'PeekGpuFrame' in gpu_cache
 assert 'entry.nativeDetail = nativeDetail;' in gpu_cache
 
-# A fast A -> B -> A may present the retained Proxy first, but settle must query
-# the Native CPU slot before arming another full decode. Cache reuse goes through
+# A fast A -> B -> A may present the retained Proxy first. True detail demand
+# must query the Native CPU slot before arming another full decode; ordinary
+# Fit stops at Viewport Ready and may only warm Native in the idle cache lane. Cache reuse goes through
 # the same stable-presentation gate and never dispatches decoder work itself.
 settle = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void EndBrowseKeyHold(')
-assert 'LookupNativeCpuImage(path, currentIdentity)' in settle
+assert 'LookupNativeCpuImage(LogicalCacheKey(path), currentIdentity)' in settle
 assert 'SchedulePendingFullResolutionCommit(std::move(ready));' in settle
 promote = section('void PromoteSettledBrowsePreviewIfNeeded()', 'void EndBrowseKeyHold(')
 assert promote.find('ScheduleCurrentNativeCacheHitIfAvailable()') < promote.find('ArmCurrentFullUpgrade(250u, 0u)')

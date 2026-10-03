@@ -238,6 +238,39 @@ and search generation reject old completion, clear busy/panel/query/report state
 retain the active document. WndProc, search/page Edit subclasses and toolbar focus
 forwarding use that operation after native IME and the actual inner PDF/OCR tool.
 
+### Ordinary raster browse priorities and Explorer path windows
+
+The current image reaches Viewport Ready first. Confirmed immediate neighbours
+in both directions precede the next two or three directional neighbours during
+rapid navigation. Idle current Native is lower priority: it requires current and
+immediate ordinary neighbours ready, no navigation/foreground interaction and
+available existing peak-memory admission. Farther reconstructable work follows.
+This policy uses existing foreground, upgrade and prefetch lanes and budgets.
+
+Idle Native uses Background execution, preserves adjacent prefetch and commits
+only to CPU detail residency when Fit already meets viewport demand. Explicit
+100 percent/zoom/edit demand retains the existing preemption and stable commit
+path. Navigation immediately supersedes old work using existing generations,
+upgrade epochs, queue replacement, synchronous-I/O interruption and cooperative
+cancellation; no input debounce is added. Cache hit requires identity and current
+viewport quality, and accepted bounded upgrades are stored in the existing proxy
+slot before future navigation reuse.
+
+A verified Explorer source initially reads about 512 paths around the opened
+item, filling unused head/tail quota on the other side. Approaching an edge queues
+about 256 additional paths independently of the full local scan. Retained paths
+stay bounded and use B1 keys to align with the local folder index. Total view size
+alone never rejects the source. Extension rechecks source folder/focus/selection,
+sort/group, item count and the previous current index/path, including after reads.
+Failure, closed source or an exhausted known order boundary falls back explicitly
+to local order; accepted navigation is preserved. These sizes are adjustable
+policy values, not product invariants or numbers of images to predecode.
+
+`tools/test_raster_viewport_navigation.py` runs bounded project-local real-sample
+checks with the existing controlled-GUI mode. That mode also excludes cross-window
+image-panel polling, so a probe cannot read pictures from unrelated running
+Viewers. Automated log assertions do not constitute human visual acceptance.
+
 ## 11. New async path checklist
 
 Before merge, document:

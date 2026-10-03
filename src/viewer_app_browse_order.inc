@@ -1,0 +1,201 @@
+// ViewerApp integration only. FolderBrowseRuntime retains scan/order ownership.
+    void RebuildNavigationIndex() {
+        std::unordered_map<LogicalPathKey, std::size_t> index;
+        index.reserve(files_.size());
+        for (std::size_t i = 0; i < files_.size(); ++i) index.emplace(LogicalCacheKey(files_[i]), i);
+        folderBrowse_.ReplaceNavigationIndex(std::move(index));
+    }
+
+    std::optional<std::size_t> NavigationIndexForPath(const std::wstring& path) {
+        const auto key = LogicalCacheKey(path);
+        auto index = folderBrowse_.FindNavigationIndex(key);
+        if (index && *index < files_.size() && LogicalCacheKey(files_[*index]) == key) return index;
+        RebuildNavigationIndex();
+        return folderBrowse_.FindNavigationIndex(key);
+    }
+
+    void QueueExplorerOrderWork(fasticc::ExplorerOrderWork work) {
+        if (!folderBrowse_.OrderWorkerJoinable()) {
+            try {
+                folderBrowse_.StartOrderWorker([this]() {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                    fasticc::ExplorerOrderWork request;
+                    while (folderBrowse_.WaitTakeOrderWork(request)) {
+                        const auto cancelled = [this, &request]() {
+                            return shuttingDown_.load() || request.ticket.cancellation.IsCancelled() ||
+                                request.generation != folderBrowse_.CurrentScanGeneration();
+                        };
+                        std::unique_ptr<ExplorerOrderAsyncResult> result;
+                        try {
+                            result = std::make_unique<ExplorerOrderAsyncResult>();
+                            result->work = request;
+                            result->window = fasticc::AcquireExplorerOrderWindow(request.request, cancelled);
+                            if (result->window.usable()) {
+                                for (const auto& item : result->window.items) {
+                                    if (cancelled()) break;
+                                    result->identities.push_back(item.regularFile && fasticc::IsBrowseableFileExtension(item.displayPath)
+                                        ? QueryFileIdentity(item.displayPath) : FileIdentityRecord{});
+                                }
+                            }
+                        } catch (...) {
+                            if (result) {
+                                result->window = {};
+                                result->window.reason = fasticc::ExplorerOrderWindowReason::ComUnavailable;
+                            }
+                        }
+                        if (!cancelled()) {
+                            bool delivered = false;
+                            try {
+                                delivered = folderBrowse_.DeliverScanIfCurrent(request.ticket, [&]() {
+                                    return explorerOrderMailbox_.Publish(std::move(result), [&](auto id) {
+                                        return hwnd_ && IsWindow(hwnd_) && PostMessageW(hwnd_, kMessageExplorerOrderReady,
+                                            static_cast<WPARAM>(id), 0);
+                                    });
+                                });
+                            } catch (...) { /* Transport owns/releases an unposted payload. */ }
+                            if (!delivered && !cancelled()) PostMessageW(hwnd_, kMessageExplorerOrderReady,
+                                0, static_cast<LPARAM>(request.generation));
+                        }
+                    }
+                    if (SUCCEEDED(com)) CoUninitialize();
+                });
+            } catch (...) {
+                folderBrowse_.OrderWindow() = {};
+                fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-executor-unavailable");
+                return;
+            }
+        }
+        explorerOrderPending_ = true;
+        folderBrowse_.QueueOrderWork(std::move(work));
+    }
+
+    void HandleExplorerOrderTransportFailure(std::uint64_t generation) {
+        if (generation != folderBrowse_.CurrentScanGeneration() ||
+            !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket)) return;
+        explorerOrderPending_ = false;
+        folderBrowse_.OrderWindow() = {};
+        fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-transport-unavailable");
+        if (pendingInitialNavigationDirection_ != 0) {
+            const int direction = pendingInitialNavigationDirection_;
+            pendingInitialNavigationDirection_ = 0;
+            Navigate(direction);
+        }
+    }
+
+    void HandleExplorerOrderReady(std::unique_ptr<ExplorerOrderAsyncResult> result) {
+        if (!result || result->work.generation != folderBrowse_.CurrentScanGeneration() ||
+            !folderBrowse_.CanCommitScan(result->work.ticket)) return;
+        explorerOrderPending_ = false;
+        auto& window = folderBrowse_.OrderWindow();
+        fasticc::AppendDiagnosticLogVerbose(fasticc::ExplorerOrderWindowReasonName(result->window.reason),
+            L"reason=" + std::wstring(fasticc::ExplorerOrderWindowReasonDetail(result->window.reason)) +
+            L" reads=" + std::to_wstring(result->window.items.size()) +
+            L" total=" + std::to_wstring(result->window.totalItemCount));
+        if (!result->window.usable()) {
+            window = {};
+        } else {
+            for (std::size_t i = 0; i < result->identities.size(); ++i) {
+                const auto& identity = result->identities[i];
+                if (!identity.valid) continue;
+                const auto& item = result->window.items[i];
+                fasticc::FolderFileFingerprint fingerprint;
+                fingerprint.path = item.displayPath;
+                fingerprint.logicalPathKey = identity.logicalPathKey;
+                fingerprint.identity = identity;
+                fingerprint.fileSize = identity.fileSize;
+                fingerprint.modified = (static_cast<std::uint64_t>(identity.lastWrite.dwHighDateTime) << 32u) |
+                    identity.lastWrite.dwLowDateTime;
+                folderBrowse_.UpsertFolderFingerprint(identity.logicalPathKey, std::move(fingerprint));
+            }
+            // Keep one canonical navigation identity, aligned to the local index by B1 keys.
+            RebuildNavigationIndex();
+            for (const auto& item : result->window.items) {
+                if (!item.regularFile || !fasticc::IsBrowseableFileExtension(item.displayPath) ||
+                    BrowseContentKindForPath(item.displayPath) != BrowseContentKind::Image2D) continue;
+                if (!folderBrowse_.FindNavigationIndex(LogicalCacheKey(item.displayPath))) files_.push_back(item.displayPath);
+            }
+            RebuildNavigationIndex();
+            sequenceSession_.ResetCandidateFlags(files_.size());
+            if (result->work.request.extend && window.usable()) {
+                window.items.insert(window.items.end(), result->window.items.begin(), result->window.items.end());
+                std::sort(window.items.begin(), window.items.end(), [](const auto& a, const auto& b) {
+                    return a.explorerIndex < b.explorerIndex;
+                });
+                window.windowStartIndex = std::min(window.windowStartIndex, result->window.windowStartIndex);
+                window.windowEndIndex = std::max(window.windowEndIndex, result->window.windowEndIndex);
+                const auto range = fasticc::ComputeExplorerOrderWindowRange(window.totalItemCount,
+                    result->work.request.previousCenterIndex);
+                const auto begin = std::max(range.beginIndex, window.windowStartIndex);
+                const auto end = std::min(range.endIndex, window.windowEndIndex);
+                window.items.erase(std::remove_if(window.items.begin(), window.items.end(), [&](const auto& item) {
+                    return item.explorerIndex < begin || item.explorerIndex >= end;
+                }), window.items.end());
+                window.windowStartIndex = begin; window.windowEndIndex = end;
+            } else {
+                window = std::move(result->window);
+                explorerSourceAnchorPath_ = result->work.request.currentPath;
+                explorerSourceAnchorIndex_ = window.currentExplorerIndex;
+            }
+        }
+        if (pendingInitialNavigationDirection_ != 0) {
+            const int direction = pendingInitialNavigationDirection_;
+            pendingInitialNavigationDirection_ = 0;
+            Navigate(direction);
+        } else QueueAdjacentPrefetch();
+    }
+
+    std::optional<std::wstring> ExplorerNeighbourPath(const std::wstring& current, int offset) {
+        auto& window = folderBrowse_.OrderWindow();
+        if (!window.usable() || !IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle))) {
+            if (window.usable()) {
+                window = {};
+                fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=source-window-closed");
+            }
+            return std::nullopt;
+        }
+        const auto key = LogicalCacheKey(current);
+        const auto found = std::find_if(window.items.begin(), window.items.end(), [&](const auto& item) {
+            return item.logicalPathKey == key;
+        });
+        if (found == window.items.end()) { window = {}; return std::nullopt; }
+        auto i = static_cast<std::ptrdiff_t>(found - window.items.begin());
+        int remaining = std::abs(offset);
+        while (remaining && i >= 0 && i < static_cast<std::ptrdiff_t>(window.items.size())) {
+            i += offset < 0 ? -1 : 1;
+            if (i < 0 || i >= static_cast<std::ptrdiff_t>(window.items.size())) break;
+            const auto& item = window.items[static_cast<std::size_t>(i)];
+            const auto& path = item.displayPath;
+            if (item.regularFile && fasticc::IsBrowseableFileExtension(path) && BrowseContentKindForPath(path) == BrowseContentKind::Image2D)
+                --remaining;
+        }
+        return remaining == 0 ? std::optional<std::wstring>(window.items[static_cast<std::size_t>(i)].displayPath)
+            : std::optional<std::wstring>(L"");
+    }
+
+    void MaybeExtendExplorerOrder(int direction) {
+        const auto& window = folderBrowse_.OrderWindow();
+        if (!window.usable() || explorerOrderPending_) return;
+        const auto key = LogicalCacheKey(CurrentSourcePath());
+        const auto found = std::find_if(window.items.begin(), window.items.end(), [&](const auto& item) {
+            return item.logicalPathKey == key;
+        });
+        if (found == window.items.end()) return;
+        const bool forward = direction > 0;
+        const auto distance = forward ? window.windowEndIndex - found->explorerIndex - 1u
+            : found->explorerIndex - window.windowStartIndex;
+        const bool hasMore = forward ? window.windowEndIndex < window.totalItemCount : window.windowStartIndex > 0;
+        if (!hasMore || distance > 96u) return;
+        auto work = folderBrowse_.OrderContext();
+        work.request.extend = true;
+        work.request.extendForward = forward;
+        work.request.previousWindowStartIndex = window.windowStartIndex;
+        work.request.previousWindowEndIndex = window.windowEndIndex;
+        work.request.previousCenterPath = found->displayPath;
+        work.request.previousCenterIndex = found->explorerIndex;
+        work.request.previousSortSignature = window.sortSignature;
+        work.request.sourceAnchorPath = explorerSourceAnchorPath_;
+        work.request.sourceAnchorIndex = explorerSourceAnchorIndex_;
+        work.request.previousTotalItemCount = window.totalItemCount;
+        QueueExplorerOrderWork(std::move(work));
+    }

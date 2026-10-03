@@ -20,6 +20,31 @@ int main() {
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
 
+    {
+        fasticc::ImageCacheRuntime cache;
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.normalizedPath = L"viewport";
+        const auto key = K(L"viewport");
+        auto ready = std::make_shared<fasticc::DecodedImage>();
+        ready->width = 1600; ready->height = 1200;
+        ready->sourceWidth = 8000; ready->sourceHeight = 6000; ready->displayProxy = true;
+        cache.StoreCpuImage(key, ready, identity, false);
+        auto fast = std::make_shared<fasticc::DecodedImage>(*ready);
+        fast->width = 720; fast->height = 540;
+        cache.StoreCpuImage(key, fast, identity, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, identity).image == ready);
+        auto native = std::make_shared<fasticc::DecodedImage>(*ready);
+        native->displayProxy = false; native->width = 8000; native->height = 6000;
+        cache.StoreCpuImage(key, native, identity, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, identity).image == ready);
+        assert(cache.LookupNativeCpuImage(key, identity).image == native);
+        auto replacement = identity; replacement.fileSize = 999;
+        cache.StoreCpuImage(key, fast, replacement, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, replacement).image == fast);
+        assert(!cache.LookupNativeCpuImage(key, replacement).image);
+    }
+
     // Two accepted pixel payloads stay distinct in sensitive/unknown domains.
     {
         fasticc::ImageCacheRuntime cache;

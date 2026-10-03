@@ -133,6 +133,21 @@ public:
         const bool proxyQuality = image->displayProxy || image->sequenceProxy;
         auto existing = cpuCache_.find(path);
         if (proxyQuality) {
+            const auto resident = cpuProxyCache_.find(path);
+            if (resident != cpuProxyCache_.end() && resident->second &&
+                !image->editPreview && !image->fromPsdPreview && !image->fromRawPreview && !image->sequenceProxy &&
+                !resident->second->editPreview && !resident->second->fromPsdPreview &&
+                !resident->second->fromRawPreview && !resident->second->sequenceProxy &&
+                !resident->second->progressiveDraft &&
+                resident->second->sourceWidth == image->sourceWidth &&
+                resident->second->sourceHeight == image->sourceHeight &&
+                resident->second->width >= image->width && resident->second->height >= image->height &&
+                (resident->second->width > image->width || resident->second->height > image->height)) {
+                // A late FastView must not downgrade a resident Viewport Ready slot.
+                cacheLastUse_[path] = ++cacheUseCounter_;
+                if (makeCurrent) currentCachePath_ = path;
+                return;
+            }
             // A bounded proxy remains resident even after Native arrives. It is the
             // fast-browse/pressure fallback and must not be overwritten by Full.
             cpuProxyCache_[path] = image;

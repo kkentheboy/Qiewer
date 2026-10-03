@@ -1523,8 +1523,8 @@ def main() -> int:
     if "imageCache_.IsViewportPrefetchPaused()" not in thumbnail_prefetch_4513:
         failures.append("viewport thumbnail decoding no longer yields while foreground interaction owns the viewport")
     proactive_4513 = extract_function(main_cpp, "void QueueProactiveFolderPrefetch()")
-    if "kNormalPrefetchBehind, 1u" not in proactive_4513:
-        failures.append("burst browsing should prefetch only the single next directional photo")
+    if "kNormalPrefetchBehind, 3u" not in proactive_4513:
+        failures.append("burst browsing should retain a bounded three-photo directional horizon")
     for token in ("struct PhotoAsset", "displayPath", "rawPath"):
         if token not in file_scan_header:
             failures.append(f"logical RAW+JPG PhotoAsset missing: {token}")

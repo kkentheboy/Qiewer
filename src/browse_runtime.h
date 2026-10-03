@@ -14,6 +14,16 @@ struct BrowseNavigationState {
     bool visualBurst = false;
 };
 
+// Fit quality is measured in visible pixels, independently of source/native size.
+// Dimensions are the decoder's oriented dimensions; callers swap viewport axes
+// for a quarter-turn presentation. Unknown source dimensions cannot prove ready.
+bool RasterViewportReady(std::uint32_t decodedWidth, std::uint32_t decodedHeight,
+    std::uint32_t sourceWidth, std::uint32_t sourceHeight,
+    std::uint32_t viewportWidth, std::uint32_t viewportHeight) noexcept;
+
+bool CanStartIdleRasterNative(bool viewportReady, bool neighboursReady,
+    bool navigating, bool foregroundActive, bool resourcesIdle) noexcept;
+
 BrowseNavigationState AdvanceBrowseNavigation(
     BrowseNavigationState state,
     int direction,
