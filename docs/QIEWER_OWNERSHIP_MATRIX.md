@@ -52,12 +52,16 @@ Explorer order clarification:
 - The startup caller captures a possible Explorer HWND only when the foreground
   process is its Explorer parent. The background reader verifies the exact live
   view, folder, focused/selected opened file, sort/group signature and item count.
-  Missing or ambiguous provenance uses local sorting. COM interfaces are released
+  Explicit internal Open may bind a single matching live directory view without
+  requiring the dialog file to be Explorer-selected; two matching views remain
+  ambiguous. Subsequent bursts validate metadata off the UI thread and reacquire
+  around the current image after sort/group changes. Missing or ambiguous
+  provenance uses local sorting. COM interfaces are released
   before delivery, including cancellation/failure paths.
 - `ViewerApp` owns order-result transport in the existing `UiPayloadMailbox` and
   commits only under the folder ticket/generation. Shutdown closes transport,
   cancels the folder authority and stops/joins the executor before member teardown.
-  Source/view changes stop extension without rolling back accepted presentation.
+  Invalid or closed sources stop extension without rolling back accepted presentation.
 
 ## Async lifecycle execution detail
 

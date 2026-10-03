@@ -31,6 +31,18 @@
                             result = std::make_unique<ExplorerOrderAsyncResult>();
                             result->work = request;
                             result->window = fasticc::AcquireExplorerOrderWindow(request.request, cancelled);
+                            if (request.request.extend &&
+                                (result->window.reason == fasticc::ExplorerOrderWindowReason::SortChanged ||
+                                 result->window.reason == fasticc::ExplorerOrderWindowReason::ViewChanged)) {
+                                auto refreshed = request.request;
+                                refreshed.extend = false;
+                                refreshed.validateOnly = false;
+                                refreshed.refreshCurrent = true;
+                                refreshed.currentPath = request.request.previousCenterPath;
+                                result->work.request = refreshed;
+                                result->window = fasticc::AcquireExplorerOrderWindow(refreshed, cancelled);
+                                fasticc::AppendDiagnosticLogVerbose(L"ORDER_WINDOW_REFRESH", L"sort/view metadata changed");
+                            }
                             if (result->window.usable()) {
                                 for (const auto& item : result->window.items) {
                                     if (cancelled()) break;
@@ -92,7 +104,10 @@
             L"reason=" + std::wstring(fasticc::ExplorerOrderWindowReasonDetail(result->window.reason)) +
             L" reads=" + std::to_wstring(result->window.items.size()) +
             L" total=" + std::to_wstring(result->window.totalItemCount));
-        if (!result->window.usable()) {
+        if (result->work.request.validateOnly &&
+            result->window.reason == fasticc::ExplorerOrderWindowReason::OrderWindowHit) {
+            // Metadata-only success keeps the retained bounded window and identities.
+        } else if (!result->window.usable()) {
             window = {};
         } else {
             for (std::size_t i = 0; i < result->identities.size(); ++i) {
@@ -134,13 +149,15 @@
                 window.windowStartIndex = begin; window.windowEndIndex = end;
             } else {
                 window = std::move(result->window);
-                explorerSourceAnchorPath_ = result->work.request.currentPath;
-                explorerSourceAnchorIndex_ = window.currentExplorerIndex;
+                explorerSourceAnchorPath_ = window.sourceAnchorPath;
+                explorerSourceAnchorIndex_ = window.sourceAnchorIndex;
+                folderBrowse_.BindOrderSource(window.sourceWindowHandle);
             }
         }
         if (pendingInitialNavigationDirection_ != 0) {
             const int direction = pendingInitialNavigationDirection_;
             pendingInitialNavigationDirection_ = 0;
+            explorerOrderNavigationValidated_ = true;
             Navigate(direction);
         } else QueueAdjacentPrefetch();
     }
@@ -173,21 +190,22 @@
             : std::optional<std::wstring>(L"");
     }
 
-    void MaybeExtendExplorerOrder(int direction) {
+    bool MaybeExtendExplorerOrder(int direction, bool validateOnly = false) {
         const auto& window = folderBrowse_.OrderWindow();
-        if (!window.usable() || explorerOrderPending_) return;
+        if (!window.usable() || explorerOrderPending_) return false;
         const auto key = LogicalCacheKey(CurrentSourcePath());
         const auto found = std::find_if(window.items.begin(), window.items.end(), [&](const auto& item) {
             return item.logicalPathKey == key;
         });
-        if (found == window.items.end()) return;
+        if (found == window.items.end()) return false;
         const bool forward = direction > 0;
         const auto distance = forward ? window.windowEndIndex - found->explorerIndex - 1u
             : found->explorerIndex - window.windowStartIndex;
         const bool hasMore = forward ? window.windowEndIndex < window.totalItemCount : window.windowStartIndex > 0;
-        if (!hasMore || distance > 96u) return;
+        if (!validateOnly && (!hasMore || distance > 96u)) return false;
         auto work = folderBrowse_.OrderContext();
         work.request.extend = true;
+        work.request.validateOnly = validateOnly;
         work.request.extendForward = forward;
         work.request.previousWindowStartIndex = window.windowStartIndex;
         work.request.previousWindowEndIndex = window.windowEndIndex;
@@ -198,4 +216,5 @@
         work.request.sourceAnchorIndex = explorerSourceAnchorIndex_;
         work.request.previousTotalItemCount = window.totalItemCount;
         QueueExplorerOrderWork(std::move(work));
+        return explorerOrderPending_;
     }

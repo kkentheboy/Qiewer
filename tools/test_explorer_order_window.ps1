@@ -1,4 +1,4 @@
-param([string]$BuildDir = "build/b1", [int]$Count = 1025, [string]$Suffix = "live")
+param([string]$BuildDir = "build/b1", [int]$Count = 1025, [string]$Suffix = "live", [switch]$Descending)
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $fixture = Join-Path $root ('test_artifacts/b15-order-live-' + $Suffix)
@@ -21,6 +21,8 @@ try {
         Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $until)
     if (-not $window) { throw 'No owned Explorer test window became available' }
+    $window.Document.SortColumns = if ($Descending) { 'prop:-System.ItemNameDisplay;' } else { 'prop:System.ItemNameDisplay;' }
+    Start-Sleep -Milliseconds 500
     # A second same-directory window must not override the captured source HWND.
     $beforeOther = @($shell.Windows() | ForEach-Object { $_.HWND })
     $shell.Explore($fixture)
@@ -45,6 +47,18 @@ try {
         & (Join-Path $root (Join-Path $BuildDir 'QiewerFolderBrowseRuntimeTests.exe'))
         if ($LASTEXITCODE -ne 0) { throw "Live Explorer order test failed for $name" }
     }
+    $env:QIEWER_TEST_ORDER_DIRECTORY = '1'
+    $env:QIEWER_TEST_ORDER_AMBIGUOUS = '1'
+    & (Join-Path $root (Join-Path $BuildDir 'QiewerFolderBrowseRuntimeTests.exe'))
+    if ($LASTEXITCODE -ne 0) { throw 'Ambiguous directory fallback failed' }
+    Remove-Item Env:QIEWER_TEST_ORDER_AMBIGUOUS
+    $other.Quit()
+    $other = $null
+    Start-Sleep -Milliseconds 300
+    $env:QIEWER_TEST_ORDER_PATH = Join-Path $fixture '0000.jpg'
+    & (Join-Path $root (Join-Path $BuildDir 'QiewerFolderBrowseRuntimeTests.exe'))
+    if ($LASTEXITCODE -ne 0) { throw 'Internal Open directory current-item location failed' }
+    Remove-Item Env:QIEWER_TEST_ORDER_DIRECTORY
     $window.Quit()
     $window = $null
     Start-Sleep -Milliseconds 250
@@ -52,6 +66,8 @@ try {
     & (Join-Path $root (Join-Path $BuildDir 'QiewerFolderBrowseRuntimeTests.exe'))
     if ($LASTEXITCODE -ne 0) { throw 'Closed source fallback failed' }
 } finally {
+    Remove-Item Env:QIEWER_TEST_ORDER_DIRECTORY -ErrorAction SilentlyContinue
+    Remove-Item Env:QIEWER_TEST_ORDER_AMBIGUOUS -ErrorAction SilentlyContinue
     Remove-Item Env:QIEWER_TEST_ORDER_PATH -ErrorAction SilentlyContinue
     Remove-Item Env:QIEWER_TEST_ORDER_HWND -ErrorAction SilentlyContinue
     Remove-Item Env:QIEWER_TEST_ORDER_CLOSED -ErrorAction SilentlyContinue

@@ -33,6 +33,22 @@ int main(){
         request.directory = std::filesystem::path(path).parent_path().wstring();
         const auto source = environment(L"QIEWER_TEST_ORDER_HWND");
         request.sourceWindowHandle = source.empty() ? 0u : std::stoull(source);
+        if (!environment(L"QIEWER_TEST_ORDER_DIRECTORY").empty()) {
+            request.sourceWindowHandle = 0u;
+            request.discoverDirectorySource = true;
+            const auto discovered = fasticc::AcquireExplorerOrderWindow(request);
+            if (!environment(L"QIEWER_TEST_ORDER_AMBIGUOUS").empty()) {
+                Check(discovered.reason == fasticc::ExplorerOrderWindowReason::SourceWindowAmbiguous,
+                    "internal Open cannot guess between two matching Explorer directories");
+                std::cout << "DIRECTORY_SOURCE_AMBIGUOUS=PASS\n";
+            } else {
+                Check(discovered.usable() && discovered.items.size() <= 512u &&
+                    discovered.items[discovered.currentWindowOffset].displayPath == request.currentPath,
+                    "internal Open locates its current item even far from Explorer selection");
+                std::cout << "DIRECTORY_SOURCE_CURRENT_LOCATED=PASS\n";
+            }
+            return 0;
+        }
         const auto window = fasticc::AcquireExplorerOrderWindow(request);
         std::wcout << fasticc::ExplorerOrderWindowReasonName(window.reason) << L" reason=" <<
             fasticc::ExplorerOrderWindowReasonDetail(window.reason) << L" total=" << window.totalItemCount <<
@@ -44,6 +60,42 @@ int main(){
             return 0;
         }
         Check(window.usable(), "actual verified Explorer window must be usable");
+        const HRESULT orderCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        Check(SUCCEEDED(orderCom), "view-order comparison apartment initializes");
+        {
+            using Microsoft::WRL::ComPtr;
+            ComPtr<IShellWindows> windows;
+            Check(SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                IID_PPV_ARGS(&windows))), "view-order comparison finds Shell windows");
+            long count = 0; windows->get_Count(&count);
+            ComPtr<IFolderView> view;
+            for (long i = 0; i < count && !view; ++i) {
+                VARIANT index{}; index.vt = VT_I4; index.lVal = i;
+                ComPtr<IDispatch> dispatch; ComPtr<IWebBrowserApp> browser;
+                if (FAILED(windows->Item(index, &dispatch)) || FAILED(dispatch.As(&browser))) continue;
+                SHANDLE_PTR hwnd = 0;
+                if (FAILED(browser->get_HWND(&hwnd)) || static_cast<std::uintptr_t>(hwnd) != request.sourceWindowHandle) continue;
+                ComPtr<IServiceProvider> provider; ComPtr<IShellBrowser> shellBrowser; ComPtr<IShellView> shellView;
+                if (SUCCEEDED(dispatch.As(&provider)) &&
+                    SUCCEEDED(provider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&shellBrowser))) &&
+                    SUCCEEDED(shellBrowser->QueryActiveShellView(&shellView))) shellView.As(&view);
+            }
+            ComPtr<IShellItemArray> ordered;
+            Check(view && SUCCEEDED(view->Items(SVGIO_ALLVIEW | SVGIO_FLAG_VIEWORDER,
+                IID_PPV_ARGS(&ordered))), "explicit visible item order is available");
+            for (const auto& item : window.items) {
+                ComPtr<IShellItem> expected;
+                PWSTR visiblePath = nullptr;
+                Check(SUCCEEDED(ordered->GetItemAt(static_cast<DWORD>(item.explorerIndex), &expected)) &&
+                    SUCCEEDED(expected->GetDisplayName(SIGDN_FILESYSPATH, &visiblePath)), "view-order path is available");
+                const bool same = visiblePath && item.displayPath == visiblePath;
+                if (!same) std::wcerr << L"actual=" << item.displayPath << L" visible=" << (visiblePath ? visiblePath : L"null") << L'\n';
+                CoTaskMemFree(visiblePath);
+                Check(same, "bounded order must match Explorer visible order, including sort direction");
+            }
+            std::cout << "VISIBLE_ORDER_MATCH=PASS\n";
+        }
+        CoUninitialize();
         Check(window.items.size() <= 512u, "live order acquisition is bounded");
         Check(window.items[window.currentWindowOffset].displayPath == request.currentPath, "current path is reverse-validated");
         Check(window.items[window.currentWindowOffset].regularFile &&
@@ -58,6 +110,20 @@ int main(){
             fasticc::ExplorerOrderWindowReason::CurrentItemMismatch, "different focused item cannot borrow source view");
         invalidSource = request; invalidSource.sourceWindowHandle = 1;
         Check(!fasticc::AcquireExplorerOrderWindow(invalidSource).usable(), "missing source window falls back");
+        auto probe = request;
+        probe.extend = true; probe.validateOnly = true;
+        probe.previousWindowStartIndex = window.windowStartIndex;
+        probe.previousWindowEndIndex = window.windowEndIndex;
+        probe.previousCenterIndex = window.currentExplorerIndex;
+        probe.previousCenterPath = request.currentPath;
+        probe.previousSortSignature = window.sortSignature;
+        probe.previousTotalItemCount = window.totalItemCount;
+        probe.sourceAnchorPath = window.sourceAnchorPath;
+        probe.sourceAnchorIndex = window.sourceAnchorIndex;
+        const auto metadata = fasticc::AcquireExplorerOrderWindow(probe);
+        Check(metadata.reason == fasticc::ExplorerOrderWindowReason::OrderWindowHit && metadata.items.empty(),
+            "unchanged source validates without reading another path window");
+        std::cout << "METADATA_ONLY_VALIDATION=PASS\n";
         if (window.windowEndIndex < window.totalItemCount) {
             request.extend = true; request.extendForward = true;
             request.previousWindowStartIndex = window.windowStartIndex;
@@ -103,12 +169,19 @@ int main(){
                     auto changed = original;
                     changed[0].direction = changed[0].direction == SORT_ASCENDING ? SORT_DESCENDING : SORT_ASCENDING;
                     const HRESULT set = view->SetSortColumns(changed.data(), countSort);
-                    const auto afterSort = fasticc::AcquireExplorerOrderWindow(request);
+                    auto validation = request; validation.validateOnly = true;
+                    const auto afterSort = fasticc::AcquireExplorerOrderWindow(validation);
+                    auto refresh = request;
+                    refresh.extend = false; refresh.refreshCurrent = true;
+                    refresh.currentPath = request.previousCenterPath;
+                    const auto refreshed = fasticc::AcquireExplorerOrderWindow(refresh);
                     const HRESULT restore = view->SetSortColumns(original.data(), countSort);
                     Check(SUCCEEDED(restore), "restore owned Explorer test sort before checking outcome");
                     Check(SUCCEEDED(set) && afterSort.reason == fasticc::ExplorerOrderWindowReason::SortChanged,
                         "actual Explorer sorting change stops extension");
-                    std::cout << "LIVE_SORT_CHANGED_REJECT=PASS\n";
+                    Check(refreshed.usable() && refreshed.items[refreshed.currentWindowOffset].displayPath == refresh.currentPath,
+                        "sort reversal reacquires around viewer current without changing Explorer selection");
+                    std::cout << "LIVE_SORT_CHANGED_REJECT=PASS REACQUIRE_CURRENT=PASS\n";
                 }
                 CoUninitialize();
             }

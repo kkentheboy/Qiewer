@@ -120,8 +120,10 @@ struct ExplorerOrderWindowRequest {
     std::wstring currentPath;
     // The HWND is captured by the startup caller while the original Explorer
     // window is foreground.  The scan worker validates it against the live
-    // Shell view and never guesses from directory equality alone.
+    // Shell view. Only explicit internal Open permits directory-source discovery.
     std::uintptr_t sourceWindowHandle = 0u;
+    // Explicit internal Open follows one unambiguous matching Explorer directory.
+    bool discoverDirectorySource = false;
     std::size_t targetWindowSize = kExplorerOrderWindowTargetSize;
     std::size_t backwardLimit = kExplorerOrderWindowBackwardLimit;
     std::size_t forwardLimit = kExplorerOrderWindowForwardLimit;
@@ -130,6 +132,10 @@ struct ExplorerOrderWindowRequest {
     // extended.  The old center path/index and sort signature are provenance
     // checks; they do not retain any COM object.
     bool extend = false;
+    // Validate retained source/sort metadata without reading another path window.
+    bool validateOnly = false;
+    // Reacquire around the viewer current item after a verified sort change.
+    bool refreshCurrent = false;
     bool extendForward = true;
     std::size_t previousWindowStartIndex = kExplorerOrderWindowInvalidIndex;
     std::size_t previousWindowEndIndex = kExplorerOrderWindowInvalidIndex;
@@ -153,6 +159,8 @@ struct ExplorerOrderWindow {
     std::wstring directory;
     std::wstring currentPath;
     std::wstring sortSignature;
+    std::wstring sourceAnchorPath;
+    std::size_t sourceAnchorIndex = kExplorerOrderWindowInvalidIndex;
     std::uintptr_t sourceWindowHandle = 0u;
     std::size_t totalItemCount = 0u;
     std::size_t windowStartIndex = 0u;

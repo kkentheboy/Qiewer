@@ -265,6 +265,13 @@ sort/group, item count and the previous current index/path, including after read
 Failure, closed source or an exhausted known order boundary falls back explicitly
 to local order; accepted navigation is preserved. These sizes are adjustable
 policy values, not product invariants or numbers of images to predecode.
+New navigation bursts also validate source metadata on the existing order executor;
+unchanged sorting retains the window without rereading paths/identities. Changed
+sort/group metadata reacquires a bounded window around the viewer current item.
+Explicit internal Open follows the sole matching Explorer directory view. Locating
+an unselected current item may stream view-order PIDLs in cancellable batches;
+it retains neither a full-folder path snapshot nor COM objects. Startup provenance
+still requires its captured source and selected/focused opened item.
 
 `tools/test_raster_viewport_navigation.py` runs bounded project-local real-sample
 checks with the existing controlled-GUI mode. That mode also excludes cross-window

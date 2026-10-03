@@ -450,6 +450,9 @@ public:
     const ExplorerOrderWindow& OrderWindow() const noexcept { return orderWindow_; }
     void SetOrderSource(std::uintptr_t window) noexcept { orderSource_ = window; }
     std::uintptr_t OrderSource() const noexcept { return orderSource_; }
+    void SetDirectoryOrderSource(bool value) noexcept { directoryOrderSource_ = value; }
+    bool TakeDirectoryOrderSource() noexcept { return std::exchange(directoryOrderSource_, false); }
+    void BindOrderSource(std::uintptr_t window) noexcept { orderContext_.request.sourceWindowHandle = window; }
     const ExplorerOrderWork& OrderContext() const noexcept { return orderContext_; }
     void SetOrderContext(ExplorerOrderWork work) { orderContext_ = std::move(work); orderWindow_ = {}; }
     void ReplaceNavigationIndex(std::unordered_map<LogicalPathKey, std::size_t> index) {
@@ -730,6 +733,7 @@ private:
     std::condition_variable scanCondition_;
     std::thread scanThread_;
     bool stopScanWorker_ = false;
+    bool directoryOrderSource_ = false;
     ExplorerOrderWindow orderWindow_;
     std::unordered_map<LogicalPathKey, std::size_t> navigationIndex_;
     ExplorerOrderWork orderContext_;

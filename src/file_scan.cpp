@@ -810,6 +810,7 @@ std::vector<DigitRun> FindDigitRuns(const std::wstring& stem) {
 }
 
 struct ExplorerViewHandles {
+    std::uintptr_t windowHandle = 0u;
     IDispatch* dispatch = nullptr;
     IServiceProvider* serviceProvider = nullptr;
     IShellBrowser* shellBrowser = nullptr;
@@ -825,6 +826,7 @@ struct ExplorerViewHandles {
     ExplorerViewHandles(const ExplorerViewHandles&) = delete;
     ExplorerViewHandles& operator=(const ExplorerViewHandles&) = delete;
     void MoveFrom(ExplorerViewHandles& other) {
+        std::swap(windowHandle, other.windowHandle);
         std::swap(dispatch, other.dispatch); std::swap(serviceProvider, other.serviceProvider);
         std::swap(shellBrowser, other.shellBrowser); std::swap(shellView, other.shellView);
         std::swap(folderView, other.folderView); std::swap(folderView2, other.folderView2);
@@ -965,6 +967,41 @@ bool FolderViewItemPath(
     return !path.empty();
 }
 
+// Locate only the current PIDL in view order; never materialize all folder paths.
+bool FindExplorerCurrentIndex(ExplorerViewHandles& view, const std::wstring& path,
+    std::size_t count, std::size_t& index, const std::wstring& capturedCwd,
+    PathCasePolicy casePolicy, const std::function<bool()>& cancelled) {
+    index = kExplorerOrderWindowInvalidIndex;
+    auto name = std::filesystem::path(path).filename().wstring();
+    PIDLIST_RELATIVE target = nullptr;
+    if (FAILED(view.shellFolder->ParseDisplayName(nullptr, nullptr, name.data(), nullptr, &target, nullptr)) || !target) {
+        if (target) CoTaskMemFree(target);
+        return false;
+    }
+    IEnumIDList* items = nullptr;
+    const HRESULT hr = view.folderView->Items(SVGIO_ALLVIEW | SVGIO_FLAG_VIEWORDER, IID_PPV_ARGS(&items));
+    if (SUCCEEDED(hr) && items) {
+        std::size_t offset = 0;
+        while (offset < count && !(cancelled && cancelled())) {
+            PITEMID_CHILD batch[128]{};
+            ULONG fetched = 0;
+            const HRESULT next = items->Next(static_cast<ULONG>(std::size(batch)), batch, &fetched);
+            for (ULONG i = 0; i < fetched; ++i) {
+                if (index == kExplorerOrderWindowInvalidIndex && ILIsEqual(batch[i], target)) index = offset + i;
+                CoTaskMemFree(batch[i]);
+            }
+            offset += fetched;
+            if (index != kExplorerOrderWindowInvalidIndex || next != S_OK || fetched == 0) break;
+        }
+    }
+    ReleaseCom(items);
+    CoTaskMemFree(target);
+    if (index >= count || (cancelled && cancelled())) return false;
+    std::wstring observed;
+    return FolderViewItemPath(view.folderView, view.folderView2, view.shellFolder,
+        static_cast<int>(index), observed) && SameLogicalExplorerPath(observed, path, capturedCwd, casePolicy);
+}
+
 bool BuildExplorerSortSignature(IFolderView2* folderView2, std::wstring& signature) {
     signature.clear();
     if (!folderView2) return false;
@@ -1006,7 +1043,7 @@ bool AcquireExplorerViewForSource(
     ExplorerOrderWindowReason& reason,
     const std::function<bool()>& shouldCancel) {
     reason = ExplorerOrderWindowReason::InvalidRequest;
-    if (request.sourceWindowHandle == 0u || request.directory.empty()) {
+    if ((request.sourceWindowHandle == 0u && !request.discoverDirectorySource) || request.directory.empty()) {
         reason = request.sourceWindowHandle == 0u
             ? ExplorerOrderWindowReason::NoSourceWindow
             : ExplorerOrderWindowReason::InvalidRequest;
@@ -1059,13 +1096,14 @@ bool AcquireExplorerViewForSource(
 
         HWND observedWindow = nullptr;
         if (!DispatchWindowHandle(dispatch, observedWindow) ||
-            !SameExplorerWindow(observedWindow, requestedWindow)) {
+            (requestedWindow && !SameExplorerWindow(observedWindow, requestedWindow))) {
             ReleaseCom(dispatch);
             continue;
         }
         sawSourceWindow = true;
 
         ExplorerViewHandles candidate;
+        candidate.windowHandle = reinterpret_cast<std::uintptr_t>(observedWindow);
         candidate.dispatch = dispatch;
         dispatch = nullptr;
         if (!AcquireTopLevelShellView(candidate.dispatch, &candidate.serviceProvider,
@@ -1259,7 +1297,7 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
     ComApartment apartment;
     if (!apartment.usable()) { result.reason = ExplorerOrderWindowReason::ComUnavailable; return result; }
 
-    if (request.directory.empty() || request.sourceWindowHandle == 0u ||
+    if (request.directory.empty() || (request.sourceWindowHandle == 0u && !request.discoverDirectorySource) ||
         request.currentPath.empty()) {
         result.reason = request.sourceWindowHandle == 0u
             ? ExplorerOrderWindowReason::NoSourceWindow
@@ -1279,6 +1317,7 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
         result.reason = reason;
         return result;
     }
+    result.sourceWindowHandle = view.windowHandle;
 
     int itemCount = 0;
     if (FAILED(view.folderView->ItemCount(SVGIO_ALLVIEW, &itemCount)) || itemCount <= 0) {
@@ -1302,12 +1341,22 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
         if (!BuildExplorerSortSignature(view.folderView2, finalSort) || finalSort != result.sortSignature) {
             result.reason = ExplorerOrderWindowReason::SortChanged; return false;
         }
+        if (request.discoverDirectorySource) {
+            std::wstring current;
+            const auto index = request.extend ? request.previousCenterIndex : result.currentExplorerIndex;
+            const auto& expected = request.extend ? request.previousCenterPath : request.currentPath;
+            if (!FolderViewItemPath(view.folderView, view.folderView2, view.shellFolder, static_cast<int>(index), current) ||
+                !SameLogicalExplorerPath(current, expected, capturedCwd, casePolicy)) {
+                result.reason = ExplorerOrderWindowReason::ViewChanged; return false;
+            }
+            return true;
+        }
         auto source = request;
-        if (request.extend) source.currentPath = request.sourceAnchorPath;
+        source.currentPath = request.extend ? request.sourceAnchorPath : result.sourceAnchorPath;
         std::size_t index = kExplorerOrderWindowInvalidIndex;
         if (!ValidateFocusedAndSelectedCurrent(source, view, capturedCwd, casePolicy, itemCount,
                 index, reason, shouldCancel)) { result.reason = reason; return false; }
-        if (index != (request.extend ? request.sourceAnchorIndex : result.currentExplorerIndex)) {
+        if (index != (request.extend ? request.sourceAnchorIndex : result.sourceAnchorIndex)) {
             result.reason = ExplorerOrderWindowReason::ViewChanged; return false;
         }
         return true;
@@ -1315,22 +1364,42 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
 
     if (!request.extend) {
         std::size_t focusedIndex = kExplorerOrderWindowInvalidIndex;
-        if (!ValidateFocusedAndSelectedCurrent(
-                request, view, capturedCwd, casePolicy, itemCount,
+        auto source = request;
+        if (request.refreshCurrent && !request.discoverDirectorySource) source.currentPath = request.sourceAnchorPath;
+        if (!request.discoverDirectorySource && !ValidateFocusedAndSelectedCurrent(
+                source, view, capturedCwd, casePolicy, itemCount,
                 focusedIndex, reason, shouldCancel)) {
             result.reason = reason;
-            ReleaseExplorerViewHandles(view);
             return result;
         }
-        const ExplorerOrderWindowRange range = ComputeExplorerOrderWindowRange(
+        result.sourceAnchorPath = request.discoverDirectorySource ? L"" : source.currentPath;
+        result.sourceAnchorIndex = focusedIndex;
+        if (request.discoverDirectorySource || request.refreshCurrent) {
+            int focus = -1;
+            std::wstring focusedPath;
+            if (SUCCEEDED(view.folderView->GetFocusedItem(&focus)) && focus >= 0 &&
+                FolderViewItemPath(view.folderView, view.folderView2, view.shellFolder, focus, focusedPath) &&
+                SameLogicalExplorerPath(focusedPath, request.currentPath, capturedCwd, casePolicy)) {
+                focusedIndex = static_cast<std::size_t>(focus);
+            } else if (!FindExplorerCurrentIndex(view, request.currentPath, result.totalItemCount, focusedIndex,
+                           capturedCwd, casePolicy, shouldCancel)) {
+                result.reason = shouldCancel && shouldCancel() ? ExplorerOrderWindowReason::Cancelled
+                    : ExplorerOrderWindowReason::CurrentItemMismatch;
+                return result;
+            }
+        }
+        ExplorerOrderWindowRange range = ComputeExplorerOrderWindowRange(
             result.totalItemCount, focusedIndex,
             request.targetWindowSize, request.backwardLimit, request.forwardLimit);
         if (range.endIndex <= range.beginIndex ||
             !ReadExplorerOrderRange(view, range.beginIndex, range.endIndex,
                 result.items, reason, shouldCancel)) {
             result.reason = reason;
-            ReleaseExplorerViewHandles(view);
             return result;
+        }
+        if (!SameLogicalExplorerPath(result.items[focusedIndex - range.beginIndex].displayPath,
+                request.currentPath, capturedCwd, casePolicy)) {
+            result.items.clear(); result.reason = ExplorerOrderWindowReason::ViewChanged; return result;
         }
         for (auto& item : result.items)
             item.logicalPathKey = MakeLogicalPathKey(item.displayPath, capturedCwd, casePolicy);
@@ -1372,8 +1441,8 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
     ExplorerOrderWindowRequest sourceCheck = request;
     sourceCheck.currentPath = request.sourceAnchorPath;
     std::size_t sourceFocused = kExplorerOrderWindowInvalidIndex;
-    if (!ValidateFocusedAndSelectedCurrent(sourceCheck, view, capturedCwd, casePolicy,
-            itemCount, sourceFocused, reason, shouldCancel) || sourceFocused != request.sourceAnchorIndex) {
+    if (!request.discoverDirectorySource && (!ValidateFocusedAndSelectedCurrent(sourceCheck, view, capturedCwd, casePolicy,
+            itemCount, sourceFocused, reason, shouldCancel) || sourceFocused != request.sourceAnchorIndex)) {
         result.reason = reason == ExplorerOrderWindowReason::InvalidRequest
             ? ExplorerOrderWindowReason::ViewChanged : reason;
         ReleaseExplorerViewHandles(view);
@@ -1387,6 +1456,12 @@ ExplorerOrderWindow AcquireExplorerOrderWindow(
             capturedCwd, casePolicy)) {
         result.reason = ExplorerOrderWindowReason::ViewChanged;
         ReleaseExplorerViewHandles(view);
+        return result;
+    }
+
+    if (request.validateOnly) {
+        if (!validateRead()) return result;
+        result.reason = ExplorerOrderWindowReason::OrderWindowHit;
         return result;
     }
 

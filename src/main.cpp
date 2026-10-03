@@ -31441,7 +31441,7 @@ void RefreshUiFeedbackTicker() {
 
         if (GetOpenFileNameW(&dialog)) {
             if (IsCompareVisualMode()) StartCompareLoad(buffer.data(), compareTargetPane);
-            else OpenPath(buffer.data());
+            else OpenPath(buffer.data(), true);
         }
     }
 
@@ -31780,7 +31780,7 @@ void RefreshUiFeedbackTicker() {
         return CurrentFileUsesStandaloneViewer() || IsStandaloneFileViewerPath(requestedPath);
     }
 
-    void OpenPath(const std::wstring& requestedPath) {
+    void OpenPath(const std::wstring& requestedPath, bool followDirectoryExplorer = false) {
         if (ShouldOpenPathInNewWindow(requestedPath)) {
             if (!LaunchPathInNewQiewerWindow(requestedPath)) {
                 ShowToast(L"无法在新 Qiewer 窗口中打开文件");
@@ -31792,6 +31792,8 @@ void RefreshUiFeedbackTicker() {
             if (!replaceReason.empty()) ShowToast(replaceReason);
             return;
         }
+        folderBrowse_.SetDirectoryOrderSource(followDirectoryExplorer);
+        if (followDirectoryExplorer) folderBrowse_.SetOrderSource(0u);
         CancelEditWorkspacePreparation();
         // Path normalization, existence probing and RAW companion lookup can hit
         // slow removable/network storage. Reuse the startup resolver so ordinary
@@ -32006,6 +32008,8 @@ void RefreshUiFeedbackTicker() {
         order.request.currentPath = path;
         order.request.sourceWindowHandle = refresh ? 0u : folderBrowse_.OrderSource();
         folderBrowse_.SetOrderSource(0u);
+        order.request.discoverDirectorySource = folderBrowse_.TakeDirectoryOrderSource() && !refresh;
+        explorerOrderNavigationValidated_ = false;
         folderBrowse_.SetOrderContext(order);
         if (request.sortMode == fasticc::BrowseSortMode::FollowExplorer && !refresh &&
             BrowseContentKindForPath(path) == BrowseContentKind::Image2D) {
@@ -36822,8 +36826,15 @@ void RefreshUiFeedbackTicker() {
                 *toolbarRotationAutoSave_.deferredTarget < files_.size()
             ? *toolbarRotationAutoSave_.deferredTarget
             : currentIndex_;
-        if (explorerOrderPending_ && !folderBrowse_.OrderWindow().usable() &&
-            folderBrowse_.OrderContext().request.sourceWindowHandle != 0u) {
+        if (explorerOrderPending_ && (!folderBrowse_.OrderWindow().usable() || pendingInitialNavigationDirection_ != 0) &&
+            (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
+                folderBrowse_.OrderContext().request.discoverDirectorySource)) {
+            pendingInitialNavigationDirection_ = direction;
+            return;
+        }
+        const bool validated = std::exchange(explorerOrderNavigationValidated_, false);
+        if (!validated && fasticc::AdvanceBrowseNavigation(navigationState_, direction, GetTickCount64()).burstCount <= 1 &&
+                MaybeExtendExplorerOrder(direction, true)) {
             pendingInitialNavigationDirection_ = direction;
             return;
         }
@@ -56203,6 +56214,7 @@ private:
 
     fasticc::UiPayloadMailbox<ExplorerOrderAsyncResult> explorerOrderMailbox_;
     bool explorerOrderPending_ = false;
+    bool explorerOrderNavigationValidated_ = false;
     std::wstring explorerSourceAnchorPath_;
     std::size_t explorerSourceAnchorIndex_ = fasticc::kExplorerOrderWindowInvalidIndex;
     bool fitMode_ = true;
@@ -57633,6 +57645,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetCurrentProcessExplicitAppUserModelID(L"Qiewer.App");
     ViewerApp app;
     app.SetPossibleExplorerSource(possibleExplorerSource);
+    if (ControlledGuiValidationMode()) {
+        wchar_t source[32]{};
+        if (GetEnvironmentVariableW(L"QIEWER_TEST_ORDER_HWND", source, static_cast<DWORD>(std::size(source))) > 0u)
+            app.SetPossibleExplorerSource(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(_wcstoui64(source, nullptr, 10))));
+    }
     if (postInstallDefaultApps) app.SetPostInstallDefaultApps(true);
     if (startupComparePaths.size() >= 2u) app.SetStartupComparePaths(std::move(startupComparePaths));
     const HRESULT hr = app.Initialize(instance);
