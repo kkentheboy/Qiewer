@@ -21570,6 +21570,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ClearGpuFrameCache() {
+        currentBitmapPayload_.reset();
         imageCache_.ClearGpuFrames([](ID2D1Bitmap* bitmap) {
             SafeRelease(bitmap);
         });
@@ -21599,7 +21600,7 @@ void RefreshUiFeedbackTicker() {
             ? imageCache_.PeekNativeGpuFrame(LogicalCacheKey(path), found)
             : imageCache_.PeekGpuFrame(LogicalCacheKey(path), found);
         if (!cached || found.sequence || !found.bitmap ||
-            found.width != image->width || found.height != image->height) {
+            !MatchesGpuFramePayload(found, image)) {
             return false;
         }
         FileIdentityRecord queriedIdentity{};
@@ -21616,6 +21617,7 @@ void RefreshUiFeedbackTicker() {
         if (!touchedReady || !touched.bitmap) return false;
         touched.bitmap->AddRef();
         *output = touched.bitmap;
+        fasticc::AppendDiagnosticLogVerbose(L"GPU_HIT", L"path=" + path);
         return true;
     }
 
@@ -21627,6 +21629,7 @@ void RefreshUiFeedbackTicker() {
         if (!AcquireNormalGpuBitmap(path, image, &replacement, knownIdentity) || !replacement) return false;
         ReleaseCurrentImagePresentation();
         bitmap_ = replacement;
+        currentBitmapPayload_ = image;
         imageCache_.SetCurrentCachePath(LogicalCacheKey(path));
         return true;
     }
@@ -21647,42 +21650,60 @@ void RefreshUiFeedbackTicker() {
             : imageCache_.PeekGpuFrame(LogicalCacheKey(path), existing);
         if (hasExisting) {
             if (!existing.sequence && existing.bitmap &&
-                existing.width == image->width && existing.height == image->height &&
-                existing.identity.valid && SameFileIdentity(identity, existing.identity)) {
+                existing.identity.valid && SameFileIdentity(identity, existing.identity) &&
+                MatchesGpuFramePayload(existing, image)) {
                 GpuFrameEntry touched{};
                 const bool touchedReady = nativeDetail
                     ? imageCache_.TouchNativeGpuFrame(LogicalCacheKey(path), touched)
                     : imageCache_.TouchGpuFrame(LogicalCacheKey(path), touched);
-                return touchedReady && touched.bitmap != nullptr;
+                if (touchedReady && touched.bitmap != nullptr) {
+                    fasticc::AppendDiagnosticLogVerbose(L"GPU_TOUCH", L"path=" + path);
+                    return true;
+                }
             }
             // An identity mismatch invalidates both quality levels. A mere size
-            // mismatch only replaces the selected quality slot below.
+            // or payload mismatch only replaces the selected quality slot below.
             if (!existing.identity.valid || !SameFileIdentity(identity, existing.identity)) {
                 RemoveGpuFrameCacheEntry(path);
             }
         }
         ID2D1Bitmap* uploaded = nullptr;
+        auto currentPayload = currentBitmapPayload_.lock();
         if (LogicalCacheKey(path) == LogicalCacheKey(CurrentSourcePath()) && bitmap_ &&
+            currentPayload && currentPayload.get() == image.get() &&
             bitmap_->GetPixelSize().width == image->width && bitmap_->GetPixelSize().height == image->height) {
             uploaded = bitmap_;
             uploaded->AddRef();
         } else if (FAILED(CreateBitmapForImage(*image, &uploaded)) || !uploaded) {
             return false;
         }
-        GpuFrameEntry entry;
+        GpuFrameEntry entry{};
         entry.bitmap = uploaded;
         entry.width = image->width;
         entry.height = image->height;
-        entry.bytes = static_cast<size_t>(image->width) * image->height * 4u;
+        entry.bytes = static_cast<std::uint64_t>(image->width) * static_cast<std::uint64_t>(image->height) * 4ull;
         entry.identity = identity;
         entry.sequence = false;
         entry.nativeDetail = nativeDetail;
+        entry.payloadBinding = image;
+        entry.payloadAddress = static_cast<const void*>(image.get());
+        entry.displayProxy = image->displayProxy;
+        entry.sourceWidth = image->sourceWidth;
+        entry.sourceHeight = image->sourceHeight;
+        entry.maximumDecodedEdge = image->maximumDecodedEdge;
+        entry.fromPsdPreview = image->fromPsdPreview;
+        entry.fromRawPreview = image->fromRawPreview;
+        entry.usedEmbeddedIcc = image->usedEmbeddedIcc;
+        entry.ignoredBrokenIcc = image->ignoredBrokenIcc;
+        entry.displayPrepared = !image->displayPixels.empty();
         imageCache_.StoreGpuFrame(LogicalCacheKey(path), entry, [](ID2D1Bitmap* bitmap) { SafeRelease(bitmap); });
         TrimGpuFrameCache();
+        fasticc::AppendDiagnosticLogVerbose(L"GPU_UPLOAD", L"path=" + path);
         return nativeDetail ? imageCache_.HasNativeGpuFrame(LogicalCacheKey(path)) : imageCache_.HasGpuFrame(LogicalCacheKey(path));
     }
 
     void ReleaseCurrentImagePresentation() noexcept {
+        currentBitmapPayload_.reset();
         normalTiledPresentation_.Reset();
         SafeRelease(bitmap_);
     }
@@ -32833,6 +32854,7 @@ void RefreshUiFeedbackTicker() {
         }
         ReleaseCurrentImagePresentation();
         bitmap_ = finalBitmap;
+        currentBitmapPayload_ = image;
         currentImage_ = image;
         currentImageMatchesSource_ = true;
         displayedSourceIdentity_ = identity;
@@ -32959,6 +32981,7 @@ void RefreshUiFeedbackTicker() {
         if (SUCCEEDED(hr) && preparedBitmap) {
             ReleaseCurrentImagePresentation();
             bitmap_ = preparedBitmap;
+            currentBitmapPayload_ = image;
             preparedBitmap = nullptr;
             normalTiledPresentation_ = std::move(preparedTiledPresentation);
             currentImage_ = image;
@@ -33186,6 +33209,7 @@ void RefreshUiFeedbackTicker() {
         const bool animatedReplacement = result->image->IsAnimated();
         ReleaseCurrentImagePresentation();
         bitmap_ = replacementBitmap;
+        currentBitmapPayload_ = result->image;
         currentImage_ = result->image;
         currentImageMatchesSource_ = true;
         // Native residency is independent from the retained browse proxy. Ordinary
@@ -33203,6 +33227,7 @@ void RefreshUiFeedbackTicker() {
             // The stable-gate branch returns immediately after this atomic detail
             // commit. Preserve the existing PSD bounded-composite reuse behavior.
             StoreCachedImage(result->path, result->image, &result->identity);
+            (void)CacheNormalGpuBitmap(result->path, result->image, &result->identity);
             fasticc::AppendDiagnosticLogVerbose(
                 L"PSD_CACHE_STORE",
                 L"edge=" + std::to_wstring(result->image->maximumDecodedEdge) +
@@ -38378,6 +38403,7 @@ void RefreshUiFeedbackTicker() {
             }
             ReleaseCurrentImagePresentation();
             bitmap_ = prepared;
+            currentBitmapPayload_ = proxy;
         }
 
         currentImage_ = proxy;
@@ -55862,6 +55888,10 @@ void StartCustomCompression() {
         // still validate here because correctness at the write boundary wins.
         const FileIdentityRecord identity = knownIdentity && knownIdentity->valid
             ? *knownIdentity : QueryFileIdentity(path);
+        const FileIdentityRecord oldIdentity = imageCache_.CachedIdentitySnapshot(LogicalCacheKey(path));
+        if (oldIdentity.valid && identity.valid && !SameFileIdentity(oldIdentity, identity)) {
+            RemoveGpuFrameCacheEntry(path);
+        }
         if (identity.valid && !identity.logicalPathKey.empty()) {
             fasticc::FolderFileFingerprint fingerprint;
             fingerprint.path = path;
@@ -56045,6 +56075,7 @@ private:
     ID2D1HwndRenderTarget* renderTarget_ = nullptr;
     std::vector<std::pair<D2D1_COLOR_F, ID2D1SolidColorBrush*>> solidBrushCache_;
     ID2D1Bitmap* bitmap_ = nullptr;
+    std::weak_ptr<const DecodedImage> currentBitmapPayload_{};
     D2dTiledPresentation normalTiledPresentation_{};
     struct PendingForegroundPresentation {
         bool active = false;

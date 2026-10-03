@@ -52,7 +52,53 @@ struct GpuFrameEntry {
     FileIdentityRecord identity{};
     bool sequence = false;
     bool nativeDetail = false;
+
+    std::weak_ptr<const DecodedImage> payloadBinding{};
+    const void* payloadAddress = nullptr;
+    bool displayProxy = false;
+    std::uint32_t sourceWidth = 0;
+    std::uint32_t sourceHeight = 0;
+    std::uint32_t maximumDecodedEdge = 0;
+    bool fromPsdPreview = false;
+    bool fromRawPreview = false;
+    bool usedEmbeddedIcc = false;
+    bool ignoredBrokenIcc = false;
+    bool displayPrepared = false;
 };
+
+inline bool MatchesGpuFrameVariant(
+    const GpuFrameEntry& entry,
+    const DecodedImage& image) noexcept {
+    if (entry.width != image.width || entry.height != image.height) return false;
+    if (entry.displayProxy != image.displayProxy) return false;
+    if (entry.sourceWidth != image.sourceWidth || entry.sourceHeight != image.sourceHeight) return false;
+    if (entry.maximumDecodedEdge != image.maximumDecodedEdge) return false;
+    if (entry.fromPsdPreview != image.fromPsdPreview) return false;
+    if (entry.fromRawPreview != image.fromRawPreview) return false;
+    if (entry.usedEmbeddedIcc != image.usedEmbeddedIcc) return false;
+    if (entry.ignoredBrokenIcc != image.ignoredBrokenIcc) return false;
+    const bool imageDisplayPrepared = !image.displayPixels.empty();
+    if (entry.displayPrepared != imageDisplayPrepared) return false;
+    return true;
+}
+
+inline bool MatchesGpuFramePayload(
+    const GpuFrameEntry& entry,
+    const std::shared_ptr<DecodedImage>& image) noexcept {
+    if (!image) return false;
+    if (!MatchesGpuFrameVariant(entry, *image)) return false;
+    auto locked = entry.payloadBinding.lock();
+    if (locked) {
+        return locked.get() == image.get();
+    }
+    if (entry.payloadAddress != nullptr && entry.payloadAddress != static_cast<const void*>(image.get())) {
+        return false;
+    }
+    if (image->fromPsdPreview || entry.fromPsdPreview || image->fromRawPreview || entry.fromRawPreview) {
+        return false;
+    }
+    return true;
+}
 
 struct GpuStoreResult {
     bool replaced = false;
@@ -135,24 +181,26 @@ public:
         if (proxyQuality) {
             const auto resident = cpuProxyCache_.find(path);
             if (resident != cpuProxyCache_.end() && resident->second &&
-                !image->editPreview && !image->fromPsdPreview && !image->fromRawPreview && !image->sequenceProxy &&
-                !resident->second->editPreview && !resident->second->fromPsdPreview &&
+                !image->editPreview && !image->fromRawPreview && !image->sequenceProxy &&
+                !resident->second->editPreview &&
                 !resident->second->fromRawPreview && !resident->second->sequenceProxy &&
                 !resident->second->progressiveDraft &&
                 resident->second->sourceWidth == image->sourceWidth &&
                 resident->second->sourceHeight == image->sourceHeight &&
                 resident->second->width >= image->width && resident->second->height >= image->height &&
-                (resident->second->width > image->width || resident->second->height > image->height)) {
-                // A late FastView must not downgrade a resident Viewport Ready slot.
+                (resident->second->width > image->width || resident->second->height > image->height ||
+                 (resident->second->maximumDecodedEdge > image->maximumDecodedEdge && image->maximumDecodedEdge != 0u))) {
+                // A late FastView or smaller proxy must not downgrade a resident Viewport Ready slot.
                 cacheLastUse_[path] = ++cacheUseCounter_;
                 if (makeCurrent) currentCachePath_ = path;
                 return;
             }
-            // A bounded proxy remains resident even after Native arrives. It is the
+            // Retain the proxy even if a full-size version was cached: it's a
             // fast-browse/pressure fallback and must not be overwritten by Full.
             cpuProxyCache_[path] = image;
             if (existing == cpuCache_.end() || !existing->second ||
-                existing->second->displayProxy || existing->second->sequenceProxy) {
+                ((existing->second->displayProxy || existing->second->sequenceProxy) &&
+                 (existing->second->width <= image->width && existing->second->height <= image->height))) {
                 cpuCache_[path] = image;
             }
         } else {

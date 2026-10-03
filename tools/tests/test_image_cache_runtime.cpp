@@ -332,4 +332,65 @@ int main() {
     assert(sequenceCleared.removedEntries == 1u);
     assert(sequenceCleared.removedReadySequenceFrames == 1u);
     assert(released == 5);
+    // B2: Payload binding & rendition metadata validation
+    {
+        auto img1 = std::make_shared<fasticc::DecodedImage>();
+        img1->width = 1920; img1->height = 1080;
+        img1->sourceWidth = 3840; img1->sourceHeight = 2160;
+        img1->maximumDecodedEdge = 1920;
+        img1->fromPsdPreview = true;
+        img1->displayProxy = true;
+        img1->displayPixels = {1, 2, 3, 4};
+
+        fasticc::GpuFrameEntry gpuEntry{};
+        gpuEntry.bitmap = reinterpret_cast<ID2D1Bitmap*>(10u);
+        gpuEntry.width = 1920;
+        gpuEntry.height = 1080;
+        gpuEntry.bytes = 1920 * 1080 * 4;
+        gpuEntry.payloadBinding = img1;
+        gpuEntry.payloadAddress = img1.get();
+        gpuEntry.displayProxy = true;
+        gpuEntry.sourceWidth = 3840;
+        gpuEntry.sourceHeight = 2160;
+        gpuEntry.maximumDecodedEdge = 1920;
+        gpuEntry.fromPsdPreview = true;
+        gpuEntry.displayPrepared = true;
+
+        // Matches identical payload
+        assert(fasticc::MatchesGpuFramePayload(gpuEntry, img1));
+
+        // Different accepted image object with same dimensions must NOT match
+        auto img2 = std::make_shared<fasticc::DecodedImage>(*img1);
+        assert(img2.get() != img1.get());
+        assert(!fasticc::MatchesGpuFramePayload(gpuEntry, img2));
+
+        // Variant mismatch: full resolution composite vs proxy
+        auto imgComposite = std::make_shared<fasticc::DecodedImage>(*img1);
+        imgComposite->displayProxy = false;
+        assert(!fasticc::MatchesGpuFrameVariant(gpuEntry, *imgComposite));
+        assert(!fasticc::MatchesGpuFramePayload(gpuEntry, imgComposite));
+
+        // B2: PSD CPU cache downgrade protection
+        fasticc::ImageCacheRuntime psdCache;
+        fasticc::FileIdentityRecord psdId{};
+        psdId.valid = true;
+        psdId.normalizedPath = L"document.psd";
+        const auto psdKey = K(L"document.psd");
+
+        // Store high-resolution composite (1920x1080)
+        psdCache.StoreCpuImage(psdKey, img1, psdId, false);
+        assert(psdCache.LookupCpuImage(psdKey, psdId).image == img1);
+
+        // Attempt to store a late FastView / smaller proxy (720x405)
+        auto smallerPsd = std::make_shared<fasticc::DecodedImage>(*img1);
+        smallerPsd->width = 720;
+        smallerPsd->height = 405;
+        smallerPsd->maximumDecodedEdge = 720;
+        psdCache.StoreCpuImage(psdKey, smallerPsd, psdId, false);
+
+        // Must NOT downgrade the existing 1920x1080 composite!
+        auto cachedPsd = psdCache.LookupCpuImage(psdKey, psdId).image;
+        assert(cachedPsd == img1);
+        assert(cachedPsd->width == 1920 && cachedPsd->height == 1080);
+    }
 }
