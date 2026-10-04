@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace fasticc {
@@ -68,22 +69,28 @@ std::vector<int> BuildSettledWorkingSetOffsets(
 
 struct PendingNavigationIntent {
     std::uint64_t generation = 0u;
-    std::vector<int> steps;
+    std::int64_t stepDelta = 0;
+    std::uint64_t acceptedCount = 0u;
+    int lastDirection = 0;
 
     void Clear() noexcept {
         generation = 0u;
-        steps.clear();
+        stepDelta = 0;
+        acceptedCount = 0u;
+        lastDirection = 0;
     }
-    bool Empty() const noexcept { return steps.empty(); }
-    void Add(int direction, std::uint64_t currentGeneration) {
+    bool Empty() const noexcept { return acceptedCount == 0u; }
+    void Add(int direction, std::uint64_t currentGeneration) noexcept {
         if (direction == 0) return;
         if (generation != currentGeneration) {
+            Clear();
             generation = currentGeneration;
-            steps.clear();
         }
-        if (steps.size() < 32u) {
-            steps.push_back(direction);
-        }
+        const int normalized = direction < 0 ? -1 : 1;
+        if (normalized > 0 && stepDelta < (std::numeric_limits<std::int64_t>::max)()) ++stepDelta;
+        if (normalized < 0 && stepDelta > (std::numeric_limits<std::int64_t>::min)()) --stepDelta;
+        if (acceptedCount < (std::numeric_limits<std::uint64_t>::max)()) ++acceptedCount;
+        lastDirection = normalized;
     }
 };
 

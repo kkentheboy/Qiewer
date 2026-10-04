@@ -281,12 +281,14 @@
             ClearPendingNavigationSteps();
             return;
         }
-        auto steps = std::move(pendingNavigationIntent_.steps);
+        const std::int64_t stepDelta = pendingNavigationIntent_.stepDelta;
+        const std::uint64_t acceptedCount = pendingNavigationIntent_.acceptedCount;
+        const int lastDirection = pendingNavigationIntent_.lastDirection;
         ClearPendingNavigationSteps();
-        if (steps.empty()) return;
+        if (acceptedCount == 0u) return;
 
-        if (steps.size() == 1) {
-            Navigate(steps.front());
+        if (acceptedCount == 1u) {
+            Navigate(lastDirection);
             return;
         }
 
@@ -297,11 +299,12 @@
             ? *toolbarRotationAutoSave_.deferredTarget
             : currentIndex_;
 
-        int lastDirection = 0;
-        for (int step : steps) {
-            if (step == 0) continue;
-            lastDirection = step;
-            const auto explorerTarget = ExplorerNeighbourPath(files_[target], step < 0 ? -1 : 1);
+        const int replayDirection = stepDelta < 0 ? -1 : 1;
+        const std::uint64_t replayCount = stepDelta < 0
+            ? static_cast<std::uint64_t>(-(stepDelta + 1)) + 1u
+            : static_cast<std::uint64_t>(stepDelta);
+        for (std::uint64_t stepIndex = 0u; stepIndex < replayCount; ++stepIndex) {
+            const auto explorerTarget = ExplorerNeighbourPath(files_[target], replayDirection);
             if (explorerTarget && !explorerTarget->empty()) {
                 if (const auto index = NavigationIndexForPath(*explorerTarget)) {
                     target = *index;
@@ -310,10 +313,11 @@
             }
             if (explorerTarget && explorerTarget->empty()) {
                 folderBrowse_.OrderWindow() = {};
-                fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
             }
             for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
-                target = fasticc::WrapBrowseIndex(target, files_.size(), step);
+                target = fasticc::WrapBrowseIndex(target, files_.size(), replayDirection);
                 if (BrowseContentKindForPath(files_[target]) == targetKind) break;
             }
         }
@@ -333,12 +337,15 @@
             navigationNow - previousNavigationTick <= 700u
             ? static_cast<float>(std::clamp<ULONGLONG>(navigationNow - previousNavigationTick, 50u, 300u))
             : 250.0f;
-        const int effectiveDirection = lastDirection != 0 ? lastDirection : 1;
+        const int effectiveDirection = lastDirection != 0 ? lastDirection : replayDirection;
         InvalidateFastBrowseFeedbackForDirectionChange(effectiveDirection);
         const bool persistentVisualBurst = navigationKeyAutoRepeat_ && navigationHeldKey_ != 0;
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, effectiveDirection, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
-        navigationState_.burstCount += static_cast<int>(steps.size()) - 1;
+        const std::uint64_t extraAccepted = acceptedCount > 1u ? acceptedCount - 1u : 0u;
+        navigationState_.burstCount = std::min(
+            32, navigationState_.burstCount +
+                static_cast<int>(std::min<std::uint64_t>(extraAccepted, 32u)));
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         CancelPendingFullUpgrade();
 
@@ -350,7 +357,8 @@
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_INPUT",
                 L"serial=" + std::to_wstring(navigationActiveSerial_) +
-                L" steps=" + std::to_wstring(steps.size()) +
+                L" steps=" + std::to_wstring(acceptedCount) +
+                L" delta=" + std::to_wstring(stepDelta) +
                 L" from=" + std::to_wstring(previousIndex) +
                 L" to=" + std::to_wstring(target) +
                 L" path=" + files_[target]);

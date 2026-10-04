@@ -337,15 +337,22 @@ forwarding use that operation after native IME and the actual inner PDF/OCR tool
 
 ### Ordinary raster browse priorities and Explorer path windows
 
-The current image reaches Viewport Ready first. Confirmed immediate neighbours
-in both directions precede the next two or three directional neighbours during
-rapid navigation. Idle current Native is lower priority: it requires current and
-immediate ordinary neighbours ready, no navigation/foreground interaction and
-available existing peak-memory admission. Farther reconstructable work follows.
-This policy uses existing foreground, upgrade and prefetch lanes and budgets.
+The current image reaches Viewport Ready first. While accepted navigation is still
+unsettled, Qiewer does not build a complete directional window for every passed
+image; latest-wins current presentation remains P0 and stale distant work yields.
+After the existing browse-settle authority fires, ordinary raster browsing builds
+one hardware-adaptive sliding working set. With 64 GiB total RAM and healthy
+available memory, the anchor is eight images ahead and four behind. The nearest
+two usable neighbours on each side form the hot ring (N±1/N±2); they reach
+Viewport Ready and receive stronger protection before the remaining warm window.
+The working set slides incrementally and reuses resident overlap rather than
+redecoding the whole window after each settled step.
 
-Idle Native uses Background execution, preserves adjacent prefetch and commits
-only to CPU detail residency when Fit already meets viewport demand. Explicit
+Idle current Native is lower priority: it requires the current Viewport Ready
+presentation, all existing hot-ring N±1/N±2 entries Viewport Ready, settled
+navigation, no foreground/interaction conflict and resource admission. It does
+not wait for the entire warm 8/4 window. Idle Native uses Background execution
+and commits only to CPU detail residency when Fit already meets viewport demand. Explicit
 100 percent/zoom/edit demand retains the existing preemption and stable commit
 path. Navigation immediately supersedes old work using existing generations,
 upgrade epochs, queue replacement, synchronous-I/O interruption and cooperative

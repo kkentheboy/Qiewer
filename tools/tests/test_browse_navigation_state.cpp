@@ -73,14 +73,16 @@ int main() {
     Check(intent.Empty(), "initial intent must be empty");
     intent.Add(1, 10u);
     intent.Add(1, 10u);
-    Check(intent.steps == std::vector<int>({1, 1}), "Right, Right must queue 2 steps");
-    Check(fasticc::ReplayNavigationSteps(0, 10, intent.steps) == 2u,
+    Check(intent.stepDelta == 2 && intent.acceptedCount == 2u && intent.lastDirection == 1,
+        "Right, Right must accumulate 2 accepted steps without a fixed-size queue");
+    Check(fasticc::ReplayNavigationSteps(0, 10, {1, 1}) == 2u,
         "Right, Right from 0 in 10 items must land on index 2");
 
-    // Right, Right, Left: net +1, proving it doesn't only keep the last Left
+    // Right, Right, Left: net +1 while preserving accepted count and last direction.
     intent.Add(-1, 10u);
-    Check(intent.steps == std::vector<int>({1, 1, -1}), "Right, Right, Left must retain all 3 steps");
-    Check(fasticc::ReplayNavigationSteps(0, 10, intent.steps) == 1u,
+    Check(intent.stepDelta == 1 && intent.acceptedCount == 3u && intent.lastDirection == -1,
+        "Right, Right, Left must retain net target and final direction");
+    Check(fasticc::ReplayNavigationSteps(0, 10, {1, 1, -1}) == 1u,
         "Right, Right, Left must resolve to index 1, not -1/9");
 
     // Wrap boundary replay
@@ -91,12 +93,14 @@ int main() {
 
     // Generation replacement invalidates previous pending intent
     intent.Add(1, 11u);
-    Check(intent.steps == std::vector<int>({1}) && intent.generation == 11u,
+    Check(intent.stepDelta == 1 && intent.acceptedCount == 1u &&
+          intent.lastDirection == 1 && intent.generation == 11u,
         "new scan generation clears previous generation's intent");
 
-    // Bounded capacity
+    // Bounded-memory accumulator must never silently drop accepted navigation.
     for (int i = 0; i < 50; ++i) intent.Add(1, 11u);
-    Check(intent.steps.size() == 32u, "intent steps must be bounded at 32");
+    Check(intent.stepDelta == 51 && intent.acceptedCount == 51u,
+        "more than 32 accepted steps must be represented without loss");
 
     intent.Clear();
     Check(intent.Empty() && intent.generation == 0u, "Clear resets intent");
