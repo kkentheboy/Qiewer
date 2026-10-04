@@ -31265,6 +31265,177 @@ void RefreshUiFeedbackTicker() {
         return;
     }
 
+    void HandleAdvancedPreview2DKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'O') { OpenDialog(); return; }
+        if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
+        if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
+        if (!control && key == '1') { advancedPreviewHost_.ActualBrowse2D(); return; }
+        if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
+            advancedPreviewHost_.Zoom(static_cast<float>(WHEEL_DELTA)); return;
+        }
+        if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
+            advancedPreviewHost_.Zoom(static_cast<float>(-WHEEL_DELTA)); return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+
+        // Passive Preview2D exposes only browse navigation after its own
+        // viewport controls. Do not fall through into Normal edit/clipboard
+        // shortcuts just because a navigation key was pressed.
+        if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
+
+        const bool configuredPrevious =
+            ShortcutMatches(settings_.shortcutPrevious, key);
+        const bool configuredNext =
+            ShortcutMatches(settings_.shortcutNext, key);
+        const bool fixedPreviousAlias =
+            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+        const bool fixedNextAlias =
+            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+        if (configuredPrevious || configuredNext || fixedPreviousAlias || fixedNextAlias) {
+            BeginBrowseKeyHold(key);
+        }
+        if (configuredPrevious) { Navigate(-1); return; }
+        if (configuredNext) { Navigate(1); return; }
+
+        switch (key) {
+            case VK_UP:
+            case VK_PRIOR:
+            case VK_BACK:
+                Navigate(-1);
+                return;
+            case VK_DOWN:
+            case VK_NEXT:
+            case VK_SPACE:
+                Navigate(1);
+                return;
+            case VK_HOME:
+                NavigateToBoundaryImage(false);
+                return;
+            case VK_END:
+                NavigateToBoundaryImage(true);
+                return;
+            default:
+                return;
+        }
+    }
+
+    void HandleCompareKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'V') {
+            PasteClipboardIntoCompareAtCursor();
+            return;
+        }
+        if (key == VK_LEFT || key == VK_RIGHT) {
+            // Plain arrows move the original pane one file at a time. Ctrl is
+            // the explicit family-navigation modifier.
+            if (control) NavigateCompareFamily(key == VK_LEFT ? -1 : 1);
+            else NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
+            return;
+        }
+        if (key == '0') {
+            HideToolbarForViewportTransform();
+            ResetCompareTransforms();
+            InvalidateVisibleComparePanes();
+        } else if (key == '1') {
+            ToggleCompareFitAndActual(
+                std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+            InvalidateVisibleComparePanes();
+        } else if (key == VK_ADD || key == VK_OEM_PLUS ||
+                   key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            const int pane =
+                std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+            const auto rects = ComparePaneRects();
+            const D2D1_RECT_F paneRect = rects[static_cast<std::size_t>(pane)];
+            POINT center{
+                static_cast<LONG>((paneRect.left + paneRect.right) * 0.5f),
+                static_cast<LONG>((paneRect.top + paneRect.bottom) * 0.5f)};
+            ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS)
+                    ? WHEEL_DELTA : -WHEEL_DELTA,
+                center);
+        } else if (key == VK_F11) {
+            ToggleFullscreen();
+        } else if (IsSingleImageCompareSession() &&
+                   (key == VK_UP || key == VK_DOWN || key == VK_PRIOR ||
+                    key == VK_NEXT || key == VK_BACK || key == VK_SPACE)) {
+            const int direction =
+                (key == VK_UP || key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
+            NavigateSingleComparePane(direction);
+        }
+        // Comparison is self-contained; every other key is swallowed.
+    }
+
+    void HandleNormalKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'V') {
+            PasteClipboardIntoNormal();
+            return;
+        }
+
+        if (StandaloneAnimationActive()) {
+            if (!control && key == VK_SPACE) { ToggleGifPlayback(); return; }
+            if (!control && key == VK_OEM_4) { StepGifFrame(-1); return; }
+            if (!control && key == VK_OEM_6) { StepGifFrame(1); return; }
+        }
+
+        const bool configuredPrevious =
+            ShortcutMatches(settings_.shortcutPrevious, key);
+        const bool configuredNext =
+            ShortcutMatches(settings_.shortcutNext, key);
+        const bool fixedPreviousAlias =
+            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+        const bool fixedNextAlias =
+            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+        if (configuredPrevious || configuredNext ||
+            fixedPreviousAlias || fixedNextAlias) {
+            BeginBrowseKeyHold(key);
+        }
+        if (configuredPrevious) { Navigate(-1); return; }
+        if (configuredNext) { Navigate(1); return; }
+        if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
+        if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
+            ToggleFullscreen();
+            return;
+        }
+
+        switch (key) {
+            case VK_UP:
+            case VK_PRIOR:
+            case VK_BACK:
+                Navigate(-1);
+                return;
+            case VK_DOWN:
+            case VK_NEXT:
+                Navigate(1);
+                return;
+            case VK_SPACE:
+                Navigate(1);
+                return;
+            case VK_HOME:
+                NavigateToBoundaryImage(false);
+                return;
+            case VK_END:
+                NavigateToBoundaryImage(true);
+                return;
+            case 'R':
+                if (fasticc::FixedShortcutFallback(
+                        CurrentShortcutBinding(key),
+                        fasticc::ShortcutContext::Normal) ==
+                    fasticc::ShortcutAction::Reload) {
+                    ReloadCurrentFromDisk();
+                }
+                return;
+            case VK_ADD:
+            case VK_OEM_PLUS:
+                StartSmoothZoom(120, ViewportCenterPoint());
+                return;
+            case VK_SUBTRACT:
+            case VK_OEM_MINUS:
+                StartSmoothZoom(-120, ViewportCenterPoint());
+                return;
+            default:
+                return;
+        }
+    }
+
     void HandleKey(WPARAM key) {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const auto routeOwner = fasticc::ResolveKeyRoute(
@@ -31292,23 +31463,8 @@ void RefreshUiFeedbackTicker() {
         if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) { HandleAdvancedPreview3DKeyRoute(key, control); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview2D) {
-            if (HandleThumbnailKey(key)) return;
-            if (control && key == 'O') { OpenDialog(); return; }
-            if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
-            if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
-            if (!control && key == '1') { advancedPreviewHost_.ActualBrowse2D(); return; }
-            if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
-                advancedPreviewHost_.Zoom(static_cast<float>(WHEEL_DELTA)); return;
-            }
-            if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
-                advancedPreviewHost_.Zoom(static_cast<float>(-WHEEL_DELTA)); return;
-            }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            // Keep only host navigation keys live. All image editing/clipboard
-            // shortcuts are intentionally swallowed because PreviewCore-owned 2D
-            // formats are a read-only presentation and currentImage_ may still
-            // contain the previous Qiewer raster while the D3D surface is visible.
-            if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
+            HandleAdvancedPreview2DKeyRoute(key, control);
+            return;
         }
 
         if (routeOwner == fasticc::KeyRouteOwner::AiElementOrPsdQuick) return;
@@ -31419,121 +31575,14 @@ void RefreshUiFeedbackTicker() {
 
         if (routeOwner == fasticc::KeyRouteOwner::SequenceMode) { HandleSequenceKeyRoute(key); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::CompareMode && control && key == 'V') {
-            PasteClipboardIntoCompareAtCursor();
-            return;
-        }
-        if (routeOwner == fasticc::KeyRouteOwner::CompareMode &&
-            (key == VK_LEFT || key == VK_RIGHT)) {
-            // Plain arrows move the original pane one file at a time. Ctrl is
-            // the explicit family-navigation modifier, so a version strip must
-            // not silently turn a one-file command into a multi-pane transition.
-            if (control) {
-                NavigateCompareFamily(key == VK_LEFT ? -1 : 1);
-            } else {
-                NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
-            }
-            return;
-        }
         if (routeOwner == fasticc::KeyRouteOwner::CompareMode) {
-            if (key == '0') {
-                HideToolbarForViewportTransform();
-                ResetCompareTransforms();
-                InvalidateVisibleComparePanes();
-            } else if (key == '1') {
-                ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
-                InvalidateVisibleComparePanes();
-            } else if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-                const auto rects = ComparePaneRects();
-                const D2D1_RECT_F paneRect = rects[static_cast<std::size_t>(pane)];
-                POINT center{static_cast<LONG>((paneRect.left + paneRect.right) * 0.5f),
-                    static_cast<LONG>((paneRect.top + paneRect.bottom) * 0.5f)};
-                ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, center);
-            } else if (key == VK_F11) {
-                ToggleFullscreen();
-            } else if (IsSingleImageCompareSession() &&
-                       (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
-                        key == VK_BACK || key == VK_SPACE)) {
-                const int direction = (key == VK_UP || key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
-                NavigateSingleComparePane(direction);
-            }
-            // Comparison is a self-contained inspection workspace. Never let R,
-            // Delete, arrows, Space or normal navigation fall through.
+            HandleCompareKeyRoute(key, control);
             return;
         }
 
-        if (routeOwner == fasticc::KeyRouteOwner::NormalMode && control && key == 'V') {
-            PasteClipboardIntoNormal();
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode) {
+            HandleNormalKeyRoute(key, control);
             return;
-        }
-
-        if (StandaloneAnimationActive()) {
-            if (!control && key == VK_SPACE) { ToggleGifPlayback(); return; }
-            if (!control && key == VK_OEM_4) { StepGifFrame(-1); return; }
-            if (!control && key == VK_OEM_6) { StepGifFrame(1); return; }
-        }
-
-
-
-        const bool configuredPrevious = workspaceMode_ == WorkspaceMode::Normal &&
-            ShortcutMatches(settings_.shortcutPrevious, key);
-        const bool configuredNext = workspaceMode_ == WorkspaceMode::Normal &&
-            ShortcutMatches(settings_.shortcutNext, key);
-        const bool fixedPreviousAlias = key == VK_UP || key == VK_PRIOR || key == VK_BACK;
-        const bool fixedNextAlias = key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
-        if (workspaceMode_ == WorkspaceMode::Normal &&
-            (configuredPrevious || configuredNext || fixedPreviousAlias || fixedNextAlias)) {
-            BeginBrowseKeyHold(key);
-        }
-        if (configuredPrevious) { Navigate(-1); return; }
-        if (configuredNext) { Navigate(1); return; }
-        if (workspaceMode_ == WorkspaceMode::Normal && ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
-        if (workspaceMode_ == WorkspaceMode::Normal && ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
-        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
-
-        switch (key) {
-            case VK_UP:
-            case VK_PRIOR:
-            case VK_BACK:
-                Navigate(-1);
-                break;
-
-            case VK_DOWN:
-            case VK_NEXT:
-                Navigate(1);
-                break;
-
-            case VK_SPACE:
-                if (SequenceActive()) ToggleSequencePlayback();
-                else Navigate(1);
-                break;
-
-            case VK_HOME:
-                NavigateToBoundaryImage(false);
-                break;
-
-            case VK_END:
-                NavigateToBoundaryImage(true);
-                break;
-
-            case 'R':
-                if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Normal) ==
-                    fasticc::ShortcutAction::Reload) ReloadCurrentFromDisk();
-                break;
-
-            case VK_ADD:
-            case VK_OEM_PLUS:
-                StartSmoothZoom(120, ViewportCenterPoint());
-                break;
-
-            case VK_SUBTRACT:
-            case VK_OEM_MINUS:
-                StartSmoothZoom(-120, ViewportCenterPoint());
-                break;
-
-            default:
-                break;
         }
     }
 
