@@ -37,14 +37,6 @@ std::size_t WrapBrowseIndex(
     std::size_t itemCount,
     int direction) noexcept;
 
-std::vector<int> BuildDirectionalPrefetchOffsets(
-    int direction,
-    bool fastBrowse,
-    std::size_t normalAhead,
-    std::size_t normalBehind,
-    std::size_t fastAhead = 2u,
-    std::size_t fastBehind = 1u);
-
 struct AdaptivePrefetchHorizon {
     std::size_t ahead = 1u;
     std::size_t behind = 1u;

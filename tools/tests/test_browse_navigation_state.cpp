@@ -32,8 +32,6 @@ int main() {
         Check(fasticc::CanStartIdleRasterNative(ready, neighbours, navigating, foreground, idle) ==
             (stateBits == 19), "idle Native requires both immediate neighbours and idle resources");
     }
-    const auto offsets = fasticc::BuildDirectionalPrefetchOffsets(1, true, 1, 1, 3, 1);
-    Check(offsets == std::vector<int>({1, -1, 2, 3}), "both immediate neighbours precede second neighbours");
     fasticc::BrowseNavigationState state{0u, 0, 1, false, false};
     state = fasticc::AdvanceBrowseNavigation(state, 1, 1000u, 300u);
     Check(state.lastDirection == 1, "forward direction must be retained");

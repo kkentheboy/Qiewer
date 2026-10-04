@@ -75,25 +75,6 @@ std::size_t WrapBrowseIndex(
     return currentIndex;
 }
 
-std::vector<int> BuildDirectionalPrefetchOffsets(
-    int direction,
-    bool fastBrowse,
-    std::size_t normalAhead,
-    std::size_t normalBehind,
-    std::size_t fastAhead,
-    std::size_t fastBehind) {
-    const int forward = direction < 0 ? -1 : 1;
-    const std::size_t ahead = fastBrowse ? fastAhead : normalAhead;
-    const std::size_t behind = fastBrowse ? fastBehind : normalBehind;
-    std::vector<int> offsets;
-    offsets.reserve(ahead + behind);
-    if (ahead) offsets.push_back(forward);
-    if (behind) offsets.push_back(-forward);
-    for (std::size_t i = 2; i <= ahead; ++i) offsets.push_back(forward * static_cast<int>(i));
-    for (std::size_t i = 2; i <= behind; ++i) offsets.push_back(-forward * static_cast<int>(i));
-    return offsets;
-}
-
 AdaptivePrefetchHorizon CalculateHardwareAdaptivePrefetchHorizon(
     std::uint64_t totalPhysBytes,
     std::uint64_t availablePhysBytes,
