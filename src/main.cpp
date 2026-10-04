@@ -8826,6 +8826,13 @@ private:
 
             case WM_KILLFOCUS:
                 fileDetailsToggleKeyDown_ = false;
+                // Keyboard focus loss is also a hard boundary for a captured
+                // canvas gesture. Do not leave a drag/pan owner armed while the
+                // user switches windows or focus moves outside the viewer.
+                if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+                    CancelPointerInteraction();
+                    if (GetCapture() == hwnd_) ReleaseCapture();
+                }
                 break;
 
             case WM_ACTIVATE:
@@ -16525,11 +16532,13 @@ void RefreshUiFeedbackTicker() {
     void SetWorkspaceMode(WorkspaceMode nextMode) {
         if (workspaceMode_ == nextMode) return;
         fileDetailsToggleKeyDown_ = false;
-        // A workspace boundary is also a pointer-state boundary. If a mode switch
-        // happens while Windows capture is still owned by the canvas, releasing it
-        // first runs WM_CAPTURECHANGED while the old workspace is still active and
-        // lets that tool finish/cancel cleanly. Hover state is never allowed to
-        // carry into the next surface.
+        // A workspace boundary is also a pointer-state boundary. Cancel the
+        // authoritative owner while the old workspace is still active, then release
+        // native capture. WM_CAPTURECHANGED may follow, but owner cleanup is already
+        // complete and cannot depend on message ordering.
+        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            CancelPointerInteraction();
+        }
         if (GetCapture() == hwnd_) ReleaseCapture();
         ResetOverscrollRuntime(false);
         ClearCrossWorkspaceHoverState();
