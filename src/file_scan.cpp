@@ -1574,14 +1574,13 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return result;
         }
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-        const std::wstring_view fileNameView(data.cFileName);
-        std::wstring candidate;
-        if (IsImage(fileNameView) || IsBrowseDocument(fileNameView)) {
-            candidate = (directory / data.cFileName).wstring();
-        } else {
-            candidate = (directory / data.cFileName).wstring();
-            if (!qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
-        }
+        const std::wstring_view fileName(data.cFileName);
+        const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
+        const bool specialRouteCandidate = !acceptedByName &&
+            qiewer::integration::MayIncludeInBrowseByExtension(fileName);
+        if (!acceptedByName && !specialRouteCandidate) continue;
+        std::wstring candidate = (directory / data.cFileName).wstring();
+        if (specialRouteCandidate && !qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
         if (all.size() >= kMaximumIndexedBrowseFiles) {
             result.truncated = true;
             break;
@@ -1743,15 +1742,13 @@ FolderScanSnapshot ScanImageFolder(
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             continue;
         }
-        const std::wstring_view fileNameView(data.cFileName);
-        std::wstring candidate;
-        if (IsImage(fileNameView) || IsBrowseDocument(fileNameView)) {
-            candidate = (directory / data.cFileName).wstring();
-        } else {
-            candidate = (directory / data.cFileName).wstring();
-            if (!qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
-        }
-        if (true) {
+        const std::wstring_view fileName(data.cFileName);
+        const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
+        const bool specialRouteCandidate = !acceptedByName &&
+            qiewer::integration::MayIncludeInBrowseByExtension(fileName);
+        if (acceptedByName || specialRouteCandidate) {
+            std::wstring candidate = (directory / data.cFileName).wstring();
+            if (specialRouteCandidate && !qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
             if (all.size() >= kMaximumIndexedBrowseFiles) {
                 result.truncated = true;
                 break;
@@ -1760,7 +1757,8 @@ FolderScanSnapshot ScanImageFolder(
             FolderFileFingerprint fingerprint;
             fingerprint.path = candidate;
             fingerprint.logicalPathKey = MakeLogicalPathKey(candidate, capturedCwd, casePolicy);
-            fingerprint.identity = QueryFileIdentity(candidate, true, &fingerprint.logicalPathKey);
+            fingerprint.identity = QueryFileIdentity(
+                candidate, FileIdentityQuerySite::Background, true, &fingerprint.logicalPathKey);
             fingerprint.fileSize = (static_cast<std::uint64_t>(data.nFileSizeHigh) << 32u) |
                 static_cast<std::uint64_t>(data.nFileSizeLow);
             fingerprint.modified = (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32u) |

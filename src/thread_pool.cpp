@@ -16,10 +16,6 @@ std::size_t DefaultWorkerCount() {
 
 }  // namespace
 
-const ThreadPool* CurrentThreadPool() noexcept {
-    return gCurrentThreadPool;
-}
-
 TaskPriority CurrentTaskPriority() noexcept {
     return gTaskPriority;
 }
@@ -85,7 +81,7 @@ bool ThreadPool::IsCurrentWorker() const noexcept {
 
 void ThreadPool::WorkerLoop() {
     struct ScopedWorkerRegistration {
-        const ThreadPool* previous;
+        const ThreadPool* previous = nullptr;
         explicit ScopedWorkerRegistration(const ThreadPool* pool) noexcept
             : previous(gCurrentThreadPool) {
             gCurrentThreadPool = pool;
@@ -94,7 +90,6 @@ void ThreadPool::WorkerLoop() {
             gCurrentThreadPool = previous;
         }
     } registration(this);
-
     for (;;) {
         std::function<void()> task;
         {

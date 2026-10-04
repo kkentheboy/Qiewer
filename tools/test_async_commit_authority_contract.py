@@ -25,8 +25,15 @@ require('InvalidateSourceReplacementCommitAuthority(L"RestoreSnapshot")', MAIN,
         'Undo/Redo snapshot restoration must invalidate older source/native commit authority')
 require('pendingUpgrade.contentRevision != contentMutationRevision_', MAIN,
         'delayed native upgrade must not be dispatched after a user mutation')
-require('contentMutationRevision_ == invertToggleContentRevision_', MAIN,
-        'immediate Ctrl+I toggle-back must use semantic content revision instead of bitmap/source pointer churn')
+invert_start = MAIN.index('void InvertCurrentImage()')
+invert_end = MAIN.index('void ApplyDetectedEditors(', invert_start)
+invert = MAIN[invert_start:invert_end]
+require('Session().State().color.invert', invert,
+        'Ctrl+I inverse state must be owned by the existing DocumentSession')
+require('Session().Checkpoint(L"反相")', invert,
+        'Ctrl+I inverse action must checkpoint Session history')
+require('dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges()', invert,
+        'Ctrl+I inverse dirty state must use canonical saved Session comparison')
 
 # QW-STALE-005: WebP external-edit preparation may complete, but launching an
 # editor is a UI side effect and requires the original document authority.

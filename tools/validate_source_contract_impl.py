@@ -576,6 +576,7 @@ def main() -> int:
         "RegisterOpenWithCurrentExecutable", "OpenWindowsDefaultAppsSettings"), failures)
 
     main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
+    edit_session_cpp = (SRC / "edit_session.cpp").read_text(encoding="utf-8")
     image_cache_runtime = read_text_if_present(SRC / "image_cache_runtime.h")
     compare_session_runtime = read_text_if_present(SRC / "compare_session_runtime.h")
     pdf_session_runtime = read_text_if_present(SRC / "pdf_session_runtime.h")
@@ -799,12 +800,37 @@ def main() -> int:
         if token not in chroma_pipeline:
             failures.append(f"chroma async preview regression: missing {token}")
     chroma_confirm = extract_function(main_cpp, "void ConfirmChromaSample(")
-    if "StartChromaPreview(chromaSeedX_, chromaSeedY_, false, false, true)" not in chroma_confirm:
+    if ("!chromaSessionUsesDocument_" not in chroma_confirm or
+            "!editWorkspaceRuntime_.Session().Active()" not in chroma_confirm or
+            "SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())" not in chroma_confirm or
+            "StartChromaPreview(chromaSeedX_, chromaSeedY_, false, false, true)" not in chroma_confirm):
         failures.append("chroma confirmation does not run high-quality edge decontamination")
     chroma_ready = extract_function(main_cpp, "void HandleChromaReady(")
-    for token in ("result->selectionMode", "editWorkspaceRuntime_.AppendRecipeOperation(operation)", "ApplyConfirmedChromaResult"):
+    for token in ("fasticc::MaskState nextMask = sessionState.mask",
+                  "BeginChromaStateGroup",
+                  "nextMask.AppendChromaOperation",
+                  "chromaOperation.chromaSample = result->sample",
+                  "chromaOperation.chromaMode = result->selectionMode",
+                  "sessionState.mask = std::move(nextMask)",
+                  "editWorkspaceRuntime_.Session().Checkpoint(",
+                  "dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();",
+                  "RefreshEditSessionPreview"):
         if token not in chroma_ready:
-            failures.append(f"high-quality chroma commit regression: missing {token}")
+            failures.append(f"high-quality Session chroma commit regression: missing {token}")
+    if "MaskStateFromRenderedAlpha" in chroma_ready:
+        failures.append("high-quality Session chroma commit stores rendered alpha instead of semantic operations")
+    for retired in ("editWorkspaceRuntime_.AppendRecipeOperation(operation)",
+                    "ApplyConfirmedChromaResult", "EnsureRecipeSource()"):
+        if retired in chroma_ready:
+            failures.append(f"legacy chroma commit writer remains reachable: {retired}")
+
+    session_render = extract_function(edit_session_cpp, "std::shared_ptr<DecodedImage> RenderEditSession(")
+    for token in ("state.mask.chromaOperations", "ApplyEditRecipe(*current, chromaRecipe",
+                  "ApplyMaskState(*current, state.mask"):
+        if token not in session_render:
+            failures.append(f"Session chroma render regression: missing {token}")
+    if "state.renderBaseState" not in session_render or "RenderEditSession(original, *state.renderBaseState" not in session_render:
+        failures.append("Session Chroma renderer lacks immutable prior-state replay")
 
     # 4.5.97+ retired the legacy bottom thumbnail strip.  The F-key viewport
     # browser is the canonical thumbnail UI for both normal and Compare workspaces.
@@ -2056,9 +2082,30 @@ def main() -> int:
     if not toolbar_uses_stable_edit_presentation:
         failures.append("4.5.31 toolbar still flickers on foreground decode state")
     invert_4531 = extract_function(main_cpp, "void InvertCurrentImage(")
-    for token in ("EditOperationKind::Invert", "beforeFirstInvert", "RestoreSnapshot(beforeFirstInvert)"):
+    for token in (
+            "EnsureQuickRasterEditSession()",
+            "SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())",
+            "editWorkspaceRuntime_.Session().State().color.invert",
+            "editWorkspaceRuntime_.Session().Checkpoint(L\"反相\");",
+            "dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();",
+            "RefreshEditSessionPreview()"):
         if token not in invert_4531:
-            failures.append(f"4.5.31 double-invert cancellation missing: {token}")
+            failures.append(f"4.5.31 Session invert integration missing: {token}")
+    for token in ("EditOperationKind::Invert", "beforeFirstInvert", "RestoreSnapshot",
+                  "AppendRecipeOperation", "invertToggle", "DisarmInvertToggle"):
+        if token in invert_4531:
+            failures.append(f"4.5.31 retired legacy invert writer remains reachable: {token}")
+    edit_session_tests_4531 = read_text_if_present(SRC / "viewer_app_edit_session_tests.inc")
+    for token in ("InvertCurrentImage();", "UndoEditSessionState();", "RedoEditSessionState();",
+                  "quick invert writes Session color state",
+                  "two quick inverts restore color while retaining crop edits",
+                  "production Undo restores first invert",
+                  "production Redo restores second invert",
+                  "Session().HasUnsavedChanges() && dirty_"):
+        if token not in edit_session_tests_4531:
+            failures.append(f"4.5.31 controlled Session invert regression missing: {token}")
+    if edit_session_tests_4531.count("InvertCurrentImage();") < 4:
+        failures.append("4.5.31 controlled Session test does not exercise repeated invert")
     compression_4531 = extract_function(main_cpp, "void StartCompression(")
     if "RunIsolatedPngReencode" not in compression_4531:
         failures.append("4.5.31 PNG compression is not isolated from native WIC crashes")
@@ -2087,8 +2134,12 @@ def main() -> int:
     invert_4532 = extract_function(main_cpp, "void InvertCurrentImage(")
     for token in ("invertToggleArmed_", "invertToggleUndoDepth_", "invertToggleRecipeRevision_",
                   "invertToggleDirty_", "DisarmInvertToggle"):
+        if token in invert_4532:
+            failures.append(f"4.5.32 retired exact-state toggle writer remains reachable: {token}")
+    for token in ("editWorkspaceRuntime_.Session().Checkpoint(L\"反相\");",
+                  "editWorkspaceRuntime_.Session().HasUnsavedChanges()"):
         if token not in invert_4532:
-            failures.append(f"4.5.32 double-invert exact-state guard missing: {token}")
+            failures.append(f"4.5.32 Session invert dirty-state guard missing: {token}")
     png_worker_4532 = extract_function(main_cpp, "static HRESULT RunIsolatedPngReencode(")
     for token in ("kPngWorkerTimeoutMs", "ERROR_TIMEOUT", "TerminateProcess"):
         if token not in png_worker_4532:
@@ -2680,6 +2731,13 @@ def main() -> int:
             "const FileIdentityRecord* knownIdentity" not in cache_gpu_4537 or
             "recentIdentityChecks_" in main_cpp):
         failures.append("4.5.37 cache identity deduplication is not exact per-navigation reuse")
+    if ("QueryFileIdentity(" in get_cached_4537 or
+            "NormalizeFallbackPath(" in get_cached_4537 or
+            "CachedFolderIdentity(path)" not in get_cached_4537):
+        failures.append("Stage 4 D2 cache-hit path performs synchronous identity/path filesystem work")
+    if ("LookupInteractiveDisplayProxy(cacheKey, currentIdentity)" not in get_cached_4537 or
+            "LookupCpuImage(cacheKey, currentIdentity" not in get_cached_4537):
+        failures.append("Stage 4 D2 cache-hit path does not reuse one navigation identity snapshot")
     if "sequenceCandidates" not in file_scan_header or "sequenceSession_.CandidateFlags()" not in main_cpp:
         failures.append("4.5.37 sequence availability is not pre-indexed off the UI thread")
     startup_matrix_4537 = (ROOT / "tools" / "test_startup_matrix.py").read_text(encoding="utf-8")

@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 
 MANUAL_GATES = {
+    "test_stage3_production.py": "Bounded real Viewer handler, quick Session/save and dual PDF caller/shutdown regressions; needs an interactive Windows desktop and Pillow.",
+    "test_stage3_resource_routes.py": "Real-format owner-pressure and route-return measurement; needs the local user's corpus and an interactive Windows desktop.",
     "test_user_corpus_browse.py": "Formal local-only user-corpus acceptance; requires the user's image corpus.",
     "test_startup_matrix.py": "Interactive/local startup matrix; requires installed shell/file associations.",
     "test_gui_stress.py": "Interactive GUI stress run; not suitable for ordinary CTest.",

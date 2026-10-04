@@ -128,11 +128,16 @@ public:
         ClearPageCache();
         searchBusy_=false; hasText_=false; textPages_.clear(); searchReport_={}; searchQuery_.clear(); currentSearchMatch_.reset();
     }
+    // Shutdown cancels producer tokens before joining callers. Keep document,
+    // backend and cache ownership intact until those callers have retired.
+    void CancelOperations() noexcept {
+        CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
+        CancelToken(photoshopCancel_); CancelToken(exportCancel_); CancelToken(textCancel_);
+    }
     void ExitDocumentSession(bool preserveInactive = false,
                              const FileIdentityRecord* identity = nullptr,
                              float panX = 0.0f, float panY = 0.0f) {
-        CancelToken(openCancel_); CancelToken(pageCancel_); CancelToken(galleryCancel_);
-        CancelToken(photoshopCancel_); CancelToken(exportCancel_); CancelToken(textCancel_);
+        CancelOperations();
         ++generation_; ++pageRequestGeneration_; ++galleryGeneration_; ++photoshopGeneration_; ++exportGeneration_; ++searchGeneration_;
         documentActive_=false; pageSelectionActive_=false; pageBusy_=false; thumbnailBatchBusy_=false;
         photoshopBusy_=false; exportBusy_=false; searchBusy_=false; searchPanelActive_=false; hasText_=false;

@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cwctype>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -28,14 +30,82 @@ namespace {
 
 constexpr DWORD kPdfLoadTimeoutMs = 12000u;
 constexpr DWORD kPdfRenderTimeoutMs = 18000u;
+constexpr DWORD kPdfOperationCancelDrainGraceMs = 2000u;
 constexpr std::uint32_t kPdfPreviewMaxEdge = 4096u;
 constexpr std::uint64_t kPdfExportPixelBudget = 64ull * 1024ull * 1024ull;
 constexpr std::uint32_t kPdfExportMaxEdge = 12288u;
+constexpr wchar_t kPdfWorkerExportEnvelopeMarker[] = L".qiewer-pdf-worker-tmp-";
+constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
+std::atomic<std::uint64_t> gPdfExportTempSerial{0u};
+
+bool ControlledPdfTestHooksEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
+    return length == 1u && value[0] == L'1';
+}
+
+DWORD TestEnvironmentMilliseconds(const wchar_t* name, DWORD maximum) noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return 0u;
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return 0u;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(value, &end, 10);
+    if (end == value || *end != L'\0' || parsed > maximum) return 0u;
+    return static_cast<DWORD>(parsed);
+}
+
+void SignalPdfTestWriteStartedAndHold() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t eventName[512]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_WRITE_STARTED_EVENT", eventName,
+        static_cast<DWORD>(std::size(eventName)));
+    if (length == 0u || length >= std::size(eventName)) return;
+    HANDLE signal = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (!signal) {
+        signal = CreateEventW(nullptr, TRUE, FALSE, eventName);
+    }
+    if (signal) {
+        SetEvent(signal);
+        CloseHandle(signal);
+    }
+    const DWORD hold = TestEnvironmentMilliseconds(
+        L"QIEWER_PDF_TEST_WRITE_HOLD_MS", 60000u);
+    if (hold != 0u) Sleep(hold);
+}
+
+void SignalPdfTestRenderStarted() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t eventName[512]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_RENDER_STARTED_EVENT", eventName,
+        static_cast<DWORD>(std::size(eventName)));
+    if (length == 0u || length >= std::size(eventName)) return;
+    HANDLE signal = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (!signal) signal = CreateEventW(nullptr, TRUE, FALSE, eventName);
+    if (signal) {
+        SetEvent(signal);
+        CloseHandle(signal);
+    }
+}
+
+DWORD TestPdfRenderTimeoutMilliseconds() noexcept {
+    const DWORD configured = TestEnvironmentMilliseconds(
+        L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", kPdfRenderTimeoutMs);
+    return configured >= 30u ? configured : kPdfRenderTimeoutMs;
+}
 
 struct RoScope {
     HRESULT result = RoInitialize(RO_INIT_MULTITHREADED);
     ~RoScope() {
-        if (result == S_OK || result == S_FALSE) RoUninitialize();
+        if (result == S_OK || result == S_FALSE) {
+            // Retire unused COM/WinRT server DLLs while the owning apartment
+            // still exists, rather than leaving PDF/DXGI teardown to ExitProcess.
+            CoFreeUnusedLibrariesEx(0u, 0u);
+            RoUninitialize();
+        }
     }
     bool usable() const noexcept { return SUCCEEDED(result) || result == RPC_E_CHANGED_MODE; }
 };
@@ -62,16 +132,75 @@ HRESULT WaitForOperation(const TAsync& operation, DWORD timeoutMilliseconds,
         return e.code();
     }
 
-    const ULONGLONG deadline = GetTickCount64() + timeoutMilliseconds;
+    const DWORD effectiveTimeout = timeoutMilliseconds == kPdfRenderTimeoutMs
+        ? TestPdfRenderTimeoutMilliseconds() : timeoutMilliseconds;
+    const ULONGLONG deadline = GetTickCount64() + effectiveTimeout;
+    const auto cancelAndDrain = [&](HRESULT result) noexcept {
+        try { operation.Cancel(); } catch (...) {}
+
+        // Cancel() only requests cancellation.  Keep the operation alive and
+        // wait for its terminal status before the caller releases PdfPage,
+        // the document and the worker apartment.  Retain the normal operation
+        // deadline when cancellation happens early; a timeout gets a short
+        // post-deadline grace so an in-flight WinRT render can retire too.
+        const ULONGLONG graceDeadline = GetTickCount64() +
+            static_cast<ULONGLONG>(kPdfOperationCancelDrainGraceMs);
+        const ULONGLONG drainDeadline = std::max(deadline, graceDeadline);
+        for (;;) {
+            try {
+                using winrt::Windows::Foundation::AsyncStatus;
+                if (operation.Status() != AsyncStatus::Started &&
+                    WaitForSingleObject(event->handle, 0u) == WAIT_OBJECT_0) return result;
+            } catch (...) {
+                return result;
+            }
+            const ULONGLONG now = GetTickCount64();
+            if (now >= drainDeadline) return result;
+            const DWORD wait = WaitForSingleObject(event->handle,
+                static_cast<DWORD>(std::min<ULONGLONG>(50u, drainDeadline - now)));
+            if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0) return result;
+            // A manual-reset completion event can be signalled before the
+            // status accessor observes the terminal state.  Avoid a hot loop.
+            if (wait == WAIT_OBJECT_0) Sleep(1u);
+        }
+    };
+    // Controlled facade-test injection for the in-process timeout branch. It
+    // is deliberately opt-in and only applies to page rendering, leaving PDF
+    // load and ordinary production timing unchanged.
+    if (timeoutMilliseconds == kPdfRenderTimeoutMs) {
+        SignalPdfTestRenderStarted();
+        const DWORD delay = TestEnvironmentMilliseconds(
+            L"QIEWER_PDF_TEST_INPROCESS_DELAY_MS", 60000u);
+        if (delay != 0u) {
+            const ULONGLONG delayDeadline = GetTickCount64() + delay;
+            for (;;) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    return cancelAndDrain(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+                }
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadline) {
+                    return cancelAndDrain(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+                }
+                if (now >= delayDeadline) {
+                    // The controlled delay only keeps the real render in
+                    // flight long enough for the caller-cancellation probe.
+                    // Once it expires, resume the ordinary completion wait;
+                    // the delay is not itself a timeout when the configured
+                    // operation deadline is longer.
+                    break;
+                }
+                const ULONGLONG remaining = std::min(delayDeadline - now, deadline - now);
+                Sleep(static_cast<DWORD>(std::min<ULONGLONG>(10u, remaining)));
+            }
+        }
+    }
     for (;;) {
         if (cancel && cancel->load(std::memory_order_relaxed)) {
-            try { operation.Cancel(); } catch (...) {}
-            return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            return cancelAndDrain(HRESULT_FROM_WIN32(ERROR_CANCELLED));
         }
         const ULONGLONG now = GetTickCount64();
         if (now >= deadline) {
-            try { operation.Cancel(); } catch (...) {}
-            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            return cancelAndDrain(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
         }
         const DWORD wait = WaitForSingleObject(event->handle,
             static_cast<DWORD>(std::min<ULONGLONG>(50u, deadline - now)));
@@ -109,6 +238,7 @@ bool OpenPdf(const std::wstring& path,
             return false;
         }
         document = load.GetResults();
+        load.Close();
         if (!document || document.PageCount() == 0u) {
             error = L"PDF 没有可浏览页面";
             return false;
@@ -157,11 +287,14 @@ bool RenderPageToMemory(const winrt::Windows::Data::Pdf::PdfDocument& document,
         auto operation = page.RenderToStreamAsync(rendered, options);
         const HRESULT hr = WaitForOperation(operation, kPdfRenderTimeoutMs, cancel);
         if (FAILED(hr)) {
-            error = hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? L"已取消" : L"PDF 页面渲染失败";
+            error = hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) ? L"已取消" :
+                (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ? L"PDF 页面渲染超时" : L"PDF 页面渲染失败");
+            operation.Close();
             page.Close();
             return false;
         }
         operation.GetResults();
+        operation.Close();
         page.Close();
         rendered.Seek(0u);
         return true;
@@ -245,33 +378,87 @@ void FitDpi(float pageWidthDip, float pageHeightDip, std::uint32_t dpi,
     height = std::max(1u, static_cast<std::uint32_t>(std::lround(h)));
 }
 
-bool CopyRandomAccessStreamToFile(winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
-    const std::wstring& outputPath, std::wstring& error) {
+bool CopyRandomAccessStreamToFile(
+    winrt::Windows::Storage::Streams::InMemoryRandomAccessStream& rendered,
+    const std::wstring& outputPath, std::wstring& error,
+    const std::atomic<bool>* cancel) {
     rendered.Seek(0u);
     IStream* stream = nullptr;
     if (FAILED(CreateStreamOverRandomAccessStream(winrt::get_unknown(rendered), IID_PPV_ARGS(&stream))) || !stream) {
         error = L"无法读取 PDF 渲染结果";
         return false;
     }
-    std::ofstream out(std::filesystem::path(outputPath), std::ios::binary | std::ios::trunc);
-    if (!out) {
+
+    // Write to a request-owned sibling and publish only after the complete
+    // stream has been flushed.  A cancelled/terminated render therefore
+    // cannot truncate an existing user file at the final path.
+    HANDLE output = INVALID_HANDLE_VALUE;
+    std::wstring temporaryPath;
+    // The worker supplies a request-specific envelope path.  Use a second
+    // deterministic sibling inside that envelope so the host can remove both
+    // layers after terminating this process, without scanning user files.
+    const bool workerEnvelope =
+        outputPath.find(kPdfWorkerExportEnvelopeMarker) != std::wstring::npos;
+    if (workerEnvelope) {
+        temporaryPath = outputPath + kPdfWorkerExportInnerSuffix;
+        output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr);
+    }
+    if (!workerEnvelope) {
+        for (unsigned attempt = 0u; attempt != 8u && output == INVALID_HANDLE_VALUE; ++attempt) {
+            const auto serial = gPdfExportTempSerial.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            temporaryPath = outputPath + L".qiewer-pdf-tmp-" +
+                std::to_wstring(GetCurrentProcessId()) + L"-" +
+                std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(serial);
+            output = CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0u, nullptr,
+                CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_WRITE_THROUGH, nullptr);
+        }
+    }
+    if (output == INVALID_HANDLE_VALUE) {
         stream->Release();
-        error = L"无法创建临时 PNG";
+        error = L"无法创建 PDF 临时 PNG";
         return false;
     }
     std::array<char, 64 * 1024> buffer{};
     bool ok = true;
+    bool writeStartedSignalled = false;
     for (;;) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            error = L"已取消";
+            ok = false;
+            break;
+        }
         ULONG read = 0;
         const HRESULT hr = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read);
         if (FAILED(hr)) { ok = false; break; }
-        if (read) out.write(buffer.data(), read);
-        if (!out.good()) { ok = false; break; }
+        if (read) {
+            DWORD written = 0u;
+            if (!WriteFile(output, buffer.data(), read, &written, nullptr) || written != read) {
+                ok = false;
+                break;
+            }
+            if (!writeStartedSignalled) {
+                writeStartedSignalled = true;
+                SignalPdfTestWriteStartedAndHold();
+            }
+        }
         if (read == 0 || hr == S_FALSE) break;
     }
     stream->Release();
+    if (ok && (!FlushFileBuffers(output) || (cancel && cancel->load(std::memory_order_relaxed)))) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) error = L"已取消";
+        ok = false;
+    }
+    CloseHandle(output);
     if (!ok) {
-        error = L"写入临时 PNG 失败";
+        if (error.empty()) error = L"写入 PDF 临时 PNG 失败";
+        DeleteFileW(temporaryPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(temporaryPath.c_str(), outputPath.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temporaryPath.c_str());
+        error = L"提交 PDF PNG 失败";
         return false;
     }
     return true;
@@ -315,7 +502,13 @@ struct PdfDocumentSession::Impl {
         auto future = promise->get_future();
         if (!Enqueue([localCancel, promise, work = std::move(work)]() mutable {
                 bool value = false;
-                try { value = work(localCancel.get()); } catch (...) { value = false; }
+                // A request can be cancelled while it waits behind another
+                // document operation.  Do not start backend work after that
+                // terminal decision; the caller still waits for this small
+                // task to retire so captured result references remain valid.
+                if (!localCancel->load(std::memory_order_relaxed)) {
+                    try { value = work(localCancel.get()); } catch (...) { value = false; }
+                }
                 try { promise->set_value(value); } catch (...) {}
             }, highPriority)) {
             return false;
@@ -359,6 +552,18 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
     try {
         raw->worker = std::thread([raw]() {
             RoScope ro;
+            // Windows.Data.Pdf caches its activation factory in the
+            // process-wide C++/WinRT factory cache.  Release the document
+            // objects and flush that cache while this worker still owns
+            // its initialized MTA; otherwise the cached PDF/DXGI factory
+            // can survive into CRT process teardown after its apartment
+            // and graphics dependencies have gone away.
+            const auto releasePdfWinRt = [raw]() noexcept {
+                raw->document = nullptr;
+                if (raw->input) { try { raw->input.Close(); } catch (...) {} }
+                raw->input = nullptr;
+                winrt::clear_factory_cache();
+            };
             std::wstring localError;
             bool ok = false;
             if (!ro.usable()) {
@@ -374,7 +579,10 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
                 raw->ready = true;
             }
             raw->condition.notify_all();
-            if (!ok) return;
+            if (!ok) {
+                releasePdfWinRt();
+                return;
+            }
 
             for (;;) {
                 std::function<void()> task;
@@ -387,8 +595,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
                 }
                 if (task) task();
             }
-            raw->document = nullptr;
-            raw->input = nullptr;
+            releasePdfWinRt();
         });
     } catch (...) {
         error = L"无法启动 PDF 文档线程";
@@ -521,7 +728,7 @@ bool PdfDocumentSession::RenderPng(std::uint32_t pageIndex, const std::wstring& 
         FitDpi(descriptor.widthDip, descriptor.heightDip, targetDpi, w, h);
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
         if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
-        return CopyRandomAccessStreamToFile(rendered, outputPath, error);
+        return CopyRandomAccessStreamToFile(rendered, outputPath, error, localCancel);
     });
 }
 
@@ -551,7 +758,7 @@ bool PdfDocumentSession::RenderPagesPng(
             FitDpi(descriptor.widthDip, descriptor.heightDip, targetDpi, w, h);
             winrt::Windows::Storage::Streams::InMemoryRandomAccessStream rendered;
             if (!RenderPageToMemory(impl_->document, pageIndex, w, h, rendered, error, localCancel)) return false;
-            if (!CopyRandomAccessStreamToFile(rendered, pagesAndOutputs[i].second, error)) return false;
+            if (!CopyRandomAccessStreamToFile(rendered, pagesAndOutputs[i].second, error, localCancel)) return false;
             if (progress) progress(i + 1u, pagesAndOutputs.size());
         }
         return true;

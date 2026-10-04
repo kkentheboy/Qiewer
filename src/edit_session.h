@@ -57,17 +57,27 @@ struct ColorAdjustmentState {
 struct MaskState {
     std::uint32_t width = 0u;
     std::uint32_t height = 0u;
-    // 255 = fully retained; 0 = fully hidden. The shared buffer makes
-    // DocumentSession history cheap. Writers use MutableAlpha(), which performs
-    // copy-on-write.
+    // 255 = fully retained; 0 = fully hidden. When chromaOperations is
+    // present, this buffer is an additional/manual mask and is applied after
+    // semantic Chroma replay; it is never a copy of the Chroma result alpha.
+    // The shared buffer makes DocumentSession history cheap. Writers use
+    // MutableAlpha(), which performs copy-on-write.
     std::shared_ptr<std::vector<std::uint8_t>> alpha;
     std::uint64_t revision = 0u;
 
     std::uint64_t contentId = 0u;
 
+    // Chroma commits retain the semantic operations that produced the mask.
+    // The renderer replays them at save/source resolution so the edge-colour
+    // correction is not lost when a quick preview is promoted to Session.
+    // The immutable input state preserves the crop/color/annotation space;
+    // contiguous Chroma entries share the Add/Subtract restore baseline.
+    std::vector<EditOperation> chromaOperations;
+
     bool IsIdentity() const noexcept;
     const std::vector<std::uint8_t>* Alpha() const noexcept;
     std::vector<std::uint8_t>& MutableAlpha(std::uint32_t newWidth, std::uint32_t newHeight);
+    void AppendChromaOperation(EditOperation operation);
     void Reset() noexcept;
     std::uint64_t ContentId() const noexcept { return contentId; }
 };
@@ -110,6 +120,10 @@ struct AnnotationState {
 // Raster edit payload retained during PR07 so render/save behavior remains
 // unchanged while the session authority is generalized. PSD migration is PR08.
 struct EditSessionState {
+    // Immutable input of a committed Chroma group. It contains state, never a
+    // writable Session or a rendered proxy, so full-quality replay retains the
+    // exact color/annotation/crop space seen by the operation.
+    std::shared_ptr<const EditSessionState> renderBaseState;
     AutoOptimizeState autoOptimize{};
     ColorAdjustmentState color{};
     MaskState mask{};
@@ -186,6 +200,9 @@ public:
     std::vector<HistoryItem> History() const;
     std::size_t CurrentHistoryIndex() const noexcept;
     bool JumpToHistory(std::size_t index);
+    // Stable node identity is required by modal tools. Numeric history indexes
+    // can be reused after a branch is rewritten, but node IDs never are.
+    bool JumpToHistoryNode(std::uint64_t historyNodeId);
 
     void MarkSaved();
     void MarkSavedState(const EditSessionState& state, std::uint64_t revision);
@@ -218,6 +235,7 @@ private:
 using EditSession = DocumentSession;
 
 bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept;
+void ClearSessionMasks(EditSessionState& state);
 bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept;
 // These are deliberately separate semantic seams.  History deduplication and
 // saved-state/dirty comparison happen to share the same state payload today,

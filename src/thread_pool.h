@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -92,14 +93,11 @@ private:
     bool stopping_ = false;
 };
 
-const ThreadPool* CurrentThreadPool() noexcept;
 ThreadPool& GlobalThreadPool();
 
 // Synchronous bounded parallel-for built on the shared process-wide pool.
 // The caller normally runs on a module worker, not a pool thread; nested image
 // kernels therefore reuse a bounded native-thread set instead of oversubscribing.
-// When called from within a worker thread of the target pool, it degrades to
-// local sequential chunk processing to prevent worker exhaustion / starvation.
 template <typename Fn>
 bool ParallelFor(
     std::size_t begin,
@@ -111,14 +109,16 @@ bool ParallelFor(
     ThreadPool* customPool = nullptr) {
     if (end <= begin) return true;
     if (shouldCancel && shouldCancel()) return false;
+    minimumChunk = std::max<std::size_t>(1u, minimumChunk);
     const std::size_t total = end - begin;
     ThreadPool& pool = customPool ? *customPool : GlobalThreadPool();
 
+    // A worker must never submit synchronous child work to the same saturated
+    // pool and then wait for it. Keep the same chunk/cancel semantics locally.
     if (pool.IsCurrentWorker()) {
-        const std::size_t chunkSize = std::max<std::size_t>(1u, minimumChunk);
-        for (std::size_t first = begin; first < end; first += chunkSize) {
+        for (std::size_t first = begin; first < end; first += minimumChunk) {
             if (shouldCancel && shouldCancel()) return false;
-            const std::size_t last = std::min(end, first + chunkSize);
+            const std::size_t last = std::min(end, first + minimumChunk);
             fn(first, last);
         }
         return !(shouldCancel && shouldCancel());
@@ -128,6 +128,7 @@ bool ParallelFor(
     const std::size_t useful = std::max<std::size_t>(1u, (total + minimumChunk - 1u) / minimumChunk);
     const std::size_t taskCount = std::min(workerCount, useful);
     if (taskCount <= 1u) {
+        if (shouldCancel && shouldCancel()) return false;
         fn(begin, end);
         return !(shouldCancel && shouldCancel());
     }
@@ -135,7 +136,7 @@ bool ParallelFor(
     const std::size_t chunk = (total + taskCount - 1u) / taskCount;
     std::vector<std::future<void>> futures;
     futures.reserve(taskCount);
-    std::exception_ptr submitException = nullptr;
+    std::exception_ptr submitException;
     try {
         for (std::size_t task = 0; task < taskCount; ++task) {
             if (shouldCancel && shouldCancel()) break;
@@ -151,24 +152,18 @@ bool ParallelFor(
         submitException = std::current_exception();
     }
 
-    std::exception_ptr taskException = nullptr;
+    // Every submitted task is joined before a captured reference can leave scope,
+    // even when submit/task execution throws.
+    std::exception_ptr taskException;
     for (auto& future : futures) {
         try {
             future.get();
         } catch (...) {
-            if (!taskException) {
-                taskException = std::current_exception();
-            }
+            if (!taskException) taskException = std::current_exception();
         }
     }
-
-    if (submitException) {
-        std::rethrow_exception(submitException);
-    }
-    if (taskException) {
-        std::rethrow_exception(taskException);
-    }
-
+    if (submitException) std::rethrow_exception(submitException);
+    if (taskException) std::rethrow_exception(taskException);
     return !(shouldCancel && shouldCancel());
 }
 

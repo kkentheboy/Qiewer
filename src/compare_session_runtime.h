@@ -605,7 +605,27 @@ public:
         if(found->second.native) return {found->second.native,found->second.identity,true};
         return {};
     }
-    std::size_t SessionCacheBytes() const noexcept { return sessionCacheBytes_; }
+    // When a compare entry aliases a payload already owned by another cache,
+    // the owner callback may provide that owner's pointer query.  Recompute a
+    // deduplicated session total for that cross-owner sample; the normal local
+    // trim bookkeeping remains session-cache-only and does not need a global
+    // payload registry.
+    std::size_t SessionCacheBytes(
+        const std::function<bool(const DecodedImage*)>& ownedElsewhere = {}) const {
+        if (!ownedElsewhere) return sessionCacheBytes_;
+        std::unordered_set<const DecodedImage*> seen;
+        std::size_t total = 0u;
+        const auto add = [&](const std::shared_ptr<DecodedImage>& image) {
+            if (!image || !seen.insert(image.get()).second) return;
+            if (ownedElsewhere(image.get())) return;
+            total += SessionImageByteSize(image);
+        };
+        for (const auto& item : sessionCache_) {
+            add(item.second.proxy);
+            add(item.second.native);
+        }
+        return total;
+    }
     std::size_t SessionNativeCount() const noexcept {
         return static_cast<std::size_t>(std::count_if(sessionCache_.begin(),sessionCache_.end(),[](const auto& item){
             return static_cast<bool>(item.second.native);

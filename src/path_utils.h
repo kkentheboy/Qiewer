@@ -51,7 +51,6 @@ std::wstring ToLower(std::wstring value);
 std::wstring FullPath(const std::wstring& input);
 bool SamePath(const std::wstring& left, const std::wstring& right);
 std::wstring_view ExtensionView(std::wstring_view path) noexcept;
-
 bool HasExtension(
     std::wstring_view path,
     std::initializer_list<const wchar_t*> extensions) noexcept;

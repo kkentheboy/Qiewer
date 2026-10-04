@@ -1,6 +1,10 @@
 #include "file_identity.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <iomanip>
+#include <sstream>
 #include <cwctype>
 #include <filesystem>
 
@@ -8,9 +12,93 @@ namespace fasticc {
 
 namespace {
 
+struct IdentityPerfCounters {
+    std::atomic<std::uint64_t> queryCount{0u};
+    std::atomic<std::uint64_t> queryKnownKeyCount{0u};
+    std::atomic<std::uint64_t> queryTicks{0u};
+    std::atomic<std::uint64_t> queryMaxTicks{0u};
+    std::atomic<std::uint64_t> fallbackCount{0u};
+    std::atomic<std::uint64_t> fallbackTicks{0u};
+    std::atomic<std::uint64_t> fallbackMaxTicks{0u};
+    std::array<std::atomic<std::uint64_t>,
+        static_cast<std::size_t>(FileIdentityQuerySite::Count)> siteCount{};
+    std::array<std::atomic<std::uint64_t>,
+        static_cast<std::size_t>(FileIdentityQuerySite::Count)> siteTicks{};
+    std::array<std::atomic<std::uint64_t>,
+        static_cast<std::size_t>(FileIdentityQuerySite::Count)> siteMaxTicks{};
+
+    IdentityPerfCounters() noexcept {
+        for (auto& value : siteCount) value.store(0u, std::memory_order_relaxed);
+        for (auto& value : siteTicks) value.store(0u, std::memory_order_relaxed);
+        for (auto& value : siteMaxTicks) value.store(0u, std::memory_order_relaxed);
+    }
+};
+
+IdentityPerfCounters& IdentityPerf() noexcept {
+    static IdentityPerfCounters counters;
+    return counters;
+}
+
+bool IdentityPerfEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        wchar_t value[8]{};
+        const DWORD length = GetEnvironmentVariableW(
+            L"QIEWER_VERBOSE_DIAGNOSTICS", value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+        return length > 0u && value[0] != L'0';
+    }();
+    return enabled;
+}
+
+std::uint64_t IdentityPerfTick() noexcept {
+    LARGE_INTEGER value{};
+    return QueryPerformanceCounter(&value) && value.QuadPart > 0
+        ? static_cast<std::uint64_t>(value.QuadPart) : 0u;
+}
+
+double IdentityPerfMilliseconds(std::uint64_t ticks) noexcept {
+    static const double frequency = []() noexcept {
+        LARGE_INTEGER value{};
+        return QueryPerformanceFrequency(&value) && value.QuadPart > 0
+            ? static_cast<double>(value.QuadPart) : 1.0;
+    }();
+    return static_cast<double>(ticks) * 1000.0 / frequency;
+}
+
+void RecordIdentityElapsed(
+    std::atomic<std::uint64_t>& count,
+    std::atomic<std::uint64_t>& total,
+    std::atomic<std::uint64_t>& maximum,
+    std::uint64_t elapsed) noexcept {
+    count.fetch_add(1u, std::memory_order_relaxed);
+    total.fetch_add(elapsed, std::memory_order_relaxed);
+    std::uint64_t observed = maximum.load(std::memory_order_relaxed);
+    while (observed < elapsed &&
+           !maximum.compare_exchange_weak(observed, elapsed, std::memory_order_relaxed)) {}
+}
+
+void RecordIdentityTicks(
+    std::atomic<std::uint64_t>& count,
+    std::atomic<std::uint64_t>& total,
+    std::atomic<std::uint64_t>& maximum,
+    std::uint64_t started) noexcept {
+    if (started == 0u) return;
+    const std::uint64_t ended = IdentityPerfTick();
+    if (ended < started) return;
+    RecordIdentityElapsed(count, total, maximum, ended - started);
+}
+
 } // namespace
 
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
+    const std::uint64_t perfStarted = IdentityPerfEnabled() ? IdentityPerfTick() : 0u;
+    struct FallbackPerfScope {
+        std::uint64_t started = 0u;
+        ~FallbackPerfScope() {
+            auto& counters = IdentityPerf();
+            RecordIdentityTicks(
+                counters.fallbackCount, counters.fallbackTicks, counters.fallbackMaxTicks, started);
+        }
+    } perfScope{perfStarted};
     if (path.empty()) return {};
     try {
         std::wstring normalized = std::filesystem::weakly_canonical(
@@ -36,12 +124,24 @@ std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept {
 
 namespace {
 
+std::wstring ReliableFallbackPath(const FileIdentityRecord& identity) noexcept {
+    try {
+        if (identity.normalizedPathCanonical) return identity.normalizedPath;
+        const std::wstring source = !identity.logicalPathKey.empty()
+            ? identity.logicalPathKey.DisplayPath() : identity.normalizedPath;
+        return NormalizeFallbackPath(source);
+    } catch (...) {
+        return {};
+    }
+}
+
 bool SameFallbackPath(
     const FileIdentityRecord& left,
     const FileIdentityRecord& right) noexcept {
-    return !left.normalizedPath.empty() && left.normalizedPath == right.normalizedPath;
+    const std::wstring leftPath = ReliableFallbackPath(left);
+    const std::wstring rightPath = ReliableFallbackPath(right);
+    return !leftPath.empty() && leftPath == rightPath;
 }
-
 FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
     FileIdentityRecord record;
     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -55,6 +155,7 @@ FileIdentityRecord QueryAttributeFallback(const std::wstring& path) noexcept {
     record.fileSize = size.QuadPart;
     record.lastWrite = data.ftLastWriteTime;
     record.normalizedPath = NormalizeFallbackPath(path);
+    record.normalizedPathCanonical = true;
     record.valid = true;
     return record;
 }
@@ -65,10 +166,40 @@ FileIdentityRecord QueryFileIdentity(
     const std::wstring& path,
     bool allowAttributeFallback,
     const LogicalPathKey* knownLogicalKey) noexcept {
+    return QueryFileIdentity(
+        path, FileIdentityQuerySite::Other, allowAttributeFallback, knownLogicalKey);
+}
+
+FileIdentityRecord QueryFileIdentity(
+    const std::wstring& path,
+    FileIdentityQuerySite site,
+    bool allowAttributeFallback,
+    const LogicalPathKey* knownLogicalKey) noexcept {
+    const std::uint64_t perfStarted = IdentityPerfEnabled() ? IdentityPerfTick() : 0u;
+    struct QueryPerfScope {
+        std::uint64_t started = 0u;
+        bool knownKey = false;
+        FileIdentityQuerySite site = FileIdentityQuerySite::Other;
+        ~QueryPerfScope() {
+            if (started == 0u) return;
+            const std::uint64_t ended = IdentityPerfTick();
+            if (ended < started) return;
+            const std::uint64_t elapsed = ended - started;
+            auto& counters = IdentityPerf();
+            RecordIdentityElapsed(
+                counters.queryCount, counters.queryTicks, counters.queryMaxTicks, elapsed);
+            if (knownKey)
+                counters.queryKnownKeyCount.fetch_add(1u, std::memory_order_relaxed);
+            const std::size_t index = static_cast<std::size_t>(site);
+            if (index >= counters.siteCount.size()) return;
+            RecordIdentityElapsed(
+                counters.siteCount[index], counters.siteTicks[index],
+                counters.siteMaxTicks[index], elapsed);
+        }
+    } perfScope{perfStarted, knownLogicalKey && !knownLogicalKey->empty(), site};
     FileIdentityRecord record;
     const auto lexical = (knownLogicalKey && !knownLogicalKey->empty())
-        ? *knownLogicalKey
-        : MakeLogicalPathKey(path, FullPath(L"."));
+        ? *knownLogicalKey : MakeLogicalPathKey(path, FullPath(L"."));
     const std::wstring openPath = lexical.empty() ? path : lexical.DisplayPath();
     HANDLE file = CreateFileW(
         openPath.c_str(), FILE_READ_ATTRIBUTES,
@@ -89,9 +220,15 @@ FileIdentityRecord QueryFileIdentity(
                 static_cast<std::uint64_t>(info.nFileIndexLow);
             record.hasStableFileId = record.fileIndex != 0u;
             if (record.hasStableFileId) {
+                // Preserve the historical non-empty field contract for any
+                // direct consumer, but avoid filesystem canonicalization on the
+                // common stable-ID path. Mixed fallback comparison canonicalizes
+                // this lexical value lazily when it actually needs path authority.
                 record.normalizedPath = ToLower(openPath);
+                record.normalizedPathCanonical = false;
             } else {
                 record.normalizedPath = NormalizeFallbackPath(openPath);
+                record.normalizedPathCanonical = true;
             }
             FILE_BASIC_INFO basic{};
             if (GetFileInformationByHandleEx(
@@ -103,21 +240,58 @@ FileIdentityRecord QueryFileIdentity(
         }
         CloseHandle(file);
         if (record.valid) {
-            record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty())
-                ? *knownLogicalKey
-                : MakeLogicalPathKey(openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
+            record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty()) ? *knownLogicalKey : MakeLogicalPathKey(
+                openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
             return record;
         }
     }
     if (allowAttributeFallback) {
         record = QueryAttributeFallback(openPath);
-        if (record.valid) {
-            record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty())
-                ? *knownLogicalKey
-                : MakeLogicalPathKey(openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
-        }
+        if (record.valid) record.logicalPathKey = (knownLogicalKey && !knownLogicalKey->empty()) ? *knownLogicalKey : MakeLogicalPathKey(
+            openPath, L"", QueryFolderPathCasePolicy(std::filesystem::path(openPath).parent_path().wstring()));
     }
     return record;
+}
+
+std::wstring FormatFileIdentityPerformanceSummary() noexcept {
+    try {
+        const auto& counters = IdentityPerf();
+        const std::uint64_t queryCount = counters.queryCount.load(std::memory_order_relaxed);
+        const std::uint64_t queryTicks = counters.queryTicks.load(std::memory_order_relaxed);
+        const std::uint64_t fallbackCount = counters.fallbackCount.load(std::memory_order_relaxed);
+        const std::uint64_t fallbackTicks = counters.fallbackTicks.load(std::memory_order_relaxed);
+        const auto siteText = [&](FileIdentityQuerySite site) {
+            const std::size_t index = static_cast<std::size_t>(site);
+            const std::uint64_t count = counters.siteCount[index].load(std::memory_order_relaxed);
+            const std::uint64_t ticks = counters.siteTicks[index].load(std::memory_order_relaxed);
+            wchar_t text[160]{};
+            swprintf_s(
+                text, L"count=%llu,total_ms=%.3f,max_ms=%.3f",
+                static_cast<unsigned long long>(count),
+                IdentityPerfMilliseconds(ticks),
+                IdentityPerfMilliseconds(counters.siteMaxTicks[index].load(std::memory_order_relaxed)));
+            return std::wstring(text);
+        };
+        return L"file_identity_query{count=" + std::to_wstring(queryCount) +
+            L",known_key=" + std::to_wstring(
+                counters.queryKnownKeyCount.load(std::memory_order_relaxed)) +
+            L",total_ms=" + std::to_wstring(IdentityPerfMilliseconds(queryTicks)) +
+            L",max_ms=" + std::to_wstring(
+                IdentityPerfMilliseconds(counters.queryMaxTicks.load(std::memory_order_relaxed))) +
+            L"} ui{" + siteText(FileIdentityQuerySite::Ui) +
+            L"} decode_before{" + siteText(FileIdentityQuerySite::DecodeBefore) +
+            L"} decode_after{" + siteText(FileIdentityQuerySite::DecodeAfter) +
+            L"} write{" + siteText(FileIdentityQuerySite::WriteBoundary) +
+            L"} background{" + siteText(FileIdentityQuerySite::Background) +
+            L"} other{" + siteText(FileIdentityQuerySite::Other) +
+            L"} fallback_normalize{count=" + std::to_wstring(fallbackCount) +
+            L",total_ms=" + std::to_wstring(IdentityPerfMilliseconds(fallbackTicks)) +
+            L",max_ms=" + std::to_wstring(
+                IdentityPerfMilliseconds(counters.fallbackMaxTicks.load(std::memory_order_relaxed))) +
+            L"}";
+    } catch (...) {
+        return {};
+    }
 }
 
 bool SameFileIdentity(

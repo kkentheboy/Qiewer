@@ -1,13 +1,114 @@
 #include "edit_session.h"
 #include "restore_artifact_cache.h"
+#include <algorithm>
 #include <atomic>
 #include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
 using namespace fasticc;
+static bool TestChromaSessionReplay() {
+    DecodedImage source;
+    source.width = source.sourceWidth = 64u;
+    source.height = source.sourceHeight = 48u;
+    source.srgbPixels.resize(64u * 48u * 4u);
+    for (unsigned y = 0; y < 48u; ++y) {
+        for (unsigned x = 0; x < 64u; ++x) {
+            const auto offset = (y * 64u + x) * 4u;
+            source.srgbPixels[offset] = static_cast<unsigned char>(y * 3u);
+            source.srgbPixels[offset + 1u] = static_cast<unsigned char>(255u - x * 3u);
+            source.srgbPixels[offset + 2u] = static_cast<unsigned char>(x * 4u);
+            source.srgbPixels[offset + 3u] = 255u;
+        }
+    }
+    EditSessionState before;
+    before.color.exposureEv = 0.2f;
+    before.crop.enabled = true;
+    before.crop.left = 0.125f;
+    before.crop.right = 0.875f;
+    before.crop.top = 0.125f;
+    before.crop.bottom = 0.875f;
+    before.crop.flipHorizontal = true;
+    AnnotationObject annotation;
+    annotation.tool = RedactToolKind::Rectangle;
+    annotation.effect = RedactEffectKind::SolidWhite;
+    annotation.points = {{0.35f, 0.3f}, {0.5f, 0.45f}};
+    before.annotation.Add(annotation);
+    auto input = RenderEditSession(source, before);
+    if (!input) { std::cerr << "Chroma replay failure at check 29\n"; return false; }
+    EditOperation operation;
+    operation.kind = EditOperationKind::ChromaKey;
+    operation.chromaSample = SampleChromaColor(*input, 0u, 0u);
+    operation.chromaMode = ChromaKeySelectionMode::Global;
+    operation.tolerance = 35;
+    operation.seedU = operation.seedV = 0.0f;
+    ChromaKeyOptions options;
+    options.tolerance = operation.tolerance;
+    options.hasSeed = true;
+    auto expected = ApplyChromaKey(*input, operation.chromaSample, operation.chromaMode, options);
+    EditSessionState keyed;
+    keyed.renderBaseState = std::make_shared<const EditSessionState>(before);
+    keyed.mask.AppendChromaOperation(operation);
+    auto rendered = RenderEditSession(source, keyed);
+    if (!expected || !rendered || expected->width != rendered->width ||
+        expected->height != rendered->height || expected->srgbPixels != rendered->srgbPixels) { std::cerr << "Chroma replay failure at check 45\n"; return false; }
+
+    // Alpha-only reconstruction loses edge RGB. This fixture must expose that
+    // failure, rather than merely asserting that semantic payload is present.
+    EditSessionState alphaOnly;
+    auto& alpha = alphaOnly.mask.MutableAlpha(expected->width, expected->height);
+    for (std::size_t i = 0; i < alpha.size(); ++i) alpha[i] = expected->srgbPixels[i * 4u + 3u];
+    const auto alphaRendered = RenderEditSession(*input, alphaOnly);
+    if (!alphaRendered || alphaRendered->srgbPixels == expected->srgbPixels) { std::cerr << "Chroma replay failure at check 53\n"; return false; }
+
+    auto& additionalAlpha = keyed.mask.MutableAlpha(expected->width, expected->height);
+    std::fill(additionalAlpha.begin(), additionalAlpha.end(), 255u);
+    additionalAlpha.back() = 0u;
+    auto manuallyMasked = RenderEditSession(source, keyed);
+    if (!manuallyMasked || manuallyMasked->srgbPixels.back() != 0u) { std::cerr << "Chroma replay failure at check 59\n"; return false; }
+    if (!std::equal(expected->srgbPixels.begin(), expected->srgbPixels.end() - 4,
+                    manuallyMasked->srgbPixels.begin())) { std::cerr << "Chroma replay failure at check 61\n"; return false; }
+    keyed.mask.alpha.reset();
+
+    // Contiguous Add/Subtract shares the original group baseline, just as the
+    // previous production recipe path did. Compare pixels, not helper tokens.
+    operation.chromaCombineMode = ChromaKeyCombineMode::Subtract;
+    keyed.mask.AppendChromaOperation(operation);
+    EditRecipe legacy;
+    legacy.operations = keyed.mask.chromaOperations;
+    expected = ApplyEditRecipe(*input, legacy);
+    rendered = RenderEditSession(source, keyed);
+    if (!expected || !rendered || expected->srgbPixels != rendered->srgbPixels) { std::cerr << "Chroma replay failure at check 72\n"; return false; }
+
+    DocumentSession session;
+    session.Begin(source.width, source.height);
+    session.State() = before;
+    session.Checkpoint(L"crop and annotation");
+    session.MarkSaved();
+    session.State() = keyed;
+    session.Checkpoint(L"chroma");
+    if (!session.Undo() || !PersistentEquivalent(session.State(), before)) { std::cerr << "Chroma replay failure at check 81\n"; return false; }
+    if (!session.Redo() || !PersistentEquivalent(session.State(), keyed)) { std::cerr << "Chroma replay failure at check 82\n"; return false; }
+    ClearSessionMasks(session.State());
+    if (!PersistentEquivalent(session.State(), before) || session.HasUnsavedChanges()) { std::cerr << "Chroma replay failure at check 84\n"; return false; }
+    EditSessionState workspaceInput = before;
+    workspaceInput.crop = {};
+    workspaceInput.annotation = {};
+    EditSessionState workspaceKeyed;
+    workspaceKeyed.renderBaseState = std::make_shared<const EditSessionState>(workspaceInput);
+    workspaceKeyed.crop = before.crop;
+    workspaceKeyed.annotation = before.annotation;
+    workspaceKeyed.mask.AppendChromaOperation(operation);
+    ClearSessionMasks(workspaceKeyed);
+    if (!PersistentEquivalent(workspaceKeyed, before)) {
+        std::cerr << "Chroma clear changed saved workspace crop/annotation state\n";
+        return false;
+    }
+    std::cout << "PASS Chroma RGB/crop/annotation replay, manual mask, Add/Subtract and saved Undo/Redo\n";
+    return true;
+}
 int main(){
-    bool ok=true; EditSession s; s.Begin(4000,3000);
+    bool ok=TestChromaSessionReplay(); EditSession s; s.Begin(4000,3000);
     ok &= s.CurrentHistoryNodeId() == 1u && s.StateVersion() >= 1u;
     auto h=s.History(); ok &= h.size()==1 && h[0].label==L"原始状态" && h[0].historyNodeId == 1u && s.CurrentHistoryIndex()==0 && !s.CanUndo();
     const auto v0 = s.StateVersion();
@@ -25,6 +126,14 @@ int main(){
     // New edit from old node must discard redo branch.
     s.State().color.contrast=20.0f; ok &= s.Checkpoint(L"对比度 +20");
     h=s.History(); ok &= h.size()==3 && s.CurrentHistoryIndex()==2 && !s.CanRedo() && h.back().label==L"对比度 +20" && h.back().historyNodeId == 5u;
+    // Modal tools retain a stable node ID rather than a numeric index. The
+    // old crop node (3) was discarded by the branch rewrite, while node 2
+    // remains addressable regardless of its current numeric position.
+    ok &= s.JumpToHistoryNode(2u) && s.CurrentHistoryNodeId()==2u &&
+        s.CurrentHistoryIndex()==1u && s.State().color.exposureEv==0.5f;
+    ok &= !s.JumpToHistoryNode(3u) && s.CurrentHistoryNodeId()==2u;
+    ok &= s.JumpToHistoryNode(5u) && s.CurrentHistoryNodeId()==5u &&
+        s.State().color.contrast==20.0f;
     // Repeated identical checkpoint should not create garbage.
     ok &= !s.Checkpoint(L"重复"); ok &= s.History().size()==3;
 
@@ -331,6 +440,12 @@ int main(){
     ok &= CropStateEqual(cropFlip, cropFlip2);
     cropFlip2.flipHorizontal = false;
     ok &= !CropStateEqual(cropFlip, cropFlip2);
+    // Production FlipCurrent historically left enabled=true after the inverse
+    // flip.  A full-frame, zero-rotation crop is still the canonical identity
+    // and must compare equal to the default state for history/dirty purposes.
+    CropTransformState productionIdentity{};
+    productionIdentity.enabled = true;
+    ok &= productionIdentity.IsIdentity() && CropStateEqual(productionIdentity, CropTransformState{});
     const auto mappedOrig = MapRenderedPointToOriginal(0.2f, 0.3f, cropFlip);
     const auto mappedBack = MapOriginalPointToRendered(mappedOrig.u, mappedOrig.v, cropFlip);
     ok &= std::fabs(mappedBack.u - 0.2f) < 1e-4f && std::fabs(mappedBack.v - 0.3f) < 1e-4f;
@@ -345,6 +460,17 @@ int main(){
     sessionFlip.State().crop.flipHorizontal = false;
     ok &= sessionFlip.Checkpoint(L"水平翻转");
     ok &= !sessionFlip.HasUnsavedChanges();
+
+    EditSession productionFlip;
+    productionFlip.Begin(100, 100);
+    productionFlip.State().crop.flipHorizontal = true;
+    productionFlip.State().crop.enabled = true;
+    ok &= productionFlip.Checkpoint(L"生产水平翻转");
+    productionFlip.State().crop.flipHorizontal = false;
+    // Keep enabled=true as the production handler did; canonical comparison
+    // must still recognize the returned full-frame identity.
+    ok &= productionFlip.Checkpoint(L"生产水平翻转");
+    ok &= !productionFlip.HasUnsavedChanges();
 
     sessionFlip.State().color.invert = true;
     ok &= sessionFlip.Checkpoint(L"反相");

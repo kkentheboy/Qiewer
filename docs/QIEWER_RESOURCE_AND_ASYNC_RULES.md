@@ -81,6 +81,33 @@ The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but 
 - when an accepted ordinary 2D image exceeds the active D2D render target maximum bitmap dimension, `ViewerApp` may materialize the same CPU image as bounded D2D presentation tiles. This is a presentation-only resource split: no new decode request, generation, cache owner or quality authority is created. Tile GPU resources are released with the render target/current pane and rebuilt from the owner-retained `DecodedImage` after device loss. Normal and Compare drawing map logical full-image coordinates onto the tile set with the same pan/zoom/rotation/flip transform used by a single bitmap; linear-filtered tiles retain source-pixel gutters to avoid seams.
 - cancelled or old requests cannot re-enter through a later callback.
 
+Chroma completion carries the existing request generation, source pointer and
+path into `HandleChromaReady`; only the current `DocumentSession` may capture a
+commit as semantic mask operations. A stale, failed or source-mismatched result
+is discarded and cannot create a legacy recipe writer. The result alpha is
+presentation data; the Session retains operation parameters for source-quality
+replay and keeps any auxiliary manual alpha separate. Late recipe quality
+callbacks validate generation, load generation, recipe revision and source
+path before presentation, then derive `dirty_` from the current Session so a
+clean or dirty state is unchanged by an accepted quality replacement.
+
+## 5.1 Viewer presentation leases
+
+`ViewerApp` is the sole writer of the loading/status presentation. Each task
+begins an `OverlayLease` with its existing request identity and a local sequence;
+the sequence identifies presentation lifetime, never business generation.
+The local priority policy selects close-drain, explicit user action, foreground
+load, then background quality. Ending one lease cannot clear another lane.
+Same-kind replacement invalidates the older exact lease. A stale recipe result
+still releases its own lease before discard; cancellation without a posted result
+and removal of a pending stable recipe commit also retire their presentation.
+Foreground decode retirement first proves the existing exact pipeline ticket,
+then completes the matching ForegroundLoad, SequenceBuffering or DirectNativeTest
+request. Navigation invalidation retires these load presentations, while submitted
+save/export transactions retain their independent lifetime. Shutdown closes lease
+admission and clears entries before late results can update presentation.
+
+
 ## 6. PriorityClass
 
 `PriorityClass` is capability scheduling metadata:
@@ -149,6 +176,51 @@ auxiliary thread so normal UI navigation does not wait for worker I/O.
 Upon short-term return with matching verified `FileIdentityRecord`, the document is re-opened
 for fresh structural metadata, but already-cached page rasters skip `RenderPreview`, allowing
 instant return without redundant decoding.
+
+### 6.4.1 PDF request and export cancellation
+
+The PDF worker façade and the Windows PDF in-process backend implement the same
+request lifecycle. Thumbnail batches and the single-page preview used by the
+OCR/image path receive an owning `PdfCancellationProbe`; the probe is copied
+through the façade and is safe to observe from the transport or document
+worker. Before a worker request is launched, quota handshake or payload write,
+the client checks the probe. A queued request whose probe is already cancelled
+is retired without starting backend work. During response polling, cancellation
+terminates and resets the worker; response timeout, pipe break and crash also
+reset it. The next accepted request can relaunch the worker, while a disabled or
+transport-failed request follows the existing in-process fallback. Cancellation
+is terminal for the original request and cannot become a new generation.
+
+PNG export has an owner-local commit boundary. Each backend writes to a
+request-specific sibling with `CREATE_NEW`, flushes the complete PNG, and then
+publishes it with an atomic replace. The worker uses a request envelope plus a
+known inner sibling so host cleanup after cancellation, timeout or process
+termination can remove exactly this request's files. Cleanup never scans the
+directory and never removes the caller's existing final path. A multi-page
+export may keep pages that committed before cancellation; the current page's
+final file is unchanged when its transaction does not complete.
+
+The production gallery thumbnail and PDF-page OCR callers enter through the
+same `ViewerApp` seams used by their asynchronous handlers. Those seams copy
+the `PdfSessionRuntime` tokens into owning probes. The independent controlled
+PDF caller entry (message 6) waits for a render-start event from the real
+in-process or worker backend before cancelling each seam, and records elapsed
+time plus the production caller references. It then delivers a stale-ticket
+page result into the real `HandlePdfReady` handler and checks that the current
+image pointer, page and presentation epoch remain unchanged. The PNG Stage 3
+entry has no PDF branch or PDF skip. A second controlled entry (message 7)
+queues an uncached, large-edge gallery request and leaves it active while the
+real Viewer window receives `WM_CLOSE`; the close path must cancel and join it.
+
+`tools/pdf_worker_facade_test.cpp` exercises this lifecycle against both the
+worker and in-process backends: real thumbnail-batch cancellation, single-page
+OCR preview cancellation, a queued export cancellation while another export is
+active, final-file preservation and successful replacement, shutdown/recovery,
+worker crash/reopen, and a shortened response-timeout/reset/reopen path. It
+also cancels after the first request-owned PNG temporary file write is signalled,
+then checks final-file preservation and exact temporary cleanup. It records
+cancellation return latency and host thread counts as evidence; those counters
+remain diagnostic and are not a scheduling or validation gate.
 
 ## 6.5 DeferredPreview2D retained CPU working set
 

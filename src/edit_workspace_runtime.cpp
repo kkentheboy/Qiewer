@@ -10,8 +10,11 @@ void EditWorkspaceRuntime::EnsureRasterEditSession(
     std::shared_ptr<DecodedImage> sourceImage,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
-    if (session_.Active() && !sourcePath_.empty() &&
-        SamePath(sourcePath_, sourcePath) &&
+    // Empty URI is the stable source key for a transient clipboard image. Its
+    // invalid FileIdentityRecord keeps the session memory-only.
+    const bool sameSource = sourcePath_.empty() && sourcePath.empty()
+        ? true : SamePath(sourcePath_, sourcePath);
+    if (session_.Active() && sameSource &&
         (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
         if (!originalPreview_ && sourceImage) originalPreview_ = sourceImage;
         return;
@@ -50,8 +53,9 @@ void EditWorkspaceRuntime::BeginWorkspace(
     std::shared_ptr<DecodedImage> originalPreview,
     std::wstring sourcePath,
     FileIdentityRecord sourceIdentity) {
-    if (session_.Active() && !sourcePath_.empty() &&
-        SamePath(sourcePath_, sourcePath) &&
+    const bool sameSource = sourcePath_.empty() && sourcePath.empty()
+        ? true : SamePath(sourcePath_, sourcePath);
+    if (session_.Active() && sameSource &&
         (!sourceIdentity_.valid || !sourceIdentity.valid || SameFileIdentity(sourceIdentity_, sourceIdentity))) {
         active_ = true;
         saveBusy_ = false;

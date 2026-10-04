@@ -51,6 +51,13 @@ int main(){
     const auto cachedNative=s.LookupSessionImage(file.path,identity,true);
     assert(cachedNative.image==qualityNative && cachedNative.native);
     assert(s.SessionNativeCount()==1u);
+    // The Viewer CPU owner can retain the same Native payload when Compare is
+    // entered from the current image.  Its owner-local pointer query must let
+    // the Compare usage sample exclude that payload without a global tracker.
+    assert(s.SessionCacheBytes() == 320u);
+    assert(s.SessionCacheBytes([&](const fasticc::DecodedImage* payload) {
+        return payload == qualityNative.get();
+    }) == 64u);
 
     auto start=s.BeginLoadRequest(1u,file,fasticc::CompareLoadReason::ManualOpen,L"a.jpg");
     assert(start.generation==1u);

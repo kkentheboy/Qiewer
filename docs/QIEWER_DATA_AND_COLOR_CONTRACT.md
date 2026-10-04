@@ -39,6 +39,11 @@ Empty profile identity is allowed for legacy adapters that cannot reconstruct an
 
 A rendition is result data. It does not own the generation or request lifecycle.
 
+A higher-quality replay of the same raster edit state is still rendition data.
+It cannot create a document checkpoint or change the saved-state comparison.
+Raster action/history and normalized crop/flip semantics belong to the existing
+`DocumentSession`, as specified in `QIEWER_DOCUMENT_MODEL.md`.
+
 ## 4. SurfaceView and RegionRequest
 
 `SurfaceView` is a validated rectangle into one `ImageSurface`; it does not duplicate pixels or ownership.
@@ -85,6 +90,17 @@ Rules:
 - A renderer never guesses color space from file extension or pixel values.
 - A decoder must not silently bake monitor output into pixels still labeled Source/Working.
 - `DisplayPrepared` pixels must not be sent through the same display transform again.
+
+Raster Chroma results follow the same source/working direction. The bounded
+interactive result is a rendition only; the owning `DocumentSession` records
+the sampled color, selection mode, tolerance, edge and seed as semantic
+operations. Full-quality preview and save replay `ApplyChromaKey` from the
+immutable source, preserving premultiplied RGB edge decontamination instead of
+promoting preview alpha as the save authority. The immutable prior Session state is replayed
+before Chroma when the user sampled a displayed crop, retaining color and
+annotation coordinates as well as geometry. A Session alpha buffer,
+when present, is an additional manual mask applied after semantic replay and
+does not replace or duplicate the Chroma result alpha.
 
 This is the no-double-transform rule.
 

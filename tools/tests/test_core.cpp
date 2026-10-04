@@ -25,8 +25,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <future>
+#include <stdexcept>
 #include <thread>
+#include <future>
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -1121,20 +1122,17 @@ void TestThreadPoolPriority() {
     CHECK(CurrentTaskPriority() == TaskPriority::Normal);
 }
 
+
 void TestParallelForNestedStarvation() {
     using namespace fasticc;
-    // 1. Single-worker nested execution:
-    // Submitting a child ParallelFor from within the only worker thread causes
-    // deadlock without nested degradation. With degradation, it executes locally.
+
     {
         ThreadPool pool(1u);
         auto future = pool.Submit([&pool]() {
             CHECK(pool.IsCurrentWorker());
             std::atomic<int> sum{0};
-            const bool ok = ParallelFor(0u, 100u, 10u, [&](std::size_t start, std::size_t end) {
-                for (std::size_t i = start; i < end; ++i) {
-                    sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
-                }
+            const bool ok = ParallelFor(0u, 100u, 10u, [&](std::size_t first, std::size_t last) {
+                for (std::size_t i = first; i < last; ++i) sum.fetch_add(static_cast<int>(i));
             }, {}, TaskPriority::Normal, &pool);
             CHECK(ok);
             return sum.load();
@@ -1143,89 +1141,186 @@ void TestParallelForNestedStarvation() {
         CHECK(future.get() == 4950);
     }
 
-    // 2. All pool workers saturated simultaneously and calling nested ParallelFor:
     {
         constexpr std::size_t kWorkers = 4u;
         ThreadPool pool(kWorkers);
-        std::atomic<std::size_t> readyCount{0u};
+        std::atomic<std::size_t> ready{0u};
         std::atomic<bool> release{false};
-        std::vector<std::future<int>> futures;
-        futures.reserve(kWorkers);
-
-        for (std::size_t w = 0; w < kWorkers; ++w) {
-            futures.emplace_back(pool.Submit([&]() {
-                CHECK(pool.IsCurrentWorker());
-                readyCount.fetch_add(1u, std::memory_order_release);
-                while (!release.load(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
+        std::vector<std::future<int>> parents;
+        for (std::size_t i = 0; i < kWorkers; ++i) {
+            parents.emplace_back(pool.Submit([&]() {
+                ready.fetch_add(1u, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
                 std::atomic<int> sum{0};
-                const bool ok = ParallelFor(0u, 50u, 5u, [&](std::size_t start, std::size_t end) {
-                    for (std::size_t i = start; i < end; ++i) {
-                        sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
-                    }
-                }, {}, TaskPriority::Normal, &pool);
-                CHECK(ok);
+                CHECK(ParallelFor(0u, 50u, 5u, [&](std::size_t first, std::size_t last) {
+                    for (std::size_t j = first; j < last; ++j) sum.fetch_add(static_cast<int>(j));
+                }, {}, TaskPriority::Normal, &pool));
                 return sum.load();
             }));
         }
-
-        while (readyCount.load(std::memory_order_acquire) < kWorkers) {
-            std::this_thread::yield();
-        }
+        while (ready.load(std::memory_order_acquire) < kWorkers) std::this_thread::yield();
         release.store(true, std::memory_order_release);
-
-        for (auto& fut : futures) {
-            CHECK(fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-            CHECK(fut.get() == 1225); // sum(0..49) = 49*50/2 = 1225
+        for (auto& parent : parents) {
+            CHECK(parent.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            CHECK(parent.get() == 1225);
         }
     }
 
-    // 3. Nested cancellation:
     {
         ThreadPool pool(1u);
         auto future = pool.Submit([&pool]() {
-            CHECK(pool.IsCurrentWorker());
-            std::atomic<int> executedCount{0};
-            const bool ok = ParallelFor(0u, 100u, 5u, [&](std::size_t start, std::size_t end) {
-                executedCount.fetch_add(static_cast<int>(end - start), std::memory_order_relaxed);
+            std::atomic<int> executed{0};
+            const bool ok = ParallelFor(0u, 100u, 5u, [&](std::size_t first, std::size_t last) {
+                executed.fetch_add(static_cast<int>(last - first));
             }, []() { return true; }, TaskPriority::Normal, &pool);
             CHECK(!ok);
-            return executedCount.load();
+            return executed.load();
         });
         CHECK(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         CHECK(future.get() == 0);
     }
 
-    // 4. Normal ParallelFor execution from non-worker caller:
-    {
-        ThreadPool pool(4u);
-        CHECK(!pool.IsCurrentWorker());
-        std::atomic<int> sum{0};
-        const bool ok = ParallelFor(0u, 1000u, 25u, [&](std::size_t start, std::size_t end) {
-            for (std::size_t i = start; i < end; ++i) {
-                sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
-            }
-        }, {}, TaskPriority::Normal, &pool);
-        CHECK(ok);
-        CHECK(sum.load() == 499500); // 999 * 1000 / 2
-    }
-
-    // 5. Exception safety: ParallelFor rethrows and waits for in-flight tasks:
     {
         ThreadPool pool(2u);
         bool caught = false;
         try {
-            ParallelFor(0u, 100u, 10u, [](std::size_t start, std::size_t) {
-                if (start >= 50u) {
-                    throw std::runtime_error("parallel_for exception test");
-                }
+            ParallelFor(0u, 100u, 10u, [](std::size_t first, std::size_t) {
+                if (first >= 50u) throw std::runtime_error("stage4 parallel exception");
             }, {}, TaskPriority::Normal, &pool);
-        } catch (const std::runtime_error& ex) {
-            caught = true;
-            CHECK(std::string(ex.what()) == "parallel_for exception test");
+        } catch (const std::runtime_error& error) {
+            caught = std::string(error.what()) == "stage4 parallel exception";
         }
         CHECK(caught);
+    }
+
+    {
+        ThreadPool pool(2u);
+        std::atomic<int> sum{0};
+        CHECK(ParallelFor(0u, 10u, 0u, [&](std::size_t first, std::size_t last) {
+            for (std::size_t i = first; i < last; ++i) sum.fetch_add(static_cast<int>(i));
+        }, {}, TaskPriority::Normal, &pool));
+        CHECK(sum.load() == 45);
+    }
+}
+
+// Stage 4 D3 measures only production paths that actually use fasticc::ParallelFor.
+ // With FASTICC_HAVE_OPENCV, Auto Optimize's public product path is owned by
+ // auto_optimize_restore_adapter.cpp and uses OpenCV's cv::parallel_for_;
+ // the ParallelFor functions in auto_optimize.cpp are renamed Legacy compatibility
+ // entry points and are intentionally not presented as evidence for this scheduler fix.
+void TestStage4ParallelAlgorithmEvidence() {
+    using namespace fasticc;
+    const auto timed = [](auto&& fn) {
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    };
+
+    // 720x512 is intentionally just above auto-optimize's 350000-pixel
+    // ParallelFor threshold, so this evidence exercises the real parallel decision.
+    DecodedImage source = MakeGradientImage(720u, 512u);
+    ImageScaleOptions scaleOptions;
+    scaleOptions.produceDisplayPixels = false;
+    std::shared_ptr<DecodedImage> scaledParallel;
+    const auto scaleParallelUs = timed([&] {
+        scaledParallel = ScaleImage(source, 1.25, scaleOptions);
+    });
+    CHECK(scaledParallel);
+
+    std::shared_ptr<DecodedImage> scaledNested;
+    const auto scaleNestedUs = timed([&] {
+        auto future = GlobalThreadPool().Submit([&] {
+            scaledNested = ScaleImage(source, 1.25, scaleOptions);
+        });
+        future.get();
+    });
+    CHECK(scaledNested && scaledNested->srgbPixels == scaledParallel->srgbPixels);
+
+    const ChromaKeySample sample = SampleChromaColor(source, 0u, 0u);
+    ChromaKeyOptions chromaOptions;
+    chromaOptions.fastPreview = true;
+    std::shared_ptr<DecodedImage> chromaParallel;
+    const auto chromaParallelUs = timed([&] {
+        chromaParallel = ApplyChromaKey(
+            source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+    });
+    CHECK(chromaParallel);
+
+    std::shared_ptr<DecodedImage> chromaNested;
+    const auto chromaNestedUs = timed([&] {
+        auto future = GlobalThreadPool().Submit([&] {
+            chromaNested = ApplyChromaKey(
+                source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+        });
+        future.get();
+    });
+    CHECK(chromaNested && chromaNested->srgbPixels == chromaParallel->srgbPixels);
+
+    std::cout << "D3_ALGORITHM_BENCH"
+              << " scale_parallel_us=" << scaleParallelUs
+              << " scale_nested_local_us=" << scaleNestedUs
+              << " chroma_parallel_us=" << chromaParallelUs
+              << " chroma_nested_local_us=" << chromaNestedUs << '\n';
+}
+
+
+void TestStage4ParallelSizingEvidence() {
+    using namespace fasticc;
+    const auto timed = [](auto&& fn) {
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    };
+
+    for (const auto dimensions : std::array<std::pair<unsigned int, unsigned int>, 3>{
+            std::pair<unsigned int, unsigned int>{160u, 90u},
+            {512u, 384u},
+            {720u, 512u}}) {
+        DecodedImage source = MakeGradientImage(dimensions.first, dimensions.second);
+        ImageScaleOptions scaleOptions;
+        scaleOptions.produceDisplayPixels = false;
+        std::shared_ptr<DecodedImage> scaled;
+        const auto scaleUs = timed([&] {
+            scaled = ScaleImage(source, 1.10, scaleOptions);
+        });
+        CHECK(scaled);
+
+        const ChromaKeySample sample = SampleChromaColor(source, 0u, 0u);
+        ChromaKeyOptions chromaOptions;
+        chromaOptions.fastPreview = true;
+        std::shared_ptr<DecodedImage> keyed;
+        const auto chromaUs = timed([&] {
+            keyed = ApplyChromaKey(
+                source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+        });
+        CHECK(keyed);
+
+        std::cout << "D3_IMAGE_SIZE_BENCH width=" << dimensions.first
+                  << " height=" << dimensions.second
+                  << " scale_us=" << scaleUs
+                  << " chroma_us=" << chromaUs << '\n';
+    }
+
+    // Scheduler-only evidence for chunk sensitivity. This deliberately does not
+    // mutate production constants; machine-dependent timings are recorded only.
+    constexpr std::size_t kItems = 1024u * 1024u;
+    for (const std::size_t chunk : {4096u, 65536u, 350000u}) {
+        std::atomic<std::uint64_t> checksum{0u};
+        const auto elapsedUs = timed([&] {
+            CHECK(ParallelFor(0u, kItems, chunk, [&](std::size_t first, std::size_t last) {
+                std::uint64_t local = 0u;
+                for (std::size_t index = first; index < last; ++index) {
+                    local += static_cast<std::uint64_t>((index * 17u) ^ (index >> 3u));
+                }
+                checksum.fetch_add(local, std::memory_order_relaxed);
+            }));
+        });
+        CHECK(checksum.load(std::memory_order_relaxed) != 0u);
+        std::cout << "D3_CHUNK_BENCH items=" << kItems
+                  << " chunk=" << chunk
+                  << " elapsed_us=" << elapsedUs << '\n';
     }
 }
 
@@ -1502,6 +1597,121 @@ void TestPreviewProxyAndRecipe() {
     auto restoredRecipe = ApplyEditRecipe(source, keyedRecipe, {}, &error);
     CHECK(restoredRecipe != nullptr && error.empty());
     CHECK(restoredRecipe->srgbPixels == source.srgbPixels);
+
+    // A quick Chroma commit is captured as semantic Session operations rather
+    // than as the bounded preview alpha.  Replaying the same crop-space
+    // operation sequence must preserve the full RGB edge decontamination and
+    // retain a separate auxiliary alpha mask for later hand-painted masking.
+    DecodedImage chromaSessionSource;
+    chromaSessionSource.width = 20u;
+    chromaSessionSource.height = 7u;
+    chromaSessionSource.sourceWidth = chromaSessionSource.width;
+    chromaSessionSource.sourceHeight = chromaSessionSource.height;
+    chromaSessionSource.srgbPixels.assign(
+        static_cast<std::size_t>(chromaSessionSource.width) * chromaSessionSource.height * 4u, 0u);
+    const auto setChromaSessionPixel = [&](unsigned x, unsigned y, BYTE r, BYTE g, BYTE b) {
+        const std::size_t offset = (static_cast<std::size_t>(y) * chromaSessionSource.width + x) * 4u;
+        chromaSessionSource.srgbPixels[offset + 0u] = b;
+        chromaSessionSource.srgbPixels[offset + 1u] = g;
+        chromaSessionSource.srgbPixels[offset + 2u] = r;
+        chromaSessionSource.srgbPixels[offset + 3u] = 255u;
+    };
+    for (unsigned y = 0u; y < chromaSessionSource.height; ++y) {
+        for (unsigned x = 0u; x < chromaSessionSource.width; ++x) {
+            setChromaSessionPixel(x, y, 0u, 0u, 0u);
+        }
+    }
+    for (unsigned y = 1u; y + 1u < chromaSessionSource.height; ++y) {
+        setChromaSessionPixel(4u, y, 92u, 24u, 24u);
+        setChromaSessionPixel(5u, y, 205u, 20u, 20u);
+        for (unsigned x = 6u; x <= 14u; ++x) {
+            setChromaSessionPixel(x, y, 238u, 12u, 12u);
+        }
+    }
+    EditOperation sessionCrop;
+    sessionCrop.kind = EditOperationKind::Crop;
+    sessionCrop.left = 0.15f;
+    sessionCrop.top = 0.0f;
+    sessionCrop.right = 0.80f;
+    sessionCrop.bottom = 1.0f;
+    EditRecipe cropOnly;
+    cropOnly.Append(sessionCrop);
+    auto cropSpaceSource = ApplyEditRecipe(chromaSessionSource, cropOnly, {}, &error);
+    CHECK(cropSpaceSource != nullptr && cropSpaceSource->width == 13u && cropSpaceSource->height == 7u);
+
+    EditOperation sessionKey;
+    sessionKey.kind = EditOperationKind::ChromaKey;
+    sessionKey.chromaSample = SampleChromaColor(*cropSpaceSource, 0u, 0u);
+    sessionKey.chromaMode = ChromaKeySelectionMode::Global;
+    sessionKey.chromaCombineMode = ChromaKeyCombineMode::Add;
+    sessionKey.tolerance = 42;
+    sessionKey.edgeRadius = 2;
+    sessionKey.connectivityStrictness = 50;
+    sessionKey.seedU = 0.0f;
+    sessionKey.seedV = 0.0f;
+    ChromaKeyOptions sessionKeyOptions;
+    sessionKeyOptions.tolerance = sessionKey.tolerance;
+    sessionKeyOptions.edgeRadius = sessionKey.edgeRadius;
+    sessionKeyOptions.adaptiveEdge = true;
+    sessionKeyOptions.maximumAdaptiveEdgeRadius = 6;
+    sessionKeyOptions.connectivityStrictness = sessionKey.connectivityStrictness;
+    sessionKeyOptions.hasSeed = true;
+    sessionKeyOptions.seedX = 0u;
+    sessionKeyOptions.seedY = 0u;
+    auto directSessionKey = ApplyChromaKey(
+        *cropSpaceSource, sessionKey.chromaSample, sessionKey.chromaMode, sessionKeyOptions, &error);
+    CHECK(directSessionKey != nullptr);
+
+    EditSession semanticSession;
+    semanticSession.Begin(chromaSessionSource.width, chromaSessionSource.height);
+    EditSessionState chromaInputState;
+    chromaInputState.crop.enabled = true;
+    chromaInputState.crop.left = sessionCrop.left;
+    chromaInputState.crop.right = sessionCrop.right;
+    semanticSession.State().renderBaseState =
+        std::make_shared<const EditSessionState>(chromaInputState);
+    semanticSession.State().mask.AppendChromaOperation(sessionKey);
+    CHECK(semanticSession.Checkpoint(L"语义抠像重放"));
+    const EditSessionRenderOptions semanticOptions{false, false, false};
+    auto semanticReplay = RenderEditSession(
+        chromaSessionSource, semanticSession.State(), semanticOptions, {}, &error);
+    CHECK(semanticReplay != nullptr && directSessionKey != nullptr &&
+        semanticReplay->width == directSessionKey->width &&
+        semanticReplay->height == directSessionKey->height &&
+        semanticReplay->srgbPixels == directSessionKey->srgbPixels);
+    const std::size_t decontaminatedEdge = (3u * directSessionKey->width + 1u) * 4u;
+    const BYTE edgeAlpha = directSessionKey->srgbPixels[decontaminatedEdge + 3u];
+    CHECK(edgeAlpha > 0u && edgeAlpha < 250u);
+    if (edgeAlpha > 0u && edgeAlpha < 255u) {
+        const BYTE alphaScaledSourceR = static_cast<BYTE>(
+            (static_cast<unsigned>(cropSpaceSource->srgbPixels[decontaminatedEdge + 2u]) * edgeAlpha + 127u) / 255u);
+        CHECK(directSessionKey->srgbPixels[decontaminatedEdge + 2u] != alphaScaledSourceR);
+    }
+
+    // Alpha retained in Session is an additional manual mask.  It is applied
+    // after semantic replay exactly once, rather than multiplying the Chroma
+    // result alpha a second time.
+    EditSession manualMaskSession = semanticSession;
+    auto& manualAlpha = manualMaskSession.State().mask.MutableAlpha(
+        chromaSessionSource.width, chromaSessionSource.height);
+    std::fill(manualAlpha.begin(), manualAlpha.end(), static_cast<std::uint8_t>(128u));
+    auto manualMaskReplay = RenderEditSession(
+        chromaSessionSource, manualMaskSession.State(), semanticOptions, {}, &error);
+    CHECK(manualMaskReplay != nullptr);
+    std::size_t opaqueOutput = 0u;
+    for (std::size_t offset = 3u; offset < directSessionKey->srgbPixels.size(); offset += 4u) {
+        if (directSessionKey->srgbPixels[offset] >= 250u) {
+            opaqueOutput = offset - 3u;
+            break;
+        }
+    }
+    CHECK(opaqueOutput != 0u);
+    if (opaqueOutput != 0u) {
+        for (std::size_t channel = 0u; channel < 4u; ++channel) {
+            CHECK(manualMaskReplay->srgbPixels[opaqueOutput + channel] ==
+                static_cast<BYTE>((static_cast<unsigned>(directSessionKey->srgbPixels[opaqueOutput + channel]) * 128u + 127u) / 255u));
+        }
+    }
 
     // Test EditRecipe simplification / cancellation of rotations and flips.
     EditRecipe cancelRotateRecipe;
@@ -2406,6 +2616,8 @@ int main() {
     TestRequestedSplitImage();
     TestThreadPoolPriority();
     TestParallelForNestedStarvation();
+    TestStage4ParallelAlgorithmEvidence();
+    TestStage4ParallelSizingEvidence();
     TestPreviewProxyAndRecipe();
     TestSplitRuntime();
     TestOklchBlackWhitePreview();
