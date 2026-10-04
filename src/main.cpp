@@ -18668,6 +18668,49 @@ void RefreshUiFeedbackTicker() {
         ocrController_.Cancel();
     }
 
+    bool HandleThumbnailCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kThumbnailCustomFilterEdit:
+                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
+                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
+                    value.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailCustomFilterExpression_ = std::move(value);
+                }
+                return true;
+            case kThumbnailSearchEdit:
+                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
+                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
+                    query.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailSearchDraftQuery_ = std::move(query);
+                    ArmThumbnailSearchDebounce();
+                    LayoutThumbnailSearchEdit();
+                    InvalidateImageViewport();
+                }
+                return true;
+            case kButtonThumbnailList:
+                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
+                return true;
+            case kThumbnailContextCompareSelection:
+                OpenNormalThumbnailSelectionInCompare();
+                return true;
+            case kThumbnailContextPinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            case kThumbnailContextUnpinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
     bool HandlePdfCommand(UINT id, UINT notification) {
         switch (id) {
             case kPdfPreviousPage:
@@ -18775,49 +18818,6 @@ void RefreshUiFeedbackTicker() {
             case kPdfSelectionSend:
                 if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive())
                     SendSelectedPdfPagesToPhotoshop();
-                return true;
-            default:
-                break;
-        }
-        return false;
-    }
-
-    bool HandleThumbnailCommand(UINT id, UINT notification) {
-        switch (id) {
-            case kThumbnailCustomFilterEdit:
-                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
-                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
-                    value.resize(static_cast<std::size_t>(std::max(0, length)));
-                    thumbnailCustomFilterExpression_ = std::move(value);
-                }
-                return true;
-            case kThumbnailSearchEdit:
-                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
-                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
-                    query.resize(static_cast<std::size_t>(std::max(0, length)));
-                    thumbnailSearchDraftQuery_ = std::move(query);
-                    ArmThumbnailSearchDebounce();
-                    LayoutThumbnailSearchEdit();
-                    InvalidateImageViewport();
-                }
-                return true;
-            case kButtonThumbnailList:
-                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
-                return true;
-            case kThumbnailContextCompareSelection:
-                OpenNormalThumbnailSelectionInCompare();
-                return true;
-            case kThumbnailContextPinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
-                thumbnailSidebarContextPath_.clear();
-                return true;
-            case kThumbnailContextUnpinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
-                thumbnailSidebarContextPath_.clear();
                 return true;
             default:
                 break;
