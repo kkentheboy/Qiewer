@@ -16,6 +16,9 @@ namespace qiewer::integration {
 bool ShouldIncludeInBrowse(const std::wstring& path) {
     return fasticc::HasExtension(path, {L".qiewer-special"});
 }
+bool ShouldIncludeFileNameInBrowse(std::wstring_view fileName) {
+    return fasticc::HasExtension(fileName, {L".qiewer-special"});
+}
 bool ShouldRunSequenceDetection(const std::wstring&) { return false; }
 }
 namespace qiewer::preview {
