@@ -38523,6 +38523,9 @@ void RefreshUiFeedbackTicker() {
             }
         }
         RefreshUiFeedbackTicker();
+        // Success and terminal failure are both hot-ring terminal events. A
+        // failed neighbour may have just stopped blocking idle Native admission.
+        MaybeScheduleIdleRasterNative();
     }
 
     void ToggleSequencePlayback() {
