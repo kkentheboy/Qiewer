@@ -467,6 +467,49 @@ void TestInactiveDirectoryPolicyInvalidation() {
     }
 }
 
+void TestPdfScrubLatestWinsLargeDocument() {
+    PdfSessionRuntime s;
+    s.BeginDocumentOpen(L"scrub-1000.pdf", 0u);
+    s.AbortPageRequestStart();
+
+    const auto active = s.BeginPageRequest(0u);
+    CHECK(active.cancel && !active.cancel->load(std::memory_order_relaxed));
+
+    // A scrub can generate far more pointer updates than renders. The runtime
+    // must coalesce them into exactly one latest queued request.
+    for (std::uint32_t page = 0u; page < 1000u; ++page) {
+        s.QueuePageRequest({page, 2200u, true});
+        CHECK(s.QueuedPageRequest().has_value());
+        CHECK(s.QueuedPageRequest()->pageIndex == page);
+    }
+    CHECK(active.cancel->load(std::memory_order_relaxed));
+    CHECK(s.PendingPageIndex().has_value() && *s.PendingPageIndex() == 999u);
+
+    const auto completed = s.FinishPageRequest(0u);
+    CHECK(!completed.expected);
+    CHECK(completed.queued.has_value());
+    CHECK(completed.queued->pageIndex == 999u);
+    CHECK(completed.queued->preserveView);
+    CHECK(!s.QueuedPageRequest().has_value());
+
+    const auto finalWork = s.BeginPageRequest(completed.queued->pageIndex);
+    CHECK(finalWork.operationGeneration > active.operationGeneration);
+    CHECK(s.PageBusy());
+    CHECK(s.PendingPageIndex().has_value() && *s.PendingPageIndex() == 999u);
+
+    // 1000-page scrub mapping must preserve exact endpoints and monotonicity.
+    std::uint32_t previous = 0u;
+    for (std::uint32_t sample = 0u; sample <= 1000u; ++sample) {
+        const float ratio = static_cast<float>(sample) / 1000.0f;
+        const auto page = fasticc::MapPdfScrubRatioToPage(ratio, 1000u);
+        CHECK(page >= previous);
+        CHECK(page < 1000u);
+        previous = page;
+    }
+    CHECK(fasticc::MapPdfScrubRatioToPage(0.0f, 1000u) == 0u);
+    CHECK(fasticc::MapPdfScrubRatioToPage(1.0f, 1000u) == 999u);
+}
+
 void TestPdfScrollIndicatorMetricsAndScrubbing() {
     // Zero or single page documents cannot scrub
     {
@@ -538,6 +581,7 @@ int main() {
     TestInactiveDocumentInvalidation();
     TestOpenedIdentityAndSharedBudget();
     TestInactiveDirectoryPolicyInvalidation();
+    TestPdfScrubLatestWinsLargeDocument();
     TestPdfScrollIndicatorMetricsAndScrubbing();
     return failures==0?0:1;
 }
