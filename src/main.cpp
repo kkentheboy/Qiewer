@@ -9463,10 +9463,14 @@ private:
             case WM_RBUTTONDOWN:
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (ocrBoxSelectionActive_) {
-                    if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
-                    ocrBoxSelectionActive_ = false;
-                    ocrBoxDragging_ = false;
-                    InvalidateImageViewport();
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
+                        CancelPointerInteraction();
+                        if (GetCapture() == hwnd_) ReleaseCapture();
+                    } else {
+                        ocrBoxSelectionActive_ = false;
+                        ocrBoxDragging_ = false;
+                        InvalidateImageViewport();
+                    }
                     ShowToast(L"已取消框选识别");
                     return 0;
                 }
@@ -18725,9 +18729,13 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelOcr() {
-        if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
-        ocrBoxSelectionActive_ = false;
-        ocrBoxDragging_ = false;
+        if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
+            CancelPointerInteraction();
+            if (GetCapture() == hwnd_) ReleaseCapture();
+        } else {
+            ocrBoxSelectionActive_ = false;
+            ocrBoxDragging_ = false;
+        }
         ++ocrGeneration_;
         ocrAsyncGate_.Cancel();
         ocrRequestId_ = 0u;
@@ -31481,7 +31489,7 @@ void RefreshUiFeedbackTicker() {
 
         // D is a true hold preview in Compare: press to replace every visible
         // pane with a black-to-white difference heatmap, release to restore photos.
-        if (!control && key == 'D' && IsCompareVisualMode()) {
+        if (!control && key == 'D' && routeOwner == fasticc::KeyRouteOwner::CompareMode) {
             if (compareDifferenceKeyDown_) return;
             compareDifferenceKeyDown_ = true;
             if (!BeginCompareDifferencePreview()) {
@@ -31524,7 +31532,6 @@ void RefreshUiFeedbackTicker() {
 
         if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) { HandleOcrWorkspaceKeyRoute(key); return; }
 
-        if (HandleThumbnailKey(key)) return;
         if ((routeOwner == fasticc::KeyRouteOwner::NormalMode || routeOwner == fasticc::KeyRouteOwner::CompareMode) && HandleConfiguredNormalShortcut(key)) return;
         const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
             ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
