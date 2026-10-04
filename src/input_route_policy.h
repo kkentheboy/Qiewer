@@ -11,6 +11,7 @@ enum class KeyRouteOwner : unsigned char {
     ContextPopup,          // 上下文菜单/弹窗
     OcrBoxSelection,       // 正在进行 OCR 框选临时动作
     ColorSampler,          // 取色器模态交互
+    OcrWorkspace,          // OCR 分屏工作区（非 PDF 文档 owner）
     Pdf,                   // PDF 文档工作区
     AdvancedPreview3D,     // 3D 模型浏览（独立文档语义）
     AdvancedPreview2D,     // 2D 高级预览（HDR/EXR/TGA/DDS等）
@@ -38,6 +39,7 @@ struct KeyRouteContext {
     // 临时动作（优先级最高）
     bool ocrBoxSelectionActive = false;
     bool colorSamplerActive = false;
+    bool ocrSplitWorkspaceActive = false;
 
     // 活跃的主要模式
     bool pdfActive = false;
