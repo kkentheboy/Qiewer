@@ -9502,32 +9502,10 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (DispatchPointerInteractionRightUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    advancedPreviewPanning_ = false;
-                    EndPointerInteraction();
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    advancedPreviewPanning_ = false;
-                    EndPointerInteraction();
-                    return 0;
-                }
                 if (colorSamplerActive_) return 0;
-                if (redactRightLoopTracking_) {
-                    EndRedactRightLoopGesture(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-                    suppressNextContextMenu_ = true;
-                    return 0;
-                }
-                if (HandleTemporaryGroupRightButtonUp(
-                        GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                    return 0;
-                }
                 break;
 
             case WM_LBUTTONDBLCLK: {
@@ -9838,10 +9816,6 @@ private:
                     UpdateColorSampler(x, y);
                     return 0;
                 }
-                if (redactRightLoopTracking_) {
-                    UpdateRedactRightLoopGesture(x, y);
-                    return 0;
-                }
                 if (UpdateTemporaryGroupMouseMove(x, y, wParam)) return 0;
                 HandleMouseMove(x, y, wParam);
                 return 0;
@@ -9865,7 +9839,6 @@ private:
                 if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) return 0;
                 if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) return 0;
-                HandleLeftButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
                 return 0;
             }
 
@@ -9873,9 +9846,6 @@ private:
                 CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
                 normalThumbnailSimilarityRerankPending_ = false;
-                redactRightLoopTracking_ = false;
-                redactRightLoopTrail_.clear();
-                ResetTemporaryGroupPointerState(false);
                 splitHoverBoundary_.reset();
                 return 0;
             }
@@ -15815,7 +15785,7 @@ void RefreshUiFeedbackTicker() {
         if (control != TemporaryGroupControl::None) {
             temporaryGroupPressedControl_ = control;
             temporaryGroupPointer_ = POINT{x, y};
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupLeft);
             return true;
         }
         const auto index = TemporaryGroupIndexAtPoint(x, y);
@@ -15826,7 +15796,7 @@ void RefreshUiFeedbackTicker() {
             temporaryGroupPressMoved_ = false;
             temporaryGroupDragging_ = false;
             temporaryGroupDropPane_ = -1;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupLeft);
             return true;
         }
         return TemporaryGroupPanelContainsPoint(x, y);
@@ -15878,13 +15848,13 @@ void RefreshUiFeedbackTicker() {
             if (index) {
                 temporaryGroupRightPressedIndex_ = index;
                 temporaryGroupPointer_ = POINT{x, y};
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
             }
             if (TemporaryGroupPanelContainsPoint(x, y)) {
                 temporaryGroupRightPanelConsumed_ = true;
                 temporaryGroupPointer_ = POINT{x, y};
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
             }
         }
@@ -15906,7 +15876,7 @@ void RefreshUiFeedbackTicker() {
             sourceBitmap->AddRef();
             temporaryGroupGestureBitmap_ = sourceBitmap;
         }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
         return true;
     }
 
@@ -40053,6 +40023,10 @@ void RefreshUiFeedbackTicker() {
                 normalThumbnailMarqueeBaseSelection_.clear();
                 normalThumbnailSimilarityRerankPending_ = false;
                 break;
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight:
+                ResetTemporaryGroupPointerState(false);
+                break;
             case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
                 advancedPreviewOrbiting_ = false;
@@ -40070,6 +40044,10 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::RedactGesture:
                 redactGestureActive_ = false;
                 redactGesturePoints_.clear();
+                break;
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                redactRightLoopTracking_ = false;
+                redactRightLoopTrail_.clear();
                 break;
             case fasticc::PointerInteractionOwner::ComparePan:
                 compareSession_.SetPanning(false);
@@ -40139,6 +40117,10 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             }
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight:
+                UpdateTemporaryGroupMouseMove(x, y, wParam);
+                return true;
             case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
                 if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
@@ -40186,6 +40168,9 @@ void RefreshUiFeedbackTicker() {
                 UpdateRedactGesture(x, y);
                 return true;
             }
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                UpdateRedactRightLoopGesture(x, y);
+                return true;
             case fasticc::PointerInteractionOwner::ComparePan: {
                 if (compareSession_.Panning() && IsCompareVisualMode()) {
                     const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
@@ -40310,6 +40295,9 @@ void RefreshUiFeedbackTicker() {
                 }
                 return true;
             }
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+                HandleTemporaryGroupLeftButtonUp(x, y);
+                return true;
             case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
             case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
                 advancedPreviewOrbiting_ = false;
@@ -40372,6 +40360,28 @@ void RefreshUiFeedbackTicker() {
                 break;
         }
         return false;
+    }
+
+    bool DispatchPointerInteractionRightUp(int x, int y) {
+        switch (pointerInteractionOwner_) {
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                advancedPreviewPanning_ = false;
+                EndPointerInteraction();
+                return true;
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                EndRedactRightLoopGesture(x, y);
+                suppressNextContextMenu_ = true;
+                return true;
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight: {
+                pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+                return HandleTemporaryGroupRightButtonUp(x, y);
+            }
+            default:
+                return false;
+        }
     }
 
     void HandleLeftButtonDown(int x, int y) {
@@ -40573,54 +40583,7 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void HandleLeftButtonUp(int x, int y) {
-        if (compareCurtainDragging_) {
-            compareCurtainDragging_ = false;
-            UpdateCompareCurtainPosition(x, y);
-            ReleaseCapture();
-            return;
-        }
-        if (HandleTemporaryGroupLeftButtonUp(x, y)) return;
-        if (IsRedactMode()) {
-            if (editorAnnotationMoveActive_) ConfirmEditorAnnotationMove();
-            else if (!(editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_)) EndRedactGesture(x, y);
-            return;
-        }
-        if (IsSplitMode()) {
-            HandleSplitLeftButtonUp(x, y);
-            return;
-        }
-        if (compareSession_.Panning()) {
-            compareSession_.SetPanning(false);
-            ReleaseCapture();
-            ResumeSpeculativePrefetchAfterViewportInteraction();
-            return;
-        }
-        if (sequenceSession_.Scrubbing()) {
-            sequenceSession_.EndScrub();
-            SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
-            RefreshSequencePlaybackMode();
-            ReleaseCapture();
-            return;
-        }
-        if (cropDragMode_ != CropDragMode::None) {
-            cropDragMode_ = CropDragMode::None;
-            ReleaseCapture();
-            UpdateCropCursor(lastMouse_.x, lastMouse_.y);
-            return;
-        }
-
-        if (panning_) {
-            panning_ = false;
-            ReleaseCapture();
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-            FinishOverscrollDirectGesture();
-            InvalidateImageViewport();
-            ResumeSpeculativePrefetchAfterViewportInteraction();
-        }
-    }
-
-    double ActiveCropAspect() const noexcept {
+        double ActiveCropAspect() const noexcept {
         if (customCompressionCrop_) return customCompressionAspect_ > 0.0 ? customCompressionAspect_ : 0.0;
         switch (cropAspectPreset_) {
             case CropAspectPreset::Square: return 1.0;
@@ -40988,7 +40951,7 @@ void RefreshUiFeedbackTicker() {
         redactRightLoopTracking_ = true;
         redactRightLoopTrail_.clear();
         redactRightLoopTrail_.push_back(D2D1::Point2F(static_cast<float>(x), static_cast<float>(y)));
-        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactGesture);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactRightLoop);
         InvalidateImageViewport();
         return true;
     }
