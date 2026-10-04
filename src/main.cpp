@@ -30791,7 +30791,6 @@ void RefreshUiFeedbackTicker() {
         ctx.isTextEntryFocused = IsTextEntryFocused();
 
         ctx.splitActive = IsSplitMode();
-        ctx.splitHasHoveredBoundary = splitHoverBoundary_.has_value();
 
         ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
         ctx.thumbnailHasSelection = ThumbnailInputDeleteTarget().has_value();
@@ -30931,11 +30930,6 @@ void RefreshUiFeedbackTicker() {
     void DispatchResolvedDeleteAction(fasticc::DeleteActionTarget target) {
         switch (target) {
             case fasticc::DeleteActionTarget::None:
-                return;
-            case fasticc::DeleteActionTarget::SplitBoundary:
-                // Stage 5 does not allow Delete to infer its target from hover.
-                // This legacy enum remains temporarily for policy ABI compatibility;
-                // no production route is allowed to execute it.
                 return;
             case fasticc::DeleteActionTarget::ThumbnailSelection: {
                 const auto thumbTarget = ThumbnailInputDeleteTarget();
