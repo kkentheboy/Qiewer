@@ -30361,21 +30361,12 @@ void RefreshUiFeedbackTicker() {
             // Other formats retain their capability-specific decode rules.
             if (!OrdinaryRasterViewportPolicy(path)) continue;
             const auto identity = CachedFolderIdentity(path);
-            const auto key = LogicalCacheKey(path);
-            const auto cached = imageCache_.LookupCpuImage(key, identity).image;
-            if (RasterReadyForViewport(cached)) continue;
-            // A terminal decode failure is authoritative only for this speculative
-            // epoch. Do not let one corrupt hot-ring neighbour permanently starve
-            // idle Native detail for the healthy current image; the next epoch
-            // naturally retries the neighbour.
-            if (imageCache_.IsPrefetchFailedForEpoch(
-                    key, imageCache_.CurrentPrefetchEpoch())) {
-                fasticc::AppendDiagnosticLogVerbose(
-                    L"IDLE_NATIVE_GATE",
-                    L"retired failed hot-ring neighbour path=" + path);
-                continue;
-            }
-            return false;
+            const auto cached = imageCache_.LookupCpuImage(LogicalCacheKey(path), identity).image;
+            // Stage 6 current authority is strict: every existing ordinary-raster
+            // hot-ring N±1/N±2 entry must be Viewport Ready before idle Native.
+            // A terminal speculative failure may suppress retry in this epoch,
+            // but it is not equivalent to readiness and cannot open this gate.
+            if (!RasterReadyForViewport(cached)) return false;
         }
         return true;
     }
@@ -38523,9 +38514,6 @@ void RefreshUiFeedbackTicker() {
             }
         }
         RefreshUiFeedbackTicker();
-        // Success and terminal failure are both hot-ring terminal events. A
-        // failed neighbour may have just stopped blocking idle Native admission.
-        MaybeScheduleIdleRasterNative();
     }
 
     void ToggleSequencePlayback() {

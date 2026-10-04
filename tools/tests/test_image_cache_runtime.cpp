@@ -176,9 +176,9 @@ int main() {
         } else std::cout << "CASE_SENSITIVE_DIRECTORY=NOT_TESTED error=" << error << "\n";
     }
 
-    // Terminal ordinary prefetch failure blocks requeue only for its owning epoch.
-    // Viewer hot-ring readiness uses the same marker to retire an undecodable
-    // neighbour without making that retirement permanent across navigation epochs.
+    // Terminal ordinary prefetch failure blocks duplicate requeue only for its
+    // owning epoch. It is failure bookkeeping, not a substitute for Viewport
+    // Ready in the viewer's strict N±1/N±2 idle-Native admission gate.
     {
         fasticc::ImageCacheRuntime cache;
         const auto key = K(L"broken-hot-ring.jpg");
