@@ -126,6 +126,14 @@ int main(){
     // New edit from old node must discard redo branch.
     s.State().color.contrast=20.0f; ok &= s.Checkpoint(L"对比度 +20");
     h=s.History(); ok &= h.size()==3 && s.CurrentHistoryIndex()==2 && !s.CanRedo() && h.back().label==L"对比度 +20" && h.back().historyNodeId == 5u;
+    // Modal tools retain a stable node ID rather than a numeric index. The
+    // old crop node (3) was discarded by the branch rewrite, while node 2
+    // remains addressable regardless of its current numeric position.
+    ok &= s.JumpToHistoryNode(2u) && s.CurrentHistoryNodeId()==2u &&
+        s.CurrentHistoryIndex()==1u && s.State().color.exposureEv==0.5f;
+    ok &= !s.JumpToHistoryNode(3u) && s.CurrentHistoryNodeId()==2u;
+    ok &= s.JumpToHistoryNode(5u) && s.CurrentHistoryNodeId()==5u &&
+        s.State().color.contrast==20.0f;
     // Repeated identical checkpoint should not create garbage.
     ok &= !s.Checkpoint(L"重复"); ok &= s.History().size()==3;
 
