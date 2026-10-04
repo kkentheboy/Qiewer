@@ -76,6 +76,24 @@ int main() {
           "latest save completion must retire its source bookkeeping");
     Check(!runtime.HasQueuedSource(L"a.jpg"), "latest completion must clear queued revision");
 
+    {
+        fasticc::RecipeSaveRuntime supersedeRuntime;
+        const auto first = supersedeRuntime.BeginSubmission(L"supersede.jpg", 1u);
+        supersedeRuntime.EnqueueLatest(MakeResult(L"supersede.jpg", 1u, first), SamePath);
+        fasticc::EditCommitPostAction action;
+        action.kind = fasticc::EditCommitPostActionKind::DeleteSource;
+        Check(supersedeRuntime.AttachPostActionToLatest(
+                  L"supersede.jpg", 1u, action, 901u),
+              "same-source post action must attach before supersede");
+        const auto pendingAuthority =
+            supersedeRuntime.PendingPostActionAuthority(L"supersede.jpg");
+        Check(pendingAuthority && *pendingAuthority == 901u,
+              "runtime must expose exact same-source post-action authority");
+        supersedeRuntime.BeginSubmission(L"supersede.jpg", 2u);
+        Check(!supersedeRuntime.PendingPostActionAuthority(L"supersede.jpg"),
+              "new same-source submission must erase old post-action registration");
+    }
+
     fasticc::FailedRecipeSaveSnapshot failure;
     failure.sourcePath = L"failed.jpg";
     runtime.StoreFailedSave(failure);

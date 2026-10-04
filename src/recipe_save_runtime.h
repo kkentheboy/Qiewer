@@ -118,6 +118,15 @@ public:
         return true;
     }
 
+    std::optional<std::uint64_t> PendingPostActionAuthority(
+        const std::wstring& source) const {
+        const auto found = pendingPostActions_.find(source);
+        if (found == pendingPostActions_.end() || found->second.authority == 0u) {
+            return std::nullopt;
+        }
+        return found->second.authority;
+    }
+
     std::optional<RecipeSavePostActionRegistration> TakePostAction(
         const std::wstring& source,
         std::uint64_t generation,

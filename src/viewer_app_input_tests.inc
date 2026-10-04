@@ -198,6 +198,15 @@
         controlledInputDeleteTarget_.clear();
         pendingThumbnailDeletePresentation_ =
             ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        const std::uint64_t supersededAuthority = postCommitActionAuthority_.Begin();
+        RetirePostCommitActionAuthority(supersededAuthority);
+        check(!postCommitActionAuthority_.Active() && pendingThumbnailDeletePresentation_ &&
+              pendingThumbnailDeletePresentation_->authority == 0u,
+            L"retiring old authority preserves newly staged unbound delete metadata");
+        pendingThumbnailDeletePresentation_.reset();
+
+        pendingThumbnailDeletePresentation_ =
+            ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
         const std::uint64_t staleAuthority = postCommitActionAuthority_.Begin();
         pendingThumbnailDeletePresentation_->authority = staleAuthority;
         fasticc::SourceRevisionToken staleToken{};

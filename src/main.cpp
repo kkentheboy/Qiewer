@@ -46894,6 +46894,7 @@ void RefreshUiFeedbackTicker() {
         result->cropOutput = cropOutput;
         result->overwriteRequested = overwriteRequested;
         result->saveSettings.overwriteOriginal = overwriteRequested;
+        RetireSupersededPostActionForSource(source);
         const fasticc::RecipeSaveSubmissionAuthority authority =
             recipeSave_.BeginSubmission(source, recipe.revision);
         if (queuedAuthority) *queuedAuthority = authority;
@@ -46974,6 +46975,7 @@ void RefreshUiFeedbackTicker() {
         result->saveSettings.overwriteOriginal = safeOverwrite;
         result->editCommitRequest = request;
 
+        RetireSupersededPostActionForSource(result->sourcePath);
         const fasticc::RecipeSaveSubmissionAuthority authority =
             recipeSave_.BeginSubmission(result->sourcePath, revision);
         const fasticc::EditCommitTicket ticket = editCommitCoordinator_.Begin(
@@ -47381,10 +47383,14 @@ void RefreshUiFeedbackTicker() {
             } else if (commitMatches) {
                 editCommitCoordinator_.Reset();
             }
-            if (postAction && commitMatches) {
-                ExecutePostCommitActionIfCurrent(
-                    postAction->action, postAction->authority, result->sourceToken,
-                    result->generation, result->recipeRevision, result->sourcePath, output);
+            if (postAction) {
+                if (commitMatches) {
+                    ExecutePostCommitActionIfCurrent(
+                        postAction->action, postAction->authority, result->sourceToken,
+                        result->generation, result->recipeRevision, result->sourcePath, output);
+                } else {
+                    RetirePostCommitActionAuthority(postAction->authority);
+                }
             }
             return;
         }
@@ -47595,6 +47601,20 @@ void RefreshUiFeedbackTicker() {
         pendingThumbnailDeletePresentation_->authority = authority;
     }
 
+    void RetirePostCommitActionAuthority(std::uint64_t authority) {
+        if (authority == 0u || !postCommitActionAuthority_.Matches(authority)) return;
+        if (pendingThumbnailDeletePresentation_ &&
+            pendingThumbnailDeletePresentation_->authority == authority) {
+            pendingThumbnailDeletePresentation_.reset();
+        }
+        postCommitActionAuthority_.Cancel();
+    }
+
+    void RetireSupersededPostActionForSource(const std::wstring& source) {
+        const auto authority = recipeSave_.PendingPostActionAuthority(source);
+        if (authority) RetirePostCommitActionAuthority(*authority);
+    }
+
     void CancelPostCommitActionAuthority() {
         pendingThumbnailDeletePresentation_.reset();
         postCommitActionAuthority_.Cancel();
@@ -47697,7 +47717,7 @@ void RefreshUiFeedbackTicker() {
             // This exact continuation is still the active authority, but its
             // source/revision token can no longer authorize execution. Retire it
             // here so stale thumbnail-delete presentation metadata cannot survive.
-            CancelPostCommitActionAuthority();
+            RetirePostCommitActionAuthority(authority);
             return;
         }
         postCommitActionAuthority_.Complete(authority);
