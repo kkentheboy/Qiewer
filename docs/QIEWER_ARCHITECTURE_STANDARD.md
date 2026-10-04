@@ -80,6 +80,12 @@ See `docs/QIEWER_DATA_AND_COLOR_CONTRACT.md`.
 
 Async paths must have an explicit owner, RequestId/ticket where applicable, cancel authority, generation authority, commit check and shutdown owner. Only the owning Runtime/Session may increment or invalidate its generation. Surfaces, IPC headers, render nodes and workers may only carry `GenerationTag`/the supplied generation value.
 
+Loading/status text is a ViewerApp presentation projection of local request
+leases. Cache pressure observation refreshes effective quotas before sampling;
+each registered owner performs its own reclaim and reports unavoidable residual
+usage. Neither integration introduces a status controller or a global content
+cache. Detailed lifecycle and accounting rules remain in the resource document.
+
 See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 
 ## 6. Document model
@@ -87,6 +93,12 @@ See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 `QiewerDocument` stores persistent content only: canvas, object/layer tree, resource references, metadata and content revision. It does not store selection, tool state, Undo/Redo cursor, dirty state, busy state or worker lifetime.
 
 `DocumentSession` is the unique action/history authority evolved in place from `EditSession`. `EditWorkspaceRuntime` owns enter/exit, preparation, preview async and save/exit lifecycle around it.
+
+Unsaved quick raster edits use that same session without requiring a visible
+workspace transition. Promotion to the edit workspace preserves source, action
+history and saved-state comparison. Ordinary browse transactions that write the
+source directly retain their existing file-transaction authority. Recipe/preview
+pixels are projections and cannot establish a second dirty/history authority.
 
 Restore SDK execution is owned by an explicit `RestoreExecutionService` held by
 the Viewer composition root. The service may serialize SDK calls internally,

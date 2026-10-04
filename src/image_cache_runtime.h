@@ -234,7 +234,13 @@ public:
             (!activePresentationPath_.empty() && path == activePresentationPath_);
 
         if (!proxyQuality && !isCurrentTarget) {
-            const std::size_t limit = maximumCacheBytes_.load();
+            // Admission uses the effective CPU-owner quota when the ViewerApp
+            // has supplied one.  The total configured cache remains the
+            // fallback for standalone/runtime tests that do not register the
+            // owner.
+            const std::size_t configuredLimit = maximumCacheBytes_.load();
+            const std::size_t effectiveLimit = cpuAdmissionBytes_.load();
+            const std::size_t limit = effectiveLimit != 0u ? effectiveLimit : configuredLimit;
             if (cacheBytes_ > limit) {
                 return false;
             }
@@ -250,7 +256,6 @@ public:
             EraseCpuPathLocked(path);
         }
 
-        const std::size_t beforeBytes = CpuPathBytesLocked(path);
         auto existing = cpuCache_.find(path);
         if (proxyQuality) {
             const auto resident = cpuProxyCache_.find(path);
@@ -287,9 +292,10 @@ public:
             cpuCache_[path] = image;
         }
 
-        const std::size_t afterBytes = CpuPathBytesLocked(path);
-        cacheBytes_ = cacheBytes_ >= beforeBytes ? cacheBytes_ - beforeBytes : 0u;
-        cacheBytes_ += afterBytes;
+        // A payload may be retained by both quality maps or by more than one
+        // logical alias.  Recompute the owner total by payload address so the
+        // same shared allocation is counted once within this cache owner.
+        cacheBytes_ = CalculateCpuBytesLocked();
         if (identity.valid) cacheIdentity_[path] = identity;
         else cacheIdentity_.erase(path);
         // Authority belongs to the actual RAW preview payload, not to the path
@@ -360,7 +366,6 @@ public:
             if (native == cpuCache_.end()) break;
 
             const LogicalPathKey path = native->first;
-            const std::size_t beforeItemBytes = CpuPathBytesLocked(path);
             const auto proxy = cpuProxyCache_.find(path);
             if (proxy != cpuProxyCache_.end() && proxy->second) {
                 native->second = proxy->second;
@@ -370,22 +375,23 @@ public:
                 cacheLastUse_.erase(path);
                 rawPreviewAuthority_.erase(path);
             }
-            const std::size_t afterItemBytes = CpuPathBytesLocked(path);
-            cacheBytes_ = cacheBytes_ >= beforeItemBytes ? cacheBytes_ - beforeItemBytes : 0u;
-            cacheBytes_ += afterItemBytes;
+            cacheBytes_ = CalculateCpuBytesLocked();
         }
 
         // 2. Whole-path/proxy eviction when bytes still exceed limit (fixes the all-proxy break gap).
         // Eviction order:
         //   Tier 1: Unprotected, non-neighbour entries (ordinary LRU).
         //   Tier 2: Protected distant prefetch (e.g. +2 in protectedCachePaths_ but not neighbourCachePaths_).
-        //   Tier 3: Non-current +/-1 neighbour Viewport Ready entries (reclaimable under hard pressure or residual overage).
+        //   Tier 3: Non-current +/-1 neighbour Viewport Ready entries after
+        //           lower-value entries are exhausted.  Soft pressure may
+        //           release them under residual overage; Hard uses the same
+        //           ordering without treating neighbours as a floor.
         // Current presentation and current proxy floor are strictly immune.
-        const bool isHard = (pressureMode == TrimPressureMode::Hard);
+        // Both pressure modes use the same safe tier ordering here.  The
+        // caller still communicates whether reclaim was requested as Soft or
+        // Hard, while neither mode may bypass current/active floors.
+        (void)pressureMode;
         while (cacheBytes_ > byteLimit) {
-            if (!isHard && cpuCache_.size() <= 1u && !isCurrentOrActive(cpuCache_.begin()->first)) {
-                break;
-            }
             auto chooseEntryToEvict = [&]() {
                 // Tier 1: Unprotected, non-neighbour
                 auto bestCandidate = cpuCache_.end();
@@ -418,16 +424,15 @@ public:
                 }
                 if (bestCandidate != cpuCache_.end()) return bestCandidate;
 
-                // Tier 3: +/-1 neighbour Viewport Ready (only under hard pressure)
-                if (isHard) {
-                    for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
+                // Tier 3: +/-1 neighbour Viewport Ready after lower-value
+                // entries.  Neighbours are a priority, not a permanent pin.
+                for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (isCurrentOrActive(iterator->first)) continue;
                     const auto use = cacheLastUse_.find(iterator->first);
                     const std::uint64_t useValue = use == cacheLastUse_.end() ? 0u : use->second;
                     if (bestCandidate == cpuCache_.end() || useValue < bestUse) {
                         bestCandidate = iterator;
                         bestUse = useValue;
-                    }
                     }
                 }
                 return bestCandidate;
@@ -605,8 +610,7 @@ public:
 
     void RecalculateCpuBytes() {
         std::lock_guard<std::mutex> lock(cacheMutex_);
-        cacheBytes_ = 0u;
-        for (const auto& item : cpuCache_) cacheBytes_ += CpuPathBytesLocked(item.first);
+        cacheBytes_ = CalculateCpuBytesLocked();
     }
     std::size_t CpuNativeCountSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -1282,31 +1286,48 @@ public:
 
     std::atomic<std::size_t>& MaximumCacheBytes() noexcept { return maximumCacheBytes_; }
     const std::atomic<std::size_t>& MaximumCacheBytes() const noexcept { return maximumCacheBytes_; }
+    void SetCpuAdmissionBytes(std::size_t bytes) noexcept {
+        cpuAdmissionBytes_.store(bytes, std::memory_order_release);
+    }
+    std::size_t CpuAdmissionBytesSnapshot() const noexcept {
+        return cpuAdmissionBytes_.load(std::memory_order_acquire);
+    }
+    // Owner-local identity query used when another cache owner retains the
+    // same shared DecodedImage.  This deliberately has no process-wide
+    // registry; callers account their own domain and subtract only payloads
+    // proven resident in this ImageCacheRuntime owner.
+    bool OwnsCpuPayload(const DecodedImage* payload) const noexcept {
+        if (!payload) return false;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto owns = [payload](const auto& item) {
+            return item.second && item.second.get() == payload;
+        };
+        return std::any_of(cpuCache_.begin(), cpuCache_.end(), owns) ||
+            std::any_of(cpuProxyCache_.begin(), cpuProxyCache_.end(), owns);
+    }
     std::atomic<bool>& SequenceBudgetMode() noexcept { return sequenceBudgetMode_; }
     const std::atomic<bool>& SequenceBudgetMode() const noexcept { return sequenceBudgetMode_; }
 
 
 private:
-    std::size_t CpuPathBytesLocked(const LogicalPathKey& path) const noexcept {
+    std::size_t CalculateCpuBytesLocked() const {
+        std::unordered_set<const DecodedImage*> seen;
         std::size_t total = 0u;
-        const auto best = cpuCache_.find(path);
-        if (best != cpuCache_.end() && best->second) total += ImageByteSize(best->second);
-        const auto proxy = cpuProxyCache_.find(path);
-        if (proxy != cpuProxyCache_.end() && proxy->second &&
-            (best == cpuCache_.end() || best->second.get() != proxy->second.get())) {
-            total += ImageByteSize(proxy->second);
-        }
+        const auto add = [&](const std::shared_ptr<DecodedImage>& image) {
+            if (image && seen.insert(image.get()).second) total += ImageByteSize(image);
+        };
+        for (const auto& item : cpuCache_) add(item.second);
+        for (const auto& item : cpuProxyCache_) add(item.second);
         return total;
     }
 
-    void EraseCpuPathLocked(const LogicalPathKey& path) noexcept {
-        const std::size_t bytes = CpuPathBytesLocked(path);
-        cacheBytes_ = cacheBytes_ >= bytes ? cacheBytes_ - bytes : 0u;
+    void EraseCpuPathLocked(const LogicalPathKey& path) {
         cpuProxyCache_.erase(path);
         cacheIdentity_.erase(path);
         cacheLastUse_.erase(path);
         rawPreviewAuthority_.erase(path);
         cpuCache_.erase(path);
+        cacheBytes_ = CalculateCpuBytesLocked();
     }
 
     std::unordered_map<LogicalPathKey, std::shared_ptr<DecodedImage>> cpuCache_;
@@ -1347,6 +1368,9 @@ private:
     std::size_t nativeGpuBytes_ = 0u;
     std::uint64_t gpuUseCounter_ = 0u;
     std::atomic<std::size_t> maximumCacheBytes_{runtime::kMaximumCacheMegabytes * 1024u * 1024u};
+    // Zero means that no ViewerApp owner has supplied an effective CPU quota;
+    // StoreCpuImage then falls back to maximumCacheBytes_ for standalone use.
+    std::atomic<std::size_t> cpuAdmissionBytes_{0u};
     std::atomic<bool> sequenceBudgetMode_{false};
 };
 

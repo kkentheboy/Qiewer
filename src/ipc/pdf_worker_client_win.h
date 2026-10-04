@@ -83,18 +83,21 @@ private:
     CallStatus SearchTextLocked(const std::wstring&, const std::wstring&, PdfTextSearchReport&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     CallStatus HasTextLocked(const std::wstring&, bool&, std::wstring&, const PdfCancellationProbe&, std::uint64_t);
     bool DisabledByEnvironment() const noexcept;
-    bool EnsureWorkerLocked(std::wstring&);
+    bool EnsureWorkerLocked(std::wstring&, const PdfCancellationProbe& probe = {});
     bool LaunchWorkerLocked(std::wstring&);
     bool WorkerAliveLocked() const noexcept;
     void ResetWorkerLocked() noexcept;
     void AppendWorkerExitDiagnosticLocked(std::wstring&) const;
-    bool WriteExact(HANDLE, const void*, DWORD, std::wstring&) const;
+    bool WriteExact(HANDLE, const void*, DWORD, std::wstring&,
+        const PdfCancellationProbe& probe = {}) const;
     bool ReadExact(HANDLE, void*, DWORD, const PdfCancellationProbe&, std::wstring&);
     bool ReadHeader(HANDLE, fasticc::ipc::MessageHeader&, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
     RequestId NextRequestIdLocked() noexcept;
-    bool SendHeaderLocked(MessageType, std::uint64_t, std::uint32_t, RequestId, std::wstring&);
+    bool SendHeaderLocked(MessageType, std::uint64_t, std::uint32_t, RequestId,
+        std::wstring&, const PdfCancellationProbe& probe = {});
     template <typename Payload>
-    bool SendPathLocked(MessageType, std::uint64_t, const Payload&, const std::wstring&, RequestId, std::wstring&);
+    bool SendPathLocked(MessageType, std::uint64_t, const Payload&, const std::wstring&, RequestId,
+        std::wstring&, const PdfCancellationProbe& probe = {});
     CallStatus ReadResultLocked(RequestId, std::uint64_t, const PdfCancellationProbe&, std::wstring&);
     CallStatus ReadErrorLocked(const fasticc::ipc::MessageHeader&, const PdfCancellationProbe&, std::wstring&);
     bool RetryableTransportFailureLocked(CallStatus, const std::wstring&) const noexcept;

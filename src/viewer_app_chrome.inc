@@ -144,10 +144,17 @@
     }
 
     ULONGLONG resourceBudgetLastRefreshAt_ = 0u;
+    // Controlled GUI validation may provide a synthetic available-memory
+    // snapshot so quota propagation can be exercised without changing the
+    // host machine's memory pressure.  Ordinary runs never set these values.
+    std::uint64_t controlledTotalPhysBytes_ = 0u;
+    std::uint64_t controlledAvailablePhysBytes_ = 0u;
+    bool controlledCacheClearBranchEntered_ = false;
 
-    void ServiceResourceBudgetObservation(ULONGLONG now) {
+    void ObserveResourceBudgetsIfDue(ULONGLONG now) {
         if (now - resourceBudgetLastRefreshAt_ < 2000u) return;
         resourceBudgetLastRefreshAt_ = now;
+        UpdateResourceBudgetQuotas();
         const auto snapshots = resourceBudgetCoordinator_.RefreshUsage();
         bool pressure = false;
         for (const auto& snapshot : snapshots) {
@@ -160,4 +167,8 @@
                 L" pressure=" + std::to_wstring(pressure ? 1 : 0) +
                 L" reclaimCallbacks=" + std::to_wstring(reclaimedOwners));
         }
+    }
+
+    void ServiceResourceBudgetObservation(ULONGLONG now) {
+        ObserveResourceBudgetsIfDue(now);
     }

@@ -477,7 +477,10 @@ int main() {
         assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
             fasticc::RawPreviewAuthority::ValidatedEmbedded);
         assert(rawCache.PeekCpuImage(rawKey) == rawNative);
-        rawCache.TrimCpuCache(8u, 1u);
+        // Keep the byte limit at the retained proxy size: this exercises the
+        // Native-to-Proxy downgrade without asking the whole-path pressure
+        // tier to evict a sole non-current proxy.
+        rawCache.TrimCpuCache(8u, fasticc::ImageCacheRuntime::ImageByteSize(rawImg));
         assert(rawCache.PeekCpuImage(rawKey) == rawImg);
         assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
             fasticc::RawPreviewAuthority::ValidatedEmbedded);
@@ -639,6 +642,69 @@ int main() {
             const bool admitted = cache.StoreCpuImage(K(L"other"), MakeImage(400u, false), identity, false);
             assert(!admitted);
             assert(cache.PeekCpuImage(K(L"other")) == nullptr);
+        }
+
+        // 6. A sole non-current proxy is still a safe whole-path victim under
+        // soft byte pressure.  The current-path floor is checked by key, not
+        // by the number of entries left in the cache.
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"only-prefetch"), MakeImage(100u, true), identity, false);
+            const auto outcome = cache.TrimCpuCache(10u, 1u, fasticc::TrimPressureMode::Soft);
+            assert(cache.PeekCpuImage(K(L"only-prefetch")) == nullptr);
+            assert(outcome.afterBytes == 0u && outcome.stillOverBytes == 0u);
+        }
+
+        // 7. The complete bitmap left on screen has an independent protection
+        // floor while the logical current cache target advances.  Once the
+        // presentation is cleared, ordinary soft reclaim may evict it.
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.StoreCpuImage(K(L"old-visible"), MakeImage(100u, true), identity, true);
+            cache.SetActivePresentationPath(K(L"old-visible"));
+            cache.StoreCpuImage(K(L"new-target"), MakeImage(100u, true), identity, true);
+            const auto protectedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
+            assert(cache.PeekCpuImage(K(L"old-visible")) != nullptr);
+            assert(cache.PeekCpuImage(K(L"new-target")) != nullptr);
+            assert(protectedOutcome.stillOverBytes == 100u);
+            cache.ClearActivePresentationPath();
+            const auto releasedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
+            assert(cache.PeekCpuImage(K(L"old-visible")) == nullptr);
+            assert(releasedOutcome.afterBytes <= 100u);
+        }
+
+        // 8. Admission follows the effective CPU-owner quota rather than the
+        // larger total cache ceiling.  This remains a cache-local policy and
+        // does not make the coordinator choose a victim.
+        {
+            fasticc::ImageCacheRuntime cache;
+            cache.MaximumCacheBytes().store(1000u);
+            cache.SetCpuAdmissionBytes(200u);
+            cache.StoreCpuImage(K(L"current"), MakeImage(100u, true), identity, true);
+            const bool admitted = cache.StoreCpuImage(K(L"large-native"), MakeImage(250u, false), identity, false);
+            assert(!admitted);
+            assert(cache.PeekCpuImage(K(L"large-native")) == nullptr);
+            assert(cache.CpuAdmissionBytesSnapshot() == 200u);
+        }
+
+        // 9. A shared decoded payload retained by multiple logical aliases and
+        // quality maps is charged once to this cache owner.  The owner-local
+        // byte snapshot must fall when the final alias is evicted.
+        {
+            fasticc::ImageCacheRuntime cache;
+            const auto shared = MakeImage(120u, true);
+            cache.StoreCpuImage(K(L"alias-a"), shared, identity, true);
+            cache.StoreCpuImage(K(L"alias-b"), shared, identity, false);
+            assert(cache.CpuCacheBytesSnapshot() == 120u);
+            assert(cache.OwnsCpuPayload(shared.get()));
+            cache.StoreCpuImage(K(L"alias-a"), MakeImage(80u, false), identity, false);
+            assert(cache.CpuCacheBytesSnapshot() == 200u);
+            cache.ClearCurrentCachePath();
+            cache.TrimCpuCache(10u, 120u, fasticc::TrimPressureMode::Soft);
+            assert(cache.CpuCacheBytesSnapshot() == 120u);
+            cache.TrimCpuCache(10u, 0u, fasticc::TrimPressureMode::Soft);
+            assert(cache.CpuCacheBytesSnapshot() == 0u);
+            assert(!cache.OwnsCpuPayload(shared.get()));
         }
     }
 }

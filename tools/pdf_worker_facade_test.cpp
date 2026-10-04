@@ -3,14 +3,23 @@
 #include "pdf_text_search.h"
 #include "ipc/pdf_worker_client_win.h"
 #include <Windows.h>
+#include <TlHelp32.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 namespace {
-std::string BuildPdf(std::uint32_t pageCount) {
+std::string BuildPdf(std::uint32_t pageCount, std::uint32_t pageWidth = 240u,
+    std::uint32_t pageHeight = 180u) {
     std::vector<std::string> objects;
     objects.push_back("<< /Type /Catalog /Pages 2 0 R >>"); objects.emplace_back();
     std::string kids;
@@ -18,7 +27,10 @@ std::string BuildPdf(std::uint32_t pageCount) {
     for (std::uint32_t page=0; page<pageCount; ++page) {
         const auto object=3u+2u*page;
         kids+=std::to_string(object)+" 0 R ";
-        objects.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 180] /Resources << /Font << /F1 "+font+" 0 R >> >> /Contents "+std::to_string(object+1u)+" 0 R >>");
+        objects.push_back("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " +
+            std::to_string(pageWidth) + " " + std::to_string(pageHeight) +
+            "] /Resources << /Font << /F1 " + font +
+            " 0 R >> >> /Contents " + std::to_string(object + 1u) + " 0 R >>");
         const std::string stream="BT /F1 16 Tf 32 100 Td (Facade Page "+std::to_string(page+1u)+") Tj ET\n";
         objects.push_back("<< /Length "+std::to_string(stream.size())+" >>\nstream\n"+stream+"endstream");
     }
@@ -30,8 +42,90 @@ std::string BuildPdf(std::uint32_t pageCount) {
     for (std::size_t i = 1; i < offsets.size(); ++i) { sprintf_s(row, "%010llu 00000 n \n", static_cast<unsigned long long>(offsets[i])); pdf += row; }
     pdf += "trailer\n<< /Size " + std::to_string(objects.size() + 1u) + " /Root 1 0 R >>\nstartxref\n" + std::to_string(xref) + "\n%%EOF\n"; return pdf;
 }
-bool WriteFixture(const std::filesystem::path& path, std::uint32_t pageCount=1u) { const auto bytes = BuildPdf(pageCount); std::ofstream out(path, std::ios::binary | std::ios::trunc); out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); return out.good(); }
+bool WriteFixture(const std::filesystem::path& path, std::uint32_t pageCount=1u,
+    std::uint32_t pageWidth = 240u, std::uint32_t pageHeight = 180u) {
+    const auto bytes = BuildPdf(pageCount, pageWidth, pageHeight);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return out.good();
+}
 int Fail(const wchar_t* message, const std::wstring& detail = {}) { std::wcerr << L"FAIL: " << message; if (!detail.empty()) std::wcerr << L": " << detail; std::wcerr << L"\n"; return 1; }
+
+std::vector<char> ReadBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(input), {});
+}
+
+bool WriteBytes(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    return output.good();
+}
+
+struct CancellationState final {
+    std::atomic<bool> cancelled{false};
+    std::atomic<std::uint32_t> polls{0u};
+};
+
+fasticc::PdfCancellationProbe ProbeCancellingAfter(
+    const std::shared_ptr<CancellationState>& state, std::uint32_t threshold) {
+    return fasticc::PdfCancellationProbe([state, threshold]() {
+        const auto poll = state->polls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (poll >= threshold) state->cancelled.store(true, std::memory_order_relaxed);
+        return state->cancelled.load(std::memory_order_relaxed);
+    });
+}
+
+bool HasPdfTemporaryFiles(const std::filesystem::path& directory) {
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto name = entry.path().filename().wstring();
+        if (name.find(L".qiewer-pdf-tmp-") != std::wstring::npos ||
+            name.find(L".qiewer-pdf-worker-tmp-") != std::wstring::npos ||
+            name.find(L".qiewer-pdf-inner-tmp") != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+std::uint32_t CurrentProcessThreadCount() {
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0u);
+    if (snapshot == INVALID_HANDLE_VALUE) return 0u;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    std::uint32_t count = 0u;
+    if (Thread32First(snapshot, &entry)) {
+        do {
+            if (entry.th32OwnerProcessID == GetCurrentProcessId()) ++count;
+            entry.dwSize = sizeof(entry);
+        } while (Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+class ScopedEnvironment final {
+public:
+    ScopedEnvironment(const wchar_t* name, const wchar_t* value) : name_(name) {
+        wchar_t previous[32768]{};
+        const DWORD length = GetEnvironmentVariableW(
+            name, previous, static_cast<DWORD>(std::size(previous)));
+        existed_ = length != 0u && length < std::size(previous);
+        if (existed_) previous_ = previous;
+        ok_ = SetEnvironmentVariableW(name, value) != FALSE;
+    }
+
+    ~ScopedEnvironment() {
+        SetEnvironmentVariableW(name_.c_str(), existed_ ? previous_.c_str() : nullptr);
+    }
+
+    bool ok() const noexcept { return ok_; }
+
+private:
+    std::wstring name_;
+    std::wstring previous_;
+    bool existed_ = false;
+    bool ok_ = false;
+};
 
 bool TestPageCacheNavigation(const std::filesystem::path& path) {
     // The in-process rollback uses Windows.Data.Pdf without a backend page
@@ -225,6 +319,277 @@ bool TestFreshWorkerOpenAndLateRelease(const std::filesystem::path& path) {
     std::wcout << L"PASS: same-path worker reopen sees replaced PDF; final release frees file; late old release preserves current session\n";
     return true;
 }
+
+bool TestPdfCancellationLifecycle(
+    const std::filesystem::path& path, const std::filesystem::path& artifacts, bool useWorker) {
+    const auto fail = [useWorker](const wchar_t* stage) {
+        std::wcerr << L"FAIL: PDF " << (useWorker ? L"worker" : L"in-process")
+            << L" lifecycle stage=" << stage << L"\n";
+        return false;
+    };
+    if (!SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", useWorker ? nullptr : L"0"))
+        return fail(L"set-backend");
+    const std::uint32_t threadsBefore = CurrentProcessThreadCount();
+    std::wstring error;
+    auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+    if (!session || session->PageCount() < 32u) return fail(L"open-session");
+
+    // This is the real thumbnail-wall batch surface.  The owning probe is
+    // deliberately allowed to cancel after several transport/queue polls so
+    // at least one request is admitted before the batch retires.
+    std::vector<std::uint32_t> pages;
+    for (std::uint32_t page = 0u; page < std::min<std::uint32_t>(96u, session->PageCount()); ++page)
+        pages.push_back(page);
+    auto thumbnailState = std::make_shared<CancellationState>();
+    std::vector<std::pair<std::uint32_t, std::shared_ptr<fasticc::DecodedImage>>> thumbnails;
+    const auto thumbnailStarted = std::chrono::steady_clock::now();
+    const bool thumbnailOk = session->RenderPreviewBatch(
+        pages, 1024u, thumbnails, nullptr, error,
+        ProbeCancellingAfter(thumbnailState, 8u));
+    const auto thumbnailElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - thumbnailStarted).count();
+    if (thumbnailOk || !thumbnailState->cancelled.load(std::memory_order_relaxed) ||
+        thumbnailState->polls.load(std::memory_order_relaxed) == 0u || thumbnailElapsed > 10000) {
+        return fail(L"thumbnail-cancel");
+    }
+
+    // The single-page preview is the production PDF/OCR image input.  An
+    // already-cancelled owning probe must return promptly and without pixels.
+    std::shared_ptr<fasticc::DecodedImage> cancelledOcrImage;
+    const auto ocrStarted = std::chrono::steady_clock::now();
+    const bool ocrOk = session->RenderPreview(
+        0u, 2048u, cancelledOcrImage, error,
+        fasticc::PdfCancellationProbe([]() { return true; }), true);
+    const auto ocrElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - ocrStarted).count();
+    if (ocrOk || cancelledOcrImage || ocrElapsed > 2000) return fail(L"ocr-cancel");
+
+    // Hold one real export callback inside the backend, then enqueue a second
+    // export with an already-cancelled probe.  In-process proves queue
+    // retirement; the worker facade proves transport admission cancellation.
+    const auto firstOutput = artifacts / (useWorker ? L"pdf_lifecycle_worker_first.png" : L"pdf_lifecycle_inproc_first.png");
+    const auto secondOutput = artifacts / (useWorker ? L"pdf_lifecycle_worker_existing.png" : L"pdf_lifecycle_inproc_existing.png");
+    const std::vector<char> sentinel{'Q', 'I', 'E', 'W', 'E', 'R', '-', 'F', 'I', 'N', 'A', 'L'};
+    if (!WriteBytes(secondOutput, sentinel)) return fail(L"write-sentinel");
+
+    std::atomic<bool> firstProgress{false};
+    std::atomic<bool> firstDone{false};
+    bool firstOk = false;
+    std::wstring firstError;
+    std::thread first([&]() {
+        const std::vector<std::pair<std::uint32_t, std::wstring>> request{
+            {0u, firstOutput.wstring()}};
+        firstOk = session->RenderPagesPng(
+            request, 96u, firstError, fasticc::PdfCancellationProbe{},
+            [&](std::size_t done, std::size_t) {
+                if (done == 1u) {
+                    firstProgress.store(true, std::memory_order_release);
+                    // Give the second caller a deterministic window while the
+                    // first backend request remains in its owning lifecycle.
+                    Sleep(250u);
+                }
+            });
+        firstDone.store(true, std::memory_order_release);
+    });
+    for (unsigned wait = 0u; wait != 2500u &&
+        !firstProgress.load(std::memory_order_acquire) &&
+        !firstDone.load(std::memory_order_acquire); ++wait) Sleep(2u);
+    if (!firstProgress.load(std::memory_order_acquire)) {
+        if (first.joinable()) first.join();
+        return fail(L"first-export");
+    }
+
+    std::wstring queuedError;
+    const auto queuedStarted = std::chrono::steady_clock::now();
+    const bool queuedOk = session->RenderPng(
+        0u, secondOutput.wstring(), 96u, queuedError,
+        fasticc::PdfCancellationProbe([]() { return true; }));
+    const auto queuedElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - queuedStarted).count();
+    const auto afterQueued = ReadBytes(secondOutput);
+    if (first.joinable()) first.join();
+    if (queuedOk || afterQueued != sentinel || queuedElapsed > 5000 || !firstOk ||
+        ReadBytes(firstOutput).empty()) return fail(L"queued-export-cancel");
+
+    // Exercise cancellation after the request-owned writer has successfully
+    // created and written its first block.  The event is an opt-in test hook;
+    // ordinary runtime never reads it.  Both backends must leave the final
+    // sentinel untouched and remove their exact temporary siblings.
+    const auto writeCancelOutput = artifacts / (useWorker ?
+        L"pdf_lifecycle_worker_write_cancel.png" :
+        L"pdf_lifecycle_inproc_write_cancel.png");
+    if (!WriteBytes(writeCancelOutput, sentinel)) return fail(L"write-cancel-sentinel");
+    const std::wstring writeEventName = L"Local\\QiewerPdfWriteStarted-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64());
+    HANDLE writeEvent = CreateEventW(nullptr, TRUE, FALSE, writeEventName.c_str());
+    if (!writeEvent) return fail(L"create-write-event");
+    bool writeLifecycleOk = true;
+    std::chrono::steady_clock::time_point writeCancelStarted{};
+    long long writeCancelElapsed = 0;
+    {
+        ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironment eventName(L"QIEWER_PDF_TEST_WRITE_STARTED_EVENT", writeEventName.c_str());
+        ScopedEnvironment hold(L"QIEWER_PDF_TEST_WRITE_HOLD_MS", L"400");
+        if (!controlled.ok() || !eventName.ok() || !hold.ok()) {
+            writeLifecycleOk = false;
+        }
+        // The worker process inherits its controlled hooks at launch. Reopen
+        // this session after setting the event environment so the writer hook
+        // is present in the actual backend process as well as in-process.
+        if (writeLifecycleOk) {
+            session.reset();
+            if (useWorker) fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+            session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+            if (!session) {
+                std::wcerr << L"DEBUG: PDF " << (useWorker ? L"worker" : L"in-process")
+                    << L" writer reopen failed: " << error << L"\n";
+                writeLifecycleOk = false;
+            }
+        }
+        auto writeCancelState = std::make_shared<CancellationState>();
+        bool writeCancelOk = false;
+        std::wstring writeCancelError;
+        if (writeLifecycleOk) {
+            std::thread writer([&]() {
+                writeCancelOk = session->RenderPng(
+                    0u, writeCancelOutput.wstring(), 96u, writeCancelError,
+                    fasticc::PdfCancellationProbe([writeCancelState]() {
+                        return writeCancelState->cancelled.load(std::memory_order_acquire);
+                    }));
+            });
+            const DWORD signalled = WaitForSingleObject(writeEvent, 5000u);
+            if (signalled != WAIT_OBJECT_0) {
+                writeLifecycleOk = false;
+                writeCancelState->cancelled.store(true, std::memory_order_release);
+            } else {
+                writeCancelStarted = std::chrono::steady_clock::now();
+                writeCancelState->cancelled.store(true, std::memory_order_release);
+            }
+            if (writer.joinable()) writer.join();
+            if (signalled == WAIT_OBJECT_0) {
+                writeCancelElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - writeCancelStarted).count();
+            }
+            if (writeCancelOk || ReadBytes(writeCancelOutput) != sentinel ||
+                writeCancelElapsed > 5000 || HasPdfTemporaryFiles(artifacts)) {
+                std::wcerr << L"DEBUG: PDF " << (useWorker ? L"worker" : L"in-process")
+                    << L" writer signalled=" << (signalled == WAIT_OBJECT_0 ? 1 : 0)
+                    << L" requestOk=" << (writeCancelOk ? 1 : 0)
+                    << L" finalBytes=" << ReadBytes(writeCancelOutput).size()
+                    << L" cancelMs=" << writeCancelElapsed
+                    << L" temp=" << (HasPdfTemporaryFiles(artifacts) ? 1 : 0)
+                    << L" error=" << writeCancelError << L"\n";
+                writeLifecycleOk = false;
+            }
+        }
+    }
+    CloseHandle(writeEvent);
+    if (!writeLifecycleOk) return fail(L"write-phase-cancel");
+
+    // A later accepted request replaces the same final path completely.  The
+    // cancellation above could only touch request-owned siblings.
+    std::wstring committedError;
+    if (!session->RenderPng(0u, secondOutput.wstring(), 96u, committedError,
+        fasticc::PdfCancellationProbe{}) || ReadBytes(secondOutput) == sentinel ||
+        ReadBytes(secondOutput).size() < 8u || HasPdfTemporaryFiles(artifacts))
+        return fail(L"commit-after-cancel");
+
+    // Shutdown and recovery are part of the same lifecycle.  The in-process
+    // session joins its owner thread; the worker path resets the process and
+    // must reopen it on the next real call.
+    if (useWorker) {
+        fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+        std::shared_ptr<fasticc::DecodedImage> recovered;
+        if (!session->RenderPreview(0u, 192u, recovered, error,
+            fasticc::PdfCancellationProbe{}, true) || !recovered) return fail(L"worker-recovery");
+    } else {
+        session.reset();
+        session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+        std::shared_ptr<fasticc::DecodedImage> recovered;
+        if (!session || !session->RenderPreview(0u, 192u, recovered, error,
+            fasticc::PdfCancellationProbe{}, true) || !recovered) return fail(L"inprocess-recovery");
+    }
+    session.reset();
+    if (useWorker) fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+    const std::uint32_t threadsAfter = CurrentProcessThreadCount();
+    std::wcout << L"PASS: PDF " << (useWorker ? L"worker" : L"in-process")
+        << L" thumbnail/OCR cancellation, queued export cancellation, final-file preservation, "
+        << L"writerCancelMs=" << writeCancelElapsed << L" cancelMs=" << thumbnailElapsed
+        << L" queuedMs=" << queuedElapsed
+        << L" threads=" << threadsBefore << L"->" << threadsAfter << L"\n";
+    return true;
+}
+
+bool TestPdfWorkerTimeoutAndReset(const std::filesystem::path& path) {
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironment timeout(L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", L"75");
+    ScopedEnvironment delay(L"QIEWER_PDF_TEST_RENDER_DELAY_MS", L"400");
+    if (!controlled.ok() || !timeout.ok() || !delay.ok() ||
+        !SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", nullptr)) return false;
+    fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+    std::wstring error;
+    std::uint32_t pageCount = 0u;
+    std::uint64_t lease = 0u;
+    const auto openStatus = fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Open(
+        path.wstring(), pageCount, error, fasticc::PdfCancellationProbe{}, 0u, &lease);
+    if (openStatus != fasticc::ipc::pdfworker::CallStatus::Success || pageCount == 0u) return false;
+    std::shared_ptr<fasticc::DecodedImage> image;
+    const auto started = std::chrono::steady_clock::now();
+    const auto status = fasticc::ipc::pdfworker::PdfWorkerClient::Shared().RenderPreview(
+        path.wstring(), 0u, 777u, image, error, fasticc::PdfCancellationProbe{});
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    if (status != fasticc::ipc::pdfworker::CallStatus::TransportFailed ||
+        error.find(L"timed out") == std::wstring::npos || image || elapsed > 5000) return false;
+
+    if (!SetEnvironmentVariableW(L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", nullptr) ||
+        !SetEnvironmentVariableW(L"QIEWER_PDF_TEST_RENDER_DELAY_MS", nullptr)) return false;
+    fasticc::ipc::pdfworker::PdfWorkerClient::Shared().ReleaseSession(lease);
+    std::uint32_t recoveredPageCount = 0u;
+    if (fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Open(
+            path.wstring(), recoveredPageCount, error, fasticc::PdfCancellationProbe{}) !=
+        fasticc::ipc::pdfworker::CallStatus::Success) return false;
+    std::shared_ptr<fasticc::DecodedImage> recovered;
+    if (fasticc::ipc::pdfworker::PdfWorkerClient::Shared().RenderPreview(
+            path.wstring(), 0u, 192u, recovered, error, fasticc::PdfCancellationProbe{}) !=
+        fasticc::ipc::pdfworker::CallStatus::Success || !recovered) return false;
+    fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+    std::wcout << L"PASS: PDF worker timeout/reset/reopen; timeoutMs=" << elapsed << L"\n";
+    return true;
+}
+
+bool TestPdfInProcessTimeoutAndReset(const std::filesystem::path& path) {
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironment timeout(L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", L"75");
+    ScopedEnvironment delay(L"QIEWER_PDF_TEST_INPROCESS_DELAY_MS", L"200");
+    if (!controlled.ok() || !timeout.ok() || !delay.ok() ||
+        !SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", L"0")) return false;
+    fasticc::ipc::pdfworker::PdfWorkerClient::Shared().Shutdown();
+    std::wstring error;
+    auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+    if (!session) return false;
+    std::shared_ptr<fasticc::DecodedImage> image;
+    const auto started = std::chrono::steady_clock::now();
+    const bool rendered = session->RenderPreview(
+        0u, 777u, image, error, fasticc::PdfCancellationProbe{}, true);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+    if (rendered || image || error.find(L"超时") == std::wstring::npos || elapsed > 5000) return false;
+
+    // Remove the test injection and prove that the same in-process owner can
+    // render again after its timed operation was cancelled.
+    session.reset();
+    if (!SetEnvironmentVariableW(L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", nullptr) ||
+        !SetEnvironmentVariableW(L"QIEWER_PDF_TEST_INPROCESS_DELAY_MS", nullptr)) return false;
+    session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+    std::shared_ptr<fasticc::DecodedImage> recovered;
+    if (!session || !session->RenderPreview(0u, 192u, recovered, error,
+        fasticc::PdfCancellationProbe{}, true) || !recovered) return false;
+    session.reset();
+    std::wcout << L"PASS: PDF in-process timeout/reset/reopen; timeoutMs=" << elapsed << L"\n";
+    return true;
+}
 }
 int wmain(int argc, wchar_t** argv) {
     const auto artifacts=std::filesystem::current_path()/L"test_artifacts"/L"pdf_facade";
@@ -247,5 +612,12 @@ int wmain(int argc, wchar_t** argv) {
         return Fail(L"B5 PDF short-return reuse failed");
     if (!TestFreshWorkerOpenAndLateRelease(artifacts/L"qiewer_pdf_replaced.pdf"))
         return Fail(L"PDF worker fresh open / release failed");
+    const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";
+    if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
+        !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||
+        !TestPdfCancellationLifecycle(lifecycle, artifacts, true) ||
+        !TestPdfInProcessTimeoutAndReset(lifecycle) ||
+        !TestPdfWorkerTimeoutAndReset(lifecycle))
+        return Fail(L"PDF worker/in-process cancellation lifecycle failed");
     std::wcout << L"PASS: PR13 public facade worker path and in-process rollback\n"; return 0;
 }

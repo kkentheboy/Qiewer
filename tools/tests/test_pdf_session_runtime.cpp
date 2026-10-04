@@ -17,6 +17,25 @@ std::size_t Count(PdfSessionRuntime& s, std::uint32_t last) {
     for (std::uint32_t page=0; page<=last; ++page) if (s.FindPageCache(page)) ++count;
     return count;
 }
+void TestCancellationBeforeRetirement() {
+    PdfSessionRuntime s;
+    const auto generation = s.BeginDocumentOpen(L"active.pdf", 0u);
+    auto image = Image();
+    s.StorePageCache(0u, image, generation);
+    const auto open = s.OpenCancel();
+    const auto page = s.PageCancel();
+    const auto gallery = s.ResetGalleryCancel();
+    const auto photoshop = s.ResetPhotoshopCancel();
+    const auto exportWork = s.ResetExportCancel();
+    const auto text = s.BeginTextExtraction().cancel;
+    s.CancelOperations();
+    CHECK(open->load() && page->load() && gallery->load() && photoshop->load() &&
+          exportWork->load() && text->load());
+    CHECK(s.DocumentActive() && s.Generation() == generation);
+    CHECK(s.FindPageCache(0u) == image);
+    s.ExitDocumentSession();
+    CHECK(!s.DocumentActive());
+}
 void TestLifecycle() {
     PdfSessionRuntime s;
     CHECK(!s.DocumentActive() && s.PageIndex()==0u && s.Fit());
@@ -449,7 +468,7 @@ void TestInactiveDirectoryPolicyInvalidation() {
 }
 
 int main() {
-    TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
+    TestCancellationBeforeRetirement(); TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
     TestInactiveDocumentLifecycle(); TestInactiveDocumentIdentityValidation();
     TestInactiveDocumentPageCountClamp(); TestInactiveDocumentCapacityAndTtl();

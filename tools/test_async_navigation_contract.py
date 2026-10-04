@@ -306,8 +306,43 @@ else:
     need('if (!result->stableCommitApproved)' in recipe_ready and
          'SchedulePendingRecipePreviewCommit(std::move(result));' in recipe_ready,
          'recipe result can still commit immediately on arrival')
+    need('if (!currentRequest)' in recipe_ready and
+         'CompleteOverlayLease(result->lease);' in recipe_ready,
+         'late recipe quality result lacks an exact currentness discard path')
+    need('if (editWorkspaceRuntime_.Session().Active())' in recipe_ready and
+         'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();' in recipe_ready,
+         'late recipe quality callback can change dirty state independently of Session')
     need('windowMinimized_ || zoomAnimating_ || panning_' not in recipe_ready,
          'recipe result is still discarded merely because a view interaction is active')
+
+# Toolbar rotation keeps the ordinary direct-disk transaction.  A queue or
+# publication failure must restore its exact pre-rotate snapshot before the
+# generic legacy retry path can retain a second unsaved writer.
+rotate_start = main.find('void RotateCurrent(bool clockwise)')
+rotate_end = main.find('void FlipCurrent(', rotate_start)
+if rotate_start < 0 or rotate_end < 0:
+    failures.append('RotateCurrent missing')
+else:
+    rotate = main[rotate_start:rotate_end]
+    need('RollbackLatestUndoSnapshotIfImage(preEditImage)' in rotate,
+         'failed direct rotation does not roll back the pre-rotate snapshot')
+    need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
+         'if (queued && authority.generation != 0u)' in rotate,
+         'failed queued rotation does not roll back its direct-disk transaction')
+save_ready_start = main.find('void HandleRecipeSaveReady(RecipeSaveAsyncResult* rawResult)')
+save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
+if save_ready_start < 0 or save_ready_end < 0:
+    failures.append('HandleRecipeSaveReady missing for rotation failure contract')
+else:
+    save_ready = main[save_ready_start:save_ready_end]
+    need('if (toolbarPendingCurrent && !saved' in save_ready and
+         '!editWorkspaceRuntime_.Session().Active()' in save_ready and
+         'RollbackLatestUndoSnapshotIfImage(result->undoPreview)' in save_ready,
+         'failed rotation completion can fall through without exact rollback')
+    rollback = save_ready[save_ready.find('if (toolbarPendingCurrent && !saved'):]
+    need(rollback.find('RollbackLatestUndoSnapshotIfImage(result->undoPreview)') <
+         rollback.find('if (!saved) {'),
+         'failed rotation rollback occurs after the generic failed-save writer')
 
 request_zoom_start = main.find('void RequestZoomDetailForTarget(float targetZoom)')
 request_zoom_end = main.find('void CancelPendingFullUpgrade()', request_zoom_start)

@@ -14,6 +14,7 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
+| Loading/status presentation leases | `ViewerApp` local `OverlayLeaseManager` | ViewerApp begin/update/exact completion | title/viewport projection | carries existing request id; local sequence owns presentation lifetime only | originating task cancellation through ViewerApp | none | ViewerApp closes admission and clears leases | Host |
 | ordinary foreground/upgrade/prefetch eligibility | `ViewerPipelineRuntime` | `ViewerPipelineRuntime` | load/decode/presentation integration | existing viewer pipeline/load authority | pipeline/load runtime | none | owning ViewerApp/runtime | Host |
 | ordinary image load lifecycle | `ImageLoadRuntime` | `ImageLoadRuntime` methods | ViewerApp/pipeline | `ImageLoadRuntime` | `ImageLoadRuntime` | no separate cache | owning ViewerApp/runtime | Host |
 | ordinary browse CPU/GPU cache | `ImageCacheRuntime` | `ImageCacheRuntime` | viewer pipeline/presentation | carries request generation; does not mint a second generation | owner-specific in-flight cancellation | `ImageCacheRuntime`: CPU Proxy + Native dual residency; GPU Proxy base + bounded Native-recent residency with Proxy floor | owning ViewerApp/runtime | Host |
@@ -128,6 +129,33 @@ background reopen verifies it before the UI restores them. `PdfWorkerClient` own
 transport lifetime only. Deferred 2D retained pixels remain `AdvancedPreviewHost`
 resources; its actual current navigation target determines eviction protection.
 Neither retained cache introduces a new navigation or generation owner.
+
+Resource-pressure clarification:
+
+- `ImageCacheRuntime` keeps CPU Proxy/Native bytes in one owner-local
+  accounting map.  A shared `DecodedImage` payload is counted once within
+  this owner even when quality slots or logical aliases retain the same
+  allocation.  Cross-owner accounting remains explicit per registered owner;
+  the Compare owner samples its session cache through an owner-local payload
+  query and excludes a payload already resident in `ImageCacheRuntime`.  The
+  coordinator only observes those owner snapshots and never claims a global
+  exact process total or selects a victim.  Thumbnail bitmap bytes remain a
+  separate bitmap domain and are not subtracted from CPU payload bytes.
+- The Viewer publishes the effective CPU share (derived from the existing
+  configured ceiling and the current available-memory snapshot) to both
+  `ResourceBudgetCoordinator` and Native admission.  Periodic observation
+  refreshes that quota before sampling usage, so a stationary view can trigger
+  reclaim after available memory falls.
+- Soft reclaim drops Native first, then unprotected and distant prefetch
+  paths, and releases non-current +/-1 Viewport Ready neighbours only after
+  those lower-value candidates are exhausted.  Hard reclaim follows the same
+  safe ordering without treating neighbours as a permanent floor.  Current
+  cache and active-presentation paths remain protected in either mode.  A current
+  oversized payload is preserved and reports `TrimOutcome.stillOverBytes`.
+- During cooperative foreground upload, `ViewerApp` marks the complete bitmap
+  still on screen as the active-presentation path before advancing the logical
+  cache target.  The mark is cleared when that bitmap is released or the new
+  presentation commits.
 
 ## Rules
 

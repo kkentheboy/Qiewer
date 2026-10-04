@@ -7,6 +7,7 @@ VIEWER_APP_IMPL = MAIN + '\n' + '\n'.join(
     path.read_text(encoding='utf-8-sig')
     for path in sorted((ROOT / 'src').glob('viewer_app_*.inc'))
 )
+EDIT_SESSION_TESTS = (ROOT / 'src/viewer_app_edit_session_tests.inc').read_text(encoding='utf-8-sig')
 SESSION_H = (ROOT / 'src/edit_session.h').read_text(encoding='utf-8-sig')
 SESSION_CPP = (ROOT / 'src/edit_session.cpp').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8-sig')
@@ -54,8 +55,12 @@ for token in ('AutoOptimizeState autoOptimize', 'ColorAdjustmentState color', 'M
 for token in ('bool Checkpoint(', 'bool Undo()', 'bool Redo()', 'MarkSavedState', 'HasUnsavedChanges'):
     assert token in SESSION_H, token
 assert 'std::shared_ptr<std::vector<std::uint8_t>> alpha' in SESSION_H
+assert 'std::vector<EditOperation> chromaOperations' in SESSION_H
+assert 'AppendChromaOperation' in SESSION_H
 assert 'alpha.use_count() > 1' in SESSION_CPP
 assert 'RenderEditSession(' in SESSION_CPP
+assert 'ApplyEditRecipe(*current, chromaRecipe' in SESSION_CPP
+assert 'ApplyMaskState(*current, state.mask' in SESSION_CPP
 assert 'MapRenderedPointToOriginal(' in SESSION_CPP and 'MapOriginalPointToRendered(' in SESSION_CPP
 
 # Tool switching only deactivates/cancels transient state; it must never implicitly commit Crop.
@@ -95,9 +100,50 @@ assert 'MapRenderedPointToOriginal' in mouse
 assert 'StartChromaPreview(imageX, imageY, true, true, editWorkspaceRuntime_.Active())' in mouse
 assert 'BeginEditorAnnotationMove' in mouse
 annotation_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
-assert 'AnnotationObject' in annotation_apply and 'MapRenderedPointToOriginal' in annotation_apply
+for token in ('AnnotationObject', 'MapRenderedPointToOriginal',
+              'editWorkspaceRuntime_.Session().State().annotation.Add',
+              'editWorkspaceRuntime_.Session().Checkpoint(L"批注打码");',
+              'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();',
+              'RefreshEditSessionPreview();'):
+    assert token in annotation_apply, token
+assert 'AppendRecipeOperation' not in annotation_apply
 assert 'editorAnnotationMoveButton_ = CreateOwnerButton(L"移动"' in MAIN
 assert 'SetEditorAnnotationEffect' in MAIN and 'HitTestEditorAnnotation' in MAIN
+
+# Redact and Chroma have one Session writer.  An entry failure must stop the
+# action rather than fall through to an independent legacy recipe/history.
+redact_entry = body('void EnterRedactMode()', 'void RequestCancelRedactMode()')
+assert 'EnsureQuickRasterEditSession()' in redact_entry
+assert 'ShowToast' in redact_entry and 'return;' in redact_entry
+assert 'EnsureRecipeSource' not in redact_entry
+assert 'AppendRecipeOperation' not in redact_entry
+assert 'PushUndoSnapshot' not in redact_entry
+redact_apply = body('void ApplyCurrentRedactGesture()', 'void UndoRedactSessionStep()')
+assert 'redactSessionUsesDocument_' in redact_apply
+assert 'Session().State().annotation' in redact_apply
+assert 'AppendRecipeOperation' not in redact_apply
+
+chroma_entry = body('void EnterChromaMode()', 'void ExitChromaModeDiscard()')
+assert 'EnsureQuickRasterEditSession()' in chroma_entry
+assert 'ShowToast' in chroma_entry and 'return;' in chroma_entry
+assert 'EnsureRecipeSource' not in chroma_entry
+assert 'AppendRecipeOperation' not in chroma_entry
+chroma_ready = body('void HandleChromaReady(', 'void ResetEditSession()')
+for token in ('fasticc::MaskState nextMask = sessionState.mask',
+              'BeginChromaStateGroup', 'nextMask.AppendChromaOperation',
+              'chromaOperation.chromaSample = result->sample',
+              'chromaOperation.chromaMode = result->selectionMode',
+              'Session().Checkpoint(', 'RefreshEditSessionPreview'):
+    assert token in chroma_ready, token
+assert 'MaskStateFromRenderedAlpha' not in chroma_ready
+for retired in ('EnsureRecipeSource()', 'AppendRecipeOperation(operation)', 'ApplyConfirmedChromaResult'):
+    assert retired not in chroma_ready, retired
+assert 'chromaOperations' in EDIT_SESSION_TESTS
+for token in ('captures exact crop/color/annotation input in Session',
+              'preserves exact crop-space RGB/alpha pixels',
+              'published PNG pixels match the immutable S1 Session render', 'late quality callback preserves clean Session state',
+              'late quality callback preserves dirty Session state'):
+    assert token in EDIT_SESSION_TESTS, token
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
 keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
@@ -153,15 +199,34 @@ assert 'ReadCropScaleFactor' not in editor_crop
 assert 'ConfirmLargeCropScalePrompt' not in editor_crop
 assert 'ResolveEditRecipeDimensions' in editor_crop
 
-# Immediate Ctrl+I is a semantic toggle, not a pointer-identity toggle. Proxy/detail replacement may change currentImage_.
+# Immediate Ctrl+I is a semantic toggle owned by the active DocumentSession. It
+# must retain the source guard and dirty/history behavior without reintroducing
+# the retired image-pointer or legacy recipe toggle writer.
 invert = body('void InvertCurrentImage()', 'void ApplyDetectedEditors(')
-assert 'currentImage_ == invertToggleResultImage_' not in invert
-assert 'undoStack_.size() == invertToggleUndoDepth_' in invert
-assert invert.index('if (invertToggleArmed_') < invert.index('if (!CurrentOperationGate().CanMutateImage().allowed) return;'), \
-    'armed Ctrl+I toggle-back must run before the shared mutation gate'
-assert 'invertToggleLoadGeneration_ == imageLoad_.CurrentGeneration()' in invert
-assert 'SamePath(invertToggleSourcePath_, CurrentSourcePath())' in invert
-assert 'contentMutationRevision_ == invertToggleContentRevision_' in invert
+for token in (
+        'if (!editWorkspaceRuntime_.Session().Active() && !EnsureQuickRasterEditSession()) return;',
+        'SamePath(editWorkspaceRuntime_.SourcePath(), CurrentSourcePath())',
+        'editWorkspaceRuntime_.Session().State().color.invert',
+        'editWorkspaceRuntime_.Session().Checkpoint(L"反相");',
+        'dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();',
+        'RefreshEditSessionPreview();'):
+    assert token in invert, token
+for retired in ('EditOperationKind::Invert', 'AppendRecipeOperation',
+                'RestoreSnapshot', 'invertToggle', 'DisarmInvertToggle'):
+    assert retired not in invert, retired
+
+# The controlled production route proves that two inversions create two Session
+# checkpoints, keep the dirty crop branch, and round-trip through ViewerApp
+# Undo/Redo. Keep this behavior contract adjacent to the production entrypoint.
+assert EDIT_SESSION_TESTS.count('InvertCurrentImage();') >= 4
+for token in (
+        'quick invert writes Session color state',
+        'two quick inverts restore color while retaining crop edits',
+        'production Undo restores first invert',
+        'production Redo restores second invert',
+        'UndoEditSessionState();', 'RedoEditSessionState();',
+        'Session().HasUnsavedChanges() && dirty_'):
+    assert token in EDIT_SESSION_TESTS, token
 
 # Annotation move has explicit commit/cancel paths; capture loss must cancel instead of checkpointing.
 assert 'void ConfirmEditorAnnotationMove()' in MAIN

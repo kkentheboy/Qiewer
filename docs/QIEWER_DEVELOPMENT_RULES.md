@@ -38,6 +38,17 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 
 ## Input context and shortcuts
 
+Normal thumbnail walls and Compare pane pickers use the same stateless visible
+path collection, item hit testing, selection gestures and chrome action mapping.
+FolderBrowseRuntime still owns candidate/filter/sort/history state; Normal keeps
+its navigation and transition, and Compare keeps pane-specific replacement and
+outline/transition ownership. The helpers cannot queue work or mint generations.
+`tools/test_stage3_production.py` executes both production prefetch and selection
+call sites plus ViewerApp result handlers in the existing controlled-window mode.
+Its prefetch sink captures paths at the execution boundary; it does not substitute
+another candidate provider or browser. These automated state assertions are
+distinct from human visual acceptance.
+
 - `ViewerApp` routes native text/IME, popups and active tools before workspace
   commands. Thumbnail input is derived from the existing Normal wall or active
   Compare pane/picker; an applicable wall consumes unlisted browse/edit commands.

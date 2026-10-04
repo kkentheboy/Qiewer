@@ -1393,6 +1393,121 @@ void TestPreviewProxyAndRecipe() {
     CHECK(restoredRecipe != nullptr && error.empty());
     CHECK(restoredRecipe->srgbPixels == source.srgbPixels);
 
+    // A quick Chroma commit is captured as semantic Session operations rather
+    // than as the bounded preview alpha.  Replaying the same crop-space
+    // operation sequence must preserve the full RGB edge decontamination and
+    // retain a separate auxiliary alpha mask for later hand-painted masking.
+    DecodedImage chromaSessionSource;
+    chromaSessionSource.width = 20u;
+    chromaSessionSource.height = 7u;
+    chromaSessionSource.sourceWidth = chromaSessionSource.width;
+    chromaSessionSource.sourceHeight = chromaSessionSource.height;
+    chromaSessionSource.srgbPixels.assign(
+        static_cast<std::size_t>(chromaSessionSource.width) * chromaSessionSource.height * 4u, 0u);
+    const auto setChromaSessionPixel = [&](unsigned x, unsigned y, BYTE r, BYTE g, BYTE b) {
+        const std::size_t offset = (static_cast<std::size_t>(y) * chromaSessionSource.width + x) * 4u;
+        chromaSessionSource.srgbPixels[offset + 0u] = b;
+        chromaSessionSource.srgbPixels[offset + 1u] = g;
+        chromaSessionSource.srgbPixels[offset + 2u] = r;
+        chromaSessionSource.srgbPixels[offset + 3u] = 255u;
+    };
+    for (unsigned y = 0u; y < chromaSessionSource.height; ++y) {
+        for (unsigned x = 0u; x < chromaSessionSource.width; ++x) {
+            setChromaSessionPixel(x, y, 0u, 0u, 0u);
+        }
+    }
+    for (unsigned y = 1u; y + 1u < chromaSessionSource.height; ++y) {
+        setChromaSessionPixel(4u, y, 92u, 24u, 24u);
+        setChromaSessionPixel(5u, y, 205u, 20u, 20u);
+        for (unsigned x = 6u; x <= 14u; ++x) {
+            setChromaSessionPixel(x, y, 238u, 12u, 12u);
+        }
+    }
+    EditOperation sessionCrop;
+    sessionCrop.kind = EditOperationKind::Crop;
+    sessionCrop.left = 0.15f;
+    sessionCrop.top = 0.0f;
+    sessionCrop.right = 0.80f;
+    sessionCrop.bottom = 1.0f;
+    EditRecipe cropOnly;
+    cropOnly.Append(sessionCrop);
+    auto cropSpaceSource = ApplyEditRecipe(chromaSessionSource, cropOnly, {}, &error);
+    CHECK(cropSpaceSource != nullptr && cropSpaceSource->width == 13u && cropSpaceSource->height == 7u);
+
+    EditOperation sessionKey;
+    sessionKey.kind = EditOperationKind::ChromaKey;
+    sessionKey.chromaSample = SampleChromaColor(*cropSpaceSource, 0u, 0u);
+    sessionKey.chromaMode = ChromaKeySelectionMode::Global;
+    sessionKey.chromaCombineMode = ChromaKeyCombineMode::Add;
+    sessionKey.tolerance = 42;
+    sessionKey.edgeRadius = 2;
+    sessionKey.connectivityStrictness = 50;
+    sessionKey.seedU = 0.0f;
+    sessionKey.seedV = 0.0f;
+    ChromaKeyOptions sessionKeyOptions;
+    sessionKeyOptions.tolerance = sessionKey.tolerance;
+    sessionKeyOptions.edgeRadius = sessionKey.edgeRadius;
+    sessionKeyOptions.adaptiveEdge = true;
+    sessionKeyOptions.maximumAdaptiveEdgeRadius = 6;
+    sessionKeyOptions.connectivityStrictness = sessionKey.connectivityStrictness;
+    sessionKeyOptions.hasSeed = true;
+    sessionKeyOptions.seedX = 0u;
+    sessionKeyOptions.seedY = 0u;
+    auto directSessionKey = ApplyChromaKey(
+        *cropSpaceSource, sessionKey.chromaSample, sessionKey.chromaMode, sessionKeyOptions, &error);
+    CHECK(directSessionKey != nullptr);
+
+    EditSession semanticSession;
+    semanticSession.Begin(chromaSessionSource.width, chromaSessionSource.height);
+    EditSessionState chromaInputState;
+    chromaInputState.crop.enabled = true;
+    chromaInputState.crop.left = sessionCrop.left;
+    chromaInputState.crop.right = sessionCrop.right;
+    semanticSession.State().renderBaseState =
+        std::make_shared<const EditSessionState>(chromaInputState);
+    semanticSession.State().mask.AppendChromaOperation(sessionKey);
+    CHECK(semanticSession.Checkpoint(L"语义抠像重放"));
+    const EditSessionRenderOptions semanticOptions{false, false, false};
+    auto semanticReplay = RenderEditSession(
+        chromaSessionSource, semanticSession.State(), semanticOptions, {}, &error);
+    CHECK(semanticReplay != nullptr && directSessionKey != nullptr &&
+        semanticReplay->width == directSessionKey->width &&
+        semanticReplay->height == directSessionKey->height &&
+        semanticReplay->srgbPixels == directSessionKey->srgbPixels);
+    const std::size_t decontaminatedEdge = (3u * directSessionKey->width + 1u) * 4u;
+    const BYTE edgeAlpha = directSessionKey->srgbPixels[decontaminatedEdge + 3u];
+    CHECK(edgeAlpha > 0u && edgeAlpha < 250u);
+    if (edgeAlpha > 0u && edgeAlpha < 255u) {
+        const BYTE alphaScaledSourceR = static_cast<BYTE>(
+            (static_cast<unsigned>(cropSpaceSource->srgbPixels[decontaminatedEdge + 2u]) * edgeAlpha + 127u) / 255u);
+        CHECK(directSessionKey->srgbPixels[decontaminatedEdge + 2u] != alphaScaledSourceR);
+    }
+
+    // Alpha retained in Session is an additional manual mask.  It is applied
+    // after semantic replay exactly once, rather than multiplying the Chroma
+    // result alpha a second time.
+    EditSession manualMaskSession = semanticSession;
+    auto& manualAlpha = manualMaskSession.State().mask.MutableAlpha(
+        chromaSessionSource.width, chromaSessionSource.height);
+    std::fill(manualAlpha.begin(), manualAlpha.end(), static_cast<std::uint8_t>(128u));
+    auto manualMaskReplay = RenderEditSession(
+        chromaSessionSource, manualMaskSession.State(), semanticOptions, {}, &error);
+    CHECK(manualMaskReplay != nullptr);
+    std::size_t opaqueOutput = 0u;
+    for (std::size_t offset = 3u; offset < directSessionKey->srgbPixels.size(); offset += 4u) {
+        if (directSessionKey->srgbPixels[offset] >= 250u) {
+            opaqueOutput = offset - 3u;
+            break;
+        }
+    }
+    CHECK(opaqueOutput != 0u);
+    if (opaqueOutput != 0u) {
+        for (std::size_t channel = 0u; channel < 4u; ++channel) {
+            CHECK(manualMaskReplay->srgbPixels[opaqueOutput + channel] ==
+                static_cast<BYTE>((static_cast<unsigned>(directSessionKey->srgbPixels[opaqueOutput + channel]) * 128u + 127u) / 255u));
+        }
+    }
+
     // Test EditRecipe simplification / cancellation of rotations and flips.
     EditRecipe cancelRotateRecipe;
     EditOperation rotCW;

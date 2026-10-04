@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <iterator>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -17,6 +18,38 @@ namespace {
 
 constexpr DWORD kPollMilliseconds = 15u;
 constexpr ULONGLONG kResponseTimeoutMilliseconds = 30000u;
+constexpr wchar_t kPdfWorkerExportInnerSuffix[] = L".qiewer-pdf-inner-tmp";
+
+bool ControlledPdfTestHooksEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
+    return length == 1u && value[0] == L'1';
+}
+
+ULONGLONG ResponseTimeoutMilliseconds() noexcept {
+    // This narrow test hook lets the facade test exercise the same timeout /
+    // reset path without waiting thirty seconds.  The production default is
+    // unchanged and values below two polling intervals are ignored.
+    if (!ControlledPdfTestHooksEnabled()) return kResponseTimeoutMilliseconds;
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_RESPONSE_TIMEOUT_MS", value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return kResponseTimeoutMilliseconds;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(value, &end, 10);
+    if (end == value || *end != L'\0' || parsed < kPollMilliseconds * 2u ||
+        parsed > kResponseTimeoutMilliseconds) return kResponseTimeoutMilliseconds;
+    return static_cast<ULONGLONG>(parsed);
+}
+
+void CleanupPdfExportTemporaries(const std::wstring& envelopePath) noexcept {
+    // Both names are derived from this request's unique worker envelope.  Do
+    // not scan the output directory or delete the caller's final path.
+    const std::wstring innerPath = envelopePath + kPdfWorkerExportInnerSuffix;
+    DeleteFileW(innerPath.c_str());
+    DeleteFileW(envelopePath.c_str());
+}
 
 std::wstring WorkerPath() {
     std::wstring buffer(32768u, L'\0');
@@ -216,7 +249,12 @@ bool PdfWorkerClient::LaunchWorkerLocked(std::wstring& error) {
     return true;
 }
 
-bool PdfWorkerClient::EnsureWorkerLocked(std::wstring& error) {
+bool PdfWorkerClient::EnsureWorkerLocked(
+    std::wstring& error, const PdfCancellationProbe& probe) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return false;
+    }
     if (DisabledByEnvironment()) {
         error = L"PDF worker is disabled.";
         return false;
@@ -224,24 +262,35 @@ bool PdfWorkerClient::EnsureWorkerLocked(std::wstring& error) {
     if (WorkerAliveLocked()) return true;
     ResetWorkerLocked();
     if (!LaunchWorkerLocked(error)) return false;
+    if (probe && probe()) {
+        error = L"已取消";
+        ResetWorkerLocked();
+        return false;
+    }
     if (desiredCacheQuota_ == kDefaultRenderCacheQuota) return true;
 
     CacheQuotaPayload payload{};
     payload.bytes = desiredCacheQuota_;
     const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::SetCacheQuota, 0u, sizeof(payload), id, error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error) ||
-        ReadResultLocked(id, 0u, nullptr, error) != CallStatus::Success) {
+    if (!SendHeaderLocked(MessageType::SetCacheQuota, 0u, sizeof(payload), id, error, probe) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
+        ReadResultLocked(id, 0u, probe, error) != CallStatus::Success) {
         ResetWorkerLocked();
         return false;
     }
     return true;
 }
 
-bool PdfWorkerClient::WriteExact(HANDLE handle, const void* data, DWORD bytes, std::wstring& error) const {
+bool PdfWorkerClient::WriteExact(
+    HANDLE handle, const void* data, DWORD bytes, std::wstring& error,
+    const PdfCancellationProbe& probe) const {
     const auto* cursor = static_cast<const std::byte*>(data);
     DWORD remaining = bytes;
     while (remaining != 0u) {
+        if (probe && probe()) {
+            error = L"已取消";
+            return false;
+        }
         DWORD written = 0u;
         if (!WriteFile(handle, cursor, remaining, &written, nullptr) || written == 0u) {
             const DWORD code = GetLastError();
@@ -258,7 +307,7 @@ bool PdfWorkerClient::ReadExact(
     HANDLE handle, void* data, DWORD bytes, const PdfCancellationProbe& probe, std::wstring& error) {
     auto* cursor = static_cast<std::byte*>(data);
     DWORD remaining = bytes;
-    const ULONGLONG deadline = GetTickCount64() + kResponseTimeoutMilliseconds;
+    const ULONGLONG deadline = GetTickCount64() + ResponseTimeoutMilliseconds();
     while (remaining != 0u) {
         if (probe && probe()) {
             if (process_) TerminateProcess(process_.Get(), 0xE1CAu);
@@ -307,30 +356,31 @@ RequestId PdfWorkerClient::NextRequestIdLocked() noexcept {
 
 bool PdfWorkerClient::SendHeaderLocked(
     MessageType type, std::uint64_t generation, std::uint32_t payloadSize,
-    RequestId requestId, std::wstring& error) {
+    RequestId requestId, std::wstring& error, const PdfCancellationProbe& probe) {
     fasticc::ipc::MessageHeader header{};
     header.type = WireType(type);
     header.payloadSize = payloadSize;
     header.requestId = requestId;
     header.generation = fasticc::GenerationTag(generation);
-    return WriteExact(commandWrite_.Get(), &header, sizeof(header), error);
+    return WriteExact(commandWrite_.Get(), &header, sizeof(header), error, probe);
 }
 
 template <typename Payload>
 bool PdfWorkerClient::SendPathLocked(
     MessageType type, std::uint64_t generation, const Payload& payload,
-    const std::wstring& path, RequestId requestId, std::wstring& error) {
+    const std::wstring& path, RequestId requestId, std::wstring& error,
+    const PdfCancellationProbe& probe) {
     const std::uint64_t pathBytes64 = static_cast<std::uint64_t>(path.size()) * sizeof(wchar_t);
     const std::uint64_t total64 = sizeof(Payload) + pathBytes64;
     if (path.empty() || path.size() > kMaxPathChars || total64 > kMaxControlPayloadBytes) {
         error = L"PDF worker: invalid path payload.";
         return false;
     }
-    if (!SendHeaderLocked(type, generation, static_cast<std::uint32_t>(total64), requestId, error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) {
+    if (!SendHeaderLocked(type, generation, static_cast<std::uint32_t>(total64), requestId, error, probe) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe)) {
         return false;
     }
-    return WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(pathBytes64), error);
+    return WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(pathBytes64), error, probe);
 }
 
 bool PdfWorkerClient::ReadHeader(
@@ -398,14 +448,21 @@ bool PdfWorkerClient::RetryableTransportFailureLocked(
 CallStatus PdfWorkerClient::OpenLocked(
     const std::wstring& path, std::uint32_t& pageCount, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::Open, generation, payload, path, id, error)) {
-        return CallStatus::TransportFailed;
+    if (!SendPathLocked(MessageType::Open, generation, payload, path, id, error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
@@ -432,15 +489,22 @@ CallStatus PdfWorkerClient::OpenLocked(
 CallStatus PdfWorkerClient::PageDescriptorLocked(
     const std::wstring& path, std::uint32_t pageIndex, PdfPageDescriptor& descriptor,
     std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     PagePayload payload{};
     payload.pageIndex = pageIndex;
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::PageDescriptor, generation, payload, path, id, error)) {
-        return CallStatus::TransportFailed;
+    if (!SendPathLocked(MessageType::PageDescriptor, generation, payload, path, id, error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
@@ -467,7 +531,12 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     std::shared_ptr<DecodedImage>& image, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
     image.reset();
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     PagePayload payload{};
@@ -475,8 +544,10 @@ CallStatus PdfWorkerClient::RenderPreviewLocked(
     payload.value = maximumEdge;
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::RenderPreview, generation, payload, path, id, error)) {
-        return CallStatus::TransportFailed;
+    if (!SendPathLocked(MessageType::RenderPreview, generation, payload, path, id, error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
@@ -525,7 +596,12 @@ CallStatus PdfWorkerClient::RenderPngLocked(
     const std::wstring& path, std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
     std::uint64_t generation) {
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     if (path.empty() || outputPath.empty() || path.size() > kMaxPathChars ||
@@ -542,27 +618,55 @@ CallStatus PdfWorkerClient::RenderPngLocked(
         static_cast<std::uint64_t>(path.size() + outputPath.size()) * sizeof(wchar_t);
     if (bytes64 > kMaxControlPayloadBytes) return CallStatus::OperationFailed;
     const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::RenderPng, generation, static_cast<std::uint32_t>(bytes64), id, error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error) ||
-        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error) ||
-        !WriteExact(commandWrite_.Get(), outputPath.data(), static_cast<DWORD>(outputPath.size() * sizeof(wchar_t)), error)) {
-        return CallStatus::TransportFailed;
+    const std::wstring temporaryPath = outputPath + L".qiewer-pdf-worker-tmp-" +
+        std::to_wstring(processId_) + L"-" + std::to_wstring(id);
+    if (temporaryPath.size() > kMaxPathChars) {
+        error = L"PDF worker export temporary path is too long.";
+        return CallStatus::OperationFailed;
     }
-    return ReadResultLocked(id, generation, probe, error);
+    if (!SendHeaderLocked(MessageType::RenderPng, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
+        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
+        !WriteExact(commandWrite_.Get(), outputPath.data(), static_cast<DWORD>(outputPath.size() * sizeof(wchar_t)), error, probe)) {
+        const bool cancelled = error == L"已取消";
+        // A partial envelope leaves the worker's command stream unusable. Stop
+        // that worker before removing its exact request-owned paths; otherwise
+        // it can still create or rename a sibling after cleanup returns.
+        ResetWorkerLocked();
+        CleanupPdfExportTemporaries(temporaryPath);
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
+    }
+    const CallStatus status = ReadResultLocked(id, generation, probe, error);
+    if (status != CallStatus::Success) {
+        // ReadExact resets for cancellation/timeout; explicit reset here also
+        // covers a broken pipe before the retry macro gets control. A normal
+        // backend operation error keeps the healthy worker/cache alive.
+        if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed)
+            ResetWorkerLocked();
+        CleanupPdfExportTemporaries(temporaryPath);
+    }
+    return status;
 }
 
 CallStatus PdfWorkerClient::ExtractTextPagesLocked(
     const std::wstring& path, std::vector<std::wstring>& pages, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
     pages.clear();
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::ExtractTextPages, generation, payload, path, id, error)) {
-        return CallStatus::TransportFailed;
+    if (!SendPathLocked(MessageType::ExtractTextPages, generation, payload, path, id, error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
@@ -601,7 +705,12 @@ CallStatus PdfWorkerClient::SearchTextLocked(
     const std::wstring& path, const std::wstring& query, PdfTextSearchReport& report,
     std::wstring& error, const PdfCancellationProbe& probe, std::uint64_t generation) {
     report = {};
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     if (path.empty() || query.empty() || path.size() > kMaxPathChars || query.size() > kMaxQueryChars) {
@@ -615,11 +724,13 @@ CallStatus PdfWorkerClient::SearchTextLocked(
         static_cast<std::uint64_t>(path.size() + query.size()) * sizeof(wchar_t);
     if (bytes64 > kMaxControlPayloadBytes) return CallStatus::OperationFailed;
     const RequestId id = NextRequestIdLocked();
-    if (!SendHeaderLocked(MessageType::SearchText, generation, static_cast<std::uint32_t>(bytes64), id, error) ||
-        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error) ||
-        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error) ||
-        !WriteExact(commandWrite_.Get(), query.data(), static_cast<DWORD>(query.size() * sizeof(wchar_t)), error)) {
-        return CallStatus::TransportFailed;
+    if (!SendHeaderLocked(MessageType::SearchText, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
+        !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
+        !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
+        !WriteExact(commandWrite_.Get(), query.data(), static_cast<DWORD>(query.size() * sizeof(wchar_t)), error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
@@ -678,14 +789,21 @@ CallStatus PdfWorkerClient::HasTextLocked(
     const std::wstring& path, bool& hasText, std::wstring& error,
     const PdfCancellationProbe& probe, std::uint64_t generation) {
     hasText = false;
-    if (!EnsureWorkerLocked(error)) {
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
+    if (!EnsureWorkerLocked(error, probe)) {
+        if (error == L"已取消") return CallStatus::Cancelled;
         return DisabledByEnvironment() ? CallStatus::Disabled : CallStatus::TransportFailed;
     }
     PathPayload payload{};
     payload.pathChars = static_cast<std::uint32_t>(path.size());
     const RequestId id = NextRequestIdLocked();
-    if (!SendPathLocked(MessageType::HasText, generation, payload, path, id, error)) {
-        return CallStatus::TransportFailed;
+    if (!SendPathLocked(MessageType::HasText, generation, payload, path, id, error, probe)) {
+        const bool cancelled = error == L"已取消";
+        ResetWorkerLocked();
+        return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     fasticc::ipc::MessageHeader header{};
     if (!ReadHeader(responseRead_.Get(), header, generation, probe, error)) {
