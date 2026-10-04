@@ -85,66 +85,44 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
 }
 
 EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
-    if (ctx.compareTransferLeaseActive) {
-        return EscapeActionTarget::None;
-    }
-    if (ctx.isTextEntryFocused && ctx.editImeComposing) {
-        return EscapeActionTarget::ImeCancel;
-    }
-    if (ctx.contextPopupVisible) {
-        return EscapeActionTarget::ContextPopup;
-    }
-    if (ctx.ocrBoxSelectionActive) {
-        return EscapeActionTarget::OcrBoxSelection;
-    }
+    if (ctx.compareTransferLeaseActive) return EscapeActionTarget::None;
+    if (ctx.isTextEntryFocused && ctx.editImeComposing) return EscapeActionTarget::ImeCancel;
+    if (ctx.contextPopupVisible) return EscapeActionTarget::ContextPopup;
+    if (ctx.ocrBoxSelectionActive) return EscapeActionTarget::OcrBoxSelection;
     if (ctx.isTextEntryFocused && ctx.isThumbnailSearchEditFocused) {
         return EscapeActionTarget::ThumbnailSearch;
     }
-    if (ctx.colorSamplerActive) {
-        return EscapeActionTarget::ColorSampler;
-    }
-    if (ctx.ocrSplitWorkspaceActive && !ctx.pdfActive) {
-        return EscapeActionTarget::OcrWorkspace;
-    }
+    if (ctx.colorSamplerActive) return EscapeActionTarget::ColorSampler;
+    if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
 
-    // 主要模式层级
     if (ctx.pdfActive) {
+        if (ctx.pdfPageSelectionActive) return EscapeActionTarget::PdfPageSelection;
+        if (ctx.pdfSearchPanelActive) return EscapeActionTarget::PdfSearch;
         return EscapeActionTarget::PdfWorkspace;
     }
-    if (ctx.aiElementOrPsdQuickActive || ctx.editWorkspaceActive) {
+    if (ctx.aiElementOrPsdQuickActive) return EscapeActionTarget::QuickEditWorkspace;
+    if (ctx.editWorkspaceActive) {
+        if (ctx.editQuickCropActive) return EscapeActionTarget::EditQuickCrop;
+        if (ctx.editHasActiveTool) return EscapeActionTarget::EditTool;
         return EscapeActionTarget::EditWorkspace;
     }
-    if (ctx.thumbnailBrowserVisible) {
-        return EscapeActionTarget::ThumbnailSearch;
-    }
-    if (ctx.advancedPreviewActive || ctx.advancedBrowse2DActive) {
-        return EscapeActionTarget::AdvancedPreview;
-    }
-    if (ctx.splitActive) {
-        return EscapeActionTarget::SplitMode;
-    }
-    if (ctx.redactActive) {
-        return EscapeActionTarget::RedactMode;
-    }
-    if (ctx.cropActive) {
-        return EscapeActionTarget::CropMode;
-    }
+    if (ctx.thumbnailBrowserVisible) return EscapeActionTarget::ThumbnailSearch;
+    if (ctx.advancedPreviewActive) return EscapeActionTarget::AdvancedPreviewExit;
+    if (ctx.advancedBrowse2DActive) return EscapeActionTarget::AdvancedBrowse2D;
+    if (ctx.splitActive) return EscapeActionTarget::SplitMode;
+    if (ctx.redactActive) return EscapeActionTarget::RedactMode;
+    if (ctx.cropActive) return EscapeActionTarget::CropMode;
     if (ctx.chromaActive) {
-        return EscapeActionTarget::ChromaMode;
+        return ctx.chromaHasPendingAction
+            ? EscapeActionTarget::ChromaPendingAction
+            : EscapeActionTarget::ChromaMode;
     }
-    if (ctx.compressionBusy || ctx.compressionCompareActive) {
-        return EscapeActionTarget::CompressionMode;
-    }
-    if (ctx.sequenceActive) {
-        return EscapeActionTarget::SequenceMode;
-    }
-    if (ctx.compareActive) {
-        return EscapeActionTarget::CompareMode;
-    }
-    if (ctx.overscrollActive || ctx.fullscreen) {
-        return EscapeActionTarget::NormalMode;
-    }
-
+    if (ctx.compressionBusy) return EscapeActionTarget::CompressionBusy;
+    if (ctx.compressionCompareActive) return EscapeActionTarget::CompressionMode;
+    if (ctx.sequenceActive) return EscapeActionTarget::SequenceMode;
+    if (ctx.compareActive) return EscapeActionTarget::CompareMode;
+    if (ctx.overscrollActive) return EscapeActionTarget::NormalOverscroll;
+    if (ctx.fullscreen) return EscapeActionTarget::Fullscreen;
     return EscapeActionTarget::None;
 }
 
@@ -168,7 +146,9 @@ EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept {
         return EnterActionTarget::CropConfirm;
     }
     if (ctx.chromaActive) {
-        return EnterActionTarget::ChromaConfirm;
+        return ctx.chromaHasPendingAction
+            ? EnterActionTarget::ChromaPendingConfirm
+            : EnterActionTarget::ChromaFinish;
     }
     if (ctx.normalActive && ctx.normalCurrentIsPdf) {
         return EnterActionTarget::PdfDocumentOpen;

@@ -30818,6 +30818,7 @@ void RefreshUiFeedbackTicker() {
         ctx.redactActive = IsRedactMode();
         ctx.cropActiveWithSelection = (IsCropMode() && cropHasSelection_);
         ctx.chromaActive = IsChromaMode();
+        ctx.chromaHasPendingAction = HasPendingChromaAction();
 
         ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
         ctx.normalCurrentIsPdf = fasticc::IsPdfDocumentPath(CurrentSourcePath());
@@ -30849,13 +30850,10 @@ void RefreshUiFeedbackTicker() {
 
     bool DispatchResolvedEscapeAction(fasticc::EscapeActionTarget target) {
         switch (target) {
-            case fasticc::EscapeActionTarget::None:
-                return false;
-            case fasticc::EscapeActionTarget::ImeCancel:
-                return true;
+            case fasticc::EscapeActionTarget::None: return false;
+            case fasticc::EscapeActionTarget::ImeCancel: return true;
             case fasticc::EscapeActionTarget::ContextPopup:
-                CloseContextPopup();
-                return true;
+                CloseContextPopup(); return true;
             case fasticc::EscapeActionTarget::OcrBoxSelection:
                 if (ocrBoxDragging_) EndPointerInteraction();
                 ocrBoxSelectionActive_ = false;
@@ -30864,79 +30862,61 @@ void RefreshUiFeedbackTicker() {
                 ShowToast(L"已取消框选识别");
                 return true;
             case fasticc::EscapeActionTarget::ThumbnailSearch:
-                HandleThumbnailSearchEscape();
-                return true;
+                HandleThumbnailSearchEscape(); return true;
             case fasticc::EscapeActionTarget::ColorSampler:
-                ExitColorSampler();
-                return true;
+                ExitColorSampler(); return true;
             case fasticc::EscapeActionTarget::OcrWorkspace:
-                CloseOcrWorkspace();
-                return true;
+                CloseOcrWorkspace(); return true;
+            case fasticc::EscapeActionTarget::PdfPageSelection:
+                CancelPdfPageSelection(); return true;
+            case fasticc::EscapeActionTarget::PdfSearch:
+                ClosePdfSearchPanel(); return true;
             case fasticc::EscapeActionTarget::PdfWorkspace:
-                if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
-                    CloseOcrWorkspace();
-                } else if (pdfRuntime_.PageSelectionActive()) {
-                    CancelPdfPageSelection();
-                } else if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) {
-                    ClosePdfSearchPanel();
-                }
                 return true;
-            case fasticc::EscapeActionTarget::AdvancedPreview:
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
-                }
+            case fasticc::EscapeActionTarget::AdvancedPreviewExit:
+                ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
+                return true;
+            case fasticc::EscapeActionTarget::AdvancedBrowse2D:
+                return true;
+            case fasticc::EscapeActionTarget::QuickEditWorkspace:
+                RequestExitEditWorkspace(); return true;
+            case fasticc::EscapeActionTarget::EditQuickCrop:
+                CancelEditorCrop(); return true;
+            case fasticc::EscapeActionTarget::EditTool:
+                DeactivateEditorTool(EditorToolExitReason::Escape);
+                RefreshEditSessionPreview();
+                LayoutToolbarButtons();
+                UpdateToolbarState();
+                InvalidateImageViewport();
                 return true;
             case fasticc::EscapeActionTarget::EditWorkspace:
-                if (AiElementEditActive() || PsdQuickEditActive()) {
-                    RequestExitEditWorkspace();
-                } else if (editWorkspaceRuntime_.Active()) {
-                    if (editActiveTool_ == fasticc::EditTool::CropTransform &&
-                        quickEditAction_ == QuickEditAction::Crop) {
-                        CancelEditorCrop();
-                    } else if (editActiveTool_ != fasticc::EditTool::None) {
-                        DeactivateEditorTool(EditorToolExitReason::Escape);
-                        RefreshEditSessionPreview();
-                        LayoutToolbarButtons();
-                        UpdateToolbarState();
-                        InvalidateImageViewport();
-                    } else {
-                        RequestExitEditWorkspace();
-                    }
-                }
-                return true;
+                RequestExitEditWorkspace(); return true;
             case fasticc::EscapeActionTarget::SplitMode:
-                CancelSplitMode();
-                return true;
+                CancelSplitMode(); return true;
             case fasticc::EscapeActionTarget::RedactMode:
-                RequestCancelRedactMode();
-                return true;
+                RequestCancelRedactMode(); return true;
             case fasticc::EscapeActionTarget::CropMode:
-                HandleCropEscape();
-                return true;
+                HandleCropEscape(); return true;
+            case fasticc::EscapeActionTarget::ChromaPendingAction:
+                CancelPendingChromaAction(); return true;
             case fasticc::EscapeActionTarget::ChromaMode:
-                if (HasPendingChromaAction()) CancelPendingChromaAction();
-                else ExitChromaModeDiscard();
-                return true;
-            case fasticc::EscapeActionTarget::CompressionMode: {
-                const bool wasBusy = compression_.busy;
+                ExitChromaModeDiscard(); return true;
+            case fasticc::EscapeActionTarget::CompressionBusy:
                 CancelCompression();
-                if (wasBusy) ShowToast(L"已取消压缩");
+                ShowToast(L"已取消压缩");
                 return true;
-            }
+            case fasticc::EscapeActionTarget::CompressionMode:
+                CancelCompression(); return true;
             case fasticc::EscapeActionTarget::SequenceMode:
-                SetSequencePreviewEnabled(false);
-                return true;
+                SetSequencePreviewEnabled(false); return true;
             case fasticc::EscapeActionTarget::CompareMode:
-                ExitCompareWorkspace();
+                ExitCompareWorkspace(); return true;
+            case fasticc::EscapeActionTarget::NormalOverscroll:
+                ResetOverscrollRuntime(true);
+                InvalidateImageViewport();
                 return true;
-            case fasticc::EscapeActionTarget::NormalMode:
-                if (overscrollState_ != OverscrollState::Locked) {
-                    ResetOverscrollRuntime(true);
-                    InvalidateImageViewport();
-                } else if (fullscreen_) {
-                    ToggleFullscreen();
-                }
-                return true;
+            case fasticc::EscapeActionTarget::Fullscreen:
+                ToggleFullscreen(); return true;
         }
         return false;
     }
@@ -30963,9 +30943,11 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EnterActionTarget::CropConfirm:
                 ConfirmCrop();
                 return true;
-            case fasticc::EnterActionTarget::ChromaConfirm:
-                if (HasPendingChromaAction()) ConfirmPendingChromaAction();
-                else FinishChromaMode();
+            case fasticc::EnterActionTarget::ChromaPendingConfirm:
+                ConfirmPendingChromaAction();
+                return true;
+            case fasticc::EnterActionTarget::ChromaFinish:
+                FinishChromaMode();
                 return true;
         }
         return true;

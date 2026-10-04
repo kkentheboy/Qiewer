@@ -103,81 +103,97 @@ void TestMajorModePrecedence() {
 void TestResolveEscapeAction() {
     fasticc::EscapeContext ctx;
 
-    // Lease 保护
     ctx.compareTransferLeaseActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::None);
     ctx.compareTransferLeaseActive = false;
 
-    // IME
     ctx.isTextEntryFocused = true;
     ctx.editImeComposing = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ImeCancel);
     ctx.editImeComposing = false;
     ctx.isTextEntryFocused = false;
 
-    // Context popup
     ctx.contextPopupVisible = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ContextPopup);
     ctx.contextPopupVisible = false;
 
-    // OCR box selection
     ctx.ocrBoxSelectionActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::OcrBoxSelection);
     ctx.ocrBoxSelectionActive = false;
 
-    // Thumbnail search
     ctx.isTextEntryFocused = true;
     ctx.isThumbnailSearchEditFocused = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
     ctx.isTextEntryFocused = false;
     ctx.isThumbnailSearchEditFocused = false;
 
-    // Color sampler
     ctx.colorSamplerActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ColorSampler);
     ctx.colorSamplerActive = false;
 
-    // Non-PDF OCR split owns Esc before the normal viewer.
     ctx.ocrSplitWorkspaceActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::OcrWorkspace);
     ctx.ocrSplitWorkspaceActive = false;
 
-    // PDF
     ctx.pdfActive = true;
+    ctx.pdfPageSelectionActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfPageSelection);
+    ctx.pdfPageSelectionActive = false;
+    ctx.pdfSearchPanelActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfSearch);
+    ctx.pdfSearchPanelActive = false;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfWorkspace);
     ctx.pdfActive = false;
 
-    // Thumbnail surface closes before the underlying Compare / Advanced owner.
+    ctx.editWorkspaceActive = true;
+    ctx.editQuickCropActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditQuickCrop);
+    ctx.editQuickCropActive = false;
+    ctx.editHasActiveTool = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditTool);
+    ctx.editHasActiveTool = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditWorkspace);
+    ctx.editWorkspaceActive = false;
+
     ctx.thumbnailBrowserVisible = true;
     ctx.compareActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
     ctx.compareActive = false;
     ctx.advancedBrowse2DActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
-    ctx.advancedBrowse2DActive = false;
     ctx.thumbnailBrowserVisible = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::AdvancedBrowse2D);
+    ctx.advancedBrowse2DActive = false;
 
-    // Edit workspace
-    ctx.editWorkspaceActive = true;
-    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::EditWorkspace);
-    ctx.editWorkspaceActive = false;
+    ctx.advancedPreviewActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::AdvancedPreviewExit);
+    ctx.advancedPreviewActive = false;
 
-    // Compare
-    ctx.compareActive = true;
-    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompareMode);
-    ctx.compareActive = false;
+    ctx.chromaActive = true;
+    ctx.chromaHasPendingAction = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ChromaPendingAction);
+    ctx.chromaHasPendingAction = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ChromaMode);
+    ctx.chromaActive = false;
 
-    // Compression compare owns Esc even after the worker is no longer busy.
+    ctx.compressionBusy = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompressionBusy);
+    ctx.compressionBusy = false;
     ctx.compressionCompareActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompressionMode);
     ctx.compressionCompareActive = false;
 
-    // Normal fullscreen / overscroll
+    ctx.compareActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompareMode);
+    ctx.compareActive = false;
+
+    ctx.overscrollActive = true;
     ctx.fullscreen = true;
-    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::NormalMode);
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::NormalOverscroll);
+    ctx.overscrollActive = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::Fullscreen);
     ctx.fullscreen = false;
 
-    // Normal default (does not exit application)
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::None);
 }
 
@@ -196,6 +212,14 @@ void TestResolveEnterAction() {
     ctx.editCropActiveWithSelection = false;
     CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::None);
     ctx.editWorkspaceActive = false;
+
+    // Chroma pending action and session completion are distinct actions.
+    ctx.chromaActive = true;
+    ctx.chromaHasPendingAction = true;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::ChromaPendingConfirm);
+    ctx.chromaHasPendingAction = false;
+    CHECK(fasticc::ResolveEnterAction(ctx) == fasticc::EnterActionTarget::ChromaFinish);
+    ctx.chromaActive = false;
 
     // Normal enter PDF
     ctx.normalActive = true;

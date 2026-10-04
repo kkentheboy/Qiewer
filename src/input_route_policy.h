@@ -68,18 +68,27 @@ enum class EscapeActionTarget : unsigned char {
     OcrBoxSelection,       // 取消 OCR 框选
     ThumbnailSearch,       // 取消缩略图搜索 / 清除 query / 关闭面板
     ColorSampler,          // 退出取色器
-    OcrWorkspace,          // 退出非 PDF OCR 分屏工作区
-    PdfWorkspace,          // 取消选页 / 关闭搜索 / 退出 OCR split
-    AdvancedPreview,       // 退出 3D 或高级预览
-    EditWorkspace,         // 退出编辑工具 / 取消裁剪 / 退出编辑
+    OcrWorkspace,          // 退出 OCR 分屏工作区
+    PdfPageSelection,      // 取消 PDF 选页
+    PdfSearch,             // 关闭 PDF 搜索
+    PdfWorkspace,          // PDF 工作区消费 Esc，但无需其它动作
+    AdvancedPreviewExit,   // 退出实时高级预览
+    AdvancedBrowse2D,      // 被动 2D 高级预览消费 Esc
+    QuickEditWorkspace,    // 退出 AI/PSD 快捷编辑
+    EditQuickCrop,         // 取消编辑器一次性裁剪
+    EditTool,              // 退出当前编辑工具
+    EditWorkspace,         // 退出编辑工作区
     SplitMode,             // 取消分割模式
     RedactMode,            // 取消涂抹模式
     CropMode,              // 取消裁剪模式
-    ChromaMode,            // 取消绿幕抠图动作或退出
-    CompressionMode,       // 取消正在进行的压缩
+    ChromaPendingAction,   // 取消当前抠图预览
+    ChromaMode,            // 退出抠图模式
+    CompressionBusy,       // 取消正在执行的压缩并反馈
+    CompressionMode,       // 退出压缩对比
     SequenceMode,          // 退出序列预览
     CompareMode,           // 退出对比工作区
-    NormalMode,            // 重置 overscroll / 退出全屏
+    NormalOverscroll,      // 重置越界拖动
+    Fullscreen,            // 退出全屏
 };
 
 struct EscapeContext {
@@ -133,7 +142,8 @@ enum class EnterActionTarget : unsigned char {
     SplitConfirm,          // 分割模式确认导出
     RedactConfirm,         // 涂抹确认
     CropConfirm,           // 普通裁剪确认
-    ChromaConfirm,         // 抠图确认
+    ChromaPendingConfirm,  // 应用当前抠图预览
+    ChromaFinish,          // 完成抠图会话
 };
 
 struct EnterContext {
@@ -148,6 +158,7 @@ struct EnterContext {
     bool redactActive = false;
     bool cropActiveWithSelection = false;
     bool chromaActive = false;
+    bool chromaHasPendingAction = false;
 
     bool normalActive = false;
     bool normalCurrentIsPdf = false;
