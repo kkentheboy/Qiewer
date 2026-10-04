@@ -322,6 +322,7 @@ if(WIN32)
         src/toolbar_layout.cpp
         src/viewport_geometry.cpp
         src/viewport_interaction_route.cpp
+        src/input_route_policy.cpp
         src/split_geometry.cpp
         src/advanced_preview_host.cpp
         src/settings.cpp
@@ -1435,6 +1436,21 @@ else()
 endif()
 add_test(NAME QiewerViewportInteractionRouteTests COMMAND QiewerViewportInteractionRouteTests)
 
+add_executable(QiewerInputRoutePolicyTests
+    tools/tests/test_input_route_policy.cpp
+    src/input_route_policy.cpp
+)
+target_compile_features(QiewerInputRoutePolicyTests PRIVATE cxx_std_17)
+target_include_directories(QiewerInputRoutePolicyTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    set_property(TARGET QiewerInputRoutePolicyTests PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_compile_options(QiewerInputRoutePolicyTests PRIVATE /W4 /WX /permissive- /utf-8)
+else()
+    target_compile_options(QiewerInputRoutePolicyTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+add_test(NAME QiewerInputRoutePolicyTests COMMAND QiewerInputRoutePolicyTests)
+
 add_executable(QiewerSplitGeometryTests
     tools/tests/test_split_geometry.cpp
     src/split_geometry.cpp
@@ -1671,6 +1687,7 @@ set(QIEWER_CPP_TEST_TARGETS
     QiewerToolbarLayoutTests
     QiewerViewportGeometryTests
     QiewerViewportInteractionRouteTests
+    QiewerInputRoutePolicyTests
     QiewerSplitGeometryTests
     QiewerSplitDetectorTests
     QiewerEditHistoryTests

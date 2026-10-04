@@ -1,0 +1,202 @@
+#include "input_route_policy.h"
+
+namespace fasticc {
+
+KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool /*controlDown*/) noexcept {
+    // 1. 全局保护与输入法/文本编辑框拦截
+    if (ctx.compareTransferLeaseActive) {
+        return KeyRouteOwner::Ignore;
+    }
+
+    constexpr unsigned int kVkEscape = 0x1B;
+    if (ctx.isTextEntryFocused) {
+        if (key == kVkEscape) {
+            if (ctx.editImeComposing) {
+                return KeyRouteOwner::Ignore;
+            }
+            if (ctx.isThumbnailSearchEditFocused) {
+                return KeyRouteOwner::ThumbnailBrowser;
+            }
+            return KeyRouteOwner::TextEntry;
+        }
+        return KeyRouteOwner::TextEntry;
+    }
+
+    if (ctx.contextPopupVisible && key == kVkEscape) {
+        return KeyRouteOwner::ContextPopup;
+    }
+
+    // 2. 最高临时交互动作优先（Transient interactions）
+    if (ctx.ocrBoxSelectionActive && key == kVkEscape) {
+        return KeyRouteOwner::OcrBoxSelection;
+    }
+
+    if (ctx.colorSamplerActive) {
+        return KeyRouteOwner::ColorSampler;
+    }
+
+    // 3. 主要模式优先（Major mode priority）
+    if (ctx.pdfActive) {
+        return KeyRouteOwner::Pdf;
+    }
+    if (ctx.advanced3DActive) {
+        return KeyRouteOwner::AdvancedPreview3D;
+    }
+    if (ctx.advanced2DActive) {
+        return KeyRouteOwner::AdvancedPreview2D;
+    }
+    if (ctx.aiElementOrPsdQuickActive) {
+        return KeyRouteOwner::AiElementOrPsdQuick;
+    }
+    if (ctx.editWorkspaceActive) {
+        return KeyRouteOwner::EditWorkspace;
+    }
+    if (ctx.thumbnailBrowserVisible) {
+        return KeyRouteOwner::ThumbnailBrowser;
+    }
+    if (ctx.splitActive) {
+        return KeyRouteOwner::SplitMode;
+    }
+    if (ctx.redactActive) {
+        return KeyRouteOwner::RedactMode;
+    }
+    if (ctx.cropActive) {
+        return KeyRouteOwner::CropMode;
+    }
+    if (ctx.chromaActive) {
+        return KeyRouteOwner::ChromaMode;
+    }
+    if (ctx.sequenceActive) {
+        return KeyRouteOwner::SequenceMode;
+    }
+    if (ctx.compareActive) {
+        return KeyRouteOwner::CompareMode;
+    }
+    if (ctx.normalActive) {
+        return KeyRouteOwner::NormalMode;
+    }
+
+    return KeyRouteOwner::NormalMode;
+}
+
+EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
+    if (ctx.compareTransferLeaseActive) {
+        return EscapeActionTarget::None;
+    }
+    if (ctx.isTextEntryFocused && ctx.editImeComposing) {
+        return EscapeActionTarget::ImeCancel;
+    }
+    if (ctx.contextPopupVisible) {
+        return EscapeActionTarget::ContextPopup;
+    }
+    if (ctx.ocrBoxSelectionActive) {
+        return EscapeActionTarget::OcrBoxSelection;
+    }
+    if (ctx.isTextEntryFocused && ctx.isThumbnailSearchEditFocused) {
+        return EscapeActionTarget::ThumbnailSearch;
+    }
+    if (ctx.colorSamplerActive) {
+        return EscapeActionTarget::ColorSampler;
+    }
+
+    // 主要模式层级
+    if (ctx.pdfActive) {
+        return EscapeActionTarget::PdfWorkspace;
+    }
+    if (ctx.advancedPreviewActive || ctx.advancedBrowse2DActive) {
+        return EscapeActionTarget::AdvancedPreview;
+    }
+    if (ctx.aiElementOrPsdQuickActive || ctx.editWorkspaceActive) {
+        return EscapeActionTarget::EditWorkspace;
+    }
+    if (ctx.splitActive) {
+        return EscapeActionTarget::SplitMode;
+    }
+    if (ctx.redactActive) {
+        return EscapeActionTarget::RedactMode;
+    }
+    if (ctx.cropActive) {
+        return EscapeActionTarget::CropMode;
+    }
+    if (ctx.chromaActive) {
+        return EscapeActionTarget::ChromaMode;
+    }
+    if (ctx.compressionBusy) {
+        return EscapeActionTarget::CompressionMode;
+    }
+    if (ctx.sequenceActive) {
+        return EscapeActionTarget::SequenceMode;
+    }
+    if (ctx.compareActive) {
+        return EscapeActionTarget::CompareMode;
+    }
+    if (ctx.thumbnailBrowserVisible) {
+        return EscapeActionTarget::ThumbnailSearch;
+    }
+    if (ctx.overscrollActive || ctx.fullscreen) {
+        return EscapeActionTarget::NormalMode;
+    }
+
+    return EscapeActionTarget::None;
+}
+
+EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept {
+    if (ctx.compareTransferLeaseActive) {
+        return EnterActionTarget::None;
+    }
+    if (ctx.isTextEntryFocused) {
+        return EnterActionTarget::TextEntry;
+    }
+    if (ctx.editWorkspaceActive && ctx.editCropActiveWithSelection) {
+        return EnterActionTarget::EditCropConfirm;
+    }
+    if (ctx.splitActive) {
+        return EnterActionTarget::SplitConfirm;
+    }
+    if (ctx.redactActive) {
+        return EnterActionTarget::RedactConfirm;
+    }
+    if (ctx.cropActiveWithSelection) {
+        return EnterActionTarget::CropConfirm;
+    }
+    if (ctx.chromaActive) {
+        return EnterActionTarget::ChromaConfirm;
+    }
+    if (ctx.normalActive && ctx.normalCurrentIsPdf) {
+        return EnterActionTarget::PdfDocumentOpen;
+    }
+
+    return EnterActionTarget::None;
+}
+
+DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept {
+    if (ctx.compareTransferLeaseActive || ctx.isTextEntryFocused) {
+        return DeleteActionTarget::None;
+    }
+    if (ctx.splitActive) {
+        if (ctx.splitHasHoveredBoundary) {
+            return DeleteActionTarget::SplitBoundary;
+        }
+        return DeleteActionTarget::None;
+    }
+    if (ctx.thumbnailBrowserVisible) {
+        if (ctx.thumbnailHasSelection) {
+            return DeleteActionTarget::ThumbnailSelection;
+        }
+        return DeleteActionTarget::None;
+    }
+
+    // 独立模式严格禁止穿透删除
+    if (ctx.isCompareVisual || ctx.isChroma || ctx.sequenceActive ||
+        ctx.editActive || ctx.pdfActive || ctx.advancedActive) {
+        return DeleteActionTarget::None;
+    }
+
+    if (ctx.normalActive && ctx.normalHasValidSource && ctx.normalCanDelete) {
+        return DeleteActionTarget::NormalCurrentFile;
+    }
+
+    return DeleteActionTarget::None;
+}
+
+}  // namespace fasticc

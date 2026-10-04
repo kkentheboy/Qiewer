@@ -47,6 +47,7 @@
 #include "toolbar_layout.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
+#include "input_route_policy.h"
 #include "tiled_presentation_layout.h"
 #include "split_geometry.h"
 #include "win32_dialogs.h"
@@ -30572,18 +30573,137 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
+    fasticc::KeyRouteContext BuildCurrentKeyRouteContext() const noexcept {
+        fasticc::KeyRouteContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+        ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+
+        ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
+        ctx.colorSamplerActive = colorSamplerActive_;
+
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.advanced3DActive = advancedPreviewHost_.AdvancedActive();
+        ctx.advanced2DActive = advancedPreviewHost_.Browse2DActive();
+        ctx.aiElementOrPsdQuickActive = AiElementEditActive() || PsdQuickEditActive();
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActive = IsCropMode();
+        ctx.chromaActive = IsChromaMode();
+        ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
+        ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare) || IsCompareVisualMode();
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        return ctx;
+    }
+
+    fasticc::EscapeContext BuildCurrentEscapeContext() const noexcept {
+        fasticc::EscapeContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+        ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+
+        ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
+        ctx.colorSamplerActive = colorSamplerActive_;
+
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.pdfSearchPanelActive = pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy();
+        ctx.pdfPageSelectionActive = pdfRuntime_.PageSelectionActive();
+        ctx.pdfOcrSplitActive = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
+
+        ctx.advancedPreviewActive = advancedPreviewHost_.AdvancedActive();
+        ctx.advancedBrowse2DActive = advancedPreviewHost_.Browse2DActive();
+
+        ctx.aiElementOrPsdQuickActive = AiElementEditActive() || PsdQuickEditActive();
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.editHasActiveTool = (editActiveTool_ != fasticc::EditTool::None);
+        ctx.editQuickCropActive = (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                                   quickEditAction_ == QuickEditAction::Crop);
+
+        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActive = IsCropMode();
+        ctx.chromaActive = IsChromaMode();
+        ctx.chromaHasPendingAction = HasPendingChromaAction();
+
+        ctx.compressionBusy = compression_.busy;
+        ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
+        ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare);
+
+        ctx.overscrollActive = (overscrollState_ != OverscrollState::Locked);
+        ctx.fullscreen = fullscreen_;
+        return ctx;
+    }
+
+    fasticc::EnterContext BuildCurrentEnterContext() const noexcept {
+        fasticc::EnterContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.editCropActiveWithSelection = (editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_);
+
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActiveWithSelection = (IsCropMode() && cropHasSelection_);
+        ctx.chromaActive = IsChromaMode();
+
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        ctx.normalCurrentIsPdf = fasticc::IsPdfDocumentPath(CurrentSourcePath());
+        return ctx;
+    }
+
+    fasticc::DeleteContext BuildCurrentDeleteContext() const noexcept {
+        fasticc::DeleteContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+
+        ctx.splitActive = IsSplitMode();
+        ctx.splitHasHoveredBoundary = splitHoverBoundary_.has_value();
+
+        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+        ctx.thumbnailHasSelection = ThumbnailInputDeleteTarget().has_value();
+
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        ctx.normalHasValidSource = !CurrentSourcePath().empty();
+        ctx.normalCanDelete = CurrentOperationGate().CanDelete().allowed;
+
+        ctx.isCompareVisual = IsCompareVisualMode();
+        ctx.isChroma = IsChromaMode();
+        ctx.sequenceActive = SequenceActive();
+        ctx.editActive = editWorkspaceRuntime_.Active();
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.advancedActive = advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive();
+        return ctx;
+    }
+
     void HandleKey(WPARAM key) {
-        if (compareTransferLeaseActive_) return;
-        if (key == VK_ESCAPE && IsTextEntryFocused() && EditImeComposing(GetFocus())) return;
-        if (key == VK_ESCAPE && contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return; }
-        if (IsTextEntryFocused()) {
-            const HWND focus = GetFocus();
-            if (key != VK_ESCAPE || EditImeComposing(focus)) return;
-            if (focus != thumbnailSearchEdit_ && focus != thumbnailCustomFilterEdit_ &&
-                focus != pdfSearchEdit_ && focus != pdfPageEdit_) { SetFocus(hwnd_); return; }
-        }
-        if (ocrBoxSelectionActive_) {
-            if (key == VK_ESCAPE) {
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const auto routeOwner = fasticc::ResolveKeyRoute(
+            BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
+        if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
+
+        if (key == VK_ESCAPE) {
+            const auto escAction = fasticc::ResolveEscapeAction(BuildCurrentEscapeContext());
+            if (escAction == fasticc::EscapeActionTarget::None ||
+                escAction == fasticc::EscapeActionTarget::ImeCancel) {
+                return;
+            }
+            if (escAction == fasticc::EscapeActionTarget::ContextPopup) {
+                CloseContextPopup();
+                return;
+            }
+            if (escAction == fasticc::EscapeActionTarget::OcrBoxSelection) {
                 if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
                 ocrBoxSelectionActive_ = false;
                 ocrBoxDragging_ = false;
@@ -30591,11 +30711,18 @@ void RefreshUiFeedbackTicker() {
                 ShowToast(L"已取消框选识别");
                 return;
             }
+            if (escAction == fasticc::EscapeActionTarget::ThumbnailSearch) {
+                HandleThumbnailSearchEscape();
+                return;
+            }
         }
-        if (IsTextEntryFocused() && (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_)) {
-            HandleThumbnailSearchEscape(); return;
+
+        if (IsTextEntryFocused()) {
+            const HWND focus = GetFocus();
+            if (key != VK_ESCAPE || EditImeComposing(focus)) return;
+            if (focus != thumbnailSearchEdit_ && focus != thumbnailCustomFilterEdit_ &&
+                focus != pdfSearchEdit_ && focus != pdfPageEdit_) { SetFocus(hwnd_); return; }
         }
-        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         if (pdfRuntime_.DocumentActive()) {
             if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
                 if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
@@ -31157,24 +31284,39 @@ void RefreshUiFeedbackTicker() {
                 NavigateToBoundaryImage(true);
                 break;
 
-            case VK_DELETE:
-                if (workspaceMode_ == WorkspaceMode::Normal && !IsCompareVisualMode() && !IsChromaMode() &&
-                    !SequenceActive() && !CurrentSourcePath().empty() &&
-                    CurrentOperationGate().CanDelete().allowed) {
+            case VK_DELETE: {
+                const auto target = fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext());
+                if (target == fasticc::DeleteActionTarget::SplitBoundary) {
+                    DeleteHoveredSplitBoundary();
+                } else if (target == fasticc::DeleteActionTarget::ThumbnailSelection) {
+                    const auto thumbTarget = ThumbnailInputDeleteTarget();
+                    if (thumbTarget && CurrentOperationGate().CanDelete().allowed) {
+                        pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                            thumbTarget->path, ThumbnailCommittedDirectory(), thumbTarget->neighbor, normalThumbnailCandidateRevision_};
+                        if (!DeletePhotoAsset(thumbTarget->path, true, -1, CompareRole::Original, true)) {
+                            pendingThumbnailDeletePresentation_.reset();
+                        }
+                    }
+                } else if (target == fasticc::DeleteActionTarget::NormalCurrentFile) {
                     DeletePhotoAsset(CurrentSourcePath(), true);
                 }
                 break;
+            }
 
-            case VK_ESCAPE:
-                if (overscrollState_ != OverscrollState::Locked) {
-                    ResetOverscrollRuntime(true);
-                    InvalidateImageViewport();
-                    break;
+            case VK_ESCAPE: {
+                const auto escTarget = fasticc::ResolveEscapeAction(BuildCurrentEscapeContext());
+                if (escTarget == fasticc::EscapeActionTarget::NormalMode) {
+                    if (overscrollState_ != OverscrollState::Locked) {
+                        ResetOverscrollRuntime(true);
+                        InvalidateImageViewport();
+                        break;
+                    }
+                    if (fullscreen_) ToggleFullscreen();
                 }
-                if (fullscreen_) ToggleFullscreen();
                 // Main browsing intentionally does nothing. Alt+F4/close button
                 // owns application exit; ESC only ever leaves a nested mode.
                 break;
+            }
 
             case 'R':
                 if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Normal) ==
