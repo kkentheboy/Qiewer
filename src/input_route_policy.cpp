@@ -34,6 +34,9 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.colorSamplerActive) {
         return KeyRouteOwner::ColorSampler;
     }
+    if (ctx.ocrSplitWorkspaceActive) {
+        return KeyRouteOwner::OcrWorkspace;
+    }
 
     // 3. 主要模式优先（Major mode priority）
     if (ctx.pdfActive) {
