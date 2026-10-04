@@ -57992,7 +57992,7 @@ private:
     bool explorerOrderPending_ = false;
     std::uint64_t explorerOrderPendingGeneration_ = 0u;
     std::uint64_t explorerOrderPendingSerial_ = 0u;
-    std::uint64_t explorerOrderWorkSerial_ = 0u;
+    std::atomic<std::uint64_t> explorerOrderWorkSerial_{0u};
     std::wstring explorerSourceAnchorPath_;
     std::size_t explorerSourceAnchorIndex_ = fasticc::kExplorerOrderWindowInvalidIndex;
     bool fitMode_ = true;

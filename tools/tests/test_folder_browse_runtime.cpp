@@ -473,6 +473,22 @@ int main(){
         Check(staleOrder.generation != gen2, "stale order work generation does not match current");
     }
 
+    // F6: pending order queue is latest-wins and preserves work serial authority.
+    {
+        fasticc::FolderBrowseRuntime serialRuntime;
+        fasticc::ExplorerOrderWork oldWork;
+        oldWork.generation = 7u;
+        oldWork.serial = 41u;
+        fasticc::ExplorerOrderWork latestWork;
+        latestWork.generation = 7u;
+        latestWork.serial = 42u;
+        serialRuntime.QueueOrderWork(std::move(oldWork));
+        serialRuntime.QueueOrderWork(std::move(latestWork));
+        fasticc::ExplorerOrderWork taken;
+        Check(serialRuntime.WaitTakeOrderWork(taken), "latest order work is available");
+        Check(taken.serial == 42u, "pending Explorer order queue must retain only the latest serial");
+    }
+
     // F2.3: ExplorerOrderWindow usability and refresh candidate retention
     {
         fasticc::ExplorerOrderWindow blankWindow;

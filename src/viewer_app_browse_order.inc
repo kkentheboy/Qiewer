@@ -33,6 +33,7 @@
             !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket))) {
             explorerOrderPending_ = false;
             explorerOrderPendingGeneration_ = 0u;
+            explorerOrderPendingSerial_ = 0u;
         }
     }
 
@@ -41,6 +42,7 @@
         bool clearNavigationIntent = true) {
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
         if (fallbackLocal && folderBrowse_.OrderWindow().usable()) {
             folderBrowse_.OrderWindow() = {};
             fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-authority-retired");
@@ -55,6 +57,7 @@
             folderBrowse_.OrderWindow() = {};
             explorerOrderPending_ = false;
             explorerOrderPendingGeneration_ = 0u;
+            explorerOrderPendingSerial_ = 0u;
             fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-work-invalid-authority");
             return;
         }
@@ -67,7 +70,9 @@
                     while (folderBrowse_.WaitTakeOrderWork(request)) {
                         const auto cancelled = [this, &request]() {
                             return shuttingDown_.load() || request.ticket.cancellation.IsCancelled() ||
-                                request.generation != folderBrowse_.CurrentScanGeneration();
+                                request.generation != folderBrowse_.CurrentScanGeneration() ||
+                                request.serial == 0u ||
+                                request.serial != explorerOrderWorkSerial_.load(std::memory_order_acquire);
                         };
                         std::unique_ptr<ExplorerOrderAsyncResult> result;
                         try {
@@ -110,7 +115,7 @@
                                 });
                             } catch (...) { /* Transport owns/releases an unposted payload. */ }
                             if (!delivered && !cancelled()) PostMessageW(hwnd_, kMessageExplorerOrderReady,
-                                0, static_cast<LPARAM>(request.generation));
+                                0, static_cast<LPARAM>(request.serial));
                         }
                     }
                     if (SUCCEEDED(com)) CoUninitialize();
@@ -121,17 +126,20 @@
                 return;
             }
         }
+        work.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         explorerOrderPending_ = true;
         explorerOrderPendingGeneration_ = work.generation;
-        explorerOrderPendingSerial_ = ++explorerOrderWorkSerial_;
+        explorerOrderPendingSerial_ = work.serial;
         folderBrowse_.QueueOrderWork(std::move(work));
     }
 
-    void HandleExplorerOrderTransportFailure(std::uint64_t generation) {
-        if (generation != folderBrowse_.CurrentScanGeneration() ||
+    void HandleExplorerOrderTransportFailure(std::uint64_t serial) {
+        if (serial == 0u || serial != explorerOrderPendingSerial_ ||
+            explorerOrderPendingGeneration_ != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket)) return;
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
         folderBrowse_.OrderWindow() = {};
         fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-transport-unavailable");
         if (HasPendingNavigationSteps()) {
@@ -140,10 +148,14 @@
     }
 
     void HandleExplorerOrderReady(std::unique_ptr<ExplorerOrderAsyncResult> result) {
-        if (!result || result->work.generation != folderBrowse_.CurrentScanGeneration() ||
+        if (!result || result->work.serial == 0u ||
+            result->work.serial != explorerOrderPendingSerial_ ||
+            result->work.generation != folderBrowse_.CurrentScanGeneration() ||
+            result->work.generation != explorerOrderPendingGeneration_ ||
             !folderBrowse_.CanCommitScan(result->work.ticket)) return;
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
         auto& window = folderBrowse_.OrderWindow();
         fasticc::AppendDiagnosticLogVerbose(fasticc::ExplorerOrderWindowReasonName(result->window.reason),
             L"reason=" + std::wstring(fasticc::ExplorerOrderWindowReasonDetail(result->window.reason)) +

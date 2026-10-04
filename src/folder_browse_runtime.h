@@ -109,6 +109,7 @@ struct InitialPathResolveRequest {
 
 struct ExplorerOrderWork {
     std::uint64_t generation = 0u;
+    std::uint64_t serial = 0u;
     UiAsyncTicket ticket;
     ExplorerOrderWindowRequest request;
 };
