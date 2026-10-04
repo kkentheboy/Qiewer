@@ -35,6 +35,8 @@ struct PrefetchRequest {
     bool parallelThumbnail = false;
     UiAsyncTicket ticket;
     LogicalPathKey key;
+    // Performance evidence only; not scheduling/currentness authority.
+    std::uint64_t queuedTick = 0u;
 };
 
 struct PrefetchInFlightState {
@@ -1116,6 +1118,7 @@ public:
                 return queued.key == request.key &&
                     (removeAnyEpoch || queued.epoch == request.epoch);
             }), prefetchQueue_.end());
+        if (request.queuedTick == 0u) request.queuedTick = nowTick;
         prefetchQueue_.push_front(std::move(request));
         while (prefetchQueue_.size() > maximumPending) prefetchQueue_.pop_back();
         prefetchCondition_.notify_all();
