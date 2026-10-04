@@ -40690,17 +40690,14 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void HandleMouseMove(int x, int y, WPARAM keyState) {
-        if (compareCurtainDragging_) {
-            UpdateCompareCurtainPosition(x, y);
-            return;
-        }
+    void HandleMouseMove(int x, int y, WPARAM /*keyState*/) {
+        // Active drags are consumed by DispatchPointerInteractionMove before this
+        // passive hover path is reached.
         if (IsRedactMode()) {
-            if (editorAnnotationMoveActive_) UpdateEditorAnnotationMove(x, y);
-            else if (editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_) SetCursor(LoadCursorW(nullptr, IDC_HAND));
-            else {
+            if (editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            } else {
                 UpdateRedactBrushCursorPreview(x, y);
-                UpdateRedactGesture(x, y);
             }
             return;
         }
@@ -40708,52 +40705,8 @@ void RefreshUiFeedbackTicker() {
             HandleSplitMouseMove(x, y);
             return;
         }
-        if (compareSession_.Panning() && IsCompareVisualMode()) {
-            const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-            const std::size_t index = CompareStorageIndexForPane(pane);
-            const auto& image = compareSession_.PaneImage()[index];
-            if (image) {
-                const auto rects = ComparePaneRects();
-                const D2D1_RECT_F side = rects[static_cast<std::size_t>(pane)];
-                const float fit = std::min(std::max(1.0f, side.right - side.left) / image->width,
-                    std::max(1.0f, side.bottom - side.top) / image->height);
-                const float scale = std::max(0.0001f, fit * compareSession_.ZoomFactor()[index]);
-                const float nextU = std::clamp(compareSession_.CenterU()[index] -
-                    (x - lastMouse_.x) / (image->width * scale), 0.0f, 1.0f);
-                const float nextV = std::clamp(compareSession_.CenterV()[index] -
-                    (y - lastMouse_.y) / (image->height * scale), 0.0f, 1.0f);
-                const auto visible = CompareVisibleStorageIndices();
-                compareSession_.ApplyPan(index, nextU, nextV, visible.first, visible.second);
-                lastMouse_ = POINT{x, y};
-                InvalidateMouseDrivenViewport();
-            }
-            return;
-        }
-        if (sequenceSession_.Scrubbing()) {
-            sequenceSession_.UpdateScrubX(x);
-            SeekSequenceFromTimeline(x, false);
-            return;
-        }
         if (IsCropMode()) {
-            if (cropDragMode_ != CropDragMode::None) {
-                UpdateCropDrag(x, y, (keyState & MK_SHIFT) != 0);
-            } else {
-                UpdateCropCursor(x, y);
-            }
-            return;
-        }
-
-        if (panning_) {
-            const POINT current{x, y};
-            const float dx = static_cast<float>(current.x - lastMouse_.x);
-            const float dy = static_cast<float>(current.y - lastMouse_.y);
-            const ULONGLONG now = GetTickCount64();
-            UpdateOverscrollRuntime(dx, dy, now);
-            panX_ += dx; panY_ += dy;
-            lastMouse_ = current;
-            ClampPan(true);
-            UpdateOverscrollRearmAfterPan(now);
-            InvalidateMouseDrivenViewport();
+            UpdateCropCursor(x, y);
         }
     }
 
