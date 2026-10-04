@@ -9798,26 +9798,8 @@ private:
                 // A captured interaction owns Move before any hover/presentation path.
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
-                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
-                    ocrBoxCurrent_ = POINT{x, y};
-                    InvalidateImageViewport();
-                    return 0;
-                }
-                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
-                    pdfPageSelectionDragCurrent_ = POINT{x, y};
-                    const int threshold = std::max(4, static_cast<int>(Ui(4)));
-                    pdfPageSelectionDragMoved_ =
-                        std::abs(x - pdfPageSelectionDragStart_.x) >= threshold ||
-                        std::abs(y - pdfPageSelectionDragStart_.y) >= threshold;
-                    InvalidateImageViewport();
-                    return 0;
-                }
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
-                    if (normalThumbnailMarqueeActive_) {
-                        UpdateNormalThumbnailMarqueeSelection(x, y);
-                        return 0;
-                    }
                     const auto thumbnailChrome = BuildNormalThumbnailBrowserChromeLayout();
                     if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
                         IsPointInsideRect(thumbnailChrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
@@ -9833,10 +9815,6 @@ private:
                 }
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     UpdateThumbnailChromePointer(x, y);
-                    if (normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
-                        UpdateCompareThumbnailMarqueeSelection(x, y);
-                        return 0;
-                    }
                     const int browserPane = ComparePaneAtPoint(x, y);
                     if (browserPane >= 0 && ComparePaneShowsThumbnailBrowser(browserPane)) {
                         const auto chrome = BuildCompareThumbnailBrowserChromeLayout(browserPane);
@@ -9854,40 +9832,8 @@ private:
                     }
                     UpdateCompareThumbnailBrowserHover(x, y);
                 }
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                    advancedPreviewLastPoint_ = POINT{x, y};
-                    // The first model gesture may be what promotes the static model
-                    // card into realtime 3D. Preserve that gesture while the GPU
-                    // surface is preparing instead of silently discarding it.
-                    if (advancedPreviewLightOrbiting_) {
-                        pendingModelLightOrbitDx_ += dx;
-                        pendingModelLightOrbitDy_ += dy;
-                    } else if (advancedPreviewOrbiting_) {
-                        pendingModelOrbitDx_ += dx;
-                        pendingModelOrbitDy_ += dy;
-                    }
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    if (advancedPreviewOrbiting_ || advancedPreviewLightOrbiting_ || advancedPreviewPanning_) {
-                        const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                        const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                        advancedPreviewLastPoint_ = POINT{x, y};
-                        if (advancedPreviewLightOrbiting_) advancedPreviewHost_.OrbitLight(dx, dy);
-                        else if (advancedPreviewOrbiting_) advancedPreviewHost_.Orbit(dx, dy);
-                        else advancedPreviewHost_.Pan(dx, dy);
-                    }
-                    return 0;
-                }
-                if (advancedPreviewHost_.Browse2DActive() && advancedPreviewPanning_) {
-                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                    advancedPreviewLastPoint_ = POINT{x, y};
-                    advancedPreviewHost_.Pan(dx, dy);
-                    return 0;
-                }
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) return 0;
+                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) {
                     UpdateColorSampler(x, y);
                     return 0;
@@ -9911,75 +9857,13 @@ private:
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 if (DispatchPointerInteractionUp(x, y)) return 0;
-                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    ocrBoxDragging_ = false;
-                    ocrBoxSelectionActive_ = false;
-                    InvalidateImageViewport();
-                    const float x0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.x), x));
-                    const float x1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.x), x));
-                    const float y0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.y), y));
-                    const float y1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.y), y));
-                    if (x1 - x0 >= 6.0f && y1 - y0 >= 6.0f && currentImage_) {
-                        const D2D1_RECT_F destination = DestinationRect();
-                        const float destWidth = std::max(0.0001f, destination.right - destination.left);
-                        const float destHeight = std::max(0.0001f, destination.bottom - destination.top);
-                        const float u0 = std::clamp((x0 - destination.left) / destWidth, 0.0f, 1.0f);
-                        const float u1 = std::clamp((x1 - destination.left) / destWidth, 0.0f, 1.0f);
-                        const float v0 = std::clamp((y0 - destination.top) / destHeight, 0.0f, 1.0f);
-                        const float v1 = std::clamp((y1 - destination.top) / destHeight, 0.0f, 1.0f);
-                        if (u1 - u0 >= 0.005f && v1 - v0 >= 0.005f) {
-                            std::vector<fasticc::RedactPoint> region;
-                            region.push_back({u0, v0});
-                            region.push_back({u1, v0});
-                            region.push_back({u1, v1});
-                            region.push_back({u0, v1});
-                            RequestOcrForRegion(std::move(region));
-                            return 0;
-                        }
-                    }
-                    ShowToast(L"框选区域太小，已取消");
-                    return 0;
-                }
-                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
-                    pdfPageSelectionDragCurrent_ = POINT{x, y};
-                    const RECT drag = PdfPageSelectionDragRect();
-                    const bool moved = pdfPageSelectionDragMoved_ ||
-                        std::abs(x - pdfPageSelectionDragStart_.x) >= std::max(4, static_cast<int>(Ui(4))) ||
-                        std::abs(y - pdfPageSelectionDragStart_.y) >= std::max(4, static_cast<int>(Ui(4)));
-                    if (moved) SelectPdfPagesInMarquee(drag);
-                    else TogglePdfPageSelectionAtPoint(x, y);
-                    ResetPdfPageSelectionDrag();
-                    return 0;
-                }
                 if (normalThumbnailBrowserState_.visible) {
                     normalThumbnailPointerDown_ = false;
-                    if (normalThumbnailMarqueeActive_) EndNormalThumbnailMarquee();
                     if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
                     return 0;
                 }
-                if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
-                    EndThumbnailMarquee();
-                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
-                    return 0;
-                }
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
-                if (advancedPreviewHost_.Browse2DActive() && advancedPreviewPanning_) {
-                    advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) return 0;
+                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) return 0;
                 HandleLeftButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
                 return 0;
@@ -9988,46 +9872,11 @@ private:
             case WM_CAPTURECHANGED: {
                 CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
-                if (normalThumbnailMarqueeActive_) {
-                    normalThumbnailMarqueeActive_ = false;
-                    compareThumbnailMarqueePane_ = -1;
-                    normalThumbnailMarqueeBaseSelection_.clear();
-                }
                 normalThumbnailSimilarityRerankPending_ = false;
-                if (ocrBoxDragging_) {
-                    ocrBoxDragging_ = false;
-                    ocrBoxSelectionActive_ = false;
-                    InvalidateImageViewport();
-                }
-                if (pdfPageSelectionDragging_ || pdfPageSelectionDragMoved_) {
-                    ResetPdfPageSelectionDrag(false);
-                }
-                if (sequenceSession_.Scrubbing()) {
-                    sequenceSession_.EndScrub();
-                    SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
-                    RefreshSequencePlaybackMode();
-                }
-                if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
-                const bool lostViewportPan = panning_ || compareSession_.Panning();
-                advancedPreviewOrbiting_ = false;
-                advancedPreviewLightOrbiting_ = false;
-                advancedPreviewPanning_ = false;
-                panning_ = false;
-                gesturePanActive_ = false;
-                FinishOverscrollDirectGesture();
-                compareSession_.SetPanning(false);
-                cropDragMode_ = CropDragMode::None;
-                redactGestureActive_ = false;
-                redactGesturePoints_.clear();
                 redactRightLoopTracking_ = false;
                 redactRightLoopTrail_.clear();
                 ResetTemporaryGroupPointerState(false);
                 splitHoverBoundary_.reset();
-                HandleSplitCaptureChanged();
-                if (lostViewportPan && !windowMinimized_) {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                    ArmViewportInteractionSettle(80u);
-                }
                 return 0;
             }
 
