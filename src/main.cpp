@@ -16667,16 +16667,28 @@ void RefreshUiFeedbackTicker() {
             layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
         };
         const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
-        auto finishLayout = [this, &layoutChanged, &desiredVisibility, isAdvancedSurface]() {
+        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &toolbarSpec, isAdvancedSurface]() {
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
-            for (const auto& [control, visible] : desiredVisibility) {
+            for (const auto& [control, layoutVisible] : desiredVisibility) {
+                bool specVisible = true;
+                const int controlId = GetDlgCtrlID(control);
+                if (controlId > 0) {
+                    const auto projected = std::find_if(
+                        toolbarSpec.buttons.begin(), toolbarSpec.buttons.end(),
+                        [controlId](const fasticc::ToolbarButtonSpec& button) {
+                            return button.id == static_cast<unsigned int>(controlId);
+                        });
+                    if (projected != toolbarSpec.buttons.end()) {
+                        specVisible = projected->visible;
+                    }
+                }
                 const bool ownedByToolbarSnapshot = !isAdvancedSurface && snapshotAnimating && std::any_of(
                     toolbarAnimationControls_.begin(), toolbarAnimationControls_.end(),
                     [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
                 layoutChanged = SetControlVisibleIfChanged(
                     control, !ownedByToolbarSnapshot && !hideForWindowMoveSize &&
-                        startupControlsVisible_ && visible) || layoutChanged;
+                        startupControlsVisible_ && layoutVisible && specVisible) || layoutChanged;
             }
             // Never resize the top-level window to satisfy toolbar minimum width
             // from inside the OS move/size loop. Besides adding hitching, that can
@@ -29454,6 +29466,11 @@ void RefreshUiFeedbackTicker() {
     void DrawToolbarBackground() {
         if (!renderTarget_ || toolbarSuppressedForLiveWindowResize_ ||
             PsdQuickEditActive() || AiElementEditActive() || ocrOverlay_.UsesSplitWorkspace()) {
+            return;
+        }
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        if (toolbarSpec.hidden && !toolbarAutoHideAnimating_ &&
+            toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
             return;
         }
         const D2D1_RECT_F panel = ToolbarPanelRect();
