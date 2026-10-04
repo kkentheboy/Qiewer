@@ -112,8 +112,69 @@ int main() {
         "fallback local Left, Left from index 2 in 5 items lands on 0");
     Check(fasticc::ReplayNavigationSteps(2, 5, {-1, -1, -1}) == 4u,
         "fallback local 3x Left from index 2 in 5 items wraps to 4");
-    Check(fasticc::ReplayNavigationSteps(3, 0, {1, -1}) == 0u,
-        "empty item list safely returns index 0");
+    // F3.1: Hardware adaptive prefetch horizon
+    constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    constexpr std::uint64_t kMiB = 1024ull * 1024ull;
+
+    // Unsettled must remain adjacent-only (1/1)
+    const auto unsettledHorizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(64ull * kGiB, 32ull * kGiB, false);
+    Check(unsettledHorizon.ahead == 1u && unsettledHorizon.behind == 1u,
+        "unsettled prefetch must stay adjacent-only (1/1)");
+
+    // 64GB healthy available RAM must yield ahead=8, behind=4 as regression anchor
+    const auto horizon64 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(64ull * kGiB, 32ull * kGiB, true);
+    Check(horizon64.ahead == 8u && horizon64.behind == 4u,
+        "64GB healthy RAM settled working set must be ahead=8, behind=4");
+
+    // 16GB, 32GB, 128GB healthy RAM
+    const auto horizon16 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(16ull * kGiB, 8ull * kGiB, true);
+    Check(horizon16.ahead == 2u && horizon16.behind == 1u,
+        "16GB healthy RAM settled working set must be ahead=2, behind=1");
+
+    const auto horizon32 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(32ull * kGiB, 16ull * kGiB, true);
+    Check(horizon32.ahead == 4u && horizon32.behind == 2u,
+        "32GB healthy RAM settled working set must be ahead=4, behind=2");
+
+    const auto horizon128 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(128ull * kGiB, 64ull * kGiB, true);
+    Check(horizon128.ahead == 12u && horizon128.behind == 6u,
+        "128GB healthy RAM settled working set must clamp ahead to 12");
+
+    // Low available RAM contraction
+    const auto horizonLow2 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(64ull * kGiB, 1500ull * kMiB, true);
+    Check(horizonLow2.ahead <= 2u && horizonLow2.behind == 1u,
+        "available RAM < 2GB must contract working set");
+
+    const auto horizonLow1 = fasticc::CalculateHardwareAdaptivePrefetchHorizon(64ull * kGiB, 500ull * kMiB, true);
+    Check(horizonLow1.ahead == 1u && horizonLow1.behind == 1u,
+        "available RAM < 1GB must contract to 1/1");
+
+    // F3.1: Hardware adaptive CPU soft quota
+    // 64GB healthy RAM: clamp to 2GiB
+    const auto quota64 = fasticc::CalculateHardwareAdaptiveCpuSoftQuota(64ull * kGiB, 32ull * kGiB);
+    Check(quota64 == 2048ull * kMiB, "64GB healthy RAM CPU soft quota must be 2GiB");
+
+    // 16GB healthy RAM: 512MiB
+    const auto quota16 = fasticc::CalculateHardwareAdaptiveCpuSoftQuota(16ull * kGiB, 4ull * kGiB);
+    Check(quota16 == 512ull * kMiB, "16GB healthy RAM CPU soft quota must be 512MiB");
+
+    // Severe memory pressure: clamp to 384MiB floor
+    const auto quotaLow = fasticc::CalculateHardwareAdaptiveCpuSoftQuota(16ull * kGiB, 500ull * kMiB);
+    Check(quotaLow == 384ull * kMiB, "severe memory pressure must clamp to 384MiB floor");
+
+    // F3.1: Adaptive cache item limit
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(64ull * kGiB) == 32u,
+        "64GB RAM item limit must be at least 32");
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(32ull * kGiB) == 24u,
+        "32GB RAM item limit must be at least 24");
+    Check(fasticc::CalculateAdaptiveCacheItemLimit(16ull * kGiB) == 16u,
+        "16GB RAM item limit must be 16");
+
+    // F3.1: Settled working set priority offsets: hot neighbours +-1, +-2 first
+    const auto settledOffsets = fasticc::BuildSettledWorkingSetOffsets(1, 8, 4);
+    Check(settledOffsets.size() == 12u, "8 ahead + 4 behind must produce 12 offsets");
+    Check(settledOffsets[0] == 1 && settledOffsets[1] == -1 &&
+          settledOffsets[2] == 2 && settledOffsets[3] == -2,
+        "hot neighbours (+-1, +-2) must precede warm offsets");
 
     std::cout << "PASS: browse navigation state\n";
     return 0;

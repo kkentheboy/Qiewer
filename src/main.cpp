@@ -21709,8 +21709,19 @@ void RefreshUiFeedbackTicker() {
     }
 
     size_t MaximumCpuCacheBytes() const noexcept {
-        const size_t total = MaximumCacheBytes();
-        return std::max<size_t>(32u * 1024u * 1024u, total * 44u / 100u);
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        const bool controlledMemorySnapshot = ControlledGuiValidationMode() &&
+            controlledTotalPhysBytes_ != 0u && controlledAvailablePhysBytes_ != 0u;
+        if (controlledMemorySnapshot) {
+            memory.ullTotalPhys = controlledTotalPhysBytes_;
+            memory.ullAvailPhys = controlledAvailablePhysBytes_;
+        } else if (!GlobalMemoryStatusEx(&memory) || memory.ullTotalPhys == 0) {
+            const size_t total = MaximumCacheBytes();
+            return std::max<size_t>(32u * 1024u * 1024u, total * 44u / 100u);
+        }
+        return fasticc::CalculateHardwareAdaptiveCpuSoftQuota(
+            memory.ullTotalPhys, memory.ullAvailPhys);
     }
 
     void ClearGpuFrameCache() {
@@ -30336,7 +30347,7 @@ void RefreshUiFeedbackTicker() {
 
     bool ImmediateRasterNeighboursReady() {
         if (files_.empty() || currentIndex_ >= files_.size()) return false;
-        for (const int offset : {-1, 1}) {
+        for (const int offset : {-1, 1, -2, 2}) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
             if (ordered && ordered->empty()) {
                 const auto& window = folderBrowse_.OrderWindow();
@@ -57398,8 +57409,24 @@ void StartCustomCompression() {
         if (files_.empty() || currentIndex_ >= files_.size()) return;
 
         const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
-        const std::vector<int> offsets = fasticc::BuildDirectionalPrefetchOffsets(
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        const bool controlledMemorySnapshot = ControlledGuiValidationMode() &&
+            controlledTotalPhysBytes_ != 0u && controlledAvailablePhysBytes_ != 0u;
+        if (controlledMemorySnapshot) {
+            memory.ullTotalPhys = controlledTotalPhysBytes_;
+            memory.ullAvailPhys = controlledAvailablePhysBytes_;
+        } else {
+            GlobalMemoryStatusEx(&memory);
+        }
+        const bool settled = !navigationState_.fast && navigationHeldKey_ == 0;
+        const auto horizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(
+            memory.ullTotalPhys, memory.ullAvailPhys, settled);
+        const std::vector<int> fastOffsets = fasticc::BuildDirectionalPrefetchOffsets(
             direction, navigationState_.fast, kNormalPrefetchAhead, kNormalPrefetchBehind, 3u);
+        const std::vector<int> offsets = settled
+            ? fasticc::BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)
+            : fastOffsets;
         std::vector<std::wstring> candidates;
         candidates.reserve(offsets.size());
         const size_t rawAheadLimit = rawPrefetchAhead_.load();
@@ -57432,7 +57459,7 @@ void StartCustomCompression() {
         }
         std::vector<std::wstring> neighbourPaths;
         std::vector<std::wstring> additionalProtectedPaths;
-        neighbourPaths.reserve(2u);
+        neighbourPaths.reserve(4u);
         additionalProtectedPaths.reserve(candidates.size());
         for (const int offset : offsets) {
             const long long index = static_cast<long long>(currentIndex_) + offset;
@@ -57449,7 +57476,7 @@ void StartCustomCompression() {
             const auto present = std::find_if(candidates.begin(), candidates.end(),
                 [&](const std::wstring& existing) { return SamePath(existing, candidate); });
             if (present == candidates.end()) continue;
-            if (std::abs(offset) == 1) neighbourPaths.push_back(candidate);
+            if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);
             else additionalProtectedPaths.push_back(candidate);
         }
         for (int offset = -1; offset <= 1; ++offset) {
@@ -57466,6 +57493,12 @@ void StartCustomCompression() {
         imageCache_.SetPrefetchProtection(
             LogicalCacheKey(files_[currentIndex_]),
             LogicalCacheKeys(neighbourPaths), LogicalCacheKeys(additionalProtectedPaths));
+        fasticc::AppendDiagnosticLogVerbose(
+            L"PREFETCH_WINDOW",
+            L"settled=" + std::to_wstring(settled) +
+            L" ahead=" + std::to_wstring(horizon.ahead) +
+            L" behind=" + std::to_wstring(horizon.behind) +
+            L" count=" + std::to_wstring(candidates.size()));
         // Folder browsing prefetch is always viewport-bounded; edge=0 is reserved
         // for the isolated detail/full upgrade lane only.
         EnqueuePrefetchCandidates(candidates, false, ForegroundPreviewEdge(), false);
@@ -57603,6 +57636,20 @@ void StartCustomCompression() {
         // Recompute the dynamic memory-derived policy before publishing owner
         // quotas or admitting another non-current Native payload.
         imageCache_.SetCpuAdmissionBytes(MaximumCpuCacheBytes());
+        {
+            MEMORYSTATUSEX memory{};
+            memory.dwLength = sizeof(memory);
+            const bool controlledMemorySnapshot = ControlledGuiValidationMode() &&
+                controlledTotalPhysBytes_ != 0u && controlledAvailablePhysBytes_ != 0u;
+            if (controlledMemorySnapshot) {
+                memory.ullTotalPhys = controlledTotalPhysBytes_;
+            } else {
+                GlobalMemoryStatusEx(&memory);
+            }
+            if (memory.ullTotalPhys != 0u) {
+                cacheItemLimit_.store(fasticc::CalculateAdaptiveCacheItemLimit(memory.ullTotalPhys));
+            }
+        }
         if (gpuResourceBudgetOwner_ != 0u) {
             resourceBudgetCoordinator_.UpdateSoftQuota(gpuResourceBudgetOwner_, MaximumGpuCacheBytes());
         }

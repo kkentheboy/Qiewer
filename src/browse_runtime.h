@@ -44,6 +44,28 @@ std::vector<int> BuildDirectionalPrefetchOffsets(
     std::size_t fastAhead = 2u,
     std::size_t fastBehind = 1u);
 
+struct AdaptivePrefetchHorizon {
+    std::size_t ahead = 1u;
+    std::size_t behind = 1u;
+};
+
+AdaptivePrefetchHorizon CalculateHardwareAdaptivePrefetchHorizon(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes,
+    bool settled) noexcept;
+
+std::size_t CalculateHardwareAdaptiveCpuSoftQuota(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes) noexcept;
+
+std::size_t CalculateAdaptiveCacheItemLimit(
+    std::uint64_t totalPhysBytes) noexcept;
+
+std::vector<int> BuildSettledWorkingSetOffsets(
+    int direction,
+    std::size_t ahead,
+    std::size_t behind);
+
 struct PendingNavigationIntent {
     std::uint64_t generation = 0u;
     std::vector<int> steps;

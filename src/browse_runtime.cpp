@@ -94,6 +94,82 @@ std::vector<int> BuildDirectionalPrefetchOffsets(
     return offsets;
 }
 
+AdaptivePrefetchHorizon CalculateHardwareAdaptivePrefetchHorizon(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes,
+    bool settled) noexcept {
+    AdaptivePrefetchHorizon horizon{};
+    if (!settled) {
+        horizon.ahead = 1u;
+        horizon.behind = 1u;
+        return horizon;
+    }
+    const std::uint64_t totalPhysGiB = totalPhysBytes / (1024ull * 1024ull * 1024ull);
+    std::size_t baseAhead = std::clamp<std::size_t>(
+        static_cast<std::size_t>(totalPhysGiB / 8ull), 2u, 12u);
+    std::size_t baseBehind = std::max<std::size_t>(1u, baseAhead / 2u);
+
+    constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+    if (availablePhysBytes < 1ull * kGiB) {
+        baseAhead = 1u;
+        baseBehind = 1u;
+    } else if (availablePhysBytes < 2ull * kGiB) {
+        baseAhead = std::min<std::size_t>(baseAhead, 2u);
+        baseBehind = 1u;
+    } else if (availablePhysBytes < 4ull * kGiB && baseAhead > 4u) {
+        baseAhead = 4u;
+        baseBehind = 2u;
+    }
+
+    horizon.ahead = baseAhead;
+    horizon.behind = baseBehind;
+    return horizon;
+}
+
+std::size_t CalculateHardwareAdaptiveCpuSoftQuota(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes) noexcept {
+    constexpr std::uint64_t kMiB = 1024ull * 1024ull;
+    constexpr std::uint64_t minQuota = 384ull * kMiB;
+    constexpr std::uint64_t maxQuota = 2048ull * kMiB;
+
+    const std::uint64_t totalShare = totalPhysBytes / 32ull;
+    const std::uint64_t availShare = availablePhysBytes / 8ull;
+    const std::uint64_t target = std::min(totalShare, availShare);
+    return static_cast<std::size_t>(std::clamp(target, minQuota, maxQuota));
+}
+
+std::size_t CalculateAdaptiveCacheItemLimit(
+    std::uint64_t totalPhysBytes) noexcept {
+    const std::uint64_t totalPhysGiB = totalPhysBytes / (1024ull * 1024ull * 1024ull);
+    if (totalPhysGiB >= 64ull) return 32u;
+    if (totalPhysGiB >= 32ull) return 24u;
+    return 16u;
+}
+
+std::vector<int> BuildSettledWorkingSetOffsets(
+    int direction,
+    std::size_t ahead,
+    std::size_t behind) {
+    const int forward = direction < 0 ? -1 : 1;
+    std::vector<int> offsets;
+    offsets.reserve(ahead + behind);
+
+    std::size_t a = 1u;
+    std::size_t b = 1u;
+    while (a <= ahead || b <= behind) {
+        if (a <= ahead) {
+            offsets.push_back(forward * static_cast<int>(a));
+            ++a;
+        }
+        if (b <= behind) {
+            offsets.push_back(-forward * static_cast<int>(b));
+            ++b;
+        }
+    }
+    return offsets;
+}
+
 std::size_t ReplayNavigationSteps(
     std::size_t startIndex,
     std::size_t itemCount,
