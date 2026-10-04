@@ -315,6 +315,27 @@
         settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
         key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
+        // F0 production lifecycle: capture/focus loss must cancel the
+        // authoritative PDF page-scrub owner instead of leaving a stuck drag.
+        normal(); normalThumbnailBrowserState_.Reset(true);
+        pdfPageScrubbing_ = true;
+        pdfPageScrubInitialPage_ = 0u;
+        pdfPageScrubTargetPage_ = 1u;
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfPageScrub);
+        SendMessageW(hwnd_, WM_CAPTURECHANGED, 0, 0);
+        check(!pdfPageScrubbing_ &&
+              pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+            L"PDF scrub capture loss cancels pointer owner");
+
+        pdfPageScrubbing_ = true;
+        pdfPageScrubInitialPage_ = 0u;
+        pdfPageScrubTargetPage_ = 1u;
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfPageScrub);
+        SendMessageW(hwnd_, WM_KILLFOCUS, 0, 0);
+        check(!pdfPageScrubbing_ &&
+              pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+            L"PDF scrub focus loss cancels pointer owner");
+
         normal(); normalThumbnailBrowserState_.Reset(true);
         pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
         settings_ = fasticc::AppSettings{};
