@@ -2,6 +2,7 @@
 #include "path_utils.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <unordered_map>
 
@@ -70,6 +71,46 @@ int main() {
     CHECK(fasticc::ToLower(L"JpG-RAW") == L"jpg-raw");
     CHECK(fasticc::HasExtension(L"photo.JPEG", {L".jpg", L".jpeg"}));
     CHECK(!fasticc::HasExtension(L"photo.jpeg.tmp", {L".jpeg"}));
+
+    // ExtensionView boundary and parity checks
+    const auto checkParity = [](const std::wstring& p) {
+        const std::wstring expected = std::filesystem::path(p).extension().wstring();
+        const std::wstring_view actual = fasticc::ExtensionView(p);
+        CHECK(actual == expected);
+    };
+
+    checkParity(L"");
+    checkParity(L".");
+    checkParity(L"..");
+    checkParity(L".gitignore");
+    checkParity(L".bashrc");
+    checkParity(L"C:\\folder\\file");
+    checkParity(L"C:\\folder\\file.txt");
+    checkParity(L"C:\\my.dir.with.dots\\photo.JPG");
+    checkParity(L"C:/forward/slashes/image.png");
+    checkParity(L"C:\\trailing\\slash\\");
+    checkParity(L"C:/trailing/slash/");
+    checkParity(L"archive.tar.gz");
+    checkParity(L"ends_with_dot.");
+    checkParity(L"C:\\dir\\dot_at_end.");
+    checkParity(L"multiple...dots.jpeg");
+    checkParity(L"L:photo.jpeg");
+    checkParity(L"photo.JPEG");
+    checkParity(L"图片.JPEG");
+    checkParity(L"日_本_語.png");
+    checkParity(L"C:\\文件夹.with.dot\\测试.ARW");
+
+    CHECK(fasticc::ExtensionView(L".gitignore").empty());
+    CHECK(fasticc::ExtensionView(L"C:\\Work\\photo.JPEG") == L".JPEG");
+    CHECK(fasticc::ExtensionView(L"photo.jpeg.tmp") == L".tmp");
+    CHECK(fasticc::ExtensionView(L"no_ext").empty());
+    CHECK(fasticc::ExtensionView(L"folder.name\\no_ext").empty());
+    CHECK(fasticc::ExtensionView(L"file.") == L".");
+    CHECK(fasticc::HasExtension(std::wstring_view(L"photo.JPEG"), {L".jpg", L".jpeg"}));
+    CHECK(fasticc::HasExtension(L"IMAGE.PNG", {L".png"}));
+    CHECK(fasticc::HasExtension(L"test.Cr3", {L".cr3"}));
+    CHECK(fasticc::HasExtension(L"graphic.Ai", {L".ai"}));
+
     CHECK(fasticc::FullPath(L"").empty());
     CHECK(!fasticc::FullPath(L".").empty());
     CHECK(fasticc::SamePath(L"C:\\Work\\Photo.JPG", L"c:\\work\\photo.jpg"));
