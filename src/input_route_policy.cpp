@@ -103,6 +103,9 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.colorSamplerActive) {
         return EscapeActionTarget::ColorSampler;
     }
+    if (ctx.ocrSplitWorkspaceActive && !ctx.pdfActive) {
+        return EscapeActionTarget::OcrWorkspace;
+    }
 
     // 主要模式层级
     if (ctx.pdfActive) {

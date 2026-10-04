@@ -68,6 +68,7 @@ enum class EscapeActionTarget : unsigned char {
     OcrBoxSelection,       // 取消 OCR 框选
     ThumbnailSearch,       // 取消缩略图搜索 / 清除 query / 关闭面板
     ColorSampler,          // 退出取色器
+    OcrWorkspace,          // 退出非 PDF OCR 分屏工作区
     PdfWorkspace,          // 取消选页 / 关闭搜索 / 退出 OCR split
     AdvancedPreview,       // 退出 3D 或高级预览
     EditWorkspace,         // 退出编辑工具 / 取消裁剪 / 退出编辑
@@ -94,7 +95,7 @@ struct EscapeContext {
     bool pdfActive = false;
     bool pdfSearchPanelActive = false;
     bool pdfPageSelectionActive = false;
-    bool pdfOcrSplitActive = false;
+    bool ocrSplitWorkspaceActive = false;
 
     bool advancedPreviewActive = false;
     bool advancedBrowse2DActive = false;

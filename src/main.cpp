@@ -30767,7 +30767,7 @@ void RefreshUiFeedbackTicker() {
         ctx.pdfActive = pdfRuntime_.DocumentActive();
         ctx.pdfSearchPanelActive = pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy();
         ctx.pdfPageSelectionActive = pdfRuntime_.PageSelectionActive();
-        ctx.pdfOcrSplitActive = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
+        ctx.ocrSplitWorkspaceActive = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
 
         ctx.advancedPreviewActive = advancedPreviewHost_.AdvancedActive();
         ctx.advancedBrowse2DActive = advancedPreviewHost_.Browse2DActive();
@@ -30859,6 +30859,9 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case fasticc::EscapeActionTarget::ColorSampler:
                 ExitColorSampler();
+                return true;
+            case fasticc::EscapeActionTarget::OcrWorkspace:
+                CloseOcrWorkspace();
                 return true;
             case fasticc::EscapeActionTarget::PdfWorkspace:
                 if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {

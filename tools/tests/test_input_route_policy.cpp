@@ -137,6 +137,11 @@ void TestResolveEscapeAction() {
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ColorSampler);
     ctx.colorSamplerActive = false;
 
+    // Non-PDF OCR split owns Esc before the normal viewer.
+    ctx.ocrSplitWorkspaceActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::OcrWorkspace);
+    ctx.ocrSplitWorkspaceActive = false;
+
     // PDF
     ctx.pdfActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfWorkspace);
