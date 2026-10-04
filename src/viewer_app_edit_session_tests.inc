@@ -109,9 +109,17 @@
         // Redact's real gesture commit/Cancel path writes AnnotationState and
         // returns to the exact history node captured on mode entry.
         const auto redactBaselineState = editWorkspaceRuntime_.Session().State();
+        const auto redactBaselineNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         EnterRedactMode();
         check(IsRedactMode() && redactSessionUsesDocument_,
             L"quick redact enters shared DocumentSession");
+        // P1 regression: modal Undo at entry must not walk into pre-existing
+        // Session history. A later redact checkpoint must still be able to
+        // cancel back to this exact node.
+        UndoRedactSessionStep();
+        check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == redactBaselineNode &&
+            HistoryEquivalent(redactBaselineState, editWorkspaceRuntime_.Session().State()),
+            L"redact modal Undo stops at entry history node");
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back({0.20f, 0.20f});
         ApplyCurrentRedactGesture();
@@ -126,10 +134,15 @@
         // actual output through the production commit handler. Pixel equality
         // detects crop-space and RGB edge-treatment losses during Session replay.
         const auto beforeChromaState = editWorkspaceRuntime_.Session().State();
+        const auto beforeChromaNode = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         std::shared_ptr<DecodedImage> expectedChroma;
         EnterChromaMode();
         check(IsChromaMode() && chromaSessionUsesDocument_,
             L"quick chroma enters shared DocumentSession");
+        UndoChromaSessionStep();
+        check(editWorkspaceRuntime_.Session().CurrentHistoryNodeId() == beforeChromaNode &&
+            HistoryEquivalent(beforeChromaState, editWorkspaceRuntime_.Session().State()),
+            L"chroma modal Undo stops at entry history node");
         if (IsChromaMode() && chromaWorkingImage_) {
             auto result = std::make_unique<ChromaAsyncResult>();
             result->generation = chromaGeneration_.load();
@@ -166,6 +179,14 @@
         FinishChromaMode();
         check(!IsChromaMode() && !editWorkspaceRuntime_.Session().State().mask.chromaOperations.empty() && dirty_,
             L"chroma finish retains shared session state");
+
+        // P1 regression: a browse-mode quick Session has no workspace to exit.
+        // Its overwrite save keeps the disk-Undo contract but must settle in place.
+        const auto quickOverwritePolicy = MakeSessionSaveCommitRequest(true);
+        check(quickOverwritePolicy.writeMode == fasticc::EditCommitWriteMode::OverwriteOriginal &&
+            quickOverwritePolicy.undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
+            quickOverwritePolicy.exitPolicy == fasticc::EditCommitExitPolicy::StayInWorkspace,
+            L"quick Session overwrite save does not request workspace exit");
 
         // Submit a real SaveCurrentEdits copy from the quick Session.  The
         // worker receives an immutable S1 snapshot; the live Session is then
@@ -401,6 +422,56 @@
             SamePath(CurrentSourcePath(), sourcePath) && currentImage_ == sourceImage &&
             transientSourceDisplayName_.empty() && !currentClipboardEncodedBytes_,
             L"controlled clipboard regression restores the file-backed fixture");
+
+        // P1 regression: an older ordinary/disk history entry must remain
+        // reachable after a quick Session exhausts its own Undo history.
+        editWorkspaceRuntime_.ResetWorkspace();
+        currentImage_ = sourceImage;
+        currentImageMatchesSource_ = true;
+        dirty_ = false;
+        ClearEditHistory();
+        EditSnapshot legacyUndoBoundary;
+        legacyUndoBoundary.actionSequence = ++undoActionSequence_;
+        legacyUndoBoundary.image = sourceImage;
+        legacyUndoBoundary.dirty = false;
+        legacyUndoBoundary.imageMatchesSource = true;
+        legacyUndoBoundary.outputKind = EditOutputKind::General;
+        undoStack_.push_back(legacyUndoBoundary);
+        check(EnsureQuickRasterEditSession(),
+            L"legacy history handoff fixture creates clean quick Session");
+        FlipCurrent(true);
+        check(editWorkspaceRuntime_.Session().CanUndo() && dirty_,
+            L"legacy history handoff fixture creates quick edit");
+        UndoLastEdit();
+        check(!editWorkspaceRuntime_.Session().CanUndo() && !dirty_,
+            L"first Undo exhausts only the quick Session");
+        const std::size_t legacyUndoCountBefore = undoStack_.size();
+        UndoLastEdit();
+        check(!editWorkspaceRuntime_.Session().Active() &&
+            undoStack_.size() + 1u == legacyUndoCountBefore && !redoStack_.empty(),
+            L"exhausted quick Session hands Undo to older ordinary history");
+        const std::size_t legacyRedoCountBefore = redoStack_.size();
+        RedoLastEdit();
+        check(redoStack_.size() + 1u == legacyRedoCountBefore,
+            L"ordinary Redo remains reachable after quick Session handoff");
+
+        // Symmetric direction: a clean quick Session with no local Redo must not
+        // swallow a pre-existing ordinary redo record.
+        ClearEditHistory();
+        EditSnapshot legacyRedoBoundary;
+        legacyRedoBoundary.image = sourceImage;
+        legacyRedoBoundary.dirty = false;
+        legacyRedoBoundary.imageMatchesSource = true;
+        legacyRedoBoundary.outputKind = EditOutputKind::General;
+        redoStack_.push_back(legacyRedoBoundary);
+        check(EnsureQuickRasterEditSession(),
+            L"legacy redo handoff fixture creates clean quick Session");
+        const std::size_t directRedoCountBefore = redoStack_.size();
+        RedoLastEdit();
+        check(!editWorkspaceRuntime_.Session().Active() &&
+            redoStack_.size() + 1u == directRedoCountBefore,
+            L"exhausted clean quick Session hands Redo to ordinary history");
+        ClearEditHistory();
 
         // Quality replacement is a rendition callback.  It must preserve both
         // a clean Session and a dirty Session instead of inventing or clearing
