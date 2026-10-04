@@ -30778,7 +30778,7 @@ void RefreshUiFeedbackTicker() {
         ctx.editQuickCropActive = (editActiveTool_ == fasticc::EditTool::CropTransform &&
                                    quickEditAction_ == QuickEditAction::Crop);
 
-        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+        ctx.thumbnailBrowserVisible = ThumbnailInputActive();
 
         ctx.splitActive = IsSplitMode();
         ctx.redactActive = IsRedactMode();
@@ -30905,10 +30905,12 @@ void RefreshUiFeedbackTicker() {
                 if (HasPendingChromaAction()) CancelPendingChromaAction();
                 else ExitChromaModeDiscard();
                 return true;
-            case fasticc::EscapeActionTarget::CompressionMode:
+            case fasticc::EscapeActionTarget::CompressionMode: {
+                const bool wasBusy = compression_.busy;
                 CancelCompression();
-                ShowToast(L"已取消压缩");
+                if (wasBusy) ShowToast(L"已取消压缩");
                 return true;
+            }
             case fasticc::EscapeActionTarget::SequenceMode:
                 SetSequencePreviewEnabled(false);
                 return true;

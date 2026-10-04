@@ -42,20 +42,22 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.pdfActive) {
         return KeyRouteOwner::Pdf;
     }
-    if (ctx.advanced3DActive) {
-        return KeyRouteOwner::AdvancedPreview3D;
-    }
-    if (ctx.advanced2DActive) {
-        return KeyRouteOwner::AdvancedPreview2D;
-    }
     if (ctx.aiElementOrPsdQuickActive) {
         return KeyRouteOwner::AiElementOrPsdQuick;
     }
     if (ctx.editWorkspaceActive) {
         return KeyRouteOwner::EditWorkspace;
     }
+    // Thumbnail browsing is the active input surface above the underlying
+    // Advanced/Compare viewer. Route its keys to the wall until it closes.
     if (ctx.thumbnailBrowserVisible) {
         return KeyRouteOwner::ThumbnailBrowser;
+    }
+    if (ctx.advanced3DActive) {
+        return KeyRouteOwner::AdvancedPreview3D;
+    }
+    if (ctx.advanced2DActive) {
+        return KeyRouteOwner::AdvancedPreview2D;
     }
     if (ctx.splitActive) {
         return KeyRouteOwner::SplitMode;
@@ -106,11 +108,14 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.pdfActive) {
         return EscapeActionTarget::PdfWorkspace;
     }
-    if (ctx.advancedPreviewActive || ctx.advancedBrowse2DActive) {
-        return EscapeActionTarget::AdvancedPreview;
-    }
     if (ctx.aiElementOrPsdQuickActive || ctx.editWorkspaceActive) {
         return EscapeActionTarget::EditWorkspace;
+    }
+    if (ctx.thumbnailBrowserVisible) {
+        return EscapeActionTarget::ThumbnailSearch;
+    }
+    if (ctx.advancedPreviewActive || ctx.advancedBrowse2DActive) {
+        return EscapeActionTarget::AdvancedPreview;
     }
     if (ctx.splitActive) {
         return EscapeActionTarget::SplitMode;
@@ -132,9 +137,6 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     }
     if (ctx.compareActive) {
         return EscapeActionTarget::CompareMode;
-    }
-    if (ctx.thumbnailBrowserVisible) {
-        return EscapeActionTarget::ThumbnailSearch;
     }
     if (ctx.overscrollActive || ctx.fullscreen) {
         return EscapeActionTarget::NormalMode;

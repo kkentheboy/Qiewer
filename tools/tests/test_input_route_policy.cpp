@@ -68,6 +68,16 @@ void TestMajorModePrecedence() {
     CHECK(fasticc::ResolveKeyRoute(ctx, 0x25, false) == fasticc::KeyRouteOwner::Pdf); // VK_LEFT
     ctx.pdfActive = false;
 
+    // Thumbnail wall owns input above Compare / Advanced presentation.
+    ctx.thumbnailBrowserVisible = true;
+    ctx.compareActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::ThumbnailBrowser);
+    ctx.compareActive = false;
+    ctx.advanced2DActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 0x25, false) == fasticc::KeyRouteOwner::ThumbnailBrowser);
+    ctx.advanced2DActive = false;
+    ctx.thumbnailBrowserVisible = false;
+
     // Edit 模式
     ctx.editWorkspaceActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 'C', false) == fasticc::KeyRouteOwner::EditWorkspace);
@@ -131,6 +141,16 @@ void TestResolveEscapeAction() {
     ctx.pdfActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfWorkspace);
     ctx.pdfActive = false;
+
+    // Thumbnail surface closes before the underlying Compare / Advanced owner.
+    ctx.thumbnailBrowserVisible = true;
+    ctx.compareActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
+    ctx.compareActive = false;
+    ctx.advancedBrowse2DActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
+    ctx.advancedBrowse2DActive = false;
+    ctx.thumbnailBrowserVisible = false;
 
     // Edit workspace
     ctx.editWorkspaceActive = true;
