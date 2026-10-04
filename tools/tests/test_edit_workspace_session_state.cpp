@@ -1,6 +1,8 @@
 #include "edit_workspace_runtime.h"
 #include "file_identity.h"
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 
 int main() {
     fasticc::EditWorkspaceRuntime runtime;
@@ -53,6 +55,21 @@ int main() {
     // NormalizeFallbackPath case-folding check
     assert(fasticc::NormalizeFallbackPath(L"C:\\Test\\Image.JPG") ==
            fasticc::NormalizeFallbackPath(L"c:\\test\\image.jpg"));
+
+    // D2 Verification: QueryFileIdentity on existing file populates stable ID,
+    // reuses supplied LogicalPathKey, and keeps non-empty normalizedPath without weakly_canonical.
+    const auto fixture = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"d2-identity-test.txt";
+    std::filesystem::create_directories(fixture.parent_path());
+    { std::ofstream out(fixture); out << "test identity content"; }
+    const auto selfKey = fasticc::MakeLogicalPathKey(fixture.wstring(), fasticc::FullPath(L"."));
+    const auto queriedSelf = fasticc::QueryFileIdentity(fixture.wstring(), true, &selfKey);
+    assert(queriedSelf.valid);
+    assert(!queriedSelf.normalizedPath.empty());
+    assert(queriedSelf.logicalPathKey == selfKey);
+    if (queriedSelf.hasStableFileId) {
+        assert(queriedSelf.fileIndex != 0u);
+        assert(queriedSelf.volumeSerialNumber != 0u);
+    }
 
     // C2: EnsureRasterEditSession initializes session without workspace active mode
     fasticc::EditWorkspaceRuntime quickRuntime;
