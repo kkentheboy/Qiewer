@@ -3,6 +3,7 @@
 #include <qiewer_preview/preview_probe.h>
 #include <chrono>
 #include <string>
+#include <string_view>
 
 namespace qiewer::integration {
 
@@ -29,6 +30,9 @@ struct BrowseDecision {
 constexpr std::chrono::milliseconds kHeavyPreviewSettleDelay{340};
 
 bool ShouldIncludeInBrowse(const std::wstring& path);
+// Directory enumeration can cheaply identify whether an unknown filename may
+// need the authoritative full-path browse predicate before allocating a path.
+bool MayIncludeInBrowseByExtension(std::wstring_view fileName);
 BrowseDecision DecideBrowseRoute(const std::wstring& path, bool fastNavigation);
 bool ShouldRunSequenceDetection(const std::wstring& path);
 

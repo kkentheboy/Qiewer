@@ -19,6 +19,7 @@ enum class PerformanceStage : std::uint8_t {
     Orientation,
     Resize,
     Icc,
+    MonitorIcc,
     IccCpu,
     D2dUpload,
     FirstDraw,

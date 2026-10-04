@@ -1,6 +1,10 @@
 #include "edit_workspace_runtime.h"
 #include "file_identity.h"
 #include <cassert>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
 
 int main() {
     fasticc::EditWorkspaceRuntime runtime;
@@ -53,6 +57,56 @@ int main() {
     // NormalizeFallbackPath case-folding check
     assert(fasticc::NormalizeFallbackPath(L"C:\\Test\\Image.JPG") ==
            fasticc::NormalizeFallbackPath(L"c:\\test\\image.jpg"));
+
+    // D2: stable-ID queries keep the normal path cheap, but a later mixed
+    // stable/fallback comparison still canonicalizes reliably on demand.
+    const auto identityFixture = std::filesystem::path(fasticc::FullPath(L".")) /
+        L"test_artifacts" / L"d2-identity.txt";
+    std::filesystem::create_directories(identityFixture.parent_path());
+    { std::ofstream out(identityFixture, std::ios::binary | std::ios::trunc); out << "stage4-d2"; }
+    const auto fixtureKey = fasticc::MakeLogicalPathKey(identityFixture.wstring(), fasticc::FullPath(L"."));
+    const auto stableIdentity = fasticc::QueryFileIdentity(identityFixture.wstring(), true, &fixtureKey);
+    assert(stableIdentity.valid);
+    assert(stableIdentity.logicalPathKey == fixtureKey);
+    if (stableIdentity.hasStableFileId) {
+        assert(!stableIdentity.normalizedPath.empty());
+        assert(!stableIdentity.normalizedPathCanonical);
+        fasticc::FileIdentityRecord fallbackIdentity = stableIdentity;
+        fallbackIdentity.hasStableFileId = false;
+        fallbackIdentity.volumeSerialNumber = 0u;
+        fallbackIdentity.fileIndex = 0u;
+        fallbackIdentity.normalizedPath = fasticc::NormalizeFallbackPath(identityFixture.wstring());
+        fallbackIdentity.normalizedPathCanonical = true;
+        assert(fasticc::SameFileIdentity(stableIdentity, fallbackIdentity));
+        assert(fasticc::SameFileIdentity(fallbackIdentity, stableIdentity));
+
+        // Compatibility: callers that construct a fallback record without the
+        // new canonical-authority flag must still get reliable path comparison.
+        fallbackIdentity.normalizedPath = identityFixture.wstring();
+        fallbackIdentity.normalizedPathCanonical = false;
+        assert(fasticc::SameFileIdentity(stableIdentity, fallbackIdentity));
+        assert(fasticc::SameFileIdentity(fallbackIdentity, stableIdentity));
+    }
+
+    // Non-gating timing evidence: report the stable query and the canonical
+    // fallback cost separately instead of asserting a machine-specific threshold.
+    constexpr int kIdentityIterations = 96;
+    const auto queryStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIdentityIterations; ++i) {
+        const auto measured = fasticc::QueryFileIdentity(identityFixture.wstring(), true, &fixtureKey);
+        assert(measured.valid);
+    }
+    const auto queryUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - queryStart).count();
+    const auto fallbackStart = std::chrono::steady_clock::now();
+    for (int i = 0; i < kIdentityIterations; ++i) {
+        assert(!fasticc::NormalizeFallbackPath(identityFixture.wstring()).empty());
+    }
+    const auto fallbackUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - fallbackStart).count();
+    std::cout << "D2_IDENTITY_BENCH queries=" << kIdentityIterations
+              << " stable_query_us=" << queryUs
+              << " canonical_fallback_us=" << fallbackUs << '\n';
 
     // C2: EnsureRasterEditSession initializes session without workspace active mode
     fasticc::EditWorkspaceRuntime quickRuntime;

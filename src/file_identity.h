@@ -14,6 +14,16 @@ using DWORD = std::uint32_t;
 
 namespace fasticc {
 
+enum class FileIdentityQuerySite : std::uint8_t {
+    Other = 0,
+    Ui,
+    DecodeBefore,
+    DecodeAfter,
+    WriteBoundary,
+    Background,
+    Count
+};
+
 struct FileIdentityRecord {
     // Derived ingest metadata, independent of the physical identity below.
     LogicalPathKey logicalPathKey;
@@ -25,6 +35,10 @@ struct FileIdentityRecord {
     // Populated when the filesystem cannot provide a stable file id. It is
     // part of the fallback identity together with size and last-write time.
     std::wstring normalizedPath;
+    // Attribute-fallback records keep their canonical path here. Stable-ID
+    // records keep a cheap lexical/lowercase path for compatibility; expensive
+    // canonicalization is deferred until a mixed stable/fallback comparison.
+    bool normalizedPathCanonical = false;
     bool hasStableFileId = false;
     bool hasChangeTime = false;
     bool valid = false;
@@ -39,7 +53,17 @@ FileIdentityRecord QueryFileIdentity(
     bool allowAttributeFallback = true,
     const LogicalPathKey* knownLogicalKey = nullptr) noexcept;
 
+FileIdentityRecord QueryFileIdentity(
+    const std::wstring& path,
+    FileIdentityQuerySite site,
+    bool allowAttributeFallback = true,
+    const LogicalPathKey* knownLogicalKey = nullptr) noexcept;
+
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept;
+// Lightweight production evidence collected only when QIEWER_VERBOSE_DIAGNOSTICS
+// is enabled. Kept inside file_identity so low-level tests do not acquire a
+// dependency on the application performance-metrics module.
+std::wstring FormatFileIdentityPerformanceSummary() noexcept;
 
 bool SameFileIdentity(
     const FileIdentityRecord& left,

@@ -2731,6 +2731,13 @@ def main() -> int:
             "const FileIdentityRecord* knownIdentity" not in cache_gpu_4537 or
             "recentIdentityChecks_" in main_cpp):
         failures.append("4.5.37 cache identity deduplication is not exact per-navigation reuse")
+    if ("QueryFileIdentity(" in get_cached_4537 or
+            "NormalizeFallbackPath(" in get_cached_4537 or
+            "CachedFolderIdentity(path)" not in get_cached_4537):
+        failures.append("Stage 4 D2 cache-hit path performs synchronous identity/path filesystem work")
+    if ("LookupInteractiveDisplayProxy(cacheKey, currentIdentity)" not in get_cached_4537 or
+            "LookupCpuImage(cacheKey, currentIdentity" not in get_cached_4537):
+        failures.append("Stage 4 D2 cache-hit path does not reuse one navigation identity snapshot")
     if "sequenceCandidates" not in file_scan_header or "sequenceSession_.CandidateFlags()" not in main_cpp:
         failures.append("4.5.37 sequence availability is not pre-indexed off the UI thread")
     startup_matrix_4537 = (ROOT / "tools" / "test_startup_matrix.py").read_text(encoding="utf-8")

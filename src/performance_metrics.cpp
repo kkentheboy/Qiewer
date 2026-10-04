@@ -29,6 +29,7 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::Orientation: return L"orientation";
         case PerformanceStage::Resize: return L"resize";
         case PerformanceStage::Icc: return L"icc";
+        case PerformanceStage::MonitorIcc: return L"monitor_icc";
         case PerformanceStage::IccCpu: return L"icc_thread_cpu";
         case PerformanceStage::D2dUpload: return L"d2d_upload";
         case PerformanceStage::FirstDraw: return L"first_draw";

@@ -6,6 +6,14 @@ bool ShouldIncludeInBrowse(const std::wstring& path) {
     return qiewer::preview::ProbeExtensionOnly(path).browseable;
 }
 
+bool MayIncludeInBrowseByExtension(std::wstring_view fileName) {
+    // ProbeExtensionOnly is the existing extension authority and performs no
+    // file I/O. This is only a cheap prefilter; the host still calls the
+    // authoritative full-path ShouldIncludeInBrowse() before accepting a
+    // special/plugin-routed file.
+    return qiewer::preview::ProbeExtensionOnly(std::wstring(fileName)).browseable;
+}
+
 BrowseDecision DecideBrowseRoute(const std::wstring& path, bool fastNavigation) {
     BrowseDecision out{};
     out.extension = qiewer::preview::ProbeExtensionOnly(path);

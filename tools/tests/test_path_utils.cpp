@@ -1,8 +1,11 @@
 #include "image_format_policy.h"
 #include "path_utils.h"
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <vector>
 #include <unordered_map>
 
 namespace qiewer::integration {
@@ -70,6 +73,53 @@ int main() {
     CHECK(fasticc::ToLower(L"JpG-RAW") == L"jpg-raw");
     CHECK(fasticc::HasExtension(L"photo.JPEG", {L".jpg", L".jpeg"}));
     CHECK(!fasticc::HasExtension(L"photo.jpeg.tmp", {L".jpeg"}));
+
+    // D1: the lexical view must preserve std::filesystem::path::extension()
+    // semantics for Qiewer's valid filename/path inputs while avoiding owning
+    // temporary strings in the production hot path.
+    const auto checkExtensionParity = [](const std::wstring& path) {
+        const std::wstring expected = std::filesystem::path(path).extension().wstring();
+        CHECK(fasticc::ExtensionView(path) == expected);
+    };
+    for (const std::wstring& value : {
+            L"", L".", L"..", L".gitignore", L"C:\\folder\\file",
+            L"C:\\folder\\file.txt", L"C:\\my.dir\\photo.JPG",
+            L"C:/forward/image.png", L"C:\\trailing\\", L"archive.tar.gz",
+            L"ends_with_dot.", L"multiple...dots.jpeg", L"L:photo.jpeg",
+            L"图片.JPEG", L"C:\\文件夹.with.dot\\测试.ARW"}) {
+        checkExtensionParity(value);
+    }
+    CHECK(fasticc::ExtensionView(L".gitignore").empty());
+    CHECK(fasticc::ExtensionView(L"C:\\Work\\photo.JPEG") == L".JPEG");
+    CHECK(fasticc::ExtensionView(L"file.") == L".");
+
+    // Non-gating same-process measurement: compare the old owning extension
+    // classifier with the new view classifier on the same inputs. The numbers
+    // are emitted for Stage 4 evidence, never used as a frozen timing gate.
+    std::vector<std::wstring> benchmarkPaths;
+    benchmarkPaths.reserve(12000u);
+    for (std::size_t i = 0; i < 12000u; ++i) {
+        benchmarkPaths.push_back(L"C:\\photos\\set." + std::to_wstring(i % 17u) +
+            (i % 5u == 0u ? L"\\image.JPEG" : L"\\note.tmp"));
+    }
+    volatile std::size_t legacyMatches = 0u;
+    const auto legacyStart = std::chrono::steady_clock::now();
+    for (const auto& value : benchmarkPaths) {
+        const std::wstring extension = fasticc::ToLower(std::filesystem::path(value).extension().wstring());
+        if (extension == L".jpg" || extension == L".jpeg") ++legacyMatches;
+    }
+    const auto legacyUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - legacyStart).count();
+    volatile std::size_t viewMatches = 0u;
+    const auto viewStart = std::chrono::steady_clock::now();
+    for (const auto& value : benchmarkPaths) {
+        if (fasticc::HasExtension(value, {L".jpg", L".jpeg"})) ++viewMatches;
+    }
+    const auto viewUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - viewStart).count();
+    CHECK(legacyMatches == viewMatches);
+    std::cout << "D1_EXTENSION_BENCH legacy_us=" << legacyUs
+              << " view_us=" << viewUs << " inputs=" << benchmarkPaths.size() << '\n';
     CHECK(fasticc::FullPath(L"").empty());
     CHECK(!fasticc::FullPath(L".").empty());
     CHECK(fasticc::SamePath(L"C:\\Work\\Photo.JPG", L"c:\\work\\photo.jpg"));

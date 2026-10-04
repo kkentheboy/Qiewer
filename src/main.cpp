@@ -1089,6 +1089,7 @@ FileIdentityRecord FromCompareIpcWireIdentity(
     identity.hasStableFileId = wire.hasStableFileId == 1u;
     identity.hasChangeTime = wire.hasChangeTime == 1u;
     identity.normalizedPath = fasticc::NormalizeFallbackPath(path);
+    identity.normalizedPathCanonical = !identity.normalizedPath.empty();
     identity.valid = true;
     return identity;
 }
@@ -3320,6 +3321,9 @@ HRESULT ConvertSrgbPixelsForMonitor(
     HRESULT hr = AcquireWorkerMonitorContext(
         factory, monitorProfilePath, &destination, &realMonitorProfile);
     if (FAILED(hr) || !realMonitorProfile) { SafeRelease(destination); return S_FALSE; }
+    // Count only real monitor-profile transforms. Missing/default profile probes
+    // must not dilute D4 percentile evidence with near-zero samples.
+    fasticc::ScopedPerformanceStage monitorTiming(fasticc::PerformanceStage::MonitorIcc);
     IWICColorContext* sourceContext = nullptr;
     IWICBitmap* sourceBitmap = nullptr;
     IWICColorTransform* transform = nullptr;
@@ -3382,7 +3386,8 @@ HRESULT ConvertColorContextParallel(
 
     const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(width) * height;
     const std::size_t poolWorkers = fasticc::GlobalThreadPool().WorkerCount();
-    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u;
+    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u &&
+        !fasticc::GlobalThreadPool().IsCurrentWorker();
 
     if (!useParallel) {
         IWICColorTransform* transform = nullptr;
@@ -6832,10 +6837,6 @@ public:
             CancelSynchronousIo(animationColorWindowThread_.native_handle());
             animationColorWindowThread_.join();
         }
-        const std::wstring performanceSummary = fasticc::PerformanceMetrics::Global().FormatSummary();
-        if (!performanceSummary.empty()) {
-            fasticc::AppendDiagnosticLog(L"PERF_SUMMARY", performanceSummary);
-        }
         shutdownPhase_.store(2u, std::memory_order_release); // joining auxiliary work
         for (auto& entry : compareSession_.UpgradeThreads()) {
             if (entry.worker.joinable()) entry.worker.join();
@@ -6863,6 +6864,19 @@ public:
         // PreviewCore owns D3D resources; join its Qiewer-owned worker before
         // releasing the parent rendering/COM lifetime.
         advancedPreviewHost_.Shutdown();
+        // Final Stage 4 evidence is emitted only after every producer that can
+        // record decode/color/identity work has stopped, so shutdown cannot
+        // under-count the last in-flight samples.
+        const std::wstring performanceSummary = fasticc::PerformanceMetrics::Global().FormatSummary();
+        if (!performanceSummary.empty()) {
+            fasticc::AppendDiagnosticLog(L"PERF_SUMMARY", performanceSummary);
+        }
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            const std::wstring identitySummary = fasticc::FormatFileIdentityPerformanceSummary();
+            if (!identitySummary.empty()) {
+                fasticc::AppendDiagnosticLogVerbose(L"FILE_IDENTITY_METRICS", identitySummary);
+            }
+        }
         shutdownPhase_.store(3u, std::memory_order_release); // releasing UI/COM resources
         ClearEditHistory();
         ClearDeletedAssetUndoHistory();
@@ -14508,7 +14522,8 @@ void RefreshUiFeedbackTicker() {
                         if (cancelled()) break;
                         TemporaryGroupAvailabilityEntry entry;
                         entry.path = path;
-                        entry.identity = QueryFileIdentity(path);
+                        entry.identity = QueryFileIdentity(
+                            path, fasticc::FileIdentityQuerySite::Background);
                         std::wstring fallbackPath;
                         if (fasticc::ResolveTemporaryGroupThumbnailCache(
                                 path, fallbackPath, &entry.sourceFingerprint) &&
@@ -31818,7 +31833,8 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
         advancedPreviewHost_.OnCurrentFileChanged(path, generation);
 
-        FileIdentityRecord identity = QueryFileIdentity(path);
+        FileIdentityRecord identity = QueryFileIdentity(
+            path, fasticc::FileIdentityQuerySite::Ui);
         const FileIdentityRecord storedIdentity = StoreCachedImage(path, image, &identity);
         ResetViewForNewImage();
         DisplayLoadedImage(image, &storedIdentity);
@@ -35877,7 +35893,8 @@ void RefreshUiFeedbackTicker() {
                 result->pageIndex = pageIndex;
                 result->previewEdge = previewEdge;
                 result->preserveView = preserveView;
-                const auto identityBefore = QueryFileIdentity(path);
+                const auto identityBefore = QueryFileIdentity(
+                    path, fasticc::FileIdentityQuerySite::DecodeBefore);
                 result->sourceIdentityChanged = identityBefore.valid && openedIdentity.valid &&
                     !SameFileIdentity(identityBefore, openedIdentity);
                 if (!identityBefore.valid || result->sourceIdentityChanged)
@@ -35889,7 +35906,8 @@ void RefreshUiFeedbackTicker() {
                 if (result->error.empty() && session)
                     session->RenderPreview(
                         pageIndex, previewEdge, result->image, result->error, cancel.get(), true);
-                const auto identityAfter = QueryFileIdentity(path);
+                const auto identityAfter = QueryFileIdentity(
+                    path, fasticc::FileIdentityQuerySite::DecodeAfter);
                 if (!SameFileIdentity(identityBefore, identityAfter)) {
                     result->sourceIdentityChanged = identityBefore.valid && identityAfter.valid;
                     result->image.reset();
@@ -35950,7 +35968,8 @@ void RefreshUiFeedbackTicker() {
                 result->ticket = ticket;
                 result->path = path;
                 result->previewEdge = initialPreviewEdge;
-                const FileIdentityRecord identityBefore = QueryFileIdentity(path);
+                const FileIdentityRecord identityBefore = QueryFileIdentity(
+                    path, fasticc::FileIdentityQuerySite::DecodeBefore);
                 if (identityBefore.valid) folderBrowse_.AcceptFolderPathPolicy(identityBefore.logicalPathKey);
                 result->session = fasticc::PdfDocumentSession::Open(path, result->error, cancel.get());
                 if (result->session && result->session->PageCount() > 0u) {
@@ -35999,7 +36018,8 @@ void RefreshUiFeedbackTicker() {
                         }
                     }
                 }
-                const FileIdentityRecord identityAfter = QueryFileIdentity(path);
+                const FileIdentityRecord identityAfter = QueryFileIdentity(
+                    path, fasticc::FileIdentityQuerySite::DecodeAfter);
                 if (identityBefore.valid && identityAfter.valid && SameFileIdentity(identityBefore, identityAfter)) {
                     result->identity = identityAfter;
                 } else if (identityBefore.valid || identityAfter.valid || result->reusedFromInactive) {
@@ -42236,7 +42256,8 @@ void RefreshUiFeedbackTicker() {
                                     result->preview->displayPixels = result->preview->srgbPixels;
                                 }
                             }
-                            if (!cancelled()) result->identity = QueryFileIdentity(source);
+                            if (!cancelled()) result->identity = QueryFileIdentity(
+                                source, fasticc::FileIdentityQuerySite::DecodeAfter);
                             if (!cancelled() && result->preview &&
                                 editWorkspaceRuntime_.DeliverPrepareIfCurrent(
                                     ticket, [this, &result]() {
@@ -43686,7 +43707,8 @@ void RefreshUiFeedbackTicker() {
         bool rotateSourceUnchanged = true;
         FileIdentityRecord rotateExpectedSourceIdentity{};
         if (rotateCanOverwrite) {
-            const FileIdentityRecord rotateSourceIdentity = QueryFileIdentity(rotateSourcePath);
+            const FileIdentityRecord rotateSourceIdentity = QueryFileIdentity(
+                rotateSourcePath, fasticc::FileIdentityQuerySite::WriteBoundary);
             rotateSourceUnchanged =
                 DisplayedSourceStillMatchesDisk(rotateSourcePath, rotateSourceIdentity);
             if (rotateSourceUnchanged) {
@@ -43843,7 +43865,8 @@ void RefreshUiFeedbackTicker() {
         const std::wstring source = CurrentSourcePath();
         currentImageMatchesSource_ = true;
         diskBaselineImage_ = rotated;
-        displayedSourceIdentity_ = QueryFileIdentity(source);
+        displayedSourceIdentity_ = QueryFileIdentity(
+            source, fasticc::FileIdentityQuerySite::WriteBoundary);
         displayedSourceIdentityPath_ = source;
         InvalidateCachedPath(source);
         StoreCachedImage(source, rotated);
@@ -45132,7 +45155,8 @@ void RefreshUiFeedbackTicker() {
         target->removeReplacementOnUndo = removeReplacementOnUndo;
         target->originalRemovedByCommit = originalRemovedByCommit;
         const std::wstring guardPath = !replacement.empty() ? replacement : original;
-        target->committedIdentity = QueryFileIdentity(guardPath);
+        target->committedIdentity = QueryFileIdentity(
+            guardPath, fasticc::FileIdentityQuerySite::WriteBoundary);
         target->hasCommittedFingerprint = QueryFileQuickFingerprint(
             guardPath, target->committedFingerprint);
         TrimEditHistoryToBudget();
@@ -45253,7 +45277,8 @@ void RefreshUiFeedbackTicker() {
             const std::wstring guardPath = hasReplacement
                 ? snapshot.replacementPath : snapshot.originalPath;
             bool externalChange = snapshot.committedIdentity.valid &&
-                !SameFileIdentity(snapshot.committedIdentity, QueryFileIdentity(guardPath));
+                !SameFileIdentity(snapshot.committedIdentity, QueryFileIdentity(
+                    guardPath, fasticc::FileIdentityQuerySite::WriteBoundary));
             if (!externalChange && snapshot.hasCommittedFingerprint) {
                 std::uint64_t currentFingerprint = 0u;
                 externalChange = !QueryFileQuickFingerprint(guardPath, currentFingerprint) ||
@@ -46111,7 +46136,8 @@ void RefreshUiFeedbackTicker() {
         const fasticc::EditSessionState state = editWorkspaceRuntime_.Session().State();
         const std::uint64_t revision = editWorkspaceRuntime_.Session().Revision();
         FileIdentityRecord identity = editWorkspaceRuntime_.SourceIdentity().valid
-            ? editWorkspaceRuntime_.SourceIdentity() : QueryFileIdentity(editWorkspaceRuntime_.SourcePath());
+            ? editWorkspaceRuntime_.SourceIdentity() : QueryFileIdentity(
+                editWorkspaceRuntime_.SourcePath(), fasticc::FileIdentityQuerySite::WriteBoundary);
         if (!identity.valid) {
             ShowToast(L"无法确认原文件状态，保存已取消");
             return false;
@@ -46223,7 +46249,8 @@ void RefreshUiFeedbackTicker() {
         // displayed pixels, not merely to whatever happens to exist when the
         // asynchronous save starts. This closes the edit-confirm -> queue race
         // with Photoshop/Illustrator/other external writers.
-        const FileIdentityRecord currentSourceIdentity = QueryFileIdentity(source);
+        const FileIdentityRecord currentSourceIdentity = QueryFileIdentity(
+            source, fasticc::FileIdentityQuerySite::WriteBoundary);
         if (!result.sourceToken.MatchesSubmission(
                 result.generation, result.recipeRevision, source) ||
             !result.sourceToken.MatchesFile(source, currentSourceIdentity)) {
@@ -46325,7 +46352,8 @@ void RefreshUiFeedbackTicker() {
             }
             if (saved && decision.formatConversion && result.overwriteRequested &&
                 saveSettings.replaceSourceAfterFormatChange && !result.backupPath.empty()) {
-                if (!SameFileIdentity(expectedFileIdentity, QueryFileIdentity(source))) {
+                if (!SameFileIdentity(expectedFileIdentity, QueryFileIdentity(
+                        source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
                     result.warning = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
                     FileCommitActivity commitActivity(activeFileCommitCount_);
@@ -46492,7 +46520,8 @@ void RefreshUiFeedbackTicker() {
                     } else if (editWorkspaceRuntime_.AdoptOriginalDiskPath(result->backupPath)) {
                         result->backupPath.clear();
                     }
-                    editWorkspaceRuntime_.SetSourceIdentity(QueryFileIdentity(result->sourcePath));
+                    editWorkspaceRuntime_.SetSourceIdentity(QueryFileIdentity(
+                        result->sourcePath, fasticc::FileIdentityQuerySite::WriteBoundary));
                     if (editWorkspaceRuntime_.SourceIdentity().valid) {
                         displayedSourceIdentity_ = editWorkspaceRuntime_.SourceIdentity();
                         displayedSourceIdentityPath_ = result->sourcePath;
@@ -46856,7 +46885,8 @@ void RefreshUiFeedbackTicker() {
 
         const std::wstring source = CurrentSourcePath();
         if (source.empty()) return false;
-        FileIdentityRecord expectedSourceIdentity = QueryFileIdentity(source);
+        FileIdentityRecord expectedSourceIdentity = QueryFileIdentity(
+            source, fasticc::FileIdentityQuerySite::WriteBoundary);
         if (!expectedSourceIdentity.valid) {
             if (notifyUser) {
                 ShowCenteredMessageBox(hwnd_, L"无法确认原文件身份，本次保存已取消。",
@@ -47021,7 +47051,8 @@ void RefreshUiFeedbackTicker() {
             InstallDiskCommitUndoBoundary(preDiskImage, diskUndoBackup, source);
             diskUndoBackup.clear();
             diskBaselineImage_ = currentImage_;
-            displayedSourceIdentity_ = QueryFileIdentity(source);
+            displayedSourceIdentity_ = QueryFileIdentity(
+                source, fasticc::FileIdentityQuerySite::WriteBoundary);
             displayedSourceIdentityPath_ = source;
             InvalidateCachedPath(source);
             StoreCachedImage(source, currentImage_);
@@ -47033,7 +47064,8 @@ void RefreshUiFeedbackTicker() {
             bool sourceChangedAfterSave = false;
             if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
                 !diskUndoBackup.empty()) {
-                if (!SameFileIdentity(expectedSourceIdentity, QueryFileIdentity(source))) {
+                if (!SameFileIdentity(expectedSourceIdentity, QueryFileIdentity(
+                        source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
                     sourceChangedAfterSave = true;
                     saveStatusWarning_ = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
@@ -47057,7 +47089,8 @@ void RefreshUiFeedbackTicker() {
             if (!files_.empty() && currentIndex_ < files_.size()) files_[currentIndex_] = output;
             currentImageMatchesSource_ = true;
             diskBaselineImage_ = currentImage_;
-            displayedSourceIdentity_ = QueryFileIdentity(output);
+            displayedSourceIdentity_ = QueryFileIdentity(
+                output, fasticc::FileIdentityQuerySite::WriteBoundary);
             displayedSourceIdentityPath_ = output;
             BeginImagePresentationEpoch(L"save-format-conversion");
             InvalidateCachedPath(output);
@@ -47823,7 +47856,8 @@ void RefreshUiFeedbackTicker() {
                 ++result->skipped;
                 continue;
             }
-            const FileIdentityRecord current = QueryFileIdentity(snapshot.path);
+            const FileIdentityRecord current = QueryFileIdentity(
+                snapshot.path, fasticc::FileIdentityQuerySite::Background);
             if (!current.valid || !SameFileIdentity(current, snapshot.identity)) {
                 ++result->skipped;
                 continue;
@@ -48028,7 +48062,8 @@ void RefreshUiFeedbackTicker() {
                                 ++result->skipped;
                                 continue;
                             }
-                            const FileIdentityRecord stillThere = QueryFileIdentity(snapshot.path);
+                            const FileIdentityRecord stillThere = QueryFileIdentity(
+                                snapshot.path, fasticc::FileIdentityQuerySite::Background);
                             if (shuttingDown_.load() || generation != autoCompareIpcGeneration_.load() ||
                                 !stillThere.valid || !SameFileIdentity(stillThere, snapshot.identity)) {
                                 SendCompareTransferCommandFromWorker(
@@ -48839,7 +48874,8 @@ void RefreshUiFeedbackTicker() {
                         try {
                             if (SUCCEEDED(result->result) && !cancelled()) {
                                 if (request.source.kind == ImageLoadSourceKind::File) {
-                                    const FileIdentityRecord before = QueryFileIdentity(request.source.path);
+                                    const FileIdentityRecord before = QueryFileIdentity(
+                                        request.source.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                                     if (!before.valid || cancelled()) {
                                         result->result = E_FAIL;
                                     } else {
@@ -48847,7 +48883,8 @@ void RefreshUiFeedbackTicker() {
                                             factory, request.source.path, request.monitorProfilePath, result->image,
                                             request.maximumEdge, false, true, cancelled);
                                         const FileIdentityRecord after = cancelled()
-                                            ? FileIdentityRecord{} : QueryFileIdentity(request.source.path);
+                                            ? FileIdentityRecord{} : QueryFileIdentity(
+                                                request.source.path, fasticc::FileIdentityQuerySite::DecodeAfter);
                                         if (SUCCEEDED(result->result) && result->image && after.valid &&
                                             SameFileIdentity(before, after)) {
                                             result->identity = after;
@@ -49492,7 +49529,8 @@ void RefreshUiFeedbackTicker() {
                             IID_PPV_ARGS(&factory));
                         if (SUCCEEDED(result->result) && factory && !cancelled()) {
                             if (sourceKind == ImageLoadSourceKind::File) {
-                                const FileIdentityRecord before = QueryFileIdentity(path);
+                                const FileIdentityRecord before = QueryFileIdentity(
+                                    path, fasticc::FileIdentityQuerySite::DecodeBefore);
                                 if (!before.valid || (expectedIdentity.valid &&
                                     !SameFileIdentity(before, expectedIdentity))) {
                                     result->identity = before;
@@ -49512,7 +49550,8 @@ void RefreshUiFeedbackTicker() {
                                         result->image->maximumDecodedEdge = 0u;
                                     }
                                     const FileIdentityRecord after = cancelled()
-                                        ? FileIdentityRecord{} : QueryFileIdentity(path);
+                                        ? FileIdentityRecord{} : QueryFileIdentity(
+                                            path, fasticc::FileIdentityQuerySite::DecodeAfter);
                                     result->identity = after.valid ? after : before;
                                     if (SUCCEEDED(result->result) && (!after.valid ||
                                         !SameFileIdentity(before, after) ||
@@ -52144,7 +52183,8 @@ void StartCustomCompression() {
                 auto result = std::make_unique<ExternalEditWatchAsyncResult>();
                 result->generation = generation;
                 result->path = path;
-                result->identity = QueryFileIdentity(path);
+                result->identity = QueryFileIdentity(
+                    path, fasticc::FileIdentityQuerySite::Background);
                 if (shuttingDown_.load(std::memory_order_acquire) ||
                     externalEditWatchGeneration_.load(std::memory_order_acquire) != generation) {
                     return;
@@ -54364,7 +54404,8 @@ void StartCustomCompression() {
                             session != fastBrowseFeedbackSession_.load(std::memory_order_acquire) ||
                             generation == fastBrowseFeedbackAbortGeneration_.load(std::memory_order_acquire);
                     };
-                    const FileIdentityRecord identityBefore = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityBefore = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                     const bool rawFastTarget = IsRawExtension(request.path);
                     const ULONGLONG fastStartedAt = GetTickCount64();
 
@@ -54452,7 +54493,8 @@ void StartCustomCompression() {
                         result->result = E_FAIL;
                     }
 
-                    const FileIdentityRecord identityAfter = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityAfter = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeAfter);
                     result->identity = identityAfter.valid ? identityAfter : identityBefore;
                     if (SUCCEEDED(result->result) && identityBefore.valid && identityAfter.valid &&
                         !SameFileIdentity(identityBefore, identityAfter)) {
@@ -54743,7 +54785,8 @@ void StartCustomCompression() {
                             result->snapshot.files.push_back(candidate);
                             fasticc::FolderFileFingerprint fingerprint;
                             fingerprint.path = candidate;
-                            fingerprint.identity = QueryFileIdentity(candidate);
+                            fingerprint.identity = QueryFileIdentity(
+                                candidate, fasticc::FileIdentityQuerySite::Background);
                             fingerprint.logicalPathKey = fingerprint.identity.logicalPathKey;
                             ULARGE_INTEGER size{};
                             size.HighPart = data.nFileSizeHigh;
@@ -54964,7 +55007,8 @@ void StartCustomCompression() {
                                     folderBrowse_.CurrentScanGeneration() != request.generation) {
                                     break;
                                 }
-                                const FileIdentityRecord current = QueryFileIdentity(baseline.first);
+                                const FileIdentityRecord current = QueryFileIdentity(
+                                    baseline.first, fasticc::FileIdentityQuerySite::Background);
                                 if (!baseline.second.valid || !current.valid ||
                                     !SameFileIdentity(baseline.second, current)) {
                                     result->refreshChangedCachePaths.push_back(baseline.first);
@@ -55701,7 +55745,8 @@ void StartCustomCompression() {
                         L"cacheOnly=" + std::to_wstring(request.idleDetailCache ? 1 : 0) + L" path=" + request.path);
                     fasticc::ScopedTaskPriority requestPriority(request.idleDetailCache
                         ? fasticc::TaskPriority::Background : fasticc::TaskPriority::Interactive);
-                    const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                     try {
                         result->result = factory ? DecodePath(factory, request.path,
                             request.monitorProfilePath, result->image, request.maximumEdge, false, false,
@@ -55716,7 +55761,8 @@ void StartCustomCompression() {
                     } catch (...) {
                         result->result = E_FAIL;
                     }
-                    const FileIdentityRecord identityAfterDecode = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityAfterDecode = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeAfter);
                     result->identity = identityAfterDecode.valid ? identityAfterDecode : identityBeforeDecode;
                     if (SUCCEEDED(result->result) && identityBeforeDecode.valid && identityAfterDecode.valid &&
                         !SameFileIdentity(identityBeforeDecode, identityAfterDecode)) {
@@ -55880,7 +55926,8 @@ void StartCustomCompression() {
                     result->ticket = request.ticket;
                     result->foregroundPreview = request.foregroundPreview;
                     result->fastBrowsePreview = request.fastBrowsePreview;
-                    const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                     try {
                         if (factory) {
                             const auto cancelled = [this, ticket = request.ticket, generation = request.generation]() {
@@ -55950,7 +55997,8 @@ void StartCustomCompression() {
                     } catch (...) {
                         result->result = E_FAIL;
                     }
-                    const FileIdentityRecord identityAfterDecode = QueryFileIdentity(request.path);
+                    const FileIdentityRecord identityAfterDecode = QueryFileIdentity(
+                        request.path, fasticc::FileIdentityQuerySite::DecodeAfter);
                     result->identity = identityAfterDecode.valid ? identityAfterDecode : identityBeforeDecode;
                     if (SUCCEEDED(result->result) && identityBeforeDecode.valid && identityAfterDecode.valid &&
                         !SameFileIdentity(identityBeforeDecode, identityAfterDecode)) {
@@ -56118,7 +56166,8 @@ void StartCustomCompression() {
                         std::shared_ptr<DecodedImage> thumbnailSource;
                         const bool thumbnailRequest =
                             request.maximumEdge == kThumbnailPreviewEdge && !request.sequenceProxy;
-                        const FileIdentityRecord expectedIdentity = QueryFileIdentity(request.path);
+                        const FileIdentityRecord expectedIdentity = QueryFileIdentity(
+                            request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                         const auto cachedRequest = imageCache_.LookupCpuImage(request.key, expectedIdentity).image;
                         bool cacheSatisfiesRequest = false;
                         {
@@ -56216,7 +56265,8 @@ void StartCustomCompression() {
                             image->srgbPixels.shrink_to_fit();
                         }
 
-                        const FileIdentityRecord decodedIdentity = QueryFileIdentity(request.path);
+                        const FileIdentityRecord decodedIdentity = QueryFileIdentity(
+                            request.path, fasticc::FileIdentityQuerySite::DecodeAfter);
                         imageCache_.CompletePrefetchInFlight(request.key, request.epoch);
                         activePrefetchPath.clear();
                         activePrefetchEpoch = 0u;
@@ -56277,9 +56327,36 @@ void StartCustomCompression() {
                                 imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false, prefetchRawAuthority);
                                 TrimCacheLocked();
                                 if (image && !request.sequenceProxy && !image->IsAnimated()) {
+                                    const std::uint32_t sourceWidth =
+                                        image->sourceWidth != 0u ? image->sourceWidth : image->width;
+                                    const std::uint32_t sourceHeight =
+                                        image->sourceHeight != 0u ? image->sourceHeight : image->height;
+                                    const bool largeRaster =
+                                        (std::max)(sourceWidth, sourceHeight) >= 3840u;
+                                    const bool ordinaryRaster = OrdinaryRasterViewportPolicy(request.path);
+                                    const std::uint64_t readyTick = GetTickCount64();
+                                    const std::uint64_t queuedElapsed =
+                                        request.queuedTick != 0u && readyTick >= request.queuedTick
+                                        ? readyTick - request.queuedTick : 0u;
+                                    if (request.queuedTick != 0u && largeRaster && ordinaryRaster) {
+                                        fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                                            fasticc::PerformanceStage::LargeRasterViewportReady,
+                                            static_cast<double>(queuedElapsed));
+                                    }
+                                    if (ordinaryRaster) {
+                                        fasticc::AppendDiagnosticLogVerbose(
+                                            L"VIEWPORT_PREFETCH_READY",
+                                            L"elapsedMs=" + std::to_wstring(queuedElapsed) +
+                                            L" width=" + std::to_wstring(image->width) +
+                                            L" height=" + std::to_wstring(image->height) +
+                                            L" path=" + request.path);
+                                    }
                                     fasticc::AppendDiagnosticLogVerbose(L"NEIGHBOUR_READY",
                                         L"width=" + std::to_wstring(image->width) + L" height=" +
-                                        std::to_wstring(image->height) + L" path=" + request.path);
+                                        std::to_wstring(image->height) +
+                                        L" srgbBytes=" + std::to_wstring(image->srgbPixels.size()) +
+                                        L" displayBytes=" + std::to_wstring(image->displayPixels.size()) +
+                                        L" path=" + request.path);
                                     if (fasticc::VerboseDiagnosticsEnabled()) fasticc::AppendDiagnosticLogVerbose(
                                         L"VIEWPORT_METRICS", fasticc::PerformanceMetrics::Global().FormatSummary());
                                 }
@@ -56402,15 +56479,17 @@ void StartCustomCompression() {
             return nullptr;
         }
         if (identityOut) *identityOut = currentIdentity;
+        const LogicalPathKey cacheKey = LogicalCacheKey(path);
         if ((navigationState_.fast && allowSequenceProxy) || OrdinaryRasterViewportPolicy(path)) {
-            const fasticc::CpuProxyLookupResult proxy = imageCache_.LookupInteractiveDisplayProxy(LogicalCacheKey(path), CachedFolderIdentity(path));
+            const fasticc::CpuProxyLookupResult proxy =
+                imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
             if (proxy.image && proxy.identity.valid && SameFileIdentity(currentIdentity, proxy.identity) &&
                 (!OrdinaryRasterViewportPolicy(path) || RasterReadyForViewport(proxy.image))) {
                 return proxy.image;
             }
         }
         const fasticc::CpuCacheLookupResult lookup =
-            imageCache_.LookupCpuImage(LogicalCacheKey(path), currentIdentity, allowSequenceProxy);
+            imageCache_.LookupCpuImage(cacheKey, currentIdentity, allowSequenceProxy);
         if (IsPsdExtension(path)) {
             fasticc::AppendDiagnosticLogVerbose(
                 lookup.image ? L"PSD_CACHE_HIT" : (lookup.staleIdentity ? L"PSD_CACHE_EVICT" : L"PSD_CACHE_MISS"),
@@ -56547,11 +56626,17 @@ void StartCustomCompression() {
                     epoch,
                     parallelThumbnail,
                     batchTicket, LogicalCacheKey(candidate)};
-            (void)imageCache_.QueuePrefetchCandidate(
+            const bool queued = imageCache_.QueuePrefetchCandidate(
                 std::move(request),
                 cachedSatisfies,
                 nowTick,
                 maximumPendingPrefetch);
+            if (queued && !thumbnailRequest && !sequenceProxy &&
+                OrdinaryRasterViewportPolicy(candidate)) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"VIEWPORT_PREFETCH_QUEUED",
+                    L"edge=" + std::to_wstring(requestedEdge) + L" path=" + candidate);
+            }
         }
     }
 
