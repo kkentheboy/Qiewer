@@ -57485,11 +57485,11 @@ void StartCustomCompression() {
         const bool settled = !navigationState_.fast && navigationHeldKey_ == 0;
         const auto horizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(
             memory.ullTotalPhys, memory.ullAvailPhys, settled);
-        const std::vector<int> fastOffsets = fasticc::BuildDirectionalPrefetchOffsets(
-            direction, navigationState_.fast, kNormalPrefetchAhead, kNormalPrefetchBehind, 3u);
-        const std::vector<int> offsets = settled
-            ? fasticc::BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)
-            : fastOffsets;
+        // One authority for both phases: CalculateHardwareAdaptivePrefetchHorizon()
+        // contracts unsettled navigation to 1/1 and expands only after browse settle.
+        // Do not let rapid navigation enqueue N+2/N+3 speculative work.
+        const std::vector<int> offsets =
+            fasticc::BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind);
         std::vector<std::wstring> candidates;
         candidates.reserve(offsets.size());
         const size_t rawAheadLimit = rawPrefetchAhead_.load();
