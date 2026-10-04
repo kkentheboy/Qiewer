@@ -118,7 +118,8 @@ require('for (HWND control : railControls) SetControlVisibleIfChanged(control, f
         'if (visible)' in visual_tick and 'for (HWND control : railControls) SetControlVisibleIfChanged(control, true);' in visual_tick,
         'visual tick must hide all rail HWNDs before placing/showing them at final geometry')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
-edit_branch = block(toolbar, 'if (editWorkspaceRuntime_.Active()) {', 'const float panelLeft')
+edit_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {' in toolbar else 'if (editWorkspaceRuntime_.Active()) {'
+edit_branch = block(toolbar, edit_start, 'const float panelLeft' if 'const float panelLeft' in toolbar else 'finishLayout();')
 require('const bool presentationReady = editWorkspacePresentationReady_;' in edit_branch and
         'const bool railVisible = presentationReady && !editWorkspaceExitVisualActive_' in edit_branch and
         'for (HWND control : railControls) show(control, false);' in edit_branch and 'if (railVisible)' in edit_branch,

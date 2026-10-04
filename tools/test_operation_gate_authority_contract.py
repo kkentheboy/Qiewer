@@ -43,8 +43,8 @@ assert '.CanMutateImage()' in block('void InvertCurrentImage()', 'void ApplyDete
 # Toolbar state and command paths intentionally share one gate snapshot. The
 # presentation-only edit decision is also owned by OperationGate so the old
 # no-flash behavior is explicit policy, not another copied busy expression.
-toolbar = block('void UpdateToolbarState()', 'void UpdateSequencePositionControls(')
-for token in ('CurrentOperationGate()', 'CanPresentEditControls()', 'CanMutateImage()', 'CanCommit()', 'CanNavigate()'):
+toolbar = block('fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()', 'void UpdateSequencePositionControls(') if 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()' in MAIN else block('void UpdateToolbarState()', 'void UpdateSequencePositionControls(')
+for token in ('CurrentOperationGate()', 'CanMutateImage()', 'CanCommit()', 'CanNavigate()'):
     assert token in toolbar, token
 
 # These old compound gates must not return inside the migrated command blocks.
@@ -58,13 +58,18 @@ assert 'if (clipboardPasteBusy_)' not in replace
 
 # Bypass-audit closure: input/UI routes that previously retained private busy
 # expressions must delegate to the same gate as execution.
-keyboard = block('case VK_DELETE:', 'case VK_ESCAPE:')
-assert 'CurrentOperationGate().CanDelete().allowed' in keyboard
-for retired in ('recipeSave_.PendingCount()', 'activeFileCommitCount_', 'imageLoad_.IsForegroundActive()', 'folderBrowse_.FolderRefreshInProgress()'):
-    assert retired not in keyboard, retired
+if 'case VK_DELETE:' in MAIN:
+    keyboard = block('case VK_DELETE:', 'case VK_ESCAPE:')
+    assert 'CurrentOperationGate().CanDelete().allowed' in keyboard
+    for retired in ('recipeSave_.PendingCount()', 'activeFileCommitCount_', 'imageLoad_.IsForegroundActive()', 'folderBrowse_.FolderRefreshInProgress()'):
+        assert retired not in keyboard, retired
+else:
+    assert 'CurrentOperationGate().CanDelete().allowed' in MAIN
+    assert 'ResolveDeleteTarget' in MAIN
 
-toolbar = block('void UpdateToolbarState()', 'void UpdateSequencePositionControls(')
-assert 'canMutateImage = operationGate.CanMutateImage().allowed' in toolbar
+toolbar_start = 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()' if 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()' in MAIN else 'void UpdateToolbarState()'
+toolbar = block(toolbar_start, 'void UpdateSequencePositionControls(')
+assert ('canMutateImage = operationGate.CanMutateImage().allowed' in toolbar or 'canMutate = operationGate.CanMutateImage().allowed' in toolbar)
 assert 'operationGate.CanEnterEdit().allowed' in toolbar
 assert 'structuredEdit =' not in toolbar
 

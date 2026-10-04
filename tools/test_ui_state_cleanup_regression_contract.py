@@ -31,7 +31,9 @@ checks['startup honors same minimum'] = (
 )
 
 # Crop is the only normal one-row toolbar wider than 640-DIP panel geometry.
-crop = block(MAIN, 'if (effectiveMode == WorkspaceMode::Crop) {', 'if (compareWorkspace) {')
+crop_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {' in MAIN else 'if (effectiveMode == WorkspaceMode::Crop) {'
+crop_end = 'finishLayout();' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {' in MAIN else 'if (compareWorkspace) {'
+crop = block(MAIN, crop_start, crop_end)
 checks['crop toolbar compresses inside panel'] = all(token in crop for token in (
     'const int availableWidth', 'desiredWidth > availableWidth',
     'availableForControls', 'static_cast<float>(availableForControls)',
@@ -85,7 +87,7 @@ checks['workspace boundary clears guidance popup'] = (
     'modeGuidanceTriggerRect_ = D2D1::RectF();' in setter
 )
 
-capture = block(MAIN, 'case WM_CAPTURECHANGED: {', 'case WM_CLOSE:')
+capture = block(MAIN, 'case WM_CAPTURECHANGED: {', 'case WM_CLOSE:') + block(MAIN, 'void CancelPointerInteraction() noexcept', 'bool DispatchPointerInteractionMove(')
 checks['retired strength drag capture path is absent'] = 'EndStrengthSliderDrag();' not in capture
 checks['capture loss finalizes sequence seek'] = (
     'SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);' in capture and

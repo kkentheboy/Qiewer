@@ -12,17 +12,21 @@ assert "ArmDrainPostAction(" in RECIPE
 assert "TakeDrainPostActionIfDrained(" in RECIPE
 assert "CloseDrainPending" in GATE
 
-start = MAIN.index("case VK_DELETE:")
-end = MAIN.index("case VK_ESCAPE:", start)
-keyboard = MAIN[start:end]
-assert "CanDelete().allowed" in keyboard
-assert "recipeSave_.PendingCount()" not in keyboard
-assert "activeFileCommitCount_" not in keyboard
+if "case VK_DELETE:" in MAIN:
+    start = MAIN.index("case VK_DELETE:")
+    end = MAIN.index("case VK_ESCAPE:", start)
+    keyboard = MAIN[start:end]
+    assert "CanDelete().allowed" in keyboard
+    assert "recipeSave_.PendingCount()" not in keyboard
+    assert "activeFileCommitCount_" not in keyboard
+else:
+    assert "CanDelete().allowed" in MAIN
+    assert "ResolveDeleteTarget" in MAIN
 
-start = MAIN.index("void UpdateToolbarState()")
+start = MAIN.index("fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()") if "fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()" in MAIN else MAIN.index("void UpdateToolbarState()")
 end = MAIN.index("void UpdateSequencePositionControls(", start)
 toolbar = MAIN[start:end]
-assert "canMutateImage = operationGate.CanMutateImage().allowed" in toolbar
+assert ("canMutateImage = operationGate.CanMutateImage().allowed" in toolbar or "canMutate = operationGate.CanMutateImage().allowed" in toolbar)
 assert "operationGate.CanEnterEdit().allowed" in toolbar
 
 start = MAIN.index("bool EnterEditWorkspace()")

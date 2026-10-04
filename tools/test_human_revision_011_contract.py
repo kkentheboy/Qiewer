@@ -113,7 +113,7 @@ require('editCommitCoordinator_.Matches(' in quick_match,
         'edit completion must match the coordinator ticket/source authority')
 
 # Ctrl+Z transaction ownership must precede the generic exit-visual key swallow.
-handle_key = block(MAIN, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+handle_key = block(MAIN, 'void HandleEditWorkspaceKeyRoute(WPARAM key, bool control)', '// Reuse the shared difference module in Edit') if 'void HandleEditWorkspaceKeyRoute(' in MAIN else block(MAIN, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
 claimed = handle_key.find("control && key == 'Z'")
 swallow = handle_key.find('if (editWorkspaceExitVisualActive_)')
 require(claimed >= 0 and swallow >= 0 and claimed < swallow and

@@ -120,7 +120,8 @@ require('toolbarAutoHideStartedAt_ = editTransitionStart;' in exit_anim,
 require('if (editWorkspaceExitVisualActive_) return D2D1::RectF();' in EDIT_INC and
         'return EditorToolRailRect();' in EDIT_INC,
         'live-HWND left rail must appear atomically and hide immediately on exit')
-require('if (editWorkspaceExitVisualActive_)' in block(MAIN, 'void HandleKey(WPARAM key)', '// D is a true hold preview in Compare'),
+require('if (editWorkspaceExitVisualActive_)' in block(MAIN, 'void HandleEditWorkspaceKeyRoute(WPARAM key, bool control)', '// Reuse the shared difference module in Edit') or
+        'if (editWorkspaceExitVisualActive_)' in block(MAIN, 'void HandleKey(WPARAM key)', '// D is a true hold preview in Compare'),
         'late edit keys must be swallowed while exit retract is active')
 
 # 9. Direct-C initializes crop UI before first edit frame; visible multiplier removed; clear confirm/cancel + chevron.
@@ -130,7 +131,8 @@ require('EnsureEditorWorkspaceControls();' in quick_c and 'EnsureCustomCropContr
 require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in MAIN,
         'free-aspect control must visibly advertise dropdown interaction')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
-quick_layout = block(toolbar, 'if (effectiveMode == WorkspaceMode::Crop)', 'if (compareWorkspace)')
+quick_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar else 'if (effectiveMode == WorkspaceMode::Crop)'
+quick_layout = block(toolbar, quick_start, 'finishLayout();' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar else 'if (compareWorkspace)')
 require('place(customCropCancelButton_' in quick_layout and 'place(customCropConfirmButton_' in quick_layout,
         'direct crop needs explicit cancel/confirm buttons')
 require(all(token not in quick_layout for token in ('cropScaleLabelButton_', 'cropScaleEdit_', 'cropScaleUnitButton_')),
@@ -147,7 +149,7 @@ require('fasticc::EditCommitCoordinator editCommitCoordinator_{};' in MAIN,
 quick_save = block(MAIN, 'bool QueueQuickEditSaveAndExit(', 'bool EditCommitMatches(')
 require('QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())' in quick_save,
         'quick crop must use the common commit request')
-handle_key = block(MAIN, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+handle_key = block(MAIN, 'void HandleEditWorkspaceKeyRoute(WPARAM key, bool control)', '// Reuse the shared difference module in Edit') if 'void HandleEditWorkspaceKeyRoute(' in MAIN else block(MAIN, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
 require('editCommitCoordinator_.RequestUndoAfterCommit();' in handle_key,
         'Ctrl+Z during commit SaveBusy must be queued by the coordinator')
 save_ready = block(MAIN, 'void HandleRecipeSaveReady(', 'void QueueEditorWorkspacePreparation')

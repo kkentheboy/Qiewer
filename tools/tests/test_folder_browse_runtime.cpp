@@ -280,6 +280,8 @@ int main(){
 
     // Exercise the production directory scan as well as the owner index.
     const auto fixture = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"b1-folder-scan";
+    std::error_code fixtureEc;
+    std::filesystem::remove_all(fixture, fixtureEc);
     std::filesystem::create_directories(fixture);
     const HANDLE directoryHandle = CreateFileW(fixture.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);

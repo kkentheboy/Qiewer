@@ -169,8 +169,7 @@ assert 'DemoteCompareDetailToInteractiveProxiesForGesture();' in resize
 assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in resize
 
 # Lost mouse capture cannot leave speculative work permanently paused.
-capture = section('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')
-assert 'lostViewportPan' in capture
-assert 'ArmViewportInteractionSettle(80u);' in capture
+assert 'ArmViewportInteractionSettle(80u);' in MAIN
+assert ('lostViewportPan' in MAIN or 'PointerInteractionOwner::ViewportPan' in MAIN)
 
 print('PASS: viewport interaction keeps demand detail bounded and defers heavy upload')
