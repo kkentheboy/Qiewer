@@ -30789,34 +30789,171 @@ void RefreshUiFeedbackTicker() {
         return ctx;
     }
 
+    bool DispatchResolvedEscapeAction(fasticc::EscapeActionTarget target) {
+        switch (target) {
+            case fasticc::EscapeActionTarget::None:
+                return false;
+            case fasticc::EscapeActionTarget::ImeCancel:
+                return true;
+            case fasticc::EscapeActionTarget::ContextPopup:
+                CloseContextPopup();
+                return true;
+            case fasticc::EscapeActionTarget::OcrBoxSelection:
+                if (ocrBoxDragging_) EndPointerInteraction();
+                ocrBoxSelectionActive_ = false;
+                ocrBoxDragging_ = false;
+                InvalidateImageViewport();
+                ShowToast(L"已取消框选识别");
+                return true;
+            case fasticc::EscapeActionTarget::ThumbnailSearch:
+                HandleThumbnailSearchEscape();
+                return true;
+            case fasticc::EscapeActionTarget::ColorSampler:
+                ExitColorSampler();
+                return true;
+            case fasticc::EscapeActionTarget::PdfWorkspace:
+                if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
+                    CloseOcrWorkspace();
+                } else if (pdfRuntime_.PageSelectionActive()) {
+                    CancelPdfPageSelection();
+                } else if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) {
+                    ClosePdfSearchPanel();
+                }
+                return true;
+            case fasticc::EscapeActionTarget::AdvancedPreview:
+                if (advancedPreviewHost_.AdvancedActive()) {
+                    ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
+                }
+                return true;
+            case fasticc::EscapeActionTarget::EditWorkspace:
+                if (AiElementEditActive() || PsdQuickEditActive()) {
+                    RequestExitEditWorkspace();
+                } else if (editWorkspaceRuntime_.Active()) {
+                    if (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                        quickEditAction_ == QuickEditAction::Crop) {
+                        CancelEditorCrop();
+                    } else if (editActiveTool_ != fasticc::EditTool::None) {
+                        DeactivateEditorTool(EditorToolExitReason::Escape);
+                        RefreshEditSessionPreview();
+                        LayoutToolbarButtons();
+                        UpdateToolbarState();
+                        InvalidateImageViewport();
+                    } else {
+                        RequestExitEditWorkspace();
+                    }
+                }
+                return true;
+            case fasticc::EscapeActionTarget::SplitMode:
+                CancelSplitMode();
+                return true;
+            case fasticc::EscapeActionTarget::RedactMode:
+                RequestCancelRedactMode();
+                return true;
+            case fasticc::EscapeActionTarget::CropMode:
+                HandleCropEscape();
+                return true;
+            case fasticc::EscapeActionTarget::ChromaMode:
+                if (HasPendingChromaAction()) CancelPendingChromaAction();
+                else ExitChromaModeDiscard();
+                return true;
+            case fasticc::EscapeActionTarget::CompressionMode:
+                CancelCompression();
+                ShowToast(L"已取消压缩");
+                return true;
+            case fasticc::EscapeActionTarget::SequenceMode:
+                SetSequencePreviewEnabled(false);
+                return true;
+            case fasticc::EscapeActionTarget::CompareMode:
+                ExitCompareWorkspace();
+                return true;
+            case fasticc::EscapeActionTarget::NormalMode:
+                if (overscrollState_ != OverscrollState::Locked) {
+                    ResetOverscrollRuntime(true);
+                    InvalidateImageViewport();
+                } else if (fullscreen_) {
+                    ToggleFullscreen();
+                }
+                return true;
+        }
+        return false;
+    }
+
+    bool DispatchResolvedEnterAction(fasticc::EnterActionTarget target) {
+        switch (target) {
+            case fasticc::EnterActionTarget::None:
+            case fasticc::EnterActionTarget::TextEntry:
+                return true;
+            case fasticc::EnterActionTarget::PdfDocumentOpen: {
+                const std::wstring path = CurrentSourcePath();
+                if (!path.empty()) EnterPdfDocument(path, 0u);
+                return true;
+            }
+            case fasticc::EnterActionTarget::EditCropConfirm:
+                ConfirmEditorCrop();
+                return true;
+            case fasticc::EnterActionTarget::SplitConfirm:
+                ConfirmSplitExport();
+                return true;
+            case fasticc::EnterActionTarget::RedactConfirm:
+                ConfirmRedactMode();
+                return true;
+            case fasticc::EnterActionTarget::CropConfirm:
+                ConfirmCrop();
+                return true;
+            case fasticc::EnterActionTarget::ChromaConfirm:
+                if (HasPendingChromaAction()) ConfirmPendingChromaAction();
+                else FinishChromaMode();
+                return true;
+        }
+        return true;
+    }
+
+    void DispatchResolvedDeleteAction(fasticc::DeleteActionTarget target) {
+        switch (target) {
+            case fasticc::DeleteActionTarget::None:
+                return;
+            case fasticc::DeleteActionTarget::SplitBoundary:
+                // Stage 5 does not allow Delete to infer its target from hover.
+                // This legacy enum remains temporarily for policy ABI compatibility;
+                // no production route is allowed to execute it.
+                return;
+            case fasticc::DeleteActionTarget::ThumbnailSelection: {
+                const auto thumbTarget = ThumbnailInputDeleteTarget();
+                if (thumbTarget && CurrentOperationGate().CanDelete().allowed) {
+                    pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                        thumbTarget->path, ThumbnailCommittedDirectory(), thumbTarget->neighbor,
+                        normalThumbnailCandidateRevision_};
+                    if (!DeletePhotoAsset(thumbTarget->path, true, -1, CompareRole::Original, true)) {
+                        pendingThumbnailDeletePresentation_.reset();
+                    }
+                }
+                return;
+            }
+            case fasticc::DeleteActionTarget::NormalCurrentFile:
+                DeletePhotoAsset(CurrentSourcePath(), true);
+                return;
+        }
+    }
+
     void HandleKey(WPARAM key) {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
 
+        // Context actions are resolved once at the entry boundary. They never
+        // fall through into mode-specific key code and get reinterpreted again.
         if (key == VK_ESCAPE) {
-            const auto escAction = fasticc::ResolveEscapeAction(BuildCurrentEscapeContext());
-            if (escAction == fasticc::EscapeActionTarget::None ||
-                escAction == fasticc::EscapeActionTarget::ImeCancel) {
-                return;
-            }
-            if (escAction == fasticc::EscapeActionTarget::ContextPopup) {
-                CloseContextPopup();
-                return;
-            }
-            if (escAction == fasticc::EscapeActionTarget::OcrBoxSelection) {
-                if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
-                ocrBoxSelectionActive_ = false;
-                ocrBoxDragging_ = false;
-                InvalidateImageViewport();
-                ShowToast(L"已取消框选识别");
-                return;
-            }
-            if (escAction == fasticc::EscapeActionTarget::ThumbnailSearch) {
-                HandleThumbnailSearchEscape();
-                return;
-            }
+            DispatchResolvedEscapeAction(fasticc::ResolveEscapeAction(BuildCurrentEscapeContext()));
+            return;
+        }
+        if (key == VK_RETURN) {
+            DispatchResolvedEnterAction(fasticc::ResolveEnterAction(BuildCurrentEnterContext()));
+            return;
+        }
+        if (key == VK_DELETE) {
+            DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+            return;
         }
 
         if (IsTextEntryFocused()) {
