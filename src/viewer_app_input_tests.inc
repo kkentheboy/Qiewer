@@ -356,6 +356,18 @@
             L"Chroma uses configured Fit/Actual bindings");
 
         settings_ = fasticc::AppSettings{};
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        controlledInputActions_.clear();
+        HandleColorSamplerKeyRoute('0');
+        HandleColorSamplerKeyRoute('1');
+        check(controlledInputActions_.empty(), L"ColorSampler rebound Fit/Actual retire old 0/1");
+        HandleColorSamplerKeyRoute('Q');
+        HandleColorSamplerKeyRoute('W');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"ColorSampler uses configured Fit/Actual bindings");
+
+        settings_ = fasticc::AppSettings{};
         normal();
         settings_.shortcutSave = fasticc::MakeShortcutBinding('Q');
         key(hwnd_, 'Q'); check(controlledInputActions_.empty(), L"configured Save cannot bypass wall whitelist");

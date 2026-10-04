@@ -31064,7 +31064,7 @@ void RefreshUiFeedbackTicker() {
         if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
         else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
         else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-        else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+        else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
@@ -31142,7 +31142,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleColorSamplerKeyRoute(WPARAM key) {
-        if (key == '0') {
+        if (ShortcutMatches(settings_.shortcutFit, key)) {
             if (IsCompareVisualMode()) {
                 HideToolbarForViewportTransform();
                 ResetCompareTransforms();
@@ -31150,7 +31150,7 @@ void RefreshUiFeedbackTicker() {
             } else SetFitMode();
             return;
         }
-        if (key == '1') {
+        if (ShortcutMatches(settings_.shortcutActual, key)) {
             if (IsCompareVisualMode()) {
                 ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
                 UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
