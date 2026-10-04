@@ -24476,7 +24476,7 @@ void RefreshUiFeedbackTicker() {
         const auto binding = CurrentShortcutBinding(key);
         const auto fallback = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Thumbnail);
         if (fallback == fasticc::ShortcutAction::ToggleThumbnailBrowser) { CloseThumbnailInputOwner(); return true; }
-        if (key == VK_F11) { ToggleFullscreen(); return true; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return true; }
         if (fallback == fasticc::ShortcutAction::Delete) {
             if (workspaceMode_ == WorkspaceMode::Normal) {
                 const auto target = ThumbnailInputDeleteTarget();
@@ -30975,7 +30975,7 @@ void RefreshUiFeedbackTicker() {
                 }
                 return;
             }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
+            if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
             // Single-page/selection OCR owns the current PDF page/result pair.
             // Do not let page navigation/search/open shortcuts desynchronize
             // the left page from the right OCR result. Document-text mode is
@@ -31020,7 +31020,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (control && key == 'F') { BeginPdfTextSearch(); return; }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
-        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         return;
     }
 
@@ -31035,7 +31035,7 @@ void RefreshUiFeedbackTicker() {
             if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
             else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
             else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-            else if (key == VK_F11) ToggleFullscreen();
+            else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
         }
@@ -31052,7 +31052,7 @@ void RefreshUiFeedbackTicker() {
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
         else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '4') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
-        else if (key == VK_F11) ToggleFullscreen();
+        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
         return;
     }
 
@@ -31074,7 +31074,7 @@ void RefreshUiFeedbackTicker() {
         // Other late edit keys are swallowed so no second in-session mutation
         // races the transaction-owned disk undo.
         if (editWorkspaceExitVisualActive_) {
-            if (key == VK_F11) ToggleFullscreen();
+            if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             return;
         }
         // Reuse the shared difference module in Edit. D is hold-to-heatmap;
@@ -31103,7 +31103,7 @@ void RefreshUiFeedbackTicker() {
 
             if (key == '0') { SetFitMode(); return; }
             if (key == '1') { SetActualSize(); return; }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
+            if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
             return;
         }
         if (control && key == 'Z') {
@@ -31116,7 +31116,7 @@ void RefreshUiFeedbackTicker() {
         if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
         if (key == '0') { SetFitMode(); return; }
         if (key == '1') { SetActualSize(); return; }
-        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
         // Editing is a self-contained session. No browser/global shortcut is
         // allowed to fall through (including F thumbnail browsing, delete,
@@ -31140,7 +31140,7 @@ void RefreshUiFeedbackTicker() {
             } else SetActualSize();
             return;
         }
-        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
             POINT anchor = colorSamplerLastPoint_;
             if (IsCompareVisualMode()) ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
@@ -31161,7 +31161,7 @@ void RefreshUiFeedbackTicker() {
         if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
             StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
         }
-        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
         // OCR owns the current image/result pair until explicitly closed.
         // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
@@ -31175,7 +31175,7 @@ void RefreshUiFeedbackTicker() {
         else if (key == '1') SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-        else if (key == VK_F11) ToggleFullscreen();
+        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
         return;
     }
 
@@ -31202,7 +31202,7 @@ void RefreshUiFeedbackTicker() {
         else if (key == '1') SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-        else if (key == VK_F11) ToggleFullscreen();
+        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
         return;
     }
 
@@ -31216,7 +31216,7 @@ void RefreshUiFeedbackTicker() {
         else if (key == '1') SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-        else if (key == VK_F11) ToggleFullscreen();
+        else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
         else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
         // R/Delete/Open/Save/Undo and every other browse/edit key are owned
         // by normal browsing and are intentionally swallowed here.
@@ -31234,7 +31234,7 @@ void RefreshUiFeedbackTicker() {
         if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
             advancedPreviewHost_.Zoom(static_cast<float>(-WHEEL_DELTA)); return;
         }
-        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
 
         // Passive Preview2D exposes only browse navigation after its own
         // viewport controls. Do not fall through into Normal edit/clipboard
@@ -31309,7 +31309,7 @@ void RefreshUiFeedbackTicker() {
             ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS)
                     ? WHEEL_DELTA : -WHEEL_DELTA,
                 center);
-        } else if (key == VK_F11) {
+        } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
             ToggleFullscreen();
         } else if (IsSingleImageCompareSession() &&
                    (key == VK_UP || key == VK_DOWN || key == VK_PRIOR ||
@@ -31479,7 +31479,7 @@ void RefreshUiFeedbackTicker() {
                 ActivateModelRealtimeFromInteraction(std::nullopt, static_cast<float>(WHEEL_DELTA));
             } else if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
                 ActivateModelRealtimeFromInteraction(std::nullopt, static_cast<float>(-WHEEL_DELTA));
-            } else if (key == VK_F11) {
+            } else if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
                 ToggleFullscreen();
             }
             return;
