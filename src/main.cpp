@@ -1607,6 +1607,7 @@ struct ThumbnailDeletePresentation {
     std::wstring directory;
     std::wstring neighbor;
     std::uint64_t candidateRevision = 0u;
+    std::uint64_t authority = 0u;
 };
 
 struct DeletePhotoAsyncResult {
@@ -7734,8 +7735,8 @@ private:
                     return 0;
                 } else if (wParam == VK_ESCAPE) {
                     if (EditImeComposing(hwnd)) return CallWindowProcW(original, hwnd, message, wParam, lParam);
+                    app->RevertPdfPageEdit();
                     if (app->pdfRuntime_.SearchPanelActive() || app->pdfRuntime_.SearchBusy()) app->HandleKey(wParam);
-                    else app->RevertPdfPageEdit();
                     return 0;
                 }
             } else if (message == WM_KILLFOCUS) {
@@ -24468,7 +24469,7 @@ void RefreshUiFeedbackTicker() {
         const auto binding = CurrentShortcutBinding(key);
         const auto fallback = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Thumbnail);
         if (fallback == fasticc::ShortcutAction::ToggleThumbnailBrowser) { CloseThumbnailInputOwner(); return true; }
-        if (fallback == fasticc::ShortcutAction::Fullscreen) { ToggleFullscreen(); return true; }
+        if (key == VK_F11) { ToggleFullscreen(); return true; }
         if (fallback == fasticc::ShortcutAction::Delete) {
             if (workspaceMode_ == WorkspaceMode::Normal) {
                 const auto target = ThumbnailInputDeleteTarget();
@@ -30625,7 +30626,7 @@ void RefreshUiFeedbackTicker() {
         using Action = fasticc::ShortcutAction;
         const auto action = fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key));
         if (action == Action::None) return false;
-        if (!fasticc::ShortcutActionAllowed(action, context)) return true;
+        if (!fasticc::ShortcutActionAllowed(action, context)) return false;
         if (context == fasticc::ShortcutContext::Pdf) {
             if (action == Action::Previous || action == Action::Next) {
                 const auto page = PdfNavigationBasePage();
@@ -30635,6 +30636,19 @@ void RefreshUiFeedbackTicker() {
             }
             if (action == Action::Fit) { ResetPdfZoomToFit(); return true; }
             if (action == Action::Actual) { pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(1.0f); }
+        } else if (context == fasticc::ShortcutContext::Compare) {
+            if (action == Action::Fit) {
+                HideToolbarForViewportTransform();
+                ResetCompareTransforms();
+                InvalidateVisibleComparePanes();
+                return true;
+            }
+            if (action == Action::Actual) {
+                ToggleCompareFitAndActual(
+                    std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+                InvalidateVisibleComparePanes();
+                return true;
+            }
         } else if (context == fasticc::ShortcutContext::Sequence &&
             (action == Action::Previous || action == Action::Next)) {
             StepSequence(action == Action::Previous ? -1 : 1); return true;
@@ -30991,8 +31005,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (control && key == 'F') { BeginPdfTextSearch(); return; }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
-        if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
-            fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
+        if (key == VK_F11) { ToggleFullscreen(); return; }
         return;
     }
 
@@ -37775,6 +37788,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     void NavigateSingleComparePane(int direction) {
+        if (CaptureControlledInputAction(L"CompareNavigateSingle")) return;
         if (workspaceMode_ != WorkspaceMode::Compare || files_.empty() || direction == 0) return;
         if (imageLoad_.IsForegroundActive() || compression_.busy) return;
 
@@ -46246,9 +46260,17 @@ void RefreshUiFeedbackTicker() {
         int comparePane = -1,
         CompareRole compareRole = CompareRole::Original,
         bool fromThumbnailSelection = false) {
-        if (displayPath.empty()) return false;
-        if (pendingThumbnailDeletePresentation_ && SamePath(pendingThumbnailDeletePresentation_->path, displayPath))
+        if (displayPath.empty()) {
+            pendingThumbnailDeletePresentation_.reset();
+            return false;
+        }
+        const bool presentationMatches = pendingThumbnailDeletePresentation_ &&
+            SamePath(pendingThumbnailDeletePresentation_->path, displayPath);
+        if (presentationMatches) {
             fromThumbnailSelection = true;
+        } else if (!fromThumbnailSelection) {
+            pendingThumbnailDeletePresentation_.reset();
+        }
         const bool deletingCurrentNormalPhoto = workspaceMode_ == WorkspaceMode::Normal &&
             SamePath(displayPath, CurrentSourcePath());
         if (deletingCurrentNormalPhoto && dirty_) {
@@ -46261,7 +46283,10 @@ void RefreshUiFeedbackTicker() {
                 const fasticc::ViewerSaveRequest saveRequest{
                     false, MakePostCommitAction(
                         fasticc::EditCommitPostActionKind::DeleteSource, displayPath)};
-                if (!SaveCurrentEdits(saveRequest)) return false;
+                if (!SaveCurrentEdits(saveRequest)) {
+                    pendingThumbnailDeletePresentation_.reset();
+                    return false;
+                }
                 if (recipeSave_.PendingCount() > 0u) ShowToast(L"保存完成后将移入回收站");
                 return true;
             }
@@ -46270,13 +46295,19 @@ void RefreshUiFeedbackTicker() {
                 L"当前图片有未保存的修改。\n\n是：保存后继续\n否：放弃修改\n取消：留在当前图片",
                 L"Qiewer",
                 MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1);
-            if (choice == IDCANCEL || choice == 0) return false;
+            if (choice == IDCANCEL || choice == 0) {
+                pendingThumbnailDeletePresentation_.reset();
+                return false;
+            }
             if (choice == IDYES) {
                 if (IsCompareVisualMode()) ToggleCompareMode();
                 const fasticc::ViewerSaveRequest saveRequest{
                     true, MakePostCommitAction(
                         fasticc::EditCommitPostActionKind::DeleteSource, displayPath)};
-                if (!SaveCurrentEdits(saveRequest)) return false;
+                if (!SaveCurrentEdits(saveRequest)) {
+                    pendingThumbnailDeletePresentation_.reset();
+                    return false;
+                }
                 if (recipeSave_.PendingCount() > 0u) ShowToast(L"保存完成后将移入回收站");
                 return true;
             }
@@ -46289,11 +46320,14 @@ void RefreshUiFeedbackTicker() {
         // destruction unsafe; no input surface may maintain a private copy.
         const fasticc::OperationGateDecision deleteGate = CurrentOperationGate().CanDelete();
         if (!deleteGate.allowed) {
+            pendingThumbnailDeletePresentation_.reset();
             ShowToast(OperationGateReason(deleteGate.block));
             return false;
         }
         const auto thumbnailTarget = fromThumbnailSelection ? ThumbnailInputDeleteTarget() : std::nullopt;
-        const auto presentation = fromThumbnailSelection ? std::exchange(pendingThumbnailDeletePresentation_, std::nullopt) : std::nullopt;
+        const auto presentation = (fromThumbnailSelection && presentationMatches)
+            ? std::exchange(pendingThumbnailDeletePresentation_, std::nullopt)
+            : (pendingThumbnailDeletePresentation_.reset(), std::nullopt);
         const std::wstring thumbnailDirectory = presentation ? presentation->directory :
             fromThumbnailSelection ? ThumbnailCommittedDirectory() : std::wstring{};
         const std::wstring thumbnailNeighbor = presentation ? presentation->neighbor : thumbnailTarget ? thumbnailTarget->neighbor : std::wstring{};
@@ -58141,6 +58175,7 @@ private:
     HWND pdfPreviousButton_ = nullptr;
     HWND pdfPageStatusButton_ = nullptr;
     HWND pdfPageEdit_ = nullptr;
+    bool pdfPageEditReverting_ = false;
     HWND pdfPageTotalLabel_ = nullptr;
     HWND pdfNextButton_ = nullptr;
     HWND pdfZoomRatioButton_ = nullptr;

@@ -64,12 +64,19 @@ int main() {
     CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Normal) == ShortcutAction::ToggleFileDetails);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('F'), ShortcutContext::Thumbnail) == ShortcutAction::ToggleThumbnailBrowser);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Compare) == ShortcutAction::None);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding(VK_F11), ShortcutContext::Normal) == ShortcutAction::None);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding(VK_F11), ShortcutContext::Thumbnail) == ShortcutAction::None);
     CHECK(ResolveConfiguredShortcut(defaultShortcuts, defaultShortcuts.shortcutFullscreen) == ShortcutAction::Fullscreen);
 
     AppSettings customShortcuts = defaultShortcuts;
     customShortcuts.shortcutOpen = MakeShortcutBinding('H');
     CHECK(ValidateShortcutSet(customShortcuts).valid);
     CHECK(ResolveConfiguredShortcut(customShortcuts, MakeShortcutBinding('H')) == ShortcutAction::Open);
+
+    AppSettings reboundFullscreen = defaultShortcuts;
+    reboundFullscreen.shortcutFullscreen = MakeShortcutBinding('H');
+    CHECK(ResolveConfiguredShortcut(reboundFullscreen, MakeShortcutBinding('H')) == ShortcutAction::Fullscreen);
+    CHECK(ResolveConfiguredShortcut(reboundFullscreen, MakeShortcutBinding(VK_F11)) == ShortcutAction::None);
 
     AppSettings duplicateShortcuts = defaultShortcuts;
     duplicateShortcuts.shortcutSave = duplicateShortcuts.shortcutOpen;
