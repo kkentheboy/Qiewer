@@ -116,6 +116,10 @@ public:
     bool CompletionStillCurrent(const Completion& completion, std::uint64_t currentGeneration,
                                 const std::wstring& currentPath,
                                 const FileIdentityRecord& currentIdentity = {}) const;
+    bool CompletionSerialStillCurrent(const Completion& completion) const noexcept {
+        return completion.serial != 0u &&
+            completion.serial == workSerial_.load(std::memory_order_acquire);
+    }
 
     void Resize(const RECT& viewport, bool allowGpuResize = true);
     // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise

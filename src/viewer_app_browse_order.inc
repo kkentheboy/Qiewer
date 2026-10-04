@@ -38,14 +38,16 @@
         }
     }
 
-    void RetireExplorerOrderPending(bool fallbackLocal = true) {
+    void RetireExplorerOrderPending(
+        bool fallbackLocal = true,
+        bool clearNavigationIntent = true) {
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
         if (fallbackLocal && folderBrowse_.OrderWindow().usable()) {
             folderBrowse_.OrderWindow() = {};
             fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-authority-retired");
         }
-        ClearPendingNavigationSteps();
+        if (clearNavigationIntent) ClearPendingNavigationSteps();
     }
 
     void QueueExplorerOrderWork(fasticc::ExplorerOrderWork work) {

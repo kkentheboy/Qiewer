@@ -27,7 +27,7 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     }
 
     // 2. 最高临时交互动作优先（Transient interactions）
-    if (ctx.ocrBoxSelectionActive && key == kVkEscape) {
+    if (ctx.ocrBoxSelectionActive) {
         return KeyRouteOwner::OcrBoxSelection;
     }
 
@@ -74,11 +74,11 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.sequenceActive) {
         return KeyRouteOwner::SequenceMode;
     }
-    if (ctx.compareActive) {
-        return KeyRouteOwner::CompareMode;
-    }
     if (ctx.compressionCompareActive) {
         return KeyRouteOwner::CompressionCompareMode;
+    }
+    if (ctx.compareActive) {
+        return KeyRouteOwner::CompareMode;
     }
     if (ctx.normalActive) {
         return KeyRouteOwner::NormalMode;

@@ -78,6 +78,12 @@ void TestMajorModePrecedence() {
     ctx.advanced2DActive = false;
     ctx.thumbnailBrowserVisible = false;
 
+    // OCR box selection is modal for every key, not only Escape.
+    ctx.ocrBoxSelectionActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::OcrBoxSelection);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 0x2E, false) == fasticc::KeyRouteOwner::OcrBoxSelection); // VK_DELETE
+    ctx.ocrBoxSelectionActive = false;
+
     // Edit 模式
     ctx.editWorkspaceActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 'C', false) == fasticc::KeyRouteOwner::EditWorkspace);
@@ -88,6 +94,11 @@ void TestMajorModePrecedence() {
     ctx.compareActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 'D', false) == fasticc::KeyRouteOwner::CompareMode);
     CHECK(fasticc::ResolveKeyRoute(ctx, 'V', true) == fasticc::KeyRouteOwner::CompareMode);
+
+    // CompressionCompare must win even if a broader visual-compare predicate is also true.
+    ctx.compressionCompareActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    ctx.compressionCompareActive = false;
     ctx.compareActive = false;
 
     // Sequence 模式

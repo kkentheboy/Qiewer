@@ -19088,7 +19088,8 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case kEditorMaskReset:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().mask.Reset(); editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
+                    fasticc::ClearSessionMasks(editWorkspaceRuntime_.Session().State());
+                    editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
                     dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); InitializeEditorMaskTool(); RefreshEditSessionPreview();
                     UpdateToolbarState(); UpdateTitle();
                 }
@@ -30724,8 +30725,9 @@ void RefreshUiFeedbackTicker() {
         ctx.cropActive = IsCropMode();
         ctx.chromaActive = IsChromaMode();
         ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
-        ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare) || IsCompareVisualMode();
         ctx.compressionCompareActive = (workspaceMode_ == WorkspaceMode::CompressionCompare);
+        ctx.compareActive = !ctx.compressionCompareActive &&
+            ((workspaceMode_ == WorkspaceMode::Compare) || IsCompareVisualMode());
         ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
         return ctx;
     }
@@ -30737,6 +30739,8 @@ void RefreshUiFeedbackTicker() {
         ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
         ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
             (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
@@ -30790,7 +30794,11 @@ void RefreshUiFeedbackTicker() {
         ctx.chromaActive = IsChromaMode();
         ctx.chromaHasPendingAction = HasPendingChromaAction();
 
-        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal) &&
+            !pdfRuntime_.DocumentActive() && !ThumbnailInputActive() &&
+            !ocrBoxSelectionActive_ && !colorSamplerActive_ &&
+            !ocrOverlay_.UsesSplitWorkspace() &&
+            !advancedPreviewHost_.AdvancedActive() && !advancedPreviewHost_.Browse2DActive();
         ctx.normalCurrentIsPdf = fasticc::IsPdfDocumentPath(CurrentSourcePath());
         return ctx;
     }
@@ -31408,11 +31416,19 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (key == VK_DELETE) {
+            if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+                DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+                return;
+            }
+            if (routeOwner != fasticc::KeyRouteOwner::NormalMode || CurrentBrowseContentIsModel()) return;
+            if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;
             DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
             return;
         }
 
         if (routeOwner == fasticc::KeyRouteOwner::TextEntry) return;
+        if (routeOwner == fasticc::KeyRouteOwner::OcrBoxSelection) return;
+        if (routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) return;
         if (routeOwner == fasticc::KeyRouteOwner::Pdf) { HandlePdfKeyRoute(key, control); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) { HandleAdvancedPreview3DKeyRoute(key, control); return; }
@@ -32447,22 +32463,32 @@ void RefreshUiFeedbackTicker() {
         request.includeCurrentIfMissing = includeCurrentIfMissing;
         request.refresh = refresh;
         request.sortMode = static_cast<fasticc::BrowseSortMode>(settings_.browseSortMode);
-        RetireExplorerOrderPending(false);
+        const bool preservePendingNavigation =
+            !pendingNavigationIntent_.Empty() && pendingNavigationIntent_.generation == generation;
+        RetireExplorerOrderPending(false, !preservePendingNavigation);
         fasticc::ExplorerOrderWork order;
         order.generation = generation;
         order.ticket = request.ticket;
-        order.request.directory = std::filesystem::path(path).parent_path().wstring();
+        const std::wstring requestedDirectory = std::filesystem::path(path).parent_path().wstring();
+        order.request.directory = requestedDirectory;
         order.request.currentPath = path;
-        const std::uintptr_t candidateSource = folderBrowse_.OrderWindow().usable()
-            ? folderBrowse_.OrderWindow().sourceWindowHandle
-            : folderBrowse_.OrderSource();
+        const auto& retainedOrderContext = folderBrowse_.OrderContext();
+        const bool retainedDirectoryMatches =
+            !retainedOrderContext.request.directory.empty() &&
+            SamePath(retainedOrderContext.request.directory, requestedDirectory);
+        const std::uintptr_t candidateSource = retainedDirectoryMatches
+            ? (folderBrowse_.OrderWindow().usable()
+                ? folderBrowse_.OrderWindow().sourceWindowHandle
+                : folderBrowse_.OrderSource())
+            : 0u;
         const bool candidateWindowAlive = candidateSource != 0u &&
             IsWindow(reinterpret_cast<HWND>(candidateSource));
+        if (!retainedDirectoryMatches) folderBrowse_.OrderWindow() = {};
         order.request.sourceWindowHandle = candidateWindowAlive ? candidateSource : 0u;
         order.request.refreshCurrent = refresh;
         order.request.sourceAnchorPath = explorerSourceAnchorPath_.empty() ? path : explorerSourceAnchorPath_;
         order.request.sourceAnchorIndex = explorerSourceAnchorIndex_;
-        order.request.previousSortSignature = folderBrowse_.OrderWindow().usable()
+        order.request.previousSortSignature = retainedDirectoryMatches && folderBrowse_.OrderWindow().usable()
             ? folderBrowse_.OrderWindow().sortSignature
             : L"";
         folderBrowse_.SetOrderSource(order.request.sourceWindowHandle);
@@ -37184,6 +37210,7 @@ void RefreshUiFeedbackTicker() {
         const auto snapshotIdentity = CachedFolderIdentity(path);
         if (!advancedPreviewHost_.CompletionStillCurrent(*completion, generation, path, snapshotIdentity)) {
             if (completion->kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D) {
+                if (!advancedPreviewHost_.CompletionSerialStillCurrent(*completion)) return;
                 advancedPreviewBrowsePending_ = false;
                 imageLoad_.SetForegroundActive(false);
                 CancelDelayedLoadOverlay();
@@ -57651,7 +57678,7 @@ void StartCustomCompression() {
             } else {
                 GlobalMemoryStatusEx(&memory);
             }
-            if (memory.ullTotalPhys != 0u) {
+            if (memory.ullTotalPhys != 0u && !SequenceActive() && !IsSequenceWorkspace()) {
                 cacheItemLimit_.store(fasticc::CalculateAdaptiveCacheItemLimit(memory.ullTotalPhys));
             }
         }
