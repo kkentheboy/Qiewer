@@ -17494,7 +17494,7 @@ void RefreshUiFeedbackTicker() {
             case fasticc::ToolbarLayoutMode::Edit: {
                 const bool interactive = operationGate.CanMutateImage().allowed;
                 const bool canCommit = operationGate.CanCommit().allowed;
-                add(kEditorToolAutoOptimize, interactive);
+                add(kEditorToolAutoOptimize, interactive && CurrentAutoOptimizeEligible(nullptr));
                 add(kEditorToolColor, interactive);
                 add(kEditorToolCrop, interactive);
                 add(kEditorToolMask, interactive);
@@ -17505,7 +17505,7 @@ void RefreshUiFeedbackTicker() {
                 add(kEditorUndo, interactive && editWorkspaceRuntime_.Session().CanUndo());
                 add(kEditorRedo, interactive && editWorkspaceRuntime_.Session().CanRedo());
                 if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
-                    add(kEditorAutoReset, interactive);
+                    add(kEditorAutoReset, interactive && CurrentAutoOptimizeEligible(nullptr));
                 } else if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
                     add(kEditorColorInvert, interactive);
                     add(kEditorColorReset, interactive);
@@ -17529,7 +17529,9 @@ void RefreshUiFeedbackTicker() {
                 const bool transientOcr = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
                 add(kPdfPreviousPage, !transientOcr && page > 0u);
                 add(kPdfNextPage, !transientOcr && pageCount > 0u && page + 1u < pageCount);
-                add(kPdfSearch, pageCount > 0u && !pdfRuntime_.SearchBusy());
+                // Keep the HWND physically enabled so TTF_SUBCLASS hover/tooltip delivery
+                // remains intact; logical busy/no-text handling stays in the PDF owner.
+                add(kPdfSearch, pageCount > 0u);
                 add(kPdfOcr, !transientOcr && pageCount > 0u && !ocrBusy_);
                 add(kPdfExport, !transientOcr && pageCount > 0u &&
                     !pdfRuntime_.ExportBusy() && !pdfRuntime_.PhotoshopBusy());
@@ -17569,6 +17571,7 @@ void RefreshUiFeedbackTicker() {
                     add(kButtonPreviewPlane);
                     add(kButtonPreviewCube);
                     add(kButtonPreviewCylinder);
+                    add(kButtonPreviewPbrControls);
                     add(kButtonPreviewFit);
                     add(kButtonPreviewReset);
                     add(kButtonPreviewEnvironment);
@@ -17588,36 +17591,37 @@ void RefreshUiFeedbackTicker() {
                 add(kButtonCompareExit);
                 add(kButtonCompareSync, true, compareSession_.SyncOperations());
                 add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
-                add(kCompareLayoutTwoVertical);
-                add(kCompareLayoutTwoHorizontal);
-                add(kCompareLayoutThreeColumns);
-                add(kCompareLayoutFourGrid);
+                add(kCompareLayoutTwoVertical, !autoCompareTransferActive_);
+                add(kCompareLayoutTwoHorizontal, !autoCompareTransferActive_);
+                add(kCompareLayoutThreeColumns, !autoCompareTransferActive_);
+                add(kCompareLayoutFourGrid, !autoCompareTransferActive_);
                 break;
 
             case fasticc::ToolbarLayoutMode::Sequence:
                 add(kButtonSettings);
                 add(kButtonSequence);
-                add(kButtonOpen);
+                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
                 add(kButtonPrevious, sequenceSession_.Frames().size() > 1u);
-                add(kButtonSequencePlay, sequenceSession_.Frames().size() > 1u);
+                add(kButtonSequencePlay, true);
                 add(kButtonNext, sequenceSession_.Frames().size() > 1u);
                 add(kButtonSequenceLoop, true, settings_.sequenceAutoLoop);
                 break;
 
             case fasticc::ToolbarLayoutMode::Chroma:
                 add(kButtonChromaExit);
-                add(kButtonChromaGlobal);
-                add(kButtonChromaLocal);
-                add(kButtonChromaAdd);
-                add(kButtonChromaSubtract);
+                add(kButtonChromaGlobal, !chromaBusy_);
+                add(kButtonChromaLocal, !chromaBusy_);
+                add(kButtonChromaAdd, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
+                add(kButtonChromaSubtract, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
                 add(kButtonChromaCancelSample, HasPendingChromaAction());
-                add(kButtonChromaApplySample, HasPendingChromaAction());
+                add(kButtonChromaApplySample,
+                    !chromaBusy_ && HasPendingChromaAction() && chromaPendingPreview_);
                 add(kButtonChromaParameters, true, chromaParametersVisible_);
-                add(kButtonChromaFinish);
+                add(kButtonChromaFinish, !chromaBusy_ && !HasPendingChromaAction());
                 break;
 
             case fasticc::ToolbarLayoutMode::Compression:
-                add(kButtonCompressionCancel);
+                add(kButtonCompressionCancel, !compression_.busy);
                 add(kButtonCompressionConfirm, !compression_.busy);
                 break;
 
@@ -17643,8 +17647,8 @@ void RefreshUiFeedbackTicker() {
                 break;
 
             case fasticc::ToolbarLayoutMode::Crop:
-                add(kButtonCropAspectMenu);
-                add(kButtonCropAspectLock);
+                add(kButtonCropAspectMenu, !customCompressionCrop_);
+                add(kButtonCropAspectLock, !customCompressionCrop_, cropAspectLock_);
                 add(kButtonCustomCropCancel);
                 add(kButtonCustomCropConfirm, cropHasSelection_);
                 break;
@@ -17653,18 +17657,28 @@ void RefreshUiFeedbackTicker() {
                 const bool hasImage = currentImage_ && bitmap_;
                 const bool canNavigate = !files_.empty() && operationGate.CanNavigate().allowed;
                 const bool canMutate = operationGate.CanMutateImage().allowed;
+                const bool thumbnailLocksToolbar = normalThumbnailBrowserState_.visible;
+                const bool normalInteractionReady = !thumbnailLocksToolbar && !SequenceBufferingInteractionLocked();
+                const bool sequenceSourceReady = sequenceSession_.Available() && hasImage &&
+                    currentImageMatchesSource_;
                 add(kButtonSettings);
-                add(kButtonSequence);
-                add(kButtonAdvancedPreview);
+                add(kButtonSequence,
+                    !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ &&
+                    sequenceSourceReady && !dirty_);
+                add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);
                 add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
-                add(kButtonPrevious, canNavigate);
-                add(kButtonNext, canNavigate);
-                add(kButtonRotateLeft, canMutate);
-                add(kButtonRotateRight, canMutate);
-                add(kButtonThumbnailList, !files_.empty());
+                add(kButtonPrevious, normalInteractionReady && canNavigate);
+                add(kButtonNext, normalInteractionReady && canNavigate);
+                add(kButtonRotateLeft, normalInteractionReady && canMutate);
+                add(kButtonRotateRight, normalInteractionReady && canMutate);
+                add(kButtonThumbnailList,
+                    !compression_.busy && !clipboardPasteBusy_ && !files_.empty());
                 add(kButtonSave, operationGate.CanCommit().allowed);
-                add(kButtonOperations, hasImage);
-                add(kButtonAutoOptimize, operationGate.CanEnterEdit().allowed);
+                add(kButtonOperations,
+                    normalInteractionReady && !folderBrowse_.FolderRefreshInProgress() &&
+                    !clipboardPasteBusy_ && hasImage);
+                add(kButtonAutoOptimize,
+                    normalInteractionReady && operationGate.CanEnterEdit().allowed);
                 break;
             }
 
@@ -17672,6 +17686,20 @@ void RefreshUiFeedbackTicker() {
                 break;
         }
         return spec;
+    }
+
+    void ApplyToolbarPresentationSpecState(const fasticc::ToolbarPresentationSpec& spec) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        for (const auto& button : spec.buttons) {
+            const HWND control = GetDlgItem(hwnd_, static_cast<int>(button.id));
+            if (!control) continue;
+            SetControlEnabledIfChanged(control, button.enabled);
+            const LRESULT desired = button.checked ? BST_CHECKED : BST_UNCHECKED;
+            if (SendMessageW(control, BM_GETCHECK, 0, 0) != desired) {
+                SendMessageW(control, BM_SETCHECK, static_cast<WPARAM>(desired), 0);
+                InvalidateRect(control, nullptr, FALSE);
+            }
+        }
     }
 
     void UpdateToolbarState() {
@@ -17799,6 +17827,7 @@ void RefreshUiFeedbackTicker() {
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
             SetControlEnabledIfChanged(editorExitButton_, true);
+            ApplyToolbarPresentationSpecState(toolbarSpec);
             return;
         }
 
@@ -18038,6 +18067,7 @@ void RefreshUiFeedbackTicker() {
         if (frameEdit_) SetControlTextIfChanged(frameEdit_, sequenceActive ? std::to_wstring(sequenceSession_.Cursor() + 1) : L"1");
         if (frameTotalLabel_) SetControlTextIfChanged(frameTotalLabel_, L"/ " + std::to_wstring(hasSequence ? sequenceSession_.Frames().size() : 0));
         sequenceSession_.EndFrameControlUpdate();
+        ApplyToolbarPresentationSpecState(toolbarSpec);
         RefreshContextTooltips();
         UpdateToolbarMinimumWidth();
     }
