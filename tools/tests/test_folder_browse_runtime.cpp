@@ -1,8 +1,10 @@
 #include "folder_browse_runtime.h"
+#include "image_format_policy.h"
 #include <exdisp.h>
 #include <shobjidl.h>
 #include <shlguid.h>
 #include <wrl/client.h>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <unordered_map>
@@ -11,7 +13,9 @@
 #include <fstream>
 
 namespace qiewer::integration {
-bool ShouldIncludeInBrowse(const std::wstring&) { return false; }
+bool ShouldIncludeInBrowse(const std::wstring& path) {
+    return fasticc::HasExtension(path, {L".qiewer-special"});
+}
 bool ShouldRunSequenceDetection(const std::wstring&) { return false; }
 }
 namespace qiewer::preview {
@@ -333,6 +337,106 @@ int main(){
     Check(runtime.InitialPathResolvePending() && runtime.InitialPathFeedbackGeneration() == initialGeneration,
         "initial-path feedback state is runtime-owned");
     runtime.ClearInitialPathResolvePending();
+    // D1 production-route coverage: unknown extensions still reach the full-path
+    // special-route predicate instead of being discarded by the filename prefilter.
+    const auto specialPath = fixture / L"kept.qiewer-special";
+    { std::ofstream special(specialPath, std::ios::binary | std::ios::trunc); special << "special"; }
+    const auto specialNavigation = fasticc::ScanImageFolderNavigationList(
+        requested, false, fasticc::BrowseSortMode::NameAscending);
+    Check(std::find(specialNavigation.files.begin(), specialNavigation.files.end(), specialPath.wstring()) !=
+        specialNavigation.files.end(), "D1 filename prefilter preserves special full-path browse routes");
+
+    // Non-gating controlled-directory timing evidence. Correctness remains the gate.
+    const auto d1Fixture = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"d1-mixed-scan";
+    std::filesystem::remove_all(d1Fixture);
+    std::filesystem::create_directories(d1Fixture);
+    for (int i = 0; i < 160; ++i) {
+        std::ofstream(d1Fixture / (L"photo_" + std::to_wstring(i) + L".jpg")) << "jpg";
+        std::ofstream(d1Fixture / (L"photo_" + std::to_wstring(i) + L".arw")) << "raw";
+        std::ofstream(d1Fixture / (L"noise_" + std::to_wstring(i) + L".tmp")) << "tmp";
+        std::ofstream(d1Fixture / (L"note_" + std::to_wstring(i) + L".txt")) << "txt";
+    }
+    { std::ofstream special(d1Fixture / L"plugin.qiewer-special"); special << "special"; }
+    const auto d1Current = (d1Fixture / L"photo_0.jpg").wstring();
+
+    // Stage 4 before/after evidence for the exact classification hotspot.
+    // The legacy side reproduces the old owning path/extension/ToLower work.
+    // This controlled fixture contains only JPG/ARW, unsupported text/temp, and
+    // the synthetic special route, so the benchmark does not become a second
+    // production format whitelist.
+    struct D1ClassifierSample { long long microseconds = 0; std::size_t accepted = 0u; };
+    const auto measureClassifierScan = [&](bool legacy) {
+        const auto started = std::chrono::steady_clock::now();
+        std::size_t accepted = 0u;
+        const std::wstring pattern = (d1Fixture / L"*").wstring();
+        WIN32_FIND_DATAW data{};
+        HANDLE search = FindFirstFileExW(
+            pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
+            FIND_FIRST_EX_LARGE_FETCH);
+        if (search == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+            search = FindFirstFileExW(
+                pattern.c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+        }
+        Check(search != INVALID_HANDLE_VALUE, "D1 classifier benchmark opens controlled directory");
+        do {
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+            if (legacy) {
+                const std::wstring candidate = (d1Fixture / data.cFileName).wstring();
+                const std::wstring extension =
+                    fasticc::ToLower(std::filesystem::path(candidate).extension().wstring());
+                const bool knownFixtureImage = extension == L".jpg" || extension == L".arw";
+                if (knownFixtureImage || qiewer::integration::ShouldIncludeInBrowse(candidate)) ++accepted;
+            } else {
+                const std::wstring_view fileName(data.cFileName);
+                const bool knownImage = fasticc::IsImageExtension(fileName);
+                const std::wstring candidate = (d1Fixture / data.cFileName).wstring();
+                if (knownImage || qiewer::integration::ShouldIncludeInBrowse(candidate)) ++accepted;
+            }
+        } while (FindNextFileW(search, &data));
+        const DWORD enumerationError = GetLastError();
+        FindClose(search);
+        Check(enumerationError == ERROR_NO_MORE_FILES, "D1 classifier benchmark enumerates completely");
+        return D1ClassifierSample{
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - started).count(), accepted};
+    };
+    long long legacyClassifierUs = 0;
+    long long viewClassifierUs = 0;
+    std::size_t classifierAccepted = 0u;
+    for (int round = 0; round < 6; ++round) {
+        const auto first = measureClassifierScan((round % 2) == 0);
+        const auto second = measureClassifierScan((round % 2) != 0);
+        const auto legacySample = (round % 2) == 0 ? first : second;
+        const auto viewSample = (round % 2) == 0 ? second : first;
+        Check(legacySample.accepted == viewSample.accepted,
+            "D1 legacy/view classifiers accept the same controlled files");
+        legacyClassifierUs += legacySample.microseconds;
+        viewClassifierUs += viewSample.microseconds;
+        classifierAccepted = viewSample.accepted;
+    }
+    Check(classifierAccepted == 321u,
+        "D1 classifier fixture contains 320 ordinary images plus one special route");
+    std::cout << "D1_SCAN_CLASSIFIER_BENCH legacy_avg_us=" << (legacyClassifierUs / 6)
+              << " view_avg_us=" << (viewClassifierUs / 6)
+              << " files_on_disk=641 accepted_before_companion=" << classifierAccepted << '\n';
+    const auto scanStarted = std::chrono::steady_clock::now();
+    const auto d1Measured = fasticc::ScanImageFolderNavigationList(
+        d1Current, true, fasticc::BrowseSortMode::NameAscending);
+    const auto scanUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - scanStarted).count();
+    Check(d1Measured.scanSucceeded && !d1Measured.cancelled, "D1 controlled mixed scan succeeds");
+    Check(d1Measured.files.size() == 161u,
+        "D1 mixed scan keeps JPG companions plus special route and filters ordinary noise");
+    bool d1CancelSeen = false;
+    const auto d1Cancelled = fasticc::ScanImageFolderNavigationList(
+        d1Current, false, fasticc::BrowseSortMode::NameAscending, [&] {
+            d1CancelSeen = true;
+            return true;
+        });
+    Check(d1CancelSeen && d1Cancelled.cancelled && !d1Cancelled.scanSucceeded,
+        "D1 controlled mixed scan preserves cancellation");
+    std::cout << "D1_FOLDER_SCAN measured_us=" << scanUs
+              << " files_on_disk=641 accepted=" << d1Measured.files.size() << '\n';
 
     runtime.SetClosing(true);
     Check(!runtime.CanCommitScan(scan), "closing must invalidate scan commit");
