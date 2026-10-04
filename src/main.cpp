@@ -18639,6 +18639,727 @@ void RefreshUiFeedbackTicker() {
         ocrController_.Cancel();
     }
 
+    bool HandlePdfCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kPdfPreviousPage:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
+                    const std::uint32_t page = PdfNavigationBasePage();
+                    if (page > 0u) RequestPdfPage(page - 1u);
+                }
+                return true;
+            case kPdfNextPage:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
+                    const std::uint32_t page = PdfNavigationBasePage();
+                    if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                }
+                return true;
+            case kPdfZoomOut:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(-WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return true;
+            case kPdfZoomIn:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return true;
+            case kPdfFit:
+                if ((notification == BN_CLICKED || notification == BN_DBLCLK) && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
+                    ResetPdfZoomToFit();
+                }
+                return true;
+            case kPdfSearch:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    !pdfRuntime_.SearchBusy() && pdfRuntime_.HasText())
+                    BeginPdfTextSearch();
+                return true;
+            case kPdfSearchGo:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    BeginPdfTextSearch();
+                return true;
+            case kPdfSearchClose:
+                if (notification == BN_CLICKED) ClosePdfSearchPanel();
+                return true;
+            case kPdfOcr:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    ShowPdfOcrMenu();
+                return true;
+            case kPdfOcrEntireDocument:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    StartPdfEntireDocumentOcr();
+                return true;
+            case kPdfOcrCurrentPage:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    RequestOcrForCurrentImage();
+                return true;
+            case kPdfOcrSelectionBox:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    BeginPdfSelectionBoxOcr();
+                return true;
+            case kPdfExport:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    EnterPdfPageSelection();
+                return true;
+            case kPdfExportAll:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    ExportAllPdfPages();
+                return true;
+            case kPdfExportCustom:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    ExportSelectedPdfPages();
+                return true;
+            case kPdfSendPhotoshop:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    SendAllPdfPagesToPhotoshop();
+                return true;
+            case kPdfSelectAll:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.SetAllPagesSelected(true);
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectNone:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.SetAllPagesSelected(false);
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectInvert:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.InvertPageSelection();
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectionCancel:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive()) CancelPdfPageSelection();
+                return true;
+            case kPdfSelectionSend:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive())
+                    SendSelectedPdfPagesToPhotoshop();
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleThumbnailCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kThumbnailCustomFilterEdit:
+                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
+                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
+                    value.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailCustomFilterExpression_ = std::move(value);
+                }
+                return true;
+            case kThumbnailSearchEdit:
+                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
+                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
+                    query.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailSearchDraftQuery_ = std::move(query);
+                    ArmThumbnailSearchDebounce();
+                    LayoutThumbnailSearchEdit();
+                    InvalidateImageViewport();
+                }
+                return true;
+            case kButtonThumbnailList:
+                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
+                return true;
+            case kThumbnailContextCompareSelection:
+                OpenNormalThumbnailSelectionInCompare();
+                return true;
+            case kThumbnailContextPinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            case kThumbnailContextUnpinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleAdvancedPreviewCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonAdvancedPreview:
+                if (notification == BN_CLICKED) EnterAdvancedPreview();
+                return true;
+            case kButtonPreviewExit:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
+                return true;
+            case kButtonPreviewOpen:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
+                return true;
+            case kButtonPreviewFit:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+                return true;
+            case kButtonPreviewReset:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+                return true;
+            case kButtonPreviewEnvironment:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
+                return true;
+            case kButtonPreviewWireframe:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
+                return true;
+            case kButtonPreviewToggle360:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleHdr360);
+                return true;
+            case kButtonPreviewSphere:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
+                return true;
+            case kButtonPreviewPlane:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
+                return true;
+            case kButtonPreviewCube:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
+                return true;
+            case kButtonPreviewCylinder:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleCompareCommand(UINT id, UINT /*notification*/) {
+        switch (id) {
+            case kButtonCompareExit:
+                if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+                return true;
+            case kButtonCompareSync:
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    compareSession_.SetSyncOperations(!compareSession_.SyncOperations());
+                    UpdateToolbarState();
+                    InvalidateRect(compareSyncButton_, nullptr, FALSE);
+                }
+                return true;
+            case kButtonCompareFollow:
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    compareSession_.SetFollowNavigation(!compareSession_.FollowNavigation());
+                    if (!compareSession_.FollowNavigation()) {
+                        CancelCompareFamilyNavigationPlan(false);
+                    }
+                    UpdateToolbarState();
+                    InvalidateRect(compareFollowButton_, nullptr, FALSE);
+                }
+                return true;
+            case kCompareLayoutTwoVertical: SetCompareLayout(CompareLayout::TwoVertical); return true;
+            case kCompareLayoutTwoHorizontal: SetCompareLayout(CompareLayout::TwoHorizontal); return true;
+            case kCompareLayoutThreeColumns: SetCompareLayout(CompareLayout::ThreeColumns); return true;
+            case kCompareLayoutFourGrid: SetCompareLayout(CompareLayout::FourGrid); return true;
+            case kCompareDeletePane:
+                DeleteCompareContextPane();
+                return true;
+            case kComparePasteImage:
+                if (contextMenuTargetRole_) PasteClipboardIntoCompareRole(*contextMenuTargetRole_);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleSequenceCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonSequence:
+                if (notification == BN_CLICKED) {
+                    SetSequencePreviewEnabled(!IsSequenceWorkspace());
+                }
+                return true;
+            case kButtonSequencePlay:
+                if (notification == BN_CLICKED) {
+                    ToggleSequencePlayback();
+                }
+                return true;
+            case kButtonSequenceLoop:
+                if (notification == BN_CLICKED && IsSequenceWorkspace()) {
+                    settings_.sequenceAutoLoop = !settings_.sequenceAutoLoop;
+                    QueueSettingsSave();
+                    if (SequenceActive()) {
+                        RebaseSequenceClock();
+                        ResetSequenceBufferUiState();
+                        UpdateSequenceResidentState();
+                        if (sequenceSession_.PlaybackRequested() && !sequenceSession_.Playing()) {
+                            TryStartBufferedSequencePlayback();
+                        } else {
+                            RefreshSequencePlaybackMode();
+                            UpdateSequenceBufferUiState();
+                        }
+                    }
+                    UpdateToolbarState();
+                    InvalidateRect(sequenceLoopButton_, nullptr, FALSE);
+                    ShowToast(settings_.sequenceAutoLoop ? L"循环播放：开" : L"循环播放：关");
+                }
+                return true;
+            case kEditSequenceFrame:
+                if (notification == EN_CHANGE) {
+                    ReadSequenceFrame(false);
+                } else if (notification == EN_KILLFOCUS) {
+                    ReadSequenceFrame(true);
+                }
+                return true;
+            case kEditSequenceFps:
+                if (notification == EN_CHANGE) {
+                    ReadSequenceFps(false);
+                } else if (notification == EN_KILLFOCUS) {
+                    ReadSequenceFps(true);
+                }
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleSplitCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonSplitUndo:
+                UndoSplitEdit();
+                return true;
+            case kButtonSplitRedetect:
+                RequestSplitRedetect();
+                return true;
+            case kButtonSplitCancel:
+                CancelSplitMode();
+                return true;
+            case kButtonSplitConfirm:
+                ConfirmSplitExport();
+                return true;
+            case kButtonSplitLong:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::LongImage);
+                return true;
+            case kButtonSplitWide:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::WideImage);
+                return true;
+            case kButtonSplitGrid:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::Grid);
+                return true;
+            case kEditSplitRows:
+            case kEditSplitCols:
+                if (notification == EN_CHANGE && IsSplitMode() && !splitUpdatingControls_) {
+                    splitControlEditPending_ = true;
+                    LayoutToolbarButtons();
+                    UpdateToolbarState();
+                }
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleEditCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonRedactExit:
+                if (IsRedactMode()) RequestCancelRedactMode();
+                return true;
+            case kButtonRedactConfirm:
+                if (IsRedactMode()) ConfirmRedactMode();
+                return true;
+            case kButtonRedactFill:
+                if (IsRedactMode()) ShowRedactFillMenu();
+                return true;
+            case kButtonRedactRect:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Rectangle);
+                return true;
+            case kButtonRedactLasso:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Lasso);
+                return true;
+            case kButtonRedactBrush:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Brush);
+                return true;
+            case kRedactFillRed:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
+                return true;
+            case kRedactFillGreen:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidGreen);
+                return true;
+            case kRedactFillBlack:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidBlack);
+                return true;
+            case kRedactFillWhite:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidWhite);
+                return true;
+            case kRedactFillMosaic:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Mosaic);
+                return true;
+            case kRedactFillBlur:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
+                return true;
+            case kEditorToolAutoOptimize:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::AutoOptimize);
+                return true;
+            case kEditorToolColor:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::ColorAdjustment);
+                return true;
+            case kEditorToolCrop:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::CropTransform);
+                return true;
+            case kEditorToolMask:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Mask);
+                return true;
+            case kEditorToolAnnotation:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Annotation);
+                return true;
+            case kEditorExit:
+                if (notification == BN_CLICKED) RequestExitEditWorkspace();
+                return true;
+            case kEditorSave:
+                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+                return true;
+            case kEditorSaveCopy:
+                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());
+                return true;
+            case kEditorUndo:
+                if (notification == BN_CLICKED) UndoEditSessionState();
+                return true;
+            case kEditorRedo:
+                if (notification == BN_CLICKED) RedoEditSessionState();
+                return true;
+            case kEditorAutoReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
+                    state.enabled = state.planValid;
+                    state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
+                    state.intentValid = true;
+                    state.restoreArtifact = {};
+                    state.restoreDiagnostics = {};
+                    state.strength = 0.80f;
+                    state.luminanceStrength = 1.0f;
+                    state.colorStrength = 1.0f;
+                    editWorkspaceRuntime_.Session().Checkpoint(L"重置自动优化");
+                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorColorInvert:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().color.invert = !editWorkspaceRuntime_.Session().State().color.invert;
+                    editWorkspaceRuntime_.Session().Checkpoint(L"反相"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorColorReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().color.Reset();
+                    editWorkspaceRuntime_.Session().Checkpoint(L"重置颜色调整"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorCropReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
+                    editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
+                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                    UpdateCropDimensionsDisplay(); UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kEditorCropConfirm:
+                if (notification == BN_CLICKED) ConfirmEditorCrop();
+                return true;
+            case kEditorCropCancel:
+                if (notification == BN_CLICKED && editActiveTool_ == fasticc::EditTool::CropTransform) {
+                    CancelEditorCrop();
+                }
+                return true;
+            case kEditorMaskReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().mask.Reset(); editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
+                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); InitializeEditorMaskTool(); RefreshEditSessionPreview();
+                    UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorAnnotationMove:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
+                    CancelEditorAnnotationMove();
+                    editorAnnotationMoveMode_ = !editorAnnotationMoveMode_;
+                    if (!editorAnnotationMoveMode_) editorAnnotationSelectedId_ = 0u;
+                    SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
+                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel();
+                }
+                return true;
+            case kEditorAnnotationDeleteLast:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().State().annotation.objects.empty()) {
+                    const auto annotationId = editorAnnotationSelectedId_ != 0u
+                        ? editorAnnotationSelectedId_ : editWorkspaceRuntime_.Session().State().annotation.objects.back().id;
+                    if (editWorkspaceRuntime_.Session().State().annotation.Remove(annotationId)) {
+                        editorAnnotationSelectedId_ = 0u;
+                        editWorkspaceRuntime_.Session().Checkpoint(L"删除批注对象");
+                        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
+                    }
+                }
+                return true;
+            case kButtonCustomCropConfirm:
+                if (workspaceMode_ == WorkspaceMode::Crop && cropHasSelection_) ConfirmCrop();
+                return true;
+            case kButtonCustomCropCancel:
+                if (workspaceMode_ == WorkspaceMode::Crop) CancelCropMode();
+                return true;
+            case kButtonCropAspectMenu:
+                if (notification == BN_CLICKED) ShowCropAspectMenu();
+                return true;
+            case kButtonCropAspectLock:
+                if (notification == BN_CLICKED) ToggleCropAspectLock();
+                return true;
+            case kEditCropWidth:
+                if (notification == EN_CHANGE) ReadCropWidthInput(false);
+                else if (notification == EN_KILLFOCUS) ReadCropWidthInput(true);
+                return true;
+            case kEditCropHeight:
+                if (notification == EN_CHANGE) ReadCropHeightInput(false);
+                else if (notification == EN_KILLFOCUS) ReadCropHeightInput(true);
+                return true;
+            case kButtonCropAspectFree: SetCropAspectPreset(CropAspectPreset::Free); return true;
+            case kButtonCropAspectSquare: SetCropAspectPreset(CropAspectPreset::Square); return true;
+            case kButtonCropAspectFourThree: SetCropAspectPreset(CropAspectPreset::FourThree); return true;
+            case kButtonCropAspectThreeTwo: SetCropAspectPreset(CropAspectPreset::ThreeTwo); return true;
+            case kButtonCropAspectSixteenNine: SetCropAspectPreset(CropAspectPreset::SixteenNine); return true;
+            case kButtonCropAspectThreeFour: SetCropAspectPreset(CropAspectPreset::ThreeFour); return true;
+            case kButtonCropAspectTwoThree: SetCropAspectPreset(CropAspectPreset::TwoThree); return true;
+            case kButtonCropAspectNineSixteen: SetCropAspectPreset(CropAspectPreset::NineSixteen); return true;
+            case kButtonCropAspectOriginal: SetCropAspectPreset(CropAspectPreset::Original); return true;
+            case kButtonChromaExit:
+                if (notification == BN_CLICKED) ExitChromaModeDiscard();
+                return true;
+            case kButtonChromaFinish:
+                if (notification == BN_CLICKED) FinishChromaMode();
+                return true;
+            case kButtonChromaCancelSample:
+                if (notification == BN_CLICKED) CancelPendingChromaAction();
+                return true;
+            case kButtonChromaApplySample:
+                if (notification == BN_CLICKED) ConfirmPendingChromaAction();
+                return true;
+            case kButtonChromaGlobal:
+                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Global);
+                return true;
+            case kButtonChromaLocal:
+                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Local);
+                return true;
+            case kButtonChromaAdd:
+                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Add);
+                return true;
+            case kButtonChromaSubtract:
+                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Subtract);
+                return true;
+            case kButtonChromaParameters:
+                if (notification == BN_CLICKED && IsChromaMode()) {
+                    chromaParametersVisible_ = !chromaParametersVisible_;
+                    LayoutToolbarButtons();
+                    UpdateToolbarState();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case kButtonChromaBackground:
+                if (notification == BN_CLICKED) CycleChromaBackground();
+                return true;
+            case kEditChromaTolerance:
+                if (notification == EN_CHANGE) ReadChromaTolerance(false);
+                else if (notification == EN_KILLFOCUS) ReadChromaTolerance(true);
+                return true;
+            case kEditChromaConnectivity:
+                if (notification == EN_CHANGE) ReadChromaConnectivity(false);
+                else if (notification == EN_KILLFOCUS) ReadChromaConnectivity(true);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleNormalCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonOpen: {
+                if (IsSequenceWorkspace()) SetSequencePreviewEnabled(false);
+                std::wstring reason;
+                if (!CanReplaceCurrentSource(&reason)) {
+                    if (!reason.empty()) ShowToast(reason);
+                } else {
+                    OpenDialog();
+                }
+                return true;
+            }
+            case kButtonSave:
+                if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive()) SaveCurrentEdits();
+                else ShowToast(L"请先完成或退出当前模式，再保存");
+                return true;
+            case kGestureLoopOcr:
+                RequestOcrForRegion(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
+                return true;
+            case kGestureLoopQuickRedact:
+                ApplyQuickMosaicLoop(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
+                return true;
+            case kButtonOperations:
+                if (notification == BN_CLICKED) ShowOperationsMenu();
+                return true;
+            case kOperationRedact:
+                EnterRedactMode();
+                return true;
+            case kOperationInvert:
+                InvertCurrentImage();
+                return true;
+            case kOperationChroma:
+                EnterChromaMode();
+                return true;
+            case kOperationCompare:
+                ToggleCompareMode();
+                return true;
+            case kOperationSplit:
+                EnterSplitMode();
+                return true;
+            case kOperationCompress:
+                StartCompression();
+                return true;
+            case kOperationCustomCompress:
+                StartCustomCompression();
+                return true;
+            case kOperationOcr:
+            case kContextOcr:
+                RequestOcrForCurrentImage();
+                return true;
+            case kButtonCompressionConfirm:
+                if (workspaceMode_ == WorkspaceMode::CompressionCompare) ConfirmCompression();
+                return true;
+            case kButtonCompressionCancel:
+                if (workspaceMode_ == WorkspaceMode::CompressionCompare) CancelCompression();
+                return true;
+            case kButtonAutoOptimize:
+                if (notification == BN_CLICKED) EnterEditWorkspace();
+                return true;
+            case kButtonPrevious:
+                Navigate(-1);
+                return true;
+            case kButtonNext:
+                Navigate(1);
+                return true;
+            case kButtonRotateLeft:
+                RotateCurrent(false);
+                return true;
+            case kButtonRotateRight:
+                RotateCurrent(true);
+                return true;
+            case kButtonSettings:
+                if (notification == BN_CLICKED) {
+                    if (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence) OpenSettings();
+                    else ShowToast(L"请先完成或退出当前模式，再打开设置");
+                }
+                return true;
+            case kContextPasteImage:
+                if (workspaceMode_ == WorkspaceMode::Normal) PasteClipboardIntoNormal();
+                return true;
+            case kContextTemporaryGroupUnpin:
+                RemoveTemporaryGroupContextItem();
+                return true;
+            case kContextEdit:
+                EditCurrentImage(false);
+                return true;
+            case kContextPsdQuickEdit:
+                EnterPsdQuickEdit();
+                return true;
+            case kContextReveal: {
+                const std::wstring path = CurrentSourcePath();
+                if (!path.empty()) {
+                    const std::wstring parameters = L"/select,\"" + path + L"\"";
+                    ShellExecuteW(hwnd_, L"open", L"explorer.exe", parameters.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+                return true;
+            }
+            case kContextCopyPath:
+                if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
+                else ShowToast(L"复制路径失败", 900u);
+                return true;
+            case kContextCopyImage:
+                CopyCurrentImageToClipboard();
+                return true;
+            case kContextCopyOriginalFile:
+                if (CopyOriginalFileToClipboard()) ShowActionToast(L"已复制原文件");
+                else ShowToast(L"复制原文件失败", 900u);
+                return true;
+            case kContextAnimationPlayPause:
+                ToggleGifPlayback();
+                return true;
+            case kContextAnimationPrevFrame:
+                StepGifFrame(-1);
+                return true;
+            case kContextAnimationNextFrame:
+                StepGifFrame(1);
+                return true;
+            case kContextAnimationExportFrame:
+                ExportCurrentAnimationFrame();
+                return true;
+            case kContextActualSize:
+                SetActualSize();
+                return true;
+            case kContextFitToWindow:
+                SetFitMode();
+                return true;
+            case kContextToggleViewLock:
+                ToggleNormalViewLock();
+                return true;
+            case kContextFlipHorizontal:
+                FlipCurrent(true);
+                return true;
+            case kContextFlipVertical:
+                FlipCurrent(false);
+                return true;
+            case kContextLastSessionImage:
+                OpenLastSessionImage();
+                return true;
+            case kContextRefreshFolder:
+                RefreshCurrentFolder();
+                return true;
+            case kContextSortMenu: {
+                POINT point{};
+                GetCursorPos(&point);
+                ShowSortModeMenu(point.x, point.y);
+                return true;
+            }
+            case kContextSortFollowExplorer:
+                SetBrowseSortMode(0);
+                return true;
+            case kContextSortNameAsc:
+                SetBrowseSortMode(1);
+                return true;
+            case kContextSortNameDesc:
+                SetBrowseSortMode(2);
+                return true;
+            case kContextSortModifiedDesc:
+                SetBrowseSortMode(3);
+                return true;
+            case kContextSortModifiedAsc:
+                SetBrowseSortMode(4);
+                return true;
+            case kContextSortSizeDesc:
+                SetBrowseSortMode(5);
+                return true;
+            case kContextSortSizeAsc:
+                SetBrowseSortMode(6);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
     void HandleCommand(UINT id, UINT notification, HWND) {
         if (compareTransferLeaseActive_) return;
         const bool transientPdfOcrSplit = pdfRuntime_.DocumentActive() &&
@@ -18667,672 +19388,17 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (HandlePbrUiCommand(id, notification)) return;
-        switch (id) {
-            case kThumbnailCustomFilterEdit:
-                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
-                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
-                    value.resize(static_cast<std::size_t>(std::max(0, length)));
-                    thumbnailCustomFilterExpression_ = std::move(value);
-                }
-                break;
-            case kThumbnailSearchEdit:
-                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
-                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
-                    query.resize(static_cast<std::size_t>(std::max(0, length)));
-                    // Keep draft/applied state separate so typing never mutates the
-                    // active result set synchronously. Enter/magnifier commit now;
-                    // otherwise a 1 s idle debounce commits the latest draft.
-                    thumbnailSearchDraftQuery_ = std::move(query);
-                    ArmThumbnailSearchDebounce();
-                    LayoutThumbnailSearchEdit();
-                    InvalidateImageViewport();
-                }
-                break;
-            case kPdfPreviousPage:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
-                    const std::uint32_t page = PdfNavigationBasePage();
-                    if (page > 0u) RequestPdfPage(page - 1u);
-                }
-                break;
-            case kPdfNextPage:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
-                    const std::uint32_t page = PdfNavigationBasePage();
-                    if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
-                }
-                break;
-            case kPdfZoomOut:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(-WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
-                break;
-            case kPdfZoomIn:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
-                break;
-            case kPdfFit:
-                if ((notification == BN_CLICKED || notification == BN_DBLCLK) && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
-                    ResetPdfZoomToFit();
-                }
-                break;
-            case kPdfSearch:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    !pdfRuntime_.SearchBusy() && pdfRuntime_.HasText())
-                    BeginPdfTextSearch();
-                break;
-            case kPdfSearchGo:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    BeginPdfTextSearch();
-                break;
-            case kPdfSearchClose:
-                if (notification == BN_CLICKED) ClosePdfSearchPanel();
-                break;
-            case kPdfOcr:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    ShowPdfOcrMenu();
-                break;
-            case kPdfOcrEntireDocument:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    StartPdfEntireDocumentOcr();
-                break;
-            case kPdfOcrCurrentPage:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    RequestOcrForCurrentImage();
-                break;
-            case kPdfOcrSelectionBox:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    BeginPdfSelectionBoxOcr();
-                break;
-            case kPdfExport:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    EnterPdfPageSelection();
-                break;
-            case kPdfExportAll:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    ExportAllPdfPages();
-                break;
-            case kPdfExportCustom:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    ExportSelectedPdfPages();
-                break;
-            case kPdfSendPhotoshop:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    SendAllPdfPagesToPhotoshop();
-                break;
-            case kPdfSelectAll:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.SetAllPagesSelected(true);
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectNone:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.SetAllPagesSelected(false);
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectInvert:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.InvertPageSelection();
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectionCancel:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive()) CancelPdfPageSelection();
-                break;
-            case kPdfSelectionSend:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive())
-                    SendSelectedPdfPagesToPhotoshop();
-                break;
-            case kButtonAdvancedPreview:
-                if (notification == BN_CLICKED) EnterAdvancedPreview();
-                break;
-            case kButtonPreviewExit:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
-                break;
-            case kButtonPreviewOpen:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
-                break;
-            case kButtonPreviewFit:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-                break;
-            case kButtonPreviewReset:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-                break;
-            case kButtonPreviewEnvironment:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
-                break;
-            case kButtonPreviewWireframe:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
-                break;
-            case kButtonPreviewToggle360:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleHdr360);
-                break;
-            case kButtonPreviewSphere:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
-                break;
-            case kButtonPreviewPlane:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
-                break;
-            case kButtonPreviewCube:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
-                break;
-            case kButtonPreviewCylinder:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
-                break;
-            case kButtonOpen: {
-                if (IsSequenceWorkspace()) SetSequencePreviewEnabled(false);
-                std::wstring reason;
-                if (!CanReplaceCurrentSource(&reason)) {
-                    if (!reason.empty()) ShowToast(reason);
-                } else {
-                    OpenDialog();
-                }
-                break;
-            }
-            case kButtonSave:
-                if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive()) SaveCurrentEdits();
-                else ShowToast(L"请先完成或退出当前模式，再保存");
-                break;
-            case kButtonThumbnailList:
-                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
-                break;
-            case kButtonRedactExit:
-                if (IsRedactMode()) RequestCancelRedactMode();
-                break;
-            case kButtonRedactConfirm:
-                if (IsRedactMode()) ConfirmRedactMode();
-                break;
-            case kButtonRedactFill:
-                if (IsRedactMode()) ShowRedactFillMenu();
-                break;
-            case kButtonRedactRect:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Rectangle);
-                break;
-            case kButtonRedactLasso:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Lasso);
-                break;
-            case kButtonRedactBrush:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Brush);
-                break;
-            case kRedactFillRed:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
-                break;
-            case kRedactFillGreen:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidGreen);
-                break;
-            case kRedactFillBlack:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidBlack);
-                break;
-            case kRedactFillWhite:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidWhite);
-                break;
-            case kRedactFillMosaic:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Mosaic);
-                break;
-            case kRedactFillBlur:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
-                break;
-            case kGestureLoopOcr:
-                RequestOcrForRegion(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
-                break;
-            case kGestureLoopQuickRedact:
-                ApplyQuickMosaicLoop(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
-                break;
-            case kEditorToolAutoOptimize:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::AutoOptimize);
-                break;
-            case kEditorToolColor:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::ColorAdjustment);
-                break;
-            case kEditorToolCrop:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::CropTransform);
-                break;
-            case kEditorToolMask:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Mask);
-                break;
-            case kEditorToolAnnotation:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Annotation);
-                break;
-            case kEditorExit:
-                if (notification == BN_CLICKED) RequestExitEditWorkspace();
-                break;
-            case kEditorSave:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
-                break;
-            case kEditorSaveCopy:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());
-                break;
-            case kEditorUndo:
-                if (notification == BN_CLICKED) UndoEditSessionState();
-                break;
-            case kEditorRedo:
-                if (notification == BN_CLICKED) RedoEditSessionState();
-                break;
-            case kEditorAutoReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
-                    state.enabled = state.planValid;
-                    state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
-                    state.intentValid = true;
-                    state.restoreArtifact = {};
-                    state.restoreDiagnostics = {};
-                    state.strength = 0.80f;
-                    state.luminanceStrength = 1.0f;
-                    state.colorStrength = 1.0f;
-                    editWorkspaceRuntime_.Session().Checkpoint(L"重置自动优化");
-                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorColorInvert:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().color.invert = !editWorkspaceRuntime_.Session().State().color.invert;
-                    editWorkspaceRuntime_.Session().Checkpoint(L"反相"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorColorReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().color.Reset();
-                    editWorkspaceRuntime_.Session().Checkpoint(L"重置颜色调整"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorCropReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
-                    editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
-                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
-                    UpdateCropDimensionsDisplay(); UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kEditorCropConfirm:
-                if (notification == BN_CLICKED) ConfirmEditorCrop();
-                break;
-            case kEditorCropCancel:
-                if (notification == BN_CLICKED && editActiveTool_ == fasticc::EditTool::CropTransform) {
-                    CancelEditorCrop();
-                }
-                break;
-            case kEditorMaskReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().mask.Reset(); editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
-                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); InitializeEditorMaskTool(); RefreshEditSessionPreview();
-                    UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorAnnotationMove:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
-                    CancelEditorAnnotationMove();
-                    editorAnnotationMoveMode_ = !editorAnnotationMoveMode_;
-                    if (!editorAnnotationMoveMode_) editorAnnotationSelectedId_ = 0u;
-                    SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
-                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel();
-                }
-                break;
-            case kEditorAnnotationDeleteLast:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().State().annotation.objects.empty()) {
-                    const auto annotationId = editorAnnotationSelectedId_ != 0u
-                        ? editorAnnotationSelectedId_ : editWorkspaceRuntime_.Session().State().annotation.objects.back().id;
-                    if (editWorkspaceRuntime_.Session().State().annotation.Remove(annotationId)) {
-                        editorAnnotationSelectedId_ = 0u;
-                        editWorkspaceRuntime_.Session().Checkpoint(L"删除批注对象");
-                        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
-                    }
-                }
-                break;
-            case kButtonOperations:
-                if (notification == BN_CLICKED) ShowOperationsMenu();
-                break;
-            case kOperationRedact:
-                EnterRedactMode();
-                break;
-            case kOperationInvert:
-                InvertCurrentImage();
-                break;
-            case kOperationChroma:
-                EnterChromaMode();
-                break;
-            case kOperationCompare:
-                ToggleCompareMode();
-                break;
-            case kOperationSplit:
-                EnterSplitMode();
-                break;
-            case kButtonSplitUndo:
-                UndoSplitEdit();
-                break;
-            case kButtonSplitRedetect:
-                RequestSplitRedetect();
-                break;
-            case kButtonSplitCancel:
-                CancelSplitMode();
-                break;
-            case kButtonSplitConfirm:
-                ConfirmSplitExport();
-                break;
-            case kButtonSplitLong:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::LongImage);
-                break;
-            case kButtonSplitWide:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::WideImage);
-                break;
-            case kButtonSplitGrid:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::Grid);
-                break;
-            case kEditSplitRows:
-            case kEditSplitCols:
-                if (notification == EN_CHANGE && IsSplitMode() && !splitUpdatingControls_) {
-                    splitControlEditPending_ = true;
-                    LayoutToolbarButtons();
-                    UpdateToolbarState();
-                }
-                break;
-            case kOperationCompress:
-                StartCompression();
-                break;
-            case kOperationCustomCompress:
-                StartCustomCompression();
-                break;
-            case kOperationOcr:
-            case kContextOcr:
-                RequestOcrForCurrentImage();
-                break;
-            case kButtonCompareExit:
-                if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
-                break;
-            case kButtonCompareSync:
-                if (workspaceMode_ != WorkspaceMode::Compare) break;
-                compareSession_.SetSyncOperations(!compareSession_.SyncOperations());
-                UpdateToolbarState();
-                InvalidateRect(compareSyncButton_, nullptr, FALSE);
-                break;
-            case kButtonCompareFollow:
-                if (workspaceMode_ != WorkspaceMode::Compare) break;
-                compareSession_.SetFollowNavigation(!compareSession_.FollowNavigation());
-                if (!compareSession_.FollowNavigation()) {
-                    // Disable follow immediately. Keep an already-requested A, but
-                    // cancel any in-flight B/C/D from the old follow transaction.
-                    CancelCompareFamilyNavigationPlan(false);
-                }
-                UpdateToolbarState();
-                InvalidateRect(compareFollowButton_, nullptr, FALSE);
-                break;
-            case kCompareLayoutTwoVertical: SetCompareLayout(CompareLayout::TwoVertical); break;
-            case kCompareLayoutTwoHorizontal: SetCompareLayout(CompareLayout::TwoHorizontal); break;
-            case kCompareLayoutThreeColumns: SetCompareLayout(CompareLayout::ThreeColumns); break;
-            case kCompareLayoutFourGrid: SetCompareLayout(CompareLayout::FourGrid); break;
-            case kButtonCompressionConfirm:
-                if (workspaceMode_ == WorkspaceMode::CompressionCompare) ConfirmCompression();
-                break;
-            case kButtonCompressionCancel:
-                if (workspaceMode_ == WorkspaceMode::CompressionCompare) CancelCompression();
-                break;
-            case kButtonCustomCropConfirm:
-                if (workspaceMode_ == WorkspaceMode::Crop && cropHasSelection_) ConfirmCrop();
-                break;
-            case kButtonCustomCropCancel:
-                if (workspaceMode_ == WorkspaceMode::Crop) CancelCropMode();
-                break;
-            case kButtonCropAspectMenu:
-                if (notification == BN_CLICKED) ShowCropAspectMenu();
-                break;
-            case kButtonCropAspectLock:
-                if (notification == BN_CLICKED) ToggleCropAspectLock();
-                break;
-            case kEditCropWidth:
-                if (notification == EN_CHANGE) ReadCropWidthInput(false);
-                else if (notification == EN_KILLFOCUS) ReadCropWidthInput(true);
-                break;
-            case kEditCropHeight:
-                if (notification == EN_CHANGE) ReadCropHeightInput(false);
-                else if (notification == EN_KILLFOCUS) ReadCropHeightInput(true);
-                break;
-            case kButtonCropAspectFree: SetCropAspectPreset(CropAspectPreset::Free); break;
-            case kButtonCropAspectSquare: SetCropAspectPreset(CropAspectPreset::Square); break;
-            case kButtonCropAspectFourThree: SetCropAspectPreset(CropAspectPreset::FourThree); break;
-            case kButtonCropAspectThreeTwo: SetCropAspectPreset(CropAspectPreset::ThreeTwo); break;
-            case kButtonCropAspectSixteenNine: SetCropAspectPreset(CropAspectPreset::SixteenNine); break;
-            case kButtonCropAspectThreeFour: SetCropAspectPreset(CropAspectPreset::ThreeFour); break;
-            case kButtonCropAspectTwoThree: SetCropAspectPreset(CropAspectPreset::TwoThree); break;
-            case kButtonCropAspectNineSixteen: SetCropAspectPreset(CropAspectPreset::NineSixteen); break;
-            case kButtonCropAspectOriginal: SetCropAspectPreset(CropAspectPreset::Original); break;
-            case kCompareDeletePane:
-                DeleteCompareContextPane();
-                break;
-            case kComparePasteImage:
-                if (contextMenuTargetRole_) PasteClipboardIntoCompareRole(*contextMenuTargetRole_);
-                break;
-            case kButtonAutoOptimize:
-                if (notification == BN_CLICKED) EnterEditWorkspace();
-                break;            case kButtonPrevious:
-                Navigate(-1);
-                break;
-            case kButtonNext:
-                Navigate(1);
-                break;
-            case kButtonRotateLeft:
-                RotateCurrent(false);
-                break;
-            case kButtonRotateRight:
-                RotateCurrent(true);
-                break;
-            case kButtonSequence:
-                if (notification == BN_CLICKED) {
-                    SetSequencePreviewEnabled(!IsSequenceWorkspace());
-                }
-                break;
-            case kButtonSequencePlay:
-                if (notification == BN_CLICKED) {
-                    ToggleSequencePlayback();
-                }
-                break;
-            case kButtonSequenceLoop:
-                if (notification == BN_CLICKED && IsSequenceWorkspace()) {
-                    settings_.sequenceAutoLoop = !settings_.sequenceAutoLoop;
-                    QueueSettingsSave();
-                    if (SequenceActive()) {
-                        // Changing loop policy never invalidates decoded frames.
-                        // Rebase the clock and re-evaluate only the number of
-                        // frames still reachable from the current cursor.
-                        RebaseSequenceClock();
-                        ResetSequenceBufferUiState();
-                        UpdateSequenceResidentState();
-                        if (sequenceSession_.PlaybackRequested() && !sequenceSession_.Playing()) {
-                            TryStartBufferedSequencePlayback();
-                        } else {
-                            RefreshSequencePlaybackMode();
-                            UpdateSequenceBufferUiState();
-                        }
-                    }
-                    UpdateToolbarState();
-                    InvalidateRect(sequenceLoopButton_, nullptr, FALSE);
-                    ShowToast(settings_.sequenceAutoLoop ? L"循环播放：开" : L"循环播放：关");
-                }
-                break;
-            case kButtonSettings:
-                if (notification == BN_CLICKED) {
-                    if (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence) OpenSettings();
-                    else ShowToast(L"请先完成或退出当前模式，再打开设置");
-                }
-                break;
-            case kThumbnailContextCompareSelection:
-                OpenNormalThumbnailSelectionInCompare();
-                break;
-            case kThumbnailContextPinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
-                thumbnailSidebarContextPath_.clear();
-                break;
-            case kThumbnailContextUnpinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
-                thumbnailSidebarContextPath_.clear();
-                break;
-            case kContextPasteImage:
-                if (workspaceMode_ == WorkspaceMode::Normal) PasteClipboardIntoNormal();
-                break;
-            case kContextTemporaryGroupUnpin:
-                RemoveTemporaryGroupContextItem();
-                break;
-            case kContextEdit:
-                EditCurrentImage(false);
-                break;
-            case kContextPsdQuickEdit:
-                EnterPsdQuickEdit();
-                break;
-            case kContextReveal: {
-                const std::wstring path = CurrentSourcePath();
-                if (!path.empty()) {
-                    const std::wstring parameters = L"/select,\"" + path + L"\"";
-                    ShellExecuteW(hwnd_, L"open", L"explorer.exe", parameters.c_str(), nullptr, SW_SHOWNORMAL);
-                }
-                break;
-            }
-            case kContextCopyPath:
-                if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
-                else ShowToast(L"复制路径失败", 900u);
-                break;
-            case kContextCopyImage:
-                CopyCurrentImageToClipboard();
-                break;
-            case kContextCopyOriginalFile:
-                if (CopyOriginalFileToClipboard()) ShowActionToast(L"已复制原文件");
-                else ShowToast(L"复制原文件失败", 900u);
-                break;
-            case kContextAnimationPlayPause:
-                ToggleGifPlayback();
-                break;
-            case kContextAnimationPrevFrame:
-                StepGifFrame(-1);
-                break;
-            case kContextAnimationNextFrame:
-                StepGifFrame(1);
-                break;
-            case kContextAnimationExportFrame:
-                ExportCurrentAnimationFrame();
-                break;
-            case kContextActualSize:
-                SetActualSize();
-                break;
-            case kContextFitToWindow:
-                SetFitMode();
-                break;
-            case kContextToggleViewLock:
-                ToggleNormalViewLock();
-                break;
-            case kContextFlipHorizontal:
-                FlipCurrent(true);
-                break;
-            case kContextFlipVertical:
-                FlipCurrent(false);
-                break;
-            case kContextLastSessionImage:
-                OpenLastSessionImage();
-                break;
-            case kContextRefreshFolder:
-                RefreshCurrentFolder();
-                break;
-            case kContextSortMenu: {
-                POINT point{};
-                GetCursorPos(&point);
-                ShowSortModeMenu(point.x, point.y);
-                break;
-            }
-            case kContextSortFollowExplorer:
-                SetBrowseSortMode(0);
-                break;
-            case kContextSortNameAsc:
-                SetBrowseSortMode(1);
-                break;
-            case kContextSortNameDesc:
-                SetBrowseSortMode(2);
-                break;
-            case kContextSortModifiedDesc:
-                SetBrowseSortMode(3);
-                break;
-            case kContextSortModifiedAsc:
-                SetBrowseSortMode(4);
-                break;
-            case kContextSortSizeDesc:
-                SetBrowseSortMode(5);
-                break;
-            case kContextSortSizeAsc:
-                SetBrowseSortMode(6);
-                break;
-            case kButtonChromaExit:
-                if (notification == BN_CLICKED) ExitChromaModeDiscard();
-                break;
-            case kButtonChromaFinish:
-                if (notification == BN_CLICKED) FinishChromaMode();
-                break;
-            case kButtonChromaCancelSample:
-                if (notification == BN_CLICKED) CancelPendingChromaAction();
-                break;
-            case kButtonChromaApplySample:
-                if (notification == BN_CLICKED) ConfirmPendingChromaAction();
-                break;
-            case kButtonChromaGlobal:
-                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Global);
-                break;
-            case kButtonChromaLocal:
-                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Local);
-                break;
-            case kButtonChromaAdd:
-                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Add);
-                break;
-            case kButtonChromaSubtract:
-                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Subtract);
-                break;
-            case kButtonChromaParameters:
-                if (notification == BN_CLICKED && IsChromaMode()) {
-                    chromaParametersVisible_ = !chromaParametersVisible_;
-                    LayoutToolbarButtons();
-                    UpdateToolbarState();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-                break;
-            case kButtonChromaBackground:
-                if (notification == BN_CLICKED) CycleChromaBackground();
-                break;
-            case kEditChromaTolerance:
-                if (notification == EN_CHANGE) ReadChromaTolerance(false);
-                else if (notification == EN_KILLFOCUS) ReadChromaTolerance(true);
-                break;
-            case kEditChromaConnectivity:
-                if (notification == EN_CHANGE) ReadChromaConnectivity(false);
-                else if (notification == EN_KILLFOCUS) ReadChromaConnectivity(true);
-                break;
-            case kEditSequenceFrame:
-                if (notification == EN_CHANGE) {
-                    ReadSequenceFrame(false);
-                } else if (notification == EN_KILLFOCUS) {
-                    ReadSequenceFrame(true);
-                }
-                break;
-            case kEditSequenceFps:
-                if (notification == EN_CHANGE) {
-                    ReadSequenceFps(false);
-                } else if (notification == EN_KILLFOCUS) {
-                    ReadSequenceFps(true);
-                }
-                break;
-            default:
-                break;
+
+        if (!HandlePdfCommand(id, notification) &&
+            !HandleThumbnailCommand(id, notification) &&
+            !HandleAdvancedPreviewCommand(id, notification) &&
+            !HandleCompareCommand(id, notification) &&
+            !HandleSequenceCommand(id, notification) &&
+            !HandleSplitCommand(id, notification) &&
+            !HandleEditCommand(id, notification)) {
+            HandleNormalCommand(id, notification);
         }
+
         if (id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
             id != kEditChromaConnectivity &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo &&
