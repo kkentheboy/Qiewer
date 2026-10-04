@@ -24,6 +24,9 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <thread>
 #include <future>
 #include <algorithm>
 #include <cstdlib>
@@ -1117,6 +1120,208 @@ void TestThreadPoolPriority() {
         CHECK(CurrentTaskPriority() == TaskPriority::Interactive);
     }
     CHECK(CurrentTaskPriority() == TaskPriority::Normal);
+}
+
+
+void TestParallelForNestedStarvation() {
+    using namespace fasticc;
+
+    {
+        ThreadPool pool(1u);
+        auto future = pool.Submit([&pool]() {
+            CHECK(pool.IsCurrentWorker());
+            std::atomic<int> sum{0};
+            const bool ok = ParallelFor(0u, 100u, 10u, [&](std::size_t first, std::size_t last) {
+                for (std::size_t i = first; i < last; ++i) sum.fetch_add(static_cast<int>(i));
+            }, {}, TaskPriority::Normal, &pool);
+            CHECK(ok);
+            return sum.load();
+        });
+        CHECK(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(future.get() == 4950);
+    }
+
+    {
+        constexpr std::size_t kWorkers = 4u;
+        ThreadPool pool(kWorkers);
+        std::atomic<std::size_t> ready{0u};
+        std::atomic<bool> release{false};
+        std::vector<std::future<int>> parents;
+        for (std::size_t i = 0; i < kWorkers; ++i) {
+            parents.emplace_back(pool.Submit([&]() {
+                ready.fetch_add(1u, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::atomic<int> sum{0};
+                CHECK(ParallelFor(0u, 50u, 5u, [&](std::size_t first, std::size_t last) {
+                    for (std::size_t j = first; j < last; ++j) sum.fetch_add(static_cast<int>(j));
+                }, {}, TaskPriority::Normal, &pool));
+                return sum.load();
+            }));
+        }
+        while (ready.load(std::memory_order_acquire) < kWorkers) std::this_thread::yield();
+        release.store(true, std::memory_order_release);
+        for (auto& parent : parents) {
+            CHECK(parent.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            CHECK(parent.get() == 1225);
+        }
+    }
+
+    {
+        ThreadPool pool(1u);
+        auto future = pool.Submit([&pool]() {
+            std::atomic<int> executed{0};
+            const bool ok = ParallelFor(0u, 100u, 5u, [&](std::size_t first, std::size_t last) {
+                executed.fetch_add(static_cast<int>(last - first));
+            }, []() { return true; }, TaskPriority::Normal, &pool);
+            CHECK(!ok);
+            return executed.load();
+        });
+        CHECK(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(future.get() == 0);
+    }
+
+    {
+        ThreadPool pool(2u);
+        bool caught = false;
+        try {
+            ParallelFor(0u, 100u, 10u, [](std::size_t first, std::size_t) {
+                if (first >= 50u) throw std::runtime_error("stage4 parallel exception");
+            }, {}, TaskPriority::Normal, &pool);
+        } catch (const std::runtime_error& error) {
+            caught = std::string(error.what()) == "stage4 parallel exception";
+        }
+        CHECK(caught);
+    }
+
+    {
+        ThreadPool pool(2u);
+        std::atomic<int> sum{0};
+        CHECK(ParallelFor(0u, 10u, 0u, [&](std::size_t first, std::size_t last) {
+            for (std::size_t i = first; i < last; ++i) sum.fetch_add(static_cast<int>(i));
+        }, {}, TaskPriority::Normal, &pool));
+        CHECK(sum.load() == 45);
+    }
+}
+
+// Stage 4 D3 measures only production paths that actually use fasticc::ParallelFor.
+ // With FASTICC_HAVE_OPENCV, Auto Optimize's public product path is owned by
+ // auto_optimize_restore_adapter.cpp and uses OpenCV's cv::parallel_for_;
+ // the ParallelFor functions in auto_optimize.cpp are renamed Legacy compatibility
+ // entry points and are intentionally not presented as evidence for this scheduler fix.
+void TestStage4ParallelAlgorithmEvidence() {
+    using namespace fasticc;
+    const auto timed = [](auto&& fn) {
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    };
+
+    // 720x512 is intentionally just above auto-optimize's 350000-pixel
+    // ParallelFor threshold, so this evidence exercises the real parallel decision.
+    DecodedImage source = MakeGradientImage(720u, 512u);
+    ImageScaleOptions scaleOptions;
+    scaleOptions.produceDisplayPixels = false;
+    std::shared_ptr<DecodedImage> scaledParallel;
+    const auto scaleParallelUs = timed([&] {
+        scaledParallel = ScaleImage(source, 1.25, scaleOptions);
+    });
+    CHECK(scaledParallel);
+
+    std::shared_ptr<DecodedImage> scaledNested;
+    const auto scaleNestedUs = timed([&] {
+        auto future = GlobalThreadPool().Submit([&] {
+            scaledNested = ScaleImage(source, 1.25, scaleOptions);
+        });
+        future.get();
+    });
+    CHECK(scaledNested && scaledNested->srgbPixels == scaledParallel->srgbPixels);
+
+    const ChromaKeySample sample = SampleChromaColor(source, 0u, 0u);
+    ChromaKeyOptions chromaOptions;
+    chromaOptions.fastPreview = true;
+    std::shared_ptr<DecodedImage> chromaParallel;
+    const auto chromaParallelUs = timed([&] {
+        chromaParallel = ApplyChromaKey(
+            source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+    });
+    CHECK(chromaParallel);
+
+    std::shared_ptr<DecodedImage> chromaNested;
+    const auto chromaNestedUs = timed([&] {
+        auto future = GlobalThreadPool().Submit([&] {
+            chromaNested = ApplyChromaKey(
+                source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+        });
+        future.get();
+    });
+    CHECK(chromaNested && chromaNested->srgbPixels == chromaParallel->srgbPixels);
+
+    std::cout << "D3_ALGORITHM_BENCH"
+              << " scale_parallel_us=" << scaleParallelUs
+              << " scale_nested_local_us=" << scaleNestedUs
+              << " chroma_parallel_us=" << chromaParallelUs
+              << " chroma_nested_local_us=" << chromaNestedUs << '\n';
+}
+
+
+void TestStage4ParallelSizingEvidence() {
+    using namespace fasticc;
+    const auto timed = [](auto&& fn) {
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    };
+
+    for (const auto dimensions : std::array<std::pair<unsigned int, unsigned int>, 3>{
+            std::pair<unsigned int, unsigned int>{160u, 90u},
+            {512u, 384u},
+            {720u, 512u}}) {
+        DecodedImage source = MakeGradientImage(dimensions.first, dimensions.second);
+        ImageScaleOptions scaleOptions;
+        scaleOptions.produceDisplayPixels = false;
+        std::shared_ptr<DecodedImage> scaled;
+        const auto scaleUs = timed([&] {
+            scaled = ScaleImage(source, 1.10, scaleOptions);
+        });
+        CHECK(scaled);
+
+        const ChromaKeySample sample = SampleChromaColor(source, 0u, 0u);
+        ChromaKeyOptions chromaOptions;
+        chromaOptions.fastPreview = true;
+        std::shared_ptr<DecodedImage> keyed;
+        const auto chromaUs = timed([&] {
+            keyed = ApplyChromaKey(
+                source, sample, ChromaKeySelectionMode::Global, chromaOptions);
+        });
+        CHECK(keyed);
+
+        std::cout << "D3_IMAGE_SIZE_BENCH width=" << dimensions.first
+                  << " height=" << dimensions.second
+                  << " scale_us=" << scaleUs
+                  << " chroma_us=" << chromaUs << '\n';
+    }
+
+    // Scheduler-only evidence for chunk sensitivity. This deliberately does not
+    // mutate production constants; machine-dependent timings are recorded only.
+    constexpr std::size_t kItems = 1024u * 1024u;
+    for (const std::size_t chunk : {4096u, 65536u, 350000u}) {
+        std::atomic<std::uint64_t> checksum{0u};
+        const auto elapsedUs = timed([&] {
+            CHECK(ParallelFor(0u, kItems, chunk, [&](std::size_t first, std::size_t last) {
+                std::uint64_t local = 0u;
+                for (std::size_t index = first; index < last; ++index) {
+                    local += static_cast<std::uint64_t>((index * 17u) ^ (index >> 3u));
+                }
+                checksum.fetch_add(local, std::memory_order_relaxed);
+            }));
+        });
+        CHECK(checksum.load(std::memory_order_relaxed) != 0u);
+        std::cout << "D3_CHUNK_BENCH items=" << kItems
+                  << " chunk=" << chunk
+                  << " elapsed_us=" << elapsedUs << '\n';
+    }
 }
 
 
@@ -2410,6 +2615,9 @@ int main() {
     TestFastJpegDecoder();
     TestRequestedSplitImage();
     TestThreadPoolPriority();
+    TestParallelForNestedStarvation();
+    TestStage4ParallelAlgorithmEvidence();
+    TestStage4ParallelSizingEvidence();
     TestPreviewProxyAndRecipe();
     TestSplitRuntime();
     TestOklchBlackWhitePreview();
