@@ -174,9 +174,8 @@ DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept {
         return DeleteActionTarget::None;
     }
     if (ctx.splitActive) {
-        if (ctx.splitHasHoveredBoundary) {
-            return DeleteActionTarget::SplitBoundary;
-        }
+        // Split has no explicit persistent delete selection today. Hover is a
+        // presentation state, not an authoritative Delete target.
         return DeleteActionTarget::None;
     }
     if (ctx.thumbnailBrowserVisible) {
