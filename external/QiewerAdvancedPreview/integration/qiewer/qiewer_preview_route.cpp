@@ -6,10 +6,11 @@ bool ShouldIncludeInBrowse(const std::wstring& path) {
     return qiewer::preview::ProbeExtensionOnly(path).browseable;
 }
 
-bool ShouldIncludeFileNameInBrowse(std::wstring_view fileName) {
-    // ProbeExtensionOnly is the existing format authority and performs no file
-    // I/O. Keep it authoritative instead of duplicating model/HDR/texture lists
-    // in the host folder scanner.
+bool MayIncludeInBrowseByExtension(std::wstring_view fileName) {
+    // ProbeExtensionOnly is the existing extension authority and performs no
+    // file I/O. This is only a cheap prefilter; the host still calls the
+    // authoritative full-path ShouldIncludeInBrowse() before accepting a
+    // special/plugin-routed file.
     return qiewer::preview::ProbeExtensionOnly(std::wstring(fileName)).browseable;
 }
 
