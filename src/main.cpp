@@ -16704,7 +16704,6 @@ void RefreshUiFeedbackTicker() {
 
         const bool chroma = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
         const bool compression = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
-        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
         const bool split = toolbarMode == fasticc::ToolbarLayoutMode::Split;
         const bool redact = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
         const bool advancedPreview = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
@@ -17535,6 +17534,8 @@ void RefreshUiFeedbackTicker() {
                     add(kEditorColorInvert, interactive);
                     add(kEditorColorReset, interactive);
                 } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                    add(kButtonCropAspectMenu, interactive);
+                    add(kButtonCropAspectLock, interactive, cropAspectLock_);
                     add(kEditorCropReset, interactive);
                     add(kEditorCropCancel, interactive);
                     add(kEditorCropConfirm, interactive);
@@ -17835,51 +17836,28 @@ void RefreshUiFeedbackTicker() {
         const bool hasSequence = sequenceSession_.Frames().size() > 1;
         const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();
-        const bool chromaNavigationLock = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
-        const bool normalWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Normal;
-        const bool normalThumbnailBrowserLocksToolbar = normalWorkspace &&
-            normalThumbnailBrowserState_.visible;
         const bool cropWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
-        const bool redactWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
         const bool splitWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Split;
         const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
-        const bool compressionWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
         const fasticc::OperationGate operationGate = CurrentOperationGate();
-        const bool canEdit = operationGate.CanPresentEditControls().allowed;
-        (void)canEdit;
-        const bool sequenceSourceReady = sequenceSession_.Available() && hasImage &&
-            currentImageMatchesSource_;
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
-            SetControlEnabledIfChanged(editorExitButton_, true);
             ApplyToolbarPresentationSpecState(toolbarSpec);
             return;
         }
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {
             const bool interactive = operationGate.CanMutateImage().allowed;
-            const bool canCommitEdit = operationGate.CanCommit().allowed;
             const bool autoOptimizeEligible = CurrentAutoOptimizeEligible(nullptr);
-            SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);
-            for (HWND control : {editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_}) {
+            for (HWND control : {editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_,
+                    editorColorShadowsButton_, editorColorTemperatureButton_, editorColorTintButton_,
+                    editorColorSaturationButton_, editorColorHueButton_, editorColorHslSaturationButton_,
+                    editorColorLightnessButton_}) {
                 SetControlEnabledIfChanged(control, interactive);
             }
-            SetControlEnabledIfChanged(editorExitButton_, interactive);
-            SetControlEnabledIfChanged(editorSaveButton_, canCommitEdit && editWorkspaceRuntime_.Session().HasUnsavedChanges());
-            SetControlEnabledIfChanged(editorSaveCopyButton_, canCommitEdit);
-            SetControlEnabledIfChanged(editorUndoButton_, interactive && editWorkspaceRuntime_.Session().CanUndo());
-            SetControlEnabledIfChanged(editorRedoButton_, interactive && editWorkspaceRuntime_.Session().CanRedo());
-            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_,
-                    editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_, editorColorShadowsButton_,
-                    editorColorTemperatureButton_, editorColorTintButton_, editorColorSaturationButton_, editorColorHueButton_,
-                    editorColorHslSaturationButton_, editorColorLightnessButton_, editorColorInvertButton_, editorColorResetButton_,
-                    editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_}) {
-                SetControlEnabledIfChanged(control, interactive);
-            }
-            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_}) {
+            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_}) {
                 SetControlEnabledIfChanged(control, interactive && autoOptimizeEligible);
             }
-            SetControlEnabledIfChanged(editorAnnotationDeleteLastButton_, interactive && !editWorkspaceRuntime_.Session().State().annotation.objects.empty());
         }
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::PdfReading ||
@@ -17894,10 +17872,7 @@ void RefreshUiFeedbackTicker() {
             if (pdfPageTotalLabel_) {
                 SetControlTextIfChanged(pdfPageTotalLabel_, L"/ " + std::to_wstring(pageCount));
             }
-            const std::uint32_t navigationPage = PdfNavigationBasePage();
             const bool transientPdfOcrSplit = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
-            SetControlEnabledIfChanged(pdfPreviousButton_, !transientPdfOcrSplit && navigationPage > 0u);
-            SetControlEnabledIfChanged(pdfNextButton_, !transientPdfOcrSplit && pageCount > 0u && navigationPage + 1u < pageCount);
             SetControlEnabledIfChanged(pdfPageEdit_, !transientPdfOcrSplit && pageCount > 0u);
             if (pdfZoomRatioButton_) {
                 const float scale = CurrentScale();
@@ -17916,113 +17891,21 @@ void RefreshUiFeedbackTicker() {
                 pdfTextTooltip = L"文档没有可处理的文字内容；扫描件请使用内容识别";
             }
             UpdateTooltipText(pdfSearchButton_, pdfRuntime_.TextTooltipText(), pdfTextTooltip);
-            // Physically keep the control enabled for TTF_SUBCLASS hover/tooltip
-            // delivery. DrawOwnerButton and kPdfSearch command routing implement
-            // the logical disabled state when the document has no native text.
-            SetControlEnabledIfChanged(pdfSearchButton_, pageCount > 0u);
             SetControlEnabledIfChanged(pdfSearchEdit_, pdfRuntime_.SearchPanelActive() && !pdfRuntime_.SearchBusy());
             SetControlEnabledIfChanged(pdfSearchGoButton_, pdfRuntime_.SearchPanelActive() && !pdfRuntime_.SearchBusy());
             SetControlEnabledIfChanged(pdfSearchCloseButton_, pdfRuntime_.SearchPanelActive());
-            SetControlEnabledIfChanged(pdfOcrButton_, !transientPdfOcrSplit && pageCount > 0u && !ocrBusy_);
-            SetControlEnabledIfChanged(pdfExportButton_, !transientPdfOcrSplit && pageCount > 0u && !pdfRuntime_.ExportBusy() && !pdfRuntime_.PhotoshopBusy());
             const std::size_t selected = static_cast<std::size_t>(std::count(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true));
             SetControlTextIfChanged(pdfSelectionStatusButton_, L"已选 " + std::to_wstring(selected) + L" / " + std::to_wstring(pageCount));
             SetControlEnabledIfChanged(pdfSelectionStatusButton_, false);
-            const bool selectionBusy = pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy();
-            SetControlEnabledIfChanged(pdfSelectAllButton_, !selectionBusy && selected < pageCount);
-            SetControlEnabledIfChanged(pdfSelectNoneButton_, !selectionBusy && selected > 0u);
-            SetControlEnabledIfChanged(pdfSelectInvertButton_, !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionCancelButton_, pdfRuntime_.PageSelectionActive());
-            SetControlEnabledIfChanged(pdfSelectionExportAllButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionExportSelectedButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && selected > 0u);
-            SetControlEnabledIfChanged(pdfSendPhotoshopButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionSendButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && selected > 0u);
         }
 
         if (splitWorkspace) {
             const bool interactive = !splitPreparing_ && !splitExporting_ && splitSourceImage_ != nullptr;
-            SetControlEnabledIfChanged(splitLongButton_, interactive);
-            SetControlEnabledIfChanged(splitWideButton_, interactive);
-            SetControlEnabledIfChanged(splitGridButton_, interactive);
             SetControlEnabledIfChanged(splitRowsEdit_, interactive);
             SetControlEnabledIfChanged(splitColsEdit_, interactive);
-            SetControlEnabledIfChanged(splitRedetectButton_, interactive && SplitRedetectNeeded());
-            SetControlEnabledIfChanged(splitUndoButton_, interactive && splitSession_.CanUndo());
-            SetControlEnabledIfChanged(splitCancelButton_, !splitExporting_);
-            SetControlEnabledIfChanged(splitConfirmButton_, interactive && SplitExportGeometryValid(1));
         }
 
-        if (buttons_[0]) {
-            const bool sequencePrevious = sequenceActive && sequenceSession_.Frames().size() > 1u;
-            const bool browsePrevious = normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && !chromaNavigationLock && !files_.empty() &&
-                operationGate.CanNavigate().allowed;
-            SetControlEnabledIfChanged(buttons_[0], sequencePrevious || browsePrevious);
-        }
-        if (buttons_[1]) {
-            const bool sequenceNext = sequenceActive && sequenceSession_.Frames().size() > 1u;
-            const bool browseNext = normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && !chromaNavigationLock && !files_.empty() &&
-                operationGate.CanNavigate().allowed;
-            SetControlEnabledIfChanged(buttons_[1], sequenceNext || browseNext);
-        }
-        const bool canMutateImage = operationGate.CanMutateImage().allowed;
-        SetControlEnabledIfChanged(buttons_[2], normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && canMutateImage);
-        SetControlEnabledIfChanged(buttons_[3], normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && canMutateImage);
-        SetControlEnabledIfChanged(openButton_, (normalWorkspace || sequenceActive) && !IsChromaMode() &&
-            !compression_.busy && !clipboardPasteBusy_);
-        SetControlEnabledIfChanged(thumbnailListButton_, (normalWorkspace || compareWorkspace) && !sequenceBufferLock &&
-            !chromaNavigationLock && !compression_.busy && !clipboardPasteBusy_ && !files_.empty() && !sequenceActive);
-        SetControlEnabledIfChanged(saveButton_, normalWorkspace && !sequenceBufferLock &&
-            operationGate.CanCommit().allowed);
-        SetControlEnabledIfChanged(operationsButton_, normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ && hasImage && !IsChromaMode());
-
-        if (autoOptimizeButton_) {
-            SetControlEnabledIfChanged(autoOptimizeButton_, normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && operationGate.CanEnterEdit().allowed);
-        }
-        if (sequenceButton_) {
-            // Once sequence mode is active this button is the only direct exit,
-            // so workspace gating must never disable it.
-            SetControlEnabledIfChanged(sequenceButton_, sequenceActive ||
-                (normalWorkspace && !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ && sequenceSourceReady && !dirty_));
-        }
-        const auto previewButtonState = advancedPreviewHost_.ButtonState();
-        SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && previewButtonState.enabled);
-        const bool previewActive = normalWorkspace &&
-            (advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-             modelStaticPreviewActive_ || modelRealtimeActivationPending_);
-        const bool standaloneModelViewer = CurrentBrowseContentIsModel() &&
-            (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
-             modelStaticPreviewActive_ || modelRealtimeActivationPending_);
-        SetControlEnabledIfChanged(previewExitButton_, normalWorkspace && advancedPreviewHost_.AdvancedActive() &&
-            !standaloneModelViewer);
-        SetControlEnabledIfChanged(previewOpenButton_, previewActive && !standaloneModelViewer);
-        SetControlEnabledIfChanged(previewFitButton_, previewActive);
-        SetControlEnabledIfChanged(previewResetButton_, previewActive);
-        const bool previewModelLike = previewActive &&
-            (CurrentBrowseContentIsModel() ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial);
-        SetControlEnabledIfChanged(previewEnvironmentButton_, previewModelLike);
-        SetControlEnabledIfChanged(previewWireframeButton_, previewActive &&
-            (CurrentBrowseContentIsModel() ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D));
-        SetControlEnabledIfChanged(previewToggle360Button_, previewActive &&
-            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Hdr360);
-        const bool previewPbr = previewActive &&
-            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial;
-        SetControlEnabledIfChanged(previewSphereButton_, previewPbr);
-        SetControlEnabledIfChanged(previewPlaneButton_, previewPbr);
-        SetControlEnabledIfChanged(previewCubeButton_, previewPbr);
-        SetControlEnabledIfChanged(previewCylinderButton_, previewPbr);
-        SetControlEnabledIfChanged(previewPbrControlsButton_, previewPbr);
-        SetControlEnabledIfChanged(settingsButton_, normalWorkspace || cropWorkspace || sequenceActive);
-        SetControlEnabledIfChanged(sequencePlayButton_, sequenceActive);
-        SetControlEnabledIfChanged(sequenceLoopButton_, sequenceActive);
+        // Primary toolbar button enabled/checked state is projected by ToolbarPresentationSpec.
         const bool sourceTimedAnimation = sequenceActive && SequenceUsesEmbeddedAnimation();
         SetControlEnabledIfChanged(fpsEdit_, IsSequenceWorkspace() && !sourceTimedAnimation);
         SetControlEnabledIfChanged(fpsLabel_, IsSequenceWorkspace());
@@ -18037,19 +17920,6 @@ void RefreshUiFeedbackTicker() {
         }
         SetControlEnabledIfChanged(frameEdit_, sequenceActive);
 
-        const bool chromaPendingAction = HasPendingChromaAction();
-        const bool chromaActionBusy = chromaBusy_;
-        SetControlEnabledIfChanged(chromaExitButton_, !sequenceBufferLock && IsChromaMode());
-        SetControlEnabledIfChanged(chromaFinishButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy && !chromaPendingAction);
-        SetControlEnabledIfChanged(chromaCancelSampleButton_, !sequenceBufferLock && IsChromaMode() && chromaPendingAction);
-        SetControlEnabledIfChanged(chromaApplySampleButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy && chromaPendingAction && chromaPendingPreview_);
-        SetControlEnabledIfChanged(chromaGlobalButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy);
-        SetControlEnabledIfChanged(chromaLocalButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy);
-        const bool chromaCombineAvailable = !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
-            chromaToolMode_ != ChromaToolMode::None;
-        SetControlEnabledIfChanged(chromaAddButton_, chromaCombineAvailable);
-        SetControlEnabledIfChanged(chromaSubtractButton_, chromaCombineAvailable);
-        SetControlEnabledIfChanged(chromaParametersButton_, !sequenceBufferLock && IsChromaMode());
         SetControlEnabledIfChanged(chromaToleranceScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
         SetControlEnabledIfChanged(chromaToleranceEdit_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
         SetControlEnabledIfChanged(chromaConnectivityScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
@@ -18058,20 +17928,10 @@ void RefreshUiFeedbackTicker() {
             chromaToolMode_ == ChromaToolMode::Local);
         SetControlEnabledIfChanged(chromaBackgroundButton_, !sequenceBufferLock && IsChromaMode());
 
-        SetControlEnabledIfChanged(compareExitButton_, compareWorkspace);
-        SetControlEnabledIfChanged(compareSyncButton_, compareWorkspace);
-        SetControlEnabledIfChanged(compareFollowButton_, compareWorkspace);
-        for (HWND control : {compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
-                compareLayoutFourGridButton_}) {
-            SetControlEnabledIfChanged(control, compareWorkspace && !autoCompareTransferActive_);
-        }
-        SetControlEnabledIfChanged(compressionConfirmButton_, compressionWorkspace && !compression_.busy);
-        SetControlEnabledIfChanged(compressionCancelButton_, compressionWorkspace && !compression_.busy);
-        SetControlEnabledIfChanged(customCropConfirmButton_, cropWorkspace && cropHasSelection_);
-        SetControlEnabledIfChanged(customCropCancelButton_, cropWorkspace);
-        const bool cropControlsActive = (cropWorkspace || (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform)) && !customCompressionCrop_;
-        for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
-                cropPixelHeightEdit_,
+        const bool cropControlsActive = (cropWorkspace ||
+            (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform)) &&
+            !customCompressionCrop_;
+        for (HWND control : {cropPixelWidthEdit_, cropPixelHeightEdit_,
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_,
                 cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_,
                 cropAspectTwoThreeButton_, cropAspectNineSixteenButton_}) {
@@ -18081,13 +17941,8 @@ void RefreshUiFeedbackTicker() {
             SetControlTextIfChanged(cropAspectButton_, std::wstring(CropAspectPresetName(cropAspectPreset_)) + L" ▾");
         }
         UpdateCropDimensionsDisplay();
-        SetControlEnabledIfChanged(redactExitButton_, redactWorkspace);
-        SetControlEnabledIfChanged(redactConfirmButton_, redactWorkspace);
-        SetControlEnabledIfChanged(redactFillButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactRectButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactLassoButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactBrushButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactBrushSizeButton_, IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush);
+        SetControlEnabledIfChanged(redactBrushSizeButton_,
+            IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush);
         sequenceSession_.BeginFrameControlUpdate();
         if (frameEdit_) SetControlTextIfChanged(frameEdit_, sequenceActive ? std::to_wstring(sequenceSession_.Cursor() + 1) : L"1");
         if (frameTotalLabel_) SetControlTextIfChanged(frameTotalLabel_, L"/ " + std::to_wstring(hasSequence ? sequenceSession_.Frames().size() : 0));
