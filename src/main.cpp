@@ -19392,7 +19392,6 @@ void RefreshUiFeedbackTicker() {
             !HandleEditCommand(id, notification)) {
             HandleNormalCommand(id, notification);
         }
-        }
 
         if (id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
             id != kEditChromaConnectivity &&
