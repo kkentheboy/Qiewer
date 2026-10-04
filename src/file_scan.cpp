@@ -1576,10 +1576,10 @@ FolderScanSnapshot ScanImageFolderNavigationList(
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
         const std::wstring_view fileName(data.cFileName);
         const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
+        // PreviewCore's browse decision is extension-only. Run it on cFileName
+        // so rejected noise never pays for a full directory+filename string.
+        if (!acceptedByName && !qiewer::integration::ShouldIncludeFileNameInBrowse(fileName)) continue;
         std::wstring candidate = (directory / data.cFileName).wstring();
-        // Special/plugin routes may depend on the full path. Unknown extensions
-        // still reach the authoritative full-path predicate.
-        if (!acceptedByName && !qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
         if (all.size() >= kMaximumIndexedBrowseFiles) {
             result.truncated = true;
             break;
@@ -1743,8 +1743,8 @@ FolderScanSnapshot ScanImageFolder(
         }
         const std::wstring_view fileName(data.cFileName);
         const bool acceptedByName = IsImage(fileName) || IsBrowseDocument(fileName);
-        std::wstring candidate = (directory / data.cFileName).wstring();
-        if (acceptedByName || qiewer::integration::ShouldIncludeInBrowse(candidate)) {
+        if (acceptedByName || qiewer::integration::ShouldIncludeFileNameInBrowse(fileName)) {
+            std::wstring candidate = (directory / data.cFileName).wstring();
             if (all.size() >= kMaximumIndexedBrowseFiles) {
                 result.truncated = true;
                 break;
