@@ -23,19 +23,19 @@
 namespace fasticc {
 namespace {
 
-bool IsRaw(std::wstring_view path) {
+bool IsRaw(const std::wstring& path) {
     return IsRawExtension(path);
 }
 
-bool IsPreferredRaster(std::wstring_view path) {
+bool IsPreferredRaster(const std::wstring& path) {
     return HasExtension(path, {L".jpg", L".jpeg", L".png", L".webp"});
 }
 
-bool IsImage(std::wstring_view path) {
+bool IsImage(const std::wstring& path) {
     return IsImageExtension(path);
 }
 
-bool IsBrowseDocument(std::wstring_view path) {
+bool IsBrowseDocument(const std::wstring& path) {
     return HasExtension(path, {L".pdf"});
 }
 
@@ -1574,14 +1574,9 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return result;
         }
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
-        const std::wstring_view fileNameView(data.cFileName);
-        std::wstring candidate;
-        if (IsImage(fileNameView) || IsBrowseDocument(fileNameView)) {
-            candidate = (directory / data.cFileName).wstring();
-        } else {
-            candidate = (directory / data.cFileName).wstring();
-            if (!qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
-        }
+        const std::wstring candidate = (directory / data.cFileName).wstring();
+        if (!(IsImage(candidate) || IsBrowseDocument(candidate) ||
+              qiewer::integration::ShouldIncludeInBrowse(candidate))) continue;
         if (all.size() >= kMaximumIndexedBrowseFiles) {
             result.truncated = true;
             break;
@@ -1743,15 +1738,8 @@ FolderScanSnapshot ScanImageFolder(
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             continue;
         }
-        const std::wstring_view fileNameView(data.cFileName);
-        std::wstring candidate;
-        if (IsImage(fileNameView) || IsBrowseDocument(fileNameView)) {
-            candidate = (directory / data.cFileName).wstring();
-        } else {
-            candidate = (directory / data.cFileName).wstring();
-            if (!qiewer::integration::ShouldIncludeInBrowse(candidate)) continue;
-        }
-        if (true) {
+        const std::wstring candidate = (directory / data.cFileName).wstring();
+        if (IsImage(candidate) || IsBrowseDocument(candidate) || qiewer::integration::ShouldIncludeInBrowse(candidate)) {
             if (all.size() >= kMaximumIndexedBrowseFiles) {
                 result.truncated = true;
                 break;

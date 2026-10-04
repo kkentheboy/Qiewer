@@ -3,7 +3,6 @@
 #include <initializer_list>
 #include <functional>
 #include <string>
-#include <string_view>
 
 namespace fasticc {
 
@@ -50,11 +49,9 @@ PathCasePolicy QueryFolderPathCasePolicy(const std::wstring& directory) noexcept
 std::wstring ToLower(std::wstring value);
 std::wstring FullPath(const std::wstring& input);
 bool SamePath(const std::wstring& left, const std::wstring& right);
-std::wstring_view ExtensionView(std::wstring_view path) noexcept;
-
 bool HasExtension(
-    std::wstring_view path,
-    std::initializer_list<const wchar_t*> extensions) noexcept;
+    const std::wstring& path,
+    std::initializer_list<const wchar_t*> extensions);
 
 }  // namespace fasticc
 

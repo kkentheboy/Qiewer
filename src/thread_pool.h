@@ -45,7 +45,6 @@ public:
     std::size_t WorkerCount() const noexcept { return workers_.size(); }
     void DiscardPendingTasks() noexcept;
     void Shutdown(bool discardPending = true) noexcept;
-    bool IsCurrentWorker() const noexcept;
 
     template <typename Fn>
     auto Submit(Fn&& fn, TaskPriority priority = CurrentTaskPriority())
@@ -92,14 +91,11 @@ private:
     bool stopping_ = false;
 };
 
-const ThreadPool* CurrentThreadPool() noexcept;
 ThreadPool& GlobalThreadPool();
 
 // Synchronous bounded parallel-for built on the shared process-wide pool.
 // The caller normally runs on a module worker, not a pool thread; nested image
 // kernels therefore reuse a bounded native-thread set instead of oversubscribing.
-// When called from within a worker thread of the target pool, it degrades to
-// local sequential chunk processing to prevent worker exhaustion / starvation.
 template <typename Fn>
 bool ParallelFor(
     std::size_t begin,
@@ -107,23 +103,10 @@ bool ParallelFor(
     std::size_t minimumChunk,
     Fn&& fn,
     const std::function<bool()>& shouldCancel = {},
-    TaskPriority priority = CurrentTaskPriority(),
-    ThreadPool* customPool = nullptr) {
+    TaskPriority priority = CurrentTaskPriority()) {
     if (end <= begin) return true;
-    if (shouldCancel && shouldCancel()) return false;
     const std::size_t total = end - begin;
-    ThreadPool& pool = customPool ? *customPool : GlobalThreadPool();
-
-    if (pool.IsCurrentWorker()) {
-        const std::size_t chunkSize = std::max<std::size_t>(1u, minimumChunk);
-        for (std::size_t first = begin; first < end; first += chunkSize) {
-            if (shouldCancel && shouldCancel()) return false;
-            const std::size_t last = std::min(end, first + chunkSize);
-            fn(first, last);
-        }
-        return !(shouldCancel && shouldCancel());
-    }
-
+    ThreadPool& pool = GlobalThreadPool();
     const std::size_t workerCount = std::max<std::size_t>(1u, pool.WorkerCount());
     const std::size_t useful = std::max<std::size_t>(1u, (total + minimumChunk - 1u) / minimumChunk);
     const std::size_t taskCount = std::min(workerCount, useful);
@@ -135,40 +118,13 @@ bool ParallelFor(
     const std::size_t chunk = (total + taskCount - 1u) / taskCount;
     std::vector<std::future<void>> futures;
     futures.reserve(taskCount);
-    std::exception_ptr submitException = nullptr;
-    try {
-        for (std::size_t task = 0; task < taskCount; ++task) {
-            if (shouldCancel && shouldCancel()) break;
-            const std::size_t first = begin + task * chunk;
-            const std::size_t last = std::min(end, first + chunk);
-            if (first >= last) break;
-            futures.emplace_back(pool.Submit([first, last, &fn, &shouldCancel]() {
-                if (shouldCancel && shouldCancel()) return;
-                fn(first, last);
-            }, priority));
-        }
-    } catch (...) {
-        submitException = std::current_exception();
+    for (std::size_t task = 0; task < taskCount; ++task) {
+        const std::size_t first = begin + task * chunk;
+        const std::size_t last = std::min(end, first + chunk);
+        if (first >= last) break;
+        futures.emplace_back(pool.Submit([first, last, &fn]() { fn(first, last); }, priority));
     }
-
-    std::exception_ptr taskException = nullptr;
-    for (auto& future : futures) {
-        try {
-            future.get();
-        } catch (...) {
-            if (!taskException) {
-                taskException = std::current_exception();
-            }
-        }
-    }
-
-    if (submitException) {
-        std::rethrow_exception(submitException);
-    }
-    if (taskException) {
-        std::rethrow_exception(taskException);
-    }
-
+    for (auto& future : futures) future.get();
     return !(shouldCancel && shouldCancel());
 }
 
