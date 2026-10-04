@@ -142,6 +142,11 @@ void TestResolveEscapeAction() {
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompareMode);
     ctx.compareActive = false;
 
+    // Compression compare owns Esc even after the worker is no longer busy.
+    ctx.compressionCompareActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CompressionMode);
+    ctx.compressionCompareActive = false;
+
     // Normal fullscreen / overscroll
     ctx.fullscreen = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::NormalMode);
