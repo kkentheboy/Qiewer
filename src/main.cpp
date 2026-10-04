@@ -40552,7 +40552,7 @@ void RefreshUiFeedbackTicker() {
                 suppressNextContextMenu_ = true;
                 return true;
             case fasticc::PointerInteractionOwner::TemporaryGroupRight: {
-                pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+                EndPointerInteraction();
                 return HandleTemporaryGroupRightButtonUp(x, y);
             }
             default:
