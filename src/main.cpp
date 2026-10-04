@@ -58462,7 +58462,6 @@ private:
     bool delayedLoadOverlayFastNavigation_ = false;
     fasticc::BrowseNavigationState navigationState_{0u, 0, 1, false};
     fasticc::BrowseNavigationState compareNavigationState_{};
-    int pendingInitialNavigationDirection_ = 0;
     fasticc::PendingNavigationIntent pendingNavigationIntent_;
     std::uint64_t settledProxyPromotionGeneration_ = 0u;
     UINT settledProxyPromotionRequestedEdge_ = 0u;

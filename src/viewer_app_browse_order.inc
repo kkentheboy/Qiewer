@@ -21,13 +21,11 @@
 
     void ClearPendingNavigationSteps() noexcept {
         pendingNavigationIntent_.Clear();
-        pendingInitialNavigationDirection_ = 0;
     }
 
     void QueuePendingNavigationStep(int direction) {
         if (direction == 0) return;
         pendingNavigationIntent_.Add(direction, folderBrowse_.CurrentScanGeneration());
-        pendingInitialNavigationDirection_ = direction;
     }
 
     void RetireStaleExplorerOrderPending() {
