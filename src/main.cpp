@@ -30981,6 +30981,278 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
+    void HandlePdfKeyRoute(WPARAM key, bool control) {
+        if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
+            if (key == '0') { ResetPdfZoomToFit(); return; }
+            if (key == VK_ADD || key == VK_OEM_PLUS) {
+                if (currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return;
+            }
+            if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+                if (currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(-WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return;
+            }
+            if (key == VK_F11) { ToggleFullscreen(); return; }
+            // Single-page/selection OCR owns the current PDF page/result pair.
+            // Do not let page navigation/search/open shortcuts desynchronize
+            // the left page from the right OCR result. Document-text mode is
+            // intentionally excluded above because it follows page changes.
+            return;
+        }
+        if (pdfRuntime_.PageSelectionActive()) {
+            if (control && key == 'A') {
+                pdfRuntime_.SetAllPagesSelected(true);
+                UpdateToolbarState(); InvalidateImageViewport(); return;
+            }
+            if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
+            if (key == VK_END) {
+                const auto metrics = CurrentPdfGalleryMetrics();
+                const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
+                pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
+            }
+            return;
+        }
+        if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+            fasticc::ShortcutAction::ToggleFileDetails) { ToggleDetailsPresentationFallback(); return; }
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
+            const std::uint32_t page = PdfNavigationBasePage();
+            if (page > 0u) RequestPdfPage(page - 1u); return;
+        }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) {
+            const std::uint32_t page = PdfNavigationBasePage();
+            if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u); return;
+        }
+        if (key == VK_HOME) { RequestPdfPage(0u); return; }
+        if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
+        if (key == '0') {
+            pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
+        }
+        if (key == VK_ADD || key == VK_OEM_PLUS) {
+            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            return;
+        }
+        if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            return;
+        }
+        if (control && key == 'F') { BeginPdfTextSearch(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
+        if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+            fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
+        return;
+    }
+
+    void HandleAdvancedPreview3DKeyRoute(WPARAM key, bool control) {
+        const bool modelViewer =
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        if (modelViewer) {
+            // Model3D owns exactly one opened file. It is intentionally not
+            // connected to Qiewer's image-folder navigation, matching PDF's
+            // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
+            // Page/Space are therefore swallowed instead of changing viewer.
+            if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
+            else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+            else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+            else if (key == VK_F11) ToggleFullscreen();
+            else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
+            return;
+        }
+        if (HandleThumbnailKey(key)) return;
+        if (!control && key == 'F') { ToggleViewportThumbnailBrowserAtCursor(); return; }
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
+        if (key == VK_HOME || key == VK_END) return;
+        if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
+        else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
+        else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+        else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '4') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
+
+    void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {
+        // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
+        // Normal Save and quick C/O now share the same transaction authority.
+        if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+            editCommitCoordinator_.Active() &&
+            editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
+            editCommitCoordinator_.ActiveRequest().exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess &&
+            SamePath(editWorkspaceRuntime_.SourcePath(), editCommitCoordinator_.ActiveTicket().source.sourcePath)) {
+            editCommitCoordinator_.RequestUndoAfterCommit();
+            ShowToast(L"保存完成后立即撤销", 900u);
+            // Never let the same keystroke fall through to live EditSession
+            // undo after the disk commit transaction has claimed it.
+            return;
+        }
+        // Once the exit visual starts, the edit transaction is already closing.
+        // Other late edit keys are swallowed so no second in-session mutation
+        // races the transaction-owned disk undo.
+        if (editWorkspaceExitVisualActive_) {
+            if (key == VK_F11) ToggleFullscreen();
+            return;
+        }
+        // Reuse the shared difference module in Edit. D is hold-to-heatmap;
+        // Ctrl+H is a display-only original/result toggle and never changes
+        // edit state, history, dirty state, or the rendered candidate pixels.
+        if (control && key == 'H') {
+            if (editOriginalToggleKeyDown_) return;
+            editOriginalToggleKeyDown_ = true;
+            ToggleEditOriginalInspection();
+            return;
+        }
+        if (!control && key == 'D') {
+            if (editDifferenceKeyDown_) return;
+            editDifferenceKeyDown_ = true;
+            if (!BeginEditDifferencePreview()) {
+                ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
+            }
+            return;
+        }
+        // Disk save owns an immutable EditSession snapshot. While that snapshot
+        // is being rendered/committed, do not allow keyboard-only edit commands
+        // to move the live session past the submitted state. HWND controls are
+        // already disabled by UpdateToolbarState(); this closes the keyboard
+        // path as well. View-only inspection/fullscreen/zoom commands remain live.
+        if (!CurrentOperationGate().CanMutateImage().allowed) {
+
+            if (key == '0') { SetFitMode(); return; }
+            if (key == '1') { SetActualSize(); return; }
+            if (key == VK_F11) { ToggleFullscreen(); return; }
+            return;
+        }
+        if (control && key == 'Z') {
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) RedoEditSessionState();
+            else UndoEditSessionState();
+            return;
+        }
+        if (control && key == 'Y') { RedoEditSessionState(); return; }
+        if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
+        if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
+        if (key == '0') { SetFitMode(); return; }
+        if (key == '1') { SetActualSize(); return; }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
+        // Editing is a self-contained session. No browser/global shortcut is
+        // allowed to fall through (including F thumbnail browsing, delete,
+        // open, compare, split, legacy edit shortcuts, etc.).
+        return;
+    }
+
+    void HandleColorSamplerKeyRoute(WPARAM key) {
+        if (key == '0') {
+            if (IsCompareVisualMode()) {
+                HideToolbarForViewportTransform();
+                ResetCompareTransforms();
+                UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
+            } else SetFitMode();
+            return;
+        }
+        if (key == '1') {
+            if (IsCompareVisualMode()) {
+                ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+                UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
+            } else SetActualSize();
+            return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            POINT anchor = colorSamplerLastPoint_;
+            if (IsCompareVisualMode()) ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
+            else StartSmoothZoom((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
+            return;
+        }
+        // Sampling is modal for destructive/navigation shortcuts. Mouse wheel
+        // zoom remains available via WM_MOUSEWHEEL.
+        return;
+    }
+
+    void HandleOcrWorkspaceKeyRoute(WPARAM key) {
+        if (key == '0') { SetFitMode(); return; }
+        if (key == '1') { SetActualSize(); return; }
+        if (key == VK_ADD || key == VK_OEM_PLUS) {
+            StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint()); return;
+        }
+        if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
+        // OCR owns the current image/result pair until explicitly closed.
+        // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
+        // mutate the master source underneath the right-hand result pane.
+        return;
+    }
+
+    void HandleSplitKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') UndoSplitEdit();
+        else if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
+
+    void HandleRedactKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') UndoRedactSessionStep();
+        return;
+    }
+
+    void HandleCropKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') {
+            if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
+            else ShowToast(L"当前没有可撤销的裁剪框");
+        }
+        // Crop is a modal edit session. Do not let Ctrl+O/Save/Undo/Delete or
+        // navigation mutate the source underneath the active selection.
+        return;
+    }
+
+    void HandleChromaKeyRoute(WPARAM key) {
+        // Chroma owns the session. Only viewport inspection/fullscreen keys
+        // are allowed through; reload/navigation/edit shortcuts never reach
+        // the source while the temporary mask is active.
+        if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
+
+    void HandleSequenceKeyRoute(WPARAM key) {
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
+        if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
+        if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
+        if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
+        if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
+        // R/Delete/Open/Save/Undo and every other browse/edit key are owned
+        // by normal browsing and are intentionally swallowed here.
+        return;
+    }
+
     void HandleKey(WPARAM key) {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const auto routeOwner = fasticc::ResolveKeyRoute(
@@ -31003,110 +31275,9 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (IsTextEntryFocused()) return;
-        if (routeOwner == fasticc::KeyRouteOwner::Pdf) {
-            if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
-                if (key == '0') { ResetPdfZoomToFit(); return; }
-                if (key == VK_ADD || key == VK_OEM_PLUS) {
-                    if (currentImage_ && bitmap_) {
-                        POINT center = ViewportCenterPoint();
-                        StartSmoothZoom(WHEEL_DELTA, center);
-                        pdfRuntime_.SetFit(false);
-                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                        UpdateToolbarState();
-                    }
-                    return;
-                }
-                if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                    if (currentImage_ && bitmap_) {
-                        POINT center = ViewportCenterPoint();
-                        StartSmoothZoom(-WHEEL_DELTA, center);
-                        pdfRuntime_.SetFit(false);
-                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                        UpdateToolbarState();
-                    }
-                    return;
-                }
-                if (key == VK_F11) { ToggleFullscreen(); return; }
-                // Single-page/selection OCR owns the current PDF page/result pair.
-                // Do not let page navigation/search/open shortcuts desynchronize
-                // the left page from the right OCR result. Document-text mode is
-                // intentionally excluded above because it follows page changes.
-                return;
-            }
-            if (pdfRuntime_.PageSelectionActive()) {
-                if (control && key == 'A') {
-                    pdfRuntime_.SetAllPagesSelected(true);
-                    UpdateToolbarState(); InvalidateImageViewport(); return;
-                }
-                if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
-                if (key == VK_END) {
-                    const auto metrics = CurrentPdfGalleryMetrics();
-                    const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
-                    pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
-                }
-                return;
-            }
-            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
-                fasticc::ShortcutAction::ToggleFileDetails) { ToggleDetailsPresentationFallback(); return; }
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
-                const std::uint32_t page = PdfNavigationBasePage();
-                if (page > 0u) RequestPdfPage(page - 1u); return;
-            }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) {
-                const std::uint32_t page = PdfNavigationBasePage();
-                if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u); return;
-            }
-            if (key == VK_HOME) { RequestPdfPage(0u); return; }
-            if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
-            if (key == '0') {
-                pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
-            }
-            if (key == VK_ADD || key == VK_OEM_PLUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
-                return;
-            }
-            if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
-                return;
-            }
-            if (control && key == 'F') { BeginPdfTextSearch(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
-            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
-                fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::Pdf) { HandlePdfKeyRoute(key, control); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) {
-            const bool modelViewer =
-                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
-            if (modelViewer) {
-                // Model3D owns exactly one opened file. It is intentionally not
-                // connected to Qiewer's image-folder navigation, matching PDF's
-                // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
-                // Page/Space are therefore swallowed instead of changing viewer.
-                if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
-                else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-                else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-                else if (key == VK_F11) ToggleFullscreen();
-                else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
-                return;
-            }
-            if (HandleThumbnailKey(key)) return;
-            if (!control && key == 'F') { ToggleViewportThumbnailBrowserAtCursor(); return; }
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
-            if (key == VK_HOME || key == VK_END) return;
-            if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
-            else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
-            else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-            else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '4') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
-            else if (key == VK_F11) ToggleFullscreen();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) { HandleAdvancedPreview3DKeyRoute(key, control); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview2D) {
             if (HandleThumbnailKey(key)) return;
@@ -31130,73 +31301,7 @@ void RefreshUiFeedbackTicker() {
 
         if (routeOwner == fasticc::KeyRouteOwner::AiElementOrPsdQuick) return;
 
-        if (routeOwner == fasticc::KeyRouteOwner::EditWorkspace) {
-            // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
-            // Normal Save and quick C/O now share the same transaction authority.
-            if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                editCommitCoordinator_.Active() &&
-                editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
-                editCommitCoordinator_.ActiveRequest().exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess &&
-                SamePath(editWorkspaceRuntime_.SourcePath(), editCommitCoordinator_.ActiveTicket().source.sourcePath)) {
-                editCommitCoordinator_.RequestUndoAfterCommit();
-                ShowToast(L"保存完成后立即撤销", 900u);
-                // Never let the same keystroke fall through to live EditSession
-                // undo after the disk commit transaction has claimed it.
-                return;
-            }
-            // Once the exit visual starts, the edit transaction is already closing.
-            // Other late edit keys are swallowed so no second in-session mutation
-            // races the transaction-owned disk undo.
-            if (editWorkspaceExitVisualActive_) {
-                if (key == VK_F11) ToggleFullscreen();
-                return;
-            }
-            // Reuse the shared difference module in Edit. D is hold-to-heatmap;
-            // Ctrl+H is a display-only original/result toggle and never changes
-            // edit state, history, dirty state, or the rendered candidate pixels.
-            if (control && key == 'H') {
-                if (editOriginalToggleKeyDown_) return;
-                editOriginalToggleKeyDown_ = true;
-                ToggleEditOriginalInspection();
-                return;
-            }
-            if (!control && key == 'D') {
-                if (editDifferenceKeyDown_) return;
-                editDifferenceKeyDown_ = true;
-                if (!BeginEditDifferencePreview()) {
-                    ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
-                }
-                return;
-            }
-            // Disk save owns an immutable EditSession snapshot. While that snapshot
-            // is being rendered/committed, do not allow keyboard-only edit commands
-            // to move the live session past the submitted state. HWND controls are
-            // already disabled by UpdateToolbarState(); this closes the keyboard
-            // path as well. View-only inspection/fullscreen/zoom commands remain live.
-            if (!CurrentOperationGate().CanMutateImage().allowed) {
-
-                if (key == '0') { SetFitMode(); return; }
-                if (key == '1') { SetActualSize(); return; }
-                if (key == VK_F11) { ToggleFullscreen(); return; }
-                return;
-            }
-            if (control && key == 'Z') {
-                if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) RedoEditSessionState();
-                else UndoEditSessionState();
-                return;
-            }
-            if (control && key == 'Y') { RedoEditSessionState(); return; }
-            if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
-            if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
-            if (key == '0') { SetFitMode(); return; }
-            if (key == '1') { SetActualSize(); return; }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
-            // Editing is a self-contained session. No browser/global shortcut is
-            // allowed to fall through (including F thumbnail browsing, delete,
-            // open, compare, split, legacy edit shortcuts, etc.).
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::EditWorkspace) { HandleEditWorkspaceKeyRoute(key, control); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
             HandleThumbnailKey(key);
@@ -31225,33 +31330,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (routeOwner == fasticc::KeyRouteOwner::ColorSampler) {
-            if (key == '0') {
-                if (IsCompareVisualMode()) {
-                    HideToolbarForViewportTransform();
-                    ResetCompareTransforms();
-                    UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
-                } else SetFitMode();
-                return;
-            }
-            if (key == '1') {
-                if (IsCompareVisualMode()) {
-                    ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
-                    UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
-                } else SetActualSize();
-                return;
-            }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                POINT anchor = colorSamplerLastPoint_;
-                if (IsCompareVisualMode()) ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
-                else StartSmoothZoom((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
-                return;
-            }
-            // Sampling is modal for destructive/navigation shortcuts. Mouse wheel
-            // zoom remains available via WM_MOUSEWHEEL.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::ColorSampler) { HandleColorSamplerKeyRoute(key); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel()) {
             // The staged model card is already the entry surface of the standalone
@@ -31271,22 +31350,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) {
-            if (key == '0') { SetFitMode(); return; }
-            if (key == '1') { SetActualSize(); return; }
-            if (key == VK_ADD || key == VK_OEM_PLUS) {
-                StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint()); return;
-            }
-            if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
-            }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
-            // OCR owns the current image/result pair until explicitly closed.
-            // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
-            // mutate the master source underneath the right-hand result pane.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) { HandleOcrWorkspaceKeyRoute(key); return; }
 
         if (HandleThumbnailKey(key)) return;
         if ((routeOwner == fasticc::KeyRouteOwner::NormalMode || routeOwner == fasticc::KeyRouteOwner::CompareMode) && HandleConfiguredNormalShortcut(key)) return;
@@ -31317,30 +31381,11 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (routeOwner == fasticc::KeyRouteOwner::SplitMode) {
-            if (control && key == 'Z') UndoSplitEdit();
-            else if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::SplitMode) { HandleSplitKeyRoute(key, control); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::RedactMode) {
-            if (control && key == 'Z') UndoRedactSessionStep();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::RedactMode) { HandleRedactKeyRoute(key, control); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::CropMode) {
-            if (control && key == 'Z') {
-                if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
-                else ShowToast(L"当前没有可撤销的裁剪框");
-            }
-            // Crop is a modal edit session. Do not let Ctrl+O/Save/Undo/Delete or
-            // navigation mutate the source underneath the active selection.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::CropMode) { HandleCropKeyRoute(key, control); return; }
 
         if (ShortcutMatches(settings_.shortcutCopy, key)) {
             if (workspaceMode_ == WorkspaceMode::Normal) CopyCurrentImageToClipboard();
@@ -31358,34 +31403,9 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatches(settings_.shortcutRedo, key)) { RedoLastEdit(); return; }
         if (ShortcutMatches(settings_.shortcutUndo, key)) { UndoLastEdit(); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode) {
-            // Chroma owns the session. Only viewport inspection/fullscreen keys
-            // are allowed through; reload/navigation/edit shortcuts never reach
-            // the source while the temporary mask is active.
-            if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode) { HandleChromaKeyRoute(key); return; }
 
-        if (routeOwner == fasticc::KeyRouteOwner::SequenceMode) {
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
-            if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
-            if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
-            if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
-            if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
-            else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
-            // R/Delete/Open/Save/Undo and every other browse/edit key are owned
-            // by normal browsing and are intentionally swallowed here.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::SequenceMode) { HandleSequenceKeyRoute(key); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::CompareMode && control && key == 'V') {
             PasteClipboardIntoCompareAtCursor();
