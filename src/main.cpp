@@ -30686,13 +30686,14 @@ void RefreshUiFeedbackTicker() {
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
         ctx.colorSamplerActive = colorSamplerActive_;
+        ctx.ocrSplitWorkspaceActive = ocrOverlay_.UsesSplitWorkspace() && !pdfRuntime_.DocumentActive();
 
         ctx.pdfActive = pdfRuntime_.DocumentActive();
         ctx.advanced3DActive = advancedPreviewHost_.AdvancedActive();
         ctx.advanced2DActive = advancedPreviewHost_.Browse2DActive();
         ctx.aiElementOrPsdQuickActive = AiElementEditActive() || PsdQuickEditActive();
         ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
-        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+        ctx.thumbnailBrowserVisible = ThumbnailInputActive();
         ctx.splitActive = IsSplitMode();
         ctx.redactActive = IsRedactMode();
         ctx.cropActive = IsCropMode();
@@ -30962,7 +30963,7 @@ void RefreshUiFeedbackTicker() {
             if (focus != thumbnailSearchEdit_ && focus != thumbnailCustomFilterEdit_ &&
                 focus != pdfSearchEdit_ && focus != pdfPageEdit_) { SetFocus(hwnd_); return; }
         }
-        if (pdfRuntime_.DocumentActive()) {
+        if (routeOwner == fasticc::KeyRouteOwner::Pdf) {
             if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
                 if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
                 if (key == '0') { ResetPdfZoomToFit(); return; }
@@ -31041,7 +31042,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (advancedPreviewHost_.AdvancedActive()) {
+        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) {
             const bool modelViewer =
                 advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
             if (modelViewer) {
@@ -31074,7 +31075,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (advancedPreviewHost_.Browse2DActive()) {
+        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview2D) {
             if (HandleThumbnailKey(key)) return;
             if (control && key == 'O') { OpenDialog(); return; }
             if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
@@ -31094,7 +31095,7 @@ void RefreshUiFeedbackTicker() {
             if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
         }
 
-        if (AiElementEditActive() || PsdQuickEditActive()) {
+        if (routeOwner == fasticc::KeyRouteOwner::AiElementOrPsdQuick) {
             if (key == VK_ESCAPE) {
                 RequestExitEditWorkspace();
                 return;
@@ -31102,7 +31103,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (editWorkspaceRuntime_.Active()) {
+        if (routeOwner == fasticc::KeyRouteOwner::EditWorkspace) {
             // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
             // Normal Save and quick C/O now share the same transaction authority.
             if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
@@ -31193,7 +31194,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key)) return;
+        if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+            HandleThumbnailKey(key);
+            return;
+        }
 
         // D is a true hold preview in Compare: press to replace every visible
         // pane with a black-to-white difference heatmap, release to restore photos.
@@ -31224,7 +31228,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (colorSamplerActive_) {
+        if (routeOwner == fasticc::KeyRouteOwner::ColorSampler) {
             if (key == VK_ESCAPE) { ExitColorSampler(); return; }
             if (key == '0') {
                 if (IsCompareVisualMode()) {
@@ -31253,7 +31257,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (workspaceMode_ == WorkspaceMode::Normal && CurrentBrowseContentIsModel()) {
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel()) {
             // The staged model card is already the entry surface of the standalone
             // 3D file viewer. Do not let ordinary image shortcuts escape to another
             // source before realtime D3D is realized on first interaction.
@@ -31271,7 +31275,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (ocrOverlay_.UsesSplitWorkspace() && !pdfRuntime_.DocumentActive()) {
+        if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) {
             if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
             if (key == '0') { SetFitMode(); return; }
             if (key == '1') { SetActualSize(); return; }
@@ -31290,7 +31294,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (HandleThumbnailKey(key)) return;
-        if (HandleConfiguredNormalShortcut(key)) return;
+        if ((routeOwner == fasticc::KeyRouteOwner::NormalMode || routeOwner == fasticc::KeyRouteOwner::CompareMode) && HandleConfiguredNormalShortcut(key)) return;
         const auto fallbackContext = workspaceMode_ == WorkspaceMode::Compare
             ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
         const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
@@ -31318,7 +31322,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (IsSplitMode()) {
+        if (routeOwner == fasticc::KeyRouteOwner::SplitMode) {
             if (key == VK_ESCAPE) CancelSplitMode();
             else if (key == VK_RETURN) ConfirmSplitExport();
             else if (control && key == 'Z') UndoSplitEdit();
@@ -31331,14 +31335,14 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (IsRedactMode()) {
+        if (routeOwner == fasticc::KeyRouteOwner::RedactMode) {
             if (control && key == 'Z') UndoRedactSessionStep();
             else if (key == VK_ESCAPE) RequestCancelRedactMode();
             else if (key == VK_RETURN) ConfirmRedactMode();
             return;
         }
 
-        if (IsCropMode()) {
+        if (routeOwner == fasticc::KeyRouteOwner::CropMode) {
             if (control && key == 'Z') {
                 if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
                 else ShowToast(L"当前没有可撤销的裁剪框");
@@ -31370,7 +31374,7 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatches(settings_.shortcutRedo, key)) { RedoLastEdit(); return; }
         if (ShortcutMatches(settings_.shortcutUndo, key)) { UndoLastEdit(); return; }
 
-        if (IsChromaMode()) {
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode) {
             if (key == VK_ESCAPE) {
                 if (HasPendingChromaAction()) CancelPendingChromaAction();
                 else ExitChromaModeDiscard();
@@ -31398,7 +31402,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (SequenceActive() || IsSequenceWorkspace()) {
+        if (routeOwner == fasticc::KeyRouteOwner::SequenceMode) {
             if (key == VK_ESCAPE) { SetSequencePreviewEnabled(false); return; }
             if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
             if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
@@ -31420,11 +31424,11 @@ void RefreshUiFeedbackTicker() {
             CancelCompression();
             return;
         }
-        if (workspaceMode_ == WorkspaceMode::Compare && control && key == 'V') {
+        if (routeOwner == fasticc::KeyRouteOwner::CompareMode && control && key == 'V') {
             PasteClipboardIntoCompareAtCursor();
             return;
         }
-        if (workspaceMode_ == WorkspaceMode::Compare &&
+        if (routeOwner == fasticc::KeyRouteOwner::CompareMode &&
             (key == VK_LEFT || key == VK_RIGHT)) {
             // Plain arrows move the original pane one file at a time. Ctrl is
             // the explicit family-navigation modifier, so a version strip must
@@ -31441,7 +31445,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (IsCompareVisualMode()) {
+        if (routeOwner == fasticc::KeyRouteOwner::CompareMode) {
             if (key == '0') {
                 HideToolbarForViewportTransform();
                 ResetCompareTransforms();
@@ -31469,7 +31473,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V') {
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode && control && key == 'V') {
             PasteClipboardIntoNormal();
             return;
         }
