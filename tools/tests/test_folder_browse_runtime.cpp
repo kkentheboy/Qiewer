@@ -392,8 +392,15 @@ int main(){
             } else {
                 const std::wstring_view fileName(data.cFileName);
                 const bool knownImage = fasticc::IsImageExtension(fileName);
-                const std::wstring candidate = (d1Fixture / data.cFileName).wstring();
-                if (knownImage || qiewer::integration::ShouldIncludeInBrowse(candidate)) ++accepted;
+                const bool acceptedByExtension = knownImage ||
+                    qiewer::integration::ShouldIncludeFileNameInBrowse(fileName);
+                if (acceptedByExtension) {
+                    // Mirror production: construct the full candidate only after
+                    // the filename-only authorities have accepted the item.
+                    const std::wstring candidate = (d1Fixture / data.cFileName).wstring();
+                    Check(!candidate.empty(), "D1 accepted item constructs a full candidate");
+                    ++accepted;
+                }
             }
         } while (FindNextFileW(search, &data));
         const DWORD enumerationError = GetLastError();
