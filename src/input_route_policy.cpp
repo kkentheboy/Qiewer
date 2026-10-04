@@ -207,12 +207,15 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::OcrBox: return "OcrBox";
         case PointerInteractionOwner::PdfSelection: return "PdfSelection";
         case PointerInteractionOwner::ThumbnailMarquee: return "ThumbnailMarquee";
+        case PointerInteractionOwner::TemporaryGroupLeft: return "TemporaryGroupLeft";
+        case PointerInteractionOwner::TemporaryGroupRight: return "TemporaryGroupRight";
         case PointerInteractionOwner::AdvancedPreviewOrbit: return "AdvancedPreviewOrbit";
         case PointerInteractionOwner::AdvancedPreviewLight: return "AdvancedPreviewLight";
         case PointerInteractionOwner::AdvancedPreviewPan: return "AdvancedPreviewPan";
         case PointerInteractionOwner::CompareCurtain: return "CompareCurtain";
         case PointerInteractionOwner::EditorAnnotationMove: return "EditorAnnotationMove";
         case PointerInteractionOwner::RedactGesture: return "RedactGesture";
+        case PointerInteractionOwner::RedactRightLoop: return "RedactRightLoop";
         case PointerInteractionOwner::ComparePan: return "ComparePan";
         case PointerInteractionOwner::SequenceScrub: return "SequenceScrub";
         case PointerInteractionOwner::CropDrag: return "CropDrag";
