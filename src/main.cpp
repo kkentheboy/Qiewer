@@ -31325,7 +31325,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (IsTextEntryFocused()) return;
+        if (routeOwner == fasticc::KeyRouteOwner::TextEntry) return;
         if (routeOwner == fasticc::KeyRouteOwner::Pdf) { HandlePdfKeyRoute(key, control); return; }
 
         if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) { HandleAdvancedPreview3DKeyRoute(key, control); return; }
@@ -31390,13 +31390,15 @@ void RefreshUiFeedbackTicker() {
         if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) { HandleOcrWorkspaceKeyRoute(key); return; }
 
         if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;
-        const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
-            ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
-        const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
         if (routeOwner == fasticc::KeyRouteOwner::NormalMode ||
             routeOwner == fasticc::KeyRouteOwner::CompareMode) {
+            const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
+                ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
+            const auto fallback =
+                fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
             using Action = fasticc::ShortcutAction;
-            if (fallback == Action::ToggleFileDetails || fallback == Action::ToggleThumbnailBrowser ||
+            if (fallback == Action::ToggleFileDetails ||
+                fallback == Action::ToggleThumbnailBrowser ||
                 (routeOwner == fasticc::KeyRouteOwner::NormalMode &&
                  (fallback == Action::QuickCrop || fallback == Action::QuickAutoOptimize ||
                   fallback == Action::Reload || fallback == Action::ColorSampler))) {
