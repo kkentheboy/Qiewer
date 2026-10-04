@@ -47693,7 +47693,13 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& output) {
         if (action.kind == fasticc::EditCommitPostActionKind::None) return;
         if (authority == 0u || !postCommitActionAuthority_.Matches(authority)) return;
-        if (!sourceToken.MatchesSubmission(generation, revision, source)) return;
+        if (!sourceToken.MatchesSubmission(generation, revision, source)) {
+            // This exact continuation is still the active authority, but its
+            // source/revision token can no longer authorize execution. Retire it
+            // here so stale thumbnail-delete presentation metadata cannot survive.
+            CancelPostCommitActionAuthority();
+            return;
+        }
         postCommitActionAuthority_.Complete(authority);
         ExecutePostCommitAction(action, source, output, authority);
     }

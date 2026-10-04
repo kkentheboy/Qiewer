@@ -192,6 +192,22 @@
         pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
         CancelPendingPostCommitActions();
         check(!pendingThumbnailDeletePresentation_, L"existing post-action cancellation retires selection metadata");
+
+        normal();
+        controlledInputActions_.clear();
+        controlledInputDeleteTarget_.clear();
+        pendingThumbnailDeletePresentation_ =
+            ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        const std::uint64_t staleAuthority = postCommitActionAuthority_.Begin();
+        pendingThumbnailDeletePresentation_->authority = staleAuthority;
+        fasticc::SourceRevisionToken staleToken{};
+        ExecutePostCommitActionIfCurrent(
+            MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, b),
+            staleAuthority, staleToken, 1u, 1u, b, {});
+        check(!postCommitActionAuthority_.Active() && !pendingThumbnailDeletePresentation_ &&
+              controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
+            L"stale source token retires post-action authority without deleting");
+
         normal(); normalThumbnailSelection_ = {a};
         settings_.autoSaveEdits = true; dirty_ = true;
         key(hwnd_, VK_DELETE);
