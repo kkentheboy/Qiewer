@@ -40,6 +40,12 @@
     void RetireExplorerOrderPending(
         bool fallbackLocal = true,
         bool clearNavigationIntent = true) {
+        // Advancing the work serial invalidates a request that is already
+        // executing on the order worker even when generation/ticket are
+        // otherwise still current.
+        if (explorerOrderPendingSerial_ != 0u) {
+            explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel);
+        }
         explorerOrderPending_ = false;
         explorerOrderPendingGeneration_ = 0u;
         explorerOrderPendingSerial_ = 0u;
