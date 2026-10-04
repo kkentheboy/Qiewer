@@ -718,11 +718,6 @@ constexpr size_t kMaximumIccBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaximumAnimationBytes = 192u * 1024u * 1024u;
 constexpr size_t kMaximumEmbeddedPreviewBytes = 128u * 1024u * 1024u;
 constexpr size_t kNormalCacheItemLimit = 16;
-// Prioritize current target and immediate neighbours to Viewport Ready.
-// FastView/latest-wins owns current-target responsiveness; directional
-// background work yields to user navigation and cancellation.
-constexpr size_t kNormalPrefetchAhead = 1;
-constexpr size_t kNormalPrefetchBehind = 1;
 constexpr UINT kSequenceProxyMinimumEdge = 1280;
 constexpr UINT kSequenceProxyMaximumEdge = 1920;
 constexpr size_t kRawFastHeadScanBytes = 32u * 1024u * 1024u;
