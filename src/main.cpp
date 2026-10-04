@@ -46861,11 +46861,12 @@ void RefreshUiFeedbackTicker() {
         if (recipeSave_.IsRevisionQueued(source, recipe.revision)) {
             if (postAction.kind == fasticc::EditCommitPostActionKind::None) return true;
             const std::uint64_t authority = postCommitActionAuthority_.Begin();
+            BindPendingThumbnailDeletePresentationAuthority(postAction, authority, source);
             if (recipeSave_.AttachPostActionToLatest(
                     source, recipe.revision, postAction, authority)) {
                 return true;
             }
-            postCommitActionAuthority_.Cancel();
+            CancelPostCommitActionAuthority();
             return false;
         }
 
@@ -46892,9 +46893,10 @@ void RefreshUiFeedbackTicker() {
         result->sourceToken.submissionGeneration = authority.generation;
         if (postAction.kind != fasticc::EditCommitPostActionKind::None) {
             const std::uint64_t postActionAuthority = postCommitActionAuthority_.Begin();
+            BindPendingThumbnailDeletePresentationAuthority(postAction, postActionAuthority, source);
             if (!recipeSave_.AttachPostActionToLatest(
                     source, recipe.revision, postAction, postActionAuthority)) {
-                postCommitActionAuthority_.Cancel();
+                CancelPostCommitActionAuthority();
                 return false;
             }
         }
@@ -46976,9 +46978,11 @@ void RefreshUiFeedbackTicker() {
         result->latestGenerationToken = authority.token;
         if (request.postAction.kind != fasticc::EditCommitPostActionKind::None) {
             const std::uint64_t postActionAuthority = postCommitActionAuthority_.Begin();
+            BindPendingThumbnailDeletePresentationAuthority(
+                request.postAction, postActionAuthority, result->sourcePath);
             if (!recipeSave_.AttachPostActionToLatest(
                     result->sourcePath, revision, request.postAction, postActionAuthority)) {
-                postCommitActionAuthority_.Cancel();
+                CancelPostCommitActionAuthority();
                 editCommitCoordinator_.Reset();
                 ShowToast(L"无法建立保存后的继续操作，保存已取消");
                 return false;
@@ -47217,7 +47221,7 @@ void RefreshUiFeedbackTicker() {
             const bool commitMatches = EditCommitMatches(*result);
             const bool commitUndoRequested = commitMatches && editCommitCoordinator_.UndoRequested();
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
-                postCommitActionAuthority_.Cancel();
+                CancelPostCommitActionAuthority();
             }
             if (commitMatches) editCommitCoordinator_.Reset();
             editWorkspaceRuntime_.MarkSaveFailed();
@@ -47271,7 +47275,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!saved) {
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority)) {
-                postCommitActionAuthority_.Cancel();
+                CancelPostCommitActionAuthority();
             }
             recipeSave_.StoreFailedSave(FailedRecipeSaveSnapshot{
                 result->sourcePath, result->recipeSource, result->undoPreview,
@@ -47564,9 +47568,28 @@ void RefreshUiFeedbackTicker() {
         return action;
     }
 
-    void CancelPendingPostCommitActions() {
+    void BindPendingThumbnailDeletePresentationAuthority(
+        const fasticc::EditCommitPostAction& action,
+        std::uint64_t authority,
+        const std::wstring& source) {
+        if (!pendingThumbnailDeletePresentation_) return;
+        const std::wstring expectedPath = action.path.empty() ? source : action.path;
+        if (action.kind != fasticc::EditCommitPostActionKind::DeleteSource ||
+            authority == 0u || expectedPath.empty() ||
+            !SamePath(pendingThumbnailDeletePresentation_->path, expectedPath)) {
+            pendingThumbnailDeletePresentation_.reset();
+            return;
+        }
+        pendingThumbnailDeletePresentation_->authority = authority;
+    }
+
+    void CancelPostCommitActionAuthority() {
         pendingThumbnailDeletePresentation_.reset();
         postCommitActionAuthority_.Cancel();
+    }
+
+    void CancelPendingPostCommitActions() {
+        CancelPostCommitActionAuthority();
         recipeSave_.CancelPostActions();
     }
 
@@ -47577,7 +47600,7 @@ void RefreshUiFeedbackTicker() {
         if (!recipeSave_.ArmDrainPostAction(
                 MakePostCommitAction(fasticc::EditCommitPostActionKind::CloseWindow),
                 authority)) {
-            postCommitActionAuthority_.Cancel();
+            CancelPostCommitActionAuthority();
             return false;
         }
         if (closeDrainOverlayLease_.Valid()) {
@@ -47615,17 +47638,25 @@ void RefreshUiFeedbackTicker() {
     void ExecutePostCommitAction(
         const fasticc::EditCommitPostAction& action,
         const std::wstring& source,
-        const std::wstring& output) {
+        const std::wstring& output,
+        std::uint64_t authority = 0u) {
         if (action.kind == fasticc::EditCommitPostActionKind::None) return;
         const std::wstring effectivePath = ResolvePostCommitActionPath(action, source, output);
         switch (action.kind) {
             case fasticc::EditCommitPostActionKind::OpenExternalEditor:
                 RequestExternalEditorLaunch(effectivePath);
                 break;
-            case fasticc::EditCommitPostActionKind::DeleteSource:
-                DeletePhotoAsset(effectivePath, false, -1, CompareRole::Original, pendingThumbnailDeletePresentation_.has_value());
+            case fasticc::EditCommitPostActionKind::DeleteSource: {
+                const bool useThumbnailPresentation =
+                    pendingThumbnailDeletePresentation_.has_value() &&
+                    authority != 0u &&
+                    pendingThumbnailDeletePresentation_->authority == authority &&
+                    SamePath(pendingThumbnailDeletePresentation_->path, effectivePath);
+                DeletePhotoAsset(
+                    effectivePath, false, -1, CompareRole::Original, useThumbnailPresentation);
                 pendingThumbnailDeletePresentation_.reset();
                 break;
+            }
             case fasticc::EditCommitPostActionKind::Navigate:
                 if (action.index >= 0 &&
                     static_cast<std::uint64_t>(action.index) < files_.size()) {
@@ -47652,7 +47683,7 @@ void RefreshUiFeedbackTicker() {
         if (authority == 0u || !postCommitActionAuthority_.Matches(authority)) return;
         if (!sourceToken.MatchesSubmission(generation, revision, source)) return;
         postCommitActionAuthority_.Complete(authority);
-        ExecutePostCommitAction(action, source, output);
+        ExecutePostCommitAction(action, source, output, authority);
     }
 
     fasticc::EditCommitRequest MakeSessionSaveCommitRequest(bool overwriteRequested) const {
