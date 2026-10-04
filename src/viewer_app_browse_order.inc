@@ -200,7 +200,6 @@
             }
         }
         if (HasPendingNavigationSteps()) {
-            explorerOrderNavigationValidated_ = true;
             ProcessPendingNavigationIntent();
         } else QueueAdjacentPrefetch();
     }
@@ -233,7 +232,7 @@
             : std::optional<std::wstring>(L"");
     }
 
-    bool MaybeExtendExplorerOrder(int direction, bool validateOnly = false) {
+    bool MaybeExtendExplorerOrder(int direction) {
         RetireStaleExplorerOrderPending();
         const auto& window = folderBrowse_.OrderWindow();
         if (!window.usable() || explorerOrderPending_) return false;
@@ -246,7 +245,7 @@
         const auto distance = forward ? window.windowEndIndex - found->explorerIndex - 1u
             : found->explorerIndex - window.windowStartIndex;
         const bool hasMore = forward ? window.windowEndIndex < window.totalItemCount : window.windowStartIndex > 0;
-        if (!validateOnly && (!hasMore || distance > 96u)) return false;
+        if (!hasMore || distance > 96u) return false;
         auto work = folderBrowse_.OrderContext();
         if (work.generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(work.ticket)) {
@@ -261,7 +260,7 @@
             }
         }
         work.request.extend = true;
-        work.request.validateOnly = validateOnly;
+        work.request.validateOnly = false;
         work.request.extendForward = forward;
         work.request.previousWindowStartIndex = window.windowStartIndex;
         work.request.previousWindowEndIndex = window.windowEndIndex;
@@ -285,7 +284,6 @@
         if (steps.empty()) return;
 
         if (steps.size() == 1) {
-            explorerOrderNavigationValidated_ = true;
             Navigate(steps.front());
             return;
         }

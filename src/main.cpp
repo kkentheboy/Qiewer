@@ -32467,7 +32467,6 @@ void RefreshUiFeedbackTicker() {
             : L"";
         folderBrowse_.SetOrderSource(order.request.sourceWindowHandle);
         order.request.discoverDirectorySource = folderBrowse_.TakeDirectoryOrderSource() && !candidateWindowAlive;
-        explorerOrderNavigationValidated_ = false;
         folderBrowse_.SetOrderContext(order);
         if (request.sortMode == fasticc::BrowseSortMode::FollowExplorer &&
             BrowseContentKindForPath(path) == BrowseContentKind::Image2D &&
@@ -37639,7 +37638,7 @@ void RefreshUiFeedbackTicker() {
             // During startup the browse list is intentionally seeded with only
             // the requested file.  Never drop the first navigation merely
             // because the deferred folder scan has not reached its worker yet.
-            pendingInitialNavigationDirection_ = direction;
+            QueuePendingNavigationStep(direction);
             if (folderBrowse_.DeferredFolderScanGeneration() != 0u) {
                 // User intent outranks the first-frame IO deferral.  Dispatch the
                 // scan immediately so a missing/delayed NAV_DISPLAY cannot stall
@@ -37662,22 +37661,16 @@ void RefreshUiFeedbackTicker() {
                 *toolbarRotationAutoSave_.deferredTarget < files_.size()
             ? *toolbarRotationAutoSave_.deferredTarget
             : currentIndex_;
-        if (explorerOrderPending_ && (!folderBrowse_.OrderWindow().usable() || pendingInitialNavigationDirection_ != 0) &&
+        if (explorerOrderPending_ && (!folderBrowse_.OrderWindow().usable() || HasPendingNavigationSteps()) &&
             (folderBrowse_.OrderContext().request.sourceWindowHandle != 0u ||
                 folderBrowse_.OrderContext().request.discoverDirectorySource)) {
-            pendingInitialNavigationDirection_ = direction;
-            return;
-        }
-        const bool validated = std::exchange(explorerOrderNavigationValidated_, false);
-        if (!validated && fasticc::AdvanceBrowseNavigation(navigationState_, direction, GetTickCount64()).burstCount <= 1 &&
-                MaybeExtendExplorerOrder(direction, true)) {
-            pendingInitialNavigationDirection_ = direction;
+            QueuePendingNavigationStep(direction);
             return;
         }
         MaybeExtendExplorerOrder(direction);
         const auto explorerTarget = ExplorerNeighbourPath(files_[navigationBase], direction < 0 ? -1 : 1);
         if (explorerTarget && explorerTarget->empty() && explorerOrderPending_) {
-            pendingInitialNavigationDirection_ = direction;
+            QueuePendingNavigationStep(direction);
             return;
         }
         if (explorerTarget && explorerTarget->empty()) {
@@ -37685,11 +37678,18 @@ void RefreshUiFeedbackTicker() {
             fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
         }
         size_t target = navigationBase;
+        bool targetResolved = false;
         if (explorerTarget && !explorerTarget->empty()) {
-            if (const auto index = NavigationIndexForPath(*explorerTarget)) target = *index;
-        } else for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
-            target = fasticc::WrapBrowseIndex(target, files_.size(), direction);
-            if (BrowseContentKindForPath(files_[target]) == targetKind) break;
+            if (const auto index = NavigationIndexForPath(*explorerTarget)) {
+                target = *index;
+                targetResolved = true;
+            }
+        }
+        if (!targetResolved) {
+            for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
+                target = fasticc::WrapBrowseIndex(target, files_.size(), direction);
+                if (BrowseContentKindForPath(files_[target]) == targetKind) break;
+            }
         }
         if (target == currentIndex_) {
             if (DeferToolbarRotationNavigation(target)) return;
@@ -57935,7 +57935,6 @@ private:
     std::uint64_t explorerOrderPendingGeneration_ = 0u;
     std::uint64_t explorerOrderPendingSerial_ = 0u;
     std::uint64_t explorerOrderWorkSerial_ = 0u;
-    bool explorerOrderNavigationValidated_ = false;
     std::wstring explorerSourceAnchorPath_;
     std::size_t explorerSourceAnchorIndex_ = fasticc::kExplorerOrderWindowInvalidIndex;
     bool fitMode_ = true;
