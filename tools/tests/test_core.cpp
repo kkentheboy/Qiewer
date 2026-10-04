@@ -303,7 +303,7 @@ fasticc::DecodedImage MakeGrayDistribution(
 void TestBrowseRuntime() {
     using fasticc::AdvanceBrowseNavigation;
     using fasticc::BrowseNavigationState;
-    using fasticc::BuildDirectionalPrefetchOffsets;
+    using fasticc::BuildSettledWorkingSetOffsets;
     using fasticc::WrapBrowseIndex;
 
     BrowseNavigationState state{};
@@ -321,13 +321,13 @@ void TestBrowseRuntime() {
     humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2250u, 300u);
     CHECK(humanBurst.burstCount == 2 && humanBurst.fast);
 
-    CHECK(BuildDirectionalPrefetchOffsets(1, false, 4u, 1u, 2u) ==
+    CHECK(BuildSettledWorkingSetOffsets(1, 4u, 1u) ==
         std::vector<int>({1, -1, 2, 3, 4}));
-    CHECK(BuildDirectionalPrefetchOffsets(-1, false, 4u, 1u, 2u) ==
+    CHECK(BuildSettledWorkingSetOffsets(-1, 4u, 1u) ==
         std::vector<int>({-1, 1, -2, -3, -4}));
-    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u) ==
+    CHECK(BuildSettledWorkingSetOffsets(1, 2u, 1u) ==
         std::vector<int>({1, -1, 2}));
-    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u, 0u) ==
+    CHECK(BuildSettledWorkingSetOffsets(1, 2u, 0u) ==
         std::vector<int>({1, 2}));
 
     CHECK(WrapBrowseIndex(0u, 5u, -1) == 4u);
