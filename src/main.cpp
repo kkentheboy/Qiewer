@@ -40556,13 +40556,21 @@ void RefreshUiFeedbackTicker() {
             ShowToast(L"没有可撤销的打码操作");
             return;
         }
-        const std::size_t before = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        // Redact is modal: Ctrl+Z may only consume nodes created after entry.
+        // Numeric indexes are not an authority because a rewritten redo branch
+        // can reuse an index for a different history node.
+        if (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() ==
+            redactSessionHistoryStartNodeId_) {
+            ShowToast(L"没有可撤销的打码操作");
+            return;
+        }
+        const std::uint64_t before = editWorkspaceRuntime_.Session().CurrentHistoryNodeId();
         UndoEditSessionState();
-        if (before == editWorkspaceRuntime_.Session().CurrentHistoryIndex()) {
+        if (before == editWorkspaceRuntime_.Session().CurrentHistoryNodeId()) {
             ShowToast(L"没有可撤销的打码操作");
         } else {
-            redactSessionApplied_ = editWorkspaceRuntime_.Session().CurrentHistoryIndex() >
-                redactSessionHistoryStartIndex_;
+            redactSessionApplied_ = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() !=
+                redactSessionHistoryStartNodeId_;
         }
     }
 
@@ -40650,8 +40658,8 @@ void RefreshUiFeedbackTicker() {
         const bool existingRedactSession = editWorkspaceRuntime_.Session().Active() &&
             SamePath(editWorkspaceRuntime_.SourcePath(), redactSource);
         redactSessionUsesDocument_ = existingRedactSession || EnsureQuickRasterEditSession();
-        redactSessionHistoryStartIndex_ = redactSessionUsesDocument_
-            ? editWorkspaceRuntime_.Session().CurrentHistoryIndex() : 0u;
+        redactSessionHistoryStartNodeId_ = redactSessionUsesDocument_
+            ? editWorkspaceRuntime_.Session().CurrentHistoryNodeId() : 0u;
         if (!redactSessionUsesDocument_) {
             ShowToast(CurrentSourcePath().empty()
                 ? L"当前剪贴板图片无法建立编辑会话"
@@ -40713,8 +40721,8 @@ void RefreshUiFeedbackTicker() {
         bool restored = false;
         if (redactSessionUsesDocument_) {
             if (editWorkspaceRuntime_.Session().Active() &&
-                editWorkspaceRuntime_.Session().CurrentHistoryIndex() != redactSessionHistoryStartIndex_) {
-                editWorkspaceRuntime_.Session().JumpToHistory(redactSessionHistoryStartIndex_);
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != redactSessionHistoryStartNodeId_) {
+                editWorkspaceRuntime_.Session().JumpToHistoryNode(redactSessionHistoryStartNodeId_);
             }
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
             RefreshEditSessionPreview();
@@ -40722,7 +40730,7 @@ void RefreshUiFeedbackTicker() {
         }
         redactSessionApplied_ = false;
         redactSessionUsesDocument_ = false;
-        redactSessionHistoryStartIndex_ = 0u;
+        redactSessionHistoryStartNodeId_ = 0u;
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -40737,8 +40745,8 @@ void RefreshUiFeedbackTicker() {
             SetWorkspaceMode(WorkspaceMode::Normal);
             if (redactSessionUsesDocument_) {
                 if (editWorkspaceRuntime_.Session().Active() &&
-                    editWorkspaceRuntime_.Session().CurrentHistoryIndex() != redactSessionHistoryStartIndex_) {
-                    editWorkspaceRuntime_.Session().JumpToHistory(redactSessionHistoryStartIndex_);
+                    editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != redactSessionHistoryStartNodeId_) {
+                    editWorkspaceRuntime_.Session().JumpToHistoryNode(redactSessionHistoryStartNodeId_);
                 }
                 dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
                 RefreshEditSessionPreview();
@@ -40748,7 +40756,7 @@ void RefreshUiFeedbackTicker() {
         }
         redactSessionApplied_ = false;
         redactSessionUsesDocument_ = false;
-        redactSessionHistoryStartIndex_ = 0u;
+        redactSessionHistoryStartNodeId_ = 0u;
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -44040,9 +44048,16 @@ void RefreshUiFeedbackTicker() {
             ShowToast(L"当前抠像会话没有可撤销步骤");
             return;
         }
+        // Chroma owns only the history created after tool entry. Do not let a
+        // modal Ctrl+Z cross into edits that existed before Chroma was opened.
+        if (editWorkspaceRuntime_.Session().CurrentHistoryNodeId() ==
+            chromaSessionHistoryStartNodeId_) {
+            ShowToast(L"当前抠像会话没有可撤销步骤");
+            return;
+        }
         UndoEditSessionState();
-        chromaSessionChanged_ = editWorkspaceRuntime_.Session().CurrentHistoryIndex() >
-            chromaSessionHistoryStartIndex_;
+        chromaSessionChanged_ = editWorkspaceRuntime_.Session().CurrentHistoryNodeId() !=
+            chromaSessionHistoryStartNodeId_;
     }
 
     void CancelPendingChromaAction() {
@@ -44144,8 +44159,8 @@ void RefreshUiFeedbackTicker() {
         const bool existingChromaSession = editWorkspaceRuntime_.Session().Active() &&
             SamePath(editWorkspaceRuntime_.SourcePath(), chromaSource);
         chromaSessionUsesDocument_ = existingChromaSession || EnsureQuickRasterEditSession();
-        chromaSessionHistoryStartIndex_ = chromaSessionUsesDocument_
-            ? editWorkspaceRuntime_.Session().CurrentHistoryIndex() : 0u;
+        chromaSessionHistoryStartNodeId_ = chromaSessionUsesDocument_
+            ? editWorkspaceRuntime_.Session().CurrentHistoryNodeId() : 0u;
         if (!chromaSessionUsesDocument_) {
             ShowToast(CurrentSourcePath().empty()
                 ? L"当前剪贴板图片无法建立编辑会话"
@@ -44215,8 +44230,8 @@ void RefreshUiFeedbackTicker() {
         chromaCombineMode_ = ChromaCombineMode::Replace;
         if (chromaSessionUsesDocument_) {
             if (editWorkspaceRuntime_.Session().Active() &&
-                editWorkspaceRuntime_.Session().CurrentHistoryIndex() != chromaSessionHistoryStartIndex_) {
-                editWorkspaceRuntime_.Session().JumpToHistory(chromaSessionHistoryStartIndex_);
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != chromaSessionHistoryStartNodeId_) {
+                editWorkspaceRuntime_.Session().JumpToHistoryNode(chromaSessionHistoryStartNodeId_);
             }
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         }
@@ -44227,9 +44242,9 @@ void RefreshUiFeedbackTicker() {
         chromaSessionOriginal_.reset();
         chromaSessionBaseline_.reset();
         chromaSessionUsesDocument_ = false;
-        chromaSessionHistoryStartIndex_ = 0u;
+        chromaSessionHistoryStartNodeId_ = 0u;
         redactSessionUsesDocument_ = false;
-        redactSessionHistoryStartIndex_ = 0u;
+        redactSessionHistoryStartNodeId_ = 0u;
         LayoutToolbarButtons();
         UpdateToolbarState();
         UpdateTitle();
@@ -44242,8 +44257,8 @@ void RefreshUiFeedbackTicker() {
         ClearChromaPendingPreview();
         if (chromaSessionUsesDocument_) {
             if (!chromaSessionChanged_ && editWorkspaceRuntime_.Session().Active() &&
-                editWorkspaceRuntime_.Session().CurrentHistoryIndex() != chromaSessionHistoryStartIndex_) {
-                editWorkspaceRuntime_.Session().JumpToHistory(chromaSessionHistoryStartIndex_);
+                editWorkspaceRuntime_.Session().CurrentHistoryNodeId() != chromaSessionHistoryStartNodeId_) {
+                editWorkspaceRuntime_.Session().JumpToHistoryNode(chromaSessionHistoryStartNodeId_);
             }
             dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
         }
@@ -44261,7 +44276,7 @@ void RefreshUiFeedbackTicker() {
         chromaSessionBaseline_.reset();
         chromaSessionChanged_ = false;
         chromaSessionUsesDocument_ = false;
-        chromaSessionHistoryStartIndex_ = 0u;
+        chromaSessionHistoryStartNodeId_ = 0u;
         LayoutToolbarButtons();
         UpdateToolbarState();
         UpdateTitle();
@@ -45184,11 +45199,29 @@ void RefreshUiFeedbackTicker() {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    bool RetireCleanQuickRasterSessionForLegacyHistory() {
+        if (!editWorkspaceRuntime_.Session().Active() || editWorkspaceRuntime_.Active() ||
+            editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
+            return false;
+        }
+        const std::wstring originalDiskPath = editWorkspaceRuntime_.ResetWorkspace();
+        if (!originalDiskPath.empty()) DeleteUndoBackupFile(originalDiskPath);
+        return true;
+    }
+
     void UndoLastEdit() {
         if (CaptureControlledInputAction(L"Undo")) return;
         if (editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.Active()) {
-            UndoEditSessionState();
-            return;
+            if (editWorkspaceRuntime_.Session().CanUndo()) {
+                UndoEditSessionState();
+                return;
+            }
+            // A clean quick Session at its first node no longer owns Undo. Hand
+            // control back to an older disk/delete boundary instead of swallowing
+            // Ctrl+Z forever. Retiring the exhausted Session prevents its redo
+            // branch from being replayed on top of a restored older disk state.
+            const bool hasOlderLegacyUndo = !undoStack_.empty() || !deletedAssetUndoStack_.empty();
+            if (!hasOlderLegacyUndo || !RetireCleanQuickRasterSessionForLegacyHistory()) return;
         }
         DisarmInvertToggle();
         DisarmFlipToggle();
@@ -45331,8 +45364,13 @@ void RefreshUiFeedbackTicker() {
     void RedoLastEdit() {
         if (CaptureControlledInputAction(L"Redo")) return;
         if (editWorkspaceRuntime_.Session().Active() && !editWorkspaceRuntime_.Active()) {
-            RedoEditSessionState();
-            return;
+            if (editWorkspaceRuntime_.Session().CanRedo()) {
+                RedoEditSessionState();
+                return;
+            }
+            // Symmetric boundary: an exhausted clean quick Session must not hide
+            // an older ordinary redo record.
+            if (redoStack_.empty() || !RetireCleanQuickRasterSessionForLegacyHistory()) return;
         }
         DisarmInvertToggle();
         DisarmFlipToggle();
@@ -46488,6 +46526,7 @@ void RefreshUiFeedbackTicker() {
                 quickEditAction_ = QuickEditAction::None;
             }
             const bool exitAfterSave = commitMatches && sameSession &&
+                editWorkspaceRuntime_.Active() &&
                 commitRequest.exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess;
             if (exitAfterSave) {
                 // Auto-exit belongs to the exact immutable submitted snapshot.
@@ -46795,6 +46834,19 @@ void RefreshUiFeedbackTicker() {
         ExecutePostCommitAction(action, source, output);
     }
 
+    fasticc::EditCommitRequest MakeSessionSaveCommitRequest(bool overwriteRequested) const {
+        fasticc::EditCommitRequest request = overwriteRequested
+            ? fasticc::EditCommitRequest::InteractiveSave()
+            : fasticc::EditCommitRequest::SaveCopy();
+        // A quick Session lives in browse mode, so there is no workspace exit
+        // transaction to run after publication. The overwrite and disk-Undo
+        // policies remain identical to an interactive workspace save.
+        if (!editWorkspaceRuntime_.Active()) {
+            request.exitPolicy = fasticc::EditCommitExitPolicy::StayInWorkspace;
+        }
+        return request;
+    }
+
     bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {}) {
         if (CaptureControlledInputAction(L"Save")) return true;
         const bool notifyUser = request.notifyUser;
@@ -46854,9 +46906,8 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         if (sessionSave) {
-            fasticc::EditCommitRequest commitRequest = overwriteRequested
-                ? fasticc::EditCommitRequest::InteractiveSave()
-                : fasticc::EditCommitRequest::SaveCopy();
+            fasticc::EditCommitRequest commitRequest =
+                MakeSessionSaveCommitRequest(overwriteRequested);
             commitRequest.notifyUser = notifyUser;
             commitRequest.postAction = request.postAction;
             return QueueEditCommit(commitRequest);
@@ -57384,7 +57435,7 @@ private:
     bool redactGestureActive_ = false;
     bool redactSessionApplied_ = false;
     bool redactSessionUsesDocument_ = false;
-    std::size_t redactSessionHistoryStartIndex_ = 0u;
+    std::uint64_t redactSessionHistoryStartNodeId_ = 0u;
     std::vector<fasticc::RedactPoint> redactGesturePoints_;
     bool redactRightLoopTracking_ = false;
     std::vector<D2D1_POINT_2F> redactRightLoopTrail_;
@@ -57612,7 +57663,7 @@ private:
     std::shared_ptr<DecodedImage> chromaPendingPreview_;
     ID2D1Bitmap* chromaPreviewBitmap_ = nullptr;
     bool chromaSessionUsesDocument_ = false;
-    std::size_t chromaSessionHistoryStartIndex_ = 0u;
+    std::uint64_t chromaSessionHistoryStartNodeId_ = 0u;
 
     std::vector<std::wstring> startupComparePaths_;
     bool startupCompareStarted_ = false;

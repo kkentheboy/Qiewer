@@ -743,6 +743,18 @@ bool EditSession::JumpToHistory(std::size_t index) {
     return true;
 }
 
+bool EditSession::JumpToHistoryNode(std::uint64_t historyNodeId) {
+    if (!active_ || historyNodeId == 0u) return false;
+    for (std::size_t index = 0u; index < undo_.size(); ++index) {
+        if (undo_[index].historyNodeId == historyNodeId) return JumpToHistory(index);
+    }
+    std::size_t chronologicalIndex = undo_.size();
+    for (auto it = redo_.rbegin(); it != redo_.rend(); ++it, ++chronologicalIndex) {
+        if (it->historyNodeId == historyNodeId) return JumpToHistory(chronologicalIndex);
+    }
+    return false;
+}
+
 void EditSession::MarkSaved() {
     if (!active_) return;
     savedState_ = state_;
