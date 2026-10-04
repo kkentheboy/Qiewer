@@ -202,7 +202,7 @@
             splitDragPointerOffset_ = pointerCoordinate - (splitDragBefore_.start + splitDragBefore_.end) / 2;
             splitInteractionState_ = SplitInteractionState::DraggingBoundary;
             splitCandidateVisible_ = false;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::SplitDrag);
             return true;
         }
         if (!SplitPointInsideImage(x, y)) return true;
@@ -213,7 +213,7 @@
         splitCandidateAnchor_ = splitCandidateOrientation_ == fasticc::SplitOrientation::Horizontal
             ? static_cast<int>(std::lround(point.y)) : static_cast<int>(std::lround(point.x));
         splitInteractionState_ = SplitInteractionState::PendingClick;
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::SplitDrag);
         return true;
     }
 
@@ -284,7 +284,7 @@
                 *splitDragBoundaryIndex_, splitDragBefore_, splitDragPreview_);
             splitDragBoundaryIndex_.reset();
             splitInteractionState_ = SplitInteractionState::Idle;
-            if (GetCapture() == hwnd_) ReleaseCapture();
+            EndPointerInteraction();
             SyncSplitControlsAfterSessionChange();
             UpdateSplitHover(x, y);
             return true;
@@ -303,13 +303,13 @@
                 SyncSplitControlsAfterSessionChange();
             }
             splitInteractionState_ = SplitInteractionState::Idle;
-            if (GetCapture() == hwnd_) ReleaseCapture();
+            EndPointerInteraction();
             UpdateSplitHover(x, y);
             return true;
         }
         if (splitInteractionState_ == SplitInteractionState::Panning) {
             splitInteractionState_ = SplitInteractionState::Idle;
-            if (GetCapture() == hwnd_) ReleaseCapture();
+            EndPointerInteraction();
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             UpdateSplitHover(x, y);
             return true;
@@ -800,7 +800,7 @@
         splitPreparing_ = false;
         splitExporting_ = false;
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
-        if (GetCapture() == hwnd_) ReleaseCapture();
+        EndPointerInteraction();
         splitSourceImage_.reset();
         splitSession_.Reset({});
         splitInteractionState_ = SplitInteractionState::Idle;

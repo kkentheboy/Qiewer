@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 namespace fasticc {
 
 struct ToolbarRectF {
@@ -18,7 +20,12 @@ enum class ToolbarLayoutMode {
     Sequence,
     Chroma,
     Edit,
-    Operation,
+    QuickEdit,
+    Ocr,
+    Compression,
+    Split,
+    Redact,
+    Crop,
 };
 
 struct ToolbarLayoutInput {
@@ -41,5 +48,18 @@ struct ToolbarLayout {
 // Pure geometry equivalent of ViewerApp's ToolbarPanelBaseRect/ToolbarPanelRect.
 // The owner remains responsible for mode detection, DPI conversion and animation timing.
 ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept;
+
+struct ToolbarButtonSpec {
+    unsigned int id = 0;
+    bool visible = false;
+    bool enabled = true;
+    bool checked = false;
+};
+
+struct ToolbarPresentationSpec {
+    ToolbarLayoutMode mode = ToolbarLayoutMode::Normal;
+    bool hidden = false;
+    std::vector<ToolbarButtonSpec> buttons;
+};
 
 }  // namespace fasticc

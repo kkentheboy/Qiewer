@@ -22,7 +22,10 @@ ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept {
 
     float desiredWidthDip = 700.0f;
     switch (input.mode) {
-        case ToolbarLayoutMode::Edit: desiredWidthDip = 390.0f; break;
+        case ToolbarLayoutMode::Edit:
+        case ToolbarLayoutMode::QuickEdit:
+            desiredWidthDip = 390.0f;
+            break;
         case ToolbarLayoutMode::Sequence: desiredWidthDip = 760.0f; break;
         case ToolbarLayoutMode::Chroma: desiredWidthDip = 720.0f; break;
         case ToolbarLayoutMode::AdvancedPreview:
@@ -32,7 +35,11 @@ ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept {
         case ToolbarLayoutMode::Compare:
         case ToolbarLayoutMode::PdfReading:
         case ToolbarLayoutMode::PdfPageSelection:
-        case ToolbarLayoutMode::Operation:
+        case ToolbarLayoutMode::Ocr:
+        case ToolbarLayoutMode::Compression:
+        case ToolbarLayoutMode::Split:
+        case ToolbarLayoutMode::Redact:
+        case ToolbarLayoutMode::Crop:
         default:
             break;
     }

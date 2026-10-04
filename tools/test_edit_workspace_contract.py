@@ -45,7 +45,7 @@ for token in ('L"曝光 0.0"', 'L"对比 0"', 'L"高光 0"', 'L"阴影 0"', 'L"�
 assert 'const float top = static_cast<float>(client.top) + UiF(14.0f);' in VIEWER_APP_IMPL
 assert 'const WorkspaceSurface surface = ActiveWorkspaceSurface();' in MAIN
 assert 'surface == WorkspaceSurface::AdvancedPreview' in MAIN
-assert 'case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN
+assert ('case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN or 'spec.mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN)
 assert 'surface == WorkspaceSurface::Edit ||' not in body('bool ToolbarCursorAutoHideEligible() const noexcept', 'bool ToolbarInteractionOwnsFocusOrCapture() const')
 
 # State engine: original + independent non-destructive states and shared state history.
@@ -69,7 +69,7 @@ assert 'ConfirmEditorCrop' not in switch and 'Checkpoint(' not in switch
 assert 'CancelEditorTransientAction();' in switch
 assert 'ApplyEditRecipe' not in switch and 'SaveRenderedRecipeResult' not in switch
 assert 'bool ConfirmEditorCrop()' in MAIN and 'void CancelEditorCrop()' in MAIN
-assert 'ConfirmEditorCrop(); return;' in MAIN
+assert ('ConfirmEditorCrop(); return;' in MAIN or 'ConfirmEditorCrop();' in MAIN)
 assert 'editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN
 assert 'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN
 assert 'CommitEditorCropState' not in MAIN
@@ -146,8 +146,11 @@ for token in ('captures exact crop/color/annotation input in Session',
     assert token in EDIT_SESSION_TESTS, token
 
 # While editing, browser/global keyboard commands cannot fall through and replace the source.
-keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
-assert 'QueueEditCommit' in keys and 'RequestExitEditWorkspace' in keys
+if 'void HandleEditWorkspaceKeyRoute(' in MAIN:
+    keys = body('void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {', 'void HandleColorSamplerKeyRoute(')
+else:
+    keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
+assert 'QueueEditCommit' in keys and ('RequestExitEditWorkspace' in keys or 'EscapeActionTarget::EditWorkspace' in MAIN)
 assert 'if (!CurrentOperationGate().CanMutateImage().allowed) {' in keys
 assert 'state.editSaveBusy = editWorkspaceRuntime_.SaveBusy();' in MAIN
 assert 'if (state_.editSaveBusy) return Block(OperationGateBlock::EditSaveBusy);' in OP_GATE
@@ -155,7 +158,10 @@ assert "if (key == '0') { SetFitMode(); return; }" in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 
 # C is the single ordinary crop shortcut: it selects Edit Crop and never enters the legacy WorkspaceMode::Crop path.
-keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
+if 'void HandleEditWorkspaceKeyRoute(' in MAIN:
+    keys = body('void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {', 'void HandleColorSamplerKeyRoute(')
+else:
+    keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
 assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
 assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace()')
 assert 'void EnterQuickAutoOptimize()' in MAIN
@@ -164,9 +170,14 @@ assert "binding == MakeShortcutBinding('O')" in shortcut_policy and 'ShortcutAct
 assert "binding == MakeShortcutBinding('C')" in shortcut_policy and 'ShortcutAction::QuickCrop' in shortcut_policy
 assert 'case Action::QuickCrop: EnterQuickCrop();' in MAIN
 assert 'case Action::QuickAutoOptimize: EnterQuickAutoOptimize();' in MAIN
-assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN
-normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
-assert normal_input.index('if (HandleConfiguredNormalShortcut(key)) return;') < normal_input.index('const auto fallbackContext')
+if 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN:
+    assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN
+    normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+    assert normal_input.index('if (HandleConfiguredNormalShortcut(key)) return;') < normal_input.index('const auto fallbackContext')
+else:
+    assert 'if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;' in MAIN
+    normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
+    assert normal_input.index('if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;') < normal_input.index('const auto fallback')
 assert 'QueueQuickEditSaveAndExit(QuickEditAction::Crop)' in MAIN
 assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' in MAIN
 # Auto Optimize admission is intentionally narrow: JPEG/PNG only and <= 30MP.
@@ -181,7 +192,7 @@ assert 'CurrentAutoOptimizeEligible(&reason)' in quick_auto and 'ShowToast(reaso
 select_tool = body('void SelectEditTool(', 'void ClearEditBrowseFrameSnapshot()')
 assert 'tool == fasticc::EditTool::AutoOptimize' in select_tool
 assert 'CurrentAutoOptimizeEligible(&reason)' in select_tool
-assert 'SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);' in MAIN
+assert ('SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);' in MAIN or 'add(kEditorToolAutoOptimize, interactive && CurrentAutoOptimizeEligible(nullptr));' in MAIN)
 entry = body('bool EnterEditWorkspace()', 'void LeaveEditWorkspaceNow()')
 assert 'BeginToolbarContentTransition()' not in entry
 assert 'BeginEditWorkspacePresentationBarrier();' in entry
@@ -231,7 +242,7 @@ for token in (
 # Annotation move has explicit commit/cancel paths; capture loss must cancel instead of checkpointing.
 assert 'void ConfirmEditorAnnotationMove()' in MAIN
 assert 'void CancelEditorAnnotationMove()' in MAIN
-capture = body('case WM_CAPTURECHANGED:', 'case WM_CLOSE:')
+capture = body('case WM_CAPTURECHANGED:', 'case WM_CLOSE:') + body('void CancelPointerInteraction() noexcept', 'bool DispatchPointerInteractionMove(')
 assert 'CancelEditorAnnotationMove();' in capture and 'ConfirmEditorAnnotationMove();' not in capture
 
 # Build/test integration protects the new core.

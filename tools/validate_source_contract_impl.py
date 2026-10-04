@@ -988,8 +988,12 @@ def main() -> int:
                   "kButtonChromaAdd", "kButtonChromaSubtract", "ChromaCombineMode::Subtract"):
         if token not in main_cpp:
             failures.append(f"4.5.9 UI/navigation regression: missing {token}")
-    if ("sequenceActive ||" not in main_cpp or "normalWorkspace &&" not in main_cpp or
-            "sequenceSourceReady && !dirty_" not in main_cpp):
+    sequence_gated_459 = (
+        ("sequenceActive ||" in main_cpp and "normalWorkspace &&" in main_cpp and "sequenceSourceReady && !dirty_" in main_cpp) or
+        ("case fasticc::ToolbarLayoutMode::Sequence:" in main_cpp and "add(kButtonSequence);" in main_cpp and
+         "sequenceSourceReady && !dirty_" in main_cpp)
+    )
+    if not sequence_gated_459:
         failures.append("sequence button is not gated by decoded/static current-source readiness while still allowing buffer-mode exit")
     for token in ("BuildNormalThumbnailBrowserLayout", "normalThumbnailBrowserState_.scrollRow",
                   "layout.visibleRows", "layout.visibleCapacity"):
@@ -1086,7 +1090,8 @@ def main() -> int:
     if "ChromaLastCombineMode" not in settings_cpp or "chromaLastCombineMode" not in settings_header:
         failures.append("chroma +/- last-mode persistence is missing")
     toolbar_4511 = extract_function(main_cpp, "void UpdateToolbarState()")
-    if "chromaToolMode_ != ChromaToolMode::None" not in toolbar_4511:
+    toolbar_spec_4511 = extract_function(main_cpp, "fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()")
+    if "chromaToolMode_ != ChromaToolMode::None" not in toolbar_4511 and "chromaToolMode_ != ChromaToolMode::None" not in toolbar_spec_4511:
         failures.append("chroma +/- buttons are not disabled until Global/Local is active")
     set_tool_4511 = extract_function(main_cpp, "void SetChromaToolMode(")
     set_combine_4511 = extract_function(main_cpp, "void SetChromaCombineMode(")
@@ -1104,7 +1109,11 @@ def main() -> int:
     navigate_4511 = extract_function(main_cpp, "void Navigate(int direction)")
     navigate_chroma_locked = "IsChromaMode()" in navigate_4511 or (
         "CanNavigate()" in navigate_4511 and "state_.chromaMode" in operation_gate_cpp)
-    if "IsChromaMode()" not in handle_key_4511 or not navigate_chroma_locked:
+    handle_key_chroma_locked = (
+        "IsChromaMode()" in handle_key_4511 or
+        ("ResolveKeyRoute" in handle_key_4511 and "ctx.chromaActive = IsChromaMode()" in main_cpp)
+    )
+    if not handle_key_chroma_locked or not navigate_chroma_locked:
         failures.append("keyboard/navigation is not locked during chroma sessions")
     if "WM_LBUTTONDBLCLK" not in main_cpp or "CropRectToScreen()" not in main_cpp or \
             "ConfirmCrop();" not in main_cpp:
@@ -1474,13 +1483,18 @@ def main() -> int:
     if "ComparePaneShowsThumbnailBrowser(pane)" not in compare_browser_prefetch or "layout.visibleCapacity" not in compare_browser_prefetch:
         failures.append("compare viewport thumbnail prefetch no longer follows visible pane cells")
     layout_4512 = extract_function(main_cpp, "void LayoutToolbarButtons()")
-    if (
-        "const WorkspaceMode effectiveMode = EffectiveWorkspaceMode()" not in layout_4512
-        or "const WorkspaceSurface surface = ActiveWorkspaceSurface()" not in layout_4512
-        or "const bool compareWorkspace = surface == WorkspaceSurface::Compare || surface == WorkspaceSurface::CompareThumbnailBrowser" not in layout_4512
-        or "if (compareWorkspace)" not in layout_4512
-        or "if (normal)" not in layout_4512
-    ):
+    toolbar_spec_4512 = extract_function(main_cpp, "fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()")
+    compare_isolated_4512 = (
+        ("const WorkspaceMode effectiveMode = EffectiveWorkspaceMode()" in layout_4512 and
+         "const WorkspaceSurface surface = ActiveWorkspaceSurface()" in layout_4512 and
+         "if (compareWorkspace)" in layout_4512 and "if (normal)" in layout_4512) or
+        ("effectiveMode == WorkspaceMode::Compare" in toolbar_spec_4512 and
+         "surface == WorkspaceSurface::Compare" in toolbar_spec_4512 and
+         "spec.mode = fasticc::ToolbarLayoutMode::Compare;" in toolbar_spec_4512 and
+         "const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;" in layout_4512 and
+         "if (compareWorkspace)" in layout_4512 and "if (normal)" in layout_4512)
+    )
+    if not compare_isolated_4512:
         failures.append("compare/normal toolbars are not isolated by the unified workspace mode")
     if "DrawCurrentImageInfo" not in main_cpp or "FormatFileSize" not in main_cpp:
         failures.append("bottom-right resolution/file-size overlay is missing")
@@ -1662,9 +1676,16 @@ def main() -> int:
         failures.append("4.5.19 combined auto-optimize component pass missing")
     if "cancelled, false" not in main_cpp:
         failures.append("4.5.19 auto-optimize worker still creates unused display planes")
-    if ("sequenceActive ||" not in sequence_state_4519 or
-            "normalWorkspace &&" not in sequence_state_4519 or
-            "sequenceSourceReady" not in sequence_state_4519):
+    sequence_spec_4519 = extract_function(main_cpp, "fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec()")
+    sequence_exit_safe_4519 = (
+        ("sequenceActive ||" in sequence_state_4519 and
+         "normalWorkspace &&" in sequence_state_4519 and
+         "sequenceSourceReady" in sequence_state_4519) or
+        ("case fasticc::ToolbarLayoutMode::Sequence:" in sequence_spec_4519 and
+         "add(kButtonSequence);" in sequence_spec_4519 and
+         "sequenceSourceReady" in sequence_spec_4519)
+    )
+    if not sequence_exit_safe_4519:
         failures.append("4.5.19 sequence exit button can still be disabled by workspace gating")
     settings_h_quality = (SRC / "settings.h").read_text(encoding="utf-8")
     if ("quickJpegQuality = 90" not in settings_h_quality or
@@ -2078,6 +2099,8 @@ def main() -> int:
     toolbar_uses_stable_edit_presentation = (
         "IsCurrentImageVisuallyEditable()" in toolbar_4531 or
         ("CanPresentEditControls()" in toolbar_4531 and
+         "state.currentImageVisuallyEditable = IsCurrentImageVisuallyEditable()" in main_cpp) or
+        ("BuildToolbarPresentationSpec()" in toolbar_4531 and
          "state.currentImageVisuallyEditable = IsCurrentImageVisuallyEditable()" in main_cpp))
     if not toolbar_uses_stable_edit_presentation:
         failures.append("4.5.31 toolbar still flickers on foreground decode state")
@@ -2145,7 +2168,16 @@ def main() -> int:
         if token not in png_worker_4532:
             failures.append(f"4.5.32 PNG worker timeout guard missing: {token}")
     handle_key_4532 = extract_function(main_cpp, "void HandleKey(")
-    if "compression_.busy && key == VK_ESCAPE" not in handle_key_4532:
+    input_route_policy_cpp = read_text_if_present(SRC / "input_route_policy.cpp")
+    compression_esc_cancellable = (
+        "compression_.busy && key == VK_ESCAPE" in handle_key_4532 or
+        ("ResolveEscapeAction" in handle_key_4532 and
+         "ctx.compressionBusy = compression_.busy;" in main_cpp and
+         "if (ctx.compressionBusy) return EscapeActionTarget::CompressionBusy;" in input_route_policy_cpp and
+         "case fasticc::EscapeActionTarget::CompressionBusy:" in main_cpp and
+         "CancelCompression();" in main_cpp)
+    )
+    if not compression_esc_cancellable:
         failures.append("active compression is not cancellable with ESC")
     cancel_compression_4532 = extract_function(main_cpp, "void CancelCompression(")
     for token in ("CancelOverlayLeasesOfKind", "compression_.Clear()"):

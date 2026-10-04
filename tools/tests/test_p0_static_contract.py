@@ -107,7 +107,8 @@ check('s.preferredMode=AdvancedPreviewMode::Hdr360' in probe,
       'advanced button state cannot route HDR/EXR/PIC to HDR360')
 check('image.suggestedEquirectangular = true;' in session,
       'explicit HDR360 entry does not opt a valid HDR image into panorama inspection')
-check('SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && previewButtonState.enabled);' in main,
+check(('SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && previewButtonState.enabled);' in main or
+       'add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);' in main),
       'main toolbar does not enable Advanced button from capability state')
 
 # AI/PSD share shell grammar for common controls and avoid ordinary whole-workspace erase.

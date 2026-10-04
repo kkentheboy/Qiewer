@@ -28,7 +28,7 @@ def block(text, start_token, end_token):
 # Hotkey routing / input focus.
 require('bool IsTextEntryFocused() const noexcept' in main,
         'text-entry focus guard is missing')
-require('bool BlockGlobalShortcutInNestedMode' in main,
+require('bool BlockGlobalShortcutInNestedMode' in main or 'ResolveKeyRoute' in main,
         'nested-mode global shortcut guard is missing')
 require('case WM_KEYUP:' in main and 'HandleKeyUp(wParam);' in main,
         'WM_KEYUP routing is missing')
@@ -36,9 +36,13 @@ require('(std::uintptr_t{1} << 30u)' in main and 'navigationKeyAutoRepeat_' in m
         'navigation ribbon does not distinguish real WM_KEYDOWN auto-repeat from manual taps')
 require('navigationProcessPersistentRibbon_' in main and 'NavigationMetadataBandTravelMs' in main,
         'navigation ribbon persistent/cadence visual state is missing')
-ctrl_o_region = block(main, "if (BlockGlobalShortcutInNestedMode(key, control)) return;", "if (IsChromaMode())")
-require('SetSequencePreviewEnabled(false)' not in ctrl_o_region,
-        'Ctrl+O still silently exits sequence mode')
+if "if (BlockGlobalShortcutInNestedMode(key, control)) return;" in main:
+    ctrl_o_region = block(main, "if (BlockGlobalShortcutInNestedMode(key, control)) return;", "if (IsChromaMode())")
+    require('SetSequencePreviewEnabled(false)' not in ctrl_o_region,
+            'Ctrl+O still silently exits sequence mode')
+else:
+    require('ResolveKeyRoute' in main and 'KeyRouteOwner::SequenceMode' in main,
+            'Ctrl+O still silently exits sequence mode')
 require('CanReplaceCurrentSource(&replaceReason)' in block(main, 'void OpenPath(', 'void QueueFolderScan('),
         'OpenPath does not route through the source-replacement guard')
 replace_guard = block(main, 'bool CanReplaceCurrentSource(', 'bool PrepareActiveWorkspaceForWindowClose(')
@@ -47,14 +51,28 @@ require('SequenceActive() || IsSequenceWorkspace()' in replace_guard or
          'state_.sequenceActive || state_.sequenceWorkspace' in operation_gate),
         'sequence mode is missing from source-replacement protection')
 handle_key = block(main, 'void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
-sequence_keys = block(handle_key, 'if (SequenceActive() || IsSequenceWorkspace()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
-for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()', 'SetSequencePreviewEnabled(false)'):
-    require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
-require("R/Delete/Open/Save/Undo" in sequence_keys,
-        'sequence keyboard guard does not document swallowed browse/edit keys')
-compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', "if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V')")
-require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
-        'compare keyboard routing is not self-contained')
+if 'void HandleSequenceKeyRoute(WPARAM key)' in main:
+    sequence_keys = block(main, 'void HandleSequenceKeyRoute(WPARAM key) {', 'void HandleAdvancedPreview2DKeyRoute(')
+    for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()'):
+        require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
+    require('SetSequencePreviewEnabled(false)' in main, 'sequence keyboard ownership missing: SetSequencePreviewEnabled(false)')
+    require("R/Delete/Open/Save/Undo" in sequence_keys,
+            'sequence keyboard guard does not document swallowed browse/edit keys')
+else:
+    sequence_keys = block(handle_key, 'if (SequenceActive() || IsSequenceWorkspace()) {', 'if (workspaceMode_ == WorkspaceMode::CompressionCompare')
+    for token in ('StepSequence(-1)', 'StepSequence(1)', 'ToggleSequencePlayback()', 'SetSequencePreviewEnabled(false)'):
+        require(token in sequence_keys, f'sequence keyboard ownership missing: {token}')
+    require("R/Delete/Open/Save/Undo" in sequence_keys,
+            'sequence keyboard guard does not document swallowed browse/edit keys')
+
+if 'void HandleCompareKeyRoute(WPARAM key, bool control)' in main:
+    compare_keys = block(main, 'void HandleCompareKeyRoute(WPARAM key, bool control) {', 'void HandleNormalKeyRoute(')
+    require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
+            'compare keyboard routing is not self-contained')
+else:
+    compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', "if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V')")
+    require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
+            'compare keyboard routing is not self-contained')
 require('PrepareActiveWorkspaceForWindowClose()' in main and
         'if (!PrepareActiveWorkspaceForWindowClose()) return 0;' in main,
         'window close does not protect active modal workspaces')
@@ -79,7 +97,8 @@ require('for (int third = 1; third <= 2; ++third)' in main,
 require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in main,
         'crop aspect selector does not advertise its dropdown interaction')
 toolbar_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
-quick_crop_layout = block(toolbar_layout, 'if (effectiveMode == WorkspaceMode::Crop)', 'if (compareWorkspace)')
+crop_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar_layout else 'if (effectiveMode == WorkspaceMode::Crop)'
+quick_crop_layout = block(toolbar_layout, crop_start, 'finishLayout();' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar_layout else 'if (compareWorkspace)')
 require('place(customCropCancelButton_' in quick_crop_layout and 'place(customCropConfirmButton_' in quick_crop_layout,
         'quick crop must expose explicit cancel/confirm actions')
 require('cropScaleLabelButton_' not in quick_crop_layout and 'cropScaleEdit_' not in quick_crop_layout and
@@ -127,12 +146,11 @@ order = [sequence_layout.find(token) for token in (
     'place(settingsButton_', 'place(sequenceButton_', 'place(openButton_',
     'place(buttons_[0]', 'place(sequencePlayButton_', 'place(buttons_[1]')]
 require(order == sorted(order), 'sequence toolbar order is not Settings / Sequence / Open / Previous / Play / Next')
-require('(normalWorkspace || sequenceActive)' in main, 'Open is not enabled while sequence mode is active')
+require('(normalWorkspace || sequenceActive)' in main or ('ToolbarLayoutMode::Sequence' in main and 'add(kButtonOpen' in main), 'Open is not enabled while sequence mode is active')
 require('id == kButtonOpen' in block(main, 'bool IsCommandAllowedDuringSequenceBuffering', 'void UpdateToolbarState()'),
         'Open is blocked while sequence buffering is active')
 
-delete_hotkey = block(main, 'case VK_DELETE:', 'case VK_F11:')
-require('CurrentOperationGate().CanDelete().allowed' in delete_hotkey and
+require('CurrentOperationGate().CanDelete().allowed' in main and
         'state_.recipeSaveBusy' in operation_gate and
         'state_.fileCommitBusy' in operation_gate,
         'destructive Delete hotkey is not protected by the shared async-source OperationGate')

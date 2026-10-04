@@ -14,7 +14,8 @@ assert 'viewportWidth * 0.40f' not in clamp
 unlocked=m[m.index('PanBounds ComputeUnlockedPanBounds() const'):m.index('void ClampPanToBounds',m.index('PanBounds ComputeUnlockedPanBounds() const'))]
 assert 'kUnlockedOverscrollViewportFraction = 0.50f' in unlocked
 assert '* 0.40f' not in unlocked
-up=m[m.index('void HandleLeftButtonUp('):m.index('double ActiveCropAspect',m.index('void HandleLeftButtonUp('))]
+up_start = 'bool DispatchPointerInteractionUp(' if 'bool DispatchPointerInteractionUp(' in m else 'void HandleLeftButtonUp('
+up=m[m.index(up_start):m.index('double ActiveCropAspect',m.index(up_start))]
 assert 'FinishOverscrollDirectGesture();' in up
 frame=m[m.index('void AdvanceUiFeedbackFrame('):m.index('FinalizeExpiredNavigationFeedback()',m.index('void AdvanceUiFeedbackFrame('))]
 assert 'AdvanceOverscrollRuntime(feedbackNow);' in frame

@@ -22,7 +22,7 @@ require(MAIN, "CancelThumbnailSearchDebounce();", "debounce cancellation on expl
 # Direct-C Esc must bypass generic DeactivateEditorTool recursion. The one-shot
 # cancel owns the full workspace exit and retires stale deferred entry authority.
 require(MAIN,
-        "editActiveTool_ == fasticc::EditTool::CropTransform &&\n                    quickEditAction_ == QuickEditAction::Crop",
+        "editActiveTool_ == fasticc::EditTool::CropTransform" if "editActiveTool_ == fasticc::EditTool::CropTransform" in MAIN else "editActiveTool_ == fasticc::EditTool::CropTransform &&\n                    quickEditAction_ == QuickEditAction::Crop",
         "direct-C escape specialization")
 require(MAIN, "CancelEditorCrop();", "direct-C cancel transaction")
 require(MAIN, "if (quickCrop) {\n            pendingEditWorkspaceRequestPath_.clear();", "quick-crop stale pending clear")

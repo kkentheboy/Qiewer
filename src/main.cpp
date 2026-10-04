@@ -47,6 +47,7 @@
 #include "toolbar_layout.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
+#include "input_route_policy.h"
 #include "tiled_presentation_layout.h"
 #include "split_geometry.h"
 #include "win32_dialogs.h"
@@ -8858,6 +8859,13 @@ private:
 
             case WM_KILLFOCUS:
                 fileDetailsToggleKeyDown_ = false;
+                // Keyboard focus loss is also a hard boundary for a captured
+                // canvas gesture. Do not leave a drag/pan owner armed while the
+                // user switches windows or focus moves outside the viewer.
+                if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+                    CancelPointerInteraction();
+                    if (GetCapture() == hwnd_) ReleaseCapture();
+                }
                 break;
 
             case WM_ACTIVATE:
@@ -9488,10 +9496,14 @@ private:
             case WM_RBUTTONDOWN:
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (ocrBoxSelectionActive_) {
-                    if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
-                    ocrBoxSelectionActive_ = false;
-                    ocrBoxDragging_ = false;
-                    InvalidateImageViewport();
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
+                        CancelPointerInteraction();
+                        if (GetCapture() == hwnd_) ReleaseCapture();
+                    } else {
+                        ocrBoxSelectionActive_ = false;
+                        ocrBoxDragging_ = false;
+                        InvalidateImageViewport();
+                    }
                     ShowToast(L"已取消框选识别");
                     return 0;
                 }
@@ -9505,7 +9517,7 @@ private:
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewOrbiting_ = true;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     ActivateModelRealtimeFromInteraction();
                     return 0;
                 }
@@ -9517,7 +9529,7 @@ private:
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewOrbiting_ = true;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
@@ -9534,32 +9546,10 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (DispatchPointerInteractionRightUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
                 if (colorSamplerActive_) return 0;
-                if (redactRightLoopTracking_) {
-                    EndRedactRightLoopGesture(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
-                    suppressNextContextMenu_ = true;
-                    return 0;
-                }
-                if (HandleTemporaryGroupRightButtonUp(
-                        GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                    return 0;
-                }
                 break;
 
             case WM_LBUTTONDBLCLK: {
@@ -9754,7 +9744,7 @@ private:
                     ocrBoxDragging_ = true;
                     ocrBoxStart_ = POINT{x, y};
                     ocrBoxCurrent_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::OcrBox);
                     return 0;
                 }
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) {
@@ -9764,7 +9754,7 @@ private:
                         pdfPageSelectionDragMoved_ = false;
                         pdfPageSelectionDragStart_ = POINT{x, y};
                         pdfPageSelectionDragCurrent_ = POINT{x, y};
-                        SetCapture(hwnd_);
+                        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfSelection);
                     }
                     return 0;
                 }
@@ -9778,7 +9768,9 @@ private:
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(advancedPreviewLightOrbiting_
+                        ? fasticc::PointerInteractionOwner::AdvancedPreviewLight
+                        : fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     ActivateModelRealtimeFromInteraction();
                     return 0;
                 }
@@ -9787,7 +9779,9 @@ private:
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(advancedPreviewLightOrbiting_
+                        ? fasticc::PointerInteractionOwner::AdvancedPreviewLight
+                        : fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     return 0;
                 }
                 if (advancedPreviewHost_.Browse2DActive()) {
@@ -9801,7 +9795,7 @@ private:
                         advancedPreviewLightOrbiting_ = false;
                         advancedPreviewPanning_ = true;
                         advancedPreviewLastPoint_ = POINT{x, y};
-                        SetCapture(hwnd_);
+                        BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewPan);
                         return 0;
                     }
                 }
@@ -9823,27 +9817,11 @@ private:
                 toolbarTracking.hwndTrack = hwnd_;
                 TrackMouseEvent(&toolbarTracking);
                 UpdateToolbarAutoHideFromCursor();
+                // A captured interaction owns Move before any hover/presentation path.
+                if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
-                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
-                    ocrBoxCurrent_ = POINT{x, y};
-                    InvalidateImageViewport();
-                    return 0;
-                }
-                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
-                    pdfPageSelectionDragCurrent_ = POINT{x, y};
-                    const int threshold = std::max(4, static_cast<int>(Ui(4)));
-                    pdfPageSelectionDragMoved_ =
-                        std::abs(x - pdfPageSelectionDragStart_.x) >= threshold ||
-                        std::abs(y - pdfPageSelectionDragStart_.y) >= threshold;
-                    InvalidateImageViewport();
-                    return 0;
-                }
                 if (normalThumbnailBrowserState_.visible) {
                     UpdateThumbnailChromePointer(x, y);
-                    if (normalThumbnailMarqueeActive_) {
-                        UpdateNormalThumbnailMarqueeSelection(x, y);
-                        return 0;
-                    }
                     const auto thumbnailChrome = BuildNormalThumbnailBrowserChromeLayout();
                     if ((normalThumbnailFilterExpanded_ || normalThumbnailSortExpanded_) &&
                         IsPointInsideRect(thumbnailChrome.popupPanel, static_cast<float>(x), static_cast<float>(y))) {
@@ -9859,10 +9837,6 @@ private:
                 }
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     UpdateThumbnailChromePointer(x, y);
-                    if (normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
-                        UpdateCompareThumbnailMarqueeSelection(x, y);
-                        return 0;
-                    }
                     const int browserPane = ComparePaneAtPoint(x, y);
                     if (browserPane >= 0 && ComparePaneShowsThumbnailBrowser(browserPane)) {
                         const auto chrome = BuildCompareThumbnailBrowserChromeLayout(browserPane);
@@ -9880,46 +9854,10 @@ private:
                     }
                     UpdateCompareThumbnailBrowserHover(x, y);
                 }
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                    advancedPreviewLastPoint_ = POINT{x, y};
-                    // The first model gesture may be what promotes the static model
-                    // card into realtime 3D. Preserve that gesture while the GPU
-                    // surface is preparing instead of silently discarding it.
-                    if (advancedPreviewLightOrbiting_) {
-                        pendingModelLightOrbitDx_ += dx;
-                        pendingModelLightOrbitDy_ += dy;
-                    } else if (advancedPreviewOrbiting_) {
-                        pendingModelOrbitDx_ += dx;
-                        pendingModelOrbitDy_ += dy;
-                    }
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    if (advancedPreviewOrbiting_ || advancedPreviewLightOrbiting_ || advancedPreviewPanning_) {
-                        const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                        const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                        advancedPreviewLastPoint_ = POINT{x, y};
-                        if (advancedPreviewLightOrbiting_) advancedPreviewHost_.OrbitLight(dx, dy);
-                        else if (advancedPreviewOrbiting_) advancedPreviewHost_.Orbit(dx, dy);
-                        else advancedPreviewHost_.Pan(dx, dy);
-                    }
-                    return 0;
-                }
-                if (advancedPreviewHost_.Browse2DActive() && advancedPreviewPanning_) {
-                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
-                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
-                    advancedPreviewLastPoint_ = POINT{x, y};
-                    advancedPreviewHost_.Pan(dx, dy);
-                    return 0;
-                }
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) return 0;
+                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) {
                     UpdateColorSampler(x, y);
-                    return 0;
-                }
-                if (redactRightLoopTracking_) {
-                    UpdateRedactRightLoopGesture(x, y);
                     return 0;
                 }
                 if (UpdateTemporaryGroupMouseMove(x, y, wParam)) return 0;
@@ -9936,122 +9874,23 @@ private:
             case WM_LBUTTONUP: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
-                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    ocrBoxDragging_ = false;
-                    ocrBoxSelectionActive_ = false;
-                    InvalidateImageViewport();
-                    const float x0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.x), x));
-                    const float x1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.x), x));
-                    const float y0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.y), y));
-                    const float y1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.y), y));
-                    if (x1 - x0 >= 6.0f && y1 - y0 >= 6.0f && currentImage_) {
-                        const D2D1_RECT_F destination = DestinationRect();
-                        const float destWidth = std::max(0.0001f, destination.right - destination.left);
-                        const float destHeight = std::max(0.0001f, destination.bottom - destination.top);
-                        const float u0 = std::clamp((x0 - destination.left) / destWidth, 0.0f, 1.0f);
-                        const float u1 = std::clamp((x1 - destination.left) / destWidth, 0.0f, 1.0f);
-                        const float v0 = std::clamp((y0 - destination.top) / destHeight, 0.0f, 1.0f);
-                        const float v1 = std::clamp((y1 - destination.top) / destHeight, 0.0f, 1.0f);
-                        if (u1 - u0 >= 0.005f && v1 - v0 >= 0.005f) {
-                            std::vector<fasticc::RedactPoint> region;
-                            region.push_back({u0, v0});
-                            region.push_back({u1, v0});
-                            region.push_back({u1, v1});
-                            region.push_back({u0, v1});
-                            RequestOcrForRegion(std::move(region));
-                            return 0;
-                        }
-                    }
-                    ShowToast(L"框选区域太小，已取消");
-                    return 0;
-                }
-                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
-                    pdfPageSelectionDragCurrent_ = POINT{x, y};
-                    const RECT drag = PdfPageSelectionDragRect();
-                    const bool moved = pdfPageSelectionDragMoved_ ||
-                        std::abs(x - pdfPageSelectionDragStart_.x) >= std::max(4, static_cast<int>(Ui(4))) ||
-                        std::abs(y - pdfPageSelectionDragStart_.y) >= std::max(4, static_cast<int>(Ui(4)));
-                    if (moved) SelectPdfPagesInMarquee(drag);
-                    else TogglePdfPageSelectionAtPoint(x, y);
-                    ResetPdfPageSelectionDrag();
-                    return 0;
-                }
+                if (DispatchPointerInteractionUp(x, y)) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     normalThumbnailPointerDown_ = false;
-                    if (normalThumbnailMarqueeActive_) EndNormalThumbnailMarquee();
                     if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
                     return 0;
                 }
-                if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
-                    EndThumbnailMarquee();
-                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
-                    return 0;
-                }
-                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
-                if (advancedPreviewHost_.AdvancedActive()) {
-                    advancedPreviewOrbiting_ = false;
-                    advancedPreviewLightOrbiting_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
-                if (advancedPreviewHost_.Browse2DActive() && advancedPreviewPanning_) {
-                    advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
-                    return 0;
-                }
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) return 0;
+                if (advancedPreviewHost_.AdvancedActive()) return 0;
                 if (colorSamplerActive_) return 0;
-                HandleLeftButtonUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
                 return 0;
             }
 
             case WM_CAPTURECHANGED: {
+                CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
-                if (normalThumbnailMarqueeActive_) {
-                    normalThumbnailMarqueeActive_ = false;
-                    compareThumbnailMarqueePane_ = -1;
-                    normalThumbnailMarqueeBaseSelection_.clear();
-                }
                 normalThumbnailSimilarityRerankPending_ = false;
-                if (ocrBoxDragging_) {
-                    ocrBoxDragging_ = false;
-                    ocrBoxSelectionActive_ = false;
-                    InvalidateImageViewport();
-                }
-                if (pdfPageSelectionDragging_ || pdfPageSelectionDragMoved_) {
-                    ResetPdfPageSelectionDrag(false);
-                }
-                if (sequenceSession_.Scrubbing()) {
-                    sequenceSession_.EndScrub();
-                    SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
-                    RefreshSequencePlaybackMode();
-                }
-                if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
-                const bool lostViewportPan = panning_ || compareSession_.Panning();
-                advancedPreviewOrbiting_ = false;
-                advancedPreviewLightOrbiting_ = false;
-                advancedPreviewPanning_ = false;
-                panning_ = false;
-                gesturePanActive_ = false;
-                FinishOverscrollDirectGesture();
-                compareSession_.SetPanning(false);
-                cropDragMode_ = CropDragMode::None;
-                redactGestureActive_ = false;
-                redactGesturePoints_.clear();
-                redactRightLoopTracking_ = false;
-                redactRightLoopTrail_.clear();
-                ResetTemporaryGroupPointerState(false);
                 splitHoverBoundary_.reset();
-                HandleSplitCaptureChanged();
-                if (lostViewportPan && !windowMinimized_) {
-                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                    ArmViewportInteractionSettle(80u);
-                }
                 return 0;
             }
 
@@ -10821,25 +10660,11 @@ private:
         }
         RECT client{};
         GetClientRect(hwnd_, &client);
-        const bool chromaMode = IsChromaMode();
-        const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        fasticc::ToolbarLayoutMode mode = fasticc::ToolbarLayoutMode::Normal;
-        switch (surface) {
-            case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit; break;
-            case WorkspaceSurface::Sequence: mode = fasticc::ToolbarLayoutMode::Sequence; break;
-            case WorkspaceSurface::Compare:
-            case WorkspaceSurface::CompareThumbnailBrowser: mode = fasticc::ToolbarLayoutMode::Compare; break;
-            case WorkspaceSurface::PdfReading: mode = fasticc::ToolbarLayoutMode::PdfReading; break;
-            case WorkspaceSurface::PdfPageSelection: mode = fasticc::ToolbarLayoutMode::PdfPageSelection; break;
-            case WorkspaceSurface::AdvancedPreview: mode = fasticc::ToolbarLayoutMode::AdvancedPreview; break;
-            case WorkspaceSurface::Operation: mode = fasticc::ToolbarLayoutMode::Operation; break;
-            case WorkspaceSurface::Image:
-            case WorkspaceSurface::ThumbnailBrowser:
-            case WorkspaceSurface::ExternalEdit:
-            default: break;
-        }
-        if (chromaMode) mode = fasticc::ToolbarLayoutMode::Chroma;
-        const bool pbrToolbar = surface == WorkspaceSurface::AdvancedPreview && advancedPreviewHost_.AdvancedActive() &&
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        const auto mode = toolbarSpec.mode;
+        const bool chromaMode = mode == fasticc::ToolbarLayoutMode::Chroma;
+        const bool pbrToolbar = mode == fasticc::ToolbarLayoutMode::AdvancedPreview &&
+            advancedPreviewHost_.AdvancedActive() &&
             advancedPreviewHost_.ToolbarProfile() == qiewer::preview::PreviewToolbarProfile::Pbr;
         const auto layout = fasticc::BuildToolbarLayout(fasticc::ToolbarLayoutInput{
             fasticc::ToolbarRectF{static_cast<float>(client.left), static_cast<float>(client.top),
@@ -15991,7 +15816,7 @@ void RefreshUiFeedbackTicker() {
         if (control != TemporaryGroupControl::None) {
             temporaryGroupPressedControl_ = control;
             temporaryGroupPointer_ = POINT{x, y};
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupLeft);
             return true;
         }
         const auto index = TemporaryGroupIndexAtPoint(x, y);
@@ -16002,7 +15827,7 @@ void RefreshUiFeedbackTicker() {
             temporaryGroupPressMoved_ = false;
             temporaryGroupDragging_ = false;
             temporaryGroupDropPane_ = -1;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupLeft);
             return true;
         }
         return TemporaryGroupPanelContainsPoint(x, y);
@@ -16054,13 +15879,13 @@ void RefreshUiFeedbackTicker() {
             if (index) {
                 temporaryGroupRightPressedIndex_ = index;
                 temporaryGroupPointer_ = POINT{x, y};
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
             }
             if (TemporaryGroupPanelContainsPoint(x, y)) {
                 temporaryGroupRightPanelConsumed_ = true;
                 temporaryGroupPointer_ = POINT{x, y};
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
                 return true;
             }
         }
@@ -16082,7 +15907,7 @@ void RefreshUiFeedbackTicker() {
             sourceBitmap->AddRef();
             temporaryGroupGestureBitmap_ = sourceBitmap;
         }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::TemporaryGroupRight);
         return true;
     }
 
@@ -16745,11 +16570,13 @@ void RefreshUiFeedbackTicker() {
     void SetWorkspaceMode(WorkspaceMode nextMode) {
         if (workspaceMode_ == nextMode) return;
         fileDetailsToggleKeyDown_ = false;
-        // A workspace boundary is also a pointer-state boundary. If a mode switch
-        // happens while Windows capture is still owned by the canvas, releasing it
-        // first runs WM_CAPTURECHANGED while the old workspace is still active and
-        // lets that tool finish/cancel cleanly. Hover state is never allowed to
-        // carry into the next surface.
+        // A workspace boundary is also a pointer-state boundary. Cancel the
+        // authoritative owner while the old workspace is still active, then release
+        // native capture. WM_CAPTURECHANGED may follow, but owner cleanup is already
+        // complete and cannot depend on message ordering.
+        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            CancelPointerInteraction();
+        }
         if (GetCapture() == hwnd_) ReleaseCapture();
         ResetOverscrollRuntime(false);
         ClearCrossWorkspaceHoverState();
@@ -16850,15 +16677,15 @@ void RefreshUiFeedbackTicker() {
             // clears this phase before laying out the committed new mode.
             return;
         }
-        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
-        const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        const bool sequenceActive = surface == WorkspaceSurface::Sequence;
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        const auto toolbarMode = toolbarSpec.mode;
+        const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const D2D1_RECT_F panel = ToolbarPanelRect();
         const int buttonSize = Ui(kButtonSize);
         const int gap = Ui(static_cast<int>(kButtonGap));
         const int groupGap = gap;
-        const bool chromaExpanded = effectiveMode == WorkspaceMode::Chroma && chromaParametersVisible_;
-        const bool pdfExpanded = pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && PdfToolbarUsesTwoRows();
+        const bool chromaExpanded = toolbarMode == fasticc::ToolbarLayoutMode::Chroma && chromaParametersVisible_;
+        const bool pdfExpanded = toolbarMode == fasticc::ToolbarLayoutMode::PdfReading && PdfToolbarUsesTwoRows();
         const int rowY = static_cast<int>(std::lround(
             (sequenceActive || chromaExpanded || pdfExpanded) ? panel.bottom - UiF(37.0f) : panel.top + UiF(5.0f)));
         bool layoutChanged = false;
@@ -16877,17 +16704,29 @@ void RefreshUiFeedbackTicker() {
         auto place = [&layoutChanged](HWND control, int x, int y, int width, int height) {
             layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
         };
-        const bool isAdvancedSurface = surface == WorkspaceSurface::AdvancedPreview;
-        auto finishLayout = [this, &layoutChanged, &desiredVisibility, isAdvancedSurface]() {
+        const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
+        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &toolbarSpec, isAdvancedSurface]() {
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
-            for (const auto& [control, visible] : desiredVisibility) {
+            for (const auto& [control, layoutVisible] : desiredVisibility) {
+                bool specVisible = true;
+                const int controlId = GetDlgCtrlID(control);
+                if (controlId > 0) {
+                    const auto projected = std::find_if(
+                        toolbarSpec.buttons.begin(), toolbarSpec.buttons.end(),
+                        [controlId](const fasticc::ToolbarButtonSpec& button) {
+                            return button.id == static_cast<unsigned int>(controlId);
+                        });
+                    if (projected != toolbarSpec.buttons.end()) {
+                        specVisible = projected->visible;
+                    }
+                }
                 const bool ownedByToolbarSnapshot = !isAdvancedSurface && snapshotAnimating && std::any_of(
                     toolbarAnimationControls_.begin(), toolbarAnimationControls_.end(),
                     [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
                 layoutChanged = SetControlVisibleIfChanged(
                     control, !ownedByToolbarSnapshot && !hideForWindowMoveSize &&
-                        startupControlsVisible_ && visible) || layoutChanged;
+                        startupControlsVisible_ && layoutVisible && specVisible) || layoutChanged;
             }
             // Never resize the top-level window to satisfy toolbar minimum width
             // from inside the OS move/size loop. Besides adding hitching, that can
@@ -16897,14 +16736,14 @@ void RefreshUiFeedbackTicker() {
             if (layoutChanged) InvalidateToolbarPanel();
         };
 
-        const bool chroma = effectiveMode == WorkspaceMode::Chroma;
-        const bool compression = effectiveMode == WorkspaceMode::CompressionCompare;
-        const bool compareWorkspace = surface == WorkspaceSurface::Compare || surface == WorkspaceSurface::CompareThumbnailBrowser;
-        const bool split = effectiveMode == WorkspaceMode::Split;
-        const bool redact = effectiveMode == WorkspaceMode::Redact;
-        const bool advancedPreview = surface == WorkspaceSurface::AdvancedPreview;
-        const bool normal = surface == WorkspaceSurface::Image || surface == WorkspaceSurface::ThumbnailBrowser ||
-            effectiveMode == WorkspaceMode::Crop;
+        const bool chroma = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
+        const bool compression = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
+        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
+        const bool split = toolbarMode == fasticc::ToolbarLayoutMode::Split;
+        const bool redact = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
+        const bool advancedPreview = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
+        const bool normal = toolbarMode == fasticc::ToolbarLayoutMode::Normal ||
+            toolbarMode == fasticc::ToolbarLayoutMode::Crop;
 
         for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
                 previewExitButton_, previewOpenButton_, previewFitButton_, previewResetButton_,
@@ -16947,7 +16786,7 @@ void RefreshUiFeedbackTicker() {
         // so z-order alone cannot prevent the browsing buttons from painting on
         // top of the editor. Apply the collected hidden state and stop before the
         // normal-image branch can make those controls visible again.
-        if (AiElementEditActive() || PsdQuickEditActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
             EnsureEditorWorkspaceControls();
             const int exitWidth = Ui(54);
             const int edgeInset = Ui(8);
@@ -16961,12 +16800,12 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (ocrOverlay_.UsesSplitWorkspace()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Ocr) {
             finishLayout();
             return;
         }
 
-        if (editWorkspaceRuntime_.Active()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {
             EnsureEditorWorkspaceControls();
             const bool presentationReady = editWorkspacePresentationReady_;
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
@@ -17083,7 +16922,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (pdfRuntime_.DocumentActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::PdfReading ||
+            toolbarMode == fasticc::ToolbarLayoutMode::PdfPageSelection) {
             EnsurePdfControls();
             const int panelWidth = std::max(1, static_cast<int>(std::lround(panel.right - panel.left)));
             auto compressedWidths = [&](std::initializer_list<int> dips, int minimumDip = 26) {
@@ -17327,7 +17167,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (effectiveMode == WorkspaceMode::Crop) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {
             EnsureCustomCropControls();
             show(customCropConfirmButton_, true);
             show(customCropCancelButton_, true);
@@ -17658,7 +17498,274 @@ void RefreshUiFeedbackTicker() {
             id == kButtonNext || id == kButtonSequenceLoop;
     }
 
+    fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const {
+        fasticc::ToolbarPresentationSpec spec;
+        spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
+
+        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
+        const WorkspaceSurface surface = ActiveWorkspaceSurface();
+        if (AiElementEditActive() || PsdQuickEditActive()) {
+            spec.mode = fasticc::ToolbarLayoutMode::QuickEdit;
+        } else if (ocrOverlay_.UsesSplitWorkspace()) {
+            spec.mode = fasticc::ToolbarLayoutMode::Ocr;
+        } else if (editWorkspaceRuntime_.Active()) {
+            spec.mode = fasticc::ToolbarLayoutMode::Edit;
+        } else if (pdfRuntime_.DocumentActive()) {
+            spec.mode = pdfRuntime_.PageSelectionActive()
+                ? fasticc::ToolbarLayoutMode::PdfPageSelection
+                : fasticc::ToolbarLayoutMode::PdfReading;
+        } else if (surface == WorkspaceSurface::AdvancedPreview) {
+            spec.mode = fasticc::ToolbarLayoutMode::AdvancedPreview;
+        } else if (effectiveMode == WorkspaceMode::Compare ||
+                   surface == WorkspaceSurface::Compare ||
+                   surface == WorkspaceSurface::CompareThumbnailBrowser) {
+            spec.mode = fasticc::ToolbarLayoutMode::Compare;
+        } else if (effectiveMode == WorkspaceMode::Sequence ||
+                   surface == WorkspaceSurface::Sequence) {
+            spec.mode = fasticc::ToolbarLayoutMode::Sequence;
+        } else if (effectiveMode == WorkspaceMode::Chroma) {
+            spec.mode = fasticc::ToolbarLayoutMode::Chroma;
+        } else if (effectiveMode == WorkspaceMode::CompressionCompare) {
+            spec.mode = fasticc::ToolbarLayoutMode::Compression;
+        } else if (effectiveMode == WorkspaceMode::Split) {
+            spec.mode = fasticc::ToolbarLayoutMode::Split;
+        } else if (effectiveMode == WorkspaceMode::Redact) {
+            spec.mode = fasticc::ToolbarLayoutMode::Redact;
+        } else if (effectiveMode == WorkspaceMode::Crop) {
+            spec.mode = fasticc::ToolbarLayoutMode::Crop;
+        } else {
+            spec.mode = fasticc::ToolbarLayoutMode::Normal;
+        }
+
+        auto add = [&spec](UINT id, bool enabled = true, bool checked = false) {
+            spec.buttons.push_back(fasticc::ToolbarButtonSpec{
+                static_cast<unsigned int>(id), true, enabled, checked});
+        };
+
+        const fasticc::OperationGate operationGate = CurrentOperationGate();
+        switch (spec.mode) {
+            case fasticc::ToolbarLayoutMode::QuickEdit:
+                add(kEditorExit);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Ocr:
+                // OCR split owns a separate command strip, so the main toolbar
+                // intentionally projects no buttons while this surface is active.
+                break;
+
+            case fasticc::ToolbarLayoutMode::Edit: {
+                const bool interactive = operationGate.CanMutateImage().allowed;
+                const bool canCommit = operationGate.CanCommit().allowed;
+                add(kEditorToolAutoOptimize, interactive && CurrentAutoOptimizeEligible(nullptr));
+                add(kEditorToolColor, interactive);
+                add(kEditorToolCrop, interactive);
+                add(kEditorToolMask, interactive);
+                add(kEditorToolAnnotation, interactive);
+                add(kEditorExit, interactive);
+                add(kEditorSave, canCommit && editWorkspaceRuntime_.Session().HasUnsavedChanges());
+                add(kEditorSaveCopy, canCommit);
+                add(kEditorUndo, interactive && editWorkspaceRuntime_.Session().CanUndo());
+                add(kEditorRedo, interactive && editWorkspaceRuntime_.Session().CanRedo());
+                if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
+                    add(kEditorAutoReset, interactive && CurrentAutoOptimizeEligible(nullptr));
+                } else if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
+                    add(kEditorColorInvert, interactive);
+                    add(kEditorColorReset, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                    add(kButtonCropAspectMenu, interactive);
+                    add(kButtonCropAspectLock, interactive, cropAspectLock_);
+                    add(kEditorCropReset, interactive);
+                    add(kEditorCropCancel, interactive);
+                    add(kEditorCropConfirm, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::Mask) {
+                    add(kEditorMaskReset, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
+                    add(kEditorAnnotationMove, interactive, editorAnnotationMoveMode_);
+                    add(kEditorAnnotationDeleteLast,
+                        interactive && !editWorkspaceRuntime_.Session().State().annotation.objects.empty());
+                }
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::PdfReading: {
+                const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
+                const std::uint32_t page = PdfNavigationBasePage();
+                const bool transientOcr = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
+                add(kPdfPreviousPage, !transientOcr && page > 0u);
+                add(kPdfNextPage, !transientOcr && pageCount > 0u && page + 1u < pageCount);
+                // Keep the HWND physically enabled so TTF_SUBCLASS hover/tooltip delivery
+                // remains intact; logical busy/no-text handling stays in the PDF owner.
+                add(kPdfSearch, pageCount > 0u);
+                add(kPdfOcr, !transientOcr && pageCount > 0u && !ocrBusy_);
+                add(kPdfExport, !transientOcr && pageCount > 0u &&
+                    !pdfRuntime_.ExportBusy() && !pdfRuntime_.PhotoshopBusy());
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::PdfPageSelection: {
+                const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
+                const std::size_t selected = static_cast<std::size_t>(std::count(
+                    pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true));
+                const bool busy = pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy();
+                add(kPdfSelectAll, !busy && selected < pageCount);
+                add(kPdfSelectNone, !busy && selected > 0u);
+                add(kPdfSelectInvert, !busy && pageCount > 0u);
+                add(kPdfSelectionCancel, true);
+                add(kPdfExportAll, !busy && pageCount > 0u);
+                add(kPdfExportCustom, !busy && selected > 0u);
+                add(kPdfSendPhotoshop, !busy && pageCount > 0u);
+                add(kPdfSelectionSend, !busy && selected > 0u);
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::AdvancedPreview: {
+                const auto profile = advancedPreviewHost_.AdvancedActive()
+                    ? advancedPreviewHost_.ToolbarProfile()
+                    : (advancedPreviewPendingMode_ == qiewer::preview::AdvancedPreviewMode::Hdr360
+                        ? qiewer::preview::PreviewToolbarProfile::Hdr360
+                        : (advancedPreviewPendingMode_ == qiewer::preview::AdvancedPreviewMode::PbrMaterial
+                            ? qiewer::preview::PreviewToolbarProfile::Pbr
+                            : qiewer::preview::PreviewToolbarProfile::Model));
+                if (profile != qiewer::preview::PreviewToolbarProfile::Model) {
+                    add(kButtonPreviewExit);
+                    add(kButtonPreviewOpen);
+                }
+                if (profile == qiewer::preview::PreviewToolbarProfile::Pbr) {
+                    add(kButtonPreviewSphere);
+                    add(kButtonPreviewPlane);
+                    add(kButtonPreviewCube);
+                    add(kButtonPreviewCylinder);
+                    add(kButtonPreviewPbrControls);
+                    add(kButtonPreviewFit);
+                    add(kButtonPreviewReset);
+                    add(kButtonPreviewEnvironment);
+                } else if (profile == qiewer::preview::PreviewToolbarProfile::Hdr360) {
+                    add(kButtonPreviewToggle360);
+                    add(kButtonPreviewReset);
+                } else {
+                    add(kButtonPreviewFit);
+                    add(kButtonPreviewReset);
+                    add(kButtonPreviewEnvironment);
+                    add(kButtonPreviewWireframe);
+                }
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::Compare:
+                add(kButtonCompareExit);
+                add(kButtonCompareSync, true, compareSession_.SyncOperations());
+                add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
+                add(kCompareLayoutTwoVertical, !autoCompareTransferActive_);
+                add(kCompareLayoutTwoHorizontal, !autoCompareTransferActive_);
+                add(kCompareLayoutThreeColumns, !autoCompareTransferActive_);
+                add(kCompareLayoutFourGrid, !autoCompareTransferActive_);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Sequence:
+                add(kButtonSettings);
+                add(kButtonSequence);
+                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
+                add(kButtonPrevious, sequenceSession_.Frames().size() > 1u);
+                add(kButtonSequencePlay, true);
+                add(kButtonNext, sequenceSession_.Frames().size() > 1u);
+                add(kButtonSequenceLoop, true, settings_.sequenceAutoLoop);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Chroma:
+                add(kButtonChromaExit);
+                add(kButtonChromaGlobal, !chromaBusy_);
+                add(kButtonChromaLocal, !chromaBusy_);
+                add(kButtonChromaAdd, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
+                add(kButtonChromaSubtract, !chromaBusy_ && chromaToolMode_ != ChromaToolMode::None);
+                add(kButtonChromaCancelSample, HasPendingChromaAction());
+                add(kButtonChromaApplySample,
+                    !chromaBusy_ && HasPendingChromaAction() && chromaPendingPreview_);
+                add(kButtonChromaParameters, true, chromaParametersVisible_);
+                add(kButtonChromaFinish, !chromaBusy_ && !HasPendingChromaAction());
+                break;
+
+            case fasticc::ToolbarLayoutMode::Compression:
+                add(kButtonCompressionCancel, !compression_.busy);
+                add(kButtonCompressionConfirm, !compression_.busy);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Split: {
+                const bool interactive = !splitPreparing_ && !splitExporting_ && splitSourceImage_ != nullptr;
+                add(kButtonSplitLong, interactive);
+                add(kButtonSplitWide, interactive);
+                add(kButtonSplitGrid, interactive);
+                add(kButtonSplitUndo, interactive && splitSession_.CanUndo());
+                add(kButtonSplitRedetect, interactive && SplitRedetectNeeded());
+                add(kButtonSplitCancel, !splitExporting_);
+                add(kButtonSplitConfirm, interactive && SplitExportGeometryValid(1));
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::Redact:
+                add(kButtonRedactExit);
+                add(kButtonRedactFill);
+                add(kButtonRedactRect, true, redactTool_ == fasticc::RedactToolKind::Rectangle);
+                add(kButtonRedactLasso, true, redactTool_ == fasticc::RedactToolKind::Lasso);
+                add(kButtonRedactBrush, true, redactTool_ == fasticc::RedactToolKind::Brush);
+                add(kButtonRedactConfirm);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Crop:
+                add(kButtonCropAspectMenu, !customCompressionCrop_);
+                add(kButtonCropAspectLock, !customCompressionCrop_, cropAspectLock_);
+                add(kButtonCustomCropCancel);
+                add(kButtonCustomCropConfirm, cropHasSelection_);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Normal: {
+                const bool hasImage = currentImage_ && bitmap_;
+                const bool canNavigate = !files_.empty() && operationGate.CanNavigate().allowed;
+                const bool canMutate = operationGate.CanMutateImage().allowed;
+                const bool thumbnailLocksToolbar = normalThumbnailBrowserState_.visible;
+                const bool normalInteractionReady = !thumbnailLocksToolbar && !SequenceBufferingInteractionLocked();
+                const bool sequenceSourceReady = sequenceSession_.Available() && hasImage &&
+                    currentImageMatchesSource_;
+                add(kButtonSettings);
+                add(kButtonSequence,
+                    !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ &&
+                    sequenceSourceReady && !dirty_);
+                add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);
+                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
+                add(kButtonPrevious, normalInteractionReady && canNavigate);
+                add(kButtonNext, normalInteractionReady && canNavigate);
+                add(kButtonRotateLeft, normalInteractionReady && canMutate);
+                add(kButtonRotateRight, normalInteractionReady && canMutate);
+                add(kButtonThumbnailList,
+                    !compression_.busy && !clipboardPasteBusy_ && !files_.empty());
+                add(kButtonSave, operationGate.CanCommit().allowed);
+                add(kButtonOperations,
+                    normalInteractionReady && !folderBrowse_.FolderRefreshInProgress() &&
+                    !clipboardPasteBusy_ && hasImage);
+                add(kButtonAutoOptimize,
+                    normalInteractionReady && operationGate.CanEnterEdit().allowed);
+                break;
+            }
+
+        }
+        return spec;
+    }
+
+    void ApplyToolbarPresentationSpecState(const fasticc::ToolbarPresentationSpec& spec) {
+        if (!hwnd_ || !IsWindow(hwnd_)) return;
+        for (const auto& button : spec.buttons) {
+            const HWND control = GetDlgItem(hwnd_, static_cast<int>(button.id));
+            if (!control) continue;
+            SetControlEnabledIfChanged(control, button.enabled);
+            const LRESULT desired = button.checked ? BST_CHECKED : BST_UNCHECKED;
+            if (SendMessageW(control, BM_GETCHECK, 0, 0) != desired) {
+                SendMessageW(control, BM_SETCHECK, static_cast<WPARAM>(desired), 0);
+                InvalidateRect(control, nullptr, FALSE);
+            }
+        }
+    }
+
     void UpdateToolbarState() {
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
         if (hwnd_ && IsWindow(hwnd_)) {
             // Every file-backed Compare workspace is a continuation target. A normal
             // 2-image Compare window must remain visible to the taskbar/Explorer merge router,
@@ -17687,7 +17794,7 @@ void RefreshUiFeedbackTicker() {
                 PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
             }
         }
-        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
+        const auto toolbarMode = toolbarSpec.mode;
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
@@ -17761,57 +17868,34 @@ void RefreshUiFeedbackTicker() {
         } else {
             ScheduleToolbarAutoHideAfterIdle(false);
         }
-        const bool hasImage = currentImage_ && bitmap_;
         const bool hasSequence = sequenceSession_.Frames().size() > 1;
-        const bool sequenceActive = effectiveMode == WorkspaceMode::Sequence;
+        const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();
-        const bool chromaNavigationLock = effectiveMode == WorkspaceMode::Chroma;
-        const bool normalWorkspace = effectiveMode == WorkspaceMode::Normal;
-        const bool normalThumbnailBrowserLocksToolbar = normalWorkspace &&
-            normalThumbnailBrowserState_.visible;
-        const bool cropWorkspace = effectiveMode == WorkspaceMode::Crop;
-        const bool redactWorkspace = effectiveMode == WorkspaceMode::Redact;
-        const bool splitWorkspace = effectiveMode == WorkspaceMode::Split;
-        const bool compareWorkspace = effectiveMode == WorkspaceMode::Compare;
-        const bool compressionWorkspace = effectiveMode == WorkspaceMode::CompressionCompare;
+        const bool cropWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
+        const bool splitWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Split;
         const fasticc::OperationGate operationGate = CurrentOperationGate();
-        const bool canEdit = operationGate.CanPresentEditControls().allowed;
-        (void)canEdit;
-        const bool sequenceSourceReady = sequenceSession_.Available() && hasImage &&
-            currentImageMatchesSource_;
 
-        if (AiElementEditActive() || PsdQuickEditActive()) {
-            SetControlEnabledIfChanged(editorExitButton_, true);
+        if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
+            ApplyToolbarPresentationSpecState(toolbarSpec);
             return;
         }
 
-        if (editWorkspaceRuntime_.Active()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {
             const bool interactive = operationGate.CanMutateImage().allowed;
-            const bool canCommitEdit = operationGate.CanCommit().allowed;
             const bool autoOptimizeEligible = CurrentAutoOptimizeEligible(nullptr);
-            SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);
-            for (HWND control : {editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_}) {
+            for (HWND control : {editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_,
+                    editorColorShadowsButton_, editorColorTemperatureButton_, editorColorTintButton_,
+                    editorColorSaturationButton_, editorColorHueButton_, editorColorHslSaturationButton_,
+                    editorColorLightnessButton_}) {
                 SetControlEnabledIfChanged(control, interactive);
             }
-            SetControlEnabledIfChanged(editorExitButton_, interactive);
-            SetControlEnabledIfChanged(editorSaveButton_, canCommitEdit && editWorkspaceRuntime_.Session().HasUnsavedChanges());
-            SetControlEnabledIfChanged(editorSaveCopyButton_, canCommitEdit);
-            SetControlEnabledIfChanged(editorUndoButton_, interactive && editWorkspaceRuntime_.Session().CanUndo());
-            SetControlEnabledIfChanged(editorRedoButton_, interactive && editWorkspaceRuntime_.Session().CanRedo());
-            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_,
-                    editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_, editorColorShadowsButton_,
-                    editorColorTemperatureButton_, editorColorTintButton_, editorColorSaturationButton_, editorColorHueButton_,
-                    editorColorHslSaturationButton_, editorColorLightnessButton_, editorColorInvertButton_, editorColorResetButton_,
-                    editorCropResetButton_, editorCropConfirmButton_, editorCropCancelButton_, editorMaskResetButton_, editorAnnotationMoveButton_, editorAnnotationDeleteLastButton_}) {
-                SetControlEnabledIfChanged(control, interactive);
-            }
-            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_}) {
+            for (HWND control : {editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_}) {
                 SetControlEnabledIfChanged(control, interactive && autoOptimizeEligible);
             }
-            SetControlEnabledIfChanged(editorAnnotationDeleteLastButton_, interactive && !editWorkspaceRuntime_.Session().State().annotation.objects.empty());
         }
 
-        if (pdfRuntime_.DocumentActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::PdfReading ||
+            toolbarMode == fasticc::ToolbarLayoutMode::PdfPageSelection) {
             EnsurePdfControls();
             const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
             const std::uint32_t toolbarPage = PdfNavigationBasePage();
@@ -17822,10 +17906,7 @@ void RefreshUiFeedbackTicker() {
             if (pdfPageTotalLabel_) {
                 SetControlTextIfChanged(pdfPageTotalLabel_, L"/ " + std::to_wstring(pageCount));
             }
-            const std::uint32_t navigationPage = PdfNavigationBasePage();
             const bool transientPdfOcrSplit = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
-            SetControlEnabledIfChanged(pdfPreviousButton_, !transientPdfOcrSplit && navigationPage > 0u);
-            SetControlEnabledIfChanged(pdfNextButton_, !transientPdfOcrSplit && pageCount > 0u && navigationPage + 1u < pageCount);
             SetControlEnabledIfChanged(pdfPageEdit_, !transientPdfOcrSplit && pageCount > 0u);
             if (pdfZoomRatioButton_) {
                 const float scale = CurrentScale();
@@ -17844,113 +17925,21 @@ void RefreshUiFeedbackTicker() {
                 pdfTextTooltip = L"文档没有可处理的文字内容；扫描件请使用内容识别";
             }
             UpdateTooltipText(pdfSearchButton_, pdfRuntime_.TextTooltipText(), pdfTextTooltip);
-            // Physically keep the control enabled for TTF_SUBCLASS hover/tooltip
-            // delivery. DrawOwnerButton and kPdfSearch command routing implement
-            // the logical disabled state when the document has no native text.
-            SetControlEnabledIfChanged(pdfSearchButton_, pageCount > 0u);
             SetControlEnabledIfChanged(pdfSearchEdit_, pdfRuntime_.SearchPanelActive() && !pdfRuntime_.SearchBusy());
             SetControlEnabledIfChanged(pdfSearchGoButton_, pdfRuntime_.SearchPanelActive() && !pdfRuntime_.SearchBusy());
             SetControlEnabledIfChanged(pdfSearchCloseButton_, pdfRuntime_.SearchPanelActive());
-            SetControlEnabledIfChanged(pdfOcrButton_, !transientPdfOcrSplit && pageCount > 0u && !ocrBusy_);
-            SetControlEnabledIfChanged(pdfExportButton_, !transientPdfOcrSplit && pageCount > 0u && !pdfRuntime_.ExportBusy() && !pdfRuntime_.PhotoshopBusy());
             const std::size_t selected = static_cast<std::size_t>(std::count(pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true));
             SetControlTextIfChanged(pdfSelectionStatusButton_, L"已选 " + std::to_wstring(selected) + L" / " + std::to_wstring(pageCount));
             SetControlEnabledIfChanged(pdfSelectionStatusButton_, false);
-            const bool selectionBusy = pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy();
-            SetControlEnabledIfChanged(pdfSelectAllButton_, !selectionBusy && selected < pageCount);
-            SetControlEnabledIfChanged(pdfSelectNoneButton_, !selectionBusy && selected > 0u);
-            SetControlEnabledIfChanged(pdfSelectInvertButton_, !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionCancelButton_, pdfRuntime_.PageSelectionActive());
-            SetControlEnabledIfChanged(pdfSelectionExportAllButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionExportSelectedButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && selected > 0u);
-            SetControlEnabledIfChanged(pdfSendPhotoshopButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && pageCount > 0u);
-            SetControlEnabledIfChanged(pdfSelectionSendButton_, pdfRuntime_.PageSelectionActive() && !selectionBusy && selected > 0u);
         }
 
         if (splitWorkspace) {
             const bool interactive = !splitPreparing_ && !splitExporting_ && splitSourceImage_ != nullptr;
-            SetControlEnabledIfChanged(splitLongButton_, interactive);
-            SetControlEnabledIfChanged(splitWideButton_, interactive);
-            SetControlEnabledIfChanged(splitGridButton_, interactive);
             SetControlEnabledIfChanged(splitRowsEdit_, interactive);
             SetControlEnabledIfChanged(splitColsEdit_, interactive);
-            SetControlEnabledIfChanged(splitRedetectButton_, interactive && SplitRedetectNeeded());
-            SetControlEnabledIfChanged(splitUndoButton_, interactive && splitSession_.CanUndo());
-            SetControlEnabledIfChanged(splitCancelButton_, !splitExporting_);
-            SetControlEnabledIfChanged(splitConfirmButton_, interactive && SplitExportGeometryValid(1));
         }
 
-        if (buttons_[0]) {
-            const bool sequencePrevious = sequenceActive && sequenceSession_.Frames().size() > 1u;
-            const bool browsePrevious = normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && !chromaNavigationLock && !files_.empty() &&
-                operationGate.CanNavigate().allowed;
-            SetControlEnabledIfChanged(buttons_[0], sequencePrevious || browsePrevious);
-        }
-        if (buttons_[1]) {
-            const bool sequenceNext = sequenceActive && sequenceSession_.Frames().size() > 1u;
-            const bool browseNext = normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && !chromaNavigationLock && !files_.empty() &&
-                operationGate.CanNavigate().allowed;
-            SetControlEnabledIfChanged(buttons_[1], sequenceNext || browseNext);
-        }
-        const bool canMutateImage = operationGate.CanMutateImage().allowed;
-        SetControlEnabledIfChanged(buttons_[2], normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && canMutateImage);
-        SetControlEnabledIfChanged(buttons_[3], normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && canMutateImage);
-        SetControlEnabledIfChanged(openButton_, (normalWorkspace || sequenceActive) && !IsChromaMode() &&
-            !compression_.busy && !clipboardPasteBusy_);
-        SetControlEnabledIfChanged(thumbnailListButton_, (normalWorkspace || compareWorkspace) && !sequenceBufferLock &&
-            !chromaNavigationLock && !compression_.busy && !clipboardPasteBusy_ && !files_.empty() && !sequenceActive);
-        SetControlEnabledIfChanged(saveButton_, normalWorkspace && !sequenceBufferLock &&
-            operationGate.CanCommit().allowed);
-        SetControlEnabledIfChanged(operationsButton_, normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-            !sequenceBufferLock && !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ && hasImage && !IsChromaMode());
-
-        if (autoOptimizeButton_) {
-            SetControlEnabledIfChanged(autoOptimizeButton_, normalWorkspace && !normalThumbnailBrowserLocksToolbar &&
-                !sequenceBufferLock && operationGate.CanEnterEdit().allowed);
-        }
-        if (sequenceButton_) {
-            // Once sequence mode is active this button is the only direct exit,
-            // so workspace gating must never disable it.
-            SetControlEnabledIfChanged(sequenceButton_, sequenceActive ||
-                (normalWorkspace && !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ && sequenceSourceReady && !dirty_));
-        }
-        const auto previewButtonState = advancedPreviewHost_.ButtonState();
-        SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && previewButtonState.enabled);
-        const bool previewActive = normalWorkspace &&
-            (advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
-             modelStaticPreviewActive_ || modelRealtimeActivationPending_);
-        const bool standaloneModelViewer = CurrentBrowseContentIsModel() &&
-            (advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
-             modelStaticPreviewActive_ || modelRealtimeActivationPending_);
-        SetControlEnabledIfChanged(previewExitButton_, normalWorkspace && advancedPreviewHost_.AdvancedActive() &&
-            !standaloneModelViewer);
-        SetControlEnabledIfChanged(previewOpenButton_, previewActive && !standaloneModelViewer);
-        SetControlEnabledIfChanged(previewFitButton_, previewActive);
-        SetControlEnabledIfChanged(previewResetButton_, previewActive);
-        const bool previewModelLike = previewActive &&
-            (CurrentBrowseContentIsModel() ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial);
-        SetControlEnabledIfChanged(previewEnvironmentButton_, previewModelLike);
-        SetControlEnabledIfChanged(previewWireframeButton_, previewActive &&
-            (CurrentBrowseContentIsModel() ||
-             advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D));
-        SetControlEnabledIfChanged(previewToggle360Button_, previewActive &&
-            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Hdr360);
-        const bool previewPbr = previewActive &&
-            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial;
-        SetControlEnabledIfChanged(previewSphereButton_, previewPbr);
-        SetControlEnabledIfChanged(previewPlaneButton_, previewPbr);
-        SetControlEnabledIfChanged(previewCubeButton_, previewPbr);
-        SetControlEnabledIfChanged(previewCylinderButton_, previewPbr);
-        SetControlEnabledIfChanged(previewPbrControlsButton_, previewPbr);
-        SetControlEnabledIfChanged(settingsButton_, normalWorkspace || cropWorkspace || sequenceActive);
-        SetControlEnabledIfChanged(sequencePlayButton_, sequenceActive);
-        SetControlEnabledIfChanged(sequenceLoopButton_, sequenceActive);
+        // Primary toolbar button enabled/checked state is projected by ToolbarPresentationSpec.
         const bool sourceTimedAnimation = sequenceActive && SequenceUsesEmbeddedAnimation();
         SetControlEnabledIfChanged(fpsEdit_, IsSequenceWorkspace() && !sourceTimedAnimation);
         SetControlEnabledIfChanged(fpsLabel_, IsSequenceWorkspace());
@@ -17965,19 +17954,6 @@ void RefreshUiFeedbackTicker() {
         }
         SetControlEnabledIfChanged(frameEdit_, sequenceActive);
 
-        const bool chromaPendingAction = HasPendingChromaAction();
-        const bool chromaActionBusy = chromaBusy_;
-        SetControlEnabledIfChanged(chromaExitButton_, !sequenceBufferLock && IsChromaMode());
-        SetControlEnabledIfChanged(chromaFinishButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy && !chromaPendingAction);
-        SetControlEnabledIfChanged(chromaCancelSampleButton_, !sequenceBufferLock && IsChromaMode() && chromaPendingAction);
-        SetControlEnabledIfChanged(chromaApplySampleButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy && chromaPendingAction && chromaPendingPreview_);
-        SetControlEnabledIfChanged(chromaGlobalButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy);
-        SetControlEnabledIfChanged(chromaLocalButton_, !sequenceBufferLock && IsChromaMode() && !chromaActionBusy);
-        const bool chromaCombineAvailable = !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
-            chromaToolMode_ != ChromaToolMode::None;
-        SetControlEnabledIfChanged(chromaAddButton_, chromaCombineAvailable);
-        SetControlEnabledIfChanged(chromaSubtractButton_, chromaCombineAvailable);
-        SetControlEnabledIfChanged(chromaParametersButton_, !sequenceBufferLock && IsChromaMode());
         SetControlEnabledIfChanged(chromaToleranceScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
         SetControlEnabledIfChanged(chromaToleranceEdit_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_);
         SetControlEnabledIfChanged(chromaConnectivityScrubButton_, !sequenceBufferLock && IsChromaMode() && !chromaBusy_ &&
@@ -17986,20 +17962,10 @@ void RefreshUiFeedbackTicker() {
             chromaToolMode_ == ChromaToolMode::Local);
         SetControlEnabledIfChanged(chromaBackgroundButton_, !sequenceBufferLock && IsChromaMode());
 
-        SetControlEnabledIfChanged(compareExitButton_, compareWorkspace);
-        SetControlEnabledIfChanged(compareSyncButton_, compareWorkspace);
-        SetControlEnabledIfChanged(compareFollowButton_, compareWorkspace);
-        for (HWND control : {compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_, compareLayoutThreeColumnsButton_,
-                compareLayoutFourGridButton_}) {
-            SetControlEnabledIfChanged(control, compareWorkspace && !autoCompareTransferActive_);
-        }
-        SetControlEnabledIfChanged(compressionConfirmButton_, compressionWorkspace && !compression_.busy);
-        SetControlEnabledIfChanged(compressionCancelButton_, compressionWorkspace && !compression_.busy);
-        SetControlEnabledIfChanged(customCropConfirmButton_, cropWorkspace && cropHasSelection_);
-        SetControlEnabledIfChanged(customCropCancelButton_, cropWorkspace);
-        const bool cropControlsActive = (cropWorkspace || (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform)) && !customCompressionCrop_;
-        for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
-                cropPixelHeightEdit_,
+        const bool cropControlsActive = (cropWorkspace ||
+            (editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::CropTransform)) &&
+            !customCompressionCrop_;
+        for (HWND control : {cropPixelWidthEdit_, cropPixelHeightEdit_,
                 cropAspectFreeButton_, cropAspectSquareButton_, cropAspectFourThreeButton_,
                 cropAspectThreeTwoButton_, cropAspectSixteenNineButton_, cropAspectThreeFourButton_,
                 cropAspectTwoThreeButton_, cropAspectNineSixteenButton_}) {
@@ -18009,17 +17975,13 @@ void RefreshUiFeedbackTicker() {
             SetControlTextIfChanged(cropAspectButton_, std::wstring(CropAspectPresetName(cropAspectPreset_)) + L" ▾");
         }
         UpdateCropDimensionsDisplay();
-        SetControlEnabledIfChanged(redactExitButton_, redactWorkspace);
-        SetControlEnabledIfChanged(redactConfirmButton_, redactWorkspace);
-        SetControlEnabledIfChanged(redactFillButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactRectButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactLassoButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactBrushButton_, IsRedactMode());
-        SetControlEnabledIfChanged(redactBrushSizeButton_, IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush);
+        SetControlEnabledIfChanged(redactBrushSizeButton_,
+            IsRedactMode() && redactTool_ == fasticc::RedactToolKind::Brush);
         sequenceSession_.BeginFrameControlUpdate();
         if (frameEdit_) SetControlTextIfChanged(frameEdit_, sequenceActive ? std::to_wstring(sequenceSession_.Cursor() + 1) : L"1");
         if (frameTotalLabel_) SetControlTextIfChanged(frameTotalLabel_, L"/ " + std::to_wstring(hasSequence ? sequenceSession_.Frames().size() : 0));
         sequenceSession_.EndFrameControlUpdate();
+        ApplyToolbarPresentationSpecState(toolbarSpec);
         RefreshContextTooltips();
         UpdateToolbarMinimumWidth();
     }
@@ -18656,9 +18618,13 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelOcr() {
-        if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
-        ocrBoxSelectionActive_ = false;
-        ocrBoxDragging_ = false;
+        if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
+            CancelPointerInteraction();
+            if (GetCapture() == hwnd_) ReleaseCapture();
+        } else {
+            ocrBoxSelectionActive_ = false;
+            ocrBoxDragging_ = false;
+        }
         ++ocrGeneration_;
         ocrAsyncGate_.Cancel();
         ocrRequestId_ = 0u;
@@ -18666,6 +18632,727 @@ void RefreshUiFeedbackTicker() {
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::OcrProcessing);
         CloseOcrWorkspace();
         ocrController_.Cancel();
+    }
+
+    bool HandleThumbnailCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kThumbnailCustomFilterEdit:
+                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
+                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
+                    value.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailCustomFilterExpression_ = std::move(value);
+                }
+                return true;
+            case kThumbnailSearchEdit:
+                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
+                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
+                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
+                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
+                    query.resize(static_cast<std::size_t>(std::max(0, length)));
+                    thumbnailSearchDraftQuery_ = std::move(query);
+                    ArmThumbnailSearchDebounce();
+                    LayoutThumbnailSearchEdit();
+                    InvalidateImageViewport();
+                }
+                return true;
+            case kButtonThumbnailList:
+                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
+                return true;
+            case kThumbnailContextCompareSelection:
+                OpenNormalThumbnailSelectionInCompare();
+                return true;
+            case kThumbnailContextPinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            case kThumbnailContextUnpinFolder:
+                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
+                thumbnailSidebarContextPath_.clear();
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandlePdfCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kPdfPreviousPage:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
+                    const std::uint32_t page = PdfNavigationBasePage();
+                    if (page > 0u) RequestPdfPage(page - 1u);
+                }
+                return true;
+            case kPdfNextPage:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
+                    const std::uint32_t page = PdfNavigationBasePage();
+                    if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
+                }
+                return true;
+            case kPdfZoomOut:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(-WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return true;
+            case kPdfZoomIn:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
+                return true;
+            case kPdfFit:
+                if ((notification == BN_CLICKED || notification == BN_DBLCLK) && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
+                    ResetPdfZoomToFit();
+                }
+                return true;
+            case kPdfSearch:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
+                    !pdfRuntime_.SearchBusy() && pdfRuntime_.HasText())
+                    BeginPdfTextSearch();
+                return true;
+            case kPdfSearchGo:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    BeginPdfTextSearch();
+                return true;
+            case kPdfSearchClose:
+                if (notification == BN_CLICKED) ClosePdfSearchPanel();
+                return true;
+            case kPdfOcr:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    ShowPdfOcrMenu();
+                return true;
+            case kPdfOcrEntireDocument:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    StartPdfEntireDocumentOcr();
+                return true;
+            case kPdfOcrCurrentPage:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    RequestOcrForCurrentImage();
+                return true;
+            case kPdfOcrSelectionBox:
+                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    BeginPdfSelectionBoxOcr();
+                return true;
+            case kPdfExport:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
+                    EnterPdfPageSelection();
+                return true;
+            case kPdfExportAll:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    ExportAllPdfPages();
+                return true;
+            case kPdfExportCustom:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    ExportSelectedPdfPages();
+                return true;
+            case kPdfSendPhotoshop:
+                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
+                    SendAllPdfPagesToPhotoshop();
+                return true;
+            case kPdfSelectAll:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.SetAllPagesSelected(true);
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectNone:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.SetAllPagesSelected(false);
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectInvert:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
+                    pdfRuntime_.InvertPageSelection();
+                    UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kPdfSelectionCancel:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive()) CancelPdfPageSelection();
+                return true;
+            case kPdfSelectionSend:
+                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive())
+                    SendSelectedPdfPagesToPhotoshop();
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleAdvancedPreviewCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonAdvancedPreview:
+                if (notification == BN_CLICKED) EnterAdvancedPreview();
+                return true;
+            case kButtonPreviewExit:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
+                return true;
+            case kButtonPreviewOpen:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
+                return true;
+            case kButtonPreviewFit:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+                return true;
+            case kButtonPreviewReset:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+                return true;
+            case kButtonPreviewEnvironment:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
+                return true;
+            case kButtonPreviewWireframe:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
+                return true;
+            case kButtonPreviewToggle360:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleHdr360);
+                return true;
+            case kButtonPreviewSphere:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
+                return true;
+            case kButtonPreviewPlane:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
+                return true;
+            case kButtonPreviewCube:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
+                return true;
+            case kButtonPreviewCylinder:
+                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleCompareCommand(UINT id, UINT /*notification*/) {
+        switch (id) {
+            case kButtonCompareExit:
+                if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
+                return true;
+            case kButtonCompareSync:
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    compareSession_.SetSyncOperations(!compareSession_.SyncOperations());
+                    UpdateToolbarState();
+                    InvalidateRect(compareSyncButton_, nullptr, FALSE);
+                }
+                return true;
+            case kButtonCompareFollow:
+                if (workspaceMode_ == WorkspaceMode::Compare) {
+                    compareSession_.SetFollowNavigation(!compareSession_.FollowNavigation());
+                    if (!compareSession_.FollowNavigation()) {
+                        CancelCompareFamilyNavigationPlan(false);
+                    }
+                    UpdateToolbarState();
+                    InvalidateRect(compareFollowButton_, nullptr, FALSE);
+                }
+                return true;
+            case kCompareLayoutTwoVertical: SetCompareLayout(CompareLayout::TwoVertical); return true;
+            case kCompareLayoutTwoHorizontal: SetCompareLayout(CompareLayout::TwoHorizontal); return true;
+            case kCompareLayoutThreeColumns: SetCompareLayout(CompareLayout::ThreeColumns); return true;
+            case kCompareLayoutFourGrid: SetCompareLayout(CompareLayout::FourGrid); return true;
+            case kCompareDeletePane:
+                DeleteCompareContextPane();
+                return true;
+            case kComparePasteImage:
+                if (contextMenuTargetRole_) PasteClipboardIntoCompareRole(*contextMenuTargetRole_);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleSequenceCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonSequence:
+                if (notification == BN_CLICKED) {
+                    SetSequencePreviewEnabled(!IsSequenceWorkspace());
+                }
+                return true;
+            case kButtonSequencePlay:
+                if (notification == BN_CLICKED) {
+                    ToggleSequencePlayback();
+                }
+                return true;
+            case kButtonSequenceLoop:
+                if (notification == BN_CLICKED && IsSequenceWorkspace()) {
+                    settings_.sequenceAutoLoop = !settings_.sequenceAutoLoop;
+                    QueueSettingsSave();
+                    if (SequenceActive()) {
+                        RebaseSequenceClock();
+                        ResetSequenceBufferUiState();
+                        UpdateSequenceResidentState();
+                        if (sequenceSession_.PlaybackRequested() && !sequenceSession_.Playing()) {
+                            TryStartBufferedSequencePlayback();
+                        } else {
+                            RefreshSequencePlaybackMode();
+                            UpdateSequenceBufferUiState();
+                        }
+                    }
+                    UpdateToolbarState();
+                    InvalidateRect(sequenceLoopButton_, nullptr, FALSE);
+                    ShowToast(settings_.sequenceAutoLoop ? L"循环播放：开" : L"循环播放：关");
+                }
+                return true;
+            case kEditSequenceFrame:
+                if (notification == EN_CHANGE) {
+                    ReadSequenceFrame(false);
+                } else if (notification == EN_KILLFOCUS) {
+                    ReadSequenceFrame(true);
+                }
+                return true;
+            case kEditSequenceFps:
+                if (notification == EN_CHANGE) {
+                    ReadSequenceFps(false);
+                } else if (notification == EN_KILLFOCUS) {
+                    ReadSequenceFps(true);
+                }
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleSplitCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonSplitUndo:
+                UndoSplitEdit();
+                return true;
+            case kButtonSplitRedetect:
+                RequestSplitRedetect();
+                return true;
+            case kButtonSplitCancel:
+                CancelSplitMode();
+                return true;
+            case kButtonSplitConfirm:
+                ConfirmSplitExport();
+                return true;
+            case kButtonSplitLong:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::LongImage);
+                return true;
+            case kButtonSplitWide:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::WideImage);
+                return true;
+            case kButtonSplitGrid:
+                SetSplitLayoutMode(fasticc::SplitLayoutKind::Grid);
+                return true;
+            case kEditSplitRows:
+            case kEditSplitCols:
+                if (notification == EN_CHANGE && IsSplitMode() && !splitUpdatingControls_) {
+                    splitControlEditPending_ = true;
+                    LayoutToolbarButtons();
+                    UpdateToolbarState();
+                }
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleEditCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonRedactExit:
+                if (IsRedactMode()) RequestCancelRedactMode();
+                return true;
+            case kButtonRedactConfirm:
+                if (IsRedactMode()) ConfirmRedactMode();
+                return true;
+            case kButtonRedactFill:
+                if (IsRedactMode()) ShowRedactFillMenu();
+                return true;
+            case kButtonRedactRect:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Rectangle);
+                return true;
+            case kButtonRedactLasso:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Lasso);
+                return true;
+            case kButtonRedactBrush:
+                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Brush);
+                return true;
+            case kRedactFillRed:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
+                return true;
+            case kRedactFillGreen:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidGreen);
+                return true;
+            case kRedactFillBlack:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidBlack);
+                return true;
+            case kRedactFillWhite:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidWhite);
+                return true;
+            case kRedactFillMosaic:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Mosaic);
+                return true;
+            case kRedactFillBlur:
+                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
+                return true;
+            case kEditorToolAutoOptimize:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::AutoOptimize);
+                return true;
+            case kEditorToolColor:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::ColorAdjustment);
+                return true;
+            case kEditorToolCrop:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::CropTransform);
+                return true;
+            case kEditorToolMask:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Mask);
+                return true;
+            case kEditorToolAnnotation:
+                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Annotation);
+                return true;
+            case kEditorExit:
+                if (notification == BN_CLICKED) RequestExitEditWorkspace();
+                return true;
+            case kEditorSave:
+                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
+                return true;
+            case kEditorSaveCopy:
+                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());
+                return true;
+            case kEditorUndo:
+                if (notification == BN_CLICKED) UndoEditSessionState();
+                return true;
+            case kEditorRedo:
+                if (notification == BN_CLICKED) RedoEditSessionState();
+                return true;
+            case kEditorAutoReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
+                    state.enabled = state.planValid;
+                    state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
+                    state.intentValid = true;
+                    state.restoreArtifact = {};
+                    state.restoreDiagnostics = {};
+                    state.strength = 0.80f;
+                    state.luminanceStrength = 1.0f;
+                    state.colorStrength = 1.0f;
+                    editWorkspaceRuntime_.Session().Checkpoint(L"重置自动优化");
+                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorColorInvert:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().color.invert = !editWorkspaceRuntime_.Session().State().color.invert;
+                    editWorkspaceRuntime_.Session().Checkpoint(L"反相"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorColorReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().color.Reset();
+                    editWorkspaceRuntime_.Session().Checkpoint(L"重置颜色调整"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorCropReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
+                    editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
+                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
+                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
+                    UpdateCropDimensionsDisplay(); UpdateToolbarState(); InvalidateImageViewport();
+                }
+                return true;
+            case kEditorCropConfirm:
+                if (notification == BN_CLICKED) ConfirmEditorCrop();
+                return true;
+            case kEditorCropCancel:
+                if (notification == BN_CLICKED && editActiveTool_ == fasticc::EditTool::CropTransform) {
+                    CancelEditorCrop();
+                }
+                return true;
+            case kEditorMaskReset:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
+                    editWorkspaceRuntime_.Session().State().mask.Reset(); editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
+                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); InitializeEditorMaskTool(); RefreshEditSessionPreview();
+                    UpdateToolbarState(); UpdateTitle();
+                }
+                return true;
+            case kEditorAnnotationMove:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
+                    CancelEditorAnnotationMove();
+                    editorAnnotationMoveMode_ = !editorAnnotationMoveMode_;
+                    if (!editorAnnotationMoveMode_) editorAnnotationSelectedId_ = 0u;
+                    SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
+                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel();
+                }
+                return true;
+            case kEditorAnnotationDeleteLast:
+                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().State().annotation.objects.empty()) {
+                    const auto annotationId = editorAnnotationSelectedId_ != 0u
+                        ? editorAnnotationSelectedId_ : editWorkspaceRuntime_.Session().State().annotation.objects.back().id;
+                    if (editWorkspaceRuntime_.Session().State().annotation.Remove(annotationId)) {
+                        editorAnnotationSelectedId_ = 0u;
+                        editWorkspaceRuntime_.Session().Checkpoint(L"删除批注对象");
+                        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
+                    }
+                }
+                return true;
+            case kButtonCustomCropConfirm:
+                if (workspaceMode_ == WorkspaceMode::Crop && cropHasSelection_) ConfirmCrop();
+                return true;
+            case kButtonCustomCropCancel:
+                if (workspaceMode_ == WorkspaceMode::Crop) CancelCropMode();
+                return true;
+            case kButtonCropAspectMenu:
+                if (notification == BN_CLICKED) ShowCropAspectMenu();
+                return true;
+            case kButtonCropAspectLock:
+                if (notification == BN_CLICKED) ToggleCropAspectLock();
+                return true;
+            case kEditCropWidth:
+                if (notification == EN_CHANGE) ReadCropWidthInput(false);
+                else if (notification == EN_KILLFOCUS) ReadCropWidthInput(true);
+                return true;
+            case kEditCropHeight:
+                if (notification == EN_CHANGE) ReadCropHeightInput(false);
+                else if (notification == EN_KILLFOCUS) ReadCropHeightInput(true);
+                return true;
+            case kButtonCropAspectFree: SetCropAspectPreset(CropAspectPreset::Free); return true;
+            case kButtonCropAspectSquare: SetCropAspectPreset(CropAspectPreset::Square); return true;
+            case kButtonCropAspectFourThree: SetCropAspectPreset(CropAspectPreset::FourThree); return true;
+            case kButtonCropAspectThreeTwo: SetCropAspectPreset(CropAspectPreset::ThreeTwo); return true;
+            case kButtonCropAspectSixteenNine: SetCropAspectPreset(CropAspectPreset::SixteenNine); return true;
+            case kButtonCropAspectThreeFour: SetCropAspectPreset(CropAspectPreset::ThreeFour); return true;
+            case kButtonCropAspectTwoThree: SetCropAspectPreset(CropAspectPreset::TwoThree); return true;
+            case kButtonCropAspectNineSixteen: SetCropAspectPreset(CropAspectPreset::NineSixteen); return true;
+            case kButtonCropAspectOriginal: SetCropAspectPreset(CropAspectPreset::Original); return true;
+            case kButtonChromaExit:
+                if (notification == BN_CLICKED) ExitChromaModeDiscard();
+                return true;
+            case kButtonChromaFinish:
+                if (notification == BN_CLICKED) FinishChromaMode();
+                return true;
+            case kButtonChromaCancelSample:
+                if (notification == BN_CLICKED) CancelPendingChromaAction();
+                return true;
+            case kButtonChromaApplySample:
+                if (notification == BN_CLICKED) ConfirmPendingChromaAction();
+                return true;
+            case kButtonChromaGlobal:
+                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Global);
+                return true;
+            case kButtonChromaLocal:
+                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Local);
+                return true;
+            case kButtonChromaAdd:
+                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Add);
+                return true;
+            case kButtonChromaSubtract:
+                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Subtract);
+                return true;
+            case kButtonChromaParameters:
+                if (notification == BN_CLICKED && IsChromaMode()) {
+                    chromaParametersVisible_ = !chromaParametersVisible_;
+                    LayoutToolbarButtons();
+                    UpdateToolbarState();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case kButtonChromaBackground:
+                if (notification == BN_CLICKED) CycleChromaBackground();
+                return true;
+            case kEditChromaTolerance:
+                if (notification == EN_CHANGE) ReadChromaTolerance(false);
+                else if (notification == EN_KILLFOCUS) ReadChromaTolerance(true);
+                return true;
+            case kEditChromaConnectivity:
+                if (notification == EN_CHANGE) ReadChromaConnectivity(false);
+                else if (notification == EN_KILLFOCUS) ReadChromaConnectivity(true);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool HandleNormalCommand(UINT id, UINT notification) {
+        switch (id) {
+            case kButtonOpen: {
+                if (IsSequenceWorkspace()) SetSequencePreviewEnabled(false);
+                std::wstring reason;
+                if (!CanReplaceCurrentSource(&reason)) {
+                    if (!reason.empty()) ShowToast(reason);
+                } else {
+                    OpenDialog();
+                }
+                return true;
+            }
+            case kButtonSave:
+                if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive()) SaveCurrentEdits();
+                else ShowToast(L"请先完成或退出当前模式，再保存");
+                return true;
+            case kGestureLoopOcr:
+                RequestOcrForRegion(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
+                return true;
+            case kGestureLoopQuickRedact:
+                ApplyQuickMosaicLoop(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
+                return true;
+            case kButtonOperations:
+                if (notification == BN_CLICKED) ShowOperationsMenu();
+                return true;
+            case kOperationRedact:
+                EnterRedactMode();
+                return true;
+            case kOperationInvert:
+                InvertCurrentImage();
+                return true;
+            case kOperationChroma:
+                EnterChromaMode();
+                return true;
+            case kOperationCompare:
+                ToggleCompareMode();
+                return true;
+            case kOperationSplit:
+                EnterSplitMode();
+                return true;
+            case kOperationCompress:
+                StartCompression();
+                return true;
+            case kOperationCustomCompress:
+                StartCustomCompression();
+                return true;
+            case kOperationOcr:
+            case kContextOcr:
+                RequestOcrForCurrentImage();
+                return true;
+            case kButtonCompressionConfirm:
+                if (workspaceMode_ == WorkspaceMode::CompressionCompare) ConfirmCompression();
+                return true;
+            case kButtonCompressionCancel:
+                if (workspaceMode_ == WorkspaceMode::CompressionCompare) CancelCompression();
+                return true;
+            case kButtonAutoOptimize:
+                if (notification == BN_CLICKED) EnterEditWorkspace();
+                return true;
+            case kButtonPrevious:
+                Navigate(-1);
+                return true;
+            case kButtonNext:
+                Navigate(1);
+                return true;
+            case kButtonRotateLeft:
+                RotateCurrent(false);
+                return true;
+            case kButtonRotateRight:
+                RotateCurrent(true);
+                return true;
+            case kButtonSettings:
+                if (notification == BN_CLICKED) {
+                    if (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence) OpenSettings();
+                    else ShowToast(L"请先完成或退出当前模式，再打开设置");
+                }
+                return true;
+            case kContextPasteImage:
+                if (workspaceMode_ == WorkspaceMode::Normal) PasteClipboardIntoNormal();
+                return true;
+            case kContextTemporaryGroupUnpin:
+                RemoveTemporaryGroupContextItem();
+                return true;
+            case kContextEdit:
+                EditCurrentImage(false);
+                return true;
+            case kContextPsdQuickEdit:
+                EnterPsdQuickEdit();
+                return true;
+            case kContextReveal: {
+                const std::wstring path = CurrentSourcePath();
+                if (!path.empty()) {
+                    const std::wstring parameters = L"/select,\"" + path + L"\"";
+                    ShellExecuteW(hwnd_, L"open", L"explorer.exe", parameters.c_str(), nullptr, SW_SHOWNORMAL);
+                }
+                return true;
+            }
+            case kContextCopyPath:
+                if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
+                else ShowToast(L"复制路径失败", 900u);
+                return true;
+            case kContextCopyImage:
+                CopyCurrentImageToClipboard();
+                return true;
+            case kContextCopyOriginalFile:
+                if (CopyOriginalFileToClipboard()) ShowActionToast(L"已复制原文件");
+                else ShowToast(L"复制原文件失败", 900u);
+                return true;
+            case kContextAnimationPlayPause:
+                ToggleGifPlayback();
+                return true;
+            case kContextAnimationPrevFrame:
+                StepGifFrame(-1);
+                return true;
+            case kContextAnimationNextFrame:
+                StepGifFrame(1);
+                return true;
+            case kContextAnimationExportFrame:
+                ExportCurrentAnimationFrame();
+                return true;
+            case kContextActualSize:
+                SetActualSize();
+                return true;
+            case kContextFitToWindow:
+                SetFitMode();
+                return true;
+            case kContextToggleViewLock:
+                ToggleNormalViewLock();
+                return true;
+            case kContextFlipHorizontal:
+                FlipCurrent(true);
+                return true;
+            case kContextFlipVertical:
+                FlipCurrent(false);
+                return true;
+            case kContextLastSessionImage:
+                OpenLastSessionImage();
+                return true;
+            case kContextRefreshFolder:
+                RefreshCurrentFolder();
+                return true;
+            case kContextSortMenu: {
+                POINT point{};
+                GetCursorPos(&point);
+                ShowSortModeMenu(point.x, point.y);
+                return true;
+            }
+            case kContextSortFollowExplorer:
+                SetBrowseSortMode(0);
+                return true;
+            case kContextSortNameAsc:
+                SetBrowseSortMode(1);
+                return true;
+            case kContextSortNameDesc:
+                SetBrowseSortMode(2);
+                return true;
+            case kContextSortModifiedDesc:
+                SetBrowseSortMode(3);
+                return true;
+            case kContextSortModifiedAsc:
+                SetBrowseSortMode(4);
+                return true;
+            case kContextSortSizeDesc:
+                SetBrowseSortMode(5);
+                return true;
+            case kContextSortSizeAsc:
+                SetBrowseSortMode(6);
+                return true;
+            default:
+                break;
+        }
+        return false;
     }
 
     void HandleCommand(UINT id, UINT notification, HWND) {
@@ -18696,672 +19383,16 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (HandlePbrUiCommand(id, notification)) return;
-        switch (id) {
-            case kThumbnailCustomFilterEdit:
-                if (notification == EN_CHANGE && thumbnailCustomFilterEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailCustomFilterEdit_);
-                    std::wstring value(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailCustomFilterEdit_, value.data(), length + 1);
-                    value.resize(static_cast<std::size_t>(std::max(0, length)));
-                    thumbnailCustomFilterExpression_ = std::move(value);
-                }
-                break;
-            case kThumbnailSearchEdit:
-                if (notification == EN_CHANGE && ViewportThumbnailBrowserActive() && thumbnailSearchEdit_) {
-                    const int length = GetWindowTextLengthW(thumbnailSearchEdit_);
-                    std::wstring query(static_cast<std::size_t>(std::max(0, length)) + 1u, L'\0');
-                    if (length > 0) GetWindowTextW(thumbnailSearchEdit_, query.data(), length + 1);
-                    query.resize(static_cast<std::size_t>(std::max(0, length)));
-                    // Keep draft/applied state separate so typing never mutates the
-                    // active result set synchronously. Enter/magnifier commit now;
-                    // otherwise a 1 s idle debounce commits the latest draft.
-                    thumbnailSearchDraftQuery_ = std::move(query);
-                    ArmThumbnailSearchDebounce();
-                    LayoutThumbnailSearchEdit();
-                    InvalidateImageViewport();
-                }
-                break;
-            case kPdfPreviousPage:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
-                    const std::uint32_t page = PdfNavigationBasePage();
-                    if (page > 0u) RequestPdfPage(page - 1u);
-                }
-                break;
-            case kPdfNextPage:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    (!ocrOverlay_.UsesSplitWorkspace() || ocrOverlay_.IsDocumentMode())) {
-                    const std::uint32_t page = PdfNavigationBasePage();
-                    if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u);
-                }
-                break;
-            case kPdfZoomOut:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(-WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
-                break;
-            case kPdfZoomIn:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && currentImage_ && bitmap_) {
-                    POINT center = ViewportCenterPoint();
-                    StartSmoothZoom(WHEEL_DELTA, center);
-                    pdfRuntime_.SetFit(false);
-                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                    UpdateToolbarState();
-                }
-                break;
-            case kPdfFit:
-                if ((notification == BN_CLICKED || notification == BN_DBLCLK) && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive()) {
-                    ResetPdfZoomToFit();
-                }
-                break;
-            case kPdfSearch:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() &&
-                    !pdfRuntime_.SearchBusy() && pdfRuntime_.HasText())
-                    BeginPdfTextSearch();
-                break;
-            case kPdfSearchGo:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    BeginPdfTextSearch();
-                break;
-            case kPdfSearchClose:
-                if (notification == BN_CLICKED) ClosePdfSearchPanel();
-                break;
-            case kPdfOcr:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    ShowPdfOcrMenu();
-                break;
-            case kPdfOcrEntireDocument:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    StartPdfEntireDocumentOcr();
-                break;
-            case kPdfOcrCurrentPage:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    RequestOcrForCurrentImage();
-                break;
-            case kPdfOcrSelectionBox:
-                if (pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    BeginPdfSelectionBoxOcr();
-                break;
-            case kPdfExport:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive())
-                    EnterPdfPageSelection();
-                break;
-            case kPdfExportAll:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    ExportAllPdfPages();
-                break;
-            case kPdfExportCustom:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    ExportSelectedPdfPages();
-                break;
-            case kPdfSendPhotoshop:
-                if (notification == BN_CLICKED && pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())
-                    SendAllPdfPagesToPhotoshop();
-                break;
-            case kPdfSelectAll:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.SetAllPagesSelected(true);
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectNone:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.SetAllPagesSelected(false);
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectInvert:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive() && !pdfRuntime_.PhotoshopBusy() && !pdfRuntime_.ExportBusy()) {
-                    pdfRuntime_.InvertPageSelection();
-                    UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kPdfSelectionCancel:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive()) CancelPdfPageSelection();
-                break;
-            case kPdfSelectionSend:
-                if (notification == BN_CLICKED && pdfRuntime_.PageSelectionActive())
-                    SendSelectedPdfPagesToPhotoshop();
-                break;
-            case kButtonAdvancedPreview:
-                if (notification == BN_CLICKED) EnterAdvancedPreview();
-                break;
-            case kButtonPreviewExit:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
-                break;
-            case kButtonPreviewOpen:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
-                break;
-            case kButtonPreviewFit:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-                break;
-            case kButtonPreviewReset:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-                break;
-            case kButtonPreviewEnvironment:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleEnvironment);
-                break;
-            case kButtonPreviewWireframe:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleWireframe);
-                break;
-            case kButtonPreviewToggle360:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ToggleHdr360);
-                break;
-            case kButtonPreviewSphere:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
-                break;
-            case kButtonPreviewPlane:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
-                break;
-            case kButtonPreviewCube:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
-                break;
-            case kButtonPreviewCylinder:
-                if (notification == BN_CLICKED) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
-                break;
-            case kButtonOpen: {
-                if (IsSequenceWorkspace()) SetSequencePreviewEnabled(false);
-                std::wstring reason;
-                if (!CanReplaceCurrentSource(&reason)) {
-                    if (!reason.empty()) ShowToast(reason);
-                } else {
-                    OpenDialog();
-                }
-                break;
-            }
-            case kButtonSave:
-                if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive()) SaveCurrentEdits();
-                else ShowToast(L"请先完成或退出当前模式，再保存");
-                break;
-            case kButtonThumbnailList:
-                if (notification == BN_CLICKED) ToggleViewportThumbnailBrowserAtCursor(true);
-                break;
-            case kButtonRedactExit:
-                if (IsRedactMode()) RequestCancelRedactMode();
-                break;
-            case kButtonRedactConfirm:
-                if (IsRedactMode()) ConfirmRedactMode();
-                break;
-            case kButtonRedactFill:
-                if (IsRedactMode()) ShowRedactFillMenu();
-                break;
-            case kButtonRedactRect:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Rectangle);
-                break;
-            case kButtonRedactLasso:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Lasso);
-                break;
-            case kButtonRedactBrush:
-                if (IsRedactMode()) SetRedactTool(fasticc::RedactToolKind::Brush);
-                break;
-            case kRedactFillRed:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidRed);
-                break;
-            case kRedactFillGreen:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidGreen);
-                break;
-            case kRedactFillBlack:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidBlack);
-                break;
-            case kRedactFillWhite:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::SolidWhite);
-                break;
-            case kRedactFillMosaic:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Mosaic);
-                break;
-            case kRedactFillBlur:
-                if (IsRedactMode()) SetEditorAnnotationEffect(fasticc::RedactEffectKind::Blur);
-                break;
-            case kGestureLoopOcr:
-                RequestOcrForRegion(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
-                break;
-            case kGestureLoopQuickRedact:
-                ApplyQuickMosaicLoop(std::exchange(pendingRightLoopPoints_, std::vector<fasticc::RedactPoint>{}));
-                break;
-            case kEditorToolAutoOptimize:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::AutoOptimize);
-                break;
-            case kEditorToolColor:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::ColorAdjustment);
-                break;
-            case kEditorToolCrop:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::CropTransform);
-                break;
-            case kEditorToolMask:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Mask);
-                break;
-            case kEditorToolAnnotation:
-                if (notification == BN_CLICKED) SelectEditTool(fasticc::EditTool::Annotation);
-                break;
-            case kEditorExit:
-                if (notification == BN_CLICKED) RequestExitEditWorkspace();
-                break;
-            case kEditorSave:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
-                break;
-            case kEditorSaveCopy:
-                if (notification == BN_CLICKED) QueueEditCommit(fasticc::EditCommitRequest::SaveCopy());
-                break;
-            case kEditorUndo:
-                if (notification == BN_CLICKED) UndoEditSessionState();
-                break;
-            case kEditorRedo:
-                if (notification == BN_CLICKED) RedoEditSessionState();
-                break;
-            case kEditorAutoReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
-                    state.enabled = state.planValid;
-                    state.intent = fasticc::AutoOptimizeIntent{state.enabled, 0.80f, 1.0f, 1.0f};
-                    state.intentValid = true;
-                    state.restoreArtifact = {};
-                    state.restoreDiagnostics = {};
-                    state.strength = 0.80f;
-                    state.luminanceStrength = 1.0f;
-                    state.colorStrength = 1.0f;
-                    editWorkspaceRuntime_.Session().Checkpoint(L"重置自动优化");
-                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorColorInvert:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().color.invert = !editWorkspaceRuntime_.Session().State().color.invert;
-                    editWorkspaceRuntime_.Session().Checkpoint(L"反相"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorColorReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    editWorkspaceRuntime_.Session().State().color.Reset();
-                    editWorkspaceRuntime_.Session().Checkpoint(L"重置颜色调整"); dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges();
-                    RefreshEditSessionPreview(); UpdateEditorControlTexts(); UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorCropReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() &&
-                    editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_) {
-                    cropRectImage_ = D2D1::RectF(0.0f, 0.0f, static_cast<float>(currentImage_->width), static_cast<float>(currentImage_->height));
-                    cropHasSelection_ = true; cropRotationDegrees_ = 0.0f;
-                    UpdateCropDimensionsDisplay(); UpdateToolbarState(); InvalidateImageViewport();
-                }
-                break;
-            case kEditorCropConfirm:
-                if (notification == BN_CLICKED) ConfirmEditorCrop();
-                break;
-            case kEditorCropCancel:
-                if (notification == BN_CLICKED && editActiveTool_ == fasticc::EditTool::CropTransform) {
-                    CancelEditorCrop();
-                }
-                break;
-            case kEditorMaskReset:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
-                    fasticc::ClearSessionMasks(editWorkspaceRuntime_.Session().State()); editWorkspaceRuntime_.Session().Checkpoint(L"恢复全部抠像");
-                    dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); InitializeEditorMaskTool(); RefreshEditSessionPreview();
-                    UpdateToolbarState(); UpdateTitle();
-                }
-                break;
-            case kEditorAnnotationMove:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && editActiveTool_ == fasticc::EditTool::Annotation) {
-                    CancelEditorAnnotationMove();
-                    editorAnnotationMoveMode_ = !editorAnnotationMoveMode_;
-                    if (!editorAnnotationMoveMode_) editorAnnotationSelectedId_ = 0u;
-                    SetCursor(LoadCursorW(nullptr, editorAnnotationMoveMode_ ? IDC_HAND : IDC_CROSS));
-                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateToolbarPanel();
-                }
-                break;
-            case kEditorAnnotationDeleteLast:
-                if (notification == BN_CLICKED && editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().State().annotation.objects.empty()) {
-                    const auto annotationId = editorAnnotationSelectedId_ != 0u
-                        ? editorAnnotationSelectedId_ : editWorkspaceRuntime_.Session().State().annotation.objects.back().id;
-                    if (editWorkspaceRuntime_.Session().State().annotation.Remove(annotationId)) {
-                        editorAnnotationSelectedId_ = 0u;
-                        editWorkspaceRuntime_.Session().Checkpoint(L"删除批注对象");
-                        dirty_ = editWorkspaceRuntime_.Session().HasUnsavedChanges(); RefreshEditSessionPreview(); UpdateToolbarState(); UpdateTitle();
-                    }
-                }
-                break;
-            case kButtonOperations:
-                if (notification == BN_CLICKED) ShowOperationsMenu();
-                break;
-            case kOperationRedact:
-                EnterRedactMode();
-                break;
-            case kOperationInvert:
-                InvertCurrentImage();
-                break;
-            case kOperationChroma:
-                EnterChromaMode();
-                break;
-            case kOperationCompare:
-                ToggleCompareMode();
-                break;
-            case kOperationSplit:
-                EnterSplitMode();
-                break;
-            case kButtonSplitUndo:
-                UndoSplitEdit();
-                break;
-            case kButtonSplitRedetect:
-                RequestSplitRedetect();
-                break;
-            case kButtonSplitCancel:
-                CancelSplitMode();
-                break;
-            case kButtonSplitConfirm:
-                ConfirmSplitExport();
-                break;
-            case kButtonSplitLong:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::LongImage);
-                break;
-            case kButtonSplitWide:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::WideImage);
-                break;
-            case kButtonSplitGrid:
-                SetSplitLayoutMode(fasticc::SplitLayoutKind::Grid);
-                break;
-            case kEditSplitRows:
-            case kEditSplitCols:
-                if (notification == EN_CHANGE && IsSplitMode() && !splitUpdatingControls_) {
-                    splitControlEditPending_ = true;
-                    LayoutToolbarButtons();
-                    UpdateToolbarState();
-                }
-                break;
-            case kOperationCompress:
-                StartCompression();
-                break;
-            case kOperationCustomCompress:
-                StartCustomCompression();
-                break;
-            case kOperationOcr:
-            case kContextOcr:
-                RequestOcrForCurrentImage();
-                break;
-            case kButtonCompareExit:
-                if (workspaceMode_ == WorkspaceMode::Compare) ExitCompareWorkspace();
-                break;
-            case kButtonCompareSync:
-                if (workspaceMode_ != WorkspaceMode::Compare) break;
-                compareSession_.SetSyncOperations(!compareSession_.SyncOperations());
-                UpdateToolbarState();
-                InvalidateRect(compareSyncButton_, nullptr, FALSE);
-                break;
-            case kButtonCompareFollow:
-                if (workspaceMode_ != WorkspaceMode::Compare) break;
-                compareSession_.SetFollowNavigation(!compareSession_.FollowNavigation());
-                if (!compareSession_.FollowNavigation()) {
-                    // Disable follow immediately. Keep an already-requested A, but
-                    // cancel any in-flight B/C/D from the old follow transaction.
-                    CancelCompareFamilyNavigationPlan(false);
-                }
-                UpdateToolbarState();
-                InvalidateRect(compareFollowButton_, nullptr, FALSE);
-                break;
-            case kCompareLayoutTwoVertical: SetCompareLayout(CompareLayout::TwoVertical); break;
-            case kCompareLayoutTwoHorizontal: SetCompareLayout(CompareLayout::TwoHorizontal); break;
-            case kCompareLayoutThreeColumns: SetCompareLayout(CompareLayout::ThreeColumns); break;
-            case kCompareLayoutFourGrid: SetCompareLayout(CompareLayout::FourGrid); break;
-            case kButtonCompressionConfirm:
-                if (workspaceMode_ == WorkspaceMode::CompressionCompare) ConfirmCompression();
-                break;
-            case kButtonCompressionCancel:
-                if (workspaceMode_ == WorkspaceMode::CompressionCompare) CancelCompression();
-                break;
-            case kButtonCustomCropConfirm:
-                if (workspaceMode_ == WorkspaceMode::Crop && cropHasSelection_) ConfirmCrop();
-                break;
-            case kButtonCustomCropCancel:
-                if (workspaceMode_ == WorkspaceMode::Crop) CancelCropMode();
-                break;
-            case kButtonCropAspectMenu:
-                if (notification == BN_CLICKED) ShowCropAspectMenu();
-                break;
-            case kButtonCropAspectLock:
-                if (notification == BN_CLICKED) ToggleCropAspectLock();
-                break;
-            case kEditCropWidth:
-                if (notification == EN_CHANGE) ReadCropWidthInput(false);
-                else if (notification == EN_KILLFOCUS) ReadCropWidthInput(true);
-                break;
-            case kEditCropHeight:
-                if (notification == EN_CHANGE) ReadCropHeightInput(false);
-                else if (notification == EN_KILLFOCUS) ReadCropHeightInput(true);
-                break;
-            case kButtonCropAspectFree: SetCropAspectPreset(CropAspectPreset::Free); break;
-            case kButtonCropAspectSquare: SetCropAspectPreset(CropAspectPreset::Square); break;
-            case kButtonCropAspectFourThree: SetCropAspectPreset(CropAspectPreset::FourThree); break;
-            case kButtonCropAspectThreeTwo: SetCropAspectPreset(CropAspectPreset::ThreeTwo); break;
-            case kButtonCropAspectSixteenNine: SetCropAspectPreset(CropAspectPreset::SixteenNine); break;
-            case kButtonCropAspectThreeFour: SetCropAspectPreset(CropAspectPreset::ThreeFour); break;
-            case kButtonCropAspectTwoThree: SetCropAspectPreset(CropAspectPreset::TwoThree); break;
-            case kButtonCropAspectNineSixteen: SetCropAspectPreset(CropAspectPreset::NineSixteen); break;
-            case kButtonCropAspectOriginal: SetCropAspectPreset(CropAspectPreset::Original); break;
-            case kCompareDeletePane:
-                DeleteCompareContextPane();
-                break;
-            case kComparePasteImage:
-                if (contextMenuTargetRole_) PasteClipboardIntoCompareRole(*contextMenuTargetRole_);
-                break;
-            case kButtonAutoOptimize:
-                if (notification == BN_CLICKED) EnterEditWorkspace();
-                break;            case kButtonPrevious:
-                Navigate(-1);
-                break;
-            case kButtonNext:
-                Navigate(1);
-                break;
-            case kButtonRotateLeft:
-                RotateCurrent(false);
-                break;
-            case kButtonRotateRight:
-                RotateCurrent(true);
-                break;
-            case kButtonSequence:
-                if (notification == BN_CLICKED) {
-                    SetSequencePreviewEnabled(!IsSequenceWorkspace());
-                }
-                break;
-            case kButtonSequencePlay:
-                if (notification == BN_CLICKED) {
-                    ToggleSequencePlayback();
-                }
-                break;
-            case kButtonSequenceLoop:
-                if (notification == BN_CLICKED && IsSequenceWorkspace()) {
-                    settings_.sequenceAutoLoop = !settings_.sequenceAutoLoop;
-                    QueueSettingsSave();
-                    if (SequenceActive()) {
-                        // Changing loop policy never invalidates decoded frames.
-                        // Rebase the clock and re-evaluate only the number of
-                        // frames still reachable from the current cursor.
-                        RebaseSequenceClock();
-                        ResetSequenceBufferUiState();
-                        UpdateSequenceResidentState();
-                        if (sequenceSession_.PlaybackRequested() && !sequenceSession_.Playing()) {
-                            TryStartBufferedSequencePlayback();
-                        } else {
-                            RefreshSequencePlaybackMode();
-                            UpdateSequenceBufferUiState();
-                        }
-                    }
-                    UpdateToolbarState();
-                    InvalidateRect(sequenceLoopButton_, nullptr, FALSE);
-                    ShowToast(settings_.sequenceAutoLoop ? L"循环播放：开" : L"循环播放：关");
-                }
-                break;
-            case kButtonSettings:
-                if (notification == BN_CLICKED) {
-                    if (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Sequence) OpenSettings();
-                    else ShowToast(L"请先完成或退出当前模式，再打开设置");
-                }
-                break;
-            case kThumbnailContextCompareSelection:
-                OpenNormalThumbnailSelectionInCompare();
-                break;
-            case kThumbnailContextPinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, true);
-                thumbnailSidebarContextPath_.clear();
-                break;
-            case kThumbnailContextUnpinFolder:
-                if (!thumbnailSidebarContextPath_.empty()) SetThumbnailFolderFavorite(thumbnailSidebarContextPath_, false);
-                thumbnailSidebarContextPath_.clear();
-                break;
-            case kContextPasteImage:
-                if (workspaceMode_ == WorkspaceMode::Normal) PasteClipboardIntoNormal();
-                break;
-            case kContextTemporaryGroupUnpin:
-                RemoveTemporaryGroupContextItem();
-                break;
-            case kContextEdit:
-                EditCurrentImage(false);
-                break;
-            case kContextPsdQuickEdit:
-                EnterPsdQuickEdit();
-                break;
-            case kContextReveal: {
-                const std::wstring path = CurrentSourcePath();
-                if (!path.empty()) {
-                    const std::wstring parameters = L"/select,\"" + path + L"\"";
-                    ShellExecuteW(hwnd_, L"open", L"explorer.exe", parameters.c_str(), nullptr, SW_SHOWNORMAL);
-                }
-                break;
-            }
-            case kContextCopyPath:
-                if (CopyTextToClipboard(CurrentSourcePath())) ShowActionToast(L"已复制路径");
-                else ShowToast(L"复制路径失败", 900u);
-                break;
-            case kContextCopyImage:
-                CopyCurrentImageToClipboard();
-                break;
-            case kContextCopyOriginalFile:
-                if (CopyOriginalFileToClipboard()) ShowActionToast(L"已复制原文件");
-                else ShowToast(L"复制原文件失败", 900u);
-                break;
-            case kContextAnimationPlayPause:
-                ToggleGifPlayback();
-                break;
-            case kContextAnimationPrevFrame:
-                StepGifFrame(-1);
-                break;
-            case kContextAnimationNextFrame:
-                StepGifFrame(1);
-                break;
-            case kContextAnimationExportFrame:
-                ExportCurrentAnimationFrame();
-                break;
-            case kContextActualSize:
-                SetActualSize();
-                break;
-            case kContextFitToWindow:
-                SetFitMode();
-                break;
-            case kContextToggleViewLock:
-                ToggleNormalViewLock();
-                break;
-            case kContextFlipHorizontal:
-                FlipCurrent(true);
-                break;
-            case kContextFlipVertical:
-                FlipCurrent(false);
-                break;
-            case kContextLastSessionImage:
-                OpenLastSessionImage();
-                break;
-            case kContextRefreshFolder:
-                RefreshCurrentFolder();
-                break;
-            case kContextSortMenu: {
-                POINT point{};
-                GetCursorPos(&point);
-                ShowSortModeMenu(point.x, point.y);
-                break;
-            }
-            case kContextSortFollowExplorer:
-                SetBrowseSortMode(0);
-                break;
-            case kContextSortNameAsc:
-                SetBrowseSortMode(1);
-                break;
-            case kContextSortNameDesc:
-                SetBrowseSortMode(2);
-                break;
-            case kContextSortModifiedDesc:
-                SetBrowseSortMode(3);
-                break;
-            case kContextSortModifiedAsc:
-                SetBrowseSortMode(4);
-                break;
-            case kContextSortSizeDesc:
-                SetBrowseSortMode(5);
-                break;
-            case kContextSortSizeAsc:
-                SetBrowseSortMode(6);
-                break;
-            case kButtonChromaExit:
-                if (notification == BN_CLICKED) ExitChromaModeDiscard();
-                break;
-            case kButtonChromaFinish:
-                if (notification == BN_CLICKED) FinishChromaMode();
-                break;
-            case kButtonChromaCancelSample:
-                if (notification == BN_CLICKED) CancelPendingChromaAction();
-                break;
-            case kButtonChromaApplySample:
-                if (notification == BN_CLICKED) ConfirmPendingChromaAction();
-                break;
-            case kButtonChromaGlobal:
-                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Global);
-                break;
-            case kButtonChromaLocal:
-                if (notification == BN_CLICKED) SetChromaToolMode(ChromaToolMode::Local);
-                break;
-            case kButtonChromaAdd:
-                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Add);
-                break;
-            case kButtonChromaSubtract:
-                if (notification == BN_CLICKED) SetChromaCombineMode(ChromaCombineMode::Subtract);
-                break;
-            case kButtonChromaParameters:
-                if (notification == BN_CLICKED && IsChromaMode()) {
-                    chromaParametersVisible_ = !chromaParametersVisible_;
-                    LayoutToolbarButtons();
-                    UpdateToolbarState();
-                    InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-                break;
-            case kButtonChromaBackground:
-                if (notification == BN_CLICKED) CycleChromaBackground();
-                break;
-            case kEditChromaTolerance:
-                if (notification == EN_CHANGE) ReadChromaTolerance(false);
-                else if (notification == EN_KILLFOCUS) ReadChromaTolerance(true);
-                break;
-            case kEditChromaConnectivity:
-                if (notification == EN_CHANGE) ReadChromaConnectivity(false);
-                else if (notification == EN_KILLFOCUS) ReadChromaConnectivity(true);
-                break;
-            case kEditSequenceFrame:
-                if (notification == EN_CHANGE) {
-                    ReadSequenceFrame(false);
-                } else if (notification == EN_KILLFOCUS) {
-                    ReadSequenceFrame(true);
-                }
-                break;
-            case kEditSequenceFps:
-                if (notification == EN_CHANGE) {
-                    ReadSequenceFps(false);
-                } else if (notification == EN_KILLFOCUS) {
-                    ReadSequenceFps(true);
-                }
-                break;
-            default:
-                break;
+        if (!HandlePdfCommand(id, notification) &&
+            !HandleThumbnailCommand(id, notification) &&
+            !HandleAdvancedPreviewCommand(id, notification) &&
+            !HandleCompareCommand(id, notification) &&
+            !HandleSequenceCommand(id, notification) &&
+            !HandleSplitCommand(id, notification) &&
+            !HandleEditCommand(id, notification)) {
+            HandleNormalCommand(id, notification);
         }
+
         if (id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
             id != kEditChromaConnectivity &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo &&
@@ -26721,7 +26752,7 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailMarqueeBaseSelection_.clear();
             normalThumbnailSelection_.clear();
         }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailMarquee);
         InvalidateImageViewport();
     }
 
@@ -27848,7 +27879,7 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailMarqueeCurrent_ = POINT{x, y};
         if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) normalThumbnailMarqueeBaseSelection_ = normalThumbnailSelection_;
         else { normalThumbnailMarqueeBaseSelection_.clear(); normalThumbnailSelection_.clear(); }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailMarquee);
         InvalidateImageViewport();
     }
 
@@ -29347,6 +29378,11 @@ void RefreshUiFeedbackTicker() {
             PsdQuickEditActive() || AiElementEditActive() || ocrOverlay_.UsesSplitWorkspace()) {
             return;
         }
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        if (toolbarSpec.hidden && !toolbarAutoHideAnimating_ &&
+            toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
+            return;
+        }
         const D2D1_RECT_F panel = ToolbarPanelRect();
         DrawSharedPanelChrome(panel, fasticc::UiPanelChromeVariant::Toolbar);
         if (editWorkspaceRuntime_.Active() && !editWorkspacePresentationReady_ && toolbarAnimationBitmap_) {
@@ -30602,20 +30638,25 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    bool HandleConfiguredNormalShortcut(WPARAM key) {
-        if (SequenceActive() || IsSequenceWorkspace()) return false;
-        if (workspaceMode_ == WorkspaceMode::Compare)
+    bool HandleConfiguredBrowseShortcut(
+        WPARAM key, fasticc::KeyRouteOwner owner) {
+        if (owner == fasticc::KeyRouteOwner::CompareMode) {
             return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Compare);
-        if (workspaceMode_ != WorkspaceMode::Normal) return false;
-        return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Normal);
+        }
+        if (owner == fasticc::KeyRouteOwner::NormalMode) {
+            return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Normal);
+        }
+        return false;
     }
 
-    bool BlockGlobalShortcutInNestedMode(WPARAM key) {
-        const bool nested = workspaceMode_ != WorkspaceMode::Normal || SequenceActive() || IsSequenceWorkspace();
-        if (!nested) return false;
-        if (ShortcutMatches(settings_.shortcutOpen, key) || ShortcutMatches(settings_.shortcutSave, key) ||
-            ShortcutMatches(settings_.shortcutUndo, key) || ShortcutMatches(settings_.shortcutRedo, key)) {
-            ShowToast(SequenceActive() || IsSequenceWorkspace()
+    bool BlockGlobalShortcutForOwner(
+        WPARAM key, fasticc::KeyRouteOwner owner) {
+        if (owner == fasticc::KeyRouteOwner::NormalMode) return false;
+        if (ShortcutMatches(settings_.shortcutOpen, key) ||
+            ShortcutMatches(settings_.shortcutSave, key) ||
+            ShortcutMatches(settings_.shortcutUndo, key) ||
+            ShortcutMatches(settings_.shortcutRedo, key)) {
+            ShowToast(owner == fasticc::KeyRouteOwner::SequenceMode
                 ? L"请先退出序列帧模式，再执行该操作"
                 : L"请先完成或退出当前模式，再执行该操作");
             return true;
@@ -30623,266 +30664,739 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
-    void HandleKey(WPARAM key) {
-        if (compareTransferLeaseActive_) return;
-        if (key == VK_ESCAPE && IsTextEntryFocused() && EditImeComposing(GetFocus())) return;
-        if (key == VK_ESCAPE && contextPopupWindow_ && IsWindowVisible(contextPopupWindow_)) { CloseContextPopup(); return; }
-        if (IsTextEntryFocused()) {
-            const HWND focus = GetFocus();
-            if (key != VK_ESCAPE || EditImeComposing(focus)) return;
-            if (focus != thumbnailSearchEdit_ && focus != thumbnailCustomFilterEdit_ &&
-                focus != pdfSearchEdit_ && focus != pdfPageEdit_) { SetFocus(hwnd_); return; }
-        }
-        if (ocrBoxSelectionActive_) {
-            if (key == VK_ESCAPE) {
-                if (ocrBoxDragging_ && GetCapture() == hwnd_) ReleaseCapture();
+    fasticc::KeyRouteContext BuildCurrentKeyRouteContext() const noexcept {
+        fasticc::KeyRouteContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+        ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
+        ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+
+        ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
+        ctx.colorSamplerActive = colorSamplerActive_;
+        ctx.ocrSplitWorkspaceActive = ocrOverlay_.UsesSplitWorkspace() && !pdfRuntime_.DocumentActive();
+
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.advanced3DActive = advancedPreviewHost_.AdvancedActive();
+        ctx.advanced2DActive = advancedPreviewHost_.Browse2DActive();
+        ctx.aiElementOrPsdQuickActive = AiElementEditActive() || PsdQuickEditActive();
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.thumbnailBrowserVisible = ThumbnailInputActive();
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActive = IsCropMode();
+        ctx.chromaActive = IsChromaMode();
+        ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
+        ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare) || IsCompareVisualMode();
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        return ctx;
+    }
+
+    fasticc::EscapeContext BuildCurrentEscapeContext() const noexcept {
+        fasticc::EscapeContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+        ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+
+        ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
+        ctx.colorSamplerActive = colorSamplerActive_;
+
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.pdfSearchPanelActive = pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy();
+        ctx.pdfPageSelectionActive = pdfRuntime_.PageSelectionActive();
+        ctx.ocrSplitWorkspaceActive = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
+
+        ctx.advancedPreviewActive = advancedPreviewHost_.AdvancedActive();
+        ctx.advancedBrowse2DActive = advancedPreviewHost_.Browse2DActive();
+
+        ctx.aiElementOrPsdQuickActive = AiElementEditActive() || PsdQuickEditActive();
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.editHasActiveTool = (editActiveTool_ != fasticc::EditTool::None);
+        ctx.editQuickCropActive = (editActiveTool_ == fasticc::EditTool::CropTransform &&
+                                   quickEditAction_ == QuickEditAction::Crop);
+
+        ctx.thumbnailBrowserVisible = ThumbnailInputActive();
+
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActive = IsCropMode();
+        ctx.chromaActive = IsChromaMode();
+        ctx.chromaHasPendingAction = HasPendingChromaAction();
+
+        ctx.compressionBusy = compression_.busy;
+        ctx.compressionCompareActive = (workspaceMode_ == WorkspaceMode::CompressionCompare);
+        ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
+        ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare);
+
+        ctx.overscrollActive = (overscrollState_ != OverscrollState::Locked);
+        ctx.fullscreen = fullscreen_;
+        return ctx;
+    }
+
+    fasticc::EnterContext BuildCurrentEnterContext() const noexcept {
+        fasticc::EnterContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+        ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
+
+        ctx.editWorkspaceActive = editWorkspaceRuntime_.Active();
+        ctx.editCropActiveWithSelection = (editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_);
+
+        ctx.splitActive = IsSplitMode();
+        ctx.redactActive = IsRedactMode();
+        ctx.cropActiveWithSelection = (IsCropMode() && cropHasSelection_);
+        ctx.chromaActive = IsChromaMode();
+        ctx.chromaHasPendingAction = HasPendingChromaAction();
+
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        ctx.normalCurrentIsPdf = fasticc::IsPdfDocumentPath(CurrentSourcePath());
+        return ctx;
+    }
+
+    fasticc::DeleteContext BuildCurrentDeleteContext() const noexcept {
+        fasticc::DeleteContext ctx;
+        ctx.compareTransferLeaseActive = compareTransferLeaseActive_;
+        ctx.isTextEntryFocused = IsTextEntryFocused();
+
+        ctx.splitActive = IsSplitMode();
+
+        ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
+        ctx.thumbnailHasSelection = ThumbnailInputDeleteTarget().has_value();
+
+        ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
+        ctx.normalHasValidSource = !CurrentSourcePath().empty();
+        ctx.normalCanDelete = CurrentOperationGate().CanDelete().allowed;
+
+        ctx.isCompareVisual = IsCompareVisualMode();
+        ctx.isChroma = IsChromaMode();
+        ctx.sequenceActive = SequenceActive();
+        ctx.editActive = editWorkspaceRuntime_.Active();
+        ctx.pdfActive = pdfRuntime_.DocumentActive();
+        ctx.advancedActive = advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive();
+        return ctx;
+    }
+
+    bool DispatchResolvedEscapeAction(fasticc::EscapeActionTarget target) {
+        switch (target) {
+            case fasticc::EscapeActionTarget::None: return false;
+            case fasticc::EscapeActionTarget::ImeCancel: return true;
+            case fasticc::EscapeActionTarget::ContextPopup:
+                CloseContextPopup(); return true;
+            case fasticc::EscapeActionTarget::OcrBoxSelection:
+                if (ocrBoxDragging_) EndPointerInteraction();
                 ocrBoxSelectionActive_ = false;
                 ocrBoxDragging_ = false;
                 InvalidateImageViewport();
                 ShowToast(L"已取消框选识别");
-                return;
-            }
+                return true;
+            case fasticc::EscapeActionTarget::ThumbnailSearch:
+                HandleThumbnailSearchEscape(); return true;
+            case fasticc::EscapeActionTarget::TextEntryBlur:
+                SetFocus(hwnd_); return true;
+            case fasticc::EscapeActionTarget::ColorSampler:
+                ExitColorSampler(); return true;
+            case fasticc::EscapeActionTarget::OcrWorkspace:
+                CloseOcrWorkspace(); return true;
+            case fasticc::EscapeActionTarget::PdfPageSelection:
+                CancelPdfPageSelection(); return true;
+            case fasticc::EscapeActionTarget::PdfSearch:
+                ClosePdfSearchPanel(); return true;
+            case fasticc::EscapeActionTarget::PdfWorkspace:
+                return true;
+            case fasticc::EscapeActionTarget::AdvancedPreviewExit:
+                ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
+                return true;
+            case fasticc::EscapeActionTarget::AdvancedBrowse2D:
+                return true;
+            case fasticc::EscapeActionTarget::QuickEditWorkspace:
+                RequestExitEditWorkspace(); return true;
+            case fasticc::EscapeActionTarget::EditQuickCrop:
+                CancelEditorCrop(); return true;
+            case fasticc::EscapeActionTarget::EditTool:
+                DeactivateEditorTool(EditorToolExitReason::Escape);
+                RefreshEditSessionPreview();
+                LayoutToolbarButtons();
+                UpdateToolbarState();
+                InvalidateImageViewport();
+                return true;
+            case fasticc::EscapeActionTarget::EditWorkspace:
+                RequestExitEditWorkspace(); return true;
+            case fasticc::EscapeActionTarget::SplitMode:
+                CancelSplitMode(); return true;
+            case fasticc::EscapeActionTarget::RedactMode:
+                RequestCancelRedactMode(); return true;
+            case fasticc::EscapeActionTarget::CropMode:
+                HandleCropEscape(); return true;
+            case fasticc::EscapeActionTarget::ChromaPendingAction:
+                CancelPendingChromaAction(); return true;
+            case fasticc::EscapeActionTarget::ChromaMode:
+                ExitChromaModeDiscard(); return true;
+            case fasticc::EscapeActionTarget::CompressionBusy:
+                CancelCompression();
+                ShowToast(L"已取消压缩");
+                return true;
+            case fasticc::EscapeActionTarget::CompressionMode:
+                CancelCompression(); return true;
+            case fasticc::EscapeActionTarget::SequenceMode:
+                SetSequencePreviewEnabled(false); return true;
+            case fasticc::EscapeActionTarget::CompareMode:
+                ExitCompareWorkspace(); return true;
+            case fasticc::EscapeActionTarget::NormalOverscroll:
+                ResetOverscrollRuntime(true);
+                InvalidateImageViewport();
+                return true;
+            case fasticc::EscapeActionTarget::Fullscreen:
+                ToggleFullscreen(); return true;
         }
-        if (IsTextEntryFocused() && (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_)) {
-            HandleThumbnailSearchEscape(); return;
+        return false;
+    }
+
+    bool DispatchResolvedEnterAction(fasticc::EnterActionTarget target) {
+        switch (target) {
+            case fasticc::EnterActionTarget::None:
+            case fasticc::EnterActionTarget::TextEntry:
+                return true;
+            case fasticc::EnterActionTarget::PdfDocumentOpen: {
+                const std::wstring path = CurrentSourcePath();
+                if (!path.empty()) EnterPdfDocument(path, 0u);
+                return true;
+            }
+            case fasticc::EnterActionTarget::EditCropConfirm:
+                ConfirmEditorCrop();
+                return true;
+            case fasticc::EnterActionTarget::SplitConfirm:
+                ConfirmSplitExport();
+                return true;
+            case fasticc::EnterActionTarget::RedactConfirm:
+                ConfirmRedactMode();
+                return true;
+            case fasticc::EnterActionTarget::CropConfirm:
+                ConfirmCrop();
+                return true;
+            case fasticc::EnterActionTarget::ChromaPendingConfirm:
+                ConfirmPendingChromaAction();
+                return true;
+            case fasticc::EnterActionTarget::ChromaFinish:
+                FinishChromaMode();
+                return true;
         }
-        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-        if (pdfRuntime_.DocumentActive()) {
-            if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
-                if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
-                if (key == '0') { ResetPdfZoomToFit(); return; }
-                if (key == VK_ADD || key == VK_OEM_PLUS) {
-                    if (currentImage_ && bitmap_) {
-                        POINT center = ViewportCenterPoint();
-                        StartSmoothZoom(WHEEL_DELTA, center);
-                        pdfRuntime_.SetFit(false);
-                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                        UpdateToolbarState();
+        return true;
+    }
+
+    void DispatchResolvedDeleteAction(fasticc::DeleteActionTarget target) {
+        switch (target) {
+            case fasticc::DeleteActionTarget::None:
+                return;
+            case fasticc::DeleteActionTarget::ThumbnailSelection: {
+                const auto thumbTarget = ThumbnailInputDeleteTarget();
+                if (thumbTarget && CurrentOperationGate().CanDelete().allowed) {
+                    pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                        thumbTarget->path, ThumbnailCommittedDirectory(), thumbTarget->neighbor,
+                        normalThumbnailCandidateRevision_};
+                    if (!DeletePhotoAsset(thumbTarget->path, true, -1, CompareRole::Original, true)) {
+                        pendingThumbnailDeletePresentation_.reset();
                     }
-                    return;
-                }
-                if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                    if (currentImage_ && bitmap_) {
-                        POINT center = ViewportCenterPoint();
-                        StartSmoothZoom(-WHEEL_DELTA, center);
-                        pdfRuntime_.SetFit(false);
-                        pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
-                        UpdateToolbarState();
-                    }
-                    return;
-                }
-                if (key == VK_F11) { ToggleFullscreen(); return; }
-                // Single-page/selection OCR owns the current PDF page/result pair.
-                // Do not let page navigation/search/open shortcuts desynchronize
-                // the left page from the right OCR result. Document-text mode is
-                // intentionally excluded above because it follows page changes.
-                return;
-            }
-            if (pdfRuntime_.PageSelectionActive()) {
-                if (key == VK_ESCAPE) { CancelPdfPageSelection(); return; }
-                if (control && key == 'A') {
-                    pdfRuntime_.SetAllPagesSelected(true);
-                    UpdateToolbarState(); InvalidateImageViewport(); return;
-                }
-                if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
-                if (key == VK_END) {
-                    const auto metrics = CurrentPdfGalleryMetrics();
-                    const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
-                    pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
                 }
                 return;
             }
-            if (key == VK_ESCAPE) {
-                if (pdfRuntime_.SearchPanelActive() || pdfRuntime_.SearchBusy()) ClosePdfSearchPanel();
+            case fasticc::DeleteActionTarget::NormalCurrentFile:
+                DeletePhotoAsset(CurrentSourcePath(), true);
                 return;
-            }
-            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
-                fasticc::ShortcutAction::ToggleFileDetails) { ToggleDetailsPresentationFallback(); return; }
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
-                const std::uint32_t page = PdfNavigationBasePage();
-                if (page > 0u) RequestPdfPage(page - 1u); return;
-            }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) {
-                const std::uint32_t page = PdfNavigationBasePage();
-                if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u); return;
-            }
-            if (key == VK_HOME) { RequestPdfPage(0u); return; }
-            if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
-            if (key == '0') {
-                pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
-            }
+        }
+    }
+
+    void HandlePdfKeyRoute(WPARAM key, bool control) {
+        if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
+            if (key == '0') { ResetPdfZoomToFit(); return; }
             if (key == VK_ADD || key == VK_OEM_PLUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+                if (currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
                 return;
             }
             if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+                if (currentImage_ && bitmap_) {
+                    POINT center = ViewportCenterPoint();
+                    StartSmoothZoom(-WHEEL_DELTA, center);
+                    pdfRuntime_.SetFit(false);
+                    pdfRuntime_.SetZoom(std::clamp(zoomTarget_, 0.01f, 64.0f));
+                    UpdateToolbarState();
+                }
                 return;
-            }
-            if (control && key == 'F') { BeginPdfTextSearch(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
-            if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
-                fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
-            return;
-        }
-
-        if (advancedPreviewHost_.AdvancedActive()) {
-            const bool modelViewer =
-                advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
-            if (modelViewer) {
-                // Model3D owns exactly one opened file. It is intentionally not
-                // connected to Qiewer's image-folder navigation, matching PDF's
-                // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
-                // Page/Space are therefore swallowed instead of changing viewer.
-                if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
-                else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-                else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-                else if (key == VK_F11) ToggleFullscreen();
-                else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
-                return;
-            }
-            if (HandleThumbnailKey(key)) return;
-            if (!control && key == 'F') { ToggleViewportThumbnailBrowserAtCursor(); return; }
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
-            if (key == VK_HOME || key == VK_END) return;
-            if (key == VK_ESCAPE) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Exit);
-            else if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
-            else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
-            else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-            else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
-            else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '4') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
-            else if (key == VK_F11) ToggleFullscreen();
-            return;
-        }
-
-        if (advancedPreviewHost_.Browse2DActive()) {
-            if (HandleThumbnailKey(key)) return;
-            if (control && key == 'O') { OpenDialog(); return; }
-            if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
-            if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
-            if (!control && key == '1') { advancedPreviewHost_.ActualBrowse2D(); return; }
-            if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
-                advancedPreviewHost_.Zoom(static_cast<float>(WHEEL_DELTA)); return;
-            }
-            if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
-                advancedPreviewHost_.Zoom(static_cast<float>(-WHEEL_DELTA)); return;
             }
             if (key == VK_F11) { ToggleFullscreen(); return; }
-            // Keep only host navigation keys live. All image editing/clipboard
-            // shortcuts are intentionally swallowed because PreviewCore-owned 2D
-            // formats are a read-only presentation and currentImage_ may still
-            // contain the previous Qiewer raster while the D3D surface is visible.
-            if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
+            // Single-page/selection OCR owns the current PDF page/result pair.
+            // Do not let page navigation/search/open shortcuts desynchronize
+            // the left page from the right OCR result. Document-text mode is
+            // intentionally excluded above because it follows page changes.
+            return;
         }
-
-        if (AiElementEditActive() || PsdQuickEditActive()) {
-            if (key == VK_ESCAPE) {
-                RequestExitEditWorkspace();
-                return;
+        if (pdfRuntime_.PageSelectionActive()) {
+            if (control && key == 'A') {
+                pdfRuntime_.SetAllPagesSelected(true);
+                UpdateToolbarState(); InvalidateImageViewport(); return;
+            }
+            if (key == VK_HOME) { pdfRuntime_.SetGalleryScrollRow(0); InvalidateImageViewport(); return; }
+            if (key == VK_END) {
+                const auto metrics = CurrentPdfGalleryMetrics();
+                const int rows=static_cast<int>((pdfRuntime_.Document().PageCount()+metrics.columns-1u)/metrics.columns);
+                pdfRuntime_.SetGalleryScrollRow(std::max(0,rows-metrics.visibleRows)); InvalidateImageViewport(); return;
             }
             return;
         }
+        if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+            fasticc::ShortcutAction::ToggleFileDetails) { ToggleDetailsPresentationFallback(); return; }
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) {
+            const std::uint32_t page = PdfNavigationBasePage();
+            if (page > 0u) RequestPdfPage(page - 1u); return;
+        }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) {
+            const std::uint32_t page = PdfNavigationBasePage();
+            if (page + 1u < pdfRuntime_.Document().PageCount()) RequestPdfPage(page + 1u); return;
+        }
+        if (key == VK_HOME) { RequestPdfPage(0u); return; }
+        if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
+        if (key == '0') {
+            pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
+        }
+        if (key == VK_ADD || key == VK_OEM_PLUS) {
+            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            return;
+        }
+        if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            if (currentImage_ && bitmap_) { POINT center=ViewportCenterPoint(); StartSmoothZoom(-WHEEL_DELTA,center); pdfRuntime_.SetFit(false); pdfRuntime_.SetZoom(std::clamp(zoomTarget_,0.01f,64.0f)); UpdateToolbarState(); }
+            return;
+        }
+        if (control && key == 'F') { BeginPdfTextSearch(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Pdf)) return;
+        if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Pdf) ==
+            fasticc::ShortcutAction::Fullscreen) ToggleFullscreen();
+        return;
+    }
 
-        if (editWorkspaceRuntime_.Active()) {
-            // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
-            // Normal Save and quick C/O now share the same transaction authority.
-            if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
-                editCommitCoordinator_.Active() &&
-                editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
-                editCommitCoordinator_.ActiveRequest().exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess &&
-                SamePath(editWorkspaceRuntime_.SourcePath(), editCommitCoordinator_.ActiveTicket().source.sourcePath)) {
-                editCommitCoordinator_.RequestUndoAfterCommit();
-                ShowToast(L"保存完成后立即撤销", 900u);
-                // Never let the same keystroke fall through to live EditSession
-                // undo after the disk commit transaction has claimed it.
-                return;
-            }
-            // Once the exit visual starts, the edit transaction is already closing.
-            // Other late edit keys are swallowed so no second in-session mutation
-            // races the transaction-owned disk undo.
-            if (editWorkspaceExitVisualActive_) {
-                if (key == VK_F11) ToggleFullscreen();
-                return;
-            }
-            // Reuse the shared difference module in Edit. D is hold-to-heatmap;
-            // Ctrl+H is a display-only original/result toggle and never changes
-            // edit state, history, dirty state, or the rendered candidate pixels.
-            if (control && key == 'H') {
-                if (editOriginalToggleKeyDown_) return;
-                editOriginalToggleKeyDown_ = true;
-                ToggleEditOriginalInspection();
-                return;
-            }
-            if (!control && key == 'D') {
-                if (editDifferenceKeyDown_) return;
-                editDifferenceKeyDown_ = true;
-                if (!BeginEditDifferencePreview()) {
-                    ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
-                }
-                return;
-            }
-            // Disk save owns an immutable EditSession snapshot. While that snapshot
-            // is being rendered/committed, do not allow keyboard-only edit commands
-            // to move the live session past the submitted state. HWND controls are
-            // already disabled by UpdateToolbarState(); this closes the keyboard
-            // path as well. View-only inspection/fullscreen/zoom commands remain live.
-            if (!CurrentOperationGate().CanMutateImage().allowed) {
+    void HandleAdvancedPreview3DKeyRoute(WPARAM key, bool control) {
+        const bool modelViewer =
+            advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::Model3D;
+        if (modelViewer) {
+            // Model3D owns exactly one opened file. It is intentionally not
+            // connected to Qiewer's image-folder navigation, matching PDF's
+            // standalone document semantics. F/Esc/Ctrl+O/arrows/Home/End/
+            // Page/Space are therefore swallowed instead of changing viewer.
+            if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
+            else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+            else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+            else if (key == VK_F11) ToggleFullscreen();
+            else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
+            return;
+        }
+        if (HandleThumbnailKey(key)) return;
+        if (!control && key == 'F') { ToggleViewportThumbnailBrowserAtCursor(); return; }
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { Navigate(-1); return; }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT || key == VK_SPACE) { Navigate(1); return; }
+        if (key == VK_HOME || key == VK_END) return;
+        if (control && key == 'O') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Open);
+        else if (control && key == 'S') ShowToast(L"高级预览为只读模式");
+        else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
+        else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '1') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeSphere);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '2') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapePlane);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '3') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCube);
+        else if (!control && advancedPreviewHost_.ActiveMode() == qiewer::preview::AdvancedPreviewMode::PbrMaterial && key == '4') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::ShapeCylinder);
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
 
-                if (key == '0') { SetFitMode(); return; }
-                if (key == '1') { SetActualSize(); return; }
-                if (key == VK_F11) { ToggleFullscreen(); return; }
-                return;
+    void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {
+        // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
+        // Normal Save and quick C/O now share the same transaction authority.
+        if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
+            editCommitCoordinator_.Active() &&
+            editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
+            editCommitCoordinator_.ActiveRequest().exitPolicy == fasticc::EditCommitExitPolicy::ExitOnSuccess &&
+            SamePath(editWorkspaceRuntime_.SourcePath(), editCommitCoordinator_.ActiveTicket().source.sourcePath)) {
+            editCommitCoordinator_.RequestUndoAfterCommit();
+            ShowToast(L"保存完成后立即撤销", 900u);
+            // Never let the same keystroke fall through to live EditSession
+            // undo after the disk commit transaction has claimed it.
+            return;
+        }
+        // Once the exit visual starts, the edit transaction is already closing.
+        // Other late edit keys are swallowed so no second in-session mutation
+        // races the transaction-owned disk undo.
+        if (editWorkspaceExitVisualActive_) {
+            if (key == VK_F11) ToggleFullscreen();
+            return;
+        }
+        // Reuse the shared difference module in Edit. D is hold-to-heatmap;
+        // Ctrl+H is a display-only original/result toggle and never changes
+        // edit state, history, dirty state, or the rendered candidate pixels.
+        if (control && key == 'H') {
+            if (editOriginalToggleKeyDown_) return;
+            editOriginalToggleKeyDown_ = true;
+            ToggleEditOriginalInspection();
+            return;
+        }
+        if (!control && key == 'D') {
+            if (editDifferenceKeyDown_) return;
+            editDifferenceKeyDown_ = true;
+            if (!BeginEditDifferencePreview()) {
+                ShowToast(L"当前编辑结果暂时无法生成差异热力图", 900u);
             }
-            if (control && key == 'Z') {
-                if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) RedoEditSessionState();
-                else UndoEditSessionState();
-                return;
-            }
-            if (control && key == 'Y') { RedoEditSessionState(); return; }
-            if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
-            if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
-            if (key == VK_ESCAPE) {
-                if (editActiveTool_ == fasticc::EditTool::CropTransform &&
-                    quickEditAction_ == QuickEditAction::Crop) {
-                    // Direct-C is a one-shot workspace. Route Esc through its own
-                    // cancel transaction instead of the generic tool deactivation
-                    // path; the generic path re-entered cleanup while the workspace
-                    // exit animation was already starting and could leave edit entry
-                    // authority stuck behind a stale pending-load request.
-                    CancelEditorCrop();
-                } else if (editActiveTool_ != fasticc::EditTool::None) {
-                    DeactivateEditorTool(EditorToolExitReason::Escape);
-                    RefreshEditSessionPreview();
-                    LayoutToolbarButtons();
-                    UpdateToolbarState();
-                    InvalidateImageViewport();
-                } else {
-                    RequestExitEditWorkspace();
-                }
-                return;
-            }
-            if (key == VK_RETURN && editActiveTool_ == fasticc::EditTool::CropTransform && cropHasSelection_) {
-                ConfirmEditorCrop(); return;
-            }
+            return;
+        }
+        // Disk save owns an immutable EditSession snapshot. While that snapshot
+        // is being rendered/committed, do not allow keyboard-only edit commands
+        // to move the live session past the submitted state. HWND controls are
+        // already disabled by UpdateToolbarState(); this closes the keyboard
+        // path as well. View-only inspection/fullscreen/zoom commands remain live.
+        if (!CurrentOperationGate().CanMutateImage().allowed) {
+
             if (key == '0') { SetFitMode(); return; }
             if (key == '1') { SetActualSize(); return; }
             if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
-            // Editing is a self-contained session. No browser/global shortcut is
-            // allowed to fall through (including F thumbnail browsing, delete,
-            // open, compare, split, legacy edit shortcuts, etc.).
+            return;
+        }
+        if (control && key == 'Z') {
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) RedoEditSessionState();
+            else UndoEditSessionState();
+            return;
+        }
+        if (control && key == 'Y') { RedoEditSessionState(); return; }
+        if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
+        if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
+        if (key == '0') { SetFitMode(); return; }
+        if (key == '1') { SetActualSize(); return; }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
+        // Editing is a self-contained session. No browser/global shortcut is
+        // allowed to fall through (including F thumbnail browsing, delete,
+        // open, compare, split, legacy edit shortcuts, etc.).
+        return;
+    }
+
+    void HandleColorSamplerKeyRoute(WPARAM key) {
+        if (key == '0') {
+            if (IsCompareVisualMode()) {
+                HideToolbarForViewportTransform();
+                ResetCompareTransforms();
+                UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
+            } else SetFitMode();
+            return;
+        }
+        if (key == '1') {
+            if (IsCompareVisualMode()) {
+                ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+                UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
+            } else SetActualSize();
+            return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            POINT anchor = colorSamplerLastPoint_;
+            if (IsCompareVisualMode()) ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
+            else StartSmoothZoom((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
+            return;
+        }
+        // Sampling is modal for destructive/navigation shortcuts. Mouse wheel
+        // zoom remains available via WM_MOUSEWHEEL.
+        return;
+    }
+
+    void HandleOcrWorkspaceKeyRoute(WPARAM key) {
+        if (key == '0') { SetFitMode(); return; }
+        if (key == '1') { SetActualSize(); return; }
+        if (key == VK_ADD || key == VK_OEM_PLUS) {
+            StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint()); return;
+        }
+        if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+        if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
+        // OCR owns the current image/result pair until explicitly closed.
+        // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
+        // mutate the master source underneath the right-hand result pane.
+        return;
+    }
+
+    void HandleSplitKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') UndoSplitEdit();
+        else if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
+
+    void HandleRedactKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') UndoRedactSessionStep();
+        return;
+    }
+
+    void HandleCropKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'Z') {
+            if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
+            else ShowToast(L"当前没有可撤销的裁剪框");
+        }
+        // Crop is a modal edit session. Do not let Ctrl+O/Save/Undo/Delete or
+        // navigation mutate the source underneath the active selection.
+        return;
+    }
+
+    void HandleChromaKeyRoute(WPARAM key) {
+        // Chroma owns the session. Only viewport inspection/fullscreen keys
+        // are allowed through; reload/navigation/edit shortcuts never reach
+        // the source while the temporary mask is active.
+        if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        return;
+    }
+
+    void HandleSequenceKeyRoute(WPARAM key) {
+        if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
+        if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
+        if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
+        if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
+        if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
+        if (key == '0') SetFitMode();
+        else if (key == '1') SetActualSize();
+        else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
+        else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
+        else if (key == VK_F11) ToggleFullscreen();
+        else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
+        // R/Delete/Open/Save/Undo and every other browse/edit key are owned
+        // by normal browsing and are intentionally swallowed here.
+        return;
+    }
+
+    void HandleAdvancedPreview2DKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'O') { OpenDialog(); return; }
+        if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
+        if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
+        if (!control && key == '1') { advancedPreviewHost_.ActualBrowse2D(); return; }
+        if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
+            advancedPreviewHost_.Zoom(static_cast<float>(WHEEL_DELTA)); return;
+        }
+        if (!control && (key == VK_SUBTRACT || key == VK_OEM_MINUS)) {
+            advancedPreviewHost_.Zoom(static_cast<float>(-WHEEL_DELTA)); return;
+        }
+        if (key == VK_F11) { ToggleFullscreen(); return; }
+
+        // Passive Preview2D exposes only browse navigation after its own
+        // viewport controls. Do not fall through into Normal edit/clipboard
+        // shortcuts just because a navigation key was pressed.
+        if (!IsBrowseNavigationKey(key) && key != VK_HOME && key != VK_END) return;
+
+        const bool configuredPrevious =
+            ShortcutMatches(settings_.shortcutPrevious, key);
+        const bool configuredNext =
+            ShortcutMatches(settings_.shortcutNext, key);
+        const bool fixedPreviousAlias =
+            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+        const bool fixedNextAlias =
+            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+        if (configuredPrevious || configuredNext || fixedPreviousAlias || fixedNextAlias) {
+            BeginBrowseKeyHold(key);
+        }
+        if (configuredPrevious) { Navigate(-1); return; }
+        if (configuredNext) { Navigate(1); return; }
+
+        switch (key) {
+            case VK_UP:
+            case VK_PRIOR:
+            case VK_BACK:
+                Navigate(-1);
+                return;
+            case VK_DOWN:
+            case VK_NEXT:
+            case VK_SPACE:
+                Navigate(1);
+                return;
+            case VK_HOME:
+                NavigateToBoundaryImage(false);
+                return;
+            case VK_END:
+                NavigateToBoundaryImage(true);
+                return;
+            default:
+                return;
+        }
+    }
+
+    void HandleCompareKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'V') {
+            PasteClipboardIntoCompareAtCursor();
+            return;
+        }
+        if (key == VK_LEFT || key == VK_RIGHT) {
+            // Plain arrows move the original pane one file at a time. Ctrl is
+            // the explicit family-navigation modifier.
+            if (control) NavigateCompareFamily(key == VK_LEFT ? -1 : 1);
+            else NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
+            return;
+        }
+        if (key == '0') {
+            HideToolbarForViewportTransform();
+            ResetCompareTransforms();
+            InvalidateVisibleComparePanes();
+        } else if (key == '1') {
+            ToggleCompareFitAndActual(
+                std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
+            InvalidateVisibleComparePanes();
+        } else if (key == VK_ADD || key == VK_OEM_PLUS ||
+                   key == VK_SUBTRACT || key == VK_OEM_MINUS) {
+            const int pane =
+                std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+            const auto rects = ComparePaneRects();
+            const D2D1_RECT_F paneRect = rects[static_cast<std::size_t>(pane)];
+            POINT center{
+                static_cast<LONG>((paneRect.left + paneRect.right) * 0.5f),
+                static_cast<LONG>((paneRect.top + paneRect.bottom) * 0.5f)};
+            ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS)
+                    ? WHEEL_DELTA : -WHEEL_DELTA,
+                center);
+        } else if (key == VK_F11) {
+            ToggleFullscreen();
+        } else if (IsSingleImageCompareSession() &&
+                   (key == VK_UP || key == VK_DOWN || key == VK_PRIOR ||
+                    key == VK_NEXT || key == VK_BACK || key == VK_SPACE)) {
+            const int direction =
+                (key == VK_UP || key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
+            NavigateSingleComparePane(direction);
+        }
+        // Comparison is self-contained; every other key is swallowed.
+    }
+
+    void HandleNormalKeyRoute(WPARAM key, bool control) {
+        if (control && key == 'V') {
+            PasteClipboardIntoNormal();
             return;
         }
 
-        if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key)) return;
+        if (StandaloneAnimationActive()) {
+            if (!control && key == VK_SPACE) { ToggleGifPlayback(); return; }
+            if (!control && key == VK_OEM_4) { StepGifFrame(-1); return; }
+            if (!control && key == VK_OEM_6) { StepGifFrame(1); return; }
+        }
+
+        const bool configuredPrevious =
+            ShortcutMatches(settings_.shortcutPrevious, key);
+        const bool configuredNext =
+            ShortcutMatches(settings_.shortcutNext, key);
+        const bool fixedPreviousAlias =
+            key == VK_UP || key == VK_PRIOR || key == VK_BACK;
+        const bool fixedNextAlias =
+            key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
+        if (configuredPrevious || configuredNext ||
+            fixedPreviousAlias || fixedNextAlias) {
+            BeginBrowseKeyHold(key);
+        }
+        if (configuredPrevious) { Navigate(-1); return; }
+        if (configuredNext) { Navigate(1); return; }
+        if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
+        if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
+        if (ShortcutMatches(settings_.shortcutFullscreen, key)) {
+            ToggleFullscreen();
+            return;
+        }
+
+        switch (key) {
+            case VK_UP:
+            case VK_PRIOR:
+            case VK_BACK:
+                Navigate(-1);
+                return;
+            case VK_DOWN:
+            case VK_NEXT:
+                Navigate(1);
+                return;
+            case VK_SPACE:
+                Navigate(1);
+                return;
+            case VK_HOME:
+                NavigateToBoundaryImage(false);
+                return;
+            case VK_END:
+                NavigateToBoundaryImage(true);
+                return;
+            case 'R':
+                if (fasticc::FixedShortcutFallback(
+                        CurrentShortcutBinding(key),
+                        fasticc::ShortcutContext::Normal) ==
+                    fasticc::ShortcutAction::Reload) {
+                    ReloadCurrentFromDisk();
+                }
+                return;
+            case VK_ADD:
+            case VK_OEM_PLUS:
+                StartSmoothZoom(120, ViewportCenterPoint());
+                return;
+            case VK_SUBTRACT:
+            case VK_OEM_MINUS:
+                StartSmoothZoom(-120, ViewportCenterPoint());
+                return;
+            default:
+                return;
+        }
+    }
+
+    void HandleKey(WPARAM key) {
+        const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const auto routeOwner = fasticc::ResolveKeyRoute(
+            BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
+        if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
+
+        // Context actions are resolved once at the entry boundary. They never
+        // fall through into mode-specific key code and get reinterpreted again.
+        if (key == VK_ESCAPE) {
+            DispatchResolvedEscapeAction(fasticc::ResolveEscapeAction(BuildCurrentEscapeContext()));
+            return;
+        }
+        if (key == VK_RETURN) {
+            DispatchResolvedEnterAction(fasticc::ResolveEnterAction(BuildCurrentEnterContext()));
+            return;
+        }
+        if (key == VK_DELETE) {
+            DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+            return;
+        }
+
+        if (routeOwner == fasticc::KeyRouteOwner::TextEntry) return;
+        if (routeOwner == fasticc::KeyRouteOwner::Pdf) { HandlePdfKeyRoute(key, control); return; }
+
+        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview3D) { HandleAdvancedPreview3DKeyRoute(key, control); return; }
+
+        if (routeOwner == fasticc::KeyRouteOwner::AdvancedPreview2D) {
+            HandleAdvancedPreview2DKeyRoute(key, control);
+            return;
+        }
+
+        if (routeOwner == fasticc::KeyRouteOwner::AiElementOrPsdQuick) return;
+
+        if (routeOwner == fasticc::KeyRouteOwner::EditWorkspace) { HandleEditWorkspaceKeyRoute(key, control); return; }
+
+        if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+            HandleThumbnailKey(key);
+            return;
+        }
 
         // D is a true hold preview in Compare: press to replace every visible
         // pane with a black-to-white difference heatmap, release to restore photos.
-        if (!control && key == 'D' && IsCompareVisualMode()) {
+        if (!control && key == 'D' && routeOwner == fasticc::KeyRouteOwner::CompareMode) {
             if (compareDifferenceKeyDown_) return;
             compareDifferenceKeyDown_ = true;
             if (!BeginCompareDifferencePreview()) {
@@ -30891,17 +31405,11 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        // Child text inputs own every printable/navigation key. In particular,
-        // typing F/I/R in OCR/search fields must never leak into viewer shortcuts.
-        if (IsTextEntryFocused()) {
-            if (key == VK_ESCAPE) SetFocus(hwnd_);
-            return;
-        }
-
         // Ignore WM_KEYDOWN auto-repeat so holding the configured sampler key
         // cannot rapidly enter/exit the sampler. The latch is released by HandleKeyUp.
         if (ShortcutMatches(settings_.shortcutColorSampler, key) && !ViewportThumbnailBrowserActive() &&
-            (colorSamplerActive_ || workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
+            (colorSamplerActive_ || routeOwner == fasticc::KeyRouteOwner::NormalMode ||
+             routeOwner == fasticc::KeyRouteOwner::CompareMode)) {
             if (colorSamplerToggleKeyDown_) return;
             colorSamplerToggleKeyDown_ = true;
             if (colorSamplerActive_) ExitColorSampler();
@@ -30909,36 +31417,9 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (colorSamplerActive_) {
-            if (key == VK_ESCAPE) { ExitColorSampler(); return; }
-            if (key == '0') {
-                if (IsCompareVisualMode()) {
-                    HideToolbarForViewportTransform();
-                    ResetCompareTransforms();
-                    UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
-                } else SetFitMode();
-                return;
-            }
-            if (key == '1') {
-                if (IsCompareVisualMode()) {
-                    ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
-                    UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
-                } else SetActualSize();
-                return;
-            }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                POINT anchor = colorSamplerLastPoint_;
-                if (IsCompareVisualMode()) ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
-                else StartSmoothZoom((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, anchor);
-                return;
-            }
-            // Sampling is modal for destructive/navigation shortcuts. Mouse wheel
-            // zoom remains available via WM_MOUSEWHEEL.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::ColorSampler) { HandleColorSamplerKeyRoute(key); return; }
 
-        if (workspaceMode_ == WorkspaceMode::Normal && CurrentBrowseContentIsModel()) {
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode && CurrentBrowseContentIsModel()) {
             // The staged model card is already the entry surface of the standalone
             // 3D file viewer. Do not let ordinary image shortcuts escape to another
             // source before realtime D3D is realized on first interaction.
@@ -30956,35 +31437,21 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (ocrOverlay_.UsesSplitWorkspace() && !pdfRuntime_.DocumentActive()) {
-            if (key == VK_ESCAPE) { CloseOcrWorkspace(); return; }
-            if (key == '0') { SetFitMode(); return; }
-            if (key == '1') { SetActualSize(); return; }
-            if (key == VK_ADD || key == VK_OEM_PLUS) {
-                StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint()); return;
-            }
-            if (key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                StartSmoothZoom(-WHEEL_DELTA, ViewportCenterPoint()); return;
-            }
-            if (key == VK_F11) { ToggleFullscreen(); return; }
-            if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Ocr)) return;
-            // OCR owns the current image/result pair until explicitly closed.
-            // Do not let F, Open, Save, Compare, Next/Previous or edit shortcuts
-            // mutate the master source underneath the right-hand result pane.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) { HandleOcrWorkspaceKeyRoute(key); return; }
 
-        if (HandleThumbnailKey(key)) return;
-        if (HandleConfiguredNormalShortcut(key)) return;
-        const auto fallbackContext = workspaceMode_ == WorkspaceMode::Compare
-            ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
-        const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
-        if (!SequenceActive() && !IsSequenceWorkspace() &&
-            (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
+        if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode ||
+            routeOwner == fasticc::KeyRouteOwner::CompareMode) {
+            const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
+                ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
+            const auto fallback =
+                fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
             using Action = fasticc::ShortcutAction;
-            if (fallback == Action::ToggleFileDetails || fallback == Action::ToggleThumbnailBrowser ||
-                (workspaceMode_ == WorkspaceMode::Normal && (fallback == Action::QuickCrop ||
-                 fallback == Action::QuickAutoOptimize || fallback == Action::Reload || fallback == Action::ColorSampler))) {
+            if (fallback == Action::ToggleFileDetails ||
+                fallback == Action::ToggleThumbnailBrowser ||
+                (routeOwner == fasticc::KeyRouteOwner::NormalMode &&
+                 (fallback == Action::QuickCrop || fallback == Action::QuickAutoOptimize ||
+                  fallback == Action::Reload || fallback == Action::ColorSampler))) {
                 ExecuteShortcutAction(fallback, key);
                 return;
             }
@@ -30995,7 +31462,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (ShortcutMatches(settings_.shortcutInvert, key)) {
-            if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !IsSequenceWorkspace()) {
+            if (routeOwner == fasticc::KeyRouteOwner::NormalMode) {
                 InvertCurrentImage();
             } else {
                 ShowToast(L"请先退出当前模式，再执行反相");
@@ -31003,247 +31470,40 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (IsSplitMode()) {
-            if (key == VK_ESCAPE) CancelSplitMode();
-            else if (key == VK_RETURN) ConfirmSplitExport();
-            else if (control && key == 'Z') UndoSplitEdit();
-            else if (key == VK_DELETE) DeleteHoveredSplitBoundary();
-            else if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::SplitMode) { HandleSplitKeyRoute(key, control); return; }
 
-        if (IsRedactMode()) {
-            if (control && key == 'Z') UndoRedactSessionStep();
-            else if (key == VK_ESCAPE) RequestCancelRedactMode();
-            else if (key == VK_RETURN) ConfirmRedactMode();
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::RedactMode) { HandleRedactKeyRoute(key, control); return; }
 
-        if (IsCropMode()) {
-            if (control && key == 'Z') {
-                if (cropDragMode_ != CropDragMode::None || cropHasSelection_) HandleCropEscape();
-                else ShowToast(L"当前没有可撤销的裁剪框");
-            } else if (key == VK_ESCAPE) HandleCropEscape();
-            else if (key == VK_RETURN && cropHasSelection_) ConfirmCrop();
-            // Crop is a modal edit session. Do not let Ctrl+O/Save/Undo/Delete or
-            // navigation mutate the source underneath the active selection.
-            return;
-        }
+        if (routeOwner == fasticc::KeyRouteOwner::CropMode) { HandleCropKeyRoute(key, control); return; }
 
         if (ShortcutMatches(settings_.shortcutCopy, key)) {
-            if (workspaceMode_ == WorkspaceMode::Normal) CopyCurrentImageToClipboard();
+            if (routeOwner == fasticc::KeyRouteOwner::NormalMode) CopyCurrentImageToClipboard();
             return;
         }
 
-        if (IsChromaMode() && control && key == 'Z') {
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode && control && key == 'Z') {
             UndoChromaSessionStep();
             return;
         }
 
-        if (!control && key == VK_RETURN && workspaceMode_ == WorkspaceMode::Normal &&
-            fasticc::IsPdfDocumentPath(CurrentSourcePath())) {
-            EnterPdfDocument(CurrentSourcePath(), 0u);
-            return;
-        }
-        if (BlockGlobalShortcutInNestedMode(key)) return;
+        if (BlockGlobalShortcutForOwner(key, routeOwner)) return;
         if (ShortcutMatches(settings_.shortcutOpen, key)) { OpenDialog(); return; }
         if (ShortcutMatches(settings_.shortcutSave, key)) { SaveCurrentEdits(); return; }
         if (ShortcutMatches(settings_.shortcutRedo, key)) { RedoLastEdit(); return; }
         if (ShortcutMatches(settings_.shortcutUndo, key)) { UndoLastEdit(); return; }
 
-        if (IsChromaMode()) {
-            if (key == VK_ESCAPE) {
-                if (HasPendingChromaAction()) CancelPendingChromaAction();
-                else ExitChromaModeDiscard();
-                return;
-            }
-            if (key == VK_RETURN) {
-                if (HasPendingChromaAction()) ConfirmPendingChromaAction();
-                else FinishChromaMode();
-                return;
-            }
-            // Chroma owns the session. Only viewport inspection/fullscreen keys
-            // are allowed through; reload/navigation/edit shortcuts never reach
-            // the source while the temporary mask is active.
-            if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode) { HandleChromaKeyRoute(key); return; }
+
+        if (routeOwner == fasticc::KeyRouteOwner::SequenceMode) { HandleSequenceKeyRoute(key); return; }
+
+        if (routeOwner == fasticc::KeyRouteOwner::CompareMode) {
+            HandleCompareKeyRoute(key, control);
             return;
         }
 
-        if (compression_.busy && key == VK_ESCAPE) {
-            CancelCompression();
-            ShowToast(L"已取消压缩");
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode) {
+            HandleNormalKeyRoute(key, control);
             return;
-        }
-
-        if (SequenceActive() || IsSequenceWorkspace()) {
-            if (key == VK_ESCAPE) { SetSequencePreviewEnabled(false); return; }
-            if (key == VK_LEFT || key == VK_UP || key == VK_PRIOR || key == VK_BACK) { StepSequence(-1); return; }
-            if (key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT) { StepSequence(1); return; }
-            if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
-            if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
-            if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
-            if (key == '0') SetFitMode();
-            else if (key == '1') SetActualSize();
-            else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
-            else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
-            else if (key == VK_F11) ToggleFullscreen();
-            else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Sequence);
-            // R/Delete/Open/Save/Undo and every other browse/edit key are owned
-            // by normal browsing and are intentionally swallowed here.
-            return;
-        }
-
-        if (workspaceMode_ == WorkspaceMode::CompressionCompare && key == VK_ESCAPE) {
-            CancelCompression();
-            return;
-        }
-        if (workspaceMode_ == WorkspaceMode::Compare && control && key == 'V') {
-            PasteClipboardIntoCompareAtCursor();
-            return;
-        }
-        if (workspaceMode_ == WorkspaceMode::Compare &&
-            (key == VK_LEFT || key == VK_RIGHT)) {
-            // Plain arrows move the original pane one file at a time. Ctrl is
-            // the explicit family-navigation modifier, so a version strip must
-            // not silently turn a one-file command into a multi-pane transition.
-            if (control) {
-                NavigateCompareFamily(key == VK_LEFT ? -1 : 1);
-            } else {
-                NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
-            }
-            return;
-        }
-        if (workspaceMode_ == WorkspaceMode::Compare && key == VK_ESCAPE) {
-            ExitCompareWorkspace();
-            return;
-        }
-
-        if (IsCompareVisualMode()) {
-            if (key == '0') {
-                HideToolbarForViewportTransform();
-                ResetCompareTransforms();
-                InvalidateVisibleComparePanes();
-            } else if (key == '1') {
-                ToggleCompareFitAndActual(std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
-                InvalidateVisibleComparePanes();
-            } else if (key == VK_ADD || key == VK_OEM_PLUS || key == VK_SUBTRACT || key == VK_OEM_MINUS) {
-                const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-                const auto rects = ComparePaneRects();
-                const D2D1_RECT_F paneRect = rects[static_cast<std::size_t>(pane)];
-                POINT center{static_cast<LONG>((paneRect.left + paneRect.right) * 0.5f),
-                    static_cast<LONG>((paneRect.top + paneRect.bottom) * 0.5f)};
-                ZoomCompare((key == VK_ADD || key == VK_OEM_PLUS) ? WHEEL_DELTA : -WHEEL_DELTA, center);
-            } else if (key == VK_F11) {
-                ToggleFullscreen();
-            } else if (IsSingleImageCompareSession() &&
-                       (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
-                        key == VK_BACK || key == VK_SPACE)) {
-                const int direction = (key == VK_UP || key == VK_PRIOR || key == VK_BACK) ? -1 : 1;
-                NavigateSingleComparePane(direction);
-            }
-            // Comparison is a self-contained inspection workspace. Never let R,
-            // Delete, arrows, Space or normal navigation fall through.
-            return;
-        }
-
-        if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V') {
-            PasteClipboardIntoNormal();
-            return;
-        }
-
-        if (StandaloneAnimationActive()) {
-            if (!control && key == VK_SPACE) { ToggleGifPlayback(); return; }
-            if (!control && key == VK_OEM_4) { StepGifFrame(-1); return; }
-            if (!control && key == VK_OEM_6) { StepGifFrame(1); return; }
-        }
-
-
-
-        const bool configuredPrevious = workspaceMode_ == WorkspaceMode::Normal &&
-            ShortcutMatches(settings_.shortcutPrevious, key);
-        const bool configuredNext = workspaceMode_ == WorkspaceMode::Normal &&
-            ShortcutMatches(settings_.shortcutNext, key);
-        const bool fixedPreviousAlias = key == VK_UP || key == VK_PRIOR || key == VK_BACK;
-        const bool fixedNextAlias = key == VK_DOWN || key == VK_NEXT || key == VK_SPACE;
-        if (workspaceMode_ == WorkspaceMode::Normal &&
-            (configuredPrevious || configuredNext || fixedPreviousAlias || fixedNextAlias)) {
-            BeginBrowseKeyHold(key);
-        }
-        if (configuredPrevious) { Navigate(-1); return; }
-        if (configuredNext) { Navigate(1); return; }
-        if (workspaceMode_ == WorkspaceMode::Normal && ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
-        if (workspaceMode_ == WorkspaceMode::Normal && ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
-        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
-
-        switch (key) {
-            case VK_UP:
-            case VK_PRIOR:
-            case VK_BACK:
-                Navigate(-1);
-                break;
-
-            case VK_DOWN:
-            case VK_NEXT:
-                Navigate(1);
-                break;
-
-            case VK_SPACE:
-                if (SequenceActive()) ToggleSequencePlayback();
-                else Navigate(1);
-                break;
-
-            case VK_HOME:
-                NavigateToBoundaryImage(false);
-                break;
-
-            case VK_END:
-                NavigateToBoundaryImage(true);
-                break;
-
-            case VK_DELETE:
-                if (workspaceMode_ == WorkspaceMode::Normal && !IsCompareVisualMode() && !IsChromaMode() &&
-                    !SequenceActive() && !CurrentSourcePath().empty() &&
-                    CurrentOperationGate().CanDelete().allowed) {
-                    DeletePhotoAsset(CurrentSourcePath(), true);
-                }
-                break;
-
-            case VK_ESCAPE:
-                if (overscrollState_ != OverscrollState::Locked) {
-                    ResetOverscrollRuntime(true);
-                    InvalidateImageViewport();
-                    break;
-                }
-                if (fullscreen_) ToggleFullscreen();
-                // Main browsing intentionally does nothing. Alt+F4/close button
-                // owns application exit; ESC only ever leaves a nested mode.
-                break;
-
-            case 'R':
-                if (fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fasticc::ShortcutContext::Normal) ==
-                    fasticc::ShortcutAction::Reload) ReloadCurrentFromDisk();
-                break;
-
-            case VK_ADD:
-            case VK_OEM_PLUS:
-                StartSmoothZoom(120, ViewportCenterPoint());
-                break;
-
-            case VK_SUBTRACT:
-            case VK_OEM_MINUS:
-                StartSmoothZoom(-120, ViewportCenterPoint());
-                break;
-
-            default:
-                break;
         }
     }
 
@@ -40031,6 +40291,398 @@ void RefreshUiFeedbackTicker() {
         DrawColorSamplerReadingPanel(colorSamplerReading_, false);
     }
 
+    void BeginPointerInteraction(fasticc::PointerInteractionOwner owner) noexcept {
+        pointerInteractionOwner_ = owner;
+        SetCapture(hwnd_);
+    }
+
+    void EndPointerInteraction() noexcept {
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        if (GetCapture() == hwnd_) {
+            ReleaseCapture();
+        }
+    }
+
+    void CancelPointerInteraction() noexcept {
+        const auto owner = pointerInteractionOwner_;
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        switch (owner) {
+            case fasticc::PointerInteractionOwner::OcrBox:
+                ocrBoxDragging_ = false;
+                ocrBoxSelectionActive_ = false;
+                InvalidateImageViewport();
+                break;
+            case fasticc::PointerInteractionOwner::PdfSelection:
+                ResetPdfPageSelectionDrag(false);
+                break;
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee:
+                normalThumbnailPointerDown_ = false;
+                normalThumbnailMarqueeActive_ = false;
+                compareThumbnailMarqueePane_ = -1;
+                normalThumbnailMarqueeBaseSelection_.clear();
+                normalThumbnailSimilarityRerankPending_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight:
+                ResetTemporaryGroupPointerState(false);
+                break;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan:
+                advancedPreviewPanning_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::CompareCurtain:
+                compareCurtainDragging_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove:
+                if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
+                break;
+            case fasticc::PointerInteractionOwner::RedactGesture:
+                redactGestureActive_ = false;
+                redactGesturePoints_.clear();
+                break;
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                redactRightLoopTracking_ = false;
+                redactRightLoopTrail_.clear();
+                break;
+            case fasticc::PointerInteractionOwner::ComparePan:
+                compareSession_.SetPanning(false);
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                if (!windowMinimized_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    ArmViewportInteractionSettle(80u);
+                }
+                break;
+            case fasticc::PointerInteractionOwner::SequenceScrub:
+                if (sequenceSession_.Scrubbing()) {
+                    sequenceSession_.EndScrub();
+                    SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
+                    RefreshSequencePlaybackMode();
+                }
+                break;
+            case fasticc::PointerInteractionOwner::CropDrag:
+                cropDragMode_ = CropDragMode::None;
+                break;
+            case fasticc::PointerInteractionOwner::SplitDrag:
+                HandleSplitCaptureChanged();
+                break;
+            case fasticc::PointerInteractionOwner::ViewportPan:
+                panning_ = false;
+                gesturePanActive_ = false;
+                FinishOverscrollDirectGesture();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                if (!windowMinimized_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    ArmViewportInteractionSettle(80u);
+                }
+                break;
+            case fasticc::PointerInteractionOwner::None:
+                break;
+        }
+    }
+
+    bool DispatchPointerInteractionMove(int x, int y, WPARAM wParam) {
+        if (!fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            return false;
+        }
+        switch (pointerInteractionOwner_) {
+            case fasticc::PointerInteractionOwner::OcrBox: {
+                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
+                    ocrBoxCurrent_ = POINT{x, y};
+                    InvalidateImageViewport();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::PdfSelection: {
+                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
+                    pdfPageSelectionDragCurrent_ = POINT{x, y};
+                    const int threshold = std::max(4, static_cast<int>(Ui(4)));
+                    pdfPageSelectionDragMoved_ =
+                        std::abs(x - pdfPageSelectionDragStart_.x) >= threshold ||
+                        std::abs(y - pdfPageSelectionDragStart_.y) >= threshold;
+                    InvalidateImageViewport();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee: {
+                UpdateThumbnailChromePointer(x, y);
+                if (normalThumbnailBrowserState_.visible && normalThumbnailMarqueeActive_) {
+                    UpdateNormalThumbnailMarqueeSelection(x, y);
+                } else if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
+                    UpdateCompareThumbnailMarqueeSelection(x, y);
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight:
+                UpdateTemporaryGroupMouseMove(x, y, wParam);
+                return true;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
+                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                    advancedPreviewLastPoint_ = POINT{x, y};
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
+                        pendingModelLightOrbitDx_ += dx;
+                        pendingModelLightOrbitDy_ += dy;
+                    } else {
+                        pendingModelOrbitDx_ += dx;
+                        pendingModelOrbitDy_ += dy;
+                    }
+                    return true;
+                }
+                if (advancedPreviewHost_.AdvancedActive()) {
+                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                    advancedPreviewLastPoint_ = POINT{x, y};
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
+                        advancedPreviewHost_.OrbitLight(dx, dy);
+                    } else {
+                        advancedPreviewHost_.Orbit(dx, dy);
+                    }
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan: {
+                const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                advancedPreviewLastPoint_ = POINT{x, y};
+                advancedPreviewHost_.Pan(dx, dy);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CompareCurtain: {
+                UpdateCompareCurtainPosition(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
+                UpdateEditorAnnotationMove(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::RedactGesture: {
+                UpdateRedactBrushCursorPreview(x, y);
+                UpdateRedactGesture(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                UpdateRedactRightLoopGesture(x, y);
+                return true;
+            case fasticc::PointerInteractionOwner::ComparePan: {
+                if (compareSession_.Panning() && IsCompareVisualMode()) {
+                    const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+                    const std::size_t index = CompareStorageIndexForPane(pane);
+                    const auto& image = compareSession_.PaneImage()[index];
+                    if (image) {
+                        const auto rects = ComparePaneRects();
+                        const D2D1_RECT_F side = rects[static_cast<std::size_t>(pane)];
+                        const float fit = std::min(std::max(1.0f, side.right - side.left) / image->width,
+                            std::max(1.0f, side.bottom - side.top) / image->height);
+                        const float scale = std::max(0.0001f, fit * compareSession_.ZoomFactor()[index]);
+                        const float nextU = std::clamp(compareSession_.CenterU()[index] -
+                            (x - lastMouse_.x) / (image->width * scale), 0.0f, 1.0f);
+                        const float nextV = std::clamp(compareSession_.CenterV()[index] -
+                            (y - lastMouse_.y) / (image->height * scale), 0.0f, 1.0f);
+                        const auto visible = CompareVisibleStorageIndices();
+                        compareSession_.ApplyPan(index, nextU, nextV, visible.first, visible.second);
+                        lastMouse_ = POINT{x, y};
+                        InvalidateMouseDrivenViewport();
+                    }
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SequenceScrub: {
+                sequenceSession_.UpdateScrubX(x);
+                SeekSequenceFromTimeline(x, false);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CropDrag: {
+                if (cropDragMode_ != CropDragMode::None) {
+                    UpdateCropDrag(x, y, (wParam & MK_SHIFT) != 0);
+                } else {
+                    UpdateCropCursor(x, y);
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SplitDrag: {
+                HandleSplitMouseMove(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ViewportPan: {
+                if (panning_) {
+                    const POINT current{x, y};
+                    const float dx = static_cast<float>(current.x - lastMouse_.x);
+                    const float dy = static_cast<float>(current.y - lastMouse_.y);
+                    const ULONGLONG now = GetTickCount64();
+                    UpdateOverscrollRuntime(dx, dy, now);
+                    panX_ += dx; panY_ += dy;
+                    lastMouse_ = current;
+                    ClampPan(true);
+                    UpdateOverscrollRearmAfterPan(now);
+                    InvalidateMouseDrivenViewport();
+                }
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool DispatchPointerInteractionUp(int x, int y) {
+        if (!fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            return false;
+        }
+        const auto owner = pointerInteractionOwner_;
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        switch (owner) {
+            case fasticc::PointerInteractionOwner::OcrBox: {
+                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
+                    if (GetCapture() == hwnd_) ReleaseCapture();
+                    ocrBoxDragging_ = false;
+                    ocrBoxSelectionActive_ = false;
+                    InvalidateImageViewport();
+                    const float x0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.x), x));
+                    const float x1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.x), x));
+                    const float y0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.y), y));
+                    const float y1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.y), y));
+                    if (x1 - x0 >= 6.0f && y1 - y0 >= 6.0f && currentImage_) {
+                        const D2D1_RECT_F destination = DestinationRect();
+                        const float destWidth = std::max(0.0001f, destination.right - destination.left);
+                        const float destHeight = std::max(0.0001f, destination.bottom - destination.top);
+                        const float u0 = std::clamp((x0 - destination.left) / destWidth, 0.0f, 1.0f);
+                        const float u1 = std::clamp((x1 - destination.left) / destWidth, 0.0f, 1.0f);
+                        const float v0 = std::clamp((y0 - destination.top) / destHeight, 0.0f, 1.0f);
+                        const float v1 = std::clamp((y1 - destination.top) / destHeight, 0.0f, 1.0f);
+                        if (u1 - u0 >= 0.005f && v1 - v0 >= 0.005f) {
+                            std::vector<fasticc::RedactPoint> region;
+                            region.push_back({u0, v0});
+                            region.push_back({u1, v0});
+                            region.push_back({u1, v1});
+                            region.push_back({u0, v1});
+                            RequestOcrForRegion(std::move(region));
+                            return true;
+                        }
+                    }
+                    ShowToast(L"框选区域太小，已取消");
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::PdfSelection: {
+                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
+                    pdfPageSelectionDragCurrent_ = POINT{x, y};
+                    const RECT drag = PdfPageSelectionDragRect();
+                    const bool moved = pdfPageSelectionDragMoved_ ||
+                        std::abs(x - pdfPageSelectionDragStart_.x) >= std::max(4, static_cast<int>(Ui(4))) ||
+                        std::abs(y - pdfPageSelectionDragStart_.y) >= std::max(4, static_cast<int>(Ui(4)));
+                    if (moved) SelectPdfPagesInMarquee(drag);
+                    else TogglePdfPageSelectionAtPoint(x, y);
+                    ResetPdfPageSelectionDrag();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee: {
+                normalThumbnailPointerDown_ = false;
+                if (normalThumbnailBrowserState_.visible) {
+                    if (normalThumbnailMarqueeActive_) EndNormalThumbnailMarquee();
+                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
+                } else if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
+                    EndThumbnailMarquee();
+                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::TemporaryGroupLeft:
+                HandleTemporaryGroupLeftButtonUp(x, y);
+                return true;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan: {
+                advancedPreviewPanning_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CompareCurtain: {
+                compareCurtainDragging_ = false;
+                UpdateCompareCurtainPosition(x, y);
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
+                ConfirmEditorAnnotationMove();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::RedactGesture: {
+                EndRedactGesture(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ComparePan: {
+                compareSession_.SetPanning(false);
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SequenceScrub: {
+                sequenceSession_.EndScrub();
+                SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
+                RefreshSequencePlaybackMode();
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CropDrag: {
+                cropDragMode_ = CropDragMode::None;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                UpdateCropCursor(lastMouse_.x, lastMouse_.y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SplitDrag: {
+                HandleSplitLeftButtonUp(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ViewportPan: {
+                panning_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                FinishOverscrollDirectGesture();
+                InvalidateImageViewport();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool DispatchPointerInteractionRightUp(int x, int y) {
+        switch (pointerInteractionOwner_) {
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                advancedPreviewPanning_ = false;
+                EndPointerInteraction();
+                return true;
+            case fasticc::PointerInteractionOwner::RedactRightLoop:
+                EndRedactRightLoopGesture(x, y);
+                suppressNextContextMenu_ = true;
+                return true;
+            case fasticc::PointerInteractionOwner::TemporaryGroupRight: {
+                EndPointerInteraction();
+                return HandleTemporaryGroupRightButtonUp(x, y);
+            }
+            default:
+                return false;
+        }
+    }
+
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
         if (HandleModeGuidanceClick(x, y)) return;
@@ -40061,7 +40713,7 @@ void RefreshUiFeedbackTicker() {
         if (workspaceMode_ == WorkspaceMode::Compare && compareCurtainActive_ && CompareCurtainDividerHit(x, y)) {
             compareCurtainDragging_ = true;
             UpdateCompareCurtainPosition(x, y);
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::CompareCurtain);
             return;
         }
 
@@ -40129,14 +40781,14 @@ void RefreshUiFeedbackTicker() {
             const CompareRole clickedRole = CompareRoleAtPane(pane);
             if (IsComparisonRole(clickedRole)) TouchCompareRoleMru(clickedRole);
             lastMouse_ = POINT{x, y};
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::ComparePan);
             return;
         }
         if (SequenceActive()) {
             const D2D1_RECT_F timeline = SequenceTimelineRect();
             if (IsPointInsideRect(timeline, static_cast<float>(x), static_cast<float>(y))) {
                 sequenceSession_.BeginScrub(x);
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::SequenceScrub);
                 SeekSequenceFromTimeline(x, true);
                 return;
             }
@@ -40158,22 +40810,19 @@ void RefreshUiFeedbackTicker() {
             if (!OverscrollScaleEligible()) ResetOverscrollRuntime(false);
             lastMouse_.x = x;
             lastMouse_.y = y;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::ViewportPan);
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         }
     }
 
-    void HandleMouseMove(int x, int y, WPARAM keyState) {
-        if (compareCurtainDragging_) {
-            UpdateCompareCurtainPosition(x, y);
-            return;
-        }
+    void HandleMouseMove(int x, int y, WPARAM /*keyState*/) {
+        // Active drags are consumed by DispatchPointerInteractionMove before this
+        // passive hover path is reached.
         if (IsRedactMode()) {
-            if (editorAnnotationMoveActive_) UpdateEditorAnnotationMove(x, y);
-            else if (editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_) SetCursor(LoadCursorW(nullptr, IDC_HAND));
-            else {
+            if (editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            } else {
                 UpdateRedactBrushCursorPreview(x, y);
-                UpdateRedactGesture(x, y);
             }
             return;
         }
@@ -40181,103 +40830,12 @@ void RefreshUiFeedbackTicker() {
             HandleSplitMouseMove(x, y);
             return;
         }
-        if (compareSession_.Panning() && IsCompareVisualMode()) {
-            const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
-            const std::size_t index = CompareStorageIndexForPane(pane);
-            const auto& image = compareSession_.PaneImage()[index];
-            if (image) {
-                const auto rects = ComparePaneRects();
-                const D2D1_RECT_F side = rects[static_cast<std::size_t>(pane)];
-                const float fit = std::min(std::max(1.0f, side.right - side.left) / image->width,
-                    std::max(1.0f, side.bottom - side.top) / image->height);
-                const float scale = std::max(0.0001f, fit * compareSession_.ZoomFactor()[index]);
-                const float nextU = std::clamp(compareSession_.CenterU()[index] -
-                    (x - lastMouse_.x) / (image->width * scale), 0.0f, 1.0f);
-                const float nextV = std::clamp(compareSession_.CenterV()[index] -
-                    (y - lastMouse_.y) / (image->height * scale), 0.0f, 1.0f);
-                const auto visible = CompareVisibleStorageIndices();
-                compareSession_.ApplyPan(index, nextU, nextV, visible.first, visible.second);
-                lastMouse_ = POINT{x, y};
-                InvalidateMouseDrivenViewport();
-            }
-            return;
-        }
-        if (sequenceSession_.Scrubbing()) {
-            sequenceSession_.UpdateScrubX(x);
-            SeekSequenceFromTimeline(x, false);
-            return;
-        }
         if (IsCropMode()) {
-            if (cropDragMode_ != CropDragMode::None) {
-                UpdateCropDrag(x, y, (keyState & MK_SHIFT) != 0);
-            } else {
-                UpdateCropCursor(x, y);
-            }
-            return;
-        }
-
-        if (panning_) {
-            const POINT current{x, y};
-            const float dx = static_cast<float>(current.x - lastMouse_.x);
-            const float dy = static_cast<float>(current.y - lastMouse_.y);
-            const ULONGLONG now = GetTickCount64();
-            UpdateOverscrollRuntime(dx, dy, now);
-            panX_ += dx; panY_ += dy;
-            lastMouse_ = current;
-            ClampPan(true);
-            UpdateOverscrollRearmAfterPan(now);
-            InvalidateMouseDrivenViewport();
+            UpdateCropCursor(x, y);
         }
     }
 
-    void HandleLeftButtonUp(int x, int y) {
-        if (compareCurtainDragging_) {
-            compareCurtainDragging_ = false;
-            UpdateCompareCurtainPosition(x, y);
-            ReleaseCapture();
-            return;
-        }
-        if (HandleTemporaryGroupLeftButtonUp(x, y)) return;
-        if (IsRedactMode()) {
-            if (editorAnnotationMoveActive_) ConfirmEditorAnnotationMove();
-            else if (!(editWorkspaceRuntime_.Active() && editorAnnotationMoveMode_)) EndRedactGesture(x, y);
-            return;
-        }
-        if (IsSplitMode()) {
-            HandleSplitLeftButtonUp(x, y);
-            return;
-        }
-        if (compareSession_.Panning()) {
-            compareSession_.SetPanning(false);
-            ReleaseCapture();
-            ResumeSpeculativePrefetchAfterViewportInteraction();
-            return;
-        }
-        if (sequenceSession_.Scrubbing()) {
-            sequenceSession_.EndScrub();
-            SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
-            RefreshSequencePlaybackMode();
-            ReleaseCapture();
-            return;
-        }
-        if (cropDragMode_ != CropDragMode::None) {
-            cropDragMode_ = CropDragMode::None;
-            ReleaseCapture();
-            UpdateCropCursor(lastMouse_.x, lastMouse_.y);
-            return;
-        }
-
-        if (panning_) {
-            panning_ = false;
-            ReleaseCapture();
-            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-            FinishOverscrollDirectGesture();
-            InvalidateImageViewport();
-            ResumeSpeculativePrefetchAfterViewportInteraction();
-        }
-    }
-
-    double ActiveCropAspect() const noexcept {
+        double ActiveCropAspect() const noexcept {
         if (customCompressionCrop_) return customCompressionAspect_ > 0.0 ? customCompressionAspect_ : 0.0;
         switch (cropAspectPreset_) {
             case CropAspectPreset::Square: return 1.0;
@@ -40503,7 +41061,7 @@ void RefreshUiFeedbackTicker() {
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back(*point);
         if (redactTool_ == fasticc::RedactToolKind::Rectangle) redactGesturePoints_.push_back(*point);
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactGesture);
         InvalidateImageViewport();
     }
 
@@ -40610,7 +41168,7 @@ void RefreshUiFeedbackTicker() {
         redactRightLoopTracking_ = true;
         redactRightLoopTrail_.clear();
         redactRightLoopTrail_.push_back(D2D1::Point2F(static_cast<float>(x), static_cast<float>(y)));
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactRightLoop);
         InvalidateImageViewport();
         return true;
     }
@@ -40648,7 +41206,7 @@ void RefreshUiFeedbackTicker() {
         const auto points = GestureLoopToImagePoints(loop);
         redactRightLoopTracking_ = false;
         redactRightLoopTrail_.clear();
-        if (GetCapture() == hwnd_) ReleaseCapture();
+        EndPointerInteraction();
         if (points.size() >= 3u) ApplyMosaicLassoPoints(points);
         InvalidateImageViewport();
     }
@@ -41153,7 +41711,7 @@ void RefreshUiFeedbackTicker() {
             editorAnnotationMoveStartPoint_ = point;
             editorAnnotationMoveStartPoints_ = object->points;
             editorAnnotationMoveActive_ = true;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::EditorAnnotationMove);
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         } else {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -42828,7 +43386,7 @@ void RefreshUiFeedbackTicker() {
         }
         lastMouse_.x = x;
         lastMouse_.y = y;
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::CropDrag);
     }
 
     void ClampCropRect(D2D1_RECT_F& rect) const {
@@ -57890,6 +58448,7 @@ private:
     bool ocrBoxDragging_ = false;
     POINT ocrBoxStart_{};
     POINT ocrBoxCurrent_{};
+    fasticc::PointerInteractionOwner pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
 
     std::mutex workerStartMutex_;
     fasticc::FolderBrowseRuntime folderBrowse_;
