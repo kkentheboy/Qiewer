@@ -6,7 +6,6 @@ namespace fasticc {
 namespace {
 
 thread_local TaskPriority gTaskPriority = TaskPriority::Normal;
-thread_local const ThreadPool* gCurrentThreadPool = nullptr;
 
 std::size_t DefaultWorkerCount() {
     const unsigned int hardware = std::max(1u, std::thread::hardware_concurrency());
@@ -15,10 +14,6 @@ std::size_t DefaultWorkerCount() {
 }
 
 }  // namespace
-
-const ThreadPool* CurrentThreadPool() noexcept {
-    return gCurrentThreadPool;
-}
 
 TaskPriority CurrentTaskPriority() noexcept {
     return gTaskPriority;
@@ -79,22 +74,7 @@ void ThreadPool::DiscardPendingTasks() noexcept {
     tasks_.swap(empty);
 }
 
-bool ThreadPool::IsCurrentWorker() const noexcept {
-    return gCurrentThreadPool == this;
-}
-
 void ThreadPool::WorkerLoop() {
-    struct ScopedWorkerRegistration {
-        const ThreadPool* previous;
-        explicit ScopedWorkerRegistration(const ThreadPool* pool) noexcept
-            : previous(gCurrentThreadPool) {
-            gCurrentThreadPool = pool;
-        }
-        ~ScopedWorkerRegistration() {
-            gCurrentThreadPool = previous;
-        }
-    } registration(this);
-
     for (;;) {
         std::function<void()> task;
         {

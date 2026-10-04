@@ -156,77 +156,12 @@ bool SamePath(const std::wstring& left, const std::wstring& right) {
     return _wcsicmp(left.c_str(), right.c_str()) == 0;
 }
 
-std::wstring_view ExtensionView(std::wstring_view path) noexcept {
-    if (path.empty()) return {};
-    const auto isSlash = [](wchar_t ch) noexcept {
-        return ch == L'\\' || ch == L'/';
-    };
-    const std::size_t size = path.size();
-    std::size_t filenameStart = 0;
-    for (std::size_t i = size; i > 0; --i) {
-        if (isSlash(path[i - 1])) {
-            filenameStart = i;
-            break;
-        }
-    }
-    if (filenameStart == 0 && size >= 2 && path[1] == L':' &&
-        ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z'))) {
-        filenameStart = 2;
-    }
-    if (filenameStart >= size) return {};
-
-    std::size_t adsEnd = size;
-    for (std::size_t i = filenameStart; i < size; ++i) {
-        if (path[i] == L':') {
-            adsEnd = i;
-            break;
-        }
-    }
-
-    const std::size_t filenameLen = adsEnd - filenameStart;
-    if (filenameLen == 0) return {};
-    if (filenameLen == 1 && path[filenameStart] == L'.') return {};
-    if (filenameLen == 2 && path[filenameStart] == L'.' && path[filenameStart + 1] == L'.') return {};
-
-    std::size_t lastDot = std::wstring_view::npos;
-    for (std::size_t i = adsEnd; i > filenameStart; --i) {
-        if (path[i - 1] == L'.') {
-            lastDot = i - 1;
-            break;
-        }
-    }
-
-    if (lastDot == std::wstring_view::npos || lastDot == filenameStart) {
-        return {};
-    }
-
-    return path.substr(lastDot, adsEnd - lastDot);
-}
-
-namespace {
-bool AsciiEqualInsensitive(std::wstring_view view, const wchar_t* candidate) noexcept {
-    if (!candidate) return false;
-    std::size_t i = 0;
-    for (; i < view.size(); ++i) {
-        const wchar_t c2 = candidate[i];
-        if (c2 == L'\0') return false;
-        wchar_t c1 = view[i];
-        if (c1 >= L'A' && c1 <= L'Z') c1 += (L'a' - L'A');
-        wchar_t c2_lower = c2;
-        if (c2_lower >= L'A' && c2_lower <= L'Z') c2_lower += (L'a' - L'A');
-        if (c1 != c2_lower) return false;
-    }
-    return candidate[i] == L'\0';
-}
-}  // namespace
-
 bool HasExtension(
-    std::wstring_view path,
-    const std::initializer_list<const wchar_t*> extensions) noexcept {
-    const std::wstring_view extension = ExtensionView(path);
-    if (extension.empty()) return false;
+    const std::wstring& path,
+    const std::initializer_list<const wchar_t*> extensions) {
+    const std::wstring extension = ToLower(std::filesystem::path(path).extension().wstring());
     for (const wchar_t* candidate : extensions) {
-        if (AsciiEqualInsensitive(extension, candidate)) {
+        if (extension == candidate) {
             return true;
         }
     }

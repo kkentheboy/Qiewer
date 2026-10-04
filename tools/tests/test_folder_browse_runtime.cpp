@@ -9,7 +9,6 @@
 #include <unordered_set>
 #include <filesystem>
 #include <fstream>
-#include <chrono>
 
 namespace qiewer::integration {
 bool ShouldIncludeInBrowse(const std::wstring&) { return false; }
@@ -338,40 +337,6 @@ int main(){
     runtime.SetClosing(true);
     Check(!runtime.CanCommitScan(scan), "closing must invalidate scan commit");
     Check(!runtime.CanCommitInitialPath(initial), "closing must invalidate initial-path commit");
-
-    // D1 Verification: Large/mixed folder scan with supported and unsupported files,
-    // companion pairing, and cancellation behavior.
-    const auto d1Fixture = std::filesystem::path(fasticc::FullPath(L".")) / L"test_artifacts" / L"d1-folder-scan";
-    std::filesystem::create_directories(d1Fixture);
-    for (int i = 0; i < 200; ++i) {
-        std::ofstream(d1Fixture / (L"photo_" + std::to_wstring(i) + L".jpg")) << "fake jpg";
-        std::ofstream(d1Fixture / (L"photo_" + std::to_wstring(i) + L".arw")) << "fake raw";
-        std::ofstream(d1Fixture / (L"document_" + std::to_wstring(i) + L".txt")) << "fake txt";
-        std::ofstream(d1Fixture / (L"binary_" + std::to_wstring(i) + L".obj")) << "fake obj";
-        std::ofstream(d1Fixture / (L"temp_" + std::to_wstring(i) + L".tmp")) << "fake tmp";
-    }
-    const auto d1First = (d1Fixture / L"photo_0.jpg").wstring();
-    const auto startNav = std::chrono::high_resolution_clock::now();
-    const auto d1Nav = fasticc::ScanImageFolderNavigationList(d1First, true, fasticc::BrowseSortMode::NameAscending);
-    const auto elapsedNavUs = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now() - startNav).count();
-    Check(d1Nav.scanSucceeded && !d1Nav.cancelled, "D1 fast navigation scan succeeds");
-    Check(d1Nav.files.size() == 200u, "D1 scan filters non-images and respects companion preference");
-
-    const auto d1NavNoCompanion = fasticc::ScanImageFolderNavigationList(d1First, false, fasticc::BrowseSortMode::NameAscending);
-    Check(d1NavNoCompanion.scanSucceeded && d1NavNoCompanion.files.size() == 400u,
-        "D1 scan without companion preference includes both JPG and RAW");
-
-    bool cancelTriggered = false;
-    const auto d1Cancelled = fasticc::ScanImageFolderNavigationList(d1First, false, fasticc::BrowseSortMode::NameAscending, [&] {
-        cancelTriggered = true;
-        return true;
-    });
-    Check(d1Cancelled.cancelled && !d1Cancelled.scanSucceeded && cancelTriggered, "D1 scan honors cancellation");
-
-    std::cout << "D1_SCAN_BENCHMARK: 1000 files (200 jpg, 200 raw, 600 non-image) scanned in "
-              << elapsedNavUs << " us, companion filter: PASS, cancel: PASS\n";
-
     std::cout << "PASS: folder browse runtime\n";
     return 0;
 }

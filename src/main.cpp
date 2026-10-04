@@ -3401,8 +3401,7 @@ HRESULT ConvertColorContextParallel(
 
     const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(width) * height;
     const std::size_t poolWorkers = fasticc::GlobalThreadPool().WorkerCount();
-    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u &&
-        !fasticc::GlobalThreadPool().IsCurrentWorker();
+    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u;
 
     if (!useParallel) {
         IWICColorTransform* transform = nullptr;
@@ -56229,16 +56228,15 @@ void StartCustomCompression() {
             return nullptr;
         }
         if (identityOut) *identityOut = currentIdentity;
-        const LogicalPathKey cacheKey = LogicalCacheKey(path);
         if ((navigationState_.fast && allowSequenceProxy) || OrdinaryRasterViewportPolicy(path)) {
-            const fasticc::CpuProxyLookupResult proxy = imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
+            const fasticc::CpuProxyLookupResult proxy = imageCache_.LookupInteractiveDisplayProxy(LogicalCacheKey(path), CachedFolderIdentity(path));
             if (proxy.image && proxy.identity.valid && SameFileIdentity(currentIdentity, proxy.identity) &&
                 (!OrdinaryRasterViewportPolicy(path) || RasterReadyForViewport(proxy.image))) {
                 return proxy.image;
             }
         }
         const fasticc::CpuCacheLookupResult lookup =
-            imageCache_.LookupCpuImage(cacheKey, currentIdentity, allowSequenceProxy);
+            imageCache_.LookupCpuImage(LogicalCacheKey(path), currentIdentity, allowSequenceProxy);
         if (IsPsdExtension(path)) {
             fasticc::AppendDiagnosticLogVerbose(
                 lookup.image ? L"PSD_CACHE_HIT" : (lookup.staleIdentity ? L"PSD_CACHE_EVICT" : L"PSD_CACHE_MISS"),
