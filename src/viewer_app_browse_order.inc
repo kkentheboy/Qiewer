@@ -316,26 +316,32 @@
             : currentIndex_;
 
         const int replayDirection = stepDelta < 0 ? -1 : 1;
-        const std::uint64_t replayCount = stepDelta < 0
+        std::uint64_t stepsRemaining = stepDelta < 0
             ? static_cast<std::uint64_t>(-(stepDelta + 1)) + 1u
             : static_cast<std::uint64_t>(stepDelta);
-        for (std::uint64_t stepIndex = 0u; stepIndex < replayCount; ++stepIndex) {
+        while (stepsRemaining > 0u) {
             const auto explorerTarget = ExplorerNeighbourPath(files_[target], replayDirection);
             if (explorerTarget && !explorerTarget->empty()) {
                 if (const auto index = NavigationIndexForPath(*explorerTarget)) {
                     target = *index;
+                    --stepsRemaining;
                     continue;
                 }
-            }
-            if (explorerTarget && explorerTarget->empty()) {
+                folderBrowse_.OrderWindow() = {};
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"ORDER_FALLBACK_LOCAL", L"reason=order-path-not-indexed");
+            } else if (explorerTarget && explorerTarget->empty()) {
                 folderBrowse_.OrderWindow() = {};
                 fasticc::AppendDiagnosticLogVerbose(
                     L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
             }
-            for (size_t attempt = 0; attempt < files_.size(); ++attempt) {
-                target = fasticc::WrapBrowseIndex(target, files_.size(), replayDirection);
-                if (BrowseContentKindForPath(files_[target]) == targetKind) break;
-            }
+
+            target = fasticc::AdvanceNavigationCandidateIndex(
+                target, files_.size(), replayDirection, stepsRemaining,
+                [&](std::size_t index) {
+                    return BrowseContentKindForPath(files_[index]) == targetKind;
+                });
+            stepsRemaining = 0u;
         }
 
         if (target == currentIndex_) {

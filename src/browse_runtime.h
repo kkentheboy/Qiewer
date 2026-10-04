@@ -37,6 +37,62 @@ std::size_t WrapBrowseIndex(
     std::size_t itemCount,
     int direction) noexcept;
 
+// Resolve an arbitrary number of accepted navigation steps over a filtered
+// circular candidate set in O(itemCount), independent of the number of inputs.
+// If currentIndex is not itself a candidate, the first step enters the nearest
+// candidate in the requested direction, matching repeated WrapBrowseIndex logic.
+template<class IsCandidate>
+std::size_t AdvanceNavigationCandidateIndex(
+    std::size_t currentIndex,
+    std::size_t itemCount,
+    int direction,
+    std::uint64_t stepCount,
+    IsCandidate&& isCandidate) {
+    if (itemCount == 0u || direction == 0 || stepCount == 0u) return currentIndex;
+
+    std::vector<std::size_t> candidates;
+    candidates.reserve(itemCount);
+    for (std::size_t index = 0u; index < itemCount; ++index) {
+        if (isCandidate(index)) candidates.push_back(index);
+    }
+    if (candidates.empty()) return currentIndex;
+
+    std::size_t rank = candidates.size();
+    for (std::size_t i = 0u; i < candidates.size(); ++i) {
+        if (candidates[i] == currentIndex) {
+            rank = i;
+            break;
+        }
+    }
+
+    std::uint64_t remaining = stepCount;
+    if (rank == candidates.size()) {
+        std::size_t probe = currentIndex;
+        for (std::size_t attempt = 0u; attempt < itemCount; ++attempt) {
+            probe = WrapBrowseIndex(probe, itemCount, direction);
+            for (std::size_t i = 0u; i < candidates.size(); ++i) {
+                if (candidates[i] != probe) continue;
+                rank = i;
+                --remaining;
+                break;
+            }
+            if (rank != candidates.size()) break;
+        }
+        if (rank == candidates.size() || remaining == 0u) {
+            return rank == candidates.size() ? currentIndex : candidates[rank];
+        }
+    }
+
+    const std::size_t count = candidates.size();
+    const std::size_t offset = static_cast<std::size_t>(remaining % count);
+    if (direction > 0) {
+        rank = (rank + offset) % count;
+    } else {
+        rank = (rank + count - offset) % count;
+    }
+    return candidates[rank];
+}
+
 struct AdaptivePrefetchHorizon {
     std::size_t ahead = 1u;
     std::size_t behind = 1u;

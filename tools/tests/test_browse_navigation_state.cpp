@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 
 namespace {
 
@@ -106,6 +107,20 @@ int main() {
     // Zero direction is ignored
     intent.Add(0, 12u);
     Check(intent.Empty(), "zero direction step must be ignored");
+
+    // Bounded replay over filtered candidates must not scale with accepted input count.
+    const auto evenCandidate = [](std::size_t index) { return (index % 2u) == 0u; };
+    Check(fasticc::AdvanceNavigationCandidateIndex(0u, 10u, 1, 100000u, evenCandidate) == 0u,
+        "large positive replay resolves by candidate modulo");
+    Check(fasticc::AdvanceNavigationCandidateIndex(0u, 10u, -1, 1u, evenCandidate) == 8u,
+        "reverse replay wraps over filtered candidates");
+    Check(fasticc::AdvanceNavigationCandidateIndex(1u, 10u, 1, 1u, evenCandidate) == 2u,
+        "non-candidate start enters nearest forward candidate on first step");
+    Check(fasticc::AdvanceNavigationCandidateIndex(1u, 10u, 1, 6u, evenCandidate) == 2u,
+        "non-candidate start plus whole candidate cycles remains deterministic");
+    Check(fasticc::AdvanceNavigationCandidateIndex(
+              0u, 10u, 1, (std::numeric_limits<std::uint64_t>::max)(), evenCandidate) == 0u,
+        "maximum accepted-count replay stays bounded and modulo-correct");
 
     // Order failure local fallback replay: accepted intent resolves deterministically on local list
     Check(fasticc::ReplayNavigationSteps(2, 5, {1, 1}) == 4u,
