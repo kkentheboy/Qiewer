@@ -124,8 +124,19 @@ void TestResolveEscapeAction() {
     ctx.isTextEntryFocused = true;
     ctx.isThumbnailSearchEditFocused = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ThumbnailSearch);
-    ctx.isTextEntryFocused = false;
     ctx.isThumbnailSearchEditFocused = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::TextEntryBlur);
+
+    // PDF edit controls keep their workspace-level Esc behavior instead of
+    // accidentally exiting the underlying operation or merely blurring.
+    ctx.isPdfTextEntryFocused = true;
+    ctx.pdfActive = true;
+    ctx.pdfSearchPanelActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfSearch);
+    ctx.pdfSearchPanelActive = false;
+    ctx.pdfActive = false;
+    ctx.isPdfTextEntryFocused = false;
+    ctx.isTextEntryFocused = false;
 
     ctx.colorSamplerActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ColorSampler);

@@ -30756,6 +30756,8 @@ void RefreshUiFeedbackTicker() {
         ctx.editImeComposing = ctx.isTextEntryFocused ? EditImeComposing(GetFocus()) : false;
         ctx.isThumbnailSearchEditFocused = ctx.isTextEntryFocused &&
             (GetFocus() == thumbnailSearchEdit_ || GetFocus() == thumbnailCustomFilterEdit_);
+        ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
+            (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
@@ -30880,6 +30882,8 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case fasticc::EscapeActionTarget::ThumbnailSearch:
                 HandleThumbnailSearchEscape(); return true;
+            case fasticc::EscapeActionTarget::TextEntryBlur:
+                SetFocus(hwnd_); return true;
             case fasticc::EscapeActionTarget::ColorSampler:
                 ExitColorSampler(); return true;
             case fasticc::EscapeActionTarget::OcrWorkspace:

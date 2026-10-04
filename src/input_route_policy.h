@@ -34,6 +34,7 @@ struct KeyRouteContext {
     bool isTextEntryFocused = false;
     bool editImeComposing = false;
     bool isThumbnailSearchEditFocused = false;
+    bool isPdfTextEntryFocused = false;
     bool contextPopupVisible = false;
 
     // 临时动作（优先级最高）
@@ -67,6 +68,7 @@ enum class EscapeActionTarget : unsigned char {
     ContextPopup,          // 关闭右键弹窗
     OcrBoxSelection,       // 取消 OCR 框选
     ThumbnailSearch,       // 取消缩略图搜索 / 清除 query / 关闭面板
+    TextEntryBlur,          // 普通文本框 Esc 仅退焦点，不退出底层模式
     ColorSampler,          // 退出取色器
     OcrWorkspace,          // 退出 OCR 分屏工作区
     PdfPageSelection,      // 取消 PDF 选页

@@ -92,6 +92,12 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.isTextEntryFocused && ctx.isThumbnailSearchEditFocused) {
         return EscapeActionTarget::ThumbnailSearch;
     }
+    // Preserve the pre-router contract: Esc in ordinary child edits only
+    // returns focus to the canvas. PDF search/page edits are the sole exception
+    // because their owning PDF workspace has explicit Esc semantics.
+    if (ctx.isTextEntryFocused && !ctx.isPdfTextEntryFocused) {
+        return EscapeActionTarget::TextEntryBlur;
+    }
     if (ctx.colorSamplerActive) return EscapeActionTarget::ColorSampler;
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
 
