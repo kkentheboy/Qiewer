@@ -9473,7 +9473,7 @@ private:
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewOrbiting_ = true;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     ActivateModelRealtimeFromInteraction();
                     return 0;
                 }
@@ -9485,7 +9485,7 @@ private:
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewOrbiting_ = true;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
@@ -9508,14 +9508,14 @@ private:
                     advancedPreviewOrbiting_ = false;
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
+                    EndPointerInteraction();
                     return 0;
                 }
                 if (advancedPreviewHost_.AdvancedActive()) {
                     advancedPreviewOrbiting_ = false;
                     advancedPreviewLightOrbiting_ = false;
                     advancedPreviewPanning_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
+                    EndPointerInteraction();
                     return 0;
                 }
                 if (colorSamplerActive_) return 0;
@@ -9722,7 +9722,7 @@ private:
                     ocrBoxDragging_ = true;
                     ocrBoxStart_ = POINT{x, y};
                     ocrBoxCurrent_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(fasticc::PointerInteractionOwner::OcrBox);
                     return 0;
                 }
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) {
@@ -9732,7 +9732,7 @@ private:
                         pdfPageSelectionDragMoved_ = false;
                         pdfPageSelectionDragStart_ = POINT{x, y};
                         pdfPageSelectionDragCurrent_ = POINT{x, y};
-                        SetCapture(hwnd_);
+                        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfSelection);
                     }
                     return 0;
                 }
@@ -9746,7 +9746,9 @@ private:
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(advancedPreviewLightOrbiting_
+                        ? fasticc::PointerInteractionOwner::AdvancedPreviewLight
+                        : fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     ActivateModelRealtimeFromInteraction();
                     return 0;
                 }
@@ -9755,7 +9757,9 @@ private:
                     advancedPreviewLightOrbiting_ = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     advancedPreviewOrbiting_ = !advancedPreviewLightOrbiting_;
                     advancedPreviewLastPoint_ = POINT{x, y};
-                    SetCapture(hwnd_);
+                    BeginPointerInteraction(advancedPreviewLightOrbiting_
+                        ? fasticc::PointerInteractionOwner::AdvancedPreviewLight
+                        : fasticc::PointerInteractionOwner::AdvancedPreviewOrbit);
                     return 0;
                 }
                 if (advancedPreviewHost_.Browse2DActive()) {
@@ -9769,7 +9773,7 @@ private:
                         advancedPreviewLightOrbiting_ = false;
                         advancedPreviewPanning_ = true;
                         advancedPreviewLastPoint_ = POINT{x, y};
-                        SetCapture(hwnd_);
+                        BeginPointerInteraction(fasticc::PointerInteractionOwner::AdvancedPreviewPan);
                         return 0;
                     }
                 }
@@ -9792,6 +9796,7 @@ private:
                 TrackMouseEvent(&toolbarTracking);
                 UpdateToolbarAutoHideFromCursor();
                 if (UpdateRunningImagePanelHover(x, y)) return 0;
+                if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
                     ocrBoxCurrent_ = POINT{x, y};
                     InvalidateImageViewport();
@@ -9904,6 +9909,7 @@ private:
             case WM_LBUTTONUP: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+                if (DispatchPointerInteractionUp(x, y)) return 0;
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
                     if (GetCapture() == hwnd_) ReleaseCapture();
                     ocrBoxDragging_ = false;
@@ -9979,6 +9985,7 @@ private:
             }
 
             case WM_CAPTURECHANGED: {
+                CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
                 if (normalThumbnailMarqueeActive_) {
                     normalThumbnailMarqueeActive_ = false;
@@ -26671,7 +26678,7 @@ void RefreshUiFeedbackTicker() {
             normalThumbnailMarqueeBaseSelection_.clear();
             normalThumbnailSelection_.clear();
         }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailMarquee);
         InvalidateImageViewport();
     }
 
@@ -27798,7 +27805,7 @@ void RefreshUiFeedbackTicker() {
         normalThumbnailMarqueeCurrent_ = POINT{x, y};
         if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) normalThumbnailMarqueeBaseSelection_ = normalThumbnailSelection_;
         else { normalThumbnailMarqueeBaseSelection_.clear(); normalThumbnailSelection_.clear(); }
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::ThumbnailMarquee);
         InvalidateImageViewport();
     }
 
@@ -40049,6 +40056,289 @@ void RefreshUiFeedbackTicker() {
         DrawColorSamplerReadingPanel(colorSamplerReading_, false);
     }
 
+    void BeginPointerInteraction(fasticc::PointerInteractionOwner owner) noexcept {
+        pointerInteractionOwner_ = owner;
+        SetCapture(hwnd_);
+    }
+
+    void EndPointerInteraction() noexcept {
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        if (GetCapture() == hwnd_) {
+            ReleaseCapture();
+        }
+    }
+
+    void CancelPointerInteraction() noexcept {
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+    }
+
+    bool DispatchPointerInteractionMove(int x, int y, WPARAM wParam) {
+        if (!fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            return false;
+        }
+        switch (pointerInteractionOwner_) {
+            case fasticc::PointerInteractionOwner::OcrBox: {
+                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
+                    ocrBoxCurrent_ = POINT{x, y};
+                    InvalidateImageViewport();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::PdfSelection: {
+                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
+                    pdfPageSelectionDragCurrent_ = POINT{x, y};
+                    const int threshold = std::max(4, static_cast<int>(Ui(4)));
+                    pdfPageSelectionDragMoved_ =
+                        std::abs(x - pdfPageSelectionDragStart_.x) >= threshold ||
+                        std::abs(y - pdfPageSelectionDragStart_.y) >= threshold;
+                    InvalidateImageViewport();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee: {
+                UpdateThumbnailChromePointer(x, y);
+                if (normalThumbnailBrowserState_.visible && normalThumbnailMarqueeActive_) {
+                    UpdateNormalThumbnailMarqueeSelection(x, y);
+                } else if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
+                    UpdateCompareThumbnailMarqueeSelection(x, y);
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                if (modelRealtimeActivationPending_ && !advancedPreviewHost_.AdvancedActive()) {
+                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                    advancedPreviewLastPoint_ = POINT{x, y};
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
+                        pendingModelLightOrbitDx_ += dx;
+                        pendingModelLightOrbitDy_ += dy;
+                    } else {
+                        pendingModelOrbitDx_ += dx;
+                        pendingModelOrbitDy_ += dy;
+                    }
+                    return true;
+                }
+                if (advancedPreviewHost_.AdvancedActive()) {
+                    const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                    const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                    advancedPreviewLastPoint_ = POINT{x, y};
+                    if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::AdvancedPreviewLight) {
+                        advancedPreviewHost_.OrbitLight(dx, dy);
+                    } else {
+                        advancedPreviewHost_.Orbit(dx, dy);
+                    }
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan: {
+                const float dx = static_cast<float>(x - advancedPreviewLastPoint_.x);
+                const float dy = static_cast<float>(y - advancedPreviewLastPoint_.y);
+                advancedPreviewLastPoint_ = POINT{x, y};
+                advancedPreviewHost_.Pan(dx, dy);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CompareCurtain: {
+                UpdateCompareCurtainPosition(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
+                UpdateEditorAnnotationMove(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::RedactGesture: {
+                UpdateRedactBrushCursorPreview(x, y);
+                UpdateRedactGesture(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ComparePan: {
+                if (compareSession_.Panning() && IsCompareVisualMode()) {
+                    const int pane = std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1);
+                    const std::size_t index = CompareStorageIndexForPane(pane);
+                    const auto& image = compareSession_.PaneImage()[index];
+                    if (image) {
+                        const auto rects = ComparePaneRects();
+                        const D2D1_RECT_F side = rects[static_cast<std::size_t>(pane)];
+                        const float fit = std::min(std::max(1.0f, side.right - side.left) / image->width,
+                            std::max(1.0f, side.bottom - side.top) / image->height);
+                        const float scale = std::max(0.0001f, fit * compareSession_.ZoomFactor()[index]);
+                        const float nextU = std::clamp(compareSession_.CenterU()[index] -
+                            (x - lastMouse_.x) / (image->width * scale), 0.0f, 1.0f);
+                        const float nextV = std::clamp(compareSession_.CenterV()[index] -
+                            (y - lastMouse_.y) / (image->height * scale), 0.0f, 1.0f);
+                        const auto visible = CompareVisibleStorageIndices();
+                        compareSession_.ApplyPan(index, nextU, nextV, visible.first, visible.second);
+                        lastMouse_ = POINT{x, y};
+                        InvalidateMouseDrivenViewport();
+                    }
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SequenceScrub: {
+                sequenceSession_.UpdateScrubX(x);
+                SeekSequenceFromTimeline(x, false);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CropDrag: {
+                if (cropDragMode_ != CropDragMode::None) {
+                    UpdateCropDrag(x, y, (wParam & MK_SHIFT) != 0);
+                } else {
+                    UpdateCropCursor(x, y);
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SplitDrag: {
+                HandleSplitMouseMove(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ViewportPan: {
+                if (panning_) {
+                    const POINT current{x, y};
+                    const float dx = static_cast<float>(current.x - lastMouse_.x);
+                    const float dy = static_cast<float>(current.y - lastMouse_.y);
+                    const ULONGLONG now = GetTickCount64();
+                    UpdateOverscrollRuntime(dx, dy, now);
+                    panX_ += dx; panY_ += dy;
+                    lastMouse_ = current;
+                    ClampPan(true);
+                    UpdateOverscrollRearmAfterPan(now);
+                    InvalidateMouseDrivenViewport();
+                }
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool DispatchPointerInteractionUp(int x, int y) {
+        if (!fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) {
+            return false;
+        }
+        const auto owner = pointerInteractionOwner_;
+        pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        switch (owner) {
+            case fasticc::PointerInteractionOwner::OcrBox: {
+                if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
+                    if (GetCapture() == hwnd_) ReleaseCapture();
+                    ocrBoxDragging_ = false;
+                    ocrBoxSelectionActive_ = false;
+                    InvalidateImageViewport();
+                    const float x0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.x), x));
+                    const float x1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.x), x));
+                    const float y0 = static_cast<float>(std::min<int>(static_cast<int>(ocrBoxStart_.y), y));
+                    const float y1 = static_cast<float>(std::max<int>(static_cast<int>(ocrBoxStart_.y), y));
+                    if (x1 - x0 >= 6.0f && y1 - y0 >= 6.0f && currentImage_) {
+                        const D2D1_RECT_F destination = DestinationRect();
+                        const float destWidth = std::max(0.0001f, destination.right - destination.left);
+                        const float destHeight = std::max(0.0001f, destination.bottom - destination.top);
+                        const float u0 = std::clamp((x0 - destination.left) / destWidth, 0.0f, 1.0f);
+                        const float u1 = std::clamp((x1 - destination.left) / destWidth, 0.0f, 1.0f);
+                        const float v0 = std::clamp((y0 - destination.top) / destHeight, 0.0f, 1.0f);
+                        const float v1 = std::clamp((y1 - destination.top) / destHeight, 0.0f, 1.0f);
+                        if (u1 - u0 >= 0.005f && v1 - v0 >= 0.005f) {
+                            std::vector<fasticc::RedactPoint> region;
+                            region.push_back({u0, v0});
+                            region.push_back({u1, v0});
+                            region.push_back({u1, v1});
+                            region.push_back({u0, v1});
+                            RequestOcrForRegion(std::move(region));
+                            return true;
+                        }
+                    }
+                    ShowToast(L"框选区域太小，已取消");
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::PdfSelection: {
+                if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive() && pdfPageSelectionDragging_) {
+                    pdfPageSelectionDragCurrent_ = POINT{x, y};
+                    const RECT drag = PdfPageSelectionDragRect();
+                    const bool moved = pdfPageSelectionDragMoved_ ||
+                        std::abs(x - pdfPageSelectionDragStart_.x) >= std::max(4, static_cast<int>(Ui(4))) ||
+                        std::abs(y - pdfPageSelectionDragStart_.y) >= std::max(4, static_cast<int>(Ui(4)));
+                    if (moved) SelectPdfPagesInMarquee(drag);
+                    else TogglePdfPageSelectionAtPoint(x, y);
+                    ResetPdfPageSelectionDrag();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee: {
+                normalThumbnailPointerDown_ = false;
+                if (normalThumbnailBrowserState_.visible) {
+                    if (normalThumbnailMarqueeActive_) EndNormalThumbnailMarquee();
+                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
+                } else if (workspaceMode_ == WorkspaceMode::Compare && normalThumbnailMarqueeActive_ && compareThumbnailMarqueePane_ >= 0) {
+                    EndThumbnailMarquee();
+                    if (normalThumbnailSimilarityRerankPending_) CommitThumbnailSimilarityRerank();
+                }
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight: {
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan: {
+                advancedPreviewPanning_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CompareCurtain: {
+                compareCurtainDragging_ = false;
+                UpdateCompareCurtainPosition(x, y);
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove: {
+                ConfirmEditorAnnotationMove();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::RedactGesture: {
+                EndRedactGesture(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ComparePan: {
+                compareSession_.SetPanning(false);
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SequenceScrub: {
+                sequenceSession_.EndScrub();
+                SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
+                RefreshSequencePlaybackMode();
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::CropDrag: {
+                cropDragMode_ = CropDragMode::None;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                UpdateCropCursor(lastMouse_.x, lastMouse_.y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::SplitDrag: {
+                HandleSplitLeftButtonUp(x, y);
+                return true;
+            }
+            case fasticc::PointerInteractionOwner::ViewportPan: {
+                panning_ = false;
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                FinishOverscrollDirectGesture();
+                InvalidateImageViewport();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
         if (HandleModeGuidanceClick(x, y)) return;
@@ -40079,7 +40369,7 @@ void RefreshUiFeedbackTicker() {
         if (workspaceMode_ == WorkspaceMode::Compare && compareCurtainActive_ && CompareCurtainDividerHit(x, y)) {
             compareCurtainDragging_ = true;
             UpdateCompareCurtainPosition(x, y);
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::CompareCurtain);
             return;
         }
 
@@ -40147,14 +40437,14 @@ void RefreshUiFeedbackTicker() {
             const CompareRole clickedRole = CompareRoleAtPane(pane);
             if (IsComparisonRole(clickedRole)) TouchCompareRoleMru(clickedRole);
             lastMouse_ = POINT{x, y};
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::ComparePan);
             return;
         }
         if (SequenceActive()) {
             const D2D1_RECT_F timeline = SequenceTimelineRect();
             if (IsPointInsideRect(timeline, static_cast<float>(x), static_cast<float>(y))) {
                 sequenceSession_.BeginScrub(x);
-                SetCapture(hwnd_);
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::SequenceScrub);
                 SeekSequenceFromTimeline(x, true);
                 return;
             }
@@ -40176,7 +40466,7 @@ void RefreshUiFeedbackTicker() {
             if (!OverscrollScaleEligible()) ResetOverscrollRuntime(false);
             lastMouse_.x = x;
             lastMouse_.y = y;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::ViewportPan);
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         }
     }
@@ -40521,7 +40811,7 @@ void RefreshUiFeedbackTicker() {
         redactGesturePoints_.clear();
         redactGesturePoints_.push_back(*point);
         if (redactTool_ == fasticc::RedactToolKind::Rectangle) redactGesturePoints_.push_back(*point);
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactGesture);
         InvalidateImageViewport();
     }
 
@@ -40663,7 +40953,7 @@ void RefreshUiFeedbackTicker() {
         redactRightLoopTracking_ = true;
         redactRightLoopTrail_.clear();
         redactRightLoopTrail_.push_back(D2D1::Point2F(static_cast<float>(x), static_cast<float>(y)));
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::RedactGesture);
         InvalidateImageViewport();
         return true;
     }
@@ -40701,7 +40991,7 @@ void RefreshUiFeedbackTicker() {
         const auto points = GestureLoopToImagePoints(loop);
         redactRightLoopTracking_ = false;
         redactRightLoopTrail_.clear();
-        if (GetCapture() == hwnd_) ReleaseCapture();
+        EndPointerInteraction();
         if (points.size() >= 3u) ApplyMosaicLassoPoints(points);
         InvalidateImageViewport();
     }
@@ -41195,7 +41485,7 @@ void RefreshUiFeedbackTicker() {
             editorAnnotationMoveStartPoint_ = point;
             editorAnnotationMoveStartPoints_ = object->points;
             editorAnnotationMoveActive_ = true;
-            SetCapture(hwnd_);
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::EditorAnnotationMove);
             SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
         } else {
             SetCursor(LoadCursorW(nullptr, IDC_HAND));
@@ -42862,7 +43152,7 @@ void RefreshUiFeedbackTicker() {
         }
         lastMouse_.x = x;
         lastMouse_.y = y;
-        SetCapture(hwnd_);
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::CropDrag);
     }
 
     void ClampCropRect(D2D1_RECT_F& rect) const {
@@ -57698,6 +57988,7 @@ private:
     bool ocrBoxDragging_ = false;
     POINT ocrBoxStart_{};
     POINT ocrBoxCurrent_{};
+    fasticc::PointerInteractionOwner pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
 
     std::mutex workerStartMutex_;
     fasticc::FolderBrowseRuntime folderBrowse_;

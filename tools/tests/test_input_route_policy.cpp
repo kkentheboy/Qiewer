@@ -1,6 +1,7 @@
 #include "../../src/input_route_policy.h"
 
 #include <cstdio>
+#include <string>
 
 namespace {
 
@@ -213,6 +214,20 @@ void TestResolveDeleteTarget() {
     CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
 }
 
+void TestPointerInteractionOwner() {
+    using Owner = fasticc::PointerInteractionOwner;
+    CHECK(!fasticc::IsPointerInteractionActive(Owner::None));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::ViewportPan));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::ComparePan));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::CropDrag));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::OcrBox));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::ThumbnailMarquee));
+
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::None)) == "None");
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ViewportPan)) == "ViewportPan");
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ComparePan)) == "ComparePan");
+}
+
 }  // namespace
 
 int main() {
@@ -222,6 +237,7 @@ int main() {
     TestResolveEscapeAction();
     TestResolveEnterAction();
     TestResolveDeleteTarget();
+    TestPointerInteractionOwner();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d tests failed\n", g_failures);

@@ -199,4 +199,25 @@ DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept {
     return DeleteActionTarget::None;
 }
 
+const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept {
+    switch (owner) {
+        case PointerInteractionOwner::None: return "None";
+        case PointerInteractionOwner::OcrBox: return "OcrBox";
+        case PointerInteractionOwner::PdfSelection: return "PdfSelection";
+        case PointerInteractionOwner::ThumbnailMarquee: return "ThumbnailMarquee";
+        case PointerInteractionOwner::AdvancedPreviewOrbit: return "AdvancedPreviewOrbit";
+        case PointerInteractionOwner::AdvancedPreviewLight: return "AdvancedPreviewLight";
+        case PointerInteractionOwner::AdvancedPreviewPan: return "AdvancedPreviewPan";
+        case PointerInteractionOwner::CompareCurtain: return "CompareCurtain";
+        case PointerInteractionOwner::EditorAnnotationMove: return "EditorAnnotationMove";
+        case PointerInteractionOwner::RedactGesture: return "RedactGesture";
+        case PointerInteractionOwner::ComparePan: return "ComparePan";
+        case PointerInteractionOwner::SequenceScrub: return "SequenceScrub";
+        case PointerInteractionOwner::CropDrag: return "CropDrag";
+        case PointerInteractionOwner::SplitDrag: return "SplitDrag";
+        case PointerInteractionOwner::ViewportPan: return "ViewportPan";
+    }
+    return "Unknown";
+}
+
 }  // namespace fasticc

@@ -182,6 +182,31 @@ struct DeleteContext {
     bool advancedActive = false;
 };
 
+// E3: Pointer Interaction Owner
+enum class PointerInteractionOwner : unsigned char {
+    None,
+    OcrBox,
+    PdfSelection,
+    ThumbnailMarquee,
+    AdvancedPreviewOrbit,
+    AdvancedPreviewLight,
+    AdvancedPreviewPan,
+    CompareCurtain,
+    EditorAnnotationMove,
+    RedactGesture,
+    ComparePan,
+    SequenceScrub,
+    CropDrag,
+    SplitDrag,
+    ViewportPan,
+};
+
+constexpr bool IsPointerInteractionActive(PointerInteractionOwner owner) noexcept {
+    return owner != PointerInteractionOwner::None;
+}
+
+const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept;
+
 DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept;
 
 }  // namespace fasticc
