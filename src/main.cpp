@@ -24474,9 +24474,18 @@ void RefreshUiFeedbackTicker() {
         if (!ThumbnailInputActive()) return false;
         if (key == VK_ESCAPE) { HandleThumbnailSearchEscape(); return true; }
         const auto binding = CurrentShortcutBinding(key);
+        const auto action = fasticc::ResolveConfiguredShortcut(settings_, binding);
+        // A user binding always outranks fixed wall aliases. If the configured
+        // action is unsafe for Thumbnail, consume it rather than falling through
+        // to destructive Delete or another legacy alias on the same key.
+        if (action != fasticc::ShortcutAction::None) {
+            if (fasticc::ShortcutActionAllowed(action, fasticc::ShortcutContext::Thumbnail)) {
+                ExecuteShortcutAction(action, key);
+            }
+            return true;
+        }
         const auto fallback = fasticc::FixedShortcutFallback(binding, fasticc::ShortcutContext::Thumbnail);
         if (fallback == fasticc::ShortcutAction::ToggleThumbnailBrowser) { CloseThumbnailInputOwner(); return true; }
-        if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return true; }
         if (fallback == fasticc::ShortcutAction::Delete) {
             if (workspaceMode_ == WorkspaceMode::Normal) {
                 const auto target = ThumbnailInputDeleteTarget();
@@ -24486,11 +24495,6 @@ void RefreshUiFeedbackTicker() {
                     if (!DeletePhotoAsset(target->path, true, -1, CompareRole::Original, true)) pendingThumbnailDeletePresentation_.reset();
                 }
             }
-            return true;
-        }
-        const auto action = fasticc::ResolveConfiguredShortcut(settings_, binding);
-        if (action != fasticc::ShortcutAction::None) {
-            if (fasticc::ShortcutActionAllowed(action, fasticc::ShortcutContext::Thumbnail)) ExecuteShortcutAction(action, key);
             return true;
         }
         if (fallback == fasticc::ShortcutAction::ToggleFileDetails) ToggleDetailsPresentationFallback();

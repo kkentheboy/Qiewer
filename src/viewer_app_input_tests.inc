@@ -149,7 +149,15 @@
         check(folderBrowse_.CanCommitScan(unrelated) && !unrelated.cancellation.IsCancelled() && folderBrowse_.FolderScanPending(), L"search cancellation preserves unrelated refresh");
         folderBrowse_.CancelScanAuthority(); folderBrowse_.SetFolderScanPending(false);
         normal();
-        normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
+        settings_ = fasticc::AppSettings{};
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_DELETE);
+        normalThumbnailSelection_ = {b};
+        key(hwnd_, VK_DELETE);
+        check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
+            L"configured Delete-key binding is consumed before destructive wall fallback");
+
+        settings_ = fasticc::AppSettings{};
+        normal(); normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
         key(hwnd_, VK_DELETE);
         check(controlledInputDeleteTarget_ == b && controlledInputActions_.size() == 1u, L"Delete uses explicit B while source A and hover C");
         for (const auto& selection : std::vector<std::vector<std::wstring>>{{}, {a,b}, {(root/L"stale.png").wstring()}}) {
