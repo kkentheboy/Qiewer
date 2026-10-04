@@ -35,14 +35,27 @@ Write-Host "[Qiewer] PDFium runtime revision: $tag"
 if ($Offline -and -not (Test-Path -LiteralPath (Join-Path $bin "pdfium.dll"))) {
     throw "PDFium chromium/$Revision runtime is missing in offline mode; bootstrap_core_archives.ps1 must import a validated local cache first."
 }
-if ($Offline) {
-    Write-Host "[OK] PDFium runtime already present for offline release: $(Join-Path $bin 'pdfium.dll')"
+if ($Offline -or (Test-Path -LiteralPath (Join-Path $bin "pdfium.dll"))) {
+    Write-Host "[OK] PDFium runtime already present: $(Join-Path $bin 'pdfium.dll')"
     exit 0
 }
 New-Item -ItemType Directory -Force -Path $work, $extract, $bin | Out-Null
 try {
     $headers = @{ "User-Agent" = "Qiewer-PDFium-Setup" }
-    $release = Invoke-RestMethod -Headers $headers -Uri $api
+    if ($env:GITHUB_TOKEN) {
+        $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN"
+    }
+    $release = $null
+    for ($attempt = 1; $attempt -le 3; ++$attempt) {
+        try {
+            $release = Invoke-RestMethod -Headers $headers -Uri $api
+            break
+        }
+        catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Seconds ($attempt * 2)
+        }
+    }
     $asset = $release.assets | Where-Object { $_.name -eq "pdfium-win-x64.tgz" } | Select-Object -First 1
     if (-not $asset) { throw "Release $tag does not contain pdfium-win-x64.tgz" }
     try {
