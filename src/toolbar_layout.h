@@ -20,6 +20,12 @@ enum class ToolbarLayoutMode {
     Sequence,
     Chroma,
     Edit,
+    QuickEdit,
+    Ocr,
+    Compression,
+    Split,
+    Redact,
+    Crop,
     Operation,
 };
 
