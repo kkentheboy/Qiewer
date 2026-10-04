@@ -16704,6 +16704,7 @@ void RefreshUiFeedbackTicker() {
 
         const bool chroma = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
         const bool compression = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
+        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
         const bool split = toolbarMode == fasticc::ToolbarLayoutMode::Split;
         const bool redact = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
         const bool advancedPreview = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
@@ -17830,7 +17831,6 @@ void RefreshUiFeedbackTicker() {
         } else {
             ScheduleToolbarAutoHideAfterIdle(false);
         }
-        const bool hasImage = currentImage_ && bitmap_;
         const bool hasSequence = sequenceSession_.Frames().size() > 1;
         const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();

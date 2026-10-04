@@ -98,6 +98,7 @@ struct EscapeContext {
     bool isTextEntryFocused = false;
     bool editImeComposing = false;
     bool isThumbnailSearchEditFocused = false;
+    bool isPdfTextEntryFocused = false;
     bool contextPopupVisible = false;
 
     bool ocrBoxSelectionActive = false;
