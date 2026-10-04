@@ -17451,28 +17451,239 @@ void RefreshUiFeedbackTicker() {
 
     fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const {
         fasticc::ToolbarPresentationSpec spec;
+        spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
+
         const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
         const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        if (effectiveMode == WorkspaceMode::Compare || surface == WorkspaceSurface::Compare) {
-            spec.mode = fasticc::ToolbarLayoutMode::Compare;
-        } else if (effectiveMode == WorkspaceMode::Sequence || surface == WorkspaceSurface::Sequence) {
-            spec.mode = fasticc::ToolbarLayoutMode::Sequence;
-        } else if (effectiveMode == WorkspaceMode::Chroma) {
-            spec.mode = fasticc::ToolbarLayoutMode::Chroma;
-        } else if (effectiveMode == WorkspaceMode::Split) {
-            spec.mode = fasticc::ToolbarLayoutMode::Operation;
+        if (AiElementEditActive() || PsdQuickEditActive()) {
+            spec.mode = fasticc::ToolbarLayoutMode::QuickEdit;
+        } else if (ocrOverlay_.UsesSplitWorkspace()) {
+            spec.mode = fasticc::ToolbarLayoutMode::Ocr;
         } else if (editWorkspaceRuntime_.Active()) {
             spec.mode = fasticc::ToolbarLayoutMode::Edit;
-        } else if (surface == WorkspaceSurface::AdvancedPreview) {
-            spec.mode = fasticc::ToolbarLayoutMode::AdvancedPreview;
         } else if (pdfRuntime_.DocumentActive()) {
             spec.mode = pdfRuntime_.PageSelectionActive()
                 ? fasticc::ToolbarLayoutMode::PdfPageSelection
                 : fasticc::ToolbarLayoutMode::PdfReading;
+        } else if (surface == WorkspaceSurface::AdvancedPreview) {
+            spec.mode = fasticc::ToolbarLayoutMode::AdvancedPreview;
+        } else if (effectiveMode == WorkspaceMode::Compare ||
+                   surface == WorkspaceSurface::Compare ||
+                   surface == WorkspaceSurface::CompareThumbnailBrowser) {
+            spec.mode = fasticc::ToolbarLayoutMode::Compare;
+        } else if (effectiveMode == WorkspaceMode::Sequence ||
+                   surface == WorkspaceSurface::Sequence) {
+            spec.mode = fasticc::ToolbarLayoutMode::Sequence;
+        } else if (effectiveMode == WorkspaceMode::Chroma) {
+            spec.mode = fasticc::ToolbarLayoutMode::Chroma;
+        } else if (effectiveMode == WorkspaceMode::CompressionCompare) {
+            spec.mode = fasticc::ToolbarLayoutMode::Compression;
+        } else if (effectiveMode == WorkspaceMode::Split) {
+            spec.mode = fasticc::ToolbarLayoutMode::Split;
+        } else if (effectiveMode == WorkspaceMode::Redact) {
+            spec.mode = fasticc::ToolbarLayoutMode::Redact;
+        } else if (effectiveMode == WorkspaceMode::Crop) {
+            spec.mode = fasticc::ToolbarLayoutMode::Crop;
         } else {
             spec.mode = fasticc::ToolbarLayoutMode::Normal;
         }
-        spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
+
+        auto add = [&spec](UINT id, bool enabled = true, bool checked = false) {
+            spec.buttons.push_back(fasticc::ToolbarButtonSpec{
+                static_cast<unsigned int>(id), true, enabled, checked});
+        };
+
+        const fasticc::OperationGate operationGate = CurrentOperationGate();
+        switch (spec.mode) {
+            case fasticc::ToolbarLayoutMode::QuickEdit:
+                add(kEditorExit);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Ocr:
+                // OCR split owns a separate command strip, so the main toolbar
+                // intentionally projects no buttons while this surface is active.
+                break;
+
+            case fasticc::ToolbarLayoutMode::Edit: {
+                const bool interactive = operationGate.CanMutateImage().allowed;
+                const bool canCommit = operationGate.CanCommit().allowed;
+                add(kEditorToolAutoOptimize, interactive);
+                add(kEditorToolColor, interactive);
+                add(kEditorToolCrop, interactive);
+                add(kEditorToolMask, interactive);
+                add(kEditorToolAnnotation, interactive);
+                add(kEditorExit, interactive);
+                add(kEditorSave, canCommit && editWorkspaceRuntime_.Session().HasUnsavedChanges());
+                add(kEditorSaveCopy, canCommit);
+                add(kEditorUndo, interactive && editWorkspaceRuntime_.Session().CanUndo());
+                add(kEditorRedo, interactive && editWorkspaceRuntime_.Session().CanRedo());
+                if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
+                    add(kEditorAutoReset, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
+                    add(kEditorColorInvert, interactive);
+                    add(kEditorColorReset, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::CropTransform) {
+                    add(kEditorCropReset, interactive);
+                    add(kEditorCropCancel, interactive);
+                    add(kEditorCropConfirm, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::Mask) {
+                    add(kEditorMaskReset, interactive);
+                } else if (editActiveTool_ == fasticc::EditTool::Annotation) {
+                    add(kEditorAnnotationMove, interactive, editorAnnotationMoveMode_);
+                    add(kEditorAnnotationDeleteLast,
+                        interactive && !editWorkspaceRuntime_.Session().State().annotation.objects.empty());
+                }
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::PdfReading: {
+                const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
+                const std::uint32_t page = PdfNavigationBasePage();
+                const bool transientOcr = ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
+                add(kPdfPreviousPage, !transientOcr && page > 0u);
+                add(kPdfNextPage, !transientOcr && pageCount > 0u && page + 1u < pageCount);
+                add(kPdfSearch, pageCount > 0u && !pdfRuntime_.SearchBusy());
+                add(kPdfOcr, !transientOcr && pageCount > 0u && !ocrBusy_);
+                add(kPdfExport, !transientOcr && pageCount > 0u &&
+                    !pdfRuntime_.ExportBusy() && !pdfRuntime_.PhotoshopBusy());
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::PdfPageSelection: {
+                const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
+                const std::size_t selected = static_cast<std::size_t>(std::count(
+                    pdfRuntime_.PageSelection().begin(), pdfRuntime_.PageSelection().end(), true));
+                const bool busy = pdfRuntime_.PhotoshopBusy() || pdfRuntime_.ExportBusy();
+                add(kPdfSelectAll, !busy && selected < pageCount);
+                add(kPdfSelectNone, !busy && selected > 0u);
+                add(kPdfSelectInvert, !busy && pageCount > 0u);
+                add(kPdfSelectionCancel, true);
+                add(kPdfExportAll, !busy && pageCount > 0u);
+                add(kPdfExportCustom, !busy && selected > 0u);
+                add(kPdfSendPhotoshop, !busy && pageCount > 0u);
+                add(kPdfSelectionSend, !busy && selected > 0u);
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::AdvancedPreview: {
+                const auto profile = advancedPreviewHost_.AdvancedActive()
+                    ? advancedPreviewHost_.ToolbarProfile()
+                    : (advancedPreviewPendingMode_ == qiewer::preview::AdvancedPreviewMode::Hdr360
+                        ? qiewer::preview::PreviewToolbarProfile::Hdr360
+                        : (advancedPreviewPendingMode_ == qiewer::preview::AdvancedPreviewMode::PbrMaterial
+                            ? qiewer::preview::PreviewToolbarProfile::Pbr
+                            : qiewer::preview::PreviewToolbarProfile::Model));
+                if (profile != qiewer::preview::PreviewToolbarProfile::Model) {
+                    add(kButtonPreviewExit);
+                    add(kButtonPreviewOpen);
+                }
+                if (profile == qiewer::preview::PreviewToolbarProfile::Pbr) {
+                    add(kButtonPreviewSphere);
+                    add(kButtonPreviewPlane);
+                    add(kButtonPreviewCube);
+                    add(kButtonPreviewCylinder);
+                    add(kButtonPreviewFit);
+                    add(kButtonPreviewReset);
+                    add(kButtonPreviewEnvironment);
+                } else if (profile == qiewer::preview::PreviewToolbarProfile::Hdr360) {
+                    add(kButtonPreviewToggle360);
+                    add(kButtonPreviewReset);
+                } else {
+                    add(kButtonPreviewFit);
+                    add(kButtonPreviewReset);
+                    add(kButtonPreviewEnvironment);
+                    add(kButtonPreviewWireframe);
+                }
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::Compare:
+                add(kButtonCompareExit);
+                add(kButtonCompareSync, true, compareSession_.SyncOperations());
+                add(kButtonCompareFollow, true, compareSession_.FollowNavigation());
+                add(kCompareLayoutTwoVertical);
+                add(kCompareLayoutTwoHorizontal);
+                add(kCompareLayoutThreeColumns);
+                add(kCompareLayoutFourGrid);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Sequence:
+                add(kButtonSettings);
+                add(kButtonSequence);
+                add(kButtonOpen);
+                add(kButtonPrevious, sequenceSession_.Frames().size() > 1u);
+                add(kButtonSequencePlay, sequenceSession_.Frames().size() > 1u);
+                add(kButtonNext, sequenceSession_.Frames().size() > 1u);
+                add(kButtonSequenceLoop, true, settings_.sequenceAutoLoop);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Chroma:
+                add(kButtonChromaExit);
+                add(kButtonChromaGlobal);
+                add(kButtonChromaLocal);
+                add(kButtonChromaAdd);
+                add(kButtonChromaSubtract);
+                add(kButtonChromaCancelSample, HasPendingChromaAction());
+                add(kButtonChromaApplySample, HasPendingChromaAction());
+                add(kButtonChromaParameters, true, chromaParametersVisible_);
+                add(kButtonChromaFinish);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Compression:
+                add(kButtonCompressionCancel);
+                add(kButtonCompressionConfirm, !compression_.busy);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Split: {
+                const bool interactive = !splitPreparing_ && !splitExporting_ && splitSourceImage_ != nullptr;
+                add(kButtonSplitLong, interactive);
+                add(kButtonSplitWide, interactive);
+                add(kButtonSplitGrid, interactive);
+                add(kButtonSplitUndo, interactive && splitSession_.CanUndo());
+                add(kButtonSplitRedetect, interactive && SplitRedetectNeeded());
+                add(kButtonSplitCancel, !splitExporting_);
+                add(kButtonSplitConfirm, interactive && SplitExportGeometryValid(1));
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::Redact:
+                add(kButtonRedactExit);
+                add(kButtonRedactFill);
+                add(kButtonRedactRect, true, redactTool_ == fasticc::RedactToolKind::Rectangle);
+                add(kButtonRedactLasso, true, redactTool_ == fasticc::RedactToolKind::Lasso);
+                add(kButtonRedactBrush, true, redactTool_ == fasticc::RedactToolKind::Brush);
+                add(kButtonRedactConfirm);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Crop:
+                add(kButtonCropAspectMenu);
+                add(kButtonCropAspectLock);
+                add(kButtonCustomCropCancel);
+                add(kButtonCustomCropConfirm, cropHasSelection_);
+                break;
+
+            case fasticc::ToolbarLayoutMode::Normal: {
+                const bool hasImage = currentImage_ && bitmap_;
+                const bool canNavigate = !files_.empty() && operationGate.CanNavigate().allowed;
+                const bool canMutate = operationGate.CanMutateImage().allowed;
+                add(kButtonSettings);
+                add(kButtonSequence);
+                add(kButtonAdvancedPreview);
+                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
+                add(kButtonPrevious, canNavigate);
+                add(kButtonNext, canNavigate);
+                add(kButtonRotateLeft, canMutate);
+                add(kButtonRotateRight, canMutate);
+                add(kButtonThumbnailList, !files_.empty());
+                add(kButtonSave, operationGate.CanCommit().allowed);
+                add(kButtonOperations, hasImage);
+                add(kButtonAutoOptimize, operationGate.CanEnterEdit().allowed);
+                break;
+            }
+
+            case fasticc::ToolbarLayoutMode::Operation:
+                break;
+        }
         return spec;
     }
 
