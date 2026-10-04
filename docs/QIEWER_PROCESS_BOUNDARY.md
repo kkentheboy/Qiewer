@@ -96,6 +96,50 @@ Worker side:
 
 The ordinary backend is **WinRT `Windows.Data.Pdf`** (`src/pdf_document.cpp`) behind the worker façade; that execution boundary does not replace the backend with PDFium.
 
+Cancellation is an owning request capability. `PdfCancellationProbe` is copied
+into the call rather than mirrored by a helper thread or borrowed from a stack
+capture. The worker client checks it before launch, quota setup, payload writes
+and response reads. A request cancelled while waiting behind another call is
+retired before backend work starts. Cancellation observed while reading a
+response terminates and resets the worker; a timeout, broken pipe or crash takes
+the same reset path, and a later request may relaunch the worker. Disabled or
+transport-failed calls retain the existing in-process fallback; `Cancelled` is
+terminal for that request and is never silently rerouted as a new generation.
+
+For the in-process WinRT path, cancellation requests native cancellation and
+waits for both terminal status and completion notification, within the normal
+operation deadline plus a bounded grace, before releasing the page. Completed
+operations and input streams are explicitly closed. The local owner releases
+its PDF objects and C++/WinRT factory cache before its MTA ends, then asks COM
+to reclaim unused servers while that apartment remains initialized. Active
+server references continue to govern unload eligibility; no DLL is manually
+freed and no process or system COM configuration is changed.
+
+The production `QueuePdfThumbnailBatch` and PDF-page OCR paths both enter the
+facade through the same caller seams. Thumbnails carry the owning
+`PdfSessionRuntime` token; OCR carries its existing UI ticket and request/image
+currentness probe. The `PdfCancellationProbe` owns that adapter by value, without
+borrowing a UI stack flag or moving page/presentation authority to the facade. The independent controlled
+PDF caller entry (message 6) runs with an active PDF and exercises both shared
+execution seams and the real `QueuePdfThumbnailBatch` / `RequestOcrForRegion`
+entries. It waits for the backend's render-start event before cancelling,
+checks terminal busy/presentation state, and measures cancellation-to-retirement
+latency. OCR uses the local engine and cancels during PDF preparation.
+The PNG Stage 3 entry has no PDF branch. The standalone facade test remains the
+executing, timeout, reset and cleanup evidence for both backends.
+
+PDF PNG export is a two-step transaction in both backends. The in-process
+backend writes the rendered stream to a request-owned sibling created with
+`CREATE_NEW`, flushes it, and publishes it with `MoveFileExW` only after the
+complete stream is present. The worker receives a request-specific envelope
+sibling, uses a deterministic inner sibling for the same backend transaction,
+then moves the completed envelope to the caller's final path. On cancellation,
+timeout, crash, render failure or shutdown the host deletes only those two
+request-derived siblings after transport reset; it never deletes or truncates
+the existing final file. A successful multi-page export may retain already
+committed earlier pages while the cancelled request's later page remains
+untouched.
+
 ## 7. AI PDFium is a separate boundary
 
 `external/AiElementEdit` dynamically uses PDFium/native Illustrator recovery for object-level AI import/edit semantics. That PDFium runtime belongs to the AI capability.
@@ -133,11 +177,33 @@ On pipe break/worker exit:
 - a later request may recreate the worker;
 - old results remain unable to commit because Host generation/path/page checks still apply.
 
+The same rule applies to export files: transport failure is a failed request,
+not permission to publish a partial raster. The host cleanup path is keyed by
+the request envelope and never scans or wildcard-deletes the output directory.
+
 ## 10. Shutdown
 
 Host lifecycle owner initiates shutdown. Client sends best-effort worker Shutdown, then resets pipes/process/job/handles; in-process owner joins local threads. Shared resources must not outlive the client/worker lifetime that owns their lease.
 
-Window close while worker work is active is a required stress Gate.
+Viewer shutdown first calls the existing PDF runtime's `CancelOperations`,
+setting its Open/Page/Gallery/Text/Photoshop/Export tokens without clearing state
+or releasing the session while producers can still access it. Closing UI async
+gates alone does not cancel these producer tokens. After callers have joined,
+the active backend session is
+released before the Viewer releases its UI COM/D3D lifetime. A proxy may retain
+an in-process fallback, so deferring backend destruction to Viewer member
+destruction is unsafe even when all request threads have returned.
+
+Window close while worker work is active remains a required stress Gate. The
+owner shutdown path must cancel or invalidate pending calls, send best-effort
+Shutdown, reset process/pipe/job handles before release, and join in-process
+owners. The controlled GUI shutdown probe first cancels and joins preexisting
+PDF auxiliary work, resets its named event, then queues an uncached, executing
+PDF thumbnail request through `QueuePdfThumbnailBatch`; it waits for the
+backend render-start event and then closes the real Viewer window. It is run
+once per worker and in-process backend. The standalone facade still covers queued/executing
+cancellation, timeout/reset, crash recovery, shutdown recovery and final-file
+preservation for both worker and in-process backends.
 
 ## 11. Future worker rule
 

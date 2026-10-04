@@ -26,6 +26,35 @@ using namespace fasticc::ipc;
 using namespace fasticc::ipc::pdfworker;
 using MessageType = fasticc::ipc::pdfworker::MessageType;
 
+bool ControlledPdfTestHooksEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
+    return length == 1u && value[0] == L'1';
+}
+
+DWORD TestRenderDelayMilliseconds() noexcept {
+#if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
+    if (!ControlledPdfTestHooksEnabled()) return 0u;
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_RENDER_DELAY_MS", value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return 0u;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(value, &end, 10);
+    if (end == value || *end != L'\0' || parsed > 60000u) return 0u;
+    return static_cast<DWORD>(parsed);
+#else
+    return 0u;
+#endif
+}
+
+std::wstring RenderPngTemporaryPath(const std::wstring& output, RequestId requestId) {
+    return output + L".qiewer-pdf-worker-tmp-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(requestId);
+}
+
 bool ReadExact(HANDLE handle, void* data, DWORD bytes) {
     auto* cursor = static_cast<std::byte*>(data);
     DWORD remaining = bytes;
@@ -253,6 +282,12 @@ private:
         auto session = GetSession(path, error);
         if (!session) return SendError(header, Status::OpenFailed, error);
 
+        // Test-only deterministic delay: the host still exercises the normal
+        // response timeout, process termination and worker reset path.
+        // The render-start event is emitted by the WinRT wait after a real
+        // render is issued, rather than here before backend work or a cache hit.
+        if (const DWORD delay = TestRenderDelayMilliseconds(); delay != 0u) Sleep(delay);
+
         auto image = FindCachedRender(payload.pageIndex, payload.value);
         if (!image) {
             if (!session->RenderPreview(payload.pageIndex, payload.value, image, error, nullptr, true) || !image) {
@@ -283,8 +318,24 @@ private:
         std::wstring error;
         auto session = GetSession(path, error);
         if (!session) return SendError(header, Status::OpenFailed, error);
-        if (!session->RenderPng(payload.pageIndex, output, payload.targetDpi, error, nullptr)) {
+        const std::wstring temporary = RenderPngTemporaryPath(output, header.requestId);
+        if (temporary.size() > kMaxPathChars) {
+            return SendError(header, Status::InvalidPayload, L"PDF worker export path is too long.");
+        }
+        // The worker never writes the caller's final path while rendering.  A
+        // host cancellation terminates this process, so the request-specific
+        // sibling is the only path that can be left behind for host cleanup.
+        if (GetFileAttributesW(temporary.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return SendError(header, Status::RenderFailed, L"PDF worker export temporary path already exists.");
+        }
+        if (!session->RenderPng(payload.pageIndex, temporary, payload.targetDpi, error, nullptr)) {
+            DeleteFileW(temporary.c_str());
             return SendError(header, Status::RenderFailed, error);
+        }
+        if (!MoveFileExW(temporary.c_str(), output.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temporary.c_str());
+            return SendError(header, Status::RenderFailed, L"提交 PDF PNG 失败");
         }
         return SendResult(header);
     }

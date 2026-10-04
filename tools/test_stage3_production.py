@@ -1,0 +1,200 @@
+"""Bounded real ViewerApp handlers; all fixtures/settings remain project-local."""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import sys
+import time
+
+from PIL import Image
+
+import test_gui_stress as gui
+from test_progressive_draft_delivery import viewer
+
+
+if sys.platform == "win32":
+    gui.kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR,
+    ]
+    gui.kernel32.CreateEventW.restype = wintypes.HANDLE
+
+
+def write_pdf_fixture(path: Path, page_count: int = 8) -> None:
+    """Write a small real PDF so the ViewerApp opens the PDF production route."""
+    objects: list[bytes] = [b"<< /Type /Catalog /Pages 2 0 R >>", b""]
+    kids: list[str] = []
+    font_object = 3 + 2 * page_count
+    for page in range(page_count):
+        page_object = 3 + 2 * page
+        content_object = page_object + 1
+        kids.append(f"{page_object} 0 R")
+        objects.append((
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 180] "
+            f"/Resources << /Font << /F1 {font_object} 0 R >> >> "
+            f"/Contents {content_object} 0 R >>"
+        ).encode("ascii"))
+        stream = f"BT /F1 16 Tf 32 100 Td (Stage3 PDF Page {page + 1}) Tj ET\n".encode("ascii")
+        objects.append(
+            b"<< /Length " + str(len(stream)).encode("ascii") +
+            b" >>\nstream\n" + stream + b"endstream"
+        )
+    objects[1] = (b"<< /Type /Pages /Kids [" + " ".join(kids).encode("ascii") +
+                  f"] /Count {page_count} >>".encode("ascii"))
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0] * (len(objects) + 1)
+    for index, obj in enumerate(objects, start=1):
+        offsets[index] = len(pdf)
+        pdf.extend(f"{index} 0 obj\n".encode("ascii"))
+        pdf.extend(obj)
+        pdf.extend(b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref}\n%%EOF\n".encode("ascii")
+    )
+    path.write_bytes(pdf)
+
+
+def main() -> int:
+    pdf_mode = len(sys.argv) in (5, 6)
+    shutdown_mode = pdf_mode and len(sys.argv) == 6 and sys.argv[5] == "--shutdown"
+    pdf_start = len(sys.argv) == 4 and sys.argv[3] == "--pdf-start"
+    pdf_caller = pdf_start or pdf_mode
+    if len(sys.argv) not in (3, 4, 5, 6) or (len(sys.argv) == 4 and not pdf_start) or (
+            pdf_mode and (not Path(sys.argv[3]).is_file() or sys.argv[4] not in ("worker", "in-process") or
+                          (len(sys.argv) == 6 and not shutdown_mode))):
+        print("usage: test_stage3_production.py <Qiewer.exe> <project-artifact-directory> "
+              "[--pdf-start | <PDF> <worker|in-process> [--shutdown]]")
+        return 2
+    exe = Path(sys.argv[1]).resolve()
+    root = Path(sys.argv[2]).resolve()
+    if not root.is_relative_to(Path(__file__).resolve().parents[1]):
+        raise ValueError("artifacts must stay in this project")
+    pdf_source = Path(sys.argv[3]).resolve() if pdf_mode else None
+    root.mkdir(parents=True, exist_ok=False)
+    for name, color in (("A.png", "red"), ("B.png", "green"), ("C.png", "blue"), ("Original.png", "red")):
+        fixture = Image.new("RGB", (240, 160), color)
+        if name in ("A.png", "Original.png"):
+            # Asymmetric pixels make flip/rotation/render assertions meaningful.
+            fixture.paste("white", (0, 0, 80, 53))
+            fixture.paste("black", (160, 106, 240, 160))
+        fixture.save(root / name)
+    source = root / "A.png"
+    if pdf_mode:
+        source = pdf_source
+    elif pdf_start:
+        source = root / "stage3.pdf"
+        write_pdf_fixture(source)
+    (root / "settings.ini").write_text(
+        "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
+        "[Session]\nOpenLastOnStartup=0\n", encoding="utf-8"
+    )
+    os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
+    os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
+    os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(root)
+    os.environ["TEMP"] = os.environ["TMP"] = str(root)
+    if pdf_caller:
+        # These bounded delays make cancellation happen after the production
+        # caller has entered the backend. They are read only when controlled
+        # GUI mode is enabled and are cleared with this test process.
+        delay = "200" if pdf_mode else "120"
+        os.environ["QIEWER_PDF_TEST_RENDER_DELAY_MS"] = delay
+        os.environ["QIEWER_PDF_TEST_INPROCESS_DELAY_MS"] = delay
+    if pdf_mode:
+        os.environ["QIEWER_PDF_WORKER"] = "0" if sys.argv[4] == "in-process" else "1"
+    render_event = None
+    if pdf_caller:
+        render_event_name = f"Local\\QiewerPdfRenderStarted-{os.getpid()}-{time.time_ns()}"
+        render_event = gui.kernel32.CreateEventW(None, True, False, render_event_name)
+        if not render_event:
+            raise ctypes.WinError(ctypes.get_last_error())
+        os.environ["QIEWER_PDF_TEST_RENDER_STARTED_EVENT"] = render_event_name
+    log = root / "Logs" / "Qiewer.log"
+    try:
+        with viewer(exe, source) as (process, hwnd):
+            time.sleep(2)
+            if pdf_caller:
+                deadline = time.monotonic() + 45
+                while time.monotonic() < deadline:
+                    ready = gui.ULONG_PTR()
+                    if gui.user32.SendMessageTimeoutW(
+                            hwnd, 0x8000 + 77, 3, 0, gui.SMTO_ABORTIFHUNG,
+                            5000, ctypes.byref(ready)) and not ready.value:
+                        break
+                    if process.poll() is not None:
+                        raise AssertionError("PDF Viewer exited before presentation")
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError("PDF did not present within 45s")
+            result = gui.ULONG_PTR()
+            started = time.monotonic()
+            request = 7 if shutdown_mode else (6 if pdf_caller else 2)
+            deadline = time.monotonic() + 30
+            invalid_result = ctypes.c_size_t(-1).value
+            while True:
+                if not gui.user32.SendMessageTimeoutW(
+                    hwnd, 0x8000 + 77, request, 0, gui.SMTO_ABORTIFHUNG, 20000,
+                    ctypes.byref(result)
+                ):
+                    raise AssertionError("stage3 production caller suite timed out")
+                if not pdf_caller or result.value != invalid_result:
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError("PDF session did not become active for caller suite")
+                time.sleep(0.25)
+            if shutdown_mode:
+                if result.value:
+                    raise AssertionError(f"PDF shutdown probe failed result={result.value}")
+                if not render_event or gui.kernel32.WaitForSingleObject(render_event, 10000) != 0:
+                    raise AssertionError("PDF shutdown probe never entered the backend")
+                if not gui.user32.PostMessageW(hwnd, gui.WM_CLOSE, 0, 0):
+                    raise AssertionError("WM_CLOSE failed for active PDF shutdown probe")
+                process.wait(timeout=22)
+                if process.returncode != 0:
+                    raise AssertionError(f"Qiewer exit code after PDF shutdown: {process.returncode:#x}")
+                text = log.read_text(encoding="utf-8", errors="replace")
+                if not any("[PDF_SHUTDOWN_TEST]" in line and " queued=1" in line
+                           for line in text.splitlines()):
+                    raise AssertionError("PDF shutdown probe did not queue the production request")
+                if "cancel-before-join gallery=1" not in text:
+                    raise AssertionError("PDF shutdown did not cancel producer token before joining")
+                print("PASS active PDF request entered backend; token cancelled before join; Viewer exited")
+                return 0
+            text = log.read_text(encoding="utf-8", errors="replace")
+            tag = "PDF_CALLER_TEST" if pdf_caller else "STAGE3_TEST"
+            complete = next((line for line in text.splitlines()
+                             if f"[{tag}]" in line and " COMPLETE checks=" in line), None)
+            if complete is None:
+                raise AssertionError(f"{tag} completion log missing")
+            failure_tags = (("[PDF_CALLER_TEST]",) if pdf_caller else
+                            ("[STAGE3_TEST]", "[EDIT_SESSION_TEST]",
+                             "[CACHE_BUDGET_TEST]", "[PDF_CALLER_TEST]"))
+            failures = [line for line in text.splitlines()
+                        if "FAIL " in line and any(item in line for item in failure_tags)]
+            if pdf_caller and "production_refs=QueuePdfThumbnailBatch,RequestOcrForRegion" not in text:
+                raise AssertionError("PDF caller test did not report both production caller references")
+            if result.value or failures:
+                raise AssertionError(f"production failures result={result.value}:\n" + "\n".join(failures))
+            print(complete)
+            if not gui.responsive(hwnd):
+                raise AssertionError("Viewer is unresponsive after production suite")
+            print(f"PASS real handler suite, elapsed={time.monotonic() - started:.3f}s")
+        if process.returncode != 0:
+            raise AssertionError(f"Qiewer exit code after handler suite: {process.returncode:#x}")
+        print(f"PASS test-created Viewer exited; artifacts={root}")
+        return 0
+    finally:
+        if render_event:
+            gui.kernel32.CloseHandle(render_event)
+        os.environ.pop("QIEWER_PDF_TEST_RENDER_STARTED_EVENT", None)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

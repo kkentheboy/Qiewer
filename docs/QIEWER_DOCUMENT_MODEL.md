@@ -57,6 +57,29 @@ Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
 `EditWorkspaceRuntime` is the workspace lifecycle owner around the session. It owns enter/exit, prepare, preview asynchronous work and save/exit coordination. It may expose the unique `DocumentSession` to domain editing code, but worker/thread implementation details remain encapsulated.
 
+Clean, source-backed raster quick edits enter the same runtime through
+`EnsureRasterEditSession()`. `ViewerApp` does not create a quick-edit history or
+dirty flag of its own: Flip/Invert write the existing crop/color state, while
+Redact and Chroma write Annotation/Mask state and checkpoint through this
+session. A later `EnterEditWorkspace()` reuses the same source/path session, so
+the preview, Undo/Redo cursor and unsaved state survive the surface transition.
+The runtime may still retain the legacy recipe adapter for an already-active
+legacy transaction and for ordinary browse operations that persist a rotation
+directly; those routes do not create a competing Session authority.
+
+Raster `MaskState` keeps Chroma commits as semantic `chromaOperations` in this
+same Session. The start of a Chroma entry captures an immutable prior
+`EditSessionState` as `renderBaseState`, preserving the sampled input's color,
+crop and annotations without promoting preview pixels. Workspace Mask input
+keeps its existing policy of applying live crop and annotations after Chroma.
+Contiguous Chroma operations share the entry baseline, so Add/Subtract restore
+remains relative to that input. Full-quality rendering replays each prior state
+and the semantic operations through the existing recipe adapter, including RGB
+edge decontamination. Later edits apply to the group output. `MaskState::alpha`
+is an auxiliary manual mask applied once after semantic replay. Clearing masks
+recursively removes mask operations while preserving other edits; removing the
+only output operation restores the exact prior state and its saved comparison.
+
 The split is:
 
 ```text
@@ -68,7 +91,7 @@ ViewerApp           UI composition/presentation
 
 ## 4. Raster adapter
 
-Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Do not force ordinary browsing through Document just because edit mode can adapt it.
+Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Session-backed quick edits render from the immutable `OriginalPreview` through `RenderEditSession`; a save submits one immutable Session snapshot to the existing full-quality save worker. Do not force ordinary browsing through Document just because edit mode can adapt it.
 
 ## 5. PSD backend boundary
 
@@ -147,16 +170,31 @@ Inactive lookup and invalidation resolve paths through the existing folder index
 The background PDF identity query ingests the known directory policy before indexing a
 return record; case-sensitive directories keep distinct keys.
 
+PDF export is an execution transaction owned by the active PDF/session caller,
+not persistent document content. The backend writes each page to a
+request-specific sibling and atomically publishes the final PNG only after the
+complete stream is flushed. Cancellation, timeout, worker reset or shutdown
+cleans the request siblings while preserving an existing final file; a later
+successful request may replace that file through the same commit boundary.
+Export cancellation therefore cannot create a partial persistent document or
+change page/history/dirty authority.
+
 A Document may contain raster, group, text, smart-object-like/provenance/fallback structures as supported by the importing adapter. Lack of a normalized representation must produce an explicit unsupported/fallback path rather than inventing fidelity.
 
 ## 8. Save authority
 
 Save Authority is capability-specific and cannot move implicitly with an importer or renderer.
 
-- raster save remains the existing edit/save chain (`DocumentSession` state + workspace/recipe save lifecycle);
+- raster save remains the existing edit/save chain (`DocumentSession` state + workspace/recipe save lifecycle). Both a quick Session and the full workspace submit the same state snapshot; completion marks the exact submitted state saved, so a later S2 edit remains dirty after an S1 completion;
 - PSD save remains existing PsdQuickEdit until separately gated;
 - AI export/save remains existing AI capability rules;
 - a read-only `QiewerDocument` adapter is never sufficient evidence to switch round-trip save.
+
+The existing `OperationGate` still blocks new image mutations while a source
+save is pending. An immutable S1 copy save can complete after the live quick
+Session history moves to S2 through its existing Undo handler; completion must
+mark S1 saved without resetting S2. Quality results and stale source/native
+requests cannot establish dirty state or replace the Session projection.
 
 ## 9. Unsupported/fallback rule
 

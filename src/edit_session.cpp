@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <string_view>
+#include <utility>
 
 namespace fasticc {
 namespace {
@@ -345,9 +346,11 @@ std::shared_ptr<DecodedImage> ApplyMaskState(
     const DecodedImage& source,
     const MaskState& mask,
     const std::function<bool()>& shouldCancel) {
-    if (mask.IsIdentity()) return CloneImage(source);
     const auto* alpha = mask.Alpha();
-    if (!alpha || mask.width == 0u || mask.height == 0u) return CloneImage(source);
+    if (!alpha || alpha->empty() || mask.width == 0u || mask.height == 0u ||
+        std::all_of(alpha->begin(), alpha->end(), [](std::uint8_t value) { return value == 255u; })) {
+        return CloneImage(source);
+    }
     const auto& pixels = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
     const std::size_t count = static_cast<std::size_t>(source.width) * source.height;
     if (pixels.size() < count * 4u) return {};
@@ -478,6 +481,7 @@ bool ColorAdjustmentState::IsIdentity() const noexcept {
 void ColorAdjustmentState::Reset() noexcept { *this = {}; }
 
 bool MaskState::IsIdentity() const noexcept {
+    if (!chromaOperations.empty()) return false;
     if (!alpha || alpha->empty()) return true;
     return std::all_of(alpha->begin(), alpha->end(), [](std::uint8_t v) { return v == 255u; });
 }
@@ -498,9 +502,16 @@ std::vector<std::uint8_t>& MaskState::MutableAlpha(std::uint32_t newWidth, std::
     return *alpha;
 }
 
+void MaskState::AppendChromaOperation(EditOperation operation) {
+    chromaOperations.push_back(std::move(operation));
+    ++revision;
+    contentId = g_nextMaskContentId.fetch_add(1u, std::memory_order_relaxed);
+}
+
 void MaskState::Reset() noexcept {
     width = height = 0u;
     alpha.reset();
+    chromaOperations.clear();
     ++revision;
     contentId = 0u;
 }
@@ -539,34 +550,102 @@ bool AnnotationState::Remove(std::uint64_t id) {
     return true;
 }
 
+bool ChromaOperationEqual(const EditOperation& a, const EditOperation& b) noexcept {
+    if (a.kind != b.kind) return false;
+    switch (a.kind) {
+        case EditOperationKind::Crop:
+            return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
+                NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
+                NearlyEqual(a.cropRotationDegrees, b.cropRotationDegrees);
+        case EditOperationKind::Scale:
+            return NearlyEqual(a.scaleFactor, b.scaleFactor);
+        case EditOperationKind::FlipHorizontal:
+        case EditOperationKind::FlipVertical:
+            return true;
+        case EditOperationKind::ChromaKey:
+            return a.chromaSample.red == b.chromaSample.red &&
+                a.chromaSample.green == b.chromaSample.green &&
+                a.chromaSample.blue == b.chromaSample.blue &&
+                a.chromaSample.valid == b.chromaSample.valid &&
+                a.chromaMode == b.chromaMode &&
+                a.chromaCombineMode == b.chromaCombineMode &&
+                a.tolerance == b.tolerance && a.edgeRadius == b.edgeRadius &&
+                a.connectivityStrictness == b.connectivityStrictness &&
+                NearlyEqual(a.seedU, b.seedU) && NearlyEqual(a.seedV, b.seedV);
+        default:
+            return false;
+    }
+}
+
 bool MaskStateEqual(const MaskState& a, const MaskState& b) noexcept {
     if (a.width != b.width || a.height != b.height || a.revision != b.revision) return false;
     if (a.contentId != b.contentId) return false;
+    if (a.chromaOperations.size() != b.chromaOperations.size()) return false;
+    for (std::size_t index = 0u; index < a.chromaOperations.size(); ++index) {
+        if (!ChromaOperationEqual(a.chromaOperations[index], b.chromaOperations[index])) return false;
+    }
     if (a.alpha == b.alpha) return true;
     if (!a.alpha || !b.alpha) return !a.alpha && !b.alpha;
     return true;
 }
 
 bool CropStateEqual(const CropTransformState& a, const CropTransformState& b) noexcept {
+    // A full-frame crop with no rotation/flip/scale has the same rendered and
+    // persistent meaning as the default state, regardless of the legacy
+    // `enabled` bit.  Production quick-flip used to set that bit on the first
+    // operation and leave it set after the inverse operation, so comparing the
+    // raw flag made an identity edit stay dirty.  Compare canonical identity
+    // before the legacy representation fields.
+    const bool aIdentity = a.IsIdentity();
+    const bool bIdentity = b.IsIdentity();
+    if (aIdentity || bIdentity) return aIdentity && bIdentity;
     if (a.flipHorizontal != b.flipHorizontal || a.flipVertical != b.flipVertical) return false;
     if (a.enabled != b.enabled) return false;
-    if (!a.enabled) return true;
     return NearlyEqual(a.left, b.left) && NearlyEqual(a.top, b.top) &&
         NearlyEqual(a.right, b.right) && NearlyEqual(a.bottom, b.bottom) &&
         NearlyEqual(a.scale, b.scale) && NearlyEqual(a.rotationDegrees, b.rotationDegrees);
 }
 
 bool HistoryEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
-    return AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+    const bool sameBase = a.renderBaseState == b.renderBaseState ||
+        (a.renderBaseState && b.renderBaseState && HistoryEquivalent(*a.renderBaseState, *b.renderBaseState));
+    return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
         AnnotationStateEqual(a.annotation, b.annotation);
+}
+
+void ClearSessionMasks(EditSessionState& state) {
+    state.mask = {};
+    if (state.renderBaseState) {
+        auto base = std::make_shared<EditSessionState>(*state.renderBaseState);
+        ClearSessionMasks(*base);
+        state.renderBaseState = std::move(base);
+    }
+    if (state.renderBaseState && AutoStateIntentEqual(state.autoOptimize, AutoOptimizeState{}) &&
+        state.color.IsIdentity()) {
+        const auto& base = *state.renderBaseState;
+        const bool mergeCrop = state.crop.IsIdentity() || base.crop.IsIdentity();
+        // An output annotation cannot be moved before a cropped base image.
+        // Workspace Mask input excludes its live crop/annotations, so that
+        // ordinary carry-through can merge back to the exact saved state.
+        const bool mergeAnnotations = state.annotation.Empty() ||
+            (base.annotation.Empty() && base.crop.IsIdentity());
+        if (mergeCrop && mergeAnnotations) {
+            EditSessionState restored = base;
+            if (!state.crop.IsIdentity()) restored.crop = state.crop;
+            if (!state.annotation.Empty()) restored.annotation = state.annotation;
+            state = std::move(restored);
+        }
+    }
 }
 
 bool PersistentEquivalent(const EditSessionState& a, const EditSessionState& b) noexcept {
     // Keep a dedicated persistence seam even though the currently persisted
     // raster recipe has the same editable payload as history. Restore
     // diagnostics remain runtime provenance, not saved recipe content.
-    return AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
+    const bool sameBase = a.renderBaseState == b.renderBaseState ||
+        (a.renderBaseState && b.renderBaseState && PersistentEquivalent(*a.renderBaseState, *b.renderBaseState));
+    return sameBase && AutoStateIntentEqual(a.autoOptimize, b.autoOptimize) && ColorStateEqual(a.color, b.color) &&
         MaskStateEqual(a.mask, b.mask) && CropStateEqual(a.crop, b.crop) &&
         AnnotationStateEqual(a.annotation, b.annotation);
 }
@@ -688,8 +767,22 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     std::wstring* errorMessage,
     RestoreExecutionService* restoreService) {
     if (errorMessage) errorMessage->clear();
-    std::shared_ptr<DecodedImage> current = CloneImage(original);
+    const EditSessionRenderOptions baseOptions{};
+    std::shared_ptr<DecodedImage> current = state.renderBaseState
+        ? RenderEditSession(original, *state.renderBaseState, baseOptions, shouldCancel, errorMessage, restoreService)
+        : CloneImage(original);
     if (!current) return {};
+
+    // The group's input is immutable. Subsequent edits act on its output;
+    // replaying Chroma before the live controls preserves chronological color,
+    // annotation and crop semantics without storing preview-resolution pixels.
+    if (!state.mask.chromaOperations.empty()) {
+        EditRecipe chromaRecipe;
+        chromaRecipe.operations = state.mask.chromaOperations;
+        chromaRecipe.revision = state.mask.revision;
+        current = ApplyEditRecipe(*current, chromaRecipe, shouldCancel, errorMessage);
+        if (!current) return {};
+    }
 
     const AutoOptimizeIntent autoIntent = EffectiveIntent(state.autoOptimize);
     if (autoIntent.enabled && state.autoOptimize.planValid) {

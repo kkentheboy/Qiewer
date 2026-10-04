@@ -39,7 +39,7 @@ if(WIN32)
     add_executable(QiewerPdfWorker ../../tools/pdf_backend_worker.cpp ../../src/pdf_document.cpp ../../src/pdf_text_search.cpp src/ai_pdfium_runtime.cpp)
     target_compile_features(QiewerPdfWorker PRIVATE cxx_std_20)
     target_include_directories(QiewerPdfWorker PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
-    target_compile_definitions(QiewerPdfWorker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    target_compile_definitions(QiewerPdfWorker PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 QIEWER_PDF_WORKER_TEST_HOOKS=1)
     target_link_libraries(QiewerPdfWorker PRIVATE windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
     set_target_properties(QiewerPdfWorker PROPERTIES OUTPUT_NAME "QiewerPdfWorker" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
     if(MSVC)
@@ -71,6 +71,14 @@ if(WIN32)
     target_compile_definitions(QiewerPdfWorkerFacadeTests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
     target_link_libraries(QiewerPdfWorkerFacadeTests PRIVATE QiewerAiElementEdit windowscodecs shell32 shlwapi ole32 shcore windowsapp runtimeobject)
     set_target_properties(QiewerPdfWorkerFacadeTests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}" RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
+    # The facade's in-process backend is intentionally compiled through narrow
+    # wrapper translation units. Keep the included implementation as an
+    # explicit source dependency so backend edits rebuild the wrapper even when
+    # generated dependency metadata is stale.
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/tools/pdf_document_inprocess_wrapper.cpp"
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/pdf_document.cpp")
+    set_property(SOURCE "${CMAKE_SOURCE_DIR}/tools/pdf_text_inprocess_wrapper.cpp"
+        APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/pdf_text_search.cpp")
     if(MSVC)
         set_property(TARGET QiewerPdfWorkerFacadeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(QiewerPdfWorkerFacadeTests PRIVATE /W4 /WX /permissive- /utf-8 /Zc:__cplusplus)
