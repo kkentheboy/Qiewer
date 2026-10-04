@@ -119,11 +119,29 @@ void TestScaleAndAutoHideTranslation() {
     CHECK(NearlyEqual(layout.visiblePanel.bottom - layout.visiblePanel.top, layout.height));
 }
 
+void TestToolbarPresentationSpec() {
+    fasticc::ToolbarPresentationSpec spec;
+    spec.mode = fasticc::ToolbarLayoutMode::Compare;
+    spec.hidden = false;
+    spec.buttons.push_back({1001, true, true, false});
+    spec.buttons.push_back({1002, true, false, true});
+    CHECK(spec.mode == fasticc::ToolbarLayoutMode::Compare);
+    CHECK(!spec.hidden);
+    CHECK(spec.buttons.size() == 2u);
+    CHECK(spec.buttons[0].id == 1001);
+    CHECK(spec.buttons[0].visible);
+    CHECK(spec.buttons[0].enabled);
+    CHECK(!spec.buttons[0].checked);
+    CHECK(spec.buttons[1].id == 1002);
+    CHECK(spec.buttons[1].checked);
+}
+
 }  // namespace
 
 int main() {
     TestProfiles();
     TestScaleAndAutoHideTranslation();
     TestMinimumWindowAcrossDpiProfiles();
+    TestToolbarPresentationSpec();
     return gFailures == 0 ? 0 : 1;
 }

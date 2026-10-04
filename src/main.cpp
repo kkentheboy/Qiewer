@@ -17629,7 +17629,36 @@ void RefreshUiFeedbackTicker() {
             id == kButtonNext || id == kButtonSequenceLoop;
     }
 
+    fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const {
+        fasticc::ToolbarPresentationSpec spec;
+        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
+        const WorkspaceSurface surface = ActiveWorkspaceSurface();
+        if (effectiveMode == WorkspaceMode::Compare || surface == WorkspaceSurface::Compare) {
+            spec.mode = fasticc::ToolbarLayoutMode::Compare;
+        } else if (effectiveMode == WorkspaceMode::Sequence || surface == WorkspaceSurface::Sequence) {
+            spec.mode = fasticc::ToolbarLayoutMode::Sequence;
+        } else if (effectiveMode == WorkspaceMode::Chroma) {
+            spec.mode = fasticc::ToolbarLayoutMode::Chroma;
+        } else if (effectiveMode == WorkspaceMode::Split) {
+            spec.mode = fasticc::ToolbarLayoutMode::Operation;
+        } else if (editWorkspaceRuntime_.Active()) {
+            spec.mode = fasticc::ToolbarLayoutMode::Edit;
+        } else if (surface == WorkspaceSurface::AdvancedPreview) {
+            spec.mode = fasticc::ToolbarLayoutMode::AdvancedPreview;
+        } else if (pdfRuntime_.DocumentActive()) {
+            spec.mode = pdfRuntime_.PageSelectionActive()
+                ? fasticc::ToolbarLayoutMode::PdfPageSelection
+                : fasticc::ToolbarLayoutMode::PdfReading;
+        } else {
+            spec.mode = fasticc::ToolbarLayoutMode::Normal;
+        }
+        spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
+        return spec;
+    }
+
     void UpdateToolbarState() {
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        (void)toolbarSpec;
         if (hwnd_ && IsWindow(hwnd_)) {
             // Every file-backed Compare workspace is a continuation target. A normal
             // 2-image Compare window must remain visible to the taskbar/Explorer merge router,
