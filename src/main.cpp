@@ -3401,7 +3401,8 @@ HRESULT ConvertColorContextParallel(
 
     const std::uint64_t pixelCount64 = static_cast<std::uint64_t>(width) * height;
     const std::size_t poolWorkers = fasticc::GlobalThreadPool().WorkerCount();
-    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u;
+    const bool useParallel = height > 256u && pixelCount64 > 500000ull && poolWorkers > 1u &&
+        !fasticc::GlobalThreadPool().IsCurrentWorker();
 
     if (!useParallel) {
         IWICColorTransform* transform = nullptr;
