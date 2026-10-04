@@ -17838,7 +17838,6 @@ void RefreshUiFeedbackTicker() {
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();
         const bool cropWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
         const bool splitWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Split;
-        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
         const fasticc::OperationGate operationGate = CurrentOperationGate();
 
         if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
@@ -30591,20 +30590,25 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    bool HandleConfiguredNormalShortcut(WPARAM key) {
-        if (SequenceActive() || IsSequenceWorkspace()) return false;
-        if (workspaceMode_ == WorkspaceMode::Compare)
+    bool HandleConfiguredBrowseShortcut(
+        WPARAM key, fasticc::KeyRouteOwner owner) {
+        if (owner == fasticc::KeyRouteOwner::CompareMode) {
             return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Compare);
-        if (workspaceMode_ != WorkspaceMode::Normal) return false;
-        return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Normal);
+        }
+        if (owner == fasticc::KeyRouteOwner::NormalMode) {
+            return HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Normal);
+        }
+        return false;
     }
 
-    bool BlockGlobalShortcutInNestedMode(WPARAM key) {
-        const bool nested = workspaceMode_ != WorkspaceMode::Normal || SequenceActive() || IsSequenceWorkspace();
-        if (!nested) return false;
-        if (ShortcutMatches(settings_.shortcutOpen, key) || ShortcutMatches(settings_.shortcutSave, key) ||
-            ShortcutMatches(settings_.shortcutUndo, key) || ShortcutMatches(settings_.shortcutRedo, key)) {
-            ShowToast(SequenceActive() || IsSequenceWorkspace()
+    bool BlockGlobalShortcutForOwner(
+        WPARAM key, fasticc::KeyRouteOwner owner) {
+        if (owner == fasticc::KeyRouteOwner::NormalMode) return false;
+        if (ShortcutMatches(settings_.shortcutOpen, key) ||
+            ShortcutMatches(settings_.shortcutSave, key) ||
+            ShortcutMatches(settings_.shortcutUndo, key) ||
+            ShortcutMatches(settings_.shortcutRedo, key)) {
+            ShowToast(owner == fasticc::KeyRouteOwner::SequenceMode
                 ? L"请先退出序列帧模式，再执行该操作"
                 : L"请先完成或退出当前模式，再执行该操作");
             return true;
@@ -31387,7 +31391,7 @@ void RefreshUiFeedbackTicker() {
 
         if (routeOwner == fasticc::KeyRouteOwner::OcrWorkspace) { HandleOcrWorkspaceKeyRoute(key); return; }
 
-        if ((routeOwner == fasticc::KeyRouteOwner::NormalMode || routeOwner == fasticc::KeyRouteOwner::CompareMode) && HandleConfiguredNormalShortcut(key)) return;
+        if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;
         const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
             ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
         const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
@@ -31432,7 +31436,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (BlockGlobalShortcutInNestedMode(key)) return;
+        if (BlockGlobalShortcutForOwner(key, routeOwner)) return;
         if (ShortcutMatches(settings_.shortcutOpen, key)) { OpenDialog(); return; }
         if (ShortcutMatches(settings_.shortcutSave, key)) { SaveCurrentEdits(); return; }
         if (ShortcutMatches(settings_.shortcutRedo, key)) { RedoLastEdit(); return; }
