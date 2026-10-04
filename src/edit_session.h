@@ -200,6 +200,9 @@ public:
     std::vector<HistoryItem> History() const;
     std::size_t CurrentHistoryIndex() const noexcept;
     bool JumpToHistory(std::size_t index);
+    // Stable node identity is required by modal tools. Numeric history indexes
+    // can be reused after a branch is rewritten, but node IDs never are.
+    bool JumpToHistoryNode(std::uint64_t historyNodeId);
 
     void MarkSaved();
     void MarkSavedState(const EditSessionState& state, std::uint64_t revision);
