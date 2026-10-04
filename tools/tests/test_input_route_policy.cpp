@@ -18,6 +18,7 @@ int g_failures = 0;
 constexpr unsigned int kVkEscape = 0x1B;
 constexpr unsigned int kVkReturn = 0x0D;
 constexpr unsigned int kVkDelete = 0x2E;
+constexpr unsigned int VK_F11 = 0x7A;
 
 void TestGlobalProtectionAndTextFocus() {
     fasticc::KeyRouteContext ctx;
@@ -50,6 +51,11 @@ void TestTransientInteractionPrecedence() {
     ctx.colorSamplerActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, '0', false) == fasticc::KeyRouteOwner::ColorSampler);
     CHECK(fasticc::ResolveKeyRoute(ctx, kVkEscape, false) == fasticc::KeyRouteOwner::ColorSampler);
+
+    ctx.colorSamplerActive = false;
+    ctx.ocrSplitWorkspaceActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::OcrWorkspace);
+    CHECK(fasticc::ResolveKeyRoute(ctx, VK_F11, false) == fasticc::KeyRouteOwner::OcrWorkspace);
 }
 
 void TestMajorModePrecedence() {
