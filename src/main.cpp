@@ -46834,6 +46834,19 @@ void RefreshUiFeedbackTicker() {
         ExecutePostCommitAction(action, source, output);
     }
 
+    fasticc::EditCommitRequest MakeSessionSaveCommitRequest(bool overwriteRequested) const {
+        fasticc::EditCommitRequest request = overwriteRequested
+            ? fasticc::EditCommitRequest::InteractiveSave()
+            : fasticc::EditCommitRequest::SaveCopy();
+        // A quick Session lives in browse mode, so there is no workspace exit
+        // transaction to run after publication. The overwrite and disk-Undo
+        // policies remain identical to an interactive workspace save.
+        if (!editWorkspaceRuntime_.Active()) {
+            request.exitPolicy = fasticc::EditCommitExitPolicy::StayInWorkspace;
+        }
+        return request;
+    }
+
     bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {}) {
         if (CaptureControlledInputAction(L"Save")) return true;
         const bool notifyUser = request.notifyUser;
@@ -46893,14 +46906,8 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         if (sessionSave) {
-            fasticc::EditCommitRequest commitRequest = overwriteRequested
-                ? fasticc::EditCommitRequest::InteractiveSave()
-                : fasticc::EditCommitRequest::SaveCopy();
-            // Browse-mode quick Sessions have no workspace to exit. Keep the
-            // overwrite/disk-Undo policy, but settle the commit in place.
-            if (!editWorkspaceRuntime_.Active()) {
-                commitRequest.exitPolicy = fasticc::EditCommitExitPolicy::StayInWorkspace;
-            }
+            fasticc::EditCommitRequest commitRequest =
+                MakeSessionSaveCommitRequest(overwriteRequested);
             commitRequest.notifyUser = notifyUser;
             commitRequest.postAction = request.postAction;
             return QueueEditCommit(commitRequest);
