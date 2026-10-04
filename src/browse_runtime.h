@@ -44,4 +44,30 @@ std::vector<int> BuildDirectionalPrefetchOffsets(
     std::size_t fastAhead = 2u,
     std::size_t fastBehind = 1u);
 
+struct PendingNavigationIntent {
+    std::uint64_t generation = 0u;
+    std::vector<int> steps;
+
+    void Clear() noexcept {
+        generation = 0u;
+        steps.clear();
+    }
+    bool Empty() const noexcept { return steps.empty(); }
+    void Add(int direction, std::uint64_t currentGeneration) {
+        if (direction == 0) return;
+        if (generation != currentGeneration) {
+            generation = currentGeneration;
+            steps.clear();
+        }
+        if (steps.size() < 32u) {
+            steps.push_back(direction);
+        }
+    }
+};
+
+std::size_t ReplayNavigationSteps(
+    std::size_t startIndex,
+    std::size_t itemCount,
+    const std::vector<int>& steps) noexcept;
+
 }  // namespace fasticc

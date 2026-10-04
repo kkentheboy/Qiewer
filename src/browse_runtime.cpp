@@ -94,4 +94,16 @@ std::vector<int> BuildDirectionalPrefetchOffsets(
     return offsets;
 }
 
+std::size_t ReplayNavigationSteps(
+    std::size_t startIndex,
+    std::size_t itemCount,
+    const std::vector<int>& steps) noexcept {
+    if (itemCount == 0u) return 0u;
+    std::size_t current = startIndex % itemCount;
+    for (int step : steps) {
+        current = WrapBrowseIndex(current, itemCount, step);
+    }
+    return current;
+}
+
 }  // namespace fasticc

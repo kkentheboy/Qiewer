@@ -718,9 +718,9 @@ constexpr size_t kMaximumIccBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaximumAnimationBytes = 192u * 1024u * 1024u;
 constexpr size_t kMaximumEmbeddedPreviewBytes = 128u * 1024u * 1024u;
 constexpr size_t kNormalCacheItemLimit = 16;
-// Keep folder prefetch adjacent-only. FastView/latest-wins owns current-target
-// responsiveness; speculative N+2/N+3/N+4 work only adds decoder/cache
-// contention, especially in RAW-heavy folders.
+// Prioritize current target and immediate neighbours to Viewport Ready.
+// FastView/latest-wins owns current-target responsiveness; directional
+// background work yields to user navigation and cancellation.
 constexpr size_t kNormalPrefetchAhead = 1;
 constexpr size_t kNormalPrefetchBehind = 1;
 constexpr UINT kSequenceProxyMinimumEdge = 1280;
@@ -32159,7 +32159,7 @@ void RefreshUiFeedbackTicker() {
         folderBrowse_.SetPendingFolderPath(path);
         folderBrowse_.ClearCompanionIndex();
         photoAssets_.clear();
-        pendingInitialNavigationDirection_ = 0;
+        ClearPendingNavigationSteps();
         files_.assign(1, path);
         InvalidateNormalThumbnailBrowserCandidateCache();
         sequenceSession_.ResetCandidateFlags(1u);
@@ -32288,6 +32288,7 @@ void RefreshUiFeedbackTicker() {
         std::filesystem::path anchor = std::filesystem::path(directory) / L".qiewer-thumbnail-browser-anchor.jpg";
         const std::wstring requestedPath = anchor.wstring();
         const std::uint64_t generation = folderBrowse_.NextScanGeneration();
+        RetireExplorerOrderPending(false);
         folderBrowse_.SetPendingFolderPath(requestedPath);
         folderBrowse_.SetFolderScanPending(true);
         if (!EnsureFolderScanWorkerStarted()) {
@@ -32345,6 +32346,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring requestedPath =
             (std::filesystem::path(directory) / L".qiewer-recursive-search-anchor.jpg").wstring();
         const std::uint64_t generation = folderBrowse_.NextScanGeneration();
+        RetireExplorerOrderPending(false);
         folderBrowse_.SetPendingFolderPath(requestedPath);
         folderBrowse_.SetFolderScanPending(true);
         normalThumbnailRecursiveSearchFiles_ = std::move(seed);
@@ -32433,19 +32435,31 @@ void RefreshUiFeedbackTicker() {
         request.includeCurrentIfMissing = includeCurrentIfMissing;
         request.refresh = refresh;
         request.sortMode = static_cast<fasticc::BrowseSortMode>(settings_.browseSortMode);
-        explorerOrderPending_ = false;
+        RetireExplorerOrderPending(false);
         fasticc::ExplorerOrderWork order;
         order.generation = generation;
         order.ticket = request.ticket;
         order.request.directory = std::filesystem::path(path).parent_path().wstring();
         order.request.currentPath = path;
-        order.request.sourceWindowHandle = refresh ? 0u : folderBrowse_.OrderSource();
-        folderBrowse_.SetOrderSource(0u);
-        order.request.discoverDirectorySource = folderBrowse_.TakeDirectoryOrderSource() && !refresh;
+        const std::uintptr_t candidateSource = folderBrowse_.OrderWindow().usable()
+            ? folderBrowse_.OrderWindow().sourceWindowHandle
+            : folderBrowse_.OrderSource();
+        const bool candidateWindowAlive = candidateSource != 0u &&
+            IsWindow(reinterpret_cast<HWND>(candidateSource));
+        order.request.sourceWindowHandle = candidateWindowAlive ? candidateSource : 0u;
+        order.request.refreshCurrent = refresh;
+        order.request.sourceAnchorPath = explorerSourceAnchorPath_.empty() ? path : explorerSourceAnchorPath_;
+        order.request.sourceAnchorIndex = explorerSourceAnchorIndex_;
+        order.request.previousSortSignature = folderBrowse_.OrderWindow().usable()
+            ? folderBrowse_.OrderWindow().sortSignature
+            : L"";
+        folderBrowse_.SetOrderSource(order.request.sourceWindowHandle);
+        order.request.discoverDirectorySource = folderBrowse_.TakeDirectoryOrderSource() && !candidateWindowAlive;
         explorerOrderNavigationValidated_ = false;
         folderBrowse_.SetOrderContext(order);
-        if (request.sortMode == fasticc::BrowseSortMode::FollowExplorer && !refresh &&
-            BrowseContentKindForPath(path) == BrowseContentKind::Image2D) {
+        if (request.sortMode == fasticc::BrowseSortMode::FollowExplorer &&
+            BrowseContentKindForPath(path) == BrowseContentKind::Image2D &&
+            (order.request.sourceWindowHandle != 0u || order.request.discoverDirectorySource)) {
             QueueExplorerOrderWork(std::move(order));
         }
         if (refresh) {
@@ -32515,10 +32529,8 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         if (normalThumbnailBrowserState_.visible) InvalidateImageViewport();
 
-        if (pendingInitialNavigationDirection_ != 0) {
-            const int pendingDir = pendingInitialNavigationDirection_;
-            pendingInitialNavigationDirection_ = 0;
-            Navigate(pendingDir);
+        if (HasPendingNavigationSteps()) {
+            ProcessPendingNavigationIntent();
         } else {
             QueueAdjacentPrefetch();
         }
@@ -32803,10 +32815,8 @@ void RefreshUiFeedbackTicker() {
         }
 
         RefreshSequenceAvailability();
-        if (pendingInitialNavigationDirection_ != 0 && files_.size() > 1) {
-            const int pendingDir = pendingInitialNavigationDirection_;
-            pendingInitialNavigationDirection_ = 0;
-            Navigate(pendingDir);
+        if (HasPendingNavigationSteps() && files_.size() > 1) {
+            ProcessPendingNavigationIntent();
         } else if (refresh && (!visibleStillExists || visibleChangedOnDisk)) {
             // Only the changed current file is re-decoded. Unchanged files and
             // thumbnails remain warm; if the old current file disappeared the
@@ -37162,11 +37172,20 @@ void RefreshUiFeedbackTicker() {
 
         const auto snapshotIdentity = CachedFolderIdentity(path);
         if (!advancedPreviewHost_.CompletionStillCurrent(*completion, generation, path, snapshotIdentity)) {
-            if (completion->kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D &&
-                snapshotIdentity.valid && completion->identity.valid &&
-                !SameFileIdentity(snapshotIdentity, completion->identity)) {
-                InvalidateCachedPath(path);
-                DispatchDeferredAdvancedPreviewBrowse();
+            if (completion->kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D) {
+                advancedPreviewBrowsePending_ = false;
+                imageLoad_.SetForegroundActive(false);
+                CancelDelayedLoadOverlay();
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
+                if (snapshotIdentity.valid && completion->identity.valid &&
+                    !SameFileIdentity(snapshotIdentity, completion->identity)) {
+                    InvalidateCachedPath(path);
+                    DispatchDeferredAdvancedPreviewBrowse();
+                } else {
+                    UpdateToolbarState();
+                    SyncAdvancedPreviewToolbarOcclusion();
+                    InvalidateImageViewport();
+                }
             }
             return;
         }
@@ -57861,6 +57880,9 @@ private:
 
     fasticc::UiPayloadMailbox<ExplorerOrderAsyncResult> explorerOrderMailbox_;
     bool explorerOrderPending_ = false;
+    std::uint64_t explorerOrderPendingGeneration_ = 0u;
+    std::uint64_t explorerOrderPendingSerial_ = 0u;
+    std::uint64_t explorerOrderWorkSerial_ = 0u;
     bool explorerOrderNavigationValidated_ = false;
     std::wstring explorerSourceAnchorPath_;
     std::size_t explorerSourceAnchorIndex_ = fasticc::kExplorerOrderWindowInvalidIndex;
@@ -58332,6 +58354,7 @@ private:
     fasticc::BrowseNavigationState navigationState_{0u, 0, 1, false};
     fasticc::BrowseNavigationState compareNavigationState_{};
     int pendingInitialNavigationDirection_ = 0;
+    fasticc::PendingNavigationIntent pendingNavigationIntent_;
     std::uint64_t settledProxyPromotionGeneration_ = 0u;
     UINT settledProxyPromotionRequestedEdge_ = 0u;
     bool navigationProcessFeedbackActive_ = false;

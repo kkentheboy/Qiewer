@@ -68,6 +68,53 @@ int main() {
         "settle navigation resets burst count and fast mode");
     Check(!state.visualBurst, "settle navigation resets burst visuals");
 
+    // F2.1: Pending navigation intent accumulation and replay
+    fasticc::PendingNavigationIntent intent;
+    Check(intent.Empty(), "initial intent must be empty");
+    intent.Add(1, 10u);
+    intent.Add(1, 10u);
+    Check(intent.steps == std::vector<int>({1, 1}), "Right, Right must queue 2 steps");
+    Check(fasticc::ReplayNavigationSteps(0, 10, intent.steps) == 2u,
+        "Right, Right from 0 in 10 items must land on index 2");
+
+    // Right, Right, Left: net +1, proving it doesn't only keep the last Left
+    intent.Add(-1, 10u);
+    Check(intent.steps == std::vector<int>({1, 1, -1}), "Right, Right, Left must retain all 3 steps");
+    Check(fasticc::ReplayNavigationSteps(0, 10, intent.steps) == 1u,
+        "Right, Right, Left must resolve to index 1, not -1/9");
+
+    // Wrap boundary replay
+    Check(fasticc::ReplayNavigationSteps(0, 10, {-1, 1}) == 0u,
+        "Left then Right at 0 wraps left to 9 and then right to 0");
+    Check(fasticc::ReplayNavigationSteps(0, 10, {-1}) == 9u,
+        "Left from 0 wraps to 9");
+
+    // Generation replacement invalidates previous pending intent
+    intent.Add(1, 11u);
+    Check(intent.steps == std::vector<int>({1}) && intent.generation == 11u,
+        "new scan generation clears previous generation's intent");
+
+    // Bounded capacity
+    for (int i = 0; i < 50; ++i) intent.Add(1, 11u);
+    Check(intent.steps.size() == 32u, "intent steps must be bounded at 32");
+
+    intent.Clear();
+    Check(intent.Empty() && intent.generation == 0u, "Clear resets intent");
+
+    // Zero direction is ignored
+    intent.Add(0, 12u);
+    Check(intent.Empty(), "zero direction step must be ignored");
+
+    // Order failure local fallback replay: accepted intent resolves deterministically on local list
+    Check(fasticc::ReplayNavigationSteps(2, 5, {1, 1}) == 4u,
+        "fallback local Right, Right from index 2 in 5 items lands on 4");
+    Check(fasticc::ReplayNavigationSteps(2, 5, {-1, -1}) == 0u,
+        "fallback local Left, Left from index 2 in 5 items lands on 0");
+    Check(fasticc::ReplayNavigationSteps(2, 5, {-1, -1, -1}) == 4u,
+        "fallback local 3x Left from index 2 in 5 items wraps to 4");
+    Check(fasticc::ReplayNavigationSteps(3, 0, {1, -1}) == 0u,
+        "empty item list safely returns index 0");
+
     std::cout << "PASS: browse navigation state\n";
     return 0;
 }
