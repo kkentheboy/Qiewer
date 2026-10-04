@@ -288,7 +288,18 @@
         key(hwnd_, VK_F11);
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen"}, L"PDF declared window fullscreen executes");
         controlledInputActions_.clear();
+
+        settings_.shortcutFullscreen = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, VK_F11);
+        check(controlledInputActions_.empty(), L"PDF rebound fullscreen retires old F11");
+        key(hwnd_, 'Q');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen"}, L"PDF rebound fullscreen uses configured key");
+        controlledInputActions_.clear();
+
+        settings_ = fasticc::AppSettings{};
         settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, '0');
+        check(controlledInputActions_.empty(), L"PDF rebound Fit retires old 0");
         key(hwnd_, 'Q');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
         settings_ = fasticc::AppSettings{};

@@ -30954,7 +30954,7 @@ void RefreshUiFeedbackTicker() {
 
     void HandlePdfKeyRoute(WPARAM key, bool control) {
         if (ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode()) {
-            if (key == '0') { ResetPdfZoomToFit(); return; }
+            if (ShortcutMatches(settings_.shortcutFit, key)) { ResetPdfZoomToFit(); return; }
             if (key == VK_ADD || key == VK_OEM_PLUS) {
                 if (currentImage_ && bitmap_) {
                     POINT center = ViewportCenterPoint();
@@ -31007,7 +31007,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (key == VK_HOME) { RequestPdfPage(0u); return; }
         if (key == VK_END && pdfRuntime_.Document().PageCount()) { RequestPdfPage(pdfRuntime_.Document().PageCount()-1u); return; }
-        if (key == '0') {
+        if (ShortcutMatches(settings_.shortcutFit, key)) {
             pdfRuntime_.SetFit(true); pdfRuntime_.SetZoom(1.0f); SetFitMode(); UpdateToolbarState(); InvalidateImageViewport(); return;
         }
         if (key == VK_ADD || key == VK_OEM_PLUS) {
@@ -31034,7 +31034,7 @@ void RefreshUiFeedbackTicker() {
             // Page/Space are therefore swallowed instead of changing viewer.
             if (control && key == 'S') ShowToast(L"3D 模型浏览为只读模式");
             else if (!control && key == 'R') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Reset);
-            else if (!control && key == '0') ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
+            else if (ShortcutMatches(settings_.shortcutFit, key)) ExecuteAdvancedPreviewCommand(qiewer::preview::PreviewCommand::Fit);
             else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
             else HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Model3D);
             return;
@@ -31101,8 +31101,8 @@ void RefreshUiFeedbackTicker() {
         // path as well. View-only inspection/fullscreen/zoom commands remain live.
         if (!CurrentOperationGate().CanMutateImage().allowed) {
 
-            if (key == '0') { SetFitMode(); return; }
-            if (key == '1') { SetActualSize(); return; }
+            if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
+            if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
             if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
             return;
         }
@@ -31114,8 +31114,8 @@ void RefreshUiFeedbackTicker() {
         if (control && key == 'Y') { RedoEditSessionState(); return; }
         if (control && key == 'S') { QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave()); return; }
         if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }
-        if (key == '0') { SetFitMode(); return; }
-        if (key == '1') { SetActualSize(); return; }
+        if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
+        if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
         if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }
         if (HandleConfiguredContextShortcut(key, fasticc::ShortcutContext::Edit)) return;
         // Editing is a self-contained session. No browser/global shortcut is
@@ -31153,8 +31153,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void HandleOcrWorkspaceKeyRoute(WPARAM key) {
-        if (key == '0') { SetFitMode(); return; }
-        if (key == '1') { SetActualSize(); return; }
+        if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }
+        if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }
         if (key == VK_ADD || key == VK_OEM_PLUS) {
             StartSmoothZoom(WHEEL_DELTA, ViewportCenterPoint()); return;
         }
@@ -31212,8 +31212,8 @@ void RefreshUiFeedbackTicker() {
         if (key == VK_HOME) { TryShowSequenceFrame(0u, true); return; }
         if (key == VK_END) { TryShowSequenceFrame(sequenceSession_.Frames().size() - 1u, true); return; }
         if (key == VK_SPACE) { ToggleSequencePlayback(); return; }
-        if (key == '0') SetFitMode();
-        else if (key == '1') SetActualSize();
+        if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
+        else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
         else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
@@ -31289,11 +31289,11 @@ void RefreshUiFeedbackTicker() {
             else NavigateSingleComparePane(key == VK_LEFT ? -1 : 1);
             return;
         }
-        if (key == '0') {
+        if (ShortcutMatches(settings_.shortcutFit, key)) {
             HideToolbarForViewportTransform();
             ResetCompareTransforms();
             InvalidateVisibleComparePanes();
-        } else if (key == '1') {
+        } else if (ShortcutMatches(settings_.shortcutActual, key)) {
             ToggleCompareFitAndActual(
                 std::clamp(compareSession_.ActivePane(), 0, ComparePaneCount() - 1));
             InvalidateVisibleComparePanes();
@@ -31473,7 +31473,7 @@ void RefreshUiFeedbackTicker() {
             // source before realtime D3D is realized on first interaction.
             if (!control && key == 'R') {
                 ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Reset);
-            } else if (!control && key == '0') {
+            } else if (ShortcutMatches(settings_.shortcutFit, key)) {
                 ActivateModelRealtimeFromInteraction(qiewer::preview::PreviewCommand::Fit);
             } else if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
                 ActivateModelRealtimeFromInteraction(std::nullopt, static_cast<float>(WHEEL_DELTA));
