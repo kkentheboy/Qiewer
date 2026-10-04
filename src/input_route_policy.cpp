@@ -124,7 +124,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.chromaActive) {
         return EscapeActionTarget::ChromaMode;
     }
-    if (ctx.compressionBusy) {
+    if (ctx.compressionBusy || ctx.compressionCompareActive) {
         return EscapeActionTarget::CompressionMode;
     }
     if (ctx.sequenceActive) {
