@@ -30,9 +30,9 @@ struct BrowseDecision {
 constexpr std::chrono::milliseconds kHeavyPreviewSettleDelay{340};
 
 bool ShouldIncludeInBrowse(const std::wstring& path);
-// Directory enumeration can decide the same extension-only browse policy from
-// WIN32_FIND_DATAW::cFileName before allocating a full path.
-bool ShouldIncludeFileNameInBrowse(std::wstring_view fileName);
+// Directory enumeration can cheaply identify whether an unknown filename may
+// need the authoritative full-path browse predicate before allocating a path.
+bool MayIncludeInBrowseByExtension(std::wstring_view fileName);
 BrowseDecision DecideBrowseRoute(const std::wstring& path, bool fastNavigation);
 bool ShouldRunSequenceDetection(const std::wstring& path);
 
