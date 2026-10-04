@@ -24,7 +24,9 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <future>
+#include <thread>
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -1117,6 +1119,114 @@ void TestThreadPoolPriority() {
         CHECK(CurrentTaskPriority() == TaskPriority::Interactive);
     }
     CHECK(CurrentTaskPriority() == TaskPriority::Normal);
+}
+
+void TestParallelForNestedStarvation() {
+    using namespace fasticc;
+    // 1. Single-worker nested execution:
+    // Submitting a child ParallelFor from within the only worker thread causes
+    // deadlock without nested degradation. With degradation, it executes locally.
+    {
+        ThreadPool pool(1u);
+        auto future = pool.Submit([&pool]() {
+            CHECK(pool.IsCurrentWorker());
+            std::atomic<int> sum{0};
+            const bool ok = ParallelFor(0u, 100u, 10u, [&](std::size_t start, std::size_t end) {
+                for (std::size_t i = start; i < end; ++i) {
+                    sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
+                }
+            }, {}, TaskPriority::Normal, &pool);
+            CHECK(ok);
+            return sum.load();
+        });
+        CHECK(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(future.get() == 4950);
+    }
+
+    // 2. All pool workers saturated simultaneously and calling nested ParallelFor:
+    {
+        constexpr std::size_t kWorkers = 4u;
+        ThreadPool pool(kWorkers);
+        std::atomic<std::size_t> readyCount{0u};
+        std::atomic<bool> release{false};
+        std::vector<std::future<int>> futures;
+        futures.reserve(kWorkers);
+
+        for (std::size_t w = 0; w < kWorkers; ++w) {
+            futures.emplace_back(pool.Submit([&]() {
+                CHECK(pool.IsCurrentWorker());
+                readyCount.fetch_add(1u, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                std::atomic<int> sum{0};
+                const bool ok = ParallelFor(0u, 50u, 5u, [&](std::size_t start, std::size_t end) {
+                    for (std::size_t i = start; i < end; ++i) {
+                        sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
+                    }
+                }, {}, TaskPriority::Normal, &pool);
+                CHECK(ok);
+                return sum.load();
+            }));
+        }
+
+        while (readyCount.load(std::memory_order_acquire) < kWorkers) {
+            std::this_thread::yield();
+        }
+        release.store(true, std::memory_order_release);
+
+        for (auto& fut : futures) {
+            CHECK(fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            CHECK(fut.get() == 1225); // sum(0..49) = 49*50/2 = 1225
+        }
+    }
+
+    // 3. Nested cancellation:
+    {
+        ThreadPool pool(1u);
+        auto future = pool.Submit([&pool]() {
+            CHECK(pool.IsCurrentWorker());
+            std::atomic<int> executedCount{0};
+            const bool ok = ParallelFor(0u, 100u, 5u, [&](std::size_t start, std::size_t end) {
+                executedCount.fetch_add(static_cast<int>(end - start), std::memory_order_relaxed);
+            }, []() { return true; }, TaskPriority::Normal, &pool);
+            CHECK(!ok);
+            return executedCount.load();
+        });
+        CHECK(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(future.get() == 0);
+    }
+
+    // 4. Normal ParallelFor execution from non-worker caller:
+    {
+        ThreadPool pool(4u);
+        CHECK(!pool.IsCurrentWorker());
+        std::atomic<int> sum{0};
+        const bool ok = ParallelFor(0u, 1000u, 25u, [&](std::size_t start, std::size_t end) {
+            for (std::size_t i = start; i < end; ++i) {
+                sum.fetch_add(static_cast<int>(i), std::memory_order_relaxed);
+            }
+        }, {}, TaskPriority::Normal, &pool);
+        CHECK(ok);
+        CHECK(sum.load() == 499500); // 999 * 1000 / 2
+    }
+
+    // 5. Exception safety: ParallelFor rethrows and waits for in-flight tasks:
+    {
+        ThreadPool pool(2u);
+        bool caught = false;
+        try {
+            ParallelFor(0u, 100u, 10u, [](std::size_t start, std::size_t) {
+                if (start >= 50u) {
+                    throw std::runtime_error("parallel_for exception test");
+                }
+            }, {}, TaskPriority::Normal, &pool);
+        } catch (const std::runtime_error& ex) {
+            caught = true;
+            CHECK(std::string(ex.what()) == "parallel_for exception test");
+        }
+        CHECK(caught);
+    }
 }
 
 
@@ -2295,6 +2405,7 @@ int main() {
     TestFastJpegDecoder();
     TestRequestedSplitImage();
     TestThreadPoolPriority();
+    TestParallelForNestedStarvation();
     TestPreviewProxyAndRecipe();
     TestSplitRuntime();
     TestOklchBlackWhitePreview();

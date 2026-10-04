@@ -640,5 +640,39 @@ int main() {
             assert(!admitted);
             assert(cache.PeekCpuImage(K(L"other")) == nullptr);
         }
+
+        // D2: File replacement and external modification invalidation
+        {
+            fasticc::ImageCacheRuntime cache;
+            const auto key = K(L"test_doc.jpg");
+            fasticc::FileIdentityRecord idOriginal{};
+            idOriginal.valid = true;
+            idOriginal.hasStableFileId = true;
+            idOriginal.volumeSerialNumber = 12345u;
+            idOriginal.fileIndex = 1001u;
+            idOriginal.fileSize = 4096u;
+            idOriginal.lastWrite.dwLowDateTime = 500u;
+            idOriginal.normalizedPath = L"test_doc.jpg";
+
+            auto imgOriginal = MakeImage(100u, false);
+            cache.StoreCpuImage(key, imgOriginal, idOriginal, true);
+            assert(cache.LookupCpuImage(key, idOriginal).image == imgOriginal);
+
+            // Same path, but modified file on disk (fileIndex changed - e.g. safe save / atomic replace)
+            fasticc::FileIdentityRecord idReplaced = idOriginal;
+            idReplaced.fileIndex = 2002u;
+            assert(!fasticc::SameFileIdentity(idOriginal, idReplaced));
+
+            // Looking up with new identity reports stale/miss and does not return old image
+            const auto staleLookup = cache.LookupCpuImage(key, idReplaced);
+            assert(!staleLookup.image);
+            assert(staleLookup.staleIdentity);
+
+            // Invalidate / store new replacement
+            auto imgReplaced = MakeImage(120u, false);
+            cache.StoreCpuImage(key, imgReplaced, idReplaced, true);
+            assert(cache.LookupCpuImage(key, idReplaced).image == imgReplaced);
+            assert(cache.LookupCpuImage(key, idOriginal).staleIdentity);
+        }
     }
 }
