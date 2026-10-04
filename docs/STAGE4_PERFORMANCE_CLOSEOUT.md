@@ -7,8 +7,8 @@ Status: implementation/measurement checkpoint for the Stage 4 continuation PR. T
 Implemented:
 - `ExtensionView(std::wstring_view)` preserves the relevant `std::filesystem::path::extension()` semantics without allocating an owning extension string on each classification.
 - Image-format predicates accept `std::wstring_view`.
-- Both production folder scan paths classify known image/PDF formats from `WIN32_FIND_DATAW::cFileName` before doing avoidable path-level work.
-- Unknown extensions are still passed to `qiewer::integration::ShouldIncludeInBrowse(fullPath)`; no second whitelist was introduced.
+- Both production folder scan paths classify known image/PDF formats from `WIN32_FIND_DATAW::cFileName` before doing avoidable path-level work, and construct the full candidate path only after acceptance.
+- PreviewCore-only/model extensions use `ShouldIncludeFileNameInBrowse(cFileName)`, which delegates to the existing extension-only `ProbeExtensionOnly` authority. Rejected unknown files therefore avoid full-path construction without introducing a second whitelist or skipping special routes.
 
 Evidence:
 - `QiewerPathUtilsTests` covers hidden files, multiple dots, trailing separators/dots, drive-relative spelling and Unicode parity.
