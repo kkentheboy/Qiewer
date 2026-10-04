@@ -30361,8 +30361,21 @@ void RefreshUiFeedbackTicker() {
             // Other formats retain their capability-specific decode rules.
             if (!OrdinaryRasterViewportPolicy(path)) continue;
             const auto identity = CachedFolderIdentity(path);
-            const auto cached = imageCache_.LookupCpuImage(LogicalCacheKey(path), identity).image;
-            if (!RasterReadyForViewport(cached)) return false;
+            const auto key = LogicalCacheKey(path);
+            const auto cached = imageCache_.LookupCpuImage(key, identity).image;
+            if (RasterReadyForViewport(cached)) continue;
+            // A terminal decode failure is authoritative only for this speculative
+            // epoch. Do not let one corrupt hot-ring neighbour permanently starve
+            // idle Native detail for the healthy current image; the next epoch
+            // naturally retries the neighbour.
+            if (imageCache_.IsPrefetchFailedForEpoch(
+                    key, imageCache_.CurrentPrefetchEpoch())) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"IDLE_NATIVE_GATE",
+                    L"retired failed hot-ring neighbour path=" + path);
+                continue;
+            }
+            return false;
         }
         return true;
     }

@@ -176,6 +176,27 @@ int main() {
         } else std::cout << "CASE_SENSITIVE_DIRECTORY=NOT_TESTED error=" << error << "\n";
     }
 
+    // Terminal ordinary prefetch failure blocks requeue only for its owning epoch.
+    // Viewer hot-ring readiness uses the same marker to retire an undecodable
+    // neighbour without making that retirement permanent across navigation epochs.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"broken-hot-ring.jpg");
+        const auto epoch = cache.CurrentPrefetchEpoch();
+        assert(cache.RecordPrefetchFailure(key, epoch, false, false, 0u));
+        assert(cache.IsPrefetchFailedForEpoch(key, epoch));
+        fasticc::PrefetchRequest retry;
+        retry.path = key.DisplayPath();
+        retry.key = key;
+        retry.epoch = epoch;
+        assert(!cache.QueuePrefetchCandidate(retry, false, 0u, 8u));
+        const auto nextEpoch = cache.AdvancePrefetchEpoch();
+        assert(nextEpoch != epoch);
+        assert(!cache.IsPrefetchFailedForEpoch(key, nextEpoch));
+        retry.epoch = nextEpoch;
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u));
+    }
+
     runtime.SetViewportPrefetchPaused(true);
     assert(runtime.IsViewportPrefetchPaused());
     runtime.SetViewportPrefetchPaused(false);
