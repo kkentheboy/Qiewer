@@ -71,6 +71,7 @@ enum class EscapeActionTarget : unsigned char {
     TextEntryBlur,          // 普通文本框 Esc 仅退焦点，不退出底层模式
     ColorSampler,          // 退出取色器
     OcrWorkspace,          // 退出 OCR 分屏工作区
+    PdfPageScrub,          // 取消 PDF 横向滚动条拖动
     PdfPageSelection,      // 取消 PDF 选页
     PdfSearch,             // 关闭 PDF 搜索
     PdfWorkspace,          // PDF 工作区消费 Esc，但无需其它动作
@@ -105,6 +106,7 @@ struct EscapeContext {
     bool colorSamplerActive = false;
 
     bool pdfActive = false;
+    bool pdfPageScrubActive = false;
     bool pdfSearchPanelActive = false;
     bool pdfPageSelectionActive = false;
     bool ocrSplitWorkspaceActive = false;
@@ -202,6 +204,7 @@ enum class PointerInteractionOwner : unsigned char {
     None,
     OcrBox,
     PdfSelection,
+    PdfPageScrub,
     ThumbnailMarquee,
     TemporaryGroupLeft,
     TemporaryGroupRight,

@@ -102,6 +102,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
 
     if (ctx.pdfActive) {
+        if (ctx.pdfPageScrubActive) return EscapeActionTarget::PdfPageScrub;
         if (ctx.pdfPageSelectionActive) return EscapeActionTarget::PdfPageSelection;
         if (ctx.pdfSearchPanelActive) return EscapeActionTarget::PdfSearch;
         return EscapeActionTarget::PdfWorkspace;
@@ -197,6 +198,7 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::None: return "None";
         case PointerInteractionOwner::OcrBox: return "OcrBox";
         case PointerInteractionOwner::PdfSelection: return "PdfSelection";
+        case PointerInteractionOwner::PdfPageScrub: return "PdfPageScrub";
         case PointerInteractionOwner::ThumbnailMarquee: return "ThumbnailMarquee";
         case PointerInteractionOwner::TemporaryGroupLeft: return "TemporaryGroupLeft";
         case PointerInteractionOwner::TemporaryGroupRight: return "TemporaryGroupRight";

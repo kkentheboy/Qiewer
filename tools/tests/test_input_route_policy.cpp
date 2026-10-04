@@ -147,6 +147,9 @@ void TestResolveEscapeAction() {
     ctx.ocrSplitWorkspaceActive = false;
 
     ctx.pdfActive = true;
+    ctx.pdfPageScrubActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfPageScrub);
+    ctx.pdfPageScrubActive = false;
     ctx.pdfPageSelectionActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfPageSelection);
     ctx.pdfPageSelectionActive = false;
@@ -290,10 +293,12 @@ void TestPointerInteractionOwner() {
     CHECK(fasticc::IsPointerInteractionActive(Owner::CropDrag));
     CHECK(fasticc::IsPointerInteractionActive(Owner::OcrBox));
     CHECK(fasticc::IsPointerInteractionActive(Owner::ThumbnailMarquee));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::PdfPageScrub));
 
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::None)) == "None");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ViewportPan)) == "ViewportPan");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ComparePan)) == "ComparePan");
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::PdfPageScrub)) == "PdfPageScrub");
 }
 
 }  // namespace
