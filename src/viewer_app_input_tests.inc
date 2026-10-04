@@ -336,6 +336,26 @@
         key(hwnd_, 'Q');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
         settings_ = fasticc::AppSettings{};
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        controlledInputActions_.clear();
+        HandleSplitKeyRoute('0', false);
+        HandleSplitKeyRoute('1', false);
+        check(controlledInputActions_.empty(), L"Split rebound Fit/Actual retire old 0/1");
+        HandleSplitKeyRoute('Q', false);
+        HandleSplitKeyRoute('W', false);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"Split uses configured Fit/Actual bindings");
+        controlledInputActions_.clear();
+        HandleChromaKeyRoute('0');
+        HandleChromaKeyRoute('1');
+        check(controlledInputActions_.empty(), L"Chroma rebound Fit/Actual retire old 0/1");
+        HandleChromaKeyRoute('Q');
+        HandleChromaKeyRoute('W');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"Chroma uses configured Fit/Actual bindings");
+
+        settings_ = fasticc::AppSettings{};
         normal();
         settings_.shortcutSave = fasticc::MakeShortcutBinding('Q');
         key(hwnd_, 'Q'); check(controlledInputActions_.empty(), L"configured Save cannot bypass wall whitelist");

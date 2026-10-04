@@ -31188,8 +31188,8 @@ void RefreshUiFeedbackTicker() {
 
     void HandleSplitKeyRoute(WPARAM key, bool control) {
         if (control && key == 'Z') UndoSplitEdit();
-        else if (key == '0') SetFitMode();
-        else if (key == '1') SetActualSize();
+        else if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
+        else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
         else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
@@ -31215,8 +31215,8 @@ void RefreshUiFeedbackTicker() {
         // Chroma owns the session. Only viewport inspection/fullscreen keys
         // are allowed through; reload/navigation/edit shortcuts never reach
         // the source while the temporary mask is active.
-        if (key == '0') SetFitMode();
-        else if (key == '1') SetActualSize();
+        if (ShortcutMatches(settings_.shortcutFit, key)) SetFitMode();
+        else if (ShortcutMatches(settings_.shortcutActual, key)) SetActualSize();
         else if (key == VK_ADD || key == VK_OEM_PLUS) StartSmoothZoom(120, ViewportCenterPoint());
         else if (key == VK_SUBTRACT || key == VK_OEM_MINUS) StartSmoothZoom(-120, ViewportCenterPoint());
         else if (ShortcutMatches(settings_.shortcutFullscreen, key)) ToggleFullscreen();
@@ -31243,8 +31243,8 @@ void RefreshUiFeedbackTicker() {
     void HandleAdvancedPreview2DKeyRoute(WPARAM key, bool control) {
         if (control && key == 'O') { OpenDialog(); return; }
         if (control && key == 'S') { ShowToast(L"HDR/TGA/DDS 二维预览为只读模式"); return; }
-        if (!control && key == '0') { advancedPreviewHost_.FitBrowse2D(); return; }
-        if (!control && key == '1') { advancedPreviewHost_.ActualBrowse2D(); return; }
+        if (ShortcutMatches(settings_.shortcutFit, key)) { advancedPreviewHost_.FitBrowse2D(); return; }
+        if (ShortcutMatches(settings_.shortcutActual, key)) { advancedPreviewHost_.ActualBrowse2D(); return; }
         if (!control && (key == VK_ADD || key == VK_OEM_PLUS)) {
             advancedPreviewHost_.Zoom(static_cast<float>(WHEEL_DELTA)); return;
         }
