@@ -113,6 +113,7 @@ struct EscapeContext {
     bool chromaHasPendingAction = false;
 
     bool compressionBusy = false;
+    bool compressionCompareActive = false;
     bool sequenceActive = false;
     bool compareActive = false;
 
