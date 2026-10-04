@@ -9795,8 +9795,9 @@ private:
                 toolbarTracking.hwndTrack = hwnd_;
                 TrackMouseEvent(&toolbarTracking);
                 UpdateToolbarAutoHideFromCursor();
-                if (UpdateRunningImagePanelHover(x, y)) return 0;
+                // A captured interaction owns Move before any hover/presentation path.
                 if (DispatchPointerInteractionMove(x, y, wParam)) return 0;
+                if (UpdateRunningImagePanelHover(x, y)) return 0;
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
                     ocrBoxCurrent_ = POINT{x, y};
                     InvalidateImageViewport();
@@ -40185,7 +40186,76 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelPointerInteraction() noexcept {
+        const auto owner = pointerInteractionOwner_;
         pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
+        switch (owner) {
+            case fasticc::PointerInteractionOwner::OcrBox:
+                ocrBoxDragging_ = false;
+                ocrBoxSelectionActive_ = false;
+                InvalidateImageViewport();
+                break;
+            case fasticc::PointerInteractionOwner::PdfSelection:
+                ResetPdfPageSelectionDrag(false);
+                break;
+            case fasticc::PointerInteractionOwner::ThumbnailMarquee:
+                normalThumbnailPointerDown_ = false;
+                normalThumbnailMarqueeActive_ = false;
+                compareThumbnailMarqueePane_ = -1;
+                normalThumbnailMarqueeBaseSelection_.clear();
+                normalThumbnailSimilarityRerankPending_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewOrbit:
+            case fasticc::PointerInteractionOwner::AdvancedPreviewLight:
+                advancedPreviewOrbiting_ = false;
+                advancedPreviewLightOrbiting_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::AdvancedPreviewPan:
+                advancedPreviewPanning_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::CompareCurtain:
+                compareCurtainDragging_ = false;
+                break;
+            case fasticc::PointerInteractionOwner::EditorAnnotationMove:
+                if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
+                break;
+            case fasticc::PointerInteractionOwner::RedactGesture:
+                redactGestureActive_ = false;
+                redactGesturePoints_.clear();
+                break;
+            case fasticc::PointerInteractionOwner::ComparePan:
+                compareSession_.SetPanning(false);
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                if (!windowMinimized_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    ArmViewportInteractionSettle(80u);
+                }
+                break;
+            case fasticc::PointerInteractionOwner::SequenceScrub:
+                if (sequenceSession_.Scrubbing()) {
+                    sequenceSession_.EndScrub();
+                    SeekSequenceFromTimeline(sequenceSession_.LastScrubX(), true);
+                    RefreshSequencePlaybackMode();
+                }
+                break;
+            case fasticc::PointerInteractionOwner::CropDrag:
+                cropDragMode_ = CropDragMode::None;
+                break;
+            case fasticc::PointerInteractionOwner::SplitDrag:
+                HandleSplitCaptureChanged();
+                break;
+            case fasticc::PointerInteractionOwner::ViewportPan:
+                panning_ = false;
+                gesturePanActive_ = false;
+                FinishOverscrollDirectGesture();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+                if (!windowMinimized_) {
+                    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                    ArmViewportInteractionSettle(80u);
+                }
+                break;
+            case fasticc::PointerInteractionOwner::None:
+                break;
+        }
     }
 
     bool DispatchPointerInteractionMove(int x, int y, WPARAM wParam) {
