@@ -30725,6 +30725,7 @@ void RefreshUiFeedbackTicker() {
         ctx.chromaActive = IsChromaMode();
         ctx.sequenceActive = SequenceActive() || IsSequenceWorkspace();
         ctx.compareActive = (workspaceMode_ == WorkspaceMode::Compare) || IsCompareVisualMode();
+        ctx.compressionCompareActive = (workspaceMode_ == WorkspaceMode::CompressionCompare);
         ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
         return ctx;
     }
@@ -40455,6 +40456,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void BeginPointerInteraction(fasticc::PointerInteractionOwner owner) noexcept {
+        if (pointerInteractionOwner_ != fasticc::PointerInteractionOwner::None &&
+            pointerInteractionOwner_ != owner) {
+            CancelPointerInteraction();
+        }
         pointerInteractionOwner_ = owner;
         SetCapture(hwnd_);
     }

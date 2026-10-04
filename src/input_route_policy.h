@@ -24,6 +24,7 @@ enum class KeyRouteOwner : unsigned char {
     ChromaMode,            // 绿幕抠图模式
     SequenceMode,          // 动图序列模式
     CompareMode,           // 对比工作区
+    CompressionCompareMode, // 压缩对比工作区
     NormalMode,            // 普通单图浏览工作区
 };
 
@@ -55,6 +56,7 @@ struct KeyRouteContext {
     bool chromaActive = false;
     bool sequenceActive = false;
     bool compareActive = false;
+    bool compressionCompareActive = false;
     bool normalActive = true;
 };
 

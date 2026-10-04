@@ -95,6 +95,18 @@ void TestMajorModePrecedence() {
     CHECK(fasticc::ResolveKeyRoute(ctx, 0x20, false) == fasticc::KeyRouteOwner::SequenceMode); // VK_SPACE
     ctx.sequenceActive = false;
 
+    // CompressionCompare 模式
+    ctx.compressionCompareActive = true;
+    ctx.normalActive = false;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    ctx.compressionCompareActive = false;
+
+    // 未建模的非 Normal 模式不能逃逸为 NormalMode
+    ctx.normalActive = false;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::Ignore);
+    ctx.normalActive = true;
+
     // Normal 模式
     CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::NormalMode);
     CHECK(fasticc::ResolveKeyRoute(ctx, 'R', false) == fasticc::KeyRouteOwner::NormalMode);

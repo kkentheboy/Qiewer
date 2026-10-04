@@ -77,11 +77,14 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.compareActive) {
         return KeyRouteOwner::CompareMode;
     }
+    if (ctx.compressionCompareActive) {
+        return KeyRouteOwner::CompressionCompareMode;
+    }
     if (ctx.normalActive) {
         return KeyRouteOwner::NormalMode;
     }
 
-    return KeyRouteOwner::NormalMode;
+    return KeyRouteOwner::Ignore;
 }
 
 EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
