@@ -80,7 +80,7 @@ void TestMinimumWindowAcrossDpiProfiles() {
         fasticc::ToolbarLayoutMode::Sequence,
         fasticc::ToolbarLayoutMode::Chroma,
         fasticc::ToolbarLayoutMode::AdvancedPreview,
-        fasticc::ToolbarLayoutMode::Operation,
+        fasticc::ToolbarLayoutMode::Split,
     };
     for (float scale : scales) {
         for (auto mode : modes) {

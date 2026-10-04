@@ -26,7 +26,6 @@ enum class ToolbarLayoutMode {
     Split,
     Redact,
     Crop,
-    Operation,
 };
 
 struct ToolbarLayoutInput {

@@ -17708,8 +17708,6 @@ void RefreshUiFeedbackTicker() {
                 break;
             }
 
-            case fasticc::ToolbarLayoutMode::Operation:
-                break;
         }
         return spec;
     }

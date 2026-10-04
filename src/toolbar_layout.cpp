@@ -40,7 +40,6 @@ ToolbarLayout BuildToolbarLayout(const ToolbarLayoutInput& input) noexcept {
         case ToolbarLayoutMode::Split:
         case ToolbarLayoutMode::Redact:
         case ToolbarLayoutMode::Crop:
-        case ToolbarLayoutMode::Operation:
         default:
             break;
     }
