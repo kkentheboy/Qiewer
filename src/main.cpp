@@ -31490,7 +31490,8 @@ void RefreshUiFeedbackTicker() {
         // Ignore WM_KEYDOWN auto-repeat so holding the configured sampler key
         // cannot rapidly enter/exit the sampler. The latch is released by HandleKeyUp.
         if (ShortcutMatches(settings_.shortcutColorSampler, key) && !ViewportThumbnailBrowserActive() &&
-            (colorSamplerActive_ || workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
+            (colorSamplerActive_ || routeOwner == fasticc::KeyRouteOwner::NormalMode ||
+             routeOwner == fasticc::KeyRouteOwner::CompareMode)) {
             if (colorSamplerToggleKeyDown_) return;
             colorSamplerToggleKeyDown_ = true;
             if (colorSamplerActive_) ExitColorSampler();
@@ -31522,15 +31523,16 @@ void RefreshUiFeedbackTicker() {
 
         if (HandleThumbnailKey(key)) return;
         if ((routeOwner == fasticc::KeyRouteOwner::NormalMode || routeOwner == fasticc::KeyRouteOwner::CompareMode) && HandleConfiguredNormalShortcut(key)) return;
-        const auto fallbackContext = workspaceMode_ == WorkspaceMode::Compare
+        const auto fallbackContext = routeOwner == fasticc::KeyRouteOwner::CompareMode
             ? fasticc::ShortcutContext::Compare : fasticc::ShortcutContext::Normal;
         const auto fallback = fasticc::FixedShortcutFallback(CurrentShortcutBinding(key), fallbackContext);
-        if (!SequenceActive() && !IsSequenceWorkspace() &&
-            (workspaceMode_ == WorkspaceMode::Normal || workspaceMode_ == WorkspaceMode::Compare)) {
+        if (routeOwner == fasticc::KeyRouteOwner::NormalMode ||
+            routeOwner == fasticc::KeyRouteOwner::CompareMode) {
             using Action = fasticc::ShortcutAction;
             if (fallback == Action::ToggleFileDetails || fallback == Action::ToggleThumbnailBrowser ||
-                (workspaceMode_ == WorkspaceMode::Normal && (fallback == Action::QuickCrop ||
-                 fallback == Action::QuickAutoOptimize || fallback == Action::Reload || fallback == Action::ColorSampler))) {
+                (routeOwner == fasticc::KeyRouteOwner::NormalMode &&
+                 (fallback == Action::QuickCrop || fallback == Action::QuickAutoOptimize ||
+                  fallback == Action::Reload || fallback == Action::ColorSampler))) {
                 ExecuteShortcutAction(fallback, key);
                 return;
             }
@@ -31541,7 +31543,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (ShortcutMatches(settings_.shortcutInvert, key)) {
-            if (workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !IsSequenceWorkspace()) {
+            if (routeOwner == fasticc::KeyRouteOwner::NormalMode) {
                 InvertCurrentImage();
             } else {
                 ShowToast(L"请先退出当前模式，再执行反相");
@@ -31556,11 +31558,11 @@ void RefreshUiFeedbackTicker() {
         if (routeOwner == fasticc::KeyRouteOwner::CropMode) { HandleCropKeyRoute(key, control); return; }
 
         if (ShortcutMatches(settings_.shortcutCopy, key)) {
-            if (workspaceMode_ == WorkspaceMode::Normal) CopyCurrentImageToClipboard();
+            if (routeOwner == fasticc::KeyRouteOwner::NormalMode) CopyCurrentImageToClipboard();
             return;
         }
 
-        if (IsChromaMode() && control && key == 'Z') {
+        if (routeOwner == fasticc::KeyRouteOwner::ChromaMode && control && key == 'Z') {
             UndoChromaSessionStep();
             return;
         }
