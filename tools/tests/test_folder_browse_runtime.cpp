@@ -16,7 +16,7 @@ namespace qiewer::integration {
 bool ShouldIncludeInBrowse(const std::wstring& path) {
     return fasticc::HasExtension(path, {L".qiewer-special"});
 }
-bool ShouldIncludeFileNameInBrowse(std::wstring_view fileName) {
+bool MayIncludeInBrowseByExtension(std::wstring_view fileName) {
     return fasticc::HasExtension(fileName, {L".qiewer-special"});
 }
 bool ShouldRunSequenceDetection(const std::wstring&) { return false; }
@@ -392,14 +392,15 @@ int main(){
             } else {
                 const std::wstring_view fileName(data.cFileName);
                 const bool knownImage = fasticc::IsImageExtension(fileName);
-                const bool acceptedByExtension = knownImage ||
-                    qiewer::integration::ShouldIncludeFileNameInBrowse(fileName);
-                if (acceptedByExtension) {
+                const bool specialRouteCandidate = !knownImage &&
+                    qiewer::integration::MayIncludeInBrowseByExtension(fileName);
+                if (knownImage || specialRouteCandidate) {
                     // Mirror production: construct the full candidate only after
-                    // the filename-only authorities have accepted the item.
+                    // the filename prefilter accepts it; special routes still use
+                    // the authoritative full-path predicate.
                     const std::wstring candidate = (d1Fixture / data.cFileName).wstring();
                     Check(!candidate.empty(), "D1 accepted item constructs a full candidate");
-                    ++accepted;
+                    if (knownImage || qiewer::integration::ShouldIncludeInBrowse(candidate)) ++accepted;
                 }
             }
         } while (FindNextFileW(search, &data));
