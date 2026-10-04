@@ -198,10 +198,10 @@ void TestResolveDeleteTarget() {
     CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
     ctx.sequenceActive = false;
 
-    // Split mode boundary
+    // Split hover is presentation-only and never an explicit Delete target.
     ctx.splitActive = true;
     ctx.splitHasHoveredBoundary = true;
-    CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::SplitBoundary);
+    CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
     ctx.splitHasHoveredBoundary = false;
     CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
     ctx.splitActive = false;
