@@ -10616,25 +10616,11 @@ private:
         }
         RECT client{};
         GetClientRect(hwnd_, &client);
-        const bool chromaMode = IsChromaMode();
-        const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        fasticc::ToolbarLayoutMode mode = fasticc::ToolbarLayoutMode::Normal;
-        switch (surface) {
-            case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit; break;
-            case WorkspaceSurface::Sequence: mode = fasticc::ToolbarLayoutMode::Sequence; break;
-            case WorkspaceSurface::Compare:
-            case WorkspaceSurface::CompareThumbnailBrowser: mode = fasticc::ToolbarLayoutMode::Compare; break;
-            case WorkspaceSurface::PdfReading: mode = fasticc::ToolbarLayoutMode::PdfReading; break;
-            case WorkspaceSurface::PdfPageSelection: mode = fasticc::ToolbarLayoutMode::PdfPageSelection; break;
-            case WorkspaceSurface::AdvancedPreview: mode = fasticc::ToolbarLayoutMode::AdvancedPreview; break;
-            case WorkspaceSurface::Operation: mode = fasticc::ToolbarLayoutMode::Operation; break;
-            case WorkspaceSurface::Image:
-            case WorkspaceSurface::ThumbnailBrowser:
-            case WorkspaceSurface::ExternalEdit:
-            default: break;
-        }
-        if (chromaMode) mode = fasticc::ToolbarLayoutMode::Chroma;
-        const bool pbrToolbar = surface == WorkspaceSurface::AdvancedPreview && advancedPreviewHost_.AdvancedActive() &&
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        const auto mode = toolbarSpec.mode;
+        const bool chromaMode = mode == fasticc::ToolbarLayoutMode::Chroma;
+        const bool pbrToolbar = mode == fasticc::ToolbarLayoutMode::AdvancedPreview &&
+            advancedPreviewHost_.AdvancedActive() &&
             advancedPreviewHost_.ToolbarProfile() == qiewer::preview::PreviewToolbarProfile::Pbr;
         const auto layout = fasticc::BuildToolbarLayout(fasticc::ToolbarLayoutInput{
             fasticc::ToolbarRectF{static_cast<float>(client.left), static_cast<float>(client.top),
@@ -16644,15 +16630,15 @@ void RefreshUiFeedbackTicker() {
             // clears this phase before laying out the committed new mode.
             return;
         }
-        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
-        const WorkspaceSurface surface = ActiveWorkspaceSurface();
-        const bool sequenceActive = surface == WorkspaceSurface::Sequence;
+        const auto toolbarSpec = BuildToolbarPresentationSpec();
+        const auto toolbarMode = toolbarSpec.mode;
+        const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const D2D1_RECT_F panel = ToolbarPanelRect();
         const int buttonSize = Ui(kButtonSize);
         const int gap = Ui(static_cast<int>(kButtonGap));
         const int groupGap = gap;
-        const bool chromaExpanded = effectiveMode == WorkspaceMode::Chroma && chromaParametersVisible_;
-        const bool pdfExpanded = pdfRuntime_.DocumentActive() && !pdfRuntime_.PageSelectionActive() && PdfToolbarUsesTwoRows();
+        const bool chromaExpanded = toolbarMode == fasticc::ToolbarLayoutMode::Chroma && chromaParametersVisible_;
+        const bool pdfExpanded = toolbarMode == fasticc::ToolbarLayoutMode::PdfReading && PdfToolbarUsesTwoRows();
         const int rowY = static_cast<int>(std::lround(
             (sequenceActive || chromaExpanded || pdfExpanded) ? panel.bottom - UiF(37.0f) : panel.top + UiF(5.0f)));
         bool layoutChanged = false;
@@ -16671,7 +16657,7 @@ void RefreshUiFeedbackTicker() {
         auto place = [&layoutChanged](HWND control, int x, int y, int width, int height) {
             layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
         };
-        const bool isAdvancedSurface = surface == WorkspaceSurface::AdvancedPreview;
+        const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
         auto finishLayout = [this, &layoutChanged, &desiredVisibility, isAdvancedSurface]() {
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
@@ -16691,14 +16677,14 @@ void RefreshUiFeedbackTicker() {
             if (layoutChanged) InvalidateToolbarPanel();
         };
 
-        const bool chroma = effectiveMode == WorkspaceMode::Chroma;
-        const bool compression = effectiveMode == WorkspaceMode::CompressionCompare;
-        const bool compareWorkspace = surface == WorkspaceSurface::Compare || surface == WorkspaceSurface::CompareThumbnailBrowser;
-        const bool split = effectiveMode == WorkspaceMode::Split;
-        const bool redact = effectiveMode == WorkspaceMode::Redact;
-        const bool advancedPreview = surface == WorkspaceSurface::AdvancedPreview;
-        const bool normal = surface == WorkspaceSurface::Image || surface == WorkspaceSurface::ThumbnailBrowser ||
-            effectiveMode == WorkspaceMode::Crop;
+        const bool chroma = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
+        const bool compression = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
+        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
+        const bool split = toolbarMode == fasticc::ToolbarLayoutMode::Split;
+        const bool redact = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
+        const bool advancedPreview = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
+        const bool normal = toolbarMode == fasticc::ToolbarLayoutMode::Normal ||
+            toolbarMode == fasticc::ToolbarLayoutMode::Crop;
 
         for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
                 previewExitButton_, previewOpenButton_, previewFitButton_, previewResetButton_,
@@ -16741,7 +16727,7 @@ void RefreshUiFeedbackTicker() {
         // so z-order alone cannot prevent the browsing buttons from painting on
         // top of the editor. Apply the collected hidden state and stop before the
         // normal-image branch can make those controls visible again.
-        if (AiElementEditActive() || PsdQuickEditActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
             EnsureEditorWorkspaceControls();
             const int exitWidth = Ui(54);
             const int edgeInset = Ui(8);
@@ -16755,12 +16741,12 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        if (ocrOverlay_.UsesSplitWorkspace()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Ocr) {
             finishLayout();
             return;
         }
 
-        if (editWorkspaceRuntime_.Active()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {
             EnsureEditorWorkspaceControls();
             const bool presentationReady = editWorkspacePresentationReady_;
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
@@ -16877,7 +16863,8 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (pdfRuntime_.DocumentActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::PdfReading ||
+            toolbarMode == fasticc::ToolbarLayoutMode::PdfPageSelection) {
             EnsurePdfControls();
             const int panelWidth = std::max(1, static_cast<int>(std::lround(panel.right - panel.left)));
             auto compressedWidths = [&](std::initializer_list<int> dips, int minimumDip = 26) {
@@ -17121,7 +17108,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        if (effectiveMode == WorkspaceMode::Crop) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {
             EnsureCustomCropControls();
             show(customCropConfirmButton_, true);
             show(customCropCancelButton_, true);
@@ -17689,7 +17676,6 @@ void RefreshUiFeedbackTicker() {
 
     void UpdateToolbarState() {
         const auto toolbarSpec = BuildToolbarPresentationSpec();
-        (void)toolbarSpec;
         if (hwnd_ && IsWindow(hwnd_)) {
             // Every file-backed Compare workspace is a continuation target. A normal
             // 2-image Compare window must remain visible to the taskbar/Explorer merge router,
@@ -17718,7 +17704,7 @@ void RefreshUiFeedbackTicker() {
                 PostMessageW(HWND_BROADCAST, RunningImageWindowsChangedMessage(), 0u, 0);
             }
         }
-        const WorkspaceMode effectiveMode = EffectiveWorkspaceMode();
+        const auto toolbarMode = toolbarSpec.mode;
         const bool isAdvancedContent = advancedPreviewHost_.AdvancedActive() || advancedPreviewActivationPending_ ||
             CurrentBrowseContentIsModel() ||
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
@@ -17794,29 +17780,29 @@ void RefreshUiFeedbackTicker() {
         }
         const bool hasImage = currentImage_ && bitmap_;
         const bool hasSequence = sequenceSession_.Frames().size() > 1;
-        const bool sequenceActive = effectiveMode == WorkspaceMode::Sequence;
+        const bool sequenceActive = toolbarMode == fasticc::ToolbarLayoutMode::Sequence;
         const bool sequenceBufferLock = SequenceBufferingInteractionLocked();
-        const bool chromaNavigationLock = effectiveMode == WorkspaceMode::Chroma;
-        const bool normalWorkspace = effectiveMode == WorkspaceMode::Normal;
+        const bool chromaNavigationLock = toolbarMode == fasticc::ToolbarLayoutMode::Chroma;
+        const bool normalWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Normal;
         const bool normalThumbnailBrowserLocksToolbar = normalWorkspace &&
             normalThumbnailBrowserState_.visible;
-        const bool cropWorkspace = effectiveMode == WorkspaceMode::Crop;
-        const bool redactWorkspace = effectiveMode == WorkspaceMode::Redact;
-        const bool splitWorkspace = effectiveMode == WorkspaceMode::Split;
-        const bool compareWorkspace = effectiveMode == WorkspaceMode::Compare;
-        const bool compressionWorkspace = effectiveMode == WorkspaceMode::CompressionCompare;
+        const bool cropWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
+        const bool redactWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Redact;
+        const bool splitWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Split;
+        const bool compareWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compare;
+        const bool compressionWorkspace = toolbarMode == fasticc::ToolbarLayoutMode::Compression;
         const fasticc::OperationGate operationGate = CurrentOperationGate();
         const bool canEdit = operationGate.CanPresentEditControls().allowed;
         (void)canEdit;
         const bool sequenceSourceReady = sequenceSession_.Available() && hasImage &&
             currentImageMatchesSource_;
 
-        if (AiElementEditActive() || PsdQuickEditActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
             SetControlEnabledIfChanged(editorExitButton_, true);
             return;
         }
 
-        if (editWorkspaceRuntime_.Active()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {
             const bool interactive = operationGate.CanMutateImage().allowed;
             const bool canCommitEdit = operationGate.CanCommit().allowed;
             const bool autoOptimizeEligible = CurrentAutoOptimizeEligible(nullptr);
@@ -17842,7 +17828,8 @@ void RefreshUiFeedbackTicker() {
             SetControlEnabledIfChanged(editorAnnotationDeleteLastButton_, interactive && !editWorkspaceRuntime_.Session().State().annotation.objects.empty());
         }
 
-        if (pdfRuntime_.DocumentActive()) {
+        if (toolbarMode == fasticc::ToolbarLayoutMode::PdfReading ||
+            toolbarMode == fasticc::ToolbarLayoutMode::PdfPageSelection) {
             EnsurePdfControls();
             const std::uint32_t pageCount = pdfRuntime_.Document().PageCount();
             const std::uint32_t toolbarPage = PdfNavigationBasePage();
