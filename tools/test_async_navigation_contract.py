@@ -390,6 +390,21 @@ need('++postPaintBrowseHousekeepingToken_;' in main and
      'bool postPaintReleaseHandoffFencePending_ = false;' in main,
      'post-first-paint browse housekeeping token/fence state is not armed per foreground presentation')
 
+prefetch_ready_start = main.find('void HandlePrefetchReady()')
+prefetch_ready_end = main.find('void HandlePrefetchFailed()', prefetch_ready_start)
+if prefetch_ready_start < 0 or prefetch_ready_end < 0:
+    failures.append('HandlePrefetchReady missing')
+else:
+    prefetch_ready = main[prefetch_ready_start:prefetch_ready_end]
+    handoff_commit_pos = prefetch_ready.find('const bool navigationHandoffCommitted = TryCommitNavigationPrefetchHandoff();')
+    handoff_yield_pos = prefetch_ready.find('if (navigationHandoffCommitted) {', handoff_commit_pos)
+    hot_ring_pos = prefetch_ready.find('ArmSettledBrowseGpuHotRingWarm();', handoff_commit_pos)
+    native_pos = prefetch_ready.find('MaybeScheduleIdleRasterNative();', handoff_commit_pos)
+    need(handoff_commit_pos >= 0 and handoff_yield_pos > handoff_commit_pos and
+         'return;' in prefetch_ready[handoff_yield_pos:hot_ring_pos] and
+         hot_ring_pos > handoff_yield_pos and native_pos > hot_ring_pos,
+         'prefetch-ready handoff still runs speculative/UI housekeeping before the committed first paint')
+
 # Settled GPU hot-ring warming is speculative. It must never batch multiple
 # ViewportReady uploads inline on the UI thread ahead of input/paint.
 need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
