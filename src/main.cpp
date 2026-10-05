@@ -5881,6 +5881,48 @@ bool AiContainsIllustratorPostScriptData(const std::wstring& path) {
     return qiewer::aiedit::InspectAiDocument(path).kind == qiewer::aiedit::AiDocumentKind::LegacyPostScript;
 }
 
+UINT ResolveAiPdfViewportEdge(
+    const fasticc::PdfPageDescriptor& descriptor,
+    UINT maximumEdge,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight) noexcept {
+    const UINT boundedEdge = maximumEdge == 0u ? 4096u : maximumEdge;
+    if (!descriptor.Valid() || fitViewportWidth == 0u || fitViewportHeight == 0u) {
+        return boundedEdge;
+    }
+
+    constexpr double kAspectBasis = 1000000.0;
+    const double longestDip = std::max<double>(descriptor.widthDip, descriptor.heightDip);
+    if (!std::isfinite(longestDip) || longestDip <= 0.0) return boundedEdge;
+    const UINT aspectWidth = std::max<UINT>(1u, static_cast<UINT>(std::llround(
+        static_cast<double>(descriptor.widthDip) / longestDip * kAspectBasis)));
+    const UINT aspectHeight = std::max<UINT>(1u, static_cast<UINT>(std::llround(
+        static_cast<double>(descriptor.heightDip) / longestDip * kAspectBasis)));
+    const UINT fitEdge = fasticc::FitViewportAspectTargetEdge(
+        aspectWidth, aspectHeight, fitViewportWidth, fitViewportHeight);
+    return fitEdge == 0u ? boundedEdge : std::min(boundedEdge, fitEdge);
+}
+
+bool RenderAiPdfViewportPreview(
+    const std::wstring& pdfPath,
+    UINT maximumEdge,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight,
+    const std::function<bool()>& shouldCancel,
+    std::shared_ptr<DecodedImage>& output,
+    std::wstring& error) {
+    output.reset();
+    const fasticc::PdfCancellationProbe probe(shouldCancel);
+    auto session = fasticc::PdfDocumentSession::Open(pdfPath, error, probe);
+    if (!session) return false;
+
+    fasticc::PdfPageDescriptor descriptor{};
+    if (!session->PageDescriptor(0u, descriptor, error, probe)) return false;
+    const UINT renderEdge = ResolveAiPdfViewportEdge(
+        descriptor, maximumEdge, fitViewportWidth, fitViewportHeight);
+    return session->RenderPreview(0u, renderEdge, output, error, probe);
+}
+
 HRESULT DecodePdfCompatibleAiThumbnail(
     IWICImagingFactory* factory,
     const std::wstring& aiPath,
@@ -5889,7 +5931,9 @@ HRESULT DecodePdfCompatibleAiThumbnail(
     UINT maximumEdge,
     bool sequenceProxy,
     const std::function<bool()>& shouldCancel,
-    std::optional<std::uint64_t> knownPdfOffset = std::nullopt) {
+    std::optional<std::uint64_t> knownPdfOffset = std::nullopt,
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
     std::uint64_t pdfOffset = 0u;
     if (knownPdfOffset) {
@@ -5948,9 +5992,9 @@ HRESULT DecodePdfCompatibleAiThumbnail(
         }
     }
     std::wstring pdfError;
-    const std::atomic<bool>* cancelPtr = nullptr;
-    bool rendered = fasticc::RenderPdfPagePreview(
-        tempPath, 0u, maximumEdge == 0u ? 4096u : maximumEdge, output, pdfError, cancelPtr);
+    bool rendered = RenderAiPdfViewportPreview(
+        tempPath, maximumEdge, fitViewportWidth, fitViewportHeight,
+        shouldCancel, output, pdfError);
 
     // A PDF-compatible .ai is not guaranteed to put its Illustrator artwork in
     // the public PDF page. Real files can have an empty /Contents stream while
@@ -5978,15 +6022,17 @@ HRESULT DecodePdfCompatibleAiThumbnail(
             // original extracted PDF's path.
             if (nativePdfWritten) {
                 pdfError.clear();
-                rendered = fasticc::RenderPdfPagePreview(
-                    nativeTempPath, 0u, maximumEdge == 0u ? 4096u : maximumEdge, output, pdfError, cancelPtr);
+                rendered = RenderAiPdfViewportPreview(
+                    nativeTempPath, maximumEdge, fitViewportWidth, fitViewportHeight,
+                    shouldCancel, output, pdfError);
             }
         }
     }
     if (!rendered || !output || !ImageHasVisibleContent(*output)) {
         output.reset();
-        DecodeShellThumbnail(factory, nativePdfWritten ? nativeTempPath : tempPath, monitorProfilePath, output,
-            maximumEdge, sequenceProxy, shouldCancel);
+        DecodeShellThumbnail(factory, nativePdfWritten ? nativeTempPath : tempPath,
+            monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
     }
     if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());
     DeleteFileW(tempPath.c_str());
@@ -6007,7 +6053,9 @@ HRESULT DecodeNativeAiVectorThumbnail(
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge,
     bool sequenceProxy,
-    const std::function<bool()>& shouldCancel) {
+    const std::function<bool()>& shouldCancel,
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
     if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     qiewer::aiedit::AiNativePdfResult nativePdf;
@@ -6029,13 +6077,13 @@ HRESULT DecodeNativeAiVectorThumbnail(
         if (!temp) { DeleteFileW(tempPath.c_str()); return E_FAIL; }
     }
     std::wstring pdfError;
-    const std::atomic<bool>* cancelPtr = nullptr;
-    bool rendered = fasticc::RenderPdfPagePreview(
-        tempPath, 0u, maximumEdge == 0u ? 4096u : maximumEdge, output, pdfError, cancelPtr);
+    bool rendered = RenderAiPdfViewportPreview(
+        tempPath, maximumEdge, fitViewportWidth, fitViewportHeight,
+        shouldCancel, output, pdfError);
     if (!rendered || !output || !ImageHasVisibleContent(*output)) {
         output.reset();
         DecodeShellThumbnail(factory, tempPath, monitorProfilePath, output,
-            maximumEdge, sequenceProxy, shouldCancel);
+            maximumEdge, sequenceProxy, shouldCancel, fitViewportWidth, fitViewportHeight);
     }
     DeleteFileW(tempPath.c_str());
     if (!output || !ImageHasVisibleContent(*output)) { output.reset(); return WINCODEC_ERR_BADIMAGE; }
@@ -6173,7 +6221,7 @@ HRESULT DecodeImageFileLegacy(
             HRESULT pdfHr = DecodePdfCompatibleAiThumbnail(
                 factory, path, monitorProfilePath, output,
                 maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel,
-                aiPdfOffset);
+                aiPdfOffset, fitViewportWidth, fitViewportHeight);
             if (SUCCEEDED(pdfHr) && output && ImageHasVisibleContent(*output)) {
                 output->displayProxy = true;
                 output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -6185,7 +6233,8 @@ HRESULT DecodeImageFileLegacy(
         if (!pdfCompatible && AiContainsIllustratorPostScriptData(path)) {
             HRESULT nativeHr = DecodeNativeAiVectorThumbnail(
                 factory, path, monitorProfilePath, output,
-                maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel);
+                maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel,
+                fitViewportWidth, fitViewportHeight);
             if (SUCCEEDED(nativeHr) && output && ImageHasVisibleContent(*output)) return S_OK;
             if (output) output.reset();
         }

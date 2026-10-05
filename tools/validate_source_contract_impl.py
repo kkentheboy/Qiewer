@@ -1604,6 +1604,18 @@ def main() -> int:
     for token in ("fitViewportWidth", "fitViewportHeight", "ComputeViewportScaledDimensions("):
         if token not in gdi_fallback_body:
             failures.append(f"GDI broken-ICC fallback no longer consumes exact Fit geometry: {token}")
+    ai_pdf_body = extract_function(main_cpp, "HRESULT DecodePdfCompatibleAiThumbnail(")
+    ai_native_body = extract_function(main_cpp, "HRESULT DecodeNativeAiVectorThumbnail(")
+    ai_render_body = extract_function(main_cpp, "bool RenderAiPdfViewportPreview(")
+    for label, body in (("PDF-compatible AI", ai_pdf_body), ("native AI", ai_native_body)):
+        for token in ("fitViewportWidth", "fitViewportHeight", "RenderAiPdfViewportPreview("):
+            if token not in body:
+                failures.append(f"{label} viewport reraster lost exact Fit geometry: {token}")
+    for token in ("PdfDocumentSession::Open(", "PageDescriptor(", "ResolveAiPdfViewportEdge("):
+        if token not in ai_render_body:
+            failures.append(f"AI viewport PDF renderer lost session/geometry contract: {token}")
+    if "FitViewportAspectTargetEdge(" not in raster_viewport_geometry:
+        failures.append("shared vector/raster Fit aspect authority is missing")
     if "HRESULT CreateDecoderNativeScaledSource(" in main_cpp:
         failures.append("dead duplicate WIC native-scale helper returned to main.cpp")
     if "void ComputeScaledDimensions(" in main_cpp:
