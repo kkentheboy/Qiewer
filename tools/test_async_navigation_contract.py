@@ -311,7 +311,7 @@ else:
              'explicit PBR entry does not synchronize a raster path skipped by navigation')
 
     viewport_cache_probe = load.find(
-        'navigationCachedViewport =\n                GetCachedImage(requestedPath, false, &navigationCachedIdentity);')
+        'navigationCachedViewport =\n                GetCachedViewportImage(requestedPath, &navigationCachedIdentity);')
     prefetch_cancel = load.find('CancelSpeculativePrefetch();')
     need(viewport_cache_probe >= 0 and prefetch_cancel > viewport_cache_probe,
          'navigation still cancels the speculative working set before probing ViewportReady cache')
