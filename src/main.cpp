@@ -8145,6 +8145,11 @@ private:
                 if (!postPaintBrowsePrefetchPending_ ||
                     static_cast<std::uint64_t>(wParam) != postPaintBrowseHousekeepingToken_) return 0;
                 postPaintBrowsePrefetchPending_ = false;
+                if (postPaintReleaseHandoffFencePending_) {
+                    postPaintReleaseHandoffFencePending_ = false;
+                    imageLoad_.SetForegroundActive(false);
+                    imageCache_.NotifyPrefetchWorkers();
+                }
                 QueueAdjacentPrefetch();
                 ArmSettledBrowseGpuHotRingWarm();
                 QueueTemporaryGroupPrefetch();
@@ -37626,9 +37631,21 @@ void RefreshUiFeedbackTicker() {
             now >= navigationPrefetchHandoffStartedAt_
             ? now - navigationPrefetchHandoffStartedAt_ : 0u;
         ClearNavigationPrefetchHandoff();
-        imageLoad_.SetForegroundActive(false);
+        // Keep speculative workers fenced through the actual first paint. This
+        // preserves the no-redecode handoff while preventing already-queued old
+        // neighbours from competing with CPU/GPU presentation of the visible target.
+        postPaintReleaseHandoffFencePending_ = true;
+        imageLoad_.SetForegroundActive(true);
         ResetViewForNewImage(navigationState_.fast);
         DisplayLoadedImage(image, &identity);
+        const bool presentationAccepted =
+            (currentImageMatchesSource_ && SamePath(displayedSourceIdentityPath_, path)) ||
+            IsCurrentPendingForeground();
+        if (!presentationAccepted) {
+            postPaintReleaseHandoffFencePending_ = false;
+            imageLoad_.SetForegroundActive(false);
+            imageCache_.NotifyPrefetchWorkers();
+        }
         fasticc::AppendDiagnosticLogVerbose(
             L"NAV_PRESENT", L"source=handoff elapsedMs=" +
                 std::to_wstring(NavigationInputElapsedMs()) + L" path=" + path);
@@ -37672,6 +37689,9 @@ void RefreshUiFeedbackTicker() {
         const std::wstring requestedPath = files_.empty() || currentIndex_ >= files_.size()
             ? std::wstring{} : files_[currentIndex_];
         ClearNavigationPrefetchHandoff();
+        // Any old handoff fence belongs to the presentation being superseded.
+        // The new target branch below establishes its own scheduling ownership.
+        postPaintReleaseHandoffFencePending_ = false;
         const std::uint64_t targetPrefetchEpoch = imageCache_.CurrentPrefetchEpoch();
         const bool preserveTargetPrefetch =
             allowPrefetchHandoff && !requestedPath.empty() && !SequenceActive() &&
@@ -58825,6 +58845,7 @@ private:
     bool firstDrawPending_ = false;
     bool postPaintBrowsePrefetchPending_ = false;
     std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;
+    bool postPaintReleaseHandoffFencePending_ = false;
     int lastLoggedBackdropState_ = -1;
     std::uint64_t presentationSerial_ = 0u;
     std::uint64_t fullyPaintedPresentationSerial_ = 0u;
