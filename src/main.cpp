@@ -58492,7 +58492,6 @@ void StartCustomCompression() {
         std::vector<std::wstring> candidates;
         candidates.reserve(offsets.size());
         const size_t rawAheadLimit = rawPrefetchAhead_.load();
-        size_t rawAheadUsed = 0u;
         size_t rawExtendedUsed = 0u;
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
@@ -58517,17 +58516,13 @@ void StartCustomCompression() {
             // settled foreground target retains the established quality path.
             if (navigationState_.fast && IsPsdExtension(candidate)) continue;
             if (IsRawExtension(candidate)) {
-                const bool ahead = (offset < 0 ? -1 : 1) == direction;
-                if (navigationState_.fast) {
-                    // During an actual held-key burst keep RAW speculation tiny:
-                    // only the forward neighbour may enter the background lane.
-                    if (!ahead) continue;
-                    if (rawAheadUsed++ >= rawAheadLimit) continue;
-                } else if (std::abs(offset) > 2 &&
-                           rawExtendedUsed++ >= rawAheadLimit) {
-                    // Once settled, N±1/N±2 are part of the mandatory
-                    // ViewportReady hot ring just like JPEG/PNG. RAW throttling
-                    // applies only outside that interaction-critical ring.
+                if (settled && std::abs(offset) > 2 &&
+                    rawExtendedUsed++ >= rawAheadLimit) {
+                    // RAW shares the same mandatory N±1/N±2 ViewportReady hot
+                    // ring as JPEG/PNG. In particular, held-key/rapid 1/1 keeps
+                    // both directions eligible so an immediate reversal does
+                    // not manufacture a RAW-only miss. Throttling applies only
+                    // to deeper settled speculation outside the hot ring.
                     continue;
                 }
             }
