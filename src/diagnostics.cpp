@@ -29,6 +29,8 @@ SRWLOCK gLogLock = SRWLOCK_INIT;
 SRWLOCK gLogFolderLock = SRWLOCK_INIT;
 std::atomic<bool> gInstalled{false};
 std::wstring gLogFolder;
+HANDLE gLogFile = INVALID_HANDLE_VALUE;
+std::wstring gLogFilePath;
 
 std::wstring ResolveLogFolder() {
     // Startup no longer primes the diagnostics path, so first-use can happen on
@@ -200,13 +202,25 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
         // owns the SRW lock, a blocking reacquire from CrashFilter would deadlock.
         // Dropping one diagnostic line is safer than hanging the process forever.
         if (!TryAcquireSRWLockExclusive(&gLogLock)) return;
-        HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file != INVALID_HANDLE_VALUE) {
+        // Keep one append handle for the process lifetime. Verbose navigation
+        // diagnostics are emitted several times per frame; opening and closing the
+        // log for every line made the diagnostics path itself part of input latency.
+        // The handle remains shareable for readers/deletion, and a failed write
+        // invalidates it so the next diagnostic can reopen cleanly.
+        if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path) {
+            if (gLogFile != INVALID_HANDLE_VALUE) CloseHandle(gLogFile);
+            gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            gLogFilePath = gLogFile != INVALID_HANDLE_VALUE ? path : std::wstring{};
+        }
+        if (gLogFile != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
-            WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-            CloseHandle(file);
+            if (!WriteFile(gLogFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr)) {
+                CloseHandle(gLogFile);
+                gLogFile = INVALID_HANDLE_VALUE;
+                gLogFilePath.clear();
+            }
         }
         ReleaseSRWLockExclusive(&gLogLock);
     } catch (...) {
