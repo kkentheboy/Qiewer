@@ -224,6 +224,18 @@ else:
          'CachedImageNeedsBoundedFastFeedback(image)' in load and
          'ScheduleCachedFastBrowseQualityUpgradeIfCurrent();' in main,
          'large native cache hits do not preserve GPU-cache first paint or retire stale quality state')
+    viewport_cache_probe = load.find(
+        'navigationCachedViewport =\n                GetCachedImage(requestedPath, false, &navigationCachedIdentity);')
+    prefetch_cancel = load.find('CancelSpeculativePrefetch();')
+    need(viewport_cache_probe >= 0 and prefetch_cancel > viewport_cache_probe,
+         'navigation still cancels the speculative working set before probing ViewportReady cache')
+    need('} else if (navigationCachedViewport) {' in load and
+         'L"reason=viewport-cache-hit queued="' in load and
+         'std::shared_ptr<DecodedImage> image = navigationCachedViewport;' in load,
+         'ViewportReady cache-hit navigation does not preserve/reuse the existing prefetch working set')
+    need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
+         'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
+
 
 prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
 prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
