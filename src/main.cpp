@@ -38743,7 +38743,8 @@ void RefreshUiFeedbackTicker() {
         }
 
         const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
-        const int offsets[] = {direction, -direction, direction * 2, -direction * 2};
+        const std::vector<int> offsets =
+            fasticc::BuildSettledWorkingSetOffsets(direction, 2u, 2u);
         size_t uploaded = 0u;
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);

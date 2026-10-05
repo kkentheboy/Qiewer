@@ -39,6 +39,12 @@ for begin, end in (
     assert 'CancelPendingFullUpgrade();' not in body, begin
     assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in body, begin
 
+# Settled GPU warming must use the same forward-hot order as CPU ViewportReady
+# prefetch. Do not let a local +1/-1/+2/-2 array drift from the shared scheduler.
+hot_ring = section('size_t WarmSettledBrowseGpuHotRing(', 'void HandlePrefetchReady()')
+assert 'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' in hot_ring
+assert 'const int offsets[]' not in hot_ring
+
 # Full source images use a separate short-lived Native GPU residency slot, so
 # caching Native cannot overwrite the bounded browsing proxy for the same path.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')

@@ -329,11 +329,11 @@ void TestBrowseRuntime() {
         heldBurst.lastDirection == 1);
 
     CHECK(BuildSettledWorkingSetOffsets(1, 4u, 1u) ==
-        std::vector<int>({1, -1, 2, 3, 4}));
+        std::vector<int>({1, 2, -1, 3, 4}));
     CHECK(BuildSettledWorkingSetOffsets(-1, 4u, 1u) ==
-        std::vector<int>({-1, 1, -2, -3, -4}));
+        std::vector<int>({-1, -2, 1, -3, -4}));
     CHECK(BuildSettledWorkingSetOffsets(1, 2u, 1u) ==
-        std::vector<int>({1, -1, 2}));
+        std::vector<int>({1, 2, -1}));
     CHECK(BuildSettledWorkingSetOffsets(1, 2u, 0u) ==
         std::vector<int>({1, 2}));
 
