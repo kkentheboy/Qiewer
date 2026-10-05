@@ -30571,19 +30571,49 @@ void RefreshUiFeedbackTicker() {
 
     void EndBrowseKeyHold(WPARAM key) {
         if (navigationHeldKey_ != key || navigationKeyDownTick_ == 0u) return;
-        const bool wasFastNavigation = navigationState_.fast || navigationState_.burstCount >= 2;
+        const bool wasFastNavigation = navigationState_.fast;
         if (navigationProcessPersistentRibbon_) {
             navigationProcessPersistentReleasedAt_ = GetTickCount64();
         }
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
-        if (wasFastNavigation && fastBrowseFeedbackSessionActive_) {
-            // Discrete taps are also rapid browse.  KeyUp only releases the
-            // physical key; the timing hysteresis owns the semantic settle edge.
-            // 快速切换完成，正在加载当前图片…
+        KillTimer(hwnd_, kBrowseSettleTimerId);
+
+        // A normal tap never enters FastView and therefore has nothing to
+        // "settle". Do not manufacture a 340 ms delay after every key release.
+        if (!wasFastNavigation) {
+            navigationState_.visualBurst = false;
+            return;
+        }
+
+        if (fastBrowseFeedbackSessionActive_) {
             imageLoad_.SetForegroundActive(false);
         }
-        ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+
+        // WM_KEYUP is a definitive end-of-burst signal. Retire transient FastView
+        // immediately and request/promote the exact final target now; the long
+        // settle timer remains only as a fallback for inputs that have no reliable
+        // release edge or for abnormal lost-input recovery.
+        const bool currentPresentationRunning = IsCurrentPendingForeground();
+        const bool finalTargetNeedsForeground = !currentPresentationRunning &&
+            (!currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size() ||
+             !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
+        navigationState_.fast = false;
+        navigationState_.visualBurst = false;
+        navigationState_.burstCount = 0;
+        InvalidateFastBrowseFeedbackSession();
+
+        if (finalTargetNeedsForeground) {
+            LoadCurrent(true);
+        } else if (!currentPresentationRunning) {
+            PromoteSettledBrowsePreviewIfNeeded();
+        }
+        DispatchDeferredAdvancedPreviewBrowse();
+        QueueAdjacentPrefetch();
+        if (!finalTargetNeedsForeground && !currentPresentationRunning) {
+            (void)WarmSettledBrowseGpuHotRing();
+        }
+        LogPipelineRuntimeSnapshot(L"browse-keyup-settle");
     }
 
     void HandleKeyUp(WPARAM key) {
@@ -37779,7 +37809,8 @@ void RefreshUiFeedbackTicker() {
         const bool persistentVisualBurst = navigationKeyAutoRepeat_ && navigationHeldKey_ != 0;
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
-        ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        if (navigationState_.fast) ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        else KillTimer(hwnd_, kBrowseSettleTimerId);
         CancelPendingFullUpgrade();
         // Keep the old RAW/native presentation intact until the target frame is
         // ready. currentImageMatchesSource_ is cleared in LoadCurrent(), so stale
@@ -37858,7 +37889,9 @@ void RefreshUiFeedbackTicker() {
         InvalidateFastBrowseFeedbackForDirectionChange(navigationDirection);
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, navigationDirection, navigationNow, kBrowseBurstWindowMs);
-        ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        // Direct thumbnail/Home/End navigation is discrete. It must never inherit
+        // the held-key 340 ms settle path.
+        KillTimer(hwnd_, kBrowseSettleTimerId);
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         navigationActiveSerial_ = ++navigationInputSerial_;
         ArmNavigationFeedbackMissWatch();
