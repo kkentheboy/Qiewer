@@ -53,6 +53,10 @@ require(HARNESS_PATH.is_file(),
         "tools/benchmark_direct_ab.py is missing; the Direct-Native seam has no executable A/B harness")
 if HARNESS_PATH.is_file():
     HARNESS = HARNESS_PATH.read_text(encoding="utf-8")
+    try:
+        compile(HARNESS, str(HARNESS_PATH), "exec")
+    except SyntaxError as error:
+        require(False, f"A/B harness has invalid Python syntax: {error}")
     require("--benchmark-direct-native" in HARNESS,
             "A/B harness no longer launches the explicit Direct-Native leg")
     require("proxy_native" in HARNESS and "direct_native" in HARNESS,
