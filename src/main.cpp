@@ -83,6 +83,7 @@
 #include "image_scale.h"
 #include "chroma_key.h"
 #include "preview_proxy.h"
+#include "raster_viewport_geometry.h"
 #include "thread_pool.h"
 #include "edit_recipe.h"
 #include "edit_session.h"

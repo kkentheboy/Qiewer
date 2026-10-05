@@ -1616,6 +1616,8 @@ def main() -> int:
             failures.append(f"AI viewport PDF renderer lost session/geometry contract: {token}")
     if "FitViewportAspectTargetEdge(" not in raster_viewport_geometry:
         failures.append("shared vector/raster Fit aspect authority is missing")
+    if '#include "raster_viewport_geometry.h"' not in main_cpp:
+        failures.append("AI viewport reraster no longer includes shared Fit geometry authority")
     if "HRESULT CreateDecoderNativeScaledSource(" in main_cpp:
         failures.append("dead duplicate WIC native-scale helper returned to main.cpp")
     if "void ComputeScaledDimensions(" in main_cpp:
