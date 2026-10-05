@@ -1379,12 +1379,13 @@ void TestFastJpegDecoder() {
     CHECK(decoded.width == 16u && decoded.height == 8u);
     CHECK(decoded.bgraPixels.size() == static_cast<std::size_t>(decoded.width) * decoded.height * 4u);
 
-    // A non-power-of-two viewport request must not be undersampled. The scaled
-    // IDCT should choose 3/8 here (24px) rather than dropping to a 1/4 16px
-    // decode and then magnifying it on screen.
+    // Reduced-IDCT browsing deliberately uses only the fast 1/8, 1/4 and 1/2
+    // tiers. A 1/4 decode would cover only 80% of this 20px request, below the
+    // 90% acceptance threshold, so the decoder must choose 1/2 (32px) rather
+    // than reintroducing the old arbitrary 3/8 tier.
     fasticc::FastJpegDecodeResult fractional;
     CHECK(fasticc::DecodeJpegFast(path.wstring(), 20u, {}, fractional, &message));
-    CHECK(fractional.width == 24u && fractional.height == 12u);
+    CHECK(fractional.width == 32u && fractional.height == 16u);
 
     std::ifstream encodedStream(path, std::ios::binary);
     std::vector<BYTE> encoded((std::istreambuf_iterator<char>(encodedStream)),
