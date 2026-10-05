@@ -338,20 +338,50 @@ struct JpegScaleFraction {
     unsigned int denominator = 8u;
 };
 
-JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdge) {
-    // libjpeg-turbo supports scaled IDCT output in 1/8 increments. Choose the
-    // smallest native decode that is still at least as large as the requested
-    // viewport, then perform one high-quality exact resize if necessary. This
-    // avoids the old 4000 -> 2000 undershoot for a 2560px viewport while still
-    // skipping most DCT work on 40-60 MP camera JPEGs.
+constexpr JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdge) {
+    // Keep JPEG viewport decode on the fast reduced-IDCT ratios instead of
+    // selecting arbitrary 1/8 steps such as 5/8, 6/8 or 7/8. A small
+    // undershoot is intentional: when 1/4 or 1/2 reaches at least 90% of the
+    // requested edge, accept the <=10% shortfall and let the final viewport
+    // resampler make up the difference. This keeps a typical 6000px camera
+    // JPEG on the 1/2 path for a ~3240px 4K-fit viewport, while a materially
+    // larger target still falls back to full-resolution decode.
     if (maximumEdge == 0u || sourceEdge <= maximumEdge) return {};
-    for (unsigned int numerator = 1u; numerator <= 8u; ++numerator) {
-        const std::uint64_t scaled =
-            (static_cast<std::uint64_t>(sourceEdge) * numerator + 7u) / 8u;
-        if (scaled >= maximumEdge) return JpegScaleFraction{numerator, 8u};
+
+    constexpr std::uint64_t kNearTargetPercent = 90u;
+    const std::uint64_t target = maximumEdge;
+    const auto scaledEdge = [sourceEdge](unsigned int numerator) constexpr {
+        return (static_cast<std::uint64_t>(sourceEdge) * numerator + 7u) / 8u;
+    };
+    const auto reachesTarget = [target](std::uint64_t candidate) constexpr {
+        return candidate >= target;
+    };
+    const auto isNearTarget = [target](std::uint64_t candidate) constexpr {
+        return candidate * 100u >= target * kNearTargetPercent;
+    };
+
+    const std::uint64_t oneEighth = scaledEdge(1u);
+    if (reachesTarget(oneEighth)) return JpegScaleFraction{1u, 8u};
+
+    const std::uint64_t oneQuarter = scaledEdge(2u);
+    if (reachesTarget(oneQuarter) || isNearTarget(oneQuarter)) {
+        return JpegScaleFraction{2u, 8u};
     }
+
+    const std::uint64_t oneHalf = scaledEdge(4u);
+    if (reachesTarget(oneHalf) || isNearTarget(oneHalf)) {
+        return JpegScaleFraction{4u, 8u};
+    }
+
     return {};
 }
+
+static_assert(ChooseScaleFraction(6000u, 3240u).numerator == 4u,
+    "4K-fit camera JPEG should accept the near-target 1/2 decode");
+static_assert(ChooseScaleFraction(6000u, 3840u).numerator == 8u,
+    "materially undersized 1/2 decode must fall back to full resolution");
+static_assert(ChooseScaleFraction(6000u, 1500u).numerator == 2u,
+    "quarter-scale decode should remain available for smaller viewports");
 
 
 bool DecodeOpenedJpeg(
