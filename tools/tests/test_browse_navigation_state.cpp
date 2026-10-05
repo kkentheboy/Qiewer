@@ -208,12 +208,18 @@ int main() {
     Check(fasticc::CalculateAdaptiveCacheItemLimit(16ull * kGiB) == 16u,
         "16GB RAM item limit must be 16");
 
-    // F3.1: Settled working set priority offsets: hot neighbours +-1, +-2 first
+    // F3.1: Settled working-set priority: two forward ViewportReady targets
+    // first, then the reverse hot ring. This matches repeated one-direction taps.
     const auto settledOffsets = fasticc::BuildSettledWorkingSetOffsets(1, 8, 4);
     Check(settledOffsets.size() == 12u, "8 ahead + 4 behind must produce 12 offsets");
-    Check(settledOffsets[0] == 1 && settledOffsets[1] == -1 &&
-          settledOffsets[2] == 2 && settledOffsets[3] == -2,
-        "hot neighbours (+-1, +-2) must precede warm offsets");
+    Check(settledOffsets[0] == 1 && settledOffsets[1] == 2 &&
+          settledOffsets[2] == -1 && settledOffsets[3] == -2,
+        "forward +1/+2 must precede reverse hot neighbours");
+    const auto reverseSettledOffsets = fasticc::BuildSettledWorkingSetOffsets(-1, 4, 3);
+    Check(reverseSettledOffsets.size() == 7u, "reverse working set preserves requested horizon");
+    Check(reverseSettledOffsets[0] == -1 && reverseSettledOffsets[1] == -2 &&
+          reverseSettledOffsets[2] == 1 && reverseSettledOffsets[3] == 2,
+        "direction reversal must immediately invert hot-neighbour priority");
 
     std::cout << "PASS: browse navigation state\n";
     return 0;
