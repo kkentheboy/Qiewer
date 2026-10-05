@@ -276,6 +276,25 @@ for hot_snapshot in (
     need(hot_snapshot not in main,
          f'full pipeline snapshot re-entered navigation/presentation hot path: {hot_snapshot}')
 
+need('LogPipelineRuntimeSnapshot(L"navigation-input-pending-intent")' not in browse_order,
+     'Explorer-order replay reintroduced a full pipeline snapshot on the navigation hot path')
+need('ULONGLONG NavigationInputElapsedMs() const noexcept' in main and
+     'ULONGLONG navigationInputStartedAt_ = 0u;' in main and
+     main.count('navigationInputStartedAt_ = navigationNow;') >= 2 and
+     'navigationInputStartedAt_ = navigationNow;' in browse_order,
+     'per-navigation lightweight elapsed timing is not armed on every normal browse entry path')
+for timed_present in (
+    'L"source=handoff elapsedMs="',
+    'L"source=foreground_decode elapsedMs="',
+    'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())',
+):
+    need(timed_present in main,
+         f'NAV_PRESENT timing contract missing: {timed_present}')
+need('L"NAV_PAINT"' in main and
+     'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in main and
+     'navigationInputStartedAt_ = 0u;' in main,
+     'NAV_PAINT no longer exposes cheap per-navigation input-to-paint latency')
+
 append_log_start = diagnostics.find('void AppendDiagnosticLog(')
 append_log_end = diagnostics.find('void PrepareCurrentThreadCrashDiagnostics()', append_log_start)
 if append_log_start < 0 or append_log_end < 0:
