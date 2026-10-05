@@ -12185,19 +12185,6 @@ private:
             GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), static_cast<DWORD>(sizeof(memory))) != FALSE;
         DWORD handleCount = 0u;
         GetProcessHandleCount(GetCurrentProcess(), &handleCount);
-        std::uint64_t threadCount = 0u;
-        HANDLE threadSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0u);
-        if (threadSnapshot != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 entry{};
-            entry.dwSize = sizeof(entry);
-            const DWORD processId = GetCurrentProcessId();
-            if (Thread32First(threadSnapshot, &entry)) {
-                do {
-                    if (entry.th32OwnerProcessID == processId) ++threadCount;
-                } while (Thread32Next(threadSnapshot, &entry));
-            }
-            CloseHandle(threadSnapshot);
-        }
         const std::size_t currentDecodedBytes = DecodedImageByteSize(currentImage_);
         fasticc::AppendDiagnosticLogVerbose(
             L"PIPELINE_STATE",
@@ -12233,7 +12220,6 @@ private:
             L" currentDecodedBytes=" + std::to_wstring(currentDecodedBytes) +
             L" workingSetBytes=" + std::to_wstring(haveMemory ? memory.WorkingSetSize : 0u) +
             L" privateBytes=" + std::to_wstring(haveMemory ? memory.PrivateUsage : 0u) +
-            L" processThreads=" + std::to_wstring(threadCount) +
             L" processHandles=" + std::to_wstring(handleCount) +
             L" fgStarted=" + std::to_wstring(imageLoad_.ForegroundStartedCount()) +
             L" fgFinished=" + std::to_wstring(imageLoad_.ForegroundFinishedCount()) +
@@ -38123,7 +38109,7 @@ void RefreshUiFeedbackTicker() {
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
         if (navigationState_.fast) ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         else KillTimer(hwnd_, kBrowseSettleTimerId);
-        CancelPendingFullUpgrade();
+        // LoadCurrent owns Native/detail cancellation for an accepted navigation.
         // Keep the old RAW/native presentation intact until the target frame is
         // ready. currentImageMatchesSource_ is cleared in LoadCurrent(), so stale
         // pixels remain presentation-only and can never be edited as the new file.
@@ -38218,7 +38204,7 @@ void RefreshUiFeedbackTicker() {
         }
         LogPipelineRuntimeSnapshot(L"navigation-to-input");
         StartNavigationProcessFeedback(navigationDirection, previousIndex, index, 1);
-        CancelPendingFullUpgrade();
+        // LoadCurrent owns Native/detail cancellation for an accepted navigation.
         // NavigateTo uses the same atomic frame hand-off as key navigation.
         ResetEditSession();
         currentIndex_ = index;
