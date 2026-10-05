@@ -39027,10 +39027,12 @@ void RefreshUiFeedbackTicker() {
         // A discrete single-step still benefits from GPU-ready immediate
         // neighbours before the 180 ms expanded-working-set gate. Keep only
         // N+/-1 eligible in that interaction-critical window; N+/-2 joins after
-        // quiet settle. Held-key FastView remains excluded by the guard above.
+        // quiet settle. GPU hot-ring order is deliberately local and balanced:
+        // forward 1 -> reverse 1 -> forward 2 -> reverse 2. The wider CPU
+        // working-set authority remains forward-biased independently.
         const std::vector<int> offsets = quietSettled
-            ? fasticc::BuildSettledWorkingSetOffsets(direction, 2u, 2u)
-            : fasticc::BuildSettledWorkingSetOffsets(direction, 1u, 1u);
+            ? std::vector<int>{direction, -direction, direction * 2, -direction * 2}
+            : std::vector<int>{direction, -direction};
         size_t uploaded = 0u;
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
