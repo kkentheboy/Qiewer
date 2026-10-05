@@ -38976,11 +38976,14 @@ void RefreshUiFeedbackTicker() {
             }
         } else {
             const bool navigationHandoffCommitted = TryCommitNavigationPrefetchHandoff();
-            // If this completion was not the exact current navigation target,
-            // continue the normal settled hot-ring GPU promotion.
-            if (!navigationHandoffCommitted) {
-                ArmSettledBrowseGpuHotRingWarm();
+            if (navigationHandoffCommitted) {
+                // DisplayLoadedImage has armed the first frame. Do not keep this
+                // posted prefetch-completion handler busy with thumbnail/Compare/
+                // Native housekeeping ahead of WM_PAINT. The post-first-paint
+                // handler owns those browse continuations.
+                return;
             }
+            ArmSettledBrowseGpuHotRingWarm();
         }
         if (sequenceSession_.FpsRetargetPending()) {
             ReevaluateSequenceBufferAfterFpsChange();
