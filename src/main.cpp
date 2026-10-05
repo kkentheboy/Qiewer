@@ -9329,8 +9329,9 @@ private:
                                 L" ext=" + extension + L" path=" + targetPath);
                             if (NavigationPrefetchHandoffCurrent()) {
                                 const bool targetStillInFlight =
-                                    imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
-                                        LogicalCacheKey(navigationPrefetchHandoffPath_));
+                                    imageCache_.IsViewportPrefetchPathInFlight(
+                                        LogicalCacheKey(navigationPrefetchHandoffPath_),
+                                        imageCache_.CurrentPrefetchEpoch());
                                 if (!targetStillInFlight || elapsed >= 600u) {
                                     const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
                                     ClearNavigationPrefetchHandoff();
@@ -37597,12 +37598,13 @@ void RefreshUiFeedbackTicker() {
         const std::wstring requestedPath = files_.empty() || currentIndex_ >= files_.size()
             ? std::wstring{} : files_[currentIndex_];
         ClearNavigationPrefetchHandoff();
+        const std::uint64_t targetPrefetchEpoch = imageCache_.CurrentPrefetchEpoch();
         const bool preserveTargetPrefetch =
             allowPrefetchHandoff && !requestedPath.empty() && !SequenceActive() &&
             !BenchmarkDirectNativeEnabled() &&
             ViewportPrefetchPolicy(requestedPath) &&
-            imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
-                LogicalCacheKey(requestedPath));
+            imageCache_.IsViewportPrefetchPathInFlight(
+                LogicalCacheKey(requestedPath), targetPrefetchEpoch);
         if (preserveTargetPrefetch) {
             navigationPrefetchHandoffPath_ = requestedPath;
             navigationPrefetchHandoffGeneration_ = generation;
@@ -38854,8 +38856,9 @@ void RefreshUiFeedbackTicker() {
     void HandlePrefetchFailed() {
         imageCache_.ClearPrefetchNotificationPending(true);
         if (NavigationPrefetchHandoffCurrent() &&
-            !imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
-                LogicalCacheKey(navigationPrefetchHandoffPath_))) {
+            !imageCache_.IsViewportPrefetchPathInFlight(
+                LogicalCacheKey(navigationPrefetchHandoffPath_),
+                imageCache_.CurrentPrefetchEpoch())) {
             const std::wstring failedPath = navigationPrefetchHandoffPath_;
             ClearNavigationPrefetchHandoff();
             fasticc::AppendDiagnosticLog(
