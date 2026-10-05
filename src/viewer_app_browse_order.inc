@@ -373,6 +373,7 @@
         // accepted navigation, including replayed Explorer-order intent.
         const size_t previousIndex = currentIndex_;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
+        navigationInputStartedAt_ = navigationNow;
         navigationActiveSerial_ = ++navigationInputSerial_;
         ArmNavigationFeedbackMissWatch();
         if (fasticc::VerboseDiagnosticsEnabled()) {
@@ -385,7 +386,6 @@
                 L" to=" + std::to_wstring(target) +
                 L" path=" + files_[target]);
         }
-        LogPipelineRuntimeSnapshot(L"navigation-input-pending-intent");
         StartNavigationProcessFeedback(effectiveDirection, previousIndex, target);
         ResetEditSession();
         currentIndex_ = target;
