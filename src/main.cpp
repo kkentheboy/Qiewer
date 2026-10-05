@@ -37639,6 +37639,23 @@ void RefreshUiFeedbackTicker() {
             navigationPrefetchHandoffGeneration_ = generation;
             navigationPrefetchHandoffStartedAt_ = GetTickCount64();
         }
+
+        // A completed ViewportReady target is already foreground-quality browse
+        // data. Probe it before preempting speculative work: cancelling the whole
+        // epoch here used to throw away still-useful N+/-1/N+/-2 decodes even
+        // though this navigation could present entirely from cache.
+        FileIdentityRecord navigationCachedIdentity{};
+        std::shared_ptr<DecodedImage> navigationCachedViewport;
+        if (!preserveTargetPrefetch && !requestedPath.empty() && !SequenceActive() &&
+            !BenchmarkDirectNativeEnabled() && ViewportPrefetchPolicy(requestedPath)) {
+            navigationCachedViewport =
+                GetCachedImage(requestedPath, false, &navigationCachedIdentity);
+            if (navigationCachedViewport &&
+                !RasterReadyForViewport(navigationCachedViewport)) {
+                navigationCachedViewport.reset();
+                navigationCachedIdentity = {};
+            }
+        }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_REQUEST",
@@ -37684,6 +37701,16 @@ void RefreshUiFeedbackTicker() {
                 L" queued=" + std::to_wstring(imageCache_.PendingPrefetchCount()) +
                 L" path=" + requestedPath);
             QueueAdjacentPrefetch();
+        } else if (navigationCachedViewport) {
+            // Cache-hit navigation is presentation-only. Do not advance the
+            // prefetch epoch or cancel neighbouring ViewportReady work merely
+            // because the selected frame is changing.
+            imageLoad_.SetForegroundActive(false);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_PREFETCH_KEEP",
+                L"reason=viewport-cache-hit queued=" +
+                    std::to_wstring(imageCache_.PendingPrefetchCount()) +
+                    L" path=" + requestedPath);
         } else {
             imageLoad_.SetForegroundActive(true);
             CancelSpeculativePrefetch();
@@ -37793,8 +37820,11 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        FileIdentityRecord cachedIdentity{};
-        std::shared_ptr<DecodedImage> image = GetCachedImage(path, allowSequenceProxy, &cachedIdentity);
+        FileIdentityRecord cachedIdentity = navigationCachedIdentity;
+        std::shared_ptr<DecodedImage> image = navigationCachedViewport;
+        if (!image) {
+            image = GetCachedImage(path, allowSequenceProxy, &cachedIdentity);
+        }
         if (image && IsRawExtension(path) && image->fromRawPreview) {
             const auto rawAuthority = imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path), image.get());
             const auto sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
