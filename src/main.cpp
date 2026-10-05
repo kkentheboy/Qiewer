@@ -8095,7 +8095,17 @@ private:
             case WM_PAINT: {
                 const bool wasWaitingForFirstImageDraw = firstDrawPending_;
                 Paint();
-                if (wasWaitingForFirstImageDraw && !firstDrawPending_ &&
+                const bool completedFirstImageDraw =
+                    wasWaitingForFirstImageDraw && !firstDrawPending_;
+                if (completedFirstImageDraw && postPaintBrowsePrefetchPending_) {
+                    // EndDraw for the selected ViewportReady frame has completed.
+                    // Only now admit best-effort neighbour work so cache/queue locks
+                    // cannot delay the current frame's first visible paint.
+                    postPaintBrowsePrefetchPending_ = false;
+                    QueueAdjacentPrefetch();
+                    QueueTemporaryGroupPrefetch();
+                }
+                if (completedFirstImageDraw &&
                     workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !IsCompareVisualMode()) {
                     // The visible image wins the first frame. Do not immediately
                     // launch a full-resolution raster decode here: a 40-60 MP JPEG
@@ -33596,8 +33606,9 @@ void RefreshUiFeedbackTicker() {
         diskBaselineImage_ = baselineOverride ? baselineOverride : currentImage_;
         RefreshSequenceAvailability();
         UpdateTitle();
-        QueueAdjacentPrefetch();
-        QueueTemporaryGroupPrefetch();
+        // First paint owns the foreground critical path. Neighbour and temporary
+        // group work resumes immediately after this presentation reaches EndDraw.
+        postPaintBrowsePrefetchPending_ = true;
         if (IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1) {
             StopGifAnimation();
             if (SequenceUsesEmbeddedAnimation()) {
@@ -37605,6 +37616,9 @@ void RefreshUiFeedbackTicker() {
         CancelEditWorkspacePreparation();
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         CancelPendingFullUpgrade();
+        // The deferred prefetch belongs to the presentation that armed it.
+        // Superseding navigation must not schedule around a stale centre.
+        postPaintBrowsePrefetchPending_ = false;
         fastBrowseCachedQualityResult_.reset();
         // Navigation is an atomic presentation hand-off: keep the last complete
         // frame, including native large-image detail, until the target has a bitmap
@@ -58744,6 +58758,7 @@ private:
     D2D1_POINT_2F zoomAnchorScreen_{};
     std::int64_t imageReadyQpc_ = 0;
     bool firstDrawPending_ = false;
+    bool postPaintBrowsePrefetchPending_ = false;
     int lastLoggedBackdropState_ = -1;
     std::uint64_t presentationSerial_ = 0u;
     std::uint64_t fullyPaintedPresentationSerial_ = 0u;
