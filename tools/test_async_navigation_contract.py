@@ -494,6 +494,8 @@ need(commit_present and
      'L"elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in commit_present and
      'L" gpuCache=" + std::to_wstring(usedNormalGpuCache ? 1 : 0)' in commit_present,
      'NAV_PRESENT is not emitted from the authoritative bitmap-commit point')
+need('imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));' in commit_present,
+     'bitmap commit does not bind the cache centre to the newly presented path')
 need(main.count('L"NAV_PRESENT"') == 1,
      'NAV_PRESENT is duplicated outside the authoritative bitmap-commit point')
 need('L"NAV_PAINT"' in main and
