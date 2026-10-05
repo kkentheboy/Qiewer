@@ -120,6 +120,25 @@ else:
          'LoadCurrent(true);' in release and
          'PromoteSettledBrowsePreviewIfNeeded();' in release,
          'held-key release does not immediately retire FastView and resolve the final target')
+    release_safe_prefetch = release.find(
+        'if (!finalTargetNeedsForeground && !currentPresentationRunning) {')
+    need(release_safe_prefetch >= 0 and
+         'QueueAdjacentPrefetch();' not in release[:release_safe_prefetch] and
+         'QueueAdjacentPrefetch();' in release[release_safe_prefetch:],
+         'held-key release restarts neighbour prefetch before a requested final target first paint')
+
+settle_timer_start = main.find('if (wParam == kBrowseSettleTimerId)')
+settle_timer_end = main.find('if (wParam == kInitialPathFeedbackTimerId)', settle_timer_start)
+if settle_timer_start < 0 or settle_timer_end < 0:
+    failures.append('browse settle timer handler missing')
+else:
+    settle_timer = main[settle_timer_start:settle_timer_end]
+    settle_safe_prefetch = settle_timer.find(
+        'if (!finalTargetNeedsForeground && !currentPresentationRunning) {')
+    need(settle_safe_prefetch >= 0 and
+         'QueueAdjacentPrefetch();' not in settle_timer[:settle_safe_prefetch] and
+         'QueueAdjacentPrefetch();' in settle_timer[settle_safe_prefetch:],
+         'browse settle timer restarts neighbour prefetch before a requested final target first paint')
 
 feedback_start = main.find('bool CommitFastBrowseFeedbackAtomic(')
 feedback_end = main.find('void HandleAsyncImageReady(', feedback_start)
