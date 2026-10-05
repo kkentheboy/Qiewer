@@ -9393,18 +9393,21 @@ private:
                                     imageCache_.IsViewportPrefetchPathInFlight(
                                         LogicalCacheKey(navigationPrefetchHandoffPath_),
                                         imageCache_.CurrentPrefetchEpoch());
-                                if (!targetStillInFlight || elapsed >= 600u) {
+                                if (!targetStillInFlight) {
                                     const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
                                     ClearNavigationPrefetchHandoff();
                                     fasticc::AppendDiagnosticLog(
                                         L"NAV_PREFETCH_HANDOFF",
-                                        L"fallback reason=" +
-                                            std::wstring(targetStillInFlight ? L"timeout" : L"retired") +
-                                        L" elapsedMs=" + std::to_wstring(elapsed) +
+                                        L"fallback reason=retired elapsedMs=" +
+                                            std::to_wstring(elapsed) +
                                         L" path=" + fallbackPath);
                                     LoadCurrent(false, false);
                                     return 0;
                                 }
+                                // Do not turn a legitimately slow ViewportReady decode
+                                // into duplicate work. RAW/PSD can exceed an arbitrary
+                                // wall-clock budget while still making progress; failure
+                                // and retirement already have explicit fallback paths.
                                 SetTimer(hwnd_, kNavigationFeedbackMissTimerId, 80u, nullptr);
                             }
                         }
