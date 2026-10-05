@@ -22071,7 +22071,11 @@ void RefreshUiFeedbackTicker() {
     void TrimGpuFrameCache() {
         const bool sequenceMode = SequenceActive();
         const size_t budget = MaximumGpuCacheBytes();
-        const size_t itemLimit = sequenceMode ? std::numeric_limits<size_t>::max() : 3u;
+        // Normal browsing keeps the current viewport plus the settled N±1/N±2
+        // hot ring GPU-resident when budget permits.  The byte budget remains the
+        // hard pressure authority; this item cap only stops an artificial three-
+        // frame ceiling from evicting a prewarmed neighbour before navigation.
+        const size_t itemLimit = sequenceMode ? std::numeric_limits<size_t>::max() : 5u;
         const fasticc::GpuEvictionResult removed = imageCache_.TrimGpuFrames(
             budget,
             itemLimit,
@@ -38446,6 +38450,62 @@ void RefreshUiFeedbackTicker() {
         UpdateTitle();
     }
 
+    size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 4u) {
+        if (maximumUploads == 0u || workspaceMode_ != WorkspaceMode::Normal ||
+            SequenceActive() || IsCompareVisualMode() || windowMinimized_ ||
+            navigationState_.fast || navigationHeldKey_ != 0 ||
+            imageLoad_.IsForegroundActive() || imageCache_.IsViewportPrefetchPaused() ||
+            zoomAnimating_ || panning_ || files_.empty() || currentIndex_ >= files_.size() ||
+            CurrentFileUsesStandaloneViewer()) {
+            return 0u;
+        }
+
+        const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
+        const int offsets[] = {direction, -direction, direction * 2, -direction * 2};
+        size_t uploaded = 0u;
+        for (const int offset : offsets) {
+            const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
+            if (ordered && ordered->empty()) continue;
+            const auto localIndex = ordered ? std::optional<std::size_t>{} :
+                fasticc::FindDirectionalCandidateIndexNoWrap(
+                    currentIndex_, files_.size(), offset < 0 ? -1 : 1,
+                    static_cast<std::size_t>(std::abs(offset)),
+                    [&](std::size_t index) {
+                        return BrowseContentKindForPath(files_[index]) == BrowseContentKind::Image2D;
+                    });
+            if (!ordered && !localIndex) continue;
+            const size_t candidateIndex = localIndex.value_or(currentIndex_);
+            const std::wstring candidate = ordered ? *ordered :
+                (candidateIndex < photoAssets_.size() &&
+                 SamePath(photoAssets_[candidateIndex].displayPath, files_[candidateIndex]))
+                ? photoAssets_[candidateIndex].displayPath
+                : files_[candidateIndex];
+            if (!OrdinaryRasterViewportPolicy(candidate)) continue;
+
+            FileIdentityRecord identity{};
+            std::shared_ptr<DecodedImage> image = GetCachedImage(candidate, false, &identity);
+            if (!image || image->IsAnimated() || !RasterReadyForViewport(image)) continue;
+
+            ID2D1Bitmap* existing = nullptr;
+            if (AcquireNormalGpuBitmap(candidate, image, &existing, &identity)) {
+                SafeRelease(existing);
+                continue;
+            }
+            SafeRelease(existing);
+
+            if (!CacheNormalGpuBitmap(candidate, image, &identity)) continue;
+            ++uploaded;
+            fasticc::AppendDiagnosticLogVerbose(
+                L"GPU_HOTRING_READY",
+                L"offset=" + std::to_wstring(offset) +
+                L" size=" + std::to_wstring(image->width) + L"x" +
+                    std::to_wstring(image->height) +
+                L" path=" + candidate);
+            if (uploaded >= maximumUploads) break;
+        }
+        return uploaded;
+    }
+
     void HandlePrefetchReady() {
         imageCache_.ClearPrefetchNotificationPending(false);
         // A completion message may already be queued when a wheel/resize gesture
@@ -38465,6 +38525,13 @@ void RefreshUiFeedbackTicker() {
                     PostMessageW(hwnd_, kMessagePrefetchReady, 0, 0);
                 }
             }
+        } else {
+            // Ordinary folder prefetch used to stop at CPU Viewport Ready.  That
+            // still left the first navigation after a long idle paying the D2D
+            // upload on demand.  Promote only the settled hot ring so a cache hit
+            // can become an immediate GPU_HIT + paint rather than a 300–400 ms
+            // cooperative foreground presentation.
+            (void)WarmSettledBrowseGpuHotRing();
         }
         if (sequenceSession_.FpsRetargetPending()) {
             ReevaluateSequenceBufferAfterFpsChange();
