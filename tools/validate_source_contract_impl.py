@@ -1511,6 +1511,7 @@ def main() -> int:
 
     # 4.5.13 JPEG/RAW+JPG/PSD/background-save/dead-code regressions.
     jpeg_fast = (SRC / "jpeg_fast_decoder.cpp").read_text(encoding="utf-8")
+    wic_image_decode = (SRC / "wic_image_decode.cpp").read_text(encoding="utf-8")
     jpeg_header = (SRC / "jpeg_fast_decoder.h").read_text(encoding="utf-8")
     file_scan_header = (SRC / "file_scan.h").read_text(encoding="utf-8")
     file_scan_cpp = (SRC / "file_scan.cpp").read_text(encoding="utf-8")
@@ -1575,7 +1576,17 @@ def main() -> int:
     wic_decoder_body = extract_function(main_cpp, "HRESULT DecodeWicDecoder(")
     if "ReleaseVectorStorage(nativeScaleBacking);" not in wic_decoder_body:
         failures.append("WIC native-scale backing survives into monitor ICC allocation")
+    for token in ("fitViewportWidth", "fitViewportHeight",
+                  "ComputeViewportScaledDimensions("):
+        if token not in wic_decoder_body:
+            failures.append(f"WIC ViewportReady sizing no longer consumes exact Fit dimensions: {token}")
+    if "ComputeViewportScaledDimensions" not in wic_image_decode:
+        failures.append("WIC viewport sizing helper is missing")
     psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
+    for token in ("fitViewportWidth", "fitViewportHeight",
+                  "ComputeViewportScaledDimensions("):
+        if token not in psd_body:
+            failures.append(f"PSD ViewportReady sizing no longer consumes exact Fit dimensions: {token}")
     for token in ("ReleaseVectorStorage(accumulated);", "ReleaseVectorStorage(outputPixels);",
                   "ReleaseVectorStorage(cmykPixels);"):
         if token not in psd_body:

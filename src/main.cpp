@@ -4466,7 +4466,9 @@ HRESULT DecodeWicDecoder(
     bool sequenceProxy = false,
     bool allowGenericAnimation = false,
     AnimationDecodePolicy animationPolicy = AnimationDecodePolicy::Full,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
     if (!factory || !decoder) return E_INVALIDARG;
     if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -4515,10 +4517,15 @@ HRESULT DecodeWicDecoder(
         sourceWidth=frameWidth; sourceHeight=frameHeight;
         if (orientation>=5u && orientation<=8u) std::swap(sourceWidth,sourceHeight);
     }
-    if (SUCCEEDED(hr) && jpegContainer && maximumEdge>0u &&
-        std::max(sourceWidth,sourceHeight)>maximumEdge) {
-        UINT targetOrientedWidth=sourceWidth,targetOrientedHeight=sourceHeight;
-        fasticc::ComputeScaledDimensions(sourceWidth,sourceHeight,maximumEdge,targetOrientedWidth,targetOrientedHeight);
+    UINT targetOrientedWidth = sourceWidth, targetOrientedHeight = sourceHeight;
+    if (SUCCEEDED(hr)) {
+        fasticc::ComputeViewportScaledDimensions(
+            sourceWidth, sourceHeight, maximumEdge,
+            fitViewportWidth, fitViewportHeight,
+            targetOrientedWidth, targetOrientedHeight);
+    }
+    if (SUCCEEDED(hr) && jpegContainer &&
+        (targetOrientedWidth < sourceWidth || targetOrientedHeight < sourceHeight)) {
         UINT targetFrameWidth=targetOrientedWidth,targetFrameHeight=targetOrientedHeight;
         if (orientation>=5u && orientation<=8u) std::swap(targetFrameWidth,targetFrameHeight);
         const HRESULT nativeHr=fasticc::CreateDecoderNativeScaledSource(factory,frame,targetFrameWidth,targetFrameHeight,
@@ -4533,7 +4540,9 @@ HRESULT DecodeWicDecoder(
         if (SUCCEEDED(hr) && (decodedWidth==0u || decodedHeight==0u)) hr=WINCODEC_ERR_BADIMAGE;
     }
     UINT width=decodedWidth,height=decodedHeight;
-    fasticc::ComputeScaledDimensions(decodedWidth,decodedHeight,maximumEdge,width,height);
+    fasticc::ComputeViewportScaledDimensions(
+        decodedWidth, decodedHeight, maximumEdge,
+        fitViewportWidth, fitViewportHeight, width, height);
     auto image=std::make_shared<DecodedImage>();
     image->width=width; image->height=height;
     image->sourceWidth=sourceWidth?sourceWidth:width; image->sourceHeight=sourceHeight?sourceHeight:height;
@@ -4661,13 +4670,16 @@ HRESULT DecodeWithWic(
     UINT maximumEdge = 0,
     bool sequenceProxy = false,
     const std::function<bool()>& shouldCancel = {},
-    AnimationDecodePolicy animationPolicy = AnimationDecodePolicy::Full) {
+    AnimationDecodePolicy animationPolicy = AnimationDecodePolicy::Full,
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset(); if (!factory) return E_INVALIDARG;
     IWICBitmapDecoder* decoder=nullptr;
     HRESULT hr=factory->CreateDecoderFromFilename(path.c_str(),nullptr,GENERIC_READ,
         WICDecodeMetadataCacheOnDemand,&decoder);
     if (SUCCEEDED(hr)) hr=DecodeWicDecoder(factory,decoder,monitorProfilePath,false,output,
-        maximumEdge,sequenceProxy,HasExtension(path,{L".webp", L".png"}),animationPolicy,shouldCancel);
+        maximumEdge,sequenceProxy,HasExtension(path,{L".webp", L".png"}),animationPolicy,shouldCancel,
+        fitViewportWidth,fitViewportHeight);
     SafeRelease(decoder); return hr;
 }
 
@@ -4679,14 +4691,17 @@ HRESULT DecodeWithWicMemory(
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge = 0,
     bool sequenceProxy = false,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset(); if (!factory || bytes.empty() || bytes.size()>UINT_MAX) return E_INVALIDARG;
     IWICStream* stream=nullptr; IWICBitmapDecoder* decoder=nullptr;
     HRESULT hr=factory->CreateStream(&stream);
     if (SUCCEEDED(hr)) hr=stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()),static_cast<DWORD>(bytes.size()));
     if (SUCCEEDED(hr)) hr=factory->CreateDecoderFromStream(stream,nullptr,WICDecodeMetadataCacheOnDemand,&decoder);
     if (SUCCEEDED(hr)) hr=DecodeWicDecoder(factory,decoder,monitorProfilePath,forceIgnoredIcc,output,
-        maximumEdge,sequenceProxy,false,AnimationDecodePolicy::Full,shouldCancel);
+        maximumEdge,sequenceProxy,false,AnimationDecodePolicy::Full,shouldCancel,
+        fitViewportWidth,fitViewportHeight);
     SafeRelease(decoder); SafeRelease(stream); return hr;
 }
 
@@ -5264,7 +5279,9 @@ HRESULT DecodePsdComposite(
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge = 0,
     bool sequenceProxy = false,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
     std::ifstream stream(std::filesystem::path(path), std::ios::binary);
     if (!stream) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -5310,7 +5327,9 @@ HRESULT DecodePsdComposite(
     }
 
     UINT targetWidth = width, targetHeight = height;
-    ComputeScaledDimensions(width, height, maximumEdge, targetWidth, targetHeight);
+    fasticc::ComputeViewportScaledDimensions(
+        width, height, maximumEdge,
+        fitViewportWidth, fitViewportHeight, targetWidth, targetHeight);
     const std::uint64_t targetPixels64 = static_cast<std::uint64_t>(targetWidth) * targetHeight;
     const std::uint64_t targetBytes64 = targetPixels64 * 4ull;
     if (targetPixels64 == 0u || targetPixels64 > SIZE_MAX || targetBytes64 > SIZE_MAX ||
@@ -5382,7 +5401,8 @@ HRESULT DecodePsdComposite(
         // let the same WIC decoder handle PSD and PSB ZIP composites rather
         // than allocating an unbounded full-document inflate buffer here.
         return DecodeWithWic(factory, path, monitorProfilePath, output, maximumEdge,
-            sequenceProxy, shouldCancel);
+            sequenceProxy, shouldCancel, AnimationDecodePolicy::Full,
+            fitViewportWidth, fitViewportHeight);
     }
     const size_t bytesPerSample = depth == 16u ? 2u : 1u;
     const std::uint64_t rowBytes64 = static_cast<std::uint64_t>(width) * bytesPerSample;
@@ -6354,7 +6374,8 @@ HRESULT DecodeImageFileLegacy(
         }
         if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
         HRESULT psdHr = DecodePsdComposite(
-            factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel);
+            factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(psdHr) && output) {
             return S_OK;
         }
@@ -6371,9 +6392,16 @@ HRESULT DecodeImageFileLegacy(
             return FAILED(psdHr) ? psdHr : WINCODEC_ERR_BADHEADER;
         }
         const UINT sourceEdge = std::max(psdSourceWidth, psdSourceHeight);
-        const UINT requestedPsdEdge = maximumEdge == 0u
-            ? std::min<UINT>(sourceEdge == 0u ? 4096u : sourceEdge, 4096u)
-            : std::min(maximumEdge, sourceEdge == 0u ? maximumEdge : sourceEdge);
+        UINT requestedPsdEdge = 0u;
+        if (maximumEdge == 0u) {
+            requestedPsdEdge = std::min<UINT>(sourceEdge == 0u ? 4096u : sourceEdge, 4096u);
+        } else {
+            UINT requestedWidth = psdSourceWidth, requestedHeight = psdSourceHeight;
+            fasticc::ComputeViewportScaledDimensions(
+                psdSourceWidth, psdSourceHeight, maximumEdge,
+                fitViewportWidth, fitViewportHeight, requestedWidth, requestedHeight);
+            requestedPsdEdge = std::max(requestedWidth, requestedHeight);
+        }
         const UINT acceptablePsdEdge = requestedPsdEdge > 0u
             ? std::max<UINT>(512u, static_cast<UINT>(requestedPsdEdge * 3u / 4u))
             : 0u;
@@ -6407,7 +6435,8 @@ HRESULT DecodeImageFileLegacy(
         // ZIP-compressed composites unsupported by the lightweight parser.
         std::shared_ptr<DecodedImage> wicPsd;
         HRESULT wicPsdHr = DecodeWithWic(
-            factory, path, monitorProfilePath, wicPsd, maximumEdge, sequenceProxy, shouldCancel);
+            factory, path, monitorProfilePath, wicPsd, maximumEdge, sequenceProxy, shouldCancel,
+            AnimationDecodePolicy::Full, fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(wicPsdHr) && wicPsd) {
             finalizePsdCandidate(wicPsd);
             if (psdCandidateIsLargeEnough(wicPsd)) {
@@ -6699,7 +6728,9 @@ HRESULT DecodeImageFileLegacy(
         maximumEdge,
         sequenceProxy,
         shouldCancel,
-        backgroundPrefetch ? AnimationDecodePolicy::FirstFrameOnly : AnimationDecodePolicy::Full);
+        backgroundPrefetch ? AnimationDecodePolicy::FirstFrameOnly : AnimationDecodePolicy::Full,
+        fitViewportWidth,
+        fitViewportHeight);
     if (SUCCEEDED(hr) && output) {
         if (backgroundPrefetch && animatedPngSource) {
             output->animationSource = true;
@@ -6723,7 +6754,10 @@ HRESULT DecodeImageFileLegacy(
                 output,
                 maximumEdge,
                 sequenceProxy,
-                shouldCancel);
+                shouldCancel,
+                AnimationDecodePolicy::Full,
+                fitViewportWidth,
+                fitViewportHeight);
             DeleteFileW(jpegWithoutIccPath.c_str());
             if (SUCCEEDED(sanitizedHr) && output) {
                 output->ignoredBrokenIcc = true;
@@ -55535,7 +55569,8 @@ void StartCustomCompression() {
                     const HRESULT draftHr = (!colorDraft.cancelled &&
                         SUCCEEDED(colorDraft.result) && !colorDraft.encodedPreview.empty())
                         ? DecodeWithWicMemory(factory, colorDraft.encodedPreview, monitorProfilePath,
-                            true, developedDraft, maximumEdge, sequenceProxy, shouldCancel)
+                            true, developedDraft, maximumEdge, sequenceProxy, shouldCancel,
+                            fitViewportWidth, fitViewportHeight)
                         : colorDraft.result;
                     if (SUCCEEDED(draftHr) && developedDraft && !developedDraft->displayPixels.empty() &&
                         HasMeaningfulBgraColor(developedDraft->srgbPixels)) {
@@ -55595,7 +55630,9 @@ void StartCustomCompression() {
             output,
             maximumEdge,
             sequenceProxy,
-            shouldCancel);
+            shouldCancel,
+            fitViewportWidth,
+            fitViewportHeight);
         if (FAILED(hr) || !output) {
             std::vector<BYTE> sanitized;
             if (StripAllJpegIccBlocks(raw.encodedPreview, sanitized)) {
@@ -55607,7 +55644,9 @@ void StartCustomCompression() {
                     output,
                     maximumEdge,
                     sequenceProxy,
-                    shouldCancel);
+                    shouldCancel,
+                    fitViewportWidth,
+                    fitViewportHeight);
             }
         }
         if (SUCCEEDED(hr) && output) {
