@@ -658,6 +658,7 @@ constexpr UINT kMessageThumbnailRecursiveSearchBatchReady = WM_APP + 76;
 constexpr UINT kMessageControlledInputRoutingTest = WM_APP + 77;
 constexpr UINT kMessageExplorerOrderReady = WM_APP + 78;
 constexpr UINT kMessageThumbnailReclaimIntent = WM_APP + 79;
+constexpr UINT kMessagePostPaintBrowseHousekeeping = WM_APP + 80;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -8098,12 +8099,12 @@ private:
                 const bool completedFirstImageDraw =
                     wasWaitingForFirstImageDraw && !firstDrawPending_;
                 if (completedFirstImageDraw && postPaintBrowsePrefetchPending_) {
-                    // EndDraw for the selected ViewportReady frame has completed.
-                    // Only now admit best-effort neighbour work so cache/queue locks
-                    // cannot delay the current frame's first visible paint.
-                    postPaintBrowsePrefetchPending_ = false;
-                    QueueAdjacentPrefetch();
-                    QueueTemporaryGroupPrefetch();
+                    // Do not run browse housekeeping inside WM_PAINT. EndDraw/EndPaint
+                    // has completed, but keeping this handler busy can still delay the
+                    // compositor/message-loop handoff of the new frame. A posted
+                    // message yields the UI thread first; stale work is suppressed by
+                    // LoadCurrent clearing postPaintBrowsePrefetchPending_.
+                    PostMessageW(hwnd_, kMessagePostPaintBrowseHousekeeping, 0u, 0);
                 }
                 if (completedFirstImageDraw &&
                     workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !IsCompareVisualMode()) {
@@ -8131,6 +8132,16 @@ private:
                 }
                 return 0;
             }
+
+            case kMessagePostPaintBrowseHousekeeping:
+                if (!postPaintBrowsePrefetchPending_) return 0;
+                postPaintBrowsePrefetchPending_ = false;
+                QueueAdjacentPrefetch();
+                QueueTemporaryGroupPrefetch();
+                TryResumePendingEditWorkspaceRequest();
+                TryResumePendingThumbnailCompareOpen();
+                if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();
+                return 0;
 
             case kMessageTemporaryGroupAvailabilityReady:
                 HandleTemporaryGroupAvailabilityReady(
@@ -33630,9 +33641,6 @@ void RefreshUiFeedbackTicker() {
         FinalizeNormalThumbnailBrowserCloseIfReady(false);
         UpdateToolbarState();
         InvalidateImagePresentation();
-        TryResumePendingEditWorkspaceRequest();
-        TryResumePendingThumbnailCompareOpen();
-        if (!editWorkspaceRuntime_.Active()) PromoteSettledBrowsePreviewIfNeeded();
     }
 
     void DisplayLoadedImage(
@@ -37595,8 +37603,7 @@ void RefreshUiFeedbackTicker() {
             L"NAV_PRESENT", L"source=handoff elapsedMs=" +
                 std::to_wstring(NavigationInputElapsedMs()) + L" path=" + path);
         // Handoff is only a presentation ownership transfer. Native/detail
-        // admission still belongs to the one settled-promotion authority.
-        if (!navigationState_.fast) PromoteSettledBrowsePreviewIfNeeded();
+        // admission is resumed by the post-first-paint housekeeping message.
         fasticc::AppendDiagnosticLog(
             L"NAV_PREFETCH_HANDOFF",
             L"commit elapsedMs=" + std::to_wstring(elapsed) +
@@ -37944,13 +37951,8 @@ void RefreshUiFeedbackTicker() {
             if (image->displayProxy) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
-                // Cached first paint must use the same settle authority as a
-                // freshly decoded proxy. This may request a better viewport proxy,
-                // admit idle Native, or do nothing; LoadCurrent no longer owns a
-                // second format-specific Native timer.
-                if (!navigationState_.fast) {
-                    PromoteSettledBrowsePreviewIfNeeded();
-                }
+                // Cached first paint must reach WM_PAINT before any quality
+                // promotion. Post-first-paint housekeeping owns that continuation.
             }
             return;
         }
