@@ -7,6 +7,7 @@ browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8
 browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
 browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
+diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
@@ -264,6 +265,20 @@ else:
          'THREADENTRY32' not in pipeline_snapshot and
          'processThreads=' not in pipeline_snapshot,
          'navigation diagnostics reintroduced a process-wide thread snapshot on the UI hot path')
+
+append_log_start = diagnostics.find('void AppendDiagnosticLog(')
+append_log_end = diagnostics.find('void PrepareCurrentThreadCrashDiagnostics()', append_log_start)
+if append_log_start < 0 or append_log_end < 0:
+    failures.append('AppendDiagnosticLog missing')
+else:
+    append_log = diagnostics[append_log_start:append_log_end]
+    need('HANDLE gLogFile = INVALID_HANDLE_VALUE;' in diagnostics and
+         'std::wstring gLogFilePath;' in diagnostics,
+         'diagnostics lost its process-lifetime append-handle state')
+    need('if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path)' in append_log and
+         'gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA' in append_log and
+         'WriteFile(gLogFile,' in append_log,
+         'verbose diagnostics reopened Qiewer.log for every navigation line')
 
 
 prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
