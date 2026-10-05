@@ -349,27 +349,22 @@ constexpr JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdg
     if (maximumEdge == 0u || sourceEdge <= maximumEdge) return {};
 
     constexpr std::uint64_t kNearTargetPercent = 90u;
-    const std::uint64_t target = maximumEdge;
-    const auto scaledEdge = [sourceEdge](unsigned int numerator) constexpr {
-        return (static_cast<std::uint64_t>(sourceEdge) * numerator + 7u) / 8u;
-    };
-    const auto reachesTarget = [target](std::uint64_t candidate) constexpr {
-        return candidate >= target;
-    };
-    const auto isNearTarget = [target](std::uint64_t candidate) constexpr {
-        return candidate * 100u >= target * kNearTargetPercent;
-    };
+    const std::uint64_t nearTargetThreshold =
+        static_cast<std::uint64_t>(maximumEdge) * kNearTargetPercent;
 
-    const std::uint64_t oneEighth = scaledEdge(1u);
-    if (reachesTarget(oneEighth)) return JpegScaleFraction{1u, 8u};
+    const std::uint64_t oneEighth =
+        (static_cast<std::uint64_t>(sourceEdge) + 7u) / 8u;
+    if (oneEighth >= maximumEdge) return JpegScaleFraction{1u, 8u};
 
-    const std::uint64_t oneQuarter = scaledEdge(2u);
-    if (reachesTarget(oneQuarter) || isNearTarget(oneQuarter)) {
+    const std::uint64_t oneQuarter =
+        (static_cast<std::uint64_t>(sourceEdge) * 2u + 7u) / 8u;
+    if (oneQuarter >= maximumEdge || oneQuarter * 100u >= nearTargetThreshold) {
         return JpegScaleFraction{2u, 8u};
     }
 
-    const std::uint64_t oneHalf = scaledEdge(4u);
-    if (reachesTarget(oneHalf) || isNearTarget(oneHalf)) {
+    const std::uint64_t oneHalf =
+        (static_cast<std::uint64_t>(sourceEdge) * 4u + 7u) / 8u;
+    if (oneHalf >= maximumEdge || oneHalf * 100u >= nearTargetThreshold) {
         return JpegScaleFraction{4u, 8u};
     }
 
@@ -382,7 +377,6 @@ static_assert(ChooseScaleFraction(6000u, 3840u).numerator == 8u,
     "materially undersized 1/2 decode must fall back to full resolution");
 static_assert(ChooseScaleFraction(6000u, 1500u).numerator == 2u,
     "quarter-scale decode should remain available for smaller viewports");
-
 
 bool DecodeOpenedJpeg(
     jpeg_decompress_struct& info,
