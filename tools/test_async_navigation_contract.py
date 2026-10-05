@@ -265,9 +265,21 @@ else:
          'ViewportReady cache-hit navigation does not preserve/reuse the existing prefetch working set')
     handoff_branch_start = load.find('if (preserveTargetPrefetch) {')
     handoff_branch_end = load.find('} else if (navigationCachedViewport) {', handoff_branch_start)
-    need(handoff_branch_start >= 0 and handoff_branch_end > handoff_branch_start and
-         'QueueAdjacentPrefetch();' not in load[handoff_branch_start:handoff_branch_end],
-         'in-flight ViewportReady handoff still queues neighbour work before the target first paint')
+    handoff_branch = load[handoff_branch_start:handoff_branch_end] if (
+        handoff_branch_start >= 0 and handoff_branch_end > handoff_branch_start) else ''
+    need(handoff_branch and
+         'imageLoad_.SetForegroundActive(true);' in handoff_branch and
+         'imageLoad_.SetForegroundActive(false);' not in handoff_branch and
+         'QueueAdjacentPrefetch();' not in handoff_branch,
+         'in-flight ViewportReady handoff no longer fences speculative neighbours until first paint')
+    handoff_wait_start = load.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())')
+    handoff_wait_end = load.find('const bool quickPreview =', handoff_wait_start)
+    handoff_wait = load[handoff_wait_start:handoff_wait_end] if (
+        handoff_wait_start >= 0 and handoff_wait_end > handoff_wait_start) else ''
+    need(handoff_wait and
+         'imageLoad_.SetForegroundActive(true);' in handoff_wait and
+         'imageLoad_.SetForegroundActive(false);' not in handoff_wait,
+         'ViewportReady handoff releases the speculative scheduling fence before commit')
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
