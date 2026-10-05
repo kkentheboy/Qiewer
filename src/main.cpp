@@ -279,6 +279,10 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
 constexpr UINT kBrowseSettleDelayMs = 340;
+// Native/detail work is never part of neighbour viewport prefetch. Only the
+// currently displayed file may enter the full-resolution lane after this quiet
+// period; explicit 100%/detail demand bypasses the delay.
+constexpr UINT kSettledNativeUpgradeDelayMs = 800;
 constexpr UINT kFastBrowseTransientSampleMaxAgeMs = 240;
 constexpr UINT kRightLoopSelectionVeilFadeDurationMs = 120;
 constexpr UINT kButtonPrevious = 1001;
@@ -16294,6 +16298,15 @@ void RefreshUiFeedbackTicker() {
         return companion ? *companion : path;
     }
 
+    std::wstring RawViewportJpegCompanionPath(const std::wstring& rawPath) const {
+        if (!IsRawExtension(rawPath)) return {};
+        const std::filesystem::path value(rawPath);
+        const auto stem = LogicalCacheKey((value.parent_path() / value.stem()).wstring());
+        const auto companion = folderBrowse_.FindRasterCompanionByStem(stem);
+        if (!companion || !HasExtension(*companion, {L".jpg", L".jpeg"})) return {};
+        return *companion;
+    }
+
     LogicalPathKey LogicalCacheKey(const std::wstring& path) const {
         if (fasticc::EditWorkspaceRuntime::IsGpuPreviewKey(path))
             return LogicalPathKey::PresentationToken(path);
@@ -30385,6 +30398,16 @@ void RefreshUiFeedbackTicker() {
                 qiewer::integration::BrowseRoute::QiewerRaster;
     }
 
+    bool ViewportPrefetchPolicy(const std::wstring& path) const {
+        // PDF owns a separate document worker/cache and never enters this lane.
+        // Format-specific decoders remain responsible for HOW they satisfy the
+        // request; browse/prefetch owns only the common ViewportReady target.
+        return !SequenceActive() && !HasExtension(path, {L".gif", L".apng"}) &&
+            !fasticc::IsPdfDocumentPath(path) &&
+            qiewer::integration::DecideBrowseRoute(path, false).route ==
+                qiewer::integration::BrowseRoute::QiewerRaster;
+    }
+
     bool RasterReadyForViewport(const std::shared_ptr<DecodedImage>& image) const {
         if (!image || image->IsAnimated() || image->animationSource || image->progressiveDraft ||
             image->displayPixels.empty() || image->sequenceProxy || image->editPreview) return false;
@@ -30416,8 +30439,9 @@ void RefreshUiFeedbackTicker() {
                     });
             if (!ordered && !localIndex) continue;
             const auto& path = ordered ? *ordered : files_[*localIndex];
-            // Other formats retain their capability-specific decode rules.
-            if (!OrdinaryRasterViewportPolicy(path)) continue;
+            // Native/detail work yields to every neighbour that participates in
+            // the shared ViewportReady contract, regardless of decoder format.
+            if (!ViewportPrefetchPolicy(path)) continue;
             const auto identity = CachedFolderIdentity(path);
             const auto cached = imageCache_.LookupCpuImage(LogicalCacheKey(path), identity).image;
             // Stage 6 current authority is strict: every existing ordinary-raster
@@ -30443,7 +30467,7 @@ void RefreshUiFeedbackTicker() {
         if (fasticc::CanStartIdleRasterNative(RasterReadyForViewport(currentImage_),
                 ImmediateRasterNeighboursReady(), navigationState_.fast || navigationHeldKey_ != 0,
                 imageLoad_.IsForegroundActive(), idle)) {
-            ArmCurrentFullUpgrade(800u, 0u, true);
+            ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u, true);
         }
     }
 
@@ -30479,6 +30503,9 @@ void RefreshUiFeedbackTicker() {
         if (path.empty()) return false;
         const auto route = qiewer::integration::DecideBrowseRoute(path, false);
         if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) return false;
+        if (fitMode_ && ViewportPrefetchPolicy(path) && RasterReadyForViewport(currentImage_)) {
+            return false;
+        }
 
         const UINT currentEdge = currentImage_->maximumDecodedEdge != 0u
             ? currentImage_->maximumDecodedEdge
@@ -30573,12 +30600,10 @@ void RefreshUiFeedbackTicker() {
             // intentionally heavyweight document render rather than raster detail.
             if (CurrentSettledProxyNeedsNativeUpgrade() &&
                 !ScheduleCurrentNativeCacheHitIfAvailable()) {
-                // RAW full development is materially heavier than an embedded-preview
-                // first frame. Give rapid JPG/RAW folder navigation time to move on
-                // before starting work that would immediately be cancelled again.
-                const UINT nativeUpgradeDelayMs =
-                    currentImage_ && currentImage_->fromRawPreview ? 800u : 250u;
-                ArmCurrentFullUpgrade(nativeUpgradeDelayMs, 0u);
+                // One settle policy owns Native/Full admission. Neighbour
+                // prefetch never enters this lane, and format decoders do not
+                // choose their own browse timing.
+                ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u);
             }
             return;
         }
@@ -31853,9 +31878,17 @@ void RefreshUiFeedbackTicker() {
             assetKeys.insert(ThumbnailAssetKey(path));
         }
         if (pathKeys.empty()) return;
+        // A RAW viewport alias may share the exact decoded JPG payload. Evict the
+        // derived RAW cache entry when its sibling JPG changes, but do not
+        // invalidate the unchanged RAW file identity itself.
+        std::unordered_set<LogicalPathKey> cachePathKeys = pathKeys;
+        for (const std::wstring& path : paths) {
+            const std::wstring rawAlias = RawAliasForRasterPath(path);
+            if (!rawAlias.empty()) cachePathKeys.insert(LogicalCacheKey(rawAlias));
+        }
         for (const auto& key : pathKeys) folderBrowse_.InvalidateFolderIdentity(key);
         const auto pathMatches = [&](const LogicalPathKey& candidate) {
-            return pathKeys.find(candidate) != pathKeys.end();
+            return cachePathKeys.find(candidate) != cachePathKeys.end();
         };
         const auto thumbnailMatches = [&](const LogicalPathKey& candidate) {
             return pathMatches(candidate) || assetKeys.find(ThumbnailAssetKey(candidate.DisplayPath())) != assetKeys.end();
@@ -37729,16 +37762,12 @@ void RefreshUiFeedbackTicker() {
             if (image->displayProxy) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
-                // A cached proxy is immediately suitable for interaction. Native
-                // quality is scheduled only after the target settles, so a cache
-                // hit never blocks first paint but also no longer remains the
-                // permanent quality ceiling until the user zooms.
+                // Cached first paint must use the same settle authority as a
+                // freshly decoded proxy. This may request a better viewport proxy,
+                // admit idle Native, or do nothing; LoadCurrent no longer owns a
+                // second format-specific Native timer.
                 if (!navigationState_.fast) {
-                    // A cached RAW preview is already interactive. Avoid launching
-                    // RAW_FULL in the same 170-300 ms window used by rapid manual
-                    // navigation; ordinary raster proxies keep the existing delay.
-                    const UINT nativeUpgradeDelayMs = image->fromRawPreview ? 800u : 250u;
-                    ArmCurrentFullUpgrade(nativeUpgradeDelayMs, 0u);
+                    PromoteSettledBrowsePreviewIfNeeded();
                 }
             }
             return;
@@ -38630,7 +38659,7 @@ void RefreshUiFeedbackTicker() {
                  SamePath(photoAssets_[candidateIndex].displayPath, files_[candidateIndex]))
                 ? photoAssets_[candidateIndex].displayPath
                 : files_[candidateIndex];
-            if (!OrdinaryRasterViewportPolicy(candidate)) continue;
+            if (!ViewportPrefetchPolicy(candidate)) continue;
 
             FileIdentityRecord identity{};
             std::shared_ptr<DecodedImage> image = GetCachedImage(candidate, false, &identity);
@@ -39976,7 +40005,7 @@ void RefreshUiFeedbackTicker() {
             } else {
                 imageLoad_.ClearRawActualSizeUpgrade();
             }
-            ArmCurrentFullUpgrade(250u, 0u);
+            ArmCurrentFullUpgrade(0u, 0u);
         } else {
             imageLoad_.ClearRawActualSizeUpgrade();
         }
@@ -40018,7 +40047,7 @@ void RefreshUiFeedbackTicker() {
                 } else {
                     imageLoad_.ClearRawActualSizeUpgrade();
                 }
-                ArmCurrentFullUpgrade(250u, 0u);
+                ArmCurrentFullUpgrade(0u, 0u);
             } else {
                 imageLoad_.ClearRawActualSizeUpgrade();
             }
@@ -56561,6 +56590,11 @@ void StartCustomCompression() {
         imageLoad_.SchedulePendingFullUpgrade(
             path, generation, maximumEdge, contentMutationRevision_, idleDetailCache);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
+        if (delayMs == 0u) {
+            // Explicit source-pixel demand (100%/detail) is not browse-idle work.
+            DispatchPendingFullUpgrade();
+            return;
+        }
         if (SetTimer(hwnd_, kIdleFullUpgradeTimerId, std::max<UINT>(250u, delayMs), nullptr) == 0u &&
             !zoomAnimating_) {
             // A failed idle timer must not strand a proxy forever. During zoom,
@@ -57270,7 +57304,12 @@ void StartCustomCompression() {
                             },
                             [rawWorker, burstOnlyRasterWorker, visibleThumbnailBypassWorker](const PrefetchRequest& item) {
                                 if (visibleThumbnailBypassWorker && item.parallelThumbnail) return true;
-                                const bool itemRaw = IsRawExtension(item.path);
+                                // A RAW target backed by an indexed sibling JPEG
+                                // is raster work. Keep the RAW worker free for
+                                // embedded/LibRaw paths and let the raster lane
+                                // reuse/decode the JPEG exactly once.
+                                const bool itemRaw = IsRawExtension(item.path) &&
+                                    item.viewportSourcePath.empty();
                                 return rawWorker
                                     ? itemRaw
                                     : (!itemRaw && (!burstOnlyRasterWorker || item.sequenceProxy ||
@@ -57304,9 +57343,18 @@ void StartCustomCompression() {
                         } else {
                             cacheSatisfiesRequest = cachedRequest != nullptr;
                             if (cacheSatisfiesRequest && cachedRequest->displayProxy && !request.sequenceProxy) {
-                                const UINT cachedEdge = std::max(cachedRequest->width, cachedRequest->height);
-                                cacheSatisfiesRequest = request.maximumEdge != 0u &&
-                                    cachedEdge >= request.maximumEdge;
+                                if (request.fitViewportWidth != 0u && request.fitViewportHeight != 0u) {
+                                    cacheSatisfiesRequest = fasticc::RasterViewportReady(
+                                        cachedRequest->width, cachedRequest->height,
+                                        cachedRequest->sourceWidth ? cachedRequest->sourceWidth : 0u,
+                                        cachedRequest->sourceHeight ? cachedRequest->sourceHeight : 0u,
+                                        request.fitViewportWidth, request.fitViewportHeight);
+                                } else {
+                                    const UINT cachedEdge =
+                                        std::max(cachedRequest->width, cachedRequest->height);
+                                    cacheSatisfiesRequest = request.maximumEdge != 0u &&
+                                        cachedEdge >= request.maximumEdge;
+                                }
                             }
                         }
                         if (request.epoch != imageCache_.CurrentPrefetchEpoch() || cacheSatisfiesRequest ||
@@ -57358,6 +57406,83 @@ void StartCustomCompression() {
                                     decoded = SUCCEEDED(DecodePath(
                                         factory, request.path, profile, image, request.maximumEdge,
                                         request.sequenceProxy, true, cancelled, {}, false, &prefetchRawAuthority,
+                                        request.fitViewportWidth, request.fitViewportHeight)) && image;
+                                }
+                            } else if (!request.viewportSourcePath.empty()) {
+                                // The request remains owned by the RAW logical
+                                // target. The sibling JPEG is only a physical
+                                // ViewportReady source and is never promoted to
+                                // RAW Native/Full authority.
+                                const FileIdentityRecord sourceIdentityBefore = QueryFileIdentity(
+                                    request.viewportSourcePath,
+                                    fasticc::FileIdentityQuerySite::DecodeBefore);
+                                if (sourceIdentityBefore.valid) {
+                                    const auto sourceCached = imageCache_.LookupInteractiveDisplayProxy(
+                                        request.viewportSourceKey, sourceIdentityBefore);
+                                    if (sourceCached.image &&
+                                        fasticc::RasterViewportReady(
+                                            sourceCached.image->width, sourceCached.image->height,
+                                            sourceCached.image->sourceWidth,
+                                            sourceCached.image->sourceHeight,
+                                            request.fitViewportWidth, request.fitViewportHeight)) {
+                                        image = sourceCached.image;
+                                        decoded = true;
+                                        fasticc::AppendDiagnosticLogVerbose(
+                                            L"VIEWPORT_PROXY",
+                                            L"source=sibling_jpeg cache=1 raw=" + request.path +
+                                            L" sourcePath=" + request.viewportSourcePath);
+                                    }
+                                }
+                                if (!decoded && !cancelled()) {
+                                    image.reset();
+                                    decoded = SUCCEEDED(DecodePath(
+                                        factory, request.viewportSourcePath, profile, image,
+                                        request.maximumEdge, false, true, cancelled, {}, false, nullptr,
+                                        request.fitViewportWidth, request.fitViewportHeight)) && image;
+                                    if (decoded && image) {
+                                        const UINT sourceWidth =
+                                            image->sourceWidth == 0u ? image->width : image->sourceWidth;
+                                        const UINT sourceHeight =
+                                            image->sourceHeight == 0u ? image->height : image->sourceHeight;
+                                        image->displayProxy = image->displayProxy ||
+                                            sourceWidth > image->width || sourceHeight > image->height;
+                                        if (image->displayProxy) {
+                                            image->maximumDecodedEdge =
+                                                std::max(image->width, image->height);
+                                            const FileIdentityRecord sourceIdentityAfter = QueryFileIdentity(
+                                                request.viewportSourcePath,
+                                                fasticc::FileIdentityQuerySite::DecodeAfter);
+                                            if (sourceIdentityBefore.valid && sourceIdentityAfter.valid &&
+                                                SameFileIdentity(sourceIdentityBefore, sourceIdentityAfter)) {
+                                                const LogicalPathKey sourceKey =
+                                                    sourceIdentityAfter.logicalPathKey.empty()
+                                                    ? request.viewportSourceKey
+                                                    : sourceIdentityAfter.logicalPathKey;
+                                                imageCache_.StoreCpuImage(
+                                                    sourceKey, image, sourceIdentityAfter, false);
+                                                fasticc::AppendDiagnosticLogVerbose(
+                                                    L"VIEWPORT_PROXY",
+                                                    L"source=sibling_jpeg cache=0 raw=" + request.path +
+                                                    L" sourcePath=" + request.viewportSourcePath);
+                                            } else {
+                                                decoded = false;
+                                                image.reset();
+                                            }
+                                        } else {
+                                            // Do not alias a Native JPG payload as
+                                            // RAW Native. Small/full JPEGs fall
+                                            // back to the RAW preview contract.
+                                            decoded = false;
+                                            image.reset();
+                                        }
+                                    }
+                                }
+                                if (!decoded && !cancelled()) {
+                                    image.reset();
+                                    decoded = SUCCEEDED(DecodePath(
+                                        factory, request.path, profile, image, request.maximumEdge,
+                                        request.sequenceProxy, true, cancelled, {}, false,
+                                        &prefetchRawAuthority,
                                         request.fitViewportWidth, request.fitViewportHeight)) && image;
                                 }
                             } else {
@@ -57452,6 +57577,8 @@ void StartCustomCompression() {
                                     const bool largeRaster =
                                         (std::max)(sourceWidth, sourceHeight) >= 3840u;
                                     const bool ordinaryRaster = OrdinaryRasterViewportPolicy(request.path);
+                                    const bool viewportPrepared =
+                                        request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
                                     const std::uint64_t readyTick = GetTickCount64();
                                     const std::uint64_t queuedElapsed =
                                         request.queuedTick != 0u && readyTick >= request.queuedTick
@@ -57461,7 +57588,7 @@ void StartCustomCompression() {
                                             fasticc::PerformanceStage::LargeRasterViewportReady,
                                             static_cast<double>(queuedElapsed));
                                     }
-                                    if (ordinaryRaster) {
+                                    if (viewportPrepared) {
                                         fasticc::AppendDiagnosticLogVerbose(
                                             L"VIEWPORT_PREFETCH_READY",
                                             L"elapsedMs=" + std::to_wstring(queuedElapsed) +
@@ -57722,8 +57849,10 @@ void StartCustomCompression() {
 
         for (auto iterator = rasterCandidates.rbegin(); iterator != rasterCandidates.rend(); ++iterator) {
             const std::wstring& candidate = *iterator;
-            const UINT requestedEdge = !thumbnailRequest && !sequenceProxy && OrdinaryRasterViewportPolicy(candidate)
-                ? RasterViewportDecodeEdge() : maximumEdge;
+            const bool viewportRequest =
+                !thumbnailRequest && !sequenceProxy && ViewportPrefetchPolicy(candidate);
+            const UINT requestedEdge = viewportRequest
+                ? ForegroundPreviewEdgeForPath(candidate) : maximumEdge;
             bool cachedSatisfies = false;
             if (thumbnailRequest) {
                 std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
@@ -57732,14 +57861,17 @@ void StartCustomCompression() {
                     thumbnailCached->second.image &&
                     SameFileIdentity(CachedFolderIdentity(candidate), thumbnailCached->second.identity);
             } else {
-                const auto cached = imageCache_.LookupCpuImage(LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image;
+                const auto cached = imageCache_.LookupCpuImage(
+                    LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image;
                 cachedSatisfies = cached &&
                     (sequenceProxy || !cached->sequenceProxy) &&
                     !(cached->displayProxy && requestedEdge == 0u && !sequenceProxy);
-                if (cachedSatisfies && !sequenceProxy && requestedEdge > 0u && cached->displayProxy) {
-                    const UINT cachedEdge = std::max(cached->width, cached->height);
-                    cachedSatisfies = OrdinaryRasterViewportPolicy(candidate)
-                        ? RasterReadyForViewport(cached) : cachedEdge >= requestedEdge;
+                if (cachedSatisfies && viewportRequest) {
+                    cachedSatisfies = RasterReadyForViewport(cached);
+                } else if (cachedSatisfies && !sequenceProxy && requestedEdge > 0u &&
+                           cached->displayProxy) {
+                    cachedSatisfies =
+                        std::max(cached->width, cached->height) >= requestedEdge;
                 }
             }
             PrefetchRequest request{
@@ -57749,17 +57881,24 @@ void StartCustomCompression() {
                     epoch,
                     parallelThumbnail,
                     batchTicket, LogicalCacheKey(candidate)};
-            if (!thumbnailRequest && !sequenceProxy && OrdinaryRasterViewportPolicy(candidate)) {
+            if (viewportRequest) {
                 request.fitViewportWidth = fitViewportWidth;
                 request.fitViewportHeight = fitViewportHeight;
+                request.viewportSourcePath = RawViewportJpegCompanionPath(candidate);
+                if (!request.viewportSourcePath.empty()) {
+                    request.viewportSourceKey = LogicalCacheKey(request.viewportSourcePath);
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"VIEWPORT_PROXY_PLAN",
+                        L"source=sibling_jpeg raw=" + candidate +
+                        L" sourcePath=" + request.viewportSourcePath);
+                }
             }
             const bool queued = imageCache_.QueuePrefetchCandidate(
                 std::move(request),
                 cachedSatisfies,
                 nowTick,
                 maximumPendingPrefetch);
-            if (queued && !thumbnailRequest && !sequenceProxy &&
-                OrdinaryRasterViewportPolicy(candidate)) {
+            if (queued && viewportRequest) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"VIEWPORT_PREFETCH_QUEUED",
                     L"edge=" + std::to_wstring(requestedEdge) + L" path=" + candidate);

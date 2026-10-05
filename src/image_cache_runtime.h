@@ -39,6 +39,11 @@ struct PrefetchRequest {
     std::uint64_t queuedTick = 0u;
     std::uint32_t fitViewportWidth = 0u;
     std::uint32_t fitViewportHeight = 0u;
+    // Optional alternate physical source for a logical viewport target. This is
+    // scheduler provenance only: path/key above remain the file the user is
+    // navigating to. RAW may point here at its indexed same-stem camera JPEG.
+    std::wstring viewportSourcePath;
+    LogicalPathKey viewportSourceKey;
 };
 
 struct PrefetchInFlightState {
