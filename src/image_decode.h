@@ -23,6 +23,8 @@ struct ImageDecodeRequest {
     bool preferEmbeddedPsdPreview = false;
     std::function<bool()> shouldCancel;
     std::function<void(std::shared_ptr<DecodedImage>)> onProgressiveDraft;
+    UINT fitViewportWidth = 0u;
+    UINT fitViewportHeight = 0u;
 };
 
 struct ImageDecodeResult {
