@@ -37720,6 +37720,7 @@ void RefreshUiFeedbackTicker() {
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+        KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
         CancelPendingFullUpgrade();
         // The deferred prefetch belongs to the presentation that armed it.
@@ -38963,7 +38964,12 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ArmSettledBrowseGpuHotRingWarm() {
-        if (shuttingDown_.load() || navigationState_.fast || navigationHeldKey_ != 0) return;
+        if (shuttingDown_.load()) return;
+        // Always retire an older centre's timer first. A fresh discrete step can
+        // arrive after the previous centre armed GPU warming but before WM_TIMER
+        // is dispatched; leaving that timer alive would bypass the new quiet gate.
+        KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
+        if (navigationState_.fast || navigationHeldKey_ != 0) return;
         const ULONGLONG now = GetTickCount64();
         if (navigationState_.lastTickMs != 0u && now >= navigationState_.lastTickMs &&
             now - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs) {
@@ -38973,7 +38979,6 @@ void RefreshUiFeedbackTicker() {
             // a speculative upload into the interaction-critical window.
             return;
         }
-        KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         // Queue GPU hot-ring work as a low-priority timer rather than uploading
         // several speculative neighbours inline on the UI thread.
         SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);
@@ -38986,6 +38991,11 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.IsForegroundActive() || imageCache_.IsViewportPrefetchPaused() ||
             zoomAnimating_ || panning_ || files_.empty() || currentIndex_ >= files_.size() ||
             CurrentFileUsesStandaloneViewer()) {
+            return 0u;
+        }
+        const ULONGLONG warmNow = GetTickCount64();
+        if (navigationState_.lastTickMs != 0u && warmNow >= navigationState_.lastTickMs &&
+            warmNow - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs) {
             return 0u;
         }
 
