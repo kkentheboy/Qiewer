@@ -38555,8 +38555,12 @@ void RefreshUiFeedbackTicker() {
             }
         SetWorkspaceMode(enabled ? WorkspaceMode::Sequence : WorkspaceMode::Normal);
         imageCache_.SequenceBudgetMode().store(enabled);
+        // Sequence starts from the conservative normal floor until its real
+        // frame window raises the item limit. On exit, do not overwrite the
+        // hardware-adaptive normal limit that UpdateResourceBudgetQuotas()
+        // restores for this machine.
+        if (enabled) cacheItemLimit_.store(kNormalCacheItemLimit);
         UpdateResourceBudgetQuotas();
-        cacheItemLimit_.store(kNormalCacheItemLimit);
         sequenceSession_.ResetPlaybackSession();
         sequenceSession_.MarkResidencyIncomplete();
         lastSequenceControlTick_ = 0;
