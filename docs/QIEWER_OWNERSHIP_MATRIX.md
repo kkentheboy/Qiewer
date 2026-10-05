@@ -146,10 +146,11 @@ Resource-pressure clarification:
   `ResourceBudgetCoordinator` and Native admission.  Periodic observation
   refreshes that quota before sampling usage, so a stationary view can trigger
   reclaim after available memory falls.
-- Soft reclaim drops Native first, then unprotected and distant prefetch
-  paths, and releases non-current +/-1 Viewport Ready neighbours only after
-  those lower-value candidates are exhausted.  Hard reclaim follows the same
-  safe ordering without treating neighbours as a permanent floor.  Current
+- Soft reclaim drops Native first, then unprotected and distant/warm-window
+  prefetch paths, and releases non-current hot-ring Viewport Ready neighbours
+  (current ordinary-raster policy: existing N+/-1 and N+/-2) only after those
+  lower-value candidates are exhausted. Hard reclaim follows the same safe
+  ordering without treating hot-ring neighbours as a permanent floor. Current
   cache and active-presentation paths remain protected in either mode.  A current
   oversized payload is preserved and reports `TrimOutcome.stillOverBytes`.
 - During cooperative foreground upload, `ViewerApp` marks the complete bitmap

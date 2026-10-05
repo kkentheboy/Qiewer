@@ -383,8 +383,8 @@ public:
         // 2. Whole-path/proxy eviction when bytes still exceed limit (fixes the all-proxy break gap).
         // Eviction order:
         //   Tier 1: Unprotected, non-neighbour entries (ordinary LRU).
-        //   Tier 2: Protected distant prefetch (e.g. +2 in protectedCachePaths_ but not neighbourCachePaths_).
-        //   Tier 3: Non-current +/-1 neighbour Viewport Ready entries after
+        //   Tier 2: Protected distant/warm-window prefetch outside the current hot ring.
+        //   Tier 3: Non-current hot-ring neighbour (current policy: N+/-1 and N+/-2) Viewport Ready entries after
         //           lower-value entries are exhausted.  Soft pressure may
         //           release them under residual overage; Hard uses the same
         //           ordering without treating neighbours as a floor.
@@ -412,7 +412,7 @@ public:
                 }
                 if (bestCandidate != cpuCache_.end()) return bestCandidate;
 
-                // Tier 2: Protected distant prefetch (not +/-1 neighbour)
+                // Tier 2: Protected distant/warm-window prefetch outside the hot ring
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (isCurrentOrActive(iterator->first)) continue;
                     const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
@@ -426,7 +426,7 @@ public:
                 }
                 if (bestCandidate != cpuCache_.end()) return bestCandidate;
 
-                // Tier 3: +/-1 neighbour Viewport Ready after lower-value
+                // Tier 3: Hot-ring neighbour Viewport Ready after lower-value
                 // entries.  Neighbours are a priority, not a permanent pin.
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (isCurrentOrActive(iterator->first)) continue;
