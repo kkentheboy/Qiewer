@@ -263,6 +263,8 @@ int main() {
     request.key = K(L"prefetch-a");
     request.epoch = runtime.CurrentPrefetchEpoch();
     request.maximumEdge = 720u;
+    request.fitViewportWidth = 1280u;
+    request.fitViewportHeight = 720u;
     assert(runtime.QueuePrefetchCandidate(
         request, false, 0u, 8u));
     assert(runtime.PendingPrefetchCount() == 1u);
@@ -275,6 +277,9 @@ int main() {
     assert(runtime.TryBeginPrefetch(taken));
     assert(runtime.InFlightPrefetchCount() == 1u);
     assert(runtime.IsPrefetchPathInFlight(taken.key, taken.epoch));
+    assert(runtime.IsViewportPrefetchPathInFlight(taken.key, taken.epoch));
+    assert(runtime.IsViewportPrefetchPathAnyEpochInFlight(taken.key));
+    assert(!runtime.IsViewportPrefetchPathInFlight(taken.key, taken.epoch + 1u));
     runtime.CompletePrefetchInFlight(taken.key, taken.epoch);
     assert(runtime.InFlightPrefetchCount() == 0u);
 
