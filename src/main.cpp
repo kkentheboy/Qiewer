@@ -9273,7 +9273,7 @@ private:
                                 L" ext=" + extension + L" path=" + targetPath);
                             if (NavigationPrefetchHandoffCurrent()) {
                                 const bool targetStillInFlight =
-                                    imageCache_.IsPrefetchPathAnyEpochInFlight(
+                                    imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
                                         LogicalCacheKey(navigationPrefetchHandoffPath_));
                                 if (!targetStillInFlight || elapsed >= 600u) {
                                     const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
@@ -38776,7 +38776,7 @@ void RefreshUiFeedbackTicker() {
     void HandlePrefetchFailed() {
         imageCache_.ClearPrefetchNotificationPending(true);
         if (NavigationPrefetchHandoffCurrent() &&
-            !imageCache_.IsPrefetchPathAnyEpochInFlight(
+            !imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
                 LogicalCacheKey(navigationPrefetchHandoffPath_))) {
             const std::wstring failedPath = navigationPrefetchHandoffPath_;
             ClearNavigationPrefetchHandoff();
