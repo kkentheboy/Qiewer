@@ -34942,6 +34942,9 @@ void RefreshUiFeedbackTicker() {
         if (workspaceMode_ != WorkspaceMode::Normal || files_.empty() || currentIndex_ >= files_.size()) return;
         const std::wstring path = CurrentSourcePath();
         if (path.empty()) return;
+        // Raster navigation keeps PreviewCore off the first-frame path. An
+        // explicit PBR command is the correct point to synchronize the host.
+        advancedPreviewHost_.OnCurrentFileChanged(path, imageLoad_.CurrentGeneration());
         std::wstring error;
         if (!advancedPreviewHost_.EnsureSurface(ImageCanvasRect(), error)) {
             if (!error.empty()) ShowToast(error, 1800u);
@@ -37757,11 +37760,28 @@ void RefreshUiFeedbackTicker() {
         // Qiewer's imageLoad_.CurrentGeneration() is the only authority for PreviewCore too.
         // Clear/hide the previous Preview presentation immediately, then allow
         // only extension/header probes until this generation becomes settled.
+        const bool previewHostWasActive =
+            advancedPreviewHost_.InteractiveContentActive() ||
+            advancedPreviewHost_.SurfaceVisible() ||
+            advancedPreviewBrowsePending_ || advancedPreviewActivationPending_ ||
+            modelStaticPreviewActive_ || modelRealtimeActivationPending_;
+        const auto previewRoute =
+            qiewer::integration::DecideBrowseRoute(requestedPath, navigationState_.fast);
         advancedPreviewBrowsePending_ = false;
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
-        advancedPreviewHost_.OnCurrentFileChanged(requestedPath, generation);
-        if (!requestedPath.empty()) advancedPreviewHost_.RequestProbe(requestedPath, generation);
+        // Ordinary host-raster browsing must not synchronously reset the
+        // PreviewCore/3D worker before a ViewportReady cache hit can present.
+        // Retarget only when the destination actually belongs to PreviewCore,
+        // or when a previous advanced presentation must be torn down.
+        if (previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||
+            previewHostWasActive) {
+            advancedPreviewHost_.OnCurrentFileChanged(requestedPath, generation);
+        }
+        if (!requestedPath.empty() &&
+            previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster) {
+            advancedPreviewHost_.RequestProbe(requestedPath, generation);
+        }
 
         if (files_.empty() || currentIndex_ >= files_.size()) {
             currentImage_.reset();
@@ -37795,7 +37815,6 @@ void RefreshUiFeedbackTicker() {
                     L" sequence=" + std::to_wstring(allowSequenceProxy ? 1 : 0) +
                     L" path=" + path);
         }
-        const auto previewRoute = qiewer::integration::DecideBrowseRoute(path, navigationState_.fast);
         if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder) {
             modelStaticPreviewActive_ = true;
             ArmDeferredFolderScanCommitFallback();
