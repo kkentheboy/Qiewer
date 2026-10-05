@@ -57687,9 +57687,11 @@ void StartCustomCompression() {
         }
 
         if (pdfResourceBudgetOwner_ == 0u) {
+            const std::size_t pdfCacheBudget = PdfCacheSoftQuotaBytes();
+            pdfRuntime_.SetCacheByteBudget(pdfCacheBudget);
             pdfResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
                 "viewer.pdf-cache",
-                PdfCacheSoftQuotaBytes(),
+                pdfCacheBudget,
                 [this]() { return pdfRuntime_.TotalCachedBytes(); },
                 [this](const fasticc::ResourcePressure& pressure) {
                     if (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -57722,9 +57724,11 @@ void StartCustomCompression() {
         }
 
         if (advancedPreview2dResourceBudgetOwner_ == 0u) {
+            const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaBytes();
+            advancedPreviewHost_.SetMaxRetained2DCpuBytes(retained2dBudget);
             advancedPreview2dResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
                 "advanced-preview.retained-2d",
-                AdvancedPreviewRetained2DSoftQuotaBytes(),
+                retained2dBudget,
                 [this]() { return advancedPreviewHost_.Retained2DCpuBytes(); },
                 [this](const fasticc::ResourcePressure& pressure) {
                     if (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -57766,7 +57770,9 @@ void StartCustomCompression() {
             resourceBudgetCoordinator_.UpdateSoftQuota(thumbnailResourceBudgetOwner_, thumbnailByteLimit);
         }
         if (pdfResourceBudgetOwner_ != 0u) {
-            resourceBudgetCoordinator_.UpdateSoftQuota(pdfResourceBudgetOwner_, PdfCacheSoftQuotaBytes());
+            const std::size_t pdfCacheBudget = PdfCacheSoftQuotaBytes();
+            pdfRuntime_.SetCacheByteBudget(pdfCacheBudget);
+            resourceBudgetCoordinator_.UpdateSoftQuota(pdfResourceBudgetOwner_, pdfCacheBudget);
         }
         if (compareResourceBudgetOwner_ != 0u) {
             const std::size_t compareBudget = std::max<std::size_t>(
@@ -57774,9 +57780,11 @@ void StartCustomCompression() {
             resourceBudgetCoordinator_.UpdateSoftQuota(compareResourceBudgetOwner_, compareBudget);
         }
         if (advancedPreview2dResourceBudgetOwner_ != 0u) {
+            const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaBytes();
+            advancedPreviewHost_.SetMaxRetained2DCpuBytes(retained2dBudget);
             resourceBudgetCoordinator_.UpdateSoftQuota(
                 advancedPreview2dResourceBudgetOwner_,
-                AdvancedPreviewRetained2DSoftQuotaBytes());
+                retained2dBudget);
         }
     }
 
