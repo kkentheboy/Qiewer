@@ -43,7 +43,7 @@ load_end = MAIN.index('void Navigate(int direction)', load_start)
 load = MAIN[load_start:load_end]
 boundary = load.index('const bool deferredPreviewOwnsPresentation =')
 deferred_branch = load.index(
-    'previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D',
+    'if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D)',
     boundary + 1)
 boundary_block = load[boundary:deferred_branch]
 assert 'currentImage_.reset();' in boundary_block, "deferred PreviewCore target must retire old host image"
