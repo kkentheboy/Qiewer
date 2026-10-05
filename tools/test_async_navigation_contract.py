@@ -39,6 +39,10 @@ need(expanded_timer_start >= 0 and expanded_timer_end > expanded_timer_start and
      'expanded prefetch timer does not resume CPU/GPU warm work after quiet settle')
 need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
      'RAW speculative prefetch expanded beyond one file ahead')
+need('if (settled && std::abs(offset) > 2 &&' in main and
+     'rawExtendedUsed++ >= rawAheadLimit' in main and
+     'rawAheadUsed' not in main,
+     'RAW rapid browsing no longer shares the same format-neutral 1/1 ViewportReady window')
 need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
      'imageCache_.SetPrefetchProtection(' in main,
      'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
