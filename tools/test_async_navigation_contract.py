@@ -73,6 +73,14 @@ need('GetCachedViewportImage(path, &identity)' in main and
      'GetCachedViewportImage(candidate, &identity)' in main,
      'navigation handoff/cache probe/GPU hot ring do not share the viewport-only selector')
 
+enqueue_start = main.find('void EnqueuePrefetchCandidates(')
+enqueue_end = main.find('void QueueProactiveFolderPrefetch()', enqueue_start)
+enqueue = main[enqueue_start:enqueue_end] if enqueue_start >= 0 and enqueue_end > enqueue_start else ''
+need(enqueue and
+     '} else if (viewportRequest) {' in enqueue and
+     'cachedSatisfies = GetCachedViewportImage(candidate) != nullptr;' in enqueue,
+     'viewport prefetch scheduling can still treat an oversized Native payload as ViewportReady')
+
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
 for forbidden in (
