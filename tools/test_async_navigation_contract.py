@@ -470,10 +470,11 @@ need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
      'browse GPU hot-ring low-priority timer is missing')
 need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
      'browse GPU hot-ring can batch more than one speculative upload per pump')
-need('now - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs' in main and
-     'warmNow - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs' in main and
-     'The expanded-prefetch timer will re-arm GPU hot-ring warming' in main,
-     'GPU hot-ring warming can run inside the 180 ms interaction-critical 1/1 window')
+need('const bool quietSettled =' in main and
+     'BuildSettledWorkingSetOffsets(direction, 1u, 1u)' in main and
+     'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' in main and
+     'During the first ~180 ms WarmSettledBrowseGpuHotRing limits itself to N+/-1' in main,
+     'GPU hot-ring no longer keeps N+/-1 warm before the 180 ms wider-set gate or expands too early')
 need('KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);' in load,
      'accepted navigation does not retire a stale GPU hot-ring timer from the previous centre')
 need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
