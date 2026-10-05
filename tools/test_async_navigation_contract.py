@@ -191,7 +191,7 @@ else:
          'direct navigation still resets cadence history instead of sharing it')
 
 deferred_start = main.find('previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D')
-deferred_end = main.find('FileIdentityRecord cachedIdentity{};', deferred_start)
+deferred_end = main.find('FileIdentityRecord cachedIdentity = navigationCachedIdentity;', deferred_start)
 if deferred_start < 0 or deferred_end < 0:
     failures.append('DeferredPreview2D browse path missing')
 else:
