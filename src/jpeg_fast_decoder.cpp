@@ -67,6 +67,8 @@ double JpegTraceMilliseconds(JpegTraceClock::time_point started) noexcept {
 struct JpegDecodeTrace {
     UINT requestedTargetEdge = 0u;
     UINT effectiveTargetEdge = 0u;
+    UINT fitViewportWidth = 0u;
+    UINT fitViewportHeight = 0u;
     UINT sourceWidth = 0u;
     UINT sourceHeight = 0u;
     UINT decodedWidth = 0u;
@@ -115,6 +117,8 @@ void EmitJpegDecodeTrace(
             L" cancelled=" + std::to_wstring(cancelled ? 1 : 0) +
             L" requestedTargetEdge=" + std::to_wstring(trace.requestedTargetEdge) +
             L" effectiveTargetEdge=" + std::to_wstring(trace.effectiveTargetEdge) +
+            L" viewport=" + std::to_wstring(trace.fitViewportWidth) + L"x" +
+                std::to_wstring(trace.fitViewportHeight) +
             L" source=" + std::to_wstring(trace.sourceWidth) + L"x" + std::to_wstring(trace.sourceHeight) +
             L" scale=" + std::to_wstring(trace.scaleNumerator) + L"/" + std::to_wstring(trace.scaleDenominator) +
             L" decoded=" + std::to_wstring(trace.decodedWidth) + L"x" + std::to_wstring(trace.decodedHeight) +
@@ -462,6 +466,35 @@ constexpr JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdg
     return {};
 }
 
+constexpr UINT FitViewportTargetEdge(
+    UINT sourceWidth,
+    UINT sourceHeight,
+    UINT viewportWidth,
+    UINT viewportHeight) noexcept {
+    if (sourceWidth == 0u || sourceHeight == 0u ||
+        viewportWidth == 0u || viewportHeight == 0u) {
+        return 0u;
+    }
+    const UINT sourceEdge = std::max(sourceWidth, sourceHeight);
+    if (sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) {
+        return sourceEdge;
+    }
+    const bool widthLimited =
+        static_cast<std::uint64_t>(viewportWidth) * sourceHeight <=
+        static_cast<std::uint64_t>(viewportHeight) * sourceWidth;
+    const std::uint64_t numerator = widthLimited ? viewportWidth : viewportHeight;
+    const std::uint64_t denominator = widthLimited ? sourceWidth : sourceHeight;
+    const std::uint64_t fitted =
+        (static_cast<std::uint64_t>(sourceEdge) * numerator + denominator - 1u) /
+        denominator;
+    return static_cast<UINT>(std::min<std::uint64_t>(sourceEdge, fitted));
+}
+
+static_assert(FitViewportTargetEdge(6000u, 4000u, 3800u, 2124u) == 3186u,
+    "3:2 camera JPEG fit edge must be height-limited on a 4K viewport");
+static_assert(FitViewportTargetEdge(4000u, 6000u, 2124u, 3800u) == 3186u,
+    "portrait fit edge must use the oriented source aspect ratio");
+
 static_assert(ChooseScaleFraction(6000u, 3240u).numerator == 4u,
     "4K-fit camera JPEG should accept the near-target 1/2 decode");
 static_assert(ChooseScaleFraction(6000u, 3840u).numerator == 8u,
@@ -476,10 +509,14 @@ bool DecodeOpenedJpeg(
     const std::function<bool()>& shouldCancel,
     FastJpegDecodeResult& output,
     const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight,
     JpegDecodeTrace* trace) {
     ScopedPerformanceStage timing(PerformanceStage::JpegDecode);
     if (trace) {
         trace->requestedTargetEdge = maximumEdge;
+        trace->fitViewportWidth = fitViewportWidth;
+        trace->fitViewportHeight = fitViewportHeight;
         trace->draftCallback = static_cast<bool>(onProgressiveDraft);
     }
     jpeg_save_markers(&info, JPEG_APP0 + 1, 0xFFFFu);
@@ -543,6 +580,11 @@ bool DecodeOpenedJpeg(
     if (onProgressiveDraft && effectiveMaximumEdge > kUltraLargeFirstPaintEdge &&
         sourcePixels > kUltraLargeForegroundPixels) {
         effectiveMaximumEdge = kUltraLargeFirstPaintEdge;
+    }
+    const UINT fitTargetEdge = FitViewportTargetEdge(
+        output.sourceWidth, output.sourceHeight, fitViewportWidth, fitViewportHeight);
+    if (fitTargetEdge != 0u && effectiveMaximumEdge != 0u) {
+        effectiveMaximumEdge = std::min(effectiveMaximumEdge, fitTargetEdge);
     }
     const JpegScaleFraction scale = ChooseScaleFraction(sourceEdge, effectiveMaximumEdge);
     info.scale_num = scale.numerator;
@@ -1014,9 +1056,23 @@ bool DecodeJpegFast(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft) {
+    return DecodeJpegFast(path, maximumEdge, shouldCancel, output, errorMessage,
+        onProgressiveDraft, 0u, 0u);
+}
+
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)path; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
+    (void)fitViewportWidth; (void)fitViewportHeight;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -1058,7 +1114,7 @@ bool DecodeJpegFast(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, &trace);
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
@@ -1118,7 +1174,7 @@ bool DecodeJpegFastMemory(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, &trace);
+        onProgressiveDraft, 0u, 0u, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);
