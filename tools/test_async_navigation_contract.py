@@ -73,6 +73,15 @@ need('GetCachedViewportImage(path, &identity)' in main and
      'GetCachedViewportImage(candidate, &identity)' in main,
      'navigation handoff/cache probe/GPU hot ring do not share the viewport-only selector')
 
+idle_neighbours_start = main.find('bool ImmediateRasterNeighboursReady()')
+idle_neighbours_end = main.find('void MaybeScheduleIdleRasterNative()', idle_neighbours_start)
+idle_neighbours = main[idle_neighbours_start:idle_neighbours_end] if (
+    idle_neighbours_start >= 0 and idle_neighbours_end > idle_neighbours_start) else ''
+need(idle_neighbours and
+     'GetCachedViewportImage(path)' in idle_neighbours and
+     'LookupCpuImage(' not in idle_neighbours,
+     'idle Native can start from an oversized neighbour Native payload before ViewportReady exists')
+
 enqueue_start = main.find('void EnqueuePrefetchCandidates(')
 enqueue_end = main.find('void QueueProactiveFolderPrefetch()', enqueue_start)
 enqueue = main[enqueue_start:enqueue_end] if enqueue_start >= 0 and enqueue_end > enqueue_start else ''
