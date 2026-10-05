@@ -724,6 +724,13 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchInFlight_.find(path) != prefetchInFlight_.end();
     }
+    bool IsViewportPrefetchPathInFlight(
+        const LogicalPathKey& path, std::uint64_t epoch) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchInFlight_.find(path);
+        return found != prefetchInFlight_.end() &&
+            found->second.epoch == epoch && found->second.viewportReadyRequest;
+    }
     bool IsViewportPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
