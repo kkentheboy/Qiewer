@@ -266,6 +266,16 @@ else:
          'processThreads=' not in pipeline_snapshot,
          'navigation diagnostics reintroduced a process-wide thread snapshot on the UI hot path')
 
+for hot_snapshot in (
+    'LogPipelineRuntimeSnapshot(L"browse-settle")',
+    'LogPipelineRuntimeSnapshot(L"browse-keyup-settle")',
+    'LogPipelineRuntimeSnapshot(L"presentation-commit")',
+    'LogPipelineRuntimeSnapshot(L"navigation-input")',
+    'LogPipelineRuntimeSnapshot(L"navigation-to-input")',
+):
+    need(hot_snapshot not in main,
+         f'full pipeline snapshot re-entered navigation/presentation hot path: {hot_snapshot}')
+
 append_log_start = diagnostics.find('void AppendDiagnosticLog(')
 append_log_end = diagnostics.find('void PrepareCurrentThreadCrashDiagnostics()', append_log_start)
 if append_log_start < 0 or append_log_end < 0:
