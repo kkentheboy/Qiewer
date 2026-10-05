@@ -323,8 +323,9 @@ if paint_start < 0 or paint_end < 0:
     failures.append('main WM_PAINT browse section missing')
 else:
     paint_block = main[paint_start:paint_end]
-    need('PostMessageW(hwnd_, kMessagePostPaintBrowseHousekeeping, 0u, 0);' in paint_block,
-         'WM_PAINT does not yield before browse housekeeping')
+    need('const std::uint64_t firstDrawHousekeepingToken =' in paint_block and
+         'static_cast<WPARAM>(firstDrawHousekeepingToken)' in paint_block,
+         'WM_PAINT post-first-paint housekeeping is not bound to the completed frame arm')
     need('QueueAdjacentPrefetch();' not in paint_block and
          'QueueTemporaryGroupPrefetch();' not in paint_block and
          'PromoteSettledBrowsePreviewIfNeeded();' not in paint_block,
@@ -336,12 +337,16 @@ if housekeeping_start < 0 or housekeeping_end < 0:
     failures.append('post-first-paint browse housekeeping handler missing')
 else:
     housekeeping = main[housekeeping_start:housekeeping_end]
-    need('if (!postPaintBrowsePrefetchPending_) return 0;' in housekeeping and
+    need('static_cast<std::uint64_t>(wParam) != postPaintBrowseHousekeepingToken_' in housekeeping and
          'postPaintBrowsePrefetchPending_ = false;' in housekeeping and
          'QueueAdjacentPrefetch();' in housekeeping and
          'QueueTemporaryGroupPrefetch();' in housekeeping and
          'PromoteSettledBrowsePreviewIfNeeded();' in housekeeping,
-         'post-first-paint browse housekeeping lost its stale guard or continuation work')
+         'post-first-paint browse housekeeping lost its generation-safe stale guard or continuation work')
+
+need('++postPaintBrowseHousekeepingToken_;' in main and
+     'std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;' in main,
+     'post-first-paint browse housekeeping token is not armed per foreground presentation')
 
 # Settled GPU hot-ring warming is speculative. It must never batch multiple
 # ViewportReady uploads inline on the UI thread ahead of input/paint.
