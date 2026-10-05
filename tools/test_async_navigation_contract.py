@@ -510,9 +510,9 @@ need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
 need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
      'browse GPU hot-ring can batch more than one speculative upload per pump')
 need('const bool quietSettled =' in main and
-     'BuildSettledWorkingSetOffsets(direction, 1u, 1u)' in main and
-     'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' in main and
-     'During the first ~180 ms WarmSettledBrowseGpuHotRing limits itself to N+/-1' in main,
+     'warmNow - navigationState_.lastTickMs >= kBrowseExpandedPrefetchSettleMs' in main and
+     '? fasticc::BuildSettledWorkingSetOffsets(direction, 2u, 2u)' in main and
+     ': fasticc::BuildSettledWorkingSetOffsets(direction, 1u, 1u);' in main,
      'GPU hot-ring no longer keeps N+/-1 warm before the 180 ms wider-set gate or expands too early')
 need('KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);' in load,
      'accepted navigation does not retire a stale GPU hot-ring timer from the previous centre')
