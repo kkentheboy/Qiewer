@@ -21720,6 +21720,17 @@ void RefreshUiFeedbackTicker() {
             memory.ullTotalPhys, memory.ullAvailPhys);
     }
 
+    size_t PdfCacheSoftQuotaBytes() const noexcept {
+        return std::max<size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
+    }
+
+    size_t AdvancedPreviewRetained2DSoftQuotaBytes() const noexcept {
+        return std::clamp<size_t>(
+            MaximumCacheBytes() / 8u,
+            32u * 1024u * 1024u,
+            128u * 1024u * 1024u);
+    }
+
     void ClearGpuFrameCache() {
         currentBitmapPayload_.reset();
         imageCache_.ClearGpuFrames([](ID2D1Bitmap* bitmap) {
@@ -37311,9 +37322,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void LoadCurrent(bool finalTargetFastFallback = false) {
-        const auto ownerWorkingSetShare = std::max<std::size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
-        pdfRuntime_.SetCacheByteBudget(ownerWorkingSetShare);
-        advancedPreviewHost_.SetMaxRetained2DCpuBytes(ownerWorkingSetShare);
+        pdfRuntime_.SetCacheByteBudget(PdfCacheSoftQuotaBytes());
+        advancedPreviewHost_.SetMaxRetained2DCpuBytes(AdvancedPreviewRetained2DSoftQuotaBytes());
         CapturePresentedGifViewState();
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
@@ -57677,10 +57687,9 @@ void StartCustomCompression() {
         }
 
         if (pdfResourceBudgetOwner_ == 0u) {
-            const auto ownerWorkingSetShare = std::max<std::size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
             pdfResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
                 "viewer.pdf-cache",
-                ownerWorkingSetShare,
+                PdfCacheSoftQuotaBytes(),
                 [this]() { return pdfRuntime_.TotalCachedBytes(); },
                 [this](const fasticc::ResourcePressure& pressure) {
                     if (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -57713,11 +57722,9 @@ void StartCustomCompression() {
         }
 
         if (advancedPreview2dResourceBudgetOwner_ == 0u) {
-            const std::size_t retained2dBudget = std::clamp<std::size_t>(
-                MaximumCacheBytes() / 8u, 32u * 1024u * 1024u, 128u * 1024u * 1024u);
             advancedPreview2dResourceBudgetOwner_ = resourceBudgetCoordinator_.RegisterOwner({
                 "advanced-preview.retained-2d",
-                retained2dBudget,
+                AdvancedPreviewRetained2DSoftQuotaBytes(),
                 [this]() { return advancedPreviewHost_.Retained2DCpuBytes(); },
                 [this](const fasticc::ResourcePressure& pressure) {
                     if (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -57759,8 +57766,7 @@ void StartCustomCompression() {
             resourceBudgetCoordinator_.UpdateSoftQuota(thumbnailResourceBudgetOwner_, thumbnailByteLimit);
         }
         if (pdfResourceBudgetOwner_ != 0u) {
-            const auto ownerWorkingSetShare = std::max<std::size_t>(8u * 1024u * 1024u, MaximumCpuCacheBytes() / 4u);
-            resourceBudgetCoordinator_.UpdateSoftQuota(pdfResourceBudgetOwner_, ownerWorkingSetShare);
+            resourceBudgetCoordinator_.UpdateSoftQuota(pdfResourceBudgetOwner_, PdfCacheSoftQuotaBytes());
         }
         if (compareResourceBudgetOwner_ != 0u) {
             const std::size_t compareBudget = std::max<std::size_t>(
@@ -57768,9 +57774,9 @@ void StartCustomCompression() {
             resourceBudgetCoordinator_.UpdateSoftQuota(compareResourceBudgetOwner_, compareBudget);
         }
         if (advancedPreview2dResourceBudgetOwner_ != 0u) {
-            const std::size_t retained2dBudget = std::clamp<std::size_t>(
-                MaximumCacheBytes() / 8u, 32u * 1024u * 1024u, 128u * 1024u * 1024u);
-            resourceBudgetCoordinator_.UpdateSoftQuota(advancedPreview2dResourceBudgetOwner_, retained2dBudget);
+            resourceBudgetCoordinator_.UpdateSoftQuota(
+                advancedPreview2dResourceBudgetOwner_,
+                AdvancedPreviewRetained2DSoftQuotaBytes());
         }
     }
 
