@@ -350,6 +350,7 @@ need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
 need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
      'browse GPU hot-ring can batch more than one speculative upload per pump')
 need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
+     'if (shuttingDown_.load()) return 0;' in main and
      'const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);' in main and
      'SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);' in main,
      'browse GPU hot-ring timer no longer yields between speculative uploads')
