@@ -12,8 +12,8 @@ def need(ok, msg):
     if not ok:
         failures.append(msg)
 
-need('state.fast = state.burstCount >= 1;' in browse_runtime,
-     'the first accepted navigation still bypasses the bounded fast-preview lane')
+need('state.fast = persistentVisualBurst;' in browse_runtime,
+     'discrete navigation can still enter FastView without a real held-key autorepeat')
 
 need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
      'if (!settled)' in browse_runtime and
@@ -95,24 +95,29 @@ if pos >= 0:
          'compare detail worker is not gate-cancelled')
 
 # There is no separate RAW navigation debounce authority. Every accepted 2D
-# navigation is generation/latest-wins through the shared FastView lane.
+# navigation is generation/latest-wins; FastView is only a held-key autorepeat lane.
 need('kRawNavigationDebounceTimerId' not in main and
      'DispatchPendingRawNavigation' not in main and
      'PendingRawNavigation' not in main,
      'obsolete RAW-only navigation debounce authority is still present')
 
-# Fast mode is timing/hysteresis based: a discrete key tap must not retire the
-# feedback lane before the settle timer requests the exact final target.
+# Discrete taps must never pay the held-key settle delay. A real autorepeat
+# burst has an explicit WM_KEYUP edge, so it retires FastView immediately and
+# requests/promotes the exact final target without another 340 ms hysteresis.
 release_start = main.find('void EndBrowseKeyHold(WPARAM key)')
 release_end = main.find('void HandleKeyUp(', release_start)
 if release_start < 0 or release_end < 0:
     failures.append('EndBrowseKeyHold missing')
 else:
     release = main[release_start:release_end]
-    need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' in release,
-         'key release does not preserve rapid mode until the hysteresis boundary')
-    need('InvalidateFastBrowseFeedbackSession();' not in release,
-         'key release prematurely cancels rapid feedback')
+    need('const bool wasFastNavigation = navigationState_.fast;' in release,
+         'key release still treats manual cadence as held-key fast navigation')
+    need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in release,
+         'key release still adds the 340 ms held-key settle delay')
+    need('InvalidateFastBrowseFeedbackSession();' in release and
+         'LoadCurrent(true);' in release and
+         'PromoteSettledBrowsePreviewIfNeeded();' in release,
+         'held-key release does not immediately retire FastView and resolve the final target')
 
 feedback_start = main.find('bool CommitFastBrowseFeedbackAtomic(')
 feedback_end = main.find('void HandleAsyncImageReady(', feedback_start)
@@ -177,11 +182,11 @@ if navigate_to_start < 0 or navigate_to_end < 0:
 else:
     navigate_to = main[navigate_to_start:navigate_to_end]
     need('AdvanceBrowseNavigation(' in navigate_to and
-         'ArmBrowseSettleTimer(kBrowseSettleDelayMs);' in navigate_to,
-         'direct thumbnail/Home/End navigation bypasses the shared FastView timing lane')
-    need('navigationState_.fast = false;' not in navigate_to and
-         'navigationState_.lastTickMs = 0u;' not in navigate_to,
-         'direct navigation still resets FastView authority instead of sharing it')
+         'KillTimer(hwnd_, kBrowseSettleTimerId);' in navigate_to and
+         'ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in navigate_to,
+         'direct thumbnail/Home/End navigation still enters the held-key settle path')
+    need('navigationState_.lastTickMs = 0u;' not in navigate_to,
+         'direct navigation still resets cadence history instead of sharing it')
 
 deferred_start = main.find('previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D')
 deferred_end = main.find('FileIdentityRecord cachedIdentity{};', deferred_start)
