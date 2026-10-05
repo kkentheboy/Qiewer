@@ -512,10 +512,25 @@ public:
         if (authIt == rawPreviewAuthority_.end()) return false;
         const auto idIt = cacheIdentity_.find(path);
         if (idIt == cacheIdentity_.end()) return false;
-        const auto imgIt = cpuCache_.find(path);
-        const DecodedImage* preview = (imgIt != cpuCache_.end() && imgIt->second) ? imgIt->second.get() : nullptr;
         const auto retained = authIt->second.payload.lock();
-        if (!retained || retained.get() != preview) return false;
+        if (!retained) return false;
+
+        // Native and ViewportReady RAW payloads may coexist. Authority is bound
+        // to the exact preview object, so prefer the retained proxy slot when it
+        // owns that object instead of assuming cpuCache_ is still the preview.
+        const DecodedImage* preview = nullptr;
+        const auto proxyIt = cpuProxyCache_.find(path);
+        if (proxyIt != cpuProxyCache_.end() && proxyIt->second &&
+            proxyIt->second.get() == retained.get()) {
+            preview = proxyIt->second.get();
+        } else {
+            const auto imageIt = cpuCache_.find(path);
+            if (imageIt != cpuCache_.end() && imageIt->second &&
+                imageIt->second.get() == retained.get()) {
+                preview = imageIt->second.get();
+            }
+        }
+        if (!preview) return false;
         return fasticc::CanReuseRawPreview(
             authIt->second.authority, idIt->second, currentIdentity, requestedQuality, preview);
     }
