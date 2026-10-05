@@ -263,6 +263,11 @@ else:
          'L"reason=viewport-cache-hit queued="' in load and
          'std::shared_ptr<DecodedImage> image = navigationCachedViewport;' in load,
          'ViewportReady cache-hit navigation does not preserve/reuse the existing prefetch working set')
+    handoff_branch_start = load.find('if (preserveTargetPrefetch) {')
+    handoff_branch_end = load.find('} else if (navigationCachedViewport) {', handoff_branch_start)
+    need(handoff_branch_start >= 0 and handoff_branch_end > handoff_branch_start and
+         'QueueAdjacentPrefetch();' not in load[handoff_branch_start:handoff_branch_end],
+         'in-flight ViewportReady handoff still queues neighbour work before the target first paint')
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
