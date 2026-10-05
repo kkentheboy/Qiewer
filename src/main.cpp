@@ -37642,11 +37642,16 @@ void RefreshUiFeedbackTicker() {
         // would restart the same format-specific decode from byte zero.
         if (preserveTargetPrefetch) {
             imageLoad_.SetForegroundActive(false);
-            imageCache_.ClearQueuedPrefetch();
+            // Keep the current epoch and already-useful neighbours alive. The
+            // target owns the ordinary prefetch worker until its ViewportReady
+            // result completes, while newly centred N±1/N±2 requests can queue
+            // behind it without restarting or invalidating earlier work.
             fasticc::AppendDiagnosticLog(
                 L"NAV_PREFETCH_HANDOFF",
                 L"retain generation=" + std::to_wstring(generation) +
+                L" queued=" + std::to_wstring(imageCache_.PendingPrefetchCount()) +
                 L" path=" + requestedPath);
+            QueueAdjacentPrefetch();
         } else {
             imageLoad_.SetForegroundActive(true);
             CancelSpeculativePrefetch();
