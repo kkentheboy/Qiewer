@@ -236,6 +236,30 @@ else:
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
+    need('CancelPendingFullUpgrade();' in load,
+         'LoadCurrent lost ownership of Native/detail cancellation')
+    navigate_start = main.find('void Navigate(int direction)')
+    navigate_end = main.find('void NavigateToBoundaryImage(bool last)', navigate_start)
+    navigate_to_start = main.find('void NavigateTo(size_t index)')
+    navigate_to_end = main.find('void NavigateSingleComparePane(int direction)', navigate_to_start)
+    need(navigate_start >= 0 and navigate_end > navigate_start and
+         'CancelPendingFullUpgrade();' not in main[navigate_start:navigate_end],
+         'Navigate duplicates LoadCurrent Native/detail cancellation')
+    need(navigate_to_start >= 0 and navigate_to_end > navigate_to_start and
+         'CancelPendingFullUpgrade();' not in main[navigate_to_start:navigate_to_end],
+         'NavigateTo duplicates LoadCurrent Native/detail cancellation')
+
+pipeline_snapshot_start = main.find('void LogPipelineRuntimeSnapshot(')
+pipeline_snapshot_end = main.find('void InvalidateCurrentImageInfoArea()', pipeline_snapshot_start)
+if pipeline_snapshot_start < 0 or pipeline_snapshot_end < 0:
+    failures.append('LogPipelineRuntimeSnapshot missing')
+else:
+    pipeline_snapshot = main[pipeline_snapshot_start:pipeline_snapshot_end]
+    need('CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD' not in pipeline_snapshot and
+         'THREADENTRY32' not in pipeline_snapshot and
+         'processThreads=' not in pipeline_snapshot,
+         'navigation diagnostics reintroduced a process-wide thread snapshot on the UI hot path')
+
 
 prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
 prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
