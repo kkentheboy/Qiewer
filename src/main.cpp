@@ -3305,6 +3305,17 @@ private:
     std::uint64_t started_ = 0;
 };
 
+HRESULT ConvertColorContextParallel(
+    IWICImagingFactory* factory,
+    IWICBitmapSource* sourceBitmap,
+    IWICColorContext* sourceContext,
+    IWICColorContext* destination,
+    const WICPixelFormatGUID& destinationFormat,
+    UINT width,
+    UINT height,
+    std::vector<BYTE>& output,
+    const std::function<bool()>& shouldCancel);
+
 HRESULT ConvertSrgbPixelsForMonitor(
     IWICImagingFactory* factory,
     UINT width,
@@ -3327,17 +3338,21 @@ HRESULT ConvertSrgbPixelsForMonitor(
     fasticc::ScopedPerformanceStage monitorTiming(fasticc::PerformanceStage::MonitorIcc);
     IWICColorContext* sourceContext = nullptr;
     IWICBitmap* sourceBitmap = nullptr;
-    IWICColorTransform* transform = nullptr;
     hr = AcquireWorkerSrgbContext(factory, &sourceContext);
     const UINT stride = width * 4u;
     if (SUCCEEDED(hr)) hr = factory->CreateBitmapFromMemory(width, height,
         GUID_WICPixelFormat32bppPBGRA, stride, static_cast<UINT>(srgbPixels.size()),
         const_cast<BYTE*>(srgbPixels.data()), &sourceBitmap);
-    if (SUCCEEDED(hr)) hr = factory->CreateColorTransformer(&transform);
-    if (SUCCEEDED(hr)) hr = transform->Initialize(sourceBitmap, sourceContext, destination,
-        GUID_WICPixelFormat32bppPBGRA);
-    if (SUCCEEDED(hr)) hr = CopyPixelsToVector(transform, width, height, displayPixels, shouldCancel);
-    SafeRelease(transform); SafeRelease(sourceBitmap); SafeRelease(sourceContext); SafeRelease(destination);
+    if (SUCCEEDED(hr)) {
+        // Monitor conversion used to serialize the whole viewport through one
+        // WIC transform even though embedded-profile conversion already had a
+        // proven chunked parallel path. Reuse that path for camera browsing too;
+        // callers already fall back to serial when running inside the shared pool.
+        hr = ConvertColorContextParallel(
+            factory, sourceBitmap, sourceContext, destination,
+            GUID_WICPixelFormat32bppPBGRA, width, height, displayPixels, shouldCancel);
+    }
+    SafeRelease(sourceBitmap); SafeRelease(sourceContext); SafeRelease(destination);
     return hr;
 }
 
