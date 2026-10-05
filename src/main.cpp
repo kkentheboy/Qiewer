@@ -5995,6 +5995,10 @@ HRESULT DecodePdfCompatibleAiThumbnail(
     bool rendered = RenderAiPdfViewportPreview(
         tempPath, maximumEdge, fitViewportWidth, fitViewportHeight,
         shouldCancel, output, pdfError);
+    if (shouldCancel && shouldCancel()) {
+        DeleteFileW(tempPath.c_str());
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
 
     // A PDF-compatible .ai is not guaranteed to put its Illustrator artwork in
     // the public PDF page. Real files can have an empty /Contents stream while
@@ -6027,6 +6031,11 @@ HRESULT DecodePdfCompatibleAiThumbnail(
                     shouldCancel, output, pdfError);
             }
         }
+    }
+    if (shouldCancel && shouldCancel()) {
+        if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());
+        DeleteFileW(tempPath.c_str());
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     }
     if (!rendered || !output || !ImageHasVisibleContent(*output)) {
         output.reset();
@@ -6080,6 +6089,10 @@ HRESULT DecodeNativeAiVectorThumbnail(
     bool rendered = RenderAiPdfViewportPreview(
         tempPath, maximumEdge, fitViewportWidth, fitViewportHeight,
         shouldCancel, output, pdfError);
+    if (shouldCancel && shouldCancel()) {
+        DeleteFileW(tempPath.c_str());
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    }
     if (!rendered || !output || !ImageHasVisibleContent(*output)) {
         output.reset();
         DecodeShellThumbnail(factory, tempPath, monitorProfilePath, output,
