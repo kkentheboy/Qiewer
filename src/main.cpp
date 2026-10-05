@@ -57964,6 +57964,7 @@ void StartCustomCompression() {
         candidates.reserve(offsets.size());
         const size_t rawAheadLimit = rawPrefetchAhead_.load();
         size_t rawAheadUsed = 0u;
+        size_t rawExtendedUsed = 0u;
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
             if (ordered && ordered->empty()) continue;
@@ -57988,8 +57989,18 @@ void StartCustomCompression() {
             if (navigationState_.fast && IsPsdExtension(candidate)) continue;
             if (IsRawExtension(candidate)) {
                 const bool ahead = (offset < 0 ? -1 : 1) == direction;
-                if (navigationState_.fast && !ahead) continue;
-                if (ahead && rawAheadUsed++ >= rawAheadLimit) continue;
+                if (navigationState_.fast) {
+                    // During an actual held-key burst keep RAW speculation tiny:
+                    // only the forward neighbour may enter the background lane.
+                    if (!ahead) continue;
+                    if (rawAheadUsed++ >= rawAheadLimit) continue;
+                } else if (std::abs(offset) > 2 &&
+                           rawExtendedUsed++ >= rawAheadLimit) {
+                    // Once settled, N±1/N±2 are part of the mandatory
+                    // ViewportReady hot ring just like JPEG/PNG. RAW throttling
+                    // applies only outside that interaction-critical ring.
+                    continue;
+                }
             }
             if (std::none_of(candidates.begin(), candidates.end(),
                     [&](const std::wstring& existing) { return SamePath(existing, candidate); })) {
