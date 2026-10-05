@@ -37475,6 +37475,9 @@ void RefreshUiFeedbackTicker() {
         imageLoad_.SetForegroundActive(false);
         ResetViewForNewImage(navigationState_.fast);
         DisplayLoadedImage(image, &identity);
+        // Handoff is only a presentation ownership transfer. Native/detail
+        // admission still belongs to the one settled-promotion authority.
+        if (!navigationState_.fast) PromoteSettledBrowsePreviewIfNeeded();
         fasticc::AppendDiagnosticLog(
             L"NAV_PREFETCH_HANDOFF",
             L"commit elapsedMs=" + std::to_wstring(elapsed) +
@@ -37513,9 +37516,9 @@ void RefreshUiFeedbackTicker() {
         const bool preserveTargetPrefetch =
             allowPrefetchHandoff && !requestedPath.empty() && !SequenceActive() &&
             !BenchmarkDirectNativeEnabled() &&
-            HasExtension(requestedPath, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
-            OrdinaryRasterViewportPolicy(requestedPath) &&
-            imageCache_.IsPrefetchPathAnyEpochInFlight(LogicalCacheKey(requestedPath));
+            ViewportPrefetchPolicy(requestedPath) &&
+            imageCache_.IsViewportPrefetchPathAnyEpochInFlight(
+                LogicalCacheKey(requestedPath));
         if (preserveTargetPrefetch) {
             navigationPrefetchHandoffPath_ = requestedPath;
             navigationPrefetchHandoffGeneration_ = generation;
@@ -37552,8 +37555,8 @@ void RefreshUiFeedbackTicker() {
         // The window title reflects the accepted logical target immediately.
         currentImageMatchesSource_ = false;
         InvalidateCurrentImageInfoArea();
-        // Keep an exact in-flight JPEG target alive. Cancelling it here caused
-        // the next foreground lane to restart the same decode from byte zero.
+        // Keep an exact in-flight ViewportReady target alive. Cancelling it here
+        // would restart the same format-specific decode from byte zero.
         if (preserveTargetPrefetch) {
             imageLoad_.SetForegroundActive(false);
             imageCache_.ClearQueuedPrefetch();

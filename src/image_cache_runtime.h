@@ -51,6 +51,7 @@ struct PrefetchInFlightState {
     std::uint32_t maximumEdge = 0;
     bool sequenceProxy = false;
     bool parallelThumbnail = false;
+    bool viewportReadyRequest = false;
 };
 
 struct GpuFrameEntry {
@@ -723,6 +724,11 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchInFlight_.find(path) != prefetchInFlight_.end();
     }
+    bool IsViewportPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchInFlight_.find(path);
+        return found != prefetchInFlight_.end() && found->second.viewportReadyRequest;
+    }
     bool IsSequencePrefetchFailed(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return sequenceFailedPaths_.find(path) != sequenceFailedPaths_.end();
@@ -1185,7 +1191,12 @@ public:
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
             prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
         prefetchInFlight_[request.key] = PrefetchInFlightState{
-            request.epoch, request.maximumEdge, request.sequenceProxy, request.parallelThumbnail};
+            request.epoch,
+            request.maximumEdge,
+            request.sequenceProxy,
+            request.parallelThumbnail,
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u &&
+                !request.sequenceProxy};
         return true;
     }
     void CompletePrefetchInFlight(const LogicalPathKey& path, std::uint64_t epoch) {
