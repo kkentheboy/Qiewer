@@ -30568,9 +30568,11 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() ||
             imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty() ||
             !CurrentSettledProxyNeedsNativeUpgrade()) return;
-        const auto native = imageCache_.LookupNativeCpuImage(
-            LogicalCacheKey(path), CachedFolderIdentity(path));
-        if (native.image) return;
+        // Cached Native is still Native work from Fit's point of view. Do not
+        // bypass the browse-idle dwell merely because source pixels already
+        // exist in CPU cache: their full-resolution presentation can still cost
+        // a large GPU upload and memory-bandwidth burst. The timer callback will
+        // reuse the cached Native before considering a new decode.
         const bool idle = !windowMinimized_ && !zoomAnimating_ && !panning_ &&
             NativeDecodeAdmissionAvailable(path, currentImage_);
         if (fasticc::CanStartIdleRasterNative(RasterReadyForViewport(currentImage_),
@@ -30706,9 +30708,10 @@ void RefreshUiFeedbackTicker() {
         if (!CurrentBrowseProxyNeedsSettledPromotion(requestedEdge)) {
             if (fitMode_ && ViewportPrefetchPolicy(path)) {
                 // Fit has one quality hierarchy for every raster format:
-                // ViewportReady first; Native only after the shared idle gate.
-                if (CurrentSettledProxyNeedsNativeUpgrade() &&
-                    !ScheduleCurrentNativeCacheHitIfAvailable()) {
+                // ViewportReady first; both cached-Native reuse and a new Native
+                // decode must pass the same idle gate so neither can steal the
+                // first browse frame's GPU/memory bandwidth.
+                if (CurrentSettledProxyNeedsNativeUpgrade()) {
                     MaybeScheduleIdleRasterNative();
                 }
                 return;
@@ -56945,7 +56948,10 @@ void StartCustomCompression() {
             if (pendingUpgrade.idleDetailCache && (!fitMode_ ||
                 !RasterReadyForViewport(currentImage_) || !ImmediateRasterNeighboursReady() ||
                 !NativeDecodeAdmissionAvailable(path, currentImage_) || imageLoad_.IsForegroundActive())) return;
-            if (!pendingUpgrade.idleDetailCache && ScheduleCurrentNativeCacheHitIfAvailable()) return;
+            // The idle timer is the ordering gate, not a mandate to decode.
+            // Reuse an already-resident Native only after that gate has fired;
+            // explicit detail requests reach this same check immediately.
+            if (ScheduleCurrentNativeCacheHitIfAvailable()) return;
             QueueFullUpgrade(path, generation, maximumEdge, pendingUpgrade.idleDetailCache);
         }
     }
