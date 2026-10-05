@@ -9476,12 +9476,16 @@ private:
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                     DispatchDeferredAdvancedPreviewBrowse();
-                    QueueAdjacentPrefetch();
-                    // CPU prefetch may already have completed before this settle
-                    // edge, in which case no new prefetch-ready message will arrive
-                    // to trigger GPU promotion. Reconcile the new N±1/N±2 hot ring
-                    // directly once the selected target is already presented.
+                    // If settling had to request or finish presenting the final
+                    // target, first paint owns the critical path. Rebuild the
+                    // neighbour window only when the final target was already
+                    // fully presented before this settle edge; otherwise the
+                    // post-first-paint handler owns the continuation.
                     if (!finalTargetNeedsForeground && !currentPresentationRunning) {
+                        QueueAdjacentPrefetch();
+                        // CPU prefetch may already have completed before this settle
+                        // edge, in which case no new prefetch-ready message will arrive
+                        // to trigger GPU promotion.
                         ArmSettledBrowseGpuHotRingWarm();
                     }
                     return 0;
@@ -30813,8 +30817,11 @@ void RefreshUiFeedbackTicker() {
             PromoteSettledBrowsePreviewIfNeeded();
         }
         DispatchDeferredAdvancedPreviewBrowse();
-        QueueAdjacentPrefetch();
+        // A key-up that has to request/present the final target must not
+        // immediately restart neighbour speculation ahead of its first paint.
+        // The post-first-paint handler owns that continuation.
         if (!finalTargetNeedsForeground && !currentPresentationRunning) {
+            QueueAdjacentPrefetch();
             ArmSettledBrowseGpuHotRingWarm();
         }
     }
