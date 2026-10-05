@@ -45,7 +45,7 @@ void TestTransientInteractionPrecedence() {
     ctx.normalActive = true;
     ctx.ocrBoxSelectionActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, kVkEscape, false) == fasticc::KeyRouteOwner::OcrBoxSelection);
-    CHECK(fasticc::ResolveKeyRoute(ctx, 'A', false) == fasticc::KeyRouteOwner::NormalMode);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'A', false) == fasticc::KeyRouteOwner::OcrBoxSelection);
 
     ctx.ocrBoxSelectionActive = false;
     ctx.colorSamplerActive = true;
