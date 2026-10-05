@@ -226,6 +226,34 @@ else:
          'CachedImageNeedsBoundedFastFeedback(image)' in load and
          'ScheduleCachedFastBrowseQualityUpgradeIfCurrent();' in main,
          'large native cache hits do not preserve GPU-cache first paint or retire stale quality state')
+    # Host-raster cache-hit navigation must not synchronously reset/probe
+    # PreviewCore/ModelWorker before the first frame. The host is retargeted only
+    # for PreviewCore-routed content or to tear down an active preview.
+    need('const bool previewHostWasActive =' in load and
+         'const auto previewRoute =' in load and
+         'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||' in load and
+         'previewHostWasActive' in load,
+         'ordinary raster navigation no longer gates PreviewCore host retargeting')
+    host_reset_pos = load.find('advancedPreviewHost_.OnCurrentFileChanged(requestedPath, generation);')
+    route_pos = load.find('const auto previewRoute =')
+    model_route_pos = load.find('previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder')
+    need(route_pos >= 0 and host_reset_pos > route_pos and model_route_pos > host_reset_pos,
+         'PreviewCore host retarget ordering drifted back onto the pre-route raster hot path')
+    probe_pos = load.find('advancedPreviewHost_.RequestProbe(requestedPath, generation);')
+    need(probe_pos > host_reset_pos and
+         'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster' in load[max(0, probe_pos-260):probe_pos],
+         'ordinary raster navigation still queues a PreviewCore probe')
+
+    pbr_start = main.find('void EnterPbrFromCurrentBaseColor()')
+    pbr_end = main.find('bool HandlePbrUiCommand(', pbr_start)
+    if pbr_start < 0 or pbr_end < 0:
+        failures.append('EnterPbrFromCurrentBaseColor missing')
+    else:
+        pbr = main[pbr_start:pbr_end]
+        need('advancedPreviewHost_.OnCurrentFileChanged(path, imageLoad_.CurrentGeneration());' in pbr and
+             pbr.find('OnCurrentFileChanged') < pbr.find('RequestAdvanced'),
+             'explicit PBR entry does not synchronize a raster path skipped by navigation')
+
     viewport_cache_probe = load.find(
         'navigationCachedViewport =\n                GetCachedImage(requestedPath, false, &navigationCachedIdentity);')
     prefetch_cancel = load.find('CancelSpeculativePrefetch();')
