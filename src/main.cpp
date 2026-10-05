@@ -33732,7 +33732,11 @@ void RefreshUiFeedbackTicker() {
             foregroundPreview,
             fastBrowsePreview};
         request.contentRevision = contentMutationRevision_;
-        if (OrdinaryRasterViewportPolicy(path)) {
+        // Every raster format in the ViewportReady contract receives the real
+        // Fit dimensions. Format-specific decoders may ignore them, but RAW
+        // embedded-JPEG/native-scaling paths can avoid decoding a larger tier
+        // merely because the foreground fallback was not classified as "ordinary".
+        if (ViewportPrefetchPolicy(path)) {
             const RECT fitViewport = ImageFitViewportRect();
             request.fitViewportWidth = static_cast<std::uint32_t>(
                 std::max<LONG>(1, fitViewport.right - fitViewport.left));
