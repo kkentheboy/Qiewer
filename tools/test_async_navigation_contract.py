@@ -6,6 +6,7 @@ main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
 browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
 browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
+browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
@@ -248,6 +249,10 @@ else:
     need(navigate_to_start >= 0 and navigate_to_end > navigate_to_start and
          'CancelPendingFullUpgrade();' not in main[navigate_to_start:navigate_to_end],
          'NavigateTo duplicates LoadCurrent Native/detail cancellation')
+    pending_intent_start = browse_order.find('void ProcessPendingNavigationIntent()')
+    need(pending_intent_start >= 0 and
+         'CancelPendingFullUpgrade();' not in browse_order[pending_intent_start:],
+         'Explorer-order navigation replay duplicates LoadCurrent Native/detail cancellation')
 
 pipeline_snapshot_start = main.find('void LogPipelineRuntimeSnapshot(')
 pipeline_snapshot_end = main.find('void InvalidateCurrentImageInfoArea()', pipeline_snapshot_start)
