@@ -57,6 +57,19 @@ need('L"NAV_GPU_HIT"' in main and 'L"NAV_GPU_MISS"' in main and
      'mode=sync-upload uploadMs=' in main,
      'navigation diagnostics do not distinguish reusable GPU hits from upload misses')
 
+# ViewportReady and Native may coexist in CPU cache. First-frame navigation,
+# prefetch handoff and the GPU hot ring must bind to the retained ViewportReady
+# proxy so a previously-developed RAW/PSD Native payload is never uploaded as
+# speculative neighbour work.
+need('std::shared_ptr<DecodedImage> GetCachedViewportImage(' in main and
+     'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
+     '!RasterReadyForViewport(proxy.image)' in main,
+     'viewport-first cache selector is missing or can fall through to Native')
+need('GetCachedViewportImage(path, &identity)' in main and
+     'GetCachedViewportImage(requestedPath, &navigationCachedIdentity)' in main and
+     'GetCachedViewportImage(candidate, &identity)' in main,
+     'navigation handoff/cache probe/GPU hot ring do not share the viewport-only selector')
+
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
 for forbidden in (
