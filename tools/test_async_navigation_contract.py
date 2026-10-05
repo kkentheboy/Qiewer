@@ -283,6 +283,37 @@ need('ULONGLONG NavigationInputElapsedMs() const noexcept' in main and
      main.count('navigationInputStartedAt_ = navigationNow;') >= 2 and
      'navigationInputStartedAt_ = navigationNow;' in browse_order,
      'per-navigation lightweight elapsed timing is not armed on every normal browse entry path')
+
+# First-frame browse work must yield the window procedure after WM_PAINT.
+# Queueing prefetch/quality promotion inside the paint handler can keep the UI
+# thread busy after EndPaint and postpone compositor-visible navigation feedback.
+paint_start = main.find('case WM_PAINT:')
+paint_end = main.find('case kMessageTemporaryGroupAvailabilityReady:', paint_start)
+need('kMessagePostPaintBrowseHousekeeping = WM_APP + 80' in main,
+     'post-first-paint browse housekeeping message is missing')
+if paint_start < 0 or paint_end < 0:
+    failures.append('main WM_PAINT browse section missing')
+else:
+    paint_block = main[paint_start:paint_end]
+    need('PostMessageW(hwnd_, kMessagePostPaintBrowseHousekeeping, 0u, 0);' in paint_block,
+         'WM_PAINT does not yield before browse housekeeping')
+    need('QueueAdjacentPrefetch();' not in paint_block and
+         'QueueTemporaryGroupPrefetch();' not in paint_block and
+         'PromoteSettledBrowsePreviewIfNeeded();' not in paint_block,
+         'browse housekeeping still runs inside WM_PAINT')
+
+housekeeping_start = main.find('case kMessagePostPaintBrowseHousekeeping:')
+housekeeping_end = main.find('case kMessageTemporaryGroupAvailabilityReady:', housekeeping_start)
+if housekeeping_start < 0 or housekeeping_end < 0:
+    failures.append('post-first-paint browse housekeeping handler missing')
+else:
+    housekeeping = main[housekeeping_start:housekeeping_end]
+    need('if (!postPaintBrowsePrefetchPending_) return 0;' in housekeeping and
+         'postPaintBrowsePrefetchPending_ = false;' in housekeeping and
+         'QueueAdjacentPrefetch();' in housekeeping and
+         'QueueTemporaryGroupPrefetch();' in housekeeping and
+         'PromoteSettledBrowsePreviewIfNeeded();' in housekeeping,
+         'post-first-paint browse housekeeping lost its stale guard or continuation work')
 for timed_present in (
     'L"source=handoff elapsedMs="',
     'L"source=foreground_decode elapsedMs="',
