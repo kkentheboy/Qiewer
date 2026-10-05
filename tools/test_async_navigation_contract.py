@@ -342,6 +342,20 @@ else:
          'QueueTemporaryGroupPrefetch();' in housekeeping and
          'PromoteSettledBrowsePreviewIfNeeded();' in housekeeping,
          'post-first-paint browse housekeeping lost its stale guard or continuation work')
+
+# Settled GPU hot-ring warming is speculative. It must never batch multiple
+# ViewportReady uploads inline on the UI thread ahead of input/paint.
+need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
+     'browse GPU hot-ring low-priority timer is missing')
+need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
+     'browse GPU hot-ring can batch more than one speculative upload per pump')
+need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
+     'const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);' in main and
+     'SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);' in main,
+     'browse GPU hot-ring timer no longer yields between speculative uploads')
+need(main.count('ArmSettledBrowseGpuHotRingWarm();') >= 4 and
+     '(void)WarmSettledBrowseGpuHotRing();' not in main,
+     'a direct multi-upload GPU hot-ring call re-entered a navigation/prefetch hot path')
 for timed_present in (
     'L"source=handoff elapsedMs="',
     'L"source=foreground_decode elapsedMs="',
