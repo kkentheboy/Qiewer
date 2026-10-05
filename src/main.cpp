@@ -29395,10 +29395,10 @@ void RefreshUiFeedbackTicker() {
                 navigationPresentedSerial_ = navigationActiveSerial_;
                 if (fasticc::VerboseDiagnosticsEnabled()) {
                     fasticc::AppendDiagnosticLogVerbose(
-                        L"NAV_PRESENT",
+                        L"NAV_PAINT",
                         L"serial=" + std::to_wstring(navigationPresentedSerial_) +
                         L" presentation=" + std::to_wstring(fullyPaintedPresentationSerial_) +
-                        L" source=" + displayedSourceIdentityPath_);
+                        L" path=" + displayedSourceIdentityPath_);
                 }
                 firstDrawPending_ = false;
                 firstDrawPresentationSerial_ = 0u;
@@ -58037,6 +58037,10 @@ void StartCustomCompression() {
                         L"source=sibling_jpeg raw=" + candidate +
                         L" sourcePath=" + request.viewportSourcePath);
                 }
+            }
+            if (viewportRequest && cachedSatisfies) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"VIEWPORT_CACHE", L"hit=1 stage=schedule path=" + candidate);
             }
             const bool queued = imageCache_.QueuePrefetchCandidate(
                 std::move(request),
