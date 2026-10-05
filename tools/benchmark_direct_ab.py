@@ -53,6 +53,12 @@ EVENT_TAGS = (
     "BENCHMARK_DIRECT_NATIVE",
 )
 
+DIRECT_NATIVE_SUFFIXES = {
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp",
+    ".tif", ".tiff", ".mpo", ".heic", ".heif", ".avif",
+    ".bmp", ".dib",
+}
+
 if os.name == "nt":
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -100,6 +106,10 @@ def validate_inputs(args: argparse.Namespace) -> tuple[Path, list[Path]]:
         resolved = image.expanduser().resolve()
         if not resolved.is_file():
             raise SystemExit(f"Image not found: {resolved}")
+        if resolved.suffix.lower() not in DIRECT_NATIVE_SUFFIXES:
+            raise SystemExit(
+                f"Unsupported Direct-Native A/B sample: {resolved} "
+                f"(ordinary raster only)")
         images.append(resolved)
     return exe, images
 
@@ -246,7 +256,15 @@ def run_one(
     events = event_counts(pid_lines)
     decode_times = source_decode_times(pid_lines)
 
-    direct_marked = events["benchmark_direct_native"] > 0
+    direct_probe_eligible = any(
+        "[BENCHMARK_DIRECT_NATIVE]" in line and
+        "action=probe" in line and "eligible=1" in line
+        for line in pid_lines)
+    direct_foreground_full = any(
+        "[BENCHMARK_DIRECT_NATIVE]" in line and
+        "action=foreground-full" in line
+        for line in pid_lines)
+    direct_marked = direct_probe_eligible and direct_foreground_full
     native_started = events["native_start"] > 0
     native_committed = events["native_commit"] > 0
     source_decoded = events["source_decode_done"] > 0
@@ -281,6 +299,8 @@ def run_one(
         "shutdown": shutdown_method,
         "validity": validity,
         "events": events,
+        "direct_probe_eligible": direct_probe_eligible,
+        "direct_foreground_full": direct_foreground_full,
         "source_decode_elapsed_ms": decode_times,
         "stages": stages,
     }

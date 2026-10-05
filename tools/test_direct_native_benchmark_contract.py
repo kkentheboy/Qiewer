@@ -68,6 +68,12 @@ if HARNESS_PATH.is_file():
             "A/B harness no longer proves the Proxy->Native control leg actually completed Native upgrade")
     require('invalid:no-source-decode' in HARNESS,
             "A/B harness can accept runs without a measured source decode")
+    require('DIRECT_NATIVE_SUFFIXES' in HARNESS and
+            'Unsupported Direct-Native A/B sample' in HARNESS,
+            "A/B harness no longer rejects formats outside the ordinary-raster Direct-Native seam")
+    require('action=probe' in HARNESS and 'eligible=1' in HARNESS and
+            'action=foreground-full' in HARNESS,
+            "A/B harness can treat an ineligible benchmark probe as a Direct-Native execution")
     require("proxy_native" in HARNESS and "direct_native" in HARNESS,
             "A/B harness no longer labels both comparison legs")
     for stage in ("navigation_display_latency", "d2d_upload", "monitor_icc", "icc_thread_cpu"):
