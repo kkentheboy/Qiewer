@@ -4,6 +4,7 @@ import sys
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
 browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
+browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
 failures = []
 
@@ -27,7 +28,7 @@ need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
 need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
      'imageCache_.SetPrefetchProtection(' in main,
      'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
-need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime and
+need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime_header and
      main.count('FindDirectionalCandidateIndexNoWrap(') >= 3,
      'local working-set/hot-ring offsets no longer count browsable Image2D candidates like Explorer order')
 
