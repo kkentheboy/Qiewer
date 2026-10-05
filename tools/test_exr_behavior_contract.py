@@ -35,4 +35,20 @@ assert 'Normal browsing is always flat 2D' in dispatch, "normal browse must rema
 assert 'allowAutomaticHdr360' not in dispatch and 'EnterAdvancedPreviewHdrAuto' not in dispatch, "automatic HDR360 switching must be absent"
 assert 'advancedPreviewHost_.RequestBrowse2D(path, generation);' in dispatch, "deferred browse must route to 2D browse mode"
 
-print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.25.0, 2D open mode)")
+# 4. Deferred PreviewCore ownership is a hard presentation boundary. HDR/EXR
+# must never expose the previous host-raster bitmap while their first frame is
+# still preparing.
+load_start = MAIN.index('void LoadCurrent(')
+load_end = MAIN.index('void Navigate(int direction)', load_start)
+load = MAIN[load_start:load_end]
+boundary = load.index('const bool deferredPreviewOwnsPresentation =')
+deferred_branch = load.index(
+    'previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D',
+    boundary + 1)
+boundary_block = load[boundary:deferred_branch]
+assert 'currentImage_.reset();' in boundary_block, "deferred PreviewCore target must retire old host image"
+assert 'ReleaseCurrentImagePresentation();' in boundary_block, "deferred PreviewCore target must retire old host bitmap"
+assert 'displayedSourceIdentityPath_.clear();' in boundary_block, "deferred PreviewCore target must retire old presentation identity"
+assert boundary < deferred_branch, "stale host frame must be retired before deferred PreviewCore dispatch"
+
+print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.25.0, 2D open mode, stale-frame boundary)")
