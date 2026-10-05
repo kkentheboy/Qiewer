@@ -291,6 +291,16 @@ else:
          'const bool presentationAccepted =' in handoff_commit and
          'imageLoad_.SetForegroundActive(false);' in handoff_commit,
          'ViewportReady handoff does not keep speculative workers fenced through accepted presentation')
+    feedback_timer_start = main.find('if (wParam == kNavigationFeedbackMissTimerId)')
+    feedback_timer_end = main.find('if (wParam == kBrowseGpuHotRingWarmTimerId)', feedback_timer_start)
+    feedback_timer = main[feedback_timer_start:feedback_timer_end] if (
+        feedback_timer_start >= 0 and feedback_timer_end > feedback_timer_start) else ''
+    need(feedback_timer and
+         'if (!targetStillInFlight)' in feedback_timer and
+         'fallback reason=retired' in feedback_timer and
+         'elapsed >= 600u' not in feedback_timer and
+         '? L"timeout"' not in feedback_timer,
+         'live ViewportReady handoff still restarts the same decoder on a wall-clock timeout')
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
