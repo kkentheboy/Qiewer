@@ -33764,6 +33764,15 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
         }
+        const bool acquiredNavigationGpuUploadFence =
+            navigationInputStartedAt_ != 0u && !usedNormalGpuCache &&
+            !imageLoad_.IsForegroundActive();
+        if (acquiredNavigationGpuUploadFence) {
+            // CPU ViewportReady is already available but GPU is not. Prevent
+            // queued speculative neighbours from starting while the visible
+            // target performs its synchronous upload.
+            imageLoad_.SetForegroundActive(true);
+        }
         const ULONGLONG gpuPrepareStartedAt = usedNormalGpuCache ? 0u : GetTickCount64();
         const HRESULT hr = usedNormalGpuCache
             ? S_OK
@@ -33798,9 +33807,17 @@ void RefreshUiFeedbackTicker() {
             if (usedNormalGpuCache) imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
             diskBaselineImage_ = baselineOverride ? baselineOverride : currentImage_;
             CommitNormalForegroundImage(image, candidateIdentity, usedNormalGpuCache, baselineOverride);
+            if (acquiredNavigationGpuUploadFence) {
+                imageLoad_.SetForegroundActive(false);
+                imageCache_.NotifyPrefetchWorkers();
+            }
             return;
         }
 
+        if (acquiredNavigationGpuUploadFence) {
+            imageLoad_.SetForegroundActive(false);
+            imageCache_.NotifyPrefetchWorkers();
+        }
         SafeRelease(preparedBitmap);
         // Preserve the old presentation as one unit. It is only still a truthful
         // presentation of the selected source when the source path itself did not
