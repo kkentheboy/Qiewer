@@ -33630,6 +33630,11 @@ void RefreshUiFeedbackTicker() {
         bool usedNormalGpuCache,
         const std::shared_ptr<DecodedImage>& baselineOverride = nullptr) {
         const std::wstring displayedPath = CurrentSourcePath();
+        // The bitmap commit is the authoritative point where this logical path
+        // becomes the current presentation/cache centre. Prefetch handoff may
+        // arrive from a cache entry stored as non-current, so do not wait for
+        // post-paint neighbour scheduling to correct the cache centre.
+        imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
         navigationAwaitingNewFrame_ = false;
         if (navigationInputStartedAt_ != 0u) {
             fasticc::AppendDiagnosticLogVerbose(
