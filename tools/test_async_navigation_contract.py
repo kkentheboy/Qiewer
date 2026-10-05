@@ -58,13 +58,16 @@ need('L"NAV_GPU_HIT"' in main and 'L"NAV_GPU_MISS"' in main and
      'navigation diagnostics do not distinguish reusable GPU hits from upload misses')
 
 # ViewportReady and Native may coexist in CPU cache. First-frame navigation,
-# prefetch handoff and the GPU hot ring must bind to the retained ViewportReady
-# proxy so a previously-developed RAW/PSD Native payload is never uploaded as
-# speculative neighbour work.
+# prefetch handoff and the GPU hot ring must prefer the retained ViewportReady
+# proxy. A Native fallback is allowed only when the source itself already fits
+# the viewport at 1:1, so small images remain cache hits without letting an
+# oversized RAW/PSD full-detail payload become speculative GPU work.
 need('std::shared_ptr<DecodedImage> GetCachedViewportImage(' in main and
      'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
-     '!RasterReadyForViewport(proxy.image)' in main,
-     'viewport-first cache selector is missing or can fall through to Native')
+     'RasterReadyForViewport(proxy.image)' in main and
+     'LookupNativeCpuImage(cacheKey, currentIdentity)' in main and
+     'sourceWidth <= viewportWidth && sourceHeight <= viewportHeight' in main,
+     'viewport-first cache selector lost proxy priority or safe small-native fallback')
 need('GetCachedViewportImage(path, &identity)' in main and
      'GetCachedViewportImage(requestedPath, &navigationCachedIdentity)' in main and
      'GetCachedViewportImage(candidate, &identity)' in main,
@@ -467,6 +470,9 @@ need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
      'browse GPU hot-ring low-priority timer is missing')
 need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
      'browse GPU hot-ring can batch more than one speculative upload per pump')
+need('now - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs' in main and
+     'The expanded-prefetch timer will re-arm GPU hot-ring warming' in main,
+     'GPU hot-ring warming can run inside the 180 ms interaction-critical 1/1 window')
 need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
      'if (shuttingDown_.load()) return 0;' in main and
      'const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);' in main and
