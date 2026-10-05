@@ -412,13 +412,6 @@ else:
     need('NextRecipePreviewGeneration();' not in pan,
          'ordinary pan invalidates high-resolution recipe work even though only the view changed')
 
-if failures:
-    print('ASYNC NAVIGATION CONTRACT FAILED')
-    for failure in failures:
-        print('-', failure)
-    sys.exit(1)
-print('ASYNC NAVIGATION CONTRACT PASS')
-
 # Resource owners must publish one computed quota to both their local runtime
 # and ResourceBudgetCoordinator. Divergent local/coordinator ceilings recreate
 # the Stage 6 double-authority bug even if each individual value is reasonable.
@@ -431,3 +424,10 @@ need('const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaByt
      'advancedPreview2dResourceBudgetOwner_,' in main and
      'retained2dBudget);' in main,
      'AdvancedPreview retained-2D local budget and coordinator soft quota no longer share one authority')
+
+if failures:
+    print('ASYNC NAVIGATION CONTRACT FAILED')
+    for failure in failures:
+        print('-', failure)
+    sys.exit(1)
+print('ASYNC NAVIGATION CONTRACT PASS')
