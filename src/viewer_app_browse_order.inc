@@ -369,8 +369,8 @@
             32, navigationState_.burstCount +
                 static_cast<int>(std::min<std::uint64_t>(extraAccepted, 32u)));
         ArmBrowseSettleTimer(kBrowseSettleDelayMs);
-        CancelPendingFullUpgrade();
-
+        // LoadCurrent is the single owner of Native/detail cancellation for every
+        // accepted navigation, including replayed Explorer-order intent.
         const size_t previousIndex = currentIndex_;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         navigationActiveSerial_ = ++navigationInputSerial_;
