@@ -2748,13 +2748,29 @@ HRESULT CreateMonitorColorContext(
 }
 
 struct WorkerColorContextCache {
+    struct EmbeddedIccEntry {
+        std::vector<BYTE> profile;
+        IWICColorContext* context = nullptr;
+        std::uint64_t lastUse = 0u;
+
+        void Clear() noexcept {
+            SafeRelease(context);
+            profile.clear();
+            lastUse = 0u;
+        }
+    };
+
     IWICImagingFactory* factory = nullptr;
     IWICColorContext* srgb = nullptr;
     IWICColorContext* monitor = nullptr;
     std::wstring monitorPath;
     FileIdentityRecord monitorIdentity{};
+    EmbeddedIccEntry embedded[2];
+    std::uint64_t embeddedUseCounter = 0u;
 
     void Clear() noexcept {
+        for (auto& entry : embedded) entry.Clear();
+        embeddedUseCounter = 0u;
         SafeRelease(monitor);
         SafeRelease(srgb);
         factory = nullptr;
@@ -2826,6 +2842,59 @@ HRESULT AcquireWorkerMonitorContext(
     gWorkerColorContextCache.monitor->AddRef();
     *output = gWorkerColorContextCache.monitor;
     if (usedRealMonitorProfile) *usedRealMonitorProfile = true;
+    return S_OK;
+}
+
+HRESULT AcquireWorkerEmbeddedIccContext(
+    IWICImagingFactory* factory,
+    const std::vector<BYTE>& iccProfile,
+    IWICColorContext** output) {
+    if (!factory || !output || iccProfile.empty() || iccProfile.size() > UINT_MAX) {
+        return E_INVALIDARG;
+    }
+    *output = nullptr;
+    ResetWorkerColorContextCacheIfFactoryChanged(factory);
+
+    for (auto& entry : gWorkerColorContextCache.embedded) {
+        if (!entry.context || entry.profile.size() != iccProfile.size()) continue;
+        if (!std::equal(entry.profile.begin(), entry.profile.end(), iccProfile.begin())) continue;
+        entry.lastUse = ++gWorkerColorContextCache.embeddedUseCounter;
+        entry.context->AddRef();
+        *output = entry.context;
+        return S_OK;
+    }
+
+    if (!ValidateIccProfile(iccProfile)) return WINCODEC_ERR_BADIMAGE;
+    IWICColorContext* created = nullptr;
+    HRESULT hr = factory->CreateColorContext(&created);
+    if (SUCCEEDED(hr)) {
+        hr = created->InitializeFromMemory(
+            const_cast<BYTE*>(iccProfile.data()), static_cast<UINT>(iccProfile.size()));
+    }
+    if (FAILED(hr) || !created) {
+        SafeRelease(created);
+        return hr;
+    }
+
+    auto* victim = &gWorkerColorContextCache.embedded[0];
+    for (auto& entry : gWorkerColorContextCache.embedded) {
+        if (!entry.context) {
+            victim = &entry;
+            break;
+        }
+        if (entry.lastUse < victim->lastUse) victim = &entry;
+    }
+    try {
+        victim->profile = iccProfile;
+    } catch (...) {
+        SafeRelease(created);
+        return E_OUTOFMEMORY;
+    }
+    SafeRelease(victim->context);
+    victim->context = created;
+    victim->lastUse = ++gWorkerColorContextCache.embeddedUseCounter;
+    victim->context->AddRef();
+    *output = victim->context;
     return S_OK;
 }
 
@@ -3361,23 +3430,10 @@ HRESULT CreateValidatedIccContextFromBytes(
     IWICImagingFactory* factory,
     const std::vector<BYTE>& iccProfile,
     IWICColorContext** output) {
-    if (!factory || !output || iccProfile.empty() || iccProfile.size() > UINT_MAX) {
-        return E_INVALIDARG;
-    }
-    *output = nullptr;
-    if (!ValidateIccProfile(iccProfile)) return WINCODEC_ERR_BADIMAGE;
-    IWICColorContext* context = nullptr;
-    HRESULT hr = factory->CreateColorContext(&context);
-    if (SUCCEEDED(hr)) {
-        hr = context->InitializeFromMemory(
-            const_cast<BYTE*>(iccProfile.data()), static_cast<UINT>(iccProfile.size()));
-    }
-    if (SUCCEEDED(hr)) {
-        *output = context;
-        context = nullptr;
-    }
-    SafeRelease(context);
-    return hr;
+    // Camera folders commonly reuse the same embedded profile for every frame.
+    // Keep two validated WIC contexts per decode worker so repeated JPEG/PSD ICC
+    // conversion does not recreate and reinitialize identical COM objects.
+    return AcquireWorkerEmbeddedIccContext(factory, iccProfile, output);
 }
 
 HRESULT ConvertColorContextParallel(
@@ -34166,6 +34222,8 @@ void RefreshUiFeedbackTicker() {
                 if (!replacingProxy) ResetViewForNewImage();
                 DisplayLoadedImage(result->image, &storedIdentity);
             }
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_PRESENT", L"source=foreground_decode path=" + result->path);
             if (startupPresentationPending_) {
                 EnsureStartupWindowPresented();
             }
@@ -37494,6 +37552,8 @@ void RefreshUiFeedbackTicker() {
         imageLoad_.SetForegroundActive(false);
         ResetViewForNewImage(navigationState_.fast);
         DisplayLoadedImage(image, &identity);
+        fasticc::AppendDiagnosticLogVerbose(
+            L"NAV_PRESENT", L"source=handoff path=" + path);
         // Handoff is only a presentation ownership transfer. Native/detail
         // admission still belongs to the one settled-promotion authority.
         if (!navigationState_.fast) PromoteSettledBrowsePreviewIfNeeded();
@@ -37781,6 +37841,10 @@ void RefreshUiFeedbackTicker() {
             }
             ResetViewForNewImage(navigationState_.fast && !fullAnimatedGif);
             DisplayLoadedImage(image, &cachedIdentity);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_PRESENT",
+                L"source=" + std::wstring(hasReusableGpuBitmap ? L"gpu_cache" : L"cpu_cache") +
+                L" path=" + path);
             if (image->displayProxy) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
@@ -38697,7 +38761,7 @@ void RefreshUiFeedbackTicker() {
             if (!CacheNormalGpuBitmap(candidate, image, &identity)) continue;
             ++uploaded;
             fasticc::AppendDiagnosticLogVerbose(
-                L"GPU_HOTRING_READY",
+                L"VIEWPORT_GPU_READY",
                 L"offset=" + std::to_wstring(offset) +
                 L" size=" + std::to_wstring(image->width) + L"x" +
                     std::to_wstring(image->height) +
@@ -56578,12 +56642,16 @@ void StartCustomCompression() {
         zoomDetailUpgradeInFlight_ = true;
         zoomDetailUpgradeGeneration_ = imageLoad_.CurrentGeneration();
         zoomDetailUpgradePath_ = files_[currentIndex_];
+        fasticc::AppendDiagnosticLogVerbose(
+            L"NATIVE_ARM", L"reason=zoom delayMs=0 path=" + zoomDetailUpgradePath_);
         QueueFullUpgrade(zoomDetailUpgradePath_, zoomDetailUpgradeGeneration_, 0u);
     }
 
     void CancelPendingFullUpgrade() {
-        if (imageLoad_.UpgradeInFlightCount() != 0u) {
-            fasticc::AppendDiagnosticLogVerbose(L"NATIVE_CANCEL", L"reason=superseded path=" + CurrentSourcePath());
+        if (imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() != 0u ||
+            imageLoad_.UpgradeInFlightCount() != 0u) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NATIVE_CANCEL", L"reason=superseded path=" + CurrentSourcePath());
         }
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         imageLoad_.ClearPendingFullUpgrade();
@@ -56614,6 +56682,11 @@ void StartCustomCompression() {
             RestartPendingFullResolutionStableCommit();
             return;
         }
+        fasticc::AppendDiagnosticLogVerbose(
+            L"NATIVE_ARM",
+            L"reason=" + std::wstring(idleDetailCache ? L"idle" : (delayMs == 0u ? L"detail" : L"settled")) +
+            L" delayMs=" + std::to_wstring(delayMs) +
+            L" edge=" + std::to_wstring(maximumEdge) + L" path=" + path);
         imageLoad_.SchedulePendingFullUpgrade(
             path, generation, maximumEdge, contentMutationRevision_, idleDetailCache);
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
@@ -56671,6 +56744,9 @@ void StartCustomCompression() {
         const std::wstring profile = monitorProfilePath_;
         const fasticc::OverlayLease lease = BeginOverlayLease(
             fasticc::OverlayLeaseKind::PreviewQuality, generation, L"正在生成高清编辑结果…");
+        fasticc::AppendDiagnosticLogVerbose(
+            L"NATIVE_ARM",
+            L"reason=edit delayMs=0 edge=" + std::to_wstring(maximumEdge) + L" path=" + path);
         ReapRecipePreviewThreads();
         try {
             auto pending = std::make_unique<RecipePreviewAsyncResult>();
@@ -56916,8 +56992,12 @@ void StartCustomCompression() {
                     result->backgroundUpgrade = true;
                     result->idleDetailCache = request.idleDetailCache;
                     result->upgradeEpoch = request.upgradeEpoch;
-                    fasticc::AppendDiagnosticLogVerbose(request.maximumEdge == 0u ? L"NATIVE_START" : L"DETAIL_START",
-                        L"cacheOnly=" + std::to_wstring(request.idleDetailCache ? 1 : 0) + L" path=" + request.path);
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NATIVE_BEGIN",
+                        L"cacheOnly=" + std::to_wstring(request.idleDetailCache ? 1 : 0) +
+                        L" full=" + std::to_wstring(request.maximumEdge == 0u ? 1 : 0) +
+                        L" edge=" + std::to_wstring(request.maximumEdge) +
+                        L" path=" + request.path);
                     fasticc::ScopedTaskPriority requestPriority(request.idleDetailCache
                         ? fasticc::TaskPriority::Background : fasticc::TaskPriority::Interactive);
                     const FileIdentityRecord identityBeforeDecode = QueryFileIdentity(
@@ -57348,6 +57428,8 @@ void StartCustomCompression() {
                         std::shared_ptr<DecodedImage> thumbnailSource;
                         const bool thumbnailRequest =
                             request.maximumEdge == kThumbnailPreviewEdge && !request.sequenceProxy;
+                        const bool viewportRequest = !thumbnailRequest && !request.sequenceProxy &&
+                            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
                         const FileIdentityRecord expectedIdentity = QueryFileIdentity(
                             request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
                         const auto cachedRequest = imageCache_.LookupCpuImage(request.key, expectedIdentity).image;
@@ -57384,14 +57466,32 @@ void StartCustomCompression() {
                                 }
                             }
                         }
-                        if (request.epoch != imageCache_.CurrentPrefetchEpoch() || cacheSatisfiesRequest ||
-                            !imageCache_.TryBeginPrefetch(request)) {
+                        if (request.epoch != imageCache_.CurrentPrefetchEpoch()) {
+                            continue;
+                        }
+                        if (cacheSatisfiesRequest) {
+                            if (viewportRequest) {
+                                fasticc::AppendDiagnosticLogVerbose(
+                                    L"VIEWPORT_CACHE", L"hit=1 path=" + request.path);
+                            }
+                            continue;
+                        }
+                        if (!imageCache_.TryBeginPrefetch(request)) {
                             continue;
                         }
                         activePrefetchPath = request.path;
                         activePrefetchKey = request.key;
                         activePrefetchEpoch = request.epoch;
                         activePrefetchThumbnail = thumbnailRequest;
+                        if (viewportRequest) {
+                            fasticc::AppendDiagnosticLogVerbose(
+                                L"VIEWPORT_CACHE", L"hit=0 path=" + request.path);
+                            fasticc::AppendDiagnosticLogVerbose(
+                                L"VIEWPORT_PREPARE",
+                                L"event=begin edge=" + std::to_wstring(request.maximumEdge) +
+                                L" viewport=" + std::to_wstring(request.fitViewportWidth) + L"x" +
+                                std::to_wstring(request.fitViewportHeight) + L" path=" + request.path);
+                        }
                         // Visible thumbnail walls are perceptible work, but remain below
                         // the Interactive current-image/Compare lanes. Ordinary adjacent
                         // prefetch stays Background. WaitTakePrefetch also keeps either
@@ -57455,7 +57555,7 @@ void StartCustomCompression() {
                                         image = sourceCached.image;
                                         decoded = true;
                                         fasticc::AppendDiagnosticLogVerbose(
-                                            L"VIEWPORT_PROXY",
+                                            L"PROXY_SOURCE",
                                             L"source=sibling_jpeg cache=1 raw=" + request.path +
                                             L" sourcePath=" + request.viewportSourcePath);
                                     }
@@ -57488,7 +57588,7 @@ void StartCustomCompression() {
                                                 imageCache_.StoreCpuImage(
                                                     sourceKey, image, sourceIdentityAfter, false);
                                                 fasticc::AppendDiagnosticLogVerbose(
-                                                    L"VIEWPORT_PROXY",
+                                                    L"PROXY_SOURCE",
                                                     L"source=sibling_jpeg cache=0 raw=" + request.path +
                                                     L" sourcePath=" + request.viewportSourcePath);
                                             } else {
@@ -57634,6 +57734,24 @@ void StartCustomCompression() {
                                 }
                             }
                             reportReady = true;
+                        }
+
+                        if (viewportRequest) {
+                            const wchar_t* status = reportReady ? L"ready" :
+                                (reportFailure ? L"failed" : (retiredRequest ? L"retired" : L"discarded"));
+                            fasticc::AppendDiagnosticLogVerbose(
+                                L"VIEWPORT_PREPARE",
+                                L"event=end status=" + std::wstring(status) +
+                                L" size=" + std::to_wstring(image ? image->width : 0u) + L"x" +
+                                std::to_wstring(image ? image->height : 0u) +
+                                L" path=" + request.path);
+                            if (decoded && image && IsRawExtension(request.path) && image->fromRawPreview) {
+                                fasticc::AppendDiagnosticLogVerbose(
+                                    L"PROXY_SOURCE",
+                                    L"source=raw_preview authority=" +
+                                    std::wstring(fasticc::RawPreviewAuthorityName(prefetchRawAuthority)) +
+                                    L" path=" + request.path);
+                            }
                         }
 
                         if (reportReady) {
