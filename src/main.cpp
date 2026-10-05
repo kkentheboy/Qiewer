@@ -7004,6 +7004,9 @@ public:
 
     void SetPossibleExplorerSource(HWND source) {
         folderBrowse_.SetOrderSource(reinterpret_cast<std::uintptr_t>(source));
+        // Keep a one-shot discovery fallback in case the captured Explorer HWND
+        // disappears before the deferred folder scan reaches the order worker.
+        folderBrowse_.SetDirectoryOrderSource(source != nullptr);
     }
 
     HRESULT Initialize(HINSTANCE instance) {
@@ -32493,14 +32496,19 @@ void RefreshUiFeedbackTicker() {
         order.request.directory = requestedDirectory;
         order.request.currentPath = path;
         const auto& retainedOrderContext = folderBrowse_.OrderContext();
+        const bool retainedContextUnbound = retainedOrderContext.request.directory.empty();
         const bool retainedDirectoryMatches =
-            !retainedOrderContext.request.directory.empty() &&
+            !retainedContextUnbound &&
             SamePath(retainedOrderContext.request.directory, requestedDirectory);
+        // The Explorer HWND captured before startup exists before the first folder
+        // order context is bound. Preserve that one-shot provenance for the first
+        // scan; once a directory context exists, a cross-directory open must never
+        // reuse the old Explorer source.
         const std::uintptr_t candidateSource = retainedDirectoryMatches
             ? (folderBrowse_.OrderWindow().usable()
                 ? folderBrowse_.OrderWindow().sourceWindowHandle
                 : folderBrowse_.OrderSource())
-            : 0u;
+            : (retainedContextUnbound ? folderBrowse_.OrderSource() : 0u);
         const bool candidateWindowAlive = candidateSource != 0u &&
             IsWindow(reinterpret_cast<HWND>(candidateSource));
         if (!retainedDirectoryMatches) folderBrowse_.OrderWindow() = {};
@@ -37634,13 +37642,16 @@ void RefreshUiFeedbackTicker() {
         }
         UpdateToolbarState();
         InvalidateImageViewport();
-        // A settled rapid-navigation landing target uses the same bounded first
-        // frame decoder as FastView, but is owned by the foreground lane after the
-        // transient feedback session has been invalidated.  This prevents an active
-        // best-effort worker from consuming the final-target latency budget while
-        // retaining exact generation/path/ticket commit checks.
-        const bool fastBrowsePreview =
+        // Ordinary static raster already has a viewport-sized decoder and viewport
+        // prefetch. Do not deliberately detour a discrete tap or the settled final
+        // target through a visibly soft 720px frame. Reserve FastView for a real
+        // held-key repeat; specialized/heavy formats retain their bounded path.
+        const bool fastBrowseCandidate =
             (navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy;
+        const bool ordinaryViewportRaster = OrdinaryRasterViewportPolicy(path);
+        const bool sustainedFastBrowse = navigationState_.visualBurst && navigationHeldKey_ != 0;
+        const bool fastBrowsePreview = fastBrowseCandidate &&
+            (!ordinaryViewportRaster || sustainedFastBrowse);
         if (fastBrowsePreview && QueueFastBrowseFeedback(path, generation)) {
             // FastView owns the first visible frame for this generation. The
             // ordinary foreground path is only a fallback after the bounded
