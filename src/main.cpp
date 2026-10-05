@@ -30528,7 +30528,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = CurrentSourcePath();
         if (workspaceMode_ != WorkspaceMode::Normal || !fitMode_ || dirty_ ||
             !currentImageMatchesSource_ || !currentImage_ || !currentImage_->displayProxy ||
-            !ViewportPrefetchPolicy(path) || IsPsdExtension(path) || IsAiExtension(path) ||
+            !ViewportPrefetchPolicy(path) || IsAiExtension(path) ||
             imageCache_.IsViewportPrefetchPaused() ||
             imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() ||
             imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty() ||
@@ -30556,7 +30556,11 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const std::wstring path = CurrentSourcePath();
-        if (path.empty() || IsPsdExtension(path) || IsAiExtension(path)) return false;
+        // AI is vector-backed rather than source-pixel raster: its existing
+        // viewport renderer is rerasterized on demand and has no meaningful
+        // NativeReady pixel state. PSD/PSB does have an authoritative full
+        // composite and therefore uses the same shared idle-Native gate.
+        if (path.empty() || IsAiExtension(path)) return false;
         const auto route = qiewer::integration::DecideBrowseRoute(path, false);
         if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) return false;
         if (IsRawExtension(path) && RawFullDecodeKnownUnavailable(path)) return false;
@@ -34213,10 +34217,10 @@ void RefreshUiFeedbackTicker() {
                 DisplayLoadedImage(result->image, &storedIdentity);
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
-                // PSD/PSB browsing intentionally remains on its bounded composite.
-                // Full document decode is demand-driven by 100%/zoom/edit/export only;
-                // merely landing on a PSD must never launch a hidden heavyweight job.
-                // Ordinary raster proxies are promoted separately after browse settle.
+                // PSD/PSB first paint remains bounded. Once that composite is
+                // ViewportReady, the same shared idle gate as other raster formats
+                // may prepare the authoritative full composite; explicit
+                // 100%/zoom/edit/export demand still bypasses the idle delay.
             } else {
                 const bool replacingProxy = currentImage_ && currentImage_->displayProxy;
                 if (!replacingProxy) ResetViewForNewImage();
