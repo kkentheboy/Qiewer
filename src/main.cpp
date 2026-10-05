@@ -9433,7 +9433,6 @@ private:
                     if (!finalTargetNeedsForeground && !currentPresentationRunning) {
                         (void)WarmSettledBrowseGpuHotRing();
                     }
-                    LogPipelineRuntimeSnapshot(L"browse-settle");
                     return 0;
                 }
                 if (wParam == kInitialPathFeedbackTimerId) {
@@ -30762,7 +30761,6 @@ void RefreshUiFeedbackTicker() {
         if (!finalTargetNeedsForeground && !currentPresentationRunning) {
             (void)WarmSettledBrowseGpuHotRing();
         }
-        LogPipelineRuntimeSnapshot(L"browse-keyup-settle");
     }
 
     void HandleKeyUp(WPARAM key) {
@@ -33579,7 +33577,6 @@ void RefreshUiFeedbackTicker() {
             L"viewportReady=" + std::to_wstring(RasterReadyForViewport(image) ? 1 : 0) +
             L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration()) + L" path=" + displayedPath);
         if (RasterReadyForViewport(image)) fasticc::AppendDiagnosticLogVerbose(L"VIEWPORT_READY", displayedPath);
-        LogPipelineRuntimeSnapshot(L"presentation-commit");
         // Do not make folder enumeration hostage to the first successful
         // present.  The usual WM_PAINT path still wins and shortens the
         // delay, while this fallback guarantees that a committed CMYK TIFF
@@ -38126,7 +38123,6 @@ void RefreshUiFeedbackTicker() {
                 L" to=" + std::to_wstring(target) +
                 L" path=" + files_[target]);
         }
-        LogPipelineRuntimeSnapshot(L"navigation-input");
         StartNavigationProcessFeedback(direction, previousIndex, target);
         ResetEditSession();
         currentIndex_ = target;
@@ -38202,7 +38198,6 @@ void RefreshUiFeedbackTicker() {
                 L" to=" + std::to_wstring(index) +
                 L" path=" + files_[index]);
         }
-        LogPipelineRuntimeSnapshot(L"navigation-to-input");
         StartNavigationProcessFeedback(navigationDirection, previousIndex, index, 1);
         // LoadCurrent owns Native/detail cancellation for an accepted navigation.
         // NavigateTo uses the same atomic frame hand-off as key navigation.
