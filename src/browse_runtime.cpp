@@ -10,12 +10,15 @@ bool RasterViewportReady(std::uint32_t decodedWidth, std::uint32_t decodedHeight
     std::uint32_t viewportWidth, std::uint32_t viewportHeight) noexcept {
     if (!decodedWidth || !decodedHeight || !sourceWidth || !sourceHeight ||
         !viewportWidth || !viewportHeight) return false;
-    const double scale = std::min(1.0, std::min(
+    const double fitScale = std::min(1.0, std::min(
         static_cast<double>(viewportWidth) / sourceWidth,
-        static_cast<double>(viewportHeight) / sourceHeight) * 1.25);
-    // A single pixel rounding tolerance matches bounded-decoder dimension rounding.
-    return decodedWidth + 1.0 >= std::ceil(sourceWidth * scale) &&
-        decodedHeight + 1.0 >= std::ceil(sourceHeight * scale);
+        static_cast<double>(viewportHeight) / sourceHeight));
+    // JPEG's 1/2 and 1/4 IDCT paths intentionally accept at most a 10% fit
+    // undershoot. Treat that result as Viewport Ready too; otherwise cache/prefetch
+    // would reject the exact fast surface that the decoder deliberately selected.
+    constexpr double kMinimumFitCoverage = 0.90;
+    return decodedWidth + 1.0 >= std::ceil(sourceWidth * fitScale * kMinimumFitCoverage) &&
+        decodedHeight + 1.0 >= std::ceil(sourceHeight * fitScale * kMinimumFitCoverage);
 }
 
 bool CanStartIdleRasterNative(bool viewportReady, bool neighboursReady,
