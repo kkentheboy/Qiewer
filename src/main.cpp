@@ -225,6 +225,7 @@ constexpr UINT_PTR kThumbnailSearchDebounceTimerId = 132;
 constexpr UINT_PTR kTrackedTooltipHoverTimerId = 133;
 constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
+constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
 constexpr UINT kThumbnailSearchDebounceMs = 1000u;
 constexpr UINT kTooltipHoverDelayMs = 500u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxRoots = 3u;
@@ -238,6 +239,7 @@ constexpr UINT kRunningImagePanelRefreshMs = 1500u;
 constexpr UINT kRunningImagePanelCloseReconcileMs = 450u;
 constexpr UINT kFullResolutionStableCommitMs = 200u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
+constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
 constexpr UINT kSettingsDebounceMs = 420;
 constexpr UINT kToolbarAutoHideDurationMs = 400;
@@ -9412,6 +9414,20 @@ private:
                             }
                         }
                     }
+                    return 0;
+                }
+                if (wParam == kBrowseExpandedPrefetchTimerId) {
+                    KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+                    if (shuttingDown_.load() || windowMinimized_ ||
+                        navigationState_.fast || navigationHeldKey_ != 0 ||
+                        imageLoad_.IsForegroundActive() ||
+                        imageCache_.IsViewportPrefetchPaused() ||
+                        files_.empty() || currentIndex_ >= files_.size() ||
+                        CurrentFileUsesStandaloneViewer()) {
+                        return 0;
+                    }
+                    QueueAdjacentPrefetch();
+                    ArmSettledBrowseGpuHotRingWarm();
                     return 0;
                 }
                 if (wParam == kBrowseGpuHotRingWarmTimerId) {
@@ -37704,6 +37720,7 @@ void RefreshUiFeedbackTicker() {
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+        KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
         CancelPendingFullUpgrade();
         // The deferred prefetch belongs to the presentation that armed it.
         // Superseding navigation must not schedule around a stale centre.
@@ -58328,12 +58345,28 @@ void StartCustomCompression() {
         } else {
             GlobalMemoryStatusEx(&memory);
         }
-        const bool settled = !navigationState_.fast && navigationHeldKey_ == 0;
+        const ULONGLONG prefetchNow = GetTickCount64();
+        const bool navigationQuiet = !navigationState_.fast && navigationHeldKey_ == 0;
+        const ULONGLONG quietElapsed =
+            navigationState_.lastTickMs != 0u && prefetchNow >= navigationState_.lastTickMs
+            ? prefetchNow - navigationState_.lastTickMs
+            : kBrowseExpandedPrefetchSettleMs;
+        const bool settled =
+            navigationQuiet && quietElapsed >= kBrowseExpandedPrefetchSettleMs;
+        if (navigationQuiet && !settled) {
+            const UINT remaining = static_cast<UINT>(
+                std::max<ULONGLONG>(1u, kBrowseExpandedPrefetchSettleMs - quietElapsed));
+            KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+            SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, remaining, nullptr);
+        } else if (settled) {
+            KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+        }
         const auto horizon = fasticc::CalculateHardwareAdaptivePrefetchHorizon(
             memory.ullTotalPhys, memory.ullAvailPhys, settled);
-        // One authority for both phases: CalculateHardwareAdaptivePrefetchHorizon()
-        // contracts unsettled navigation to 1/1 and expands only after browse settle.
-        // Do not let rapid navigation enqueue N+2/N+3 speculative work.
+        // One authority for both phases: the first ~180 ms after a discrete
+        // navigation remains 1/1, as does a held-key burst. Only a quiet target
+        // expands into the hardware-adaptive asymmetric working set.
+        // Do not let fresh navigation enqueue N+2/N+3 speculative work.
         const std::vector<int> offsets =
             fasticc::BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind);
         std::vector<std::wstring> candidates;

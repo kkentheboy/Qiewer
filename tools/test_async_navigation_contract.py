@@ -26,6 +26,17 @@ need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
 need('CalculateHardwareAdaptivePrefetchHorizon(' in main and
      'BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)' in main,
      'production folder prefetch bypasses the adaptive settled working-set authority')
+
+need('kBrowseExpandedPrefetchSettleMs = 180u' in main and
+     'kBrowseExpandedPrefetchTimerId = 136' in main and
+     'quietElapsed >= kBrowseExpandedPrefetchSettleMs' in main,
+     'discrete navigation no longer holds the expanded working set behind the 180 ms quiet gate')
+expanded_timer_start = main.find('if (wParam == kBrowseExpandedPrefetchTimerId)')
+expanded_timer_end = main.find('if (wParam == kBrowseGpuHotRingWarmTimerId)', expanded_timer_start)
+need(expanded_timer_start >= 0 and expanded_timer_end > expanded_timer_start and
+     'QueueAdjacentPrefetch();' in main[expanded_timer_start:expanded_timer_end] and
+     'ArmSettledBrowseGpuHotRingWarm();' in main[expanded_timer_start:expanded_timer_end],
+     'expanded prefetch timer does not resume CPU/GPU warm work after quiet settle')
 need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
      'RAW speculative prefetch expanded beyond one file ahead')
 need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
