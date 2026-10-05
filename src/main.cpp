@@ -9400,6 +9400,7 @@ private:
                 }
                 if (wParam == kBrowseGpuHotRingWarmTimerId) {
                     KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
+                    if (shuttingDown_.load()) return 0;
                     const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);
                     if (uploaded == 1u && !shuttingDown_.load()) {
                         // WM_TIMER is lower priority than hardware input/paint. Re-arm one
