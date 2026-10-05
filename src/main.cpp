@@ -58355,16 +58355,19 @@ void StartCustomCompression() {
                 cachedSatisfies = thumbnailCached != thumbnailImageCache_.end() &&
                     thumbnailCached->second.image &&
                     SameFileIdentity(CachedFolderIdentity(candidate), thumbnailCached->second.identity);
+            } else if (viewportRequest) {
+                // ViewportReady has one authority. An oversized Native payload
+                // must not suppress the bounded neighbour decode merely because
+                // it can technically cover the viewport at full resolution.
+                cachedSatisfies = GetCachedViewportImage(candidate) != nullptr;
             } else {
                 const auto cached = imageCache_.LookupCpuImage(
                     LogicalCacheKey(candidate), CachedFolderIdentity(candidate)).image;
                 cachedSatisfies = cached &&
                     (sequenceProxy || !cached->sequenceProxy) &&
                     !(cached->displayProxy && requestedEdge == 0u && !sequenceProxy);
-                if (cachedSatisfies && viewportRequest) {
-                    cachedSatisfies = RasterReadyForViewport(cached);
-                } else if (cachedSatisfies && !sequenceProxy && requestedEdge > 0u &&
-                           cached->displayProxy) {
+                if (cachedSatisfies && !sequenceProxy && requestedEdge > 0u &&
+                    cached->displayProxy) {
                     cachedSatisfies =
                         std::max(cached->width, cached->height) >= requestedEdge;
                 }
