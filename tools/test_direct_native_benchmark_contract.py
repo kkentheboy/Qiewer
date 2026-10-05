@@ -59,6 +59,15 @@ if HARNESS_PATH.is_file():
         require(False, f"A/B harness has invalid Python syntax: {error}")
     require("--benchmark-direct-native" in HARNESS,
             "A/B harness no longer launches the explicit Direct-Native leg")
+    require('default=5' in HARNESS and 'args.repeat < 3' in HARNESS,
+            "A/B harness no longer requires repeated samples for Stage 6 P50/P95 evidence")
+    require('invalid:viewport-ready-timeout' in HARNESS,
+            "A/B harness can accept runs that never reached Viewport Ready")
+    require('proxy-native-start-not-observed' in HARNESS and
+            'proxy-native-commit-not-observed' in HARNESS,
+            "A/B harness no longer proves the Proxy->Native control leg actually completed Native upgrade")
+    require('invalid:no-source-decode' in HARNESS,
+            "A/B harness can accept runs without a measured source decode")
     require("proxy_native" in HARNESS and "direct_native" in HARNESS,
             "A/B harness no longer labels both comparison legs")
     for stage in ("navigation_display_latency", "d2d_upload", "monitor_icc", "icc_thread_cpu"):

@@ -70,7 +70,8 @@ def parse_args() -> argparse.Namespace:
         description="Compare Qiewer Proxy->Native and Direct-Native on the same image samples.")
     parser.add_argument("--exe", required=True, type=Path, help="Qiewer.exe to benchmark")
     parser.add_argument("images", nargs="+", type=Path, help="Representative ordinary-raster images")
-    parser.add_argument("--repeat", type=int, default=1, help="Repetitions per image and leg (default: 1)")
+    parser.add_argument("--repeat", type=int, default=5,
+                        help="Repetitions per image and leg (default: 5; minimum: 3)")
     parser.add_argument("--settle-seconds", type=float, default=2.5,
                         help="Time to leave Qiewer running after first Viewport Ready (default: 2.5)")
     parser.add_argument("--ready-timeout", type=float, default=25.0,
@@ -90,8 +91,8 @@ def validate_inputs(args: argparse.Namespace) -> tuple[Path, list[Path]]:
     exe = args.exe.expanduser().resolve()
     if not exe.is_file():
         raise SystemExit(f"Qiewer executable not found: {exe}")
-    if args.repeat < 1:
-        raise SystemExit("--repeat must be at least 1")
+    if args.repeat < 3:
+        raise SystemExit("--repeat must be at least 3 for Stage 6 P50/P95 evidence")
     if args.settle_seconds < 0 or args.ready_timeout <= 0 or args.close_timeout <= 0:
         raise SystemExit("timeouts must be positive and settle time cannot be negative")
     images: list[Path] = []
@@ -246,10 +247,23 @@ def run_one(
     decode_times = source_decode_times(pid_lines)
 
     direct_marked = events["benchmark_direct_native"] > 0
-    if leg == "direct_native" and not direct_marked:
+    native_started = events["native_start"] > 0
+    native_committed = events["native_commit"] > 0
+    source_decoded = events["source_decode_done"] > 0
+    if not ready_seen:
+        validity = "invalid:viewport-ready-timeout"
+    elif process.returncode not in (0, None):
+        validity = f"invalid:process-exit-{process.returncode}"
+    elif leg == "direct_native" and not direct_marked:
         validity = "invalid:direct-seam-not-observed"
     elif leg == "proxy_native" and direct_marked:
         validity = "invalid:direct-marker-in-control"
+    elif not source_decoded:
+        validity = "invalid:no-source-decode"
+    elif leg == "proxy_native" and not native_started:
+        validity = "invalid:proxy-native-start-not-observed"
+    elif leg == "proxy_native" and not native_committed:
+        validity = "invalid:proxy-native-commit-not-observed"
     elif not stages:
         validity = "invalid:missing-perf-summary"
     elif not graceful:
