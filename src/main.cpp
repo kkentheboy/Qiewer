@@ -8096,16 +8096,23 @@ private:
 
             case WM_PAINT: {
                 const bool wasWaitingForFirstImageDraw = firstDrawPending_;
+                // Capture the arm token before Paint. A previously posted housekeeping
+                // message can otherwise survive a superseding navigation and consume
+                // the next presentation's pending flag before its own first paint.
+                const std::uint64_t firstDrawHousekeepingToken =
+                    wasWaitingForFirstImageDraw ? postPaintBrowseHousekeepingToken_ : 0u;
                 Paint();
                 const bool completedFirstImageDraw =
                     wasWaitingForFirstImageDraw && !firstDrawPending_;
                 if (completedFirstImageDraw && postPaintBrowsePrefetchPending_) {
                     // Do not run browse housekeeping inside WM_PAINT. EndDraw/EndPaint
                     // has completed, but keeping this handler busy can still delay the
-                    // compositor/message-loop handoff of the new frame. A posted
-                    // message yields the UI thread first; stale work is suppressed by
-                    // LoadCurrent clearing postPaintBrowsePrefetchPending_.
-                    PostMessageW(hwnd_, kMessagePostPaintBrowseHousekeeping, 0u, 0);
+                    // compositor/message-loop handoff of the new frame. The per-arm
+                    // token makes already-posted work harmless after a newer frame
+                    // supersedes it.
+                    PostMessageW(
+                        hwnd_, kMessagePostPaintBrowseHousekeeping,
+                        static_cast<WPARAM>(firstDrawHousekeepingToken), 0);
                 }
                 if (completedFirstImageDraw &&
                     workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !IsCompareVisualMode()) {
@@ -8135,7 +8142,8 @@ private:
             }
 
             case kMessagePostPaintBrowseHousekeeping:
-                if (!postPaintBrowsePrefetchPending_) return 0;
+                if (!postPaintBrowsePrefetchPending_ ||
+                    static_cast<std::uint64_t>(wParam) != postPaintBrowseHousekeepingToken_) return 0;
                 postPaintBrowsePrefetchPending_ = false;
                 QueueAdjacentPrefetch();
                 ArmSettledBrowseGpuHotRingWarm();
@@ -33636,6 +33644,9 @@ void RefreshUiFeedbackTicker() {
         UpdateTitle();
         // First paint owns the foreground critical path. Neighbour and temporary
         // group work resumes immediately after this presentation reaches EndDraw.
+        // Each arm gets a new token so a queued message from an older presentation
+        // cannot run housekeeping for this frame before this frame has painted.
+        ++postPaintBrowseHousekeepingToken_;
         postPaintBrowsePrefetchPending_ = true;
         if (IsSequenceWorkspace() && sequenceSession_.Frames().size() > 1) {
             StopGifAnimation();
@@ -58808,6 +58819,7 @@ private:
     std::int64_t imageReadyQpc_ = 0;
     bool firstDrawPending_ = false;
     bool postPaintBrowsePrefetchPending_ = false;
+    std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;
     int lastLoggedBackdropState_ = -1;
     std::uint64_t presentationSerial_ = 0u;
     std::uint64_t fullyPaintedPresentationSerial_ = 0u;
