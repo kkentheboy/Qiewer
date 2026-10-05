@@ -133,8 +133,21 @@ std::vector<int> BuildSettledWorkingSetOffsets(
     std::vector<int> offsets;
     offsets.reserve(ahead + behind);
 
-    std::size_t a = 1u;
-    std::size_t b = 1u;
+    // Navigation is asymmetric: the next two items in the user's current
+    // direction are the most likely immediate targets. Warm those before the
+    // reverse hot neighbours, then alternate the remaining wider working set
+    // so long settled sessions still keep useful history behind the cursor.
+    const std::size_t forwardHot = std::min<std::size_t>(2u, ahead);
+    for (std::size_t distance = 1u; distance <= forwardHot; ++distance) {
+        offsets.push_back(forward * static_cast<int>(distance));
+    }
+    const std::size_t reverseHot = std::min<std::size_t>(2u, behind);
+    for (std::size_t distance = 1u; distance <= reverseHot; ++distance) {
+        offsets.push_back(-forward * static_cast<int>(distance));
+    }
+
+    std::size_t a = forwardHot + 1u;
+    std::size_t b = reverseHot + 1u;
     while (a <= ahead || b <= behind) {
         if (a <= ahead) {
             offsets.push_back(forward * static_cast<int>(a));
