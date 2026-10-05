@@ -1641,7 +1641,8 @@ def main() -> int:
     proactive_4513 = extract_function(main_cpp, "void QueueProactiveFolderPrefetch()")
     if ("CalculateHardwareAdaptivePrefetchHorizon(" not in proactive_4513 or
             "BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)" not in proactive_4513 or
-            "const bool settled = !navigationState_.fast && navigationHeldKey_ == 0;" not in proactive_4513):
+            "const bool navigationQuiet = !navigationState_.fast && navigationHeldKey_ == 0;" not in proactive_4513 or
+            "quietElapsed >= kBrowseExpandedPrefetchSettleMs" not in proactive_4513):
         failures.append("folder prefetch no longer uses the adaptive settled/unsettled working-set authority")
     for token in ("struct PhotoAsset", "displayPath", "rawPath"):
         if token not in file_scan_header:
