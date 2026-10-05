@@ -37675,7 +37675,7 @@ void RefreshUiFeedbackTicker() {
         if (!NavigationPrefetchHandoffCurrent()) return false;
         const std::wstring path = navigationPrefetchHandoffPath_;
         FileIdentityRecord identity{};
-        std::shared_ptr<DecodedImage> image = GetCachedImage(path, false, &identity);
+        std::shared_ptr<DecodedImage> image = GetCachedViewportImage(path, &identity);
         if (!image || !RasterReadyForViewport(image)) return false;
         const ULONGLONG now = GetTickCount64();
         const ULONGLONG elapsed = navigationPrefetchHandoffStartedAt_ != 0u &&
@@ -37766,7 +37766,7 @@ void RefreshUiFeedbackTicker() {
         if (!preserveTargetPrefetch && !requestedPath.empty() && !SequenceActive() &&
             !BenchmarkDirectNativeEnabled() && ViewportPrefetchPolicy(requestedPath)) {
             navigationCachedViewport =
-                GetCachedImage(requestedPath, false, &navigationCachedIdentity);
+                GetCachedViewportImage(requestedPath, &navigationCachedIdentity);
             if (navigationCachedViewport &&
                 !RasterReadyForViewport(navigationCachedViewport)) {
                 navigationCachedViewport.reset();
@@ -39004,7 +39004,7 @@ void RefreshUiFeedbackTicker() {
             if (!ViewportPrefetchPolicy(candidate)) continue;
 
             FileIdentityRecord identity{};
-            std::shared_ptr<DecodedImage> image = GetCachedImage(candidate, false, &identity);
+            std::shared_ptr<DecodedImage> image = GetCachedViewportImage(candidate, &identity);
             if (!image || image->IsAnimated() || !RasterReadyForViewport(image)) continue;
 
             ID2D1Bitmap* existing = nullptr;
@@ -58123,6 +58123,43 @@ void StartCustomCompression() {
         for (const auto& frame : image->animationDisplayFrames) total += frame.size();
         total += image->animationDelaysMs.size() * sizeof(UINT);
         return total;
+    }
+
+    std::shared_ptr<DecodedImage> GetCachedViewportImage(
+        const std::wstring& path,
+        FileIdentityRecord* identityOut = nullptr) {
+        fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::CacheQuery);
+        const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
+        if (!currentIdentity.valid) {
+            if (identityOut) *identityOut = {};
+            return nullptr;
+        }
+
+        const LogicalPathKey cacheKey = LogicalCacheKey(path);
+        const fasticc::CpuProxyLookupResult proxy =
+            imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
+        if (!proxy.image || !proxy.identity.valid ||
+            !SameFileIdentity(currentIdentity, proxy.identity) ||
+            !RasterReadyForViewport(proxy.image)) {
+            if (identityOut) *identityOut = {};
+            return nullptr;
+        }
+
+        if (IsRawExtension(path) && proxy.image->fromRawPreview) {
+            const UINT sourceEdge = std::max(
+                proxy.image->sourceWidth, proxy.image->sourceHeight);
+            const UINT requiredPreviewEdge = sourceEdge
+                ? std::min(sourceEdge, kFastBrowsePreviewEdge)
+                : kFastBrowsePreviewEdge;
+            if (!imageCache_.CanReuseRawPreview(
+                    cacheKey, proxy.identity, requiredPreviewEdge)) {
+                if (identityOut) *identityOut = {};
+                return nullptr;
+            }
+        }
+
+        if (identityOut) *identityOut = proxy.identity;
+        return proxy.image;
     }
 
     std::shared_ptr<DecodedImage> GetCachedImage(
