@@ -38967,20 +38967,13 @@ void RefreshUiFeedbackTicker() {
         if (shuttingDown_.load()) return;
         // Always retire an older centre's timer first. A fresh discrete step can
         // arrive after the previous centre armed GPU warming but before WM_TIMER
-        // is dispatched; leaving that timer alive would bypass the new quiet gate.
+        // is dispatched; the new centre must own any subsequent upload.
         KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         if (navigationState_.fast || navigationHeldKey_ != 0) return;
-        const ULONGLONG now = GetTickCount64();
-        if (navigationState_.lastTickMs != 0u && now >= navigationState_.lastTickMs &&
-            now - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs) {
-            // The first ~180 ms after a discrete step owns only the 1/1 working
-            // set. The expanded-prefetch timer will re-arm GPU hot-ring warming
-            // after the same quiet gate; do not let an already-cached N+2 sneak
-            // a speculative upload into the interaction-critical window.
-            return;
-        }
         // Queue GPU hot-ring work as a low-priority timer rather than uploading
-        // several speculative neighbours inline on the UI thread.
+        // several speculative neighbours inline on the UI thread. During the
+        // first ~180 ms WarmSettledBrowseGpuHotRing limits itself to N+/-1; the
+        // expanded-prefetch timer re-arms this after quiet settle for N+/-2.
         SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);
     }
 
@@ -38994,14 +38987,18 @@ void RefreshUiFeedbackTicker() {
             return 0u;
         }
         const ULONGLONG warmNow = GetTickCount64();
-        if (navigationState_.lastTickMs != 0u && warmNow >= navigationState_.lastTickMs &&
-            warmNow - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs) {
-            return 0u;
-        }
+        const bool quietSettled =
+            navigationState_.lastTickMs == 0u || warmNow < navigationState_.lastTickMs ||
+            warmNow - navigationState_.lastTickMs >= kBrowseExpandedPrefetchSettleMs;
 
         const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
-        const std::vector<int> offsets =
-            fasticc::BuildSettledWorkingSetOffsets(direction, 2u, 2u);
+        // A discrete single-step still benefits from GPU-ready immediate
+        // neighbours before the 180 ms expanded-working-set gate. Keep only
+        // N+/-1 eligible in that interaction-critical window; N+/-2 joins after
+        // quiet settle. Held-key FastView remains excluded by the guard above.
+        const std::vector<int> offsets = quietSettled
+            ? fasticc::BuildSettledWorkingSetOffsets(direction, 2u, 2u)
+            : fasticc::BuildSettledWorkingSetOffsets(direction, 1u, 1u);
         size_t uploaded = 0u;
         for (const int offset : offsets) {
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
