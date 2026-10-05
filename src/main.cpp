@@ -3105,110 +3105,6 @@ HRESULT CreatePbgraConverter(
     return hr;
 }
 
-void ComputeScaledDimensions(
-    UINT sourceWidth,
-    UINT sourceHeight,
-    UINT maximumEdge,
-    UINT& targetWidth,
-    UINT& targetHeight) {
-    targetWidth = sourceWidth;
-    targetHeight = sourceHeight;
-    if (maximumEdge == 0 || sourceWidth == 0 || sourceHeight == 0 ||
-        std::max(sourceWidth, sourceHeight) <= maximumEdge) {
-        return;
-    }
-    const double scale = static_cast<double>(maximumEdge) /
-        static_cast<double>(std::max(sourceWidth, sourceHeight));
-    targetWidth = std::max<UINT>(1u, static_cast<UINT>(std::llround(sourceWidth * scale)));
-    targetHeight = std::max<UINT>(1u, static_cast<UINT>(std::llround(sourceHeight * scale)));
-}
-
-HRESULT CreateDecoderNativeScaledSource(
-    IWICImagingFactory* factory,
-    IWICBitmapFrameDecode* frame,
-    UINT targetWidth,
-    UINT targetHeight,
-    std::vector<BYTE>& backingPixels,
-    IWICBitmapSource** output) {
-    if (!factory || !frame || !output || targetWidth == 0u || targetHeight == 0u) return E_INVALIDARG;
-    *output = nullptr;
-    backingPixels.clear();
-    UINT sourceWidth = 0u, sourceHeight = 0u;
-    HRESULT hr = frame->GetSize(&sourceWidth, &sourceHeight);
-    if (FAILED(hr) || sourceWidth == 0u || sourceHeight == 0u ||
-        (sourceWidth == targetWidth && sourceHeight == targetHeight)) {
-        return FAILED(hr) ? hr : S_FALSE;
-    }
-    IWICBitmapSourceTransform* transform = nullptr;
-    hr = frame->QueryInterface(IID_PPV_ARGS(&transform));
-    if (FAILED(hr) || !transform) { SafeRelease(transform); return S_FALSE; }
-    UINT nativeWidth = targetWidth, nativeHeight = targetHeight;
-    hr = transform->GetClosestSize(&nativeWidth, &nativeHeight);
-    if (FAILED(hr) || nativeWidth == 0u || nativeHeight == 0u ||
-        nativeWidth >= sourceWidth && nativeHeight >= sourceHeight) {
-        SafeRelease(transform); return S_FALSE;
-    }
-    WICPixelFormatGUID frameFormat{};
-    if (FAILED(frame->GetPixelFormat(&frameFormat))) {
-        SafeRelease(transform); return S_FALSE;
-    }
-    const bool preserveCmyk = IsEqualGUID(frameFormat, GUID_WICPixelFormat32bppCMYK);
-    // Never let the JPEG native-size optimization silently turn CMYK/YCCK into
-    // unmanaged BGRA before the embedded CMYK ICC is applied. Ask the decoder
-    // for canonical WIC CMYK samples; if it cannot preserve them, skip this
-    // optimization and keep the original frame for the color-managed path.
-    WICPixelFormatGUID pixelFormat = preserveCmyk
-        ? GUID_WICPixelFormat32bppCMYK : GUID_WICPixelFormat32bppBGRA;
-    if (FAILED(transform->GetClosestPixelFormat(&pixelFormat))) {
-        SafeRelease(transform); return S_FALSE;
-    }
-    if (preserveCmyk && !IsEqualGUID(pixelFormat, GUID_WICPixelFormat32bppCMYK)) {
-        SafeRelease(transform); return S_FALSE;
-    }
-    UINT bytesPerPixel = 0u;
-    if (IsEqualGUID(pixelFormat, GUID_WICPixelFormat24bppBGR)) bytesPerPixel = 3u;
-    else if (IsEqualGUID(pixelFormat, GUID_WICPixelFormat32bppBGRA) ||
-             IsEqualGUID(pixelFormat, GUID_WICPixelFormat32bppBGR) ||
-             IsEqualGUID(pixelFormat, GUID_WICPixelFormat32bppPBGRA) ||
-             IsEqualGUID(pixelFormat, GUID_WICPixelFormat32bppCMYK)) bytesPerPixel = 4u;
-    else {
-        if (preserveCmyk) {
-            SafeRelease(transform); return S_FALSE;
-        }
-        WICPixelFormatGUID preferred = GUID_WICPixelFormat24bppBGR;
-        if (FAILED(transform->GetClosestPixelFormat(&preferred)) ||
-            !IsEqualGUID(preferred, GUID_WICPixelFormat24bppBGR)) {
-            SafeRelease(transform); return S_FALSE;
-        }
-        pixelFormat = preferred;
-        bytesPerPixel = 3u;
-    }
-    BOOL supported = FALSE;
-    if (FAILED(transform->DoesSupportTransform(WICBitmapTransformRotate0, &supported)) || !supported) {
-        SafeRelease(transform); return S_FALSE;
-    }
-    const std::uint64_t stride64 = static_cast<std::uint64_t>(nativeWidth) * bytesPerPixel;
-    const std::uint64_t bytes64 = stride64 * nativeHeight;
-    if (stride64 > UINT_MAX || bytes64 > UINT_MAX || bytes64 > SIZE_MAX) {
-        SafeRelease(transform); return E_OUTOFMEMORY;
-    }
-    try { backingPixels.resize(static_cast<std::size_t>(bytes64)); }
-    catch (...) { SafeRelease(transform); return E_OUTOFMEMORY; }
-    hr = transform->CopyPixels(nullptr, nativeWidth, nativeHeight, &pixelFormat,
-        WICBitmapTransformRotate0, static_cast<UINT>(stride64),
-        static_cast<UINT>(bytes64), backingPixels.data());
-    SafeRelease(transform);
-    if (FAILED(hr)) { backingPixels.clear(); return hr; }
-    IWICBitmap* bitmap = nullptr;
-    hr = factory->CreateBitmapFromMemory(nativeWidth, nativeHeight, pixelFormat,
-        static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
-        backingPixels.data(), &bitmap);
-    if (SUCCEEDED(hr)) { *output = bitmap; bitmap = nullptr; }
-    SafeRelease(bitmap);
-    if (FAILED(hr)) backingPixels.clear();
-    return hr;
-}
-
 HRESULT CreateScaledSource(
     IWICImagingFactory* factory,
     IWICBitmapSource* source,
@@ -4888,7 +4784,9 @@ HRESULT DecodeWithGdiPlusIgnoringIcc(
     const std::wstring& monitorProfilePath,
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge = 0,
-    bool sequenceProxy = false) {
+    bool sequenceProxy = false,
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
 
     // FALSE is intentional: GDI+ must not apply or depend on the embedded ICC profile.
@@ -4919,7 +4817,9 @@ HRESULT DecodeWithGdiPlusIgnoringIcc(
 
     UINT width = sourceWidth;
     UINT height = sourceHeight;
-    ComputeScaledDimensions(sourceWidth, sourceHeight, maximumEdge, width, height);
+    fasticc::ComputeViewportScaledDimensions(
+        sourceWidth, sourceHeight, maximumEdge,
+        fitViewportWidth, fitViewportHeight, width, height);
 
     std::unique_ptr<Gdiplus::Bitmap> scaledBitmap;
     Gdiplus::Bitmap* pixelsBitmap = &bitmap;
@@ -5891,7 +5791,9 @@ HRESULT DecodeShellThumbnail(
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge = 0,
     bool sequenceProxy = false,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     output.reset();
     if (!factory) return E_INVALIDARG;
     if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
@@ -5926,6 +5828,7 @@ HRESULT DecodeShellThumbnail(
     }
 
     IWICBitmap* source = nullptr;
+    IWICBitmapSource* scaled = nullptr;
     IWICBitmapSource* converter = nullptr;
     hr = factory->CreateBitmapFromHBITMAP(
         bitmap,
@@ -5939,8 +5842,22 @@ HRESULT DecodeShellThumbnail(
     if (SUCCEEDED(hr)) {
         hr = source->GetSize(&width, &height);
     }
+    if (SUCCEEDED(hr) && width > 0u && height > 0u) {
+        UINT targetWidth = width;
+        UINT targetHeight = height;
+        fasticc::ComputeViewportScaledDimensions(
+            width, height, maximumEdge,
+            fitViewportWidth, fitViewportHeight,
+            targetWidth, targetHeight);
+        hr = fasticc::CreateScaledSource(
+            factory, source, targetWidth, targetHeight, &scaled);
+        if (SUCCEEDED(hr) && scaled) {
+            width = targetWidth;
+            height = targetHeight;
+        }
+    }
     if (SUCCEEDED(hr)) {
-        hr = CreatePbgraConverter(factory, source, &converter);
+        hr = CreatePbgraConverter(factory, scaled ? scaled : source, &converter);
     }
 
     auto image = std::make_shared<DecodedImage>();
@@ -5969,6 +5886,7 @@ HRESULT DecodeShellThumbnail(
     }
 
     SafeRelease(converter);
+    SafeRelease(scaled);
     SafeRelease(source);
     if (FAILED(hr) || image->srgbPixels.empty()) {
         return FAILED(hr) ? hr : WINCODEC_ERR_BADIMAGE;
@@ -6276,13 +6194,8 @@ HRESULT DecodeImageFileLegacy(
             return previewHr;
         }
         HRESULT shellHr = DecodeShellThumbnail(
-            factory,
-            path,
-            monitorProfilePath,
-            output,
-            maximumEdge,
-            sequenceProxy,
-            shouldCancel);
+            factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
         return (SUCCEEDED(shellHr) && output) ? S_OK : shellHr;
     }
 
@@ -6354,8 +6267,10 @@ HRESULT DecodeImageFileLegacy(
             return S_OK;
         }
         if (backgroundPrefetch) return aiHr;
-        aiHr = DecodeShellThumbnail(factory, path, monitorProfilePath, output,
-            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel);
+        aiHr = DecodeShellThumbnail(
+            factory, path, monitorProfilePath, output,
+            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(aiHr) && output) {
             output->displayProxy = true;
             output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -6454,7 +6369,8 @@ HRESULT DecodeImageFileLegacy(
         std::shared_ptr<DecodedImage> shellPsd;
         HRESULT shellHr = DecodeShellThumbnail(
             factory, path, monitorProfilePath, shellPsd,
-            maximumEdge == 0u ? 4096u : requestedPsdEdge, sequenceProxy, shouldCancel);
+            maximumEdge == 0u ? 4096u : requestedPsdEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(shellHr) && shellPsd) {
             finalizePsdCandidate(shellPsd);
             if (psdCandidateIsLargeEnough(shellPsd)) {
@@ -6489,7 +6405,8 @@ HRESULT DecodeImageFileLegacy(
         // an unsupported raster file.
         const HRESULT svgHr = DecodeShellThumbnail(
             factory, path, monitorProfilePath, output,
-            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel);
+            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel,
+            fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(svgHr) && output) return S_OK;
         if (svgHr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return svgHr;
     }
@@ -6772,7 +6689,8 @@ HRESULT DecodeImageFileLegacy(
 
     if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     hr = DecodeWithGdiPlusIgnoringIcc(
-        factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy);
+        factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy,
+        fitViewportWidth, fitViewportHeight);
     if (shouldCancel && shouldCancel()) { output.reset(); return HRESULT_FROM_WIN32(ERROR_CANCELLED); }
     if (SUCCEEDED(hr) && output) {
         return S_OK;

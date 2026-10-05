@@ -1594,6 +1594,18 @@ def main() -> int:
     for token in ("fitViewportWidth", "fitViewportHeight", "DecodeWithWicMemory("):
         if token not in embedded_preview_body:
             failures.append(f"embedded raster preview no longer consumes exact Fit geometry: {token}")
+    shell_thumbnail_body = extract_function(main_cpp, "HRESULT DecodeShellThumbnail(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "ComputeViewportScaledDimensions("):
+        if token not in shell_thumbnail_body:
+            failures.append(f"Shell raster fallback no longer consumes exact Fit geometry: {token}")
+    gdi_fallback_body = extract_function(main_cpp, "HRESULT DecodeWithGdiPlusIgnoringIcc(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "ComputeViewportScaledDimensions("):
+        if token not in gdi_fallback_body:
+            failures.append(f"GDI broken-ICC fallback no longer consumes exact Fit geometry: {token}")
+    if "HRESULT CreateDecoderNativeScaledSource(" in main_cpp:
+        failures.append("dead duplicate WIC native-scale helper returned to main.cpp")
+    if "void ComputeScaledDimensions(" in main_cpp:
+        failures.append("dead duplicate raster edge scaler returned to main.cpp")
     psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
     for token in ("fitViewportWidth", "fitViewportHeight",
                   "ComputeViewportScaledDimensions("):
