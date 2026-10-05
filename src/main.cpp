@@ -58138,28 +58138,53 @@ void StartCustomCompression() {
         const LogicalPathKey cacheKey = LogicalCacheKey(path);
         const fasticc::CpuProxyLookupResult proxy =
             imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
-        if (!proxy.image || !proxy.identity.valid ||
-            !SameFileIdentity(currentIdentity, proxy.identity) ||
-            !RasterReadyForViewport(proxy.image)) {
-            if (identityOut) *identityOut = {};
-            return nullptr;
+        if (proxy.image && proxy.identity.valid &&
+            SameFileIdentity(currentIdentity, proxy.identity) &&
+            RasterReadyForViewport(proxy.image)) {
+            if (IsRawExtension(path) && proxy.image->fromRawPreview) {
+                const UINT sourceEdge = std::max(
+                    proxy.image->sourceWidth, proxy.image->sourceHeight);
+                const UINT requiredPreviewEdge = sourceEdge
+                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
+                    : kFastBrowsePreviewEdge;
+                if (!imageCache_.CanReuseRawPreview(
+                        cacheKey, proxy.identity, requiredPreviewEdge)) {
+                    if (identityOut) *identityOut = {};
+                    return nullptr;
+                }
+            }
+            if (identityOut) *identityOut = proxy.identity;
+            return proxy.image;
         }
 
-        if (IsRawExtension(path) && proxy.image->fromRawPreview) {
-            const UINT sourceEdge = std::max(
-                proxy.image->sourceWidth, proxy.image->sourceHeight);
-            const UINT requiredPreviewEdge = sourceEdge
-                ? std::min(sourceEdge, kFastBrowsePreviewEdge)
-                : kFastBrowsePreviewEdge;
-            if (!imageCache_.CanReuseRawPreview(
-                    cacheKey, proxy.identity, requiredPreviewEdge)) {
-                if (identityOut) *identityOut = {};
-                return nullptr;
+        // A small source whose native pixels already fit the current viewport is
+        // itself the cheapest ViewportReady representation. Accept that exact
+        // payload so small images do not get decoded again merely because there
+        // is no separate proxy. Oversized Native/detail payloads are deliberately
+        // rejected here; RAW/PSD/full-detail residency must never become
+        // speculative GPU hot-ring work when a downscaled viewport frame is needed.
+        const fasticc::CpuNativeLookupResult native =
+            imageCache_.LookupNativeCpuImage(cacheKey, currentIdentity);
+        if (native.image && native.identity.valid &&
+            SameFileIdentity(currentIdentity, native.identity) &&
+            RasterReadyForViewport(native.image)) {
+            const RECT viewport = ImageFitViewportRect();
+            const UINT viewportWidth =
+                static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
+            const UINT viewportHeight =
+                static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+            const UINT sourceWidth =
+                native.image->sourceWidth ? native.image->sourceWidth : native.image->width;
+            const UINT sourceHeight =
+                native.image->sourceHeight ? native.image->sourceHeight : native.image->height;
+            if (sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) {
+                if (identityOut) *identityOut = native.identity;
+                return native.image;
             }
         }
 
-        if (identityOut) *identityOut = proxy.identity;
-        return proxy.image;
+        if (identityOut) *identityOut = {};
+        return nullptr;
     }
 
     std::shared_ptr<DecodedImage> GetCachedImage(
