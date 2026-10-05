@@ -37655,6 +37655,22 @@ void RefreshUiFeedbackTicker() {
                 navigationCachedViewport.reset();
                 navigationCachedIdentity = {};
             }
+            if (navigationCachedViewport && IsRawExtension(requestedPath) &&
+                navigationCachedViewport->fromRawPreview) {
+                const UINT sourceEdge = std::max(
+                    navigationCachedViewport->sourceWidth,
+                    navigationCachedViewport->sourceHeight);
+                const UINT requiredPreviewEdge = sourceEdge
+                    ? std::min(sourceEdge, kFastBrowsePreviewEdge)
+                    : kFastBrowsePreviewEdge;
+                if (!imageCache_.CanReuseRawPreview(
+                        LogicalCacheKey(requestedPath),
+                        navigationCachedIdentity,
+                        requiredPreviewEdge)) {
+                    navigationCachedViewport.reset();
+                    navigationCachedIdentity = {};
+                }
+            }
         }
         if (fasticc::VerboseDiagnosticsEnabled()) {
             fasticc::AppendDiagnosticLogVerbose(
