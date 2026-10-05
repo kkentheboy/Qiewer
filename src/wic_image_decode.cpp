@@ -1,6 +1,7 @@
 #include "wic_image_decode.h"
 
 #include "performance_metrics.h"
+#include "raster_viewport_geometry.h"
 
 #include <propidl.h>
 #include <propvarutil.h>
@@ -21,34 +22,6 @@ void ReleaseCom(T*& value) noexcept {
     }
 }
 
-constexpr UINT FitViewportTargetEdge(
-    UINT sourceWidth,
-    UINT sourceHeight,
-    UINT viewportWidth,
-    UINT viewportHeight) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u ||
-        viewportWidth == 0u || viewportHeight == 0u) {
-        return 0u;
-    }
-    const UINT sourceEdge = sourceWidth > sourceHeight ? sourceWidth : sourceHeight;
-    if (sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) {
-        return sourceEdge;
-    }
-    const bool widthLimited =
-        static_cast<std::uint64_t>(viewportWidth) * sourceHeight <=
-        static_cast<std::uint64_t>(viewportHeight) * sourceWidth;
-    const std::uint64_t numerator = widthLimited ? viewportWidth : viewportHeight;
-    const std::uint64_t denominator = widthLimited ? sourceWidth : sourceHeight;
-    const std::uint64_t fitted =
-        (static_cast<std::uint64_t>(sourceEdge) * numerator + denominator - 1u) /
-        denominator;
-    return static_cast<UINT>(fitted > sourceEdge ? sourceEdge : fitted);
-}
-
-static_assert(FitViewportTargetEdge(6000u, 4000u, 3800u, 2124u) == 3186u,
-    "landscape raster viewport target must be height-limited");
-static_assert(FitViewportTargetEdge(4000u, 6000u, 3800u, 2124u) == 2124u,
-    "portrait raster viewport target must be height-limited, not use the landscape viewport edge");
 
 }  // namespace
 

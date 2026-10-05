@@ -1512,6 +1512,7 @@ def main() -> int:
     # 4.5.13 JPEG/RAW+JPG/PSD/background-save/dead-code regressions.
     jpeg_fast = (SRC / "jpeg_fast_decoder.cpp").read_text(encoding="utf-8")
     wic_image_decode = (SRC / "wic_image_decode.cpp").read_text(encoding="utf-8")
+    raster_viewport_geometry = (SRC / "raster_viewport_geometry.h").read_text(encoding="utf-8")
     jpeg_header = (SRC / "jpeg_fast_decoder.h").read_text(encoding="utf-8")
     file_scan_header = (SRC / "file_scan.h").read_text(encoding="utf-8")
     file_scan_cpp = (SRC / "file_scan.cpp").read_text(encoding="utf-8")
@@ -1582,6 +1583,17 @@ def main() -> int:
             failures.append(f"WIC ViewportReady sizing no longer consumes exact Fit dimensions: {token}")
     if "ComputeViewportScaledDimensions" not in wic_image_decode:
         failures.append("WIC viewport sizing helper is missing")
+    if "FitViewportTargetEdge(" not in raster_viewport_geometry:
+        failures.append("shared raster Fit geometry authority is missing")
+    for unit_name, unit in (("JPEG", jpeg_fast), ("WIC", wic_image_decode)):
+        if '#include "raster_viewport_geometry.h"' not in unit:
+            failures.append(f"{unit_name} decoder no longer uses shared raster Fit geometry")
+        if "constexpr UINT FitViewportTargetEdge(" in unit:
+            failures.append(f"{unit_name} decoder duplicated raster Fit geometry authority")
+    embedded_preview_body = extract_function(main_cpp, "HRESULT DecodeEmbeddedPreview(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "DecodeWithWicMemory("):
+        if token not in embedded_preview_body:
+            failures.append(f"embedded raster preview no longer consumes exact Fit geometry: {token}")
     psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
     for token in ("fitViewportWidth", "fitViewportHeight",
                   "ComputeViewportScaledDimensions("):

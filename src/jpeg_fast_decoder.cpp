@@ -3,6 +3,7 @@
 #include "diagnostics.h"
 #endif
 #include "performance_metrics.h"
+#include "raster_viewport_geometry.h"
 
 #include <algorithm>
 #include <array>
@@ -465,35 +466,6 @@ constexpr JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdg
 
     return {};
 }
-
-constexpr UINT FitViewportTargetEdge(
-    UINT sourceWidth,
-    UINT sourceHeight,
-    UINT viewportWidth,
-    UINT viewportHeight) noexcept {
-    if (sourceWidth == 0u || sourceHeight == 0u ||
-        viewportWidth == 0u || viewportHeight == 0u) {
-        return 0u;
-    }
-    const UINT sourceEdge = std::max(sourceWidth, sourceHeight);
-    if (sourceWidth <= viewportWidth && sourceHeight <= viewportHeight) {
-        return sourceEdge;
-    }
-    const bool widthLimited =
-        static_cast<std::uint64_t>(viewportWidth) * sourceHeight <=
-        static_cast<std::uint64_t>(viewportHeight) * sourceWidth;
-    const std::uint64_t numerator = widthLimited ? viewportWidth : viewportHeight;
-    const std::uint64_t denominator = widthLimited ? sourceWidth : sourceHeight;
-    const std::uint64_t fitted =
-        (static_cast<std::uint64_t>(sourceEdge) * numerator + denominator - 1u) /
-        denominator;
-    return static_cast<UINT>(std::min<std::uint64_t>(sourceEdge, fitted));
-}
-
-static_assert(FitViewportTargetEdge(6000u, 4000u, 3800u, 2124u) == 3186u,
-    "3:2 camera JPEG fit edge must be height-limited on a 4K viewport");
-static_assert(FitViewportTargetEdge(4000u, 6000u, 2124u, 3800u) == 3186u,
-    "portrait fit edge must use the oriented source aspect ratio");
 
 static_assert(ChooseScaleFraction(6000u, 3240u).numerator == 4u,
     "4K-fit camera JPEG should accept the near-target 1/2 decode");

@@ -6175,7 +6175,9 @@ HRESULT DecodeEmbeddedPreview(
     std::shared_ptr<DecodedImage>& output,
     UINT maximumEdge = 0,
     bool sequenceProxy = false,
-    const std::function<bool()>& shouldCancel = {}) {
+    const std::function<bool()>& shouldCancel = {},
+    UINT fitViewportWidth = 0u,
+    UINT fitViewportHeight = 0u) {
     std::vector<BYTE> preview;
     if (psd) {
         ExtractPsdThumbnailJpeg(path, preview);
@@ -6198,7 +6200,9 @@ HRESULT DecodeEmbeddedPreview(
         output,
         maximumEdge,
         sequenceProxy,
-        shouldCancel);
+        shouldCancel,
+        fitViewportWidth,
+        fitViewportHeight);
     if (FAILED(hr) || !output) {
         std::vector<BYTE> sanitizedPreview;
         if (StripAllJpegIccBlocks(preview, sanitizedPreview)) {
@@ -6210,7 +6214,9 @@ HRESULT DecodeEmbeddedPreview(
                 output,
                 maximumEdge,
                 sequenceProxy,
-                shouldCancel);
+                shouldCancel,
+                fitViewportWidth,
+                fitViewportHeight);
         }
     }
     if (SUCCEEDED(hr) && output) {
@@ -6256,14 +6262,8 @@ HRESULT DecodeImageFileLegacy(
 
     if (IsRawExtension(path)) {
         HRESULT previewHr = DecodeEmbeddedPreview(
-            factory,
-            path,
-            monitorProfilePath,
-            false,
-            output,
-            maximumEdge,
-            sequenceProxy,
-            shouldCancel);
+            factory, path, monitorProfilePath, false, output, maximumEdge,
+            sequenceProxy, shouldCancel, fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(previewHr) && output) {
             return S_OK;
         }
@@ -6321,7 +6321,8 @@ HRESULT DecodeImageFileLegacy(
         std::vector<BYTE> aiXmpBytes;
         if (ExtractAiXmpThumbnail(path, aiXmpBytes) && !aiXmpBytes.empty()) {
             HRESULT xmpHr = DecodeWithWicMemory(
-                factory, aiXmpBytes, monitorProfilePath, false, output, maximumEdge, sequenceProxy, shouldCancel);
+                factory, aiXmpBytes, monitorProfilePath, false, output, maximumEdge,
+                sequenceProxy, shouldCancel, fitViewportWidth, fitViewportHeight);
             if (SUCCEEDED(xmpHr) && output && ImageHasVisibleContent(*output)) {
                 output->displayProxy = true;
                 output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -6332,7 +6333,8 @@ HRESULT DecodeImageFileLegacy(
 
         // Embedded preview (XMP / JPEG thumbnail) fallback
         HRESULT previewHr = DecodeEmbeddedPreview(
-            factory, path, monitorProfilePath, false, output, maximumEdge, sequenceProxy, shouldCancel);
+            factory, path, monitorProfilePath, false, output, maximumEdge,
+            sequenceProxy, shouldCancel, fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(previewHr) && output) {
             output->displayProxy = true;
             output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -6344,7 +6346,8 @@ HRESULT DecodeImageFileLegacy(
         // a best-effort fallback, but speculative background prefetch never invokes
         // third-party shell code.
         HRESULT aiHr = DecodeWithWic(
-            factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel);
+            factory, path, monitorProfilePath, output, maximumEdge, sequenceProxy, shouldCancel,
+            AnimationDecodePolicy::Full, fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(aiHr) && output) {
             output->displayProxy = true;
             output->maximumDecodedEdge = std::max(output->width, output->height);
@@ -6368,7 +6371,8 @@ HRESULT DecodeImageFileLegacy(
         if (preferEmbeddedPsdPreview) {
             HRESULT previewHr = DecodeEmbeddedPreview(
                 factory, path, monitorProfilePath, true, output,
-                maximumEdge == 0u ? 2048u : maximumEdge, sequenceProxy, shouldCancel);
+                maximumEdge == 0u ? 2048u : maximumEdge, sequenceProxy, shouldCancel,
+                fitViewportWidth, fitViewportHeight);
             if (SUCCEEDED(previewHr) && output) return S_OK;
             output.reset();
         }
@@ -6450,7 +6454,7 @@ HRESULT DecodeImageFileLegacy(
         std::shared_ptr<DecodedImage> shellPsd;
         HRESULT shellHr = DecodeShellThumbnail(
             factory, path, monitorProfilePath, shellPsd,
-            maximumEdge == 0u ? 4096u : maximumEdge, sequenceProxy, shouldCancel);
+            maximumEdge == 0u ? 4096u : requestedPsdEdge, sequenceProxy, shouldCancel);
         if (SUCCEEDED(shellHr) && shellPsd) {
             finalizePsdCandidate(shellPsd);
             if (psdCandidateIsLargeEnough(shellPsd)) {
@@ -6463,7 +6467,7 @@ HRESULT DecodeImageFileLegacy(
         std::shared_ptr<DecodedImage> embeddedPsd;
         HRESULT previewHr = DecodeEmbeddedPreview(
             factory, path, monitorProfilePath, true, embeddedPsd, maximumEdge,
-            sequenceProxy, shouldCancel);
+            sequenceProxy, shouldCancel, fitViewportWidth, fitViewportHeight);
         if (SUCCEEDED(previewHr) && embeddedPsd) {
             finalizePsdCandidate(embeddedPsd);
             keepBestPsdFallback(embeddedPsd);
