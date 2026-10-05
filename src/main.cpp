@@ -33631,6 +33631,13 @@ void RefreshUiFeedbackTicker() {
         const std::shared_ptr<DecodedImage>& baselineOverride = nullptr) {
         const std::wstring displayedPath = CurrentSourcePath();
         navigationAwaitingNewFrame_ = false;
+        if (navigationInputStartedAt_ != 0u) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_PRESENT",
+                L"elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                L" gpuCache=" + std::to_wstring(usedNormalGpuCache ? 1 : 0) +
+                L" path=" + displayedPath);
+        }
         // A slow decode can arrive after the orange band has already reached
         // the end of its lifetime. Re-arm/retire feedback from the frame commit
         // path so cleanup does not depend on another unrelated UI event.
@@ -34346,9 +34353,6 @@ void RefreshUiFeedbackTicker() {
                 if (!replacingProxy) ResetViewForNewImage();
                 DisplayLoadedImage(result->image, &storedIdentity);
             }
-            fasticc::AppendDiagnosticLogVerbose(
-                L"NAV_PRESENT", L"source=foreground_decode elapsedMs=" +
-                    std::to_wstring(NavigationInputElapsedMs()) + L" path=" + result->path);
             if (startupPresentationPending_) {
                 EnsureStartupWindowPresented();
             }
@@ -37697,9 +37701,6 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.SetForegroundActive(false);
             imageCache_.NotifyPrefetchWorkers();
         }
-        fasticc::AppendDiagnosticLogVerbose(
-            L"NAV_PRESENT", L"source=handoff elapsedMs=" +
-                std::to_wstring(NavigationInputElapsedMs()) + L" path=" + path);
         // Handoff is only a presentation ownership transfer. Native/detail
         // admission is resumed by the post-first-paint housekeeping message.
         fasticc::AppendDiagnosticLog(
@@ -38088,11 +38089,6 @@ void RefreshUiFeedbackTicker() {
             }
             ResetViewForNewImage(navigationState_.fast && !fullAnimatedGif);
             DisplayLoadedImage(image, &cachedIdentity);
-            fasticc::AppendDiagnosticLogVerbose(
-                L"NAV_PRESENT",
-                L"source=" + std::wstring(hasReusableGpuBitmap ? L"gpu_cache" : L"cpu_cache") +
-                L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
-                L" path=" + path);
             if (image->displayProxy) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
                 UpdateTitle();
