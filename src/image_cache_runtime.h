@@ -37,6 +37,8 @@ struct PrefetchRequest {
     LogicalPathKey key;
     // Performance evidence only; not scheduling/currentness authority.
     std::uint64_t queuedTick = 0u;
+    std::uint32_t fitViewportWidth = 0u;
+    std::uint32_t fitViewportHeight = 0u;
 };
 
 struct PrefetchInFlightState {
