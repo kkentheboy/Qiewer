@@ -1139,9 +1139,24 @@ bool DecodeJpegFastMemory(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft) {
+    return DecodeJpegFastMemory(
+        encodedJpeg, maximumEdge, shouldCancel, output, errorMessage,
+        onProgressiveDraft, 0u, 0u);
+}
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)encodedJpeg; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
+    (void)fitViewportWidth; (void)fitViewportHeight;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -1174,7 +1189,7 @@ bool DecodeJpegFastMemory(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, 0u, 0u, &trace);
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);

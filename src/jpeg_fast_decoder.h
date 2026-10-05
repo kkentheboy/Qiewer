@@ -73,6 +73,16 @@ bool DecodeJpegFastMemory(
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft);
 
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight);
+
 struct FastJpegEncodeOptions {
     int quality = 92;
     bool progressive = true;

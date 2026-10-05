@@ -55255,22 +55255,26 @@ void StartCustomCompression() {
         const bool orfPath = ToLower(std::filesystem::path(path).extension().wstring()) == L".orf";
         UINT embeddedPreviewEdge = 0u;
         // Embedded JPEG extraction is plain file parsing and is safe in-process.
-        // Do it before spawning any helper process; in the common RAW case this
-        // eliminates both CreateProcess/pipe overhead and resident vendor-codec
-        // memory. Only a foreground miss is allowed to enter the isolated Shell
-        // fallback. Background prefetch fails fast instead.
-        if (!(shouldCancel && shouldCancel()) &&
+        // Prefer it before spawning the isolated RAW preview helper. A viewport
+        // prefetch is allowed to use that helper when the embedded preview cannot
+        // cover the requested viewport bound, but it still cannot enter RAW_FULL:
+        // full development requires maximumEdge==0 && !backgroundPrefetch above.
+        const bool viewportPrefetch =
+            backgroundPrefetch && fitViewportWidth != 0u && fitViewportHeight != 0u;
+        const bool extractedEmbedded = !(shouldCancel && shouldCancel()) &&
             fasticc::ExtractEmbeddedRawPreview(
                 path, requestedEdge, raw.encodedPreview, shouldCancel, &embeddedPreviewEdge) &&
-            !raw.encodedPreview.empty() && (!orfPath || embeddedPreviewEdge >= requestedEdge)) {
+            !raw.encodedPreview.empty();
+        const bool embeddedCoversViewportRequest =
+            !viewportPrefetch || embeddedPreviewEdge >= requestedEdge;
+        if (extractedEmbedded &&
+            (!orfPath || embeddedPreviewEdge >= requestedEdge) &&
+            embeddedCoversViewportRequest) {
             raw.result = S_OK;
             usedEmbeddedRawPreview = true;
         } else if (shouldCancel && shouldCancel()) {
             raw.cancelled = true;
             raw.result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-        } else if (backgroundPrefetch) {
-            raw.result = WINCODEC_ERR_COMPONENTNOTFOUND;
-            raw.failureKind = fasticc::RawWorkerFailureKind::OutputFailure;
         } else {
             raw = fasticc::DecodeRawPreviewIsolated(
                 path,
@@ -55324,7 +55328,8 @@ void StartCustomCompression() {
             fasticc::FastJpegDecodeResult fastJpeg;
             std::wstring fastError;
             if (fasticc::DecodeJpegFastMemory(
-                    raw.encodedPreview, maximumEdge, shouldCancel, fastJpeg, &fastError) &&
+                    raw.encodedPreview, maximumEdge, shouldCancel, fastJpeg, &fastError, {},
+                    fitViewportWidth, fitViewportHeight) &&
                 !fastJpeg.bgraPixels.empty()) {
                 auto fastImage = std::make_shared<DecodedImage>();
                 fastImage->width = fastJpeg.width;
