@@ -29409,8 +29409,10 @@ void RefreshUiFeedbackTicker() {
                         L"NAV_PAINT",
                         L"serial=" + std::to_wstring(navigationPresentedSerial_) +
                         L" presentation=" + std::to_wstring(fullyPaintedPresentationSerial_) +
+                        L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
                         L" path=" + displayedSourceIdentityPath_);
                 }
+                navigationInputStartedAt_ = 0u;
                 firstDrawPending_ = false;
                 firstDrawPresentationSerial_ = 0u;
             }
@@ -33072,6 +33074,7 @@ void RefreshUiFeedbackTicker() {
         const bool deletingTransition = deleteVisualState_ == DeleteVisualState::AwaitingReplacement && refresh && !visibleStillExists;
         if (deletingTransition) {
             navigationInputQpc_ = fasticc::QueryPerformanceTicks();
+            navigationInputStartedAt_ = GetTickCount64();
             StartNavigationProcessFeedback(deleteVisualDirection_, currentIndex_, currentIndex_, 1);
         }
 
@@ -34241,7 +34244,8 @@ void RefreshUiFeedbackTicker() {
                 DisplayLoadedImage(result->image, &storedIdentity);
             }
             fasticc::AppendDiagnosticLogVerbose(
-                L"NAV_PRESENT", L"source=foreground_decode path=" + result->path);
+                L"NAV_PRESENT", L"source=foreground_decode elapsedMs=" +
+                    std::to_wstring(NavigationInputElapsedMs()) + L" path=" + result->path);
             if (startupPresentationPending_) {
                 EnsureStartupWindowPresented();
             }
@@ -37543,6 +37547,12 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
+    ULONGLONG NavigationInputElapsedMs() const noexcept {
+        if (navigationInputStartedAt_ == 0u) return 0u;
+        const ULONGLONG now = GetTickCount64();
+        return now >= navigationInputStartedAt_ ? now - navigationInputStartedAt_ : 0u;
+    }
+
     void ClearNavigationPrefetchHandoff() {
         navigationPrefetchHandoffPath_.clear();
         navigationPrefetchHandoffGeneration_ = 0u;
@@ -37571,7 +37581,8 @@ void RefreshUiFeedbackTicker() {
         ResetViewForNewImage(navigationState_.fast);
         DisplayLoadedImage(image, &identity);
         fasticc::AppendDiagnosticLogVerbose(
-            L"NAV_PRESENT", L"source=handoff path=" + path);
+            L"NAV_PRESENT", L"source=handoff elapsedMs=" +
+                std::to_wstring(NavigationInputElapsedMs()) + L" path=" + path);
         // Handoff is only a presentation ownership transfer. Native/detail
         // admission still belongs to the one settled-promotion authority.
         if (!navigationState_.fast) PromoteSettledBrowsePreviewIfNeeded();
@@ -37914,6 +37925,7 @@ void RefreshUiFeedbackTicker() {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_PRESENT",
                 L"source=" + std::wstring(hasReusableGpuBitmap ? L"gpu_cache" : L"cpu_cache") +
+                L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
                 L" path=" + path);
             if (image->displayProxy) {
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
@@ -38112,6 +38124,7 @@ void RefreshUiFeedbackTicker() {
         // pixels remain presentation-only and can never be edited as the new file.
         const size_t previousIndex = currentIndex_;
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
+        navigationInputStartedAt_ = navigationNow;
         navigationActiveSerial_ = ++navigationInputSerial_;
         ArmNavigationFeedbackMissWatch();
         if (fasticc::VerboseDiagnosticsEnabled()) {
@@ -38187,6 +38200,7 @@ void RefreshUiFeedbackTicker() {
         // the held-key 340 ms settle path.
         KillTimer(hwnd_, kBrowseSettleTimerId);
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
+        navigationInputStartedAt_ = navigationNow;
         navigationActiveSerial_ = ++navigationInputSerial_;
         ArmNavigationFeedbackMissWatch();
         if (fasticc::VerboseDiagnosticsEnabled()) {
@@ -38262,6 +38276,7 @@ void RefreshUiFeedbackTicker() {
         compareNavigationInputQpc_[roleIndex] = fasticc::QueryPerformanceTicks();
         compareNavigationDrawMetricPending_[roleIndex] = false;
         navigationInputQpc_ = 0;
+        navigationInputStartedAt_ = 0u;
         StartNavigationProcessFeedback(
             direction, currentPos, targetIndex, std::max(1, compareNavigationState_.burstCount));
         compareNavigationFeedbackRoleIndex_ = static_cast<int>(roleIndex);
@@ -59175,6 +59190,7 @@ private:
     std::array<UINT32, 4> compareHudFilenameBoldStart_{};
     std::array<UINT32, 4> compareHudFilenameBoldLength_{};
     std::int64_t navigationInputQpc_ = 0;
+    ULONGLONG navigationInputStartedAt_ = 0u;
     std::uint64_t navigationInputSerial_ = 0u;
     std::uint64_t navigationActiveSerial_ = 0u;
     std::uint64_t navigationPresentedSerial_ = 0u;
