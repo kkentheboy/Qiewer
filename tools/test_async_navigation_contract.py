@@ -27,6 +27,9 @@ need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
 need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
      'imageCache_.SetPrefetchProtection(' in main,
      'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
+need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime and
+     main.count('FindDirectionalCandidateIndexNoWrap(') >= 3,
+     'local working-set/hot-ring offsets no longer count browsable Image2D candidates like Explorer order')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
