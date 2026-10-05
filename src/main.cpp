@@ -9298,6 +9298,13 @@ private:
                     }
                     DispatchDeferredAdvancedPreviewBrowse();
                     QueueAdjacentPrefetch();
+                    // CPU prefetch may already have completed before this settle
+                    // edge, in which case no new prefetch-ready message will arrive
+                    // to trigger GPU promotion. Reconcile the new N±1/N±2 hot ring
+                    // directly once the selected target is already presented.
+                    if (!finalTargetNeedsForeground && !currentPresentationRunning) {
+                        (void)WarmSettledBrowseGpuHotRing();
+                    }
                     LogPipelineRuntimeSnapshot(L"browse-settle");
                     return 0;
                 }
