@@ -958,8 +958,12 @@ def main() -> int:
     # 4.5.8 browsing-pipeline regressions: current-image proxy work must stay
     # independent from full-resolution upgrades and background prefetch.
     browse_cpp = (SRC / "browse_runtime.cpp").read_text(encoding="utf-8")
-    for token in ("AdvanceBrowseNavigation", "BuildDirectionalPrefetchOffsets", "burstCount"):
+    browse_h = (SRC / "browse_runtime.h").read_text(encoding="utf-8")
+    for token in ("AdvanceBrowseNavigation", "burstCount"):
         if token not in browse_cpp:
+            failures.append(f"browse runtime regression: missing {token}")
+    for token in ("BuildSettledWorkingSetOffsets", "FindDirectionalCandidateIndexNoWrap"):
+        if token not in browse_h:
             failures.append(f"browse runtime regression: missing {token}")
     for token in ("StartUpgradeWorker", "QueueFullUpgrade", "backgroundUpgrade",
                   "CreateDecoderNativeScaledSource", "IWICBitmapSourceTransform",
@@ -1563,8 +1567,10 @@ def main() -> int:
     if "imageCache_.IsViewportPrefetchPaused()" not in thumbnail_prefetch_4513:
         failures.append("viewport thumbnail decoding no longer yields while foreground interaction owns the viewport")
     proactive_4513 = extract_function(main_cpp, "void QueueProactiveFolderPrefetch()")
-    if "kNormalPrefetchBehind, 3u" not in proactive_4513:
-        failures.append("burst browsing should retain a bounded three-photo directional horizon")
+    if ("CalculateHardwareAdaptivePrefetchHorizon(" not in proactive_4513 or
+            "BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)" not in proactive_4513 or
+            "const bool settled = !navigationState_.fast && navigationHeldKey_ == 0;" not in proactive_4513):
+        failures.append("folder prefetch no longer uses the adaptive settled/unsettled working-set authority")
     for token in ("struct PhotoAsset", "displayPath", "rawPath"):
         if token not in file_scan_header:
             failures.append(f"logical RAW+JPG PhotoAsset missing: {token}")
