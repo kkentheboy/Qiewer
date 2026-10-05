@@ -34582,11 +34582,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CancelSpeculativePrefetch() {
-        // Foreground navigation never takes ownership of an in-flight prefetch.
-        // Advancing the epoch cancels every speculative decoder cooperatively;
-        // only a prefetch that already completed into cache may satisfy a visible
-        // request. This removes the old promotion race where an epoch change could
-        // cancel the sole worker that the UI was waiting on.
+        // Callers reach this only when no completed ViewportReady frame or exact
+        // in-flight handoff is being preserved for the visible target. Advancing
+        // the epoch then cancels obsolete speculative decoders cooperatively so
+        // foreground work cannot wait behind an unrelated old working set.
         const std::uint64_t nextEpoch = imageCache_.AdvancePrefetchEpoch();
         imageCache_.ResetPrefetchForNewEpoch(
             viewerPipeline_.Begin(
@@ -37753,16 +37752,15 @@ void RefreshUiFeedbackTicker() {
         // would restart the same format-specific decode from byte zero.
         if (preserveTargetPrefetch) {
             imageLoad_.SetForegroundActive(false);
-            // Keep the current epoch and already-useful neighbours alive. The
-            // target owns the ordinary prefetch worker until its ViewportReady
-            // result completes, while newly centred N±1/N±2 requests can queue
-            // behind it without restarting or invalidating earlier work.
+            // Keep the current epoch and already-useful neighbours alive, but do
+            // not recenter/expand speculative work before the selected target has
+            // painted. The in-flight target is the only work that matters on this
+            // path; post-first-paint housekeeping queues the new N±1/N±2 window.
             fasticc::AppendDiagnosticLog(
                 L"NAV_PREFETCH_HANDOFF",
                 L"retain generation=" + std::to_wstring(generation) +
                 L" queued=" + std::to_wstring(imageCache_.PendingPrefetchCount()) +
                 L" path=" + requestedPath);
-            QueueAdjacentPrefetch();
         } else if (navigationCachedViewport) {
             // Cache-hit navigation is presentation-only. Do not advance the
             // prefetch epoch or cancel neighbouring ViewportReady work merely
