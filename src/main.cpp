@@ -30366,9 +30366,15 @@ void RefreshUiFeedbackTicker() {
                     return false; // Unknown neighbours cannot admit idle detail work.
                 continue;
             }
-            const auto index = static_cast<long long>(currentIndex_) + offset;
-            if (!ordered && (index < 0 || index >= static_cast<long long>(files_.size()))) continue;
-            const auto& path = ordered ? *ordered : files_[static_cast<std::size_t>(index)];
+            const auto localIndex = ordered ? std::optional<std::size_t>{} :
+                fasticc::FindDirectionalCandidateIndexNoWrap(
+                    currentIndex_, files_.size(), offset < 0 ? -1 : 1,
+                    static_cast<std::size_t>(std::abs(offset)),
+                    [&](std::size_t index) {
+                        return BrowseContentKindForPath(files_[index]) == BrowseContentKind::Image2D;
+                    });
+            if (!ordered && !localIndex) continue;
+            const auto& path = ordered ? *ordered : files_[*localIndex];
             // Other formats retain their capability-specific decode rules.
             if (!OrdinaryRasterViewportPolicy(path)) continue;
             const auto identity = CachedFolderIdentity(path);
@@ -57538,11 +57544,17 @@ void StartCustomCompression() {
         const size_t rawAheadLimit = rawPrefetchAhead_.load();
         size_t rawAheadUsed = 0u;
         for (const int offset : offsets) {
-            const long long index = static_cast<long long>(currentIndex_) + offset;
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
-            if (!ordered && (index < 0 || index >= static_cast<long long>(files_.size()))) continue;
-            const size_t candidateIndex = static_cast<size_t>(index);
             if (ordered && ordered->empty()) continue;
+            const auto localIndex = ordered ? std::optional<std::size_t>{} :
+                fasticc::FindDirectionalCandidateIndexNoWrap(
+                    currentIndex_, files_.size(), offset < 0 ? -1 : 1,
+                    static_cast<std::size_t>(std::abs(offset)),
+                    [&](std::size_t index) {
+                        return BrowseContentKindForPath(files_[index]) == BrowseContentKind::Image2D;
+                    });
+            if (!ordered && !localIndex) continue;
+            const size_t candidateIndex = localIndex.value_or(currentIndex_);
             const std::wstring& candidate = ordered ? *ordered :
                 (candidateIndex < photoAssets_.size() &&
                  SamePath(photoAssets_[candidateIndex].displayPath, files_[candidateIndex]))
@@ -57568,11 +57580,17 @@ void StartCustomCompression() {
         neighbourPaths.reserve(4u);
         additionalProtectedPaths.reserve(candidates.size());
         for (const int offset : offsets) {
-            const long long index = static_cast<long long>(currentIndex_) + offset;
             const auto ordered = ExplorerNeighbourPath(CurrentSourcePath(), offset);
-            if (!ordered && (index < 0 || index >= static_cast<long long>(files_.size()))) continue;
-            const size_t candidateIndex = static_cast<size_t>(index);
             if (ordered && ordered->empty()) continue;
+            const auto localIndex = ordered ? std::optional<std::size_t>{} :
+                fasticc::FindDirectionalCandidateIndexNoWrap(
+                    currentIndex_, files_.size(), offset < 0 ? -1 : 1,
+                    static_cast<std::size_t>(std::abs(offset)),
+                    [&](std::size_t index) {
+                        return BrowseContentKindForPath(files_[index]) == BrowseContentKind::Image2D;
+                    });
+            if (!ordered && !localIndex) continue;
+            const size_t candidateIndex = localIndex.value_or(currentIndex_);
             const std::wstring& candidate = ordered ? *ordered :
                 (candidateIndex < photoAssets_.size() &&
                  SamePath(photoAssets_[candidateIndex].displayPath, files_[candidateIndex]))
@@ -57584,17 +57602,6 @@ void StartCustomCompression() {
             if (present == candidates.end()) continue;
             if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);
             else additionalProtectedPaths.push_back(candidate);
-        }
-        for (int offset = -1; offset <= 1; ++offset) {
-            const long long index = static_cast<long long>(currentIndex_) + offset;
-            if (index >= 0 && index < static_cast<long long>(files_.size())) {
-                const std::wstring& candidate = files_[static_cast<size_t>(index)];
-                if (BrowseContentKindForPath(candidate) == BrowseContentKind::Image2D) {
-                    if (offset != 0) {
-                        neighbourPaths.push_back(candidate);
-                    }
-                }
-            }
         }
         imageCache_.SetPrefetchProtection(
             LogicalCacheKey(files_[currentIndex_]),

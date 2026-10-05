@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <optional>
 
 namespace {
 
@@ -107,6 +108,23 @@ int main() {
     // Zero direction is ignored
     intent.Add(0, 12u);
     Check(intent.Empty(), "zero direction step must be ignored");
+
+    // Local settled-prefetch offsets count browsable candidates, not raw array slots.
+    // Mixed folders must therefore match ExplorerNeighbourPath offset semantics.
+    const auto mixedCandidate = [](std::size_t index) {
+        return index == 0u || index == 2u || index == 5u || index == 7u;
+    };
+    Check(fasticc::FindDirectionalCandidateIndexNoWrap(2u, 8u, 1, 1u, mixedCandidate) ==
+            std::optional<std::size_t>(5u),
+        "local +1 resolves the next browsable candidate across non-image entries");
+    Check(fasticc::FindDirectionalCandidateIndexNoWrap(2u, 8u, 1, 2u, mixedCandidate) ==
+            std::optional<std::size_t>(7u),
+        "local +2 resolves the second browsable candidate, not currentIndex+2");
+    Check(fasticc::FindDirectionalCandidateIndexNoWrap(5u, 8u, -1, 2u, mixedCandidate) ==
+            std::optional<std::size_t>(0u),
+        "local -2 counts filtered candidates consistently");
+    Check(!fasticc::FindDirectionalCandidateIndexNoWrap(2u, 8u, -1, 2u, mixedCandidate),
+        "non-wrapping settled prefetch stops at the real folder boundary");
 
     // Bounded replay over filtered candidates must not scale with accepted input count.
     const auto evenCandidate = [](std::size_t index) { return (index % 2u) == 0u; };

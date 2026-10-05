@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace fasticc {
@@ -36,6 +37,34 @@ std::size_t WrapBrowseIndex(
     std::size_t currentIndex,
     std::size_t itemCount,
     int direction) noexcept;
+
+// Resolve the Nth candidate in one direction without wrapping. This is the
+// local-folder counterpart to ExplorerNeighbourPath(): offset +2 means the
+// second browsable candidate, not merely currentIndex + 2 in a mixed folder.
+template<class IsCandidate>
+std::optional<std::size_t> FindDirectionalCandidateIndexNoWrap(
+    std::size_t currentIndex,
+    std::size_t itemCount,
+    int direction,
+    std::size_t ordinal,
+    IsCandidate&& isCandidate) {
+    if (itemCount == 0u || currentIndex >= itemCount || direction == 0 || ordinal == 0u)
+        return std::nullopt;
+
+    std::size_t index = currentIndex;
+    std::size_t remaining = ordinal;
+    while (remaining != 0u) {
+        if (direction > 0) {
+            if (index + 1u >= itemCount) return std::nullopt;
+            ++index;
+        } else {
+            if (index == 0u) return std::nullopt;
+            --index;
+        }
+        if (isCandidate(index)) --remaining;
+    }
+    return index;
+}
 
 // Resolve an arbitrary number of accepted navigation steps over a filtered
 // circular candidate set in O(itemCount), independent of the number of inputs.
