@@ -45,17 +45,11 @@ BrowseNavigationState AdvanceBrowseNavigation(
     }
     state.lastTickMs = nowMs;
     state.lastDirection = normalizedDirection;
-    // Every accepted image navigation enters the bounded fast-preview lane.
-    // burstCount is still useful for direction/prefetch heuristics, but making
-    // the first hop wait for the normal foreground decoder creates a visible
-    // hole when a user starts a rapid tap sequence: the first request is
-    // cancelled by the second before any frame can be presented.  The settle
-    // timer promotes the final 720px proxy after navigation stops.
-    state.fast = state.burstCount >= 1;
-    // Cadence and persistent visuals are intentionally separate. Nearby manual
-    // taps still use the fast-preview lane and burstCount for scheduling, but a
-    // looping ribbon is only entered after the OS reports a real key-repeat for
-    // a physically held navigation key.
+    // Cadence history is diagnostic/prefetch information only. A discrete tap
+    // must stay on the normal first-frame path so a prefetched viewport/GPU frame
+    // can present immediately. FastView is entered only after Windows reports a
+    // real held-key autorepeat; separate manual taps never manufacture fast mode.
+    state.fast = persistentVisualBurst;
     state.visualBurst = persistentVisualBurst;
     return state;
 }
