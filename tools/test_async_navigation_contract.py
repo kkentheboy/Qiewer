@@ -485,13 +485,17 @@ need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
 need(main.count('ArmSettledBrowseGpuHotRingWarm();') >= 4 and
      '(void)WarmSettledBrowseGpuHotRing();' not in main,
      'a direct multi-upload GPU hot-ring call re-entered a navigation/prefetch hot path')
-for timed_present in (
-    'L"source=handoff elapsedMs="',
-    'L"source=foreground_decode elapsedMs="',
-    'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())',
-):
-    need(timed_present in main,
-         f'NAV_PRESENT timing contract missing: {timed_present}')
+commit_present_start = main.find('void CommitNormalForegroundImage(')
+commit_present_end = main.find('void DisplayLoadedImage(', commit_present_start)
+commit_present = main[commit_present_start:commit_present_end] if (
+    commit_present_start >= 0 and commit_present_end > commit_present_start) else ''
+need(commit_present and
+     'L"NAV_PRESENT"' in commit_present and
+     'L"elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in commit_present and
+     'L" gpuCache=" + std::to_wstring(usedNormalGpuCache ? 1 : 0)' in commit_present,
+     'NAV_PRESENT is not emitted from the authoritative bitmap-commit point')
+need(main.count('L"NAV_PRESENT"') == 1,
+     'NAV_PRESENT is duplicated outside the authoritative bitmap-commit point')
 need('L"NAV_PAINT"' in main and
      'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in main and
      'navigationInputStartedAt_ = 0u;' in main,
