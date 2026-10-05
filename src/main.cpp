@@ -30472,16 +30472,22 @@ void RefreshUiFeedbackTicker() {
         const std::wstring path = CurrentSourcePath();
         if (workspaceMode_ != WorkspaceMode::Normal || !fitMode_ || dirty_ ||
             !currentImageMatchesSource_ || !currentImage_ || !currentImage_->displayProxy ||
-            !OrdinaryRasterViewportPolicy(path) || imageCache_.IsViewportPrefetchPaused() ||
+            !ViewportPrefetchPolicy(path) || IsPsdExtension(path) || IsAiExtension(path) ||
+            imageCache_.IsViewportPrefetchPaused() ||
             imageLoad_.HasPendingFullUpgrade() || imageLoad_.PendingUpgradeQueueCount() ||
-            imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty()) return;
-        const auto native = imageCache_.LookupNativeCpuImage(LogicalCacheKey(path), CachedFolderIdentity(path));
+            imageLoad_.UpgradeInFlightCount() || !editWorkspaceRuntime_.Recipe().Empty() ||
+            !CurrentSettledProxyNeedsNativeUpgrade()) return;
+        const auto native = imageCache_.LookupNativeCpuImage(
+            LogicalCacheKey(path), CachedFolderIdentity(path));
         if (native.image) return;
         const bool idle = !windowMinimized_ && !zoomAnimating_ && !panning_ &&
             NativeDecodeAdmissionAvailable(path, currentImage_);
         if (fasticc::CanStartIdleRasterNative(RasterReadyForViewport(currentImage_),
                 ImmediateRasterNeighboursReady(), navigationState_.fast || navigationHeldKey_ != 0,
                 imageLoad_.IsForegroundActive(), idle)) {
+            // One background Native gate for every Fit-mode raster format:
+            // current ViewportReady, hot neighbours ready, memory admitted, then
+            // a stable 800 ms dwell. Decoder type no longer chooses browse timing.
             ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u, true);
         }
     }
@@ -30495,11 +30501,11 @@ void RefreshUiFeedbackTicker() {
         }
         const std::wstring path = CurrentSourcePath();
         if (path.empty() || IsPsdExtension(path) || IsAiExtension(path)) return false;
-        if (OrdinaryRasterViewportPolicy(path) && fitMode_) return false;
         const auto route = qiewer::integration::DecideBrowseRoute(path, false);
         if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) return false;
+        if (IsRawExtension(path) && RawFullDecodeKnownUnavailable(path)) return false;
         if (currentImage_->fromRawPreview) {
-            return !RawFullDecodeKnownUnavailable(path);
+            return true;
         }
         const UINT sourceWidth = currentImage_->sourceWidth != 0u ? currentImage_->sourceWidth : currentImage_->width;
         const UINT sourceHeight = currentImage_->sourceHeight != 0u ? currentImage_->sourceHeight : currentImage_->height;
@@ -30603,21 +30609,19 @@ void RefreshUiFeedbackTicker() {
 
         UINT requestedEdge = 0u;
         if (!CurrentBrowseProxyNeedsSettledPromotion(requestedEdge)) {
-            if (OrdinaryRasterViewportPolicy(path) && fitMode_) {
-                MaybeScheduleIdleRasterNative();
+            if (fitMode_ && ViewportPrefetchPolicy(path)) {
+                // Fit has one quality hierarchy for every raster format:
+                // ViewportReady first; Native only after the shared idle gate.
+                if (CurrentSettledProxyNeedsNativeUpgrade() &&
+                    !ScheduleCurrentNativeCacheHitIfAvailable()) {
+                    MaybeScheduleIdleRasterNative();
+                }
                 return;
             }
-            // Fit/browsing may show only the bounded proxy first, but native pixels
-            // must not remain zoom-demand-only. Once the target settles, schedule
-            // one source/native decode in the existing upgrade lane; the shared
-            // 200 ms presentation gate decides when it may replace the proxy.
-            // PSD/AI remain demand-driven because their full document path is an
-            // intentionally heavyweight document render rather than raster detail.
+            // Non-Fit quality replacement remains demand-driven. Explicit
+            // 100%/detail requests use delay=0 and bypass the Fit idle gate.
             if (CurrentSettledProxyNeedsNativeUpgrade() &&
                 !ScheduleCurrentNativeCacheHitIfAvailable()) {
-                // One settle policy owns Native/Full admission. Neighbour
-                // prefetch never enters this lane, and format decoders do not
-                // choose their own browse timing.
                 ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u);
             }
             return;
@@ -37744,7 +37748,7 @@ void RefreshUiFeedbackTicker() {
             // A trusted Fit-ready cache hit is already the first-frame quality.
             // DisplayLoadedImage retains the prior complete frame while its existing
             // cooperative upload stages large bitmaps; no low-quality detour is needed.
-            const bool cachedViewportReady = fitMode_ && OrdinaryRasterViewportPolicy(path) &&
+            const bool cachedViewportReady = fitMode_ && ViewportPrefetchPolicy(path) &&
                 RasterReadyForViewport(image);
             if (navigationState_.fast && !fullAnimatedGif && !hasReusableGpuBitmap &&
                 !cachedViewportReady && CachedImageNeedsBoundedFastFeedback(image)) {
