@@ -30481,7 +30481,8 @@ void RefreshUiFeedbackTicker() {
 
     bool RasterReadyForViewport(const std::shared_ptr<DecodedImage>& image) const {
         if (!image || image->IsAnimated() || image->animationSource || image->progressiveDraft ||
-            image->displayPixels.empty() || image->sequenceProxy || image->editPreview) return false;
+            (image->displayPixels.empty() && image->srgbPixels.empty()) ||
+            image->sequenceProxy || image->editPreview) return false;
         const RECT viewport = ImageFitViewportRect();
         UINT width = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
         UINT height = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
