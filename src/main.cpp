@@ -57821,8 +57821,9 @@ void StartCustomCompression() {
                                         L" srgbBytes=" + std::to_wstring(image->srgbPixels.size()) +
                                         L" displayBytes=" + std::to_wstring(image->displayPixels.size()) +
                                         L" path=" + request.path);
-                                    if (fasticc::VerboseDiagnosticsEnabled()) fasticc::AppendDiagnosticLogVerbose(
-                                        L"VIEWPORT_METRICS", fasticc::PerformanceMetrics::Global().FormatSummary());
+                                    // Keep per-image ViewportReady diagnostics lightweight. A full
+                                    // percentile summary copies/sorts every metrics stage and must
+                                    // never contend with UI-path CacheQuery recording.
                                 }
                             }
                             reportReady = true;
