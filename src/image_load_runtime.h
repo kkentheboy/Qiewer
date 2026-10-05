@@ -27,6 +27,8 @@ struct DecodeRequest {
     std::uint64_t contentRevision = 0u;
     UiAsyncTicket ticket;
     bool idleDetailCache = false;
+    std::uint32_t fitViewportWidth = 0u;
+    std::uint32_t fitViewportHeight = 0u;
 };
 
 struct PendingFullUpgradeRequest {
