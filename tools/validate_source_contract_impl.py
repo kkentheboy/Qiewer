@@ -1608,6 +1608,8 @@ def main() -> int:
         failures.append("dead duplicate WIC native-scale helper returned to main.cpp")
     if "void ComputeScaledDimensions(" in main_cpp:
         failures.append("dead duplicate raster edge scaler returned to main.cpp")
+    if "HRESULT CreateScaledSource(" in main_cpp:
+        failures.append("dead duplicate WIC scaler returned to main.cpp")
     psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
     for token in ("fitViewportWidth", "fitViewportHeight",
                   "ComputeViewportScaledDimensions("):

@@ -3105,45 +3105,6 @@ HRESULT CreatePbgraConverter(
     return hr;
 }
 
-HRESULT CreateScaledSource(
-    IWICImagingFactory* factory,
-    IWICBitmapSource* source,
-    UINT targetWidth,
-    UINT targetHeight,
-    IWICBitmapSource** output) {
-    fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::Resize);
-    if (!factory || !source || !output || targetWidth == 0 || targetHeight == 0) {
-        return E_INVALIDARG;
-    }
-    *output = nullptr;
-    UINT sourceWidth = 0;
-    UINT sourceHeight = 0;
-    HRESULT hr = source->GetSize(&sourceWidth, &sourceHeight);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    if (sourceWidth == targetWidth && sourceHeight == targetHeight) {
-        source->AddRef();
-        *output = source;
-        return S_OK;
-    }
-    IWICBitmapScaler* scaler = nullptr;
-    hr = factory->CreateBitmapScaler(&scaler);
-    if (SUCCEEDED(hr)) {
-        hr = scaler->Initialize(
-            source,
-            targetWidth,
-            targetHeight,
-            WICBitmapInterpolationModeFant);
-    }
-    if (SUCCEEDED(hr)) {
-        *output = scaler;
-        scaler = nullptr;
-    }
-    SafeRelease(scaler);
-    return hr;
-}
-
 HRESULT CopyPixelsToVector(
     IWICBitmapSource* source,
     UINT width,
@@ -3231,7 +3192,7 @@ HRESULT DecodeEmbeddedThumbnailForFastBrowse(
     if (SUCCEEDED(hr)) {
         UINT targetWidth = thumbWidth, targetHeight = thumbHeight;
         fasticc::ComputeScaledDimensions(thumbWidth, thumbHeight, maximumEdge, targetWidth, targetHeight);
-        hr = CreateScaledSource(factory, oriented, targetWidth, targetHeight, &scaled);
+        hr = fasticc::CreateScaledSource(factory, oriented, targetWidth, targetHeight, &scaled);
         if (SUCCEEDED(hr)) {
             SafeRelease(oriented);
             oriented = scaled;
@@ -3911,7 +3872,7 @@ HRESULT DecodeWicCmykSourceToSrgb(
     }
 
     IWICBitmapSource* scaled = nullptr;
-    hr = CreateScaledSource(factory, orientedSource, width, height, &scaled);
+    hr = fasticc::CreateScaledSource(factory, orientedSource, width, height, &scaled);
     if (FAILED(hr) || !scaled) { SafeRelease(scaled); return FAILED(hr) ? hr : E_FAIL; }
 
     std::vector<BYTE> cmyk;
