@@ -30563,17 +30563,25 @@ void RefreshUiFeedbackTicker() {
                 qiewer::integration::BrowseRoute::QiewerRaster;
     }
 
-    bool RasterReadyForViewport(const std::shared_ptr<DecodedImage>& image) const {
+    bool RasterReadyForViewport(
+        const std::shared_ptr<DecodedImage>& image,
+        UINT viewportWidth,
+        UINT viewportHeight) const {
         if (!image || image->IsAnimated() || image->animationSource || image->progressiveDraft ||
             (image->displayPixels.empty() && image->srgbPixels.empty()) ||
-            image->sequenceProxy || image->editPreview) return false;
-        const RECT viewport = ImageFitViewportRect();
-        UINT width = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
-        UINT height = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+            image->sequenceProxy || image->editPreview ||
+            viewportWidth == 0u || viewportHeight == 0u) return false;
         return fasticc::RasterViewportReady(image->width, image->height,
             image->sourceWidth ? image->sourceWidth : (image->displayProxy ? 0u : image->width),
             image->sourceHeight ? image->sourceHeight : (image->displayProxy ? 0u : image->height),
-            width, height);
+            viewportWidth, viewportHeight);
+    }
+
+    bool RasterReadyForViewport(const std::shared_ptr<DecodedImage>& image) const {
+        const RECT viewport = ImageFitViewportRect();
+        const UINT width = static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
+        const UINT height = static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+        return RasterReadyForViewport(image, width, height);
     }
 
     bool ImmediateRasterNeighboursReady() {
@@ -57719,7 +57727,11 @@ void StartCustomCompression() {
                             request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
                         const FileIdentityRecord expectedIdentity = QueryFileIdentity(
                             request.path, fasticc::FileIdentityQuerySite::DecodeBefore);
-                        const auto cachedRequest = imageCache_.LookupCpuImage(request.key, expectedIdentity).image;
+                        const std::shared_ptr<DecodedImage> cachedRequest = viewportRequest
+                            ? GetCachedViewportImage(
+                                request.path, expectedIdentity,
+                                request.fitViewportWidth, request.fitViewportHeight)
+                            : imageCache_.LookupCpuImage(request.key, expectedIdentity).image;
                         bool cacheSatisfiesRequest = false;
                         {
                             // monitorProfilePath_ and thumbnailImageCache_ historically
@@ -57738,19 +57750,12 @@ void StartCustomCompression() {
                             if (!cacheSatisfiesRequest && cachedRequest) thumbnailSource = cachedRequest;
                         } else {
                             cacheSatisfiesRequest = cachedRequest != nullptr;
-                            if (cacheSatisfiesRequest && cachedRequest->displayProxy && !request.sequenceProxy) {
-                                if (request.fitViewportWidth != 0u && request.fitViewportHeight != 0u) {
-                                    cacheSatisfiesRequest = fasticc::RasterViewportReady(
-                                        cachedRequest->width, cachedRequest->height,
-                                        cachedRequest->sourceWidth ? cachedRequest->sourceWidth : 0u,
-                                        cachedRequest->sourceHeight ? cachedRequest->sourceHeight : 0u,
-                                        request.fitViewportWidth, request.fitViewportHeight);
-                                } else {
-                                    const UINT cachedEdge =
-                                        std::max(cachedRequest->width, cachedRequest->height);
-                                    cacheSatisfiesRequest = request.maximumEdge != 0u &&
-                                        cachedEdge >= request.maximumEdge;
-                                }
+                            if (cacheSatisfiesRequest && cachedRequest->displayProxy &&
+                                !request.sequenceProxy && !viewportRequest) {
+                                const UINT cachedEdge =
+                                    std::max(cachedRequest->width, cachedRequest->height);
+                                cacheSatisfiesRequest = request.maximumEdge != 0u &&
+                                    cachedEdge >= request.maximumEdge;
                             }
                         }
                         if (request.epoch != imageCache_.CurrentPrefetchEpoch()) {
@@ -58144,10 +58149,12 @@ void StartCustomCompression() {
 
     std::shared_ptr<DecodedImage> GetCachedViewportImage(
         const std::wstring& path,
+        const FileIdentityRecord& currentIdentity,
+        UINT viewportWidth,
+        UINT viewportHeight,
         FileIdentityRecord* identityOut = nullptr) {
         fasticc::ScopedPerformanceStage timing(fasticc::PerformanceStage::CacheQuery);
-        const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
-        if (!currentIdentity.valid) {
+        if (!currentIdentity.valid || viewportWidth == 0u || viewportHeight == 0u) {
             if (identityOut) *identityOut = {};
             return nullptr;
         }
@@ -58157,7 +58164,7 @@ void StartCustomCompression() {
             imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
         if (proxy.image && proxy.identity.valid &&
             SameFileIdentity(currentIdentity, proxy.identity) &&
-            RasterReadyForViewport(proxy.image)) {
+            RasterReadyForViewport(proxy.image, viewportWidth, viewportHeight)) {
             if (IsRawExtension(path) && proxy.image->fromRawPreview) {
                 const UINT sourceEdge = std::max(
                     proxy.image->sourceWidth, proxy.image->sourceHeight);
@@ -58174,22 +58181,15 @@ void StartCustomCompression() {
             return proxy.image;
         }
 
-        // A small source whose native pixels already fit the current viewport is
-        // itself the cheapest ViewportReady representation. Accept that exact
-        // payload so small images do not get decoded again merely because there
-        // is no separate proxy. Oversized Native/detail payloads are deliberately
-        // rejected here; RAW/PSD/full-detail residency must never become
-        // speculative GPU hot-ring work when a downscaled viewport frame is needed.
+        // A small source whose native pixels already fit the requested viewport
+        // is itself the cheapest ViewportReady representation. Oversized
+        // Native/detail payloads are deliberately rejected here so they cannot
+        // suppress a bounded neighbour decode or enter speculative GPU warming.
         const fasticc::CpuNativeLookupResult native =
             imageCache_.LookupNativeCpuImage(cacheKey, currentIdentity);
         if (native.image && native.identity.valid &&
             SameFileIdentity(currentIdentity, native.identity) &&
-            RasterReadyForViewport(native.image)) {
-            const RECT viewport = ImageFitViewportRect();
-            const UINT viewportWidth =
-                static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
-            const UINT viewportHeight =
-                static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+            RasterReadyForViewport(native.image, viewportWidth, viewportHeight)) {
             const UINT sourceWidth =
                 native.image->sourceWidth ? native.image->sourceWidth : native.image->width;
             const UINT sourceHeight =
@@ -58202,6 +58202,19 @@ void StartCustomCompression() {
 
         if (identityOut) *identityOut = {};
         return nullptr;
+    }
+
+    std::shared_ptr<DecodedImage> GetCachedViewportImage(
+        const std::wstring& path,
+        FileIdentityRecord* identityOut = nullptr) {
+        const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
+        const RECT viewport = ImageFitViewportRect();
+        const UINT viewportWidth =
+            static_cast<UINT>(std::max<LONG>(1, viewport.right - viewport.left));
+        const UINT viewportHeight =
+            static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
+        return GetCachedViewportImage(
+            path, currentIdentity, viewportWidth, viewportHeight, identityOut);
     }
 
     std::shared_ptr<DecodedImage> GetCachedImage(
