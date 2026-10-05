@@ -503,6 +503,10 @@ int main() {
         assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
             fasticc::RawPreviewAuthority::ValidatedEmbedded);
         assert(rawCache.PeekCpuImage(rawKey) == rawNative);
+        // Native becoming the primary cpuCache_ slot must not make the retained
+        // authoritative RAW ViewportReady proxy suddenly non-reusable.
+        assert(rawCache.LookupInteractiveDisplayProxy(rawKey, idA).image == rawImg);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 16u));
         // Keep the byte limit at the retained proxy size: this exercises the
         // Native-to-Proxy downgrade without asking the whole-path pressure
         // tier to evict a sole non-current proxy.
