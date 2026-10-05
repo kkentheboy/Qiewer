@@ -1594,9 +1594,9 @@ def main() -> int:
             failures.append(f"zombie viewport-upgrade state survived: {forbidden}")
     set_actual = extract_function(main_cpp, "void SetActualSize()")
     toggle_actual = extract_function(main_cpp, "void StartToggleFitActualZoom(")
-    if "ArmCurrentFullUpgrade(250u, 0u)" not in set_actual or \
-            "ArmCurrentFullUpgrade(250u, 0u)" not in toggle_actual:
-        failures.append("explicit 100%/actual-size no longer owns source-detail promotion")
+    if "ArmCurrentFullUpgrade(0u, 0u)" not in set_actual or \
+            "ArmCurrentFullUpgrade(0u, 0u)" not in toggle_actual:
+        failures.append("explicit 100%/actual-size is no longer an immediate source-detail demand")
     save_worker_4513 = extract_function(main_cpp, "void StartRecipeSaveWorker()")
     for token in ("CoCreateInstance", "SaveRenderedRecipeResult", "diskSaveAttempted", "diskSaved"):
         if token not in save_worker_4513:
