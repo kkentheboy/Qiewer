@@ -224,6 +224,7 @@ constexpr UINT_PTR kRunningImagePanelCloseReconcileTimerId = 131;
 constexpr UINT_PTR kThumbnailSearchDebounceTimerId = 132;
 constexpr UINT_PTR kTrackedTooltipHoverTimerId = 133;
 constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
+constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT kThumbnailSearchDebounceMs = 1000u;
 constexpr UINT kTooltipHoverDelayMs = 500u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxRoots = 3u;
@@ -8137,6 +8138,7 @@ private:
                 if (!postPaintBrowsePrefetchPending_) return 0;
                 postPaintBrowsePrefetchPending_ = false;
                 QueueAdjacentPrefetch();
+                ArmSettledBrowseGpuHotRingWarm();
                 QueueTemporaryGroupPrefetch();
                 TryResumePendingEditWorkspaceRequest();
                 TryResumePendingThumbnailCompareOpen();
@@ -9396,6 +9398,17 @@ private:
                     }
                     return 0;
                 }
+                if (wParam == kBrowseGpuHotRingWarmTimerId) {
+                    KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
+                    const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);
+                    if (uploaded == 1u && !shuttingDown_.load()) {
+                        // WM_TIMER is lower priority than hardware input/paint. Re-arm one
+                        // upload at a time so speculative GPU warming can never monopolize
+                        // the UI thread ahead of a navigation key or first paint.
+                        SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);
+                    }
+                    return 0;
+                }
                 if (wParam == kBrowseSettleTimerId) {
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     if (navigationHeldKey_ != 0) {
@@ -9452,7 +9465,7 @@ private:
                     // to trigger GPU promotion. Reconcile the new N±1/N±2 hot ring
                     // directly once the selected target is already presented.
                     if (!finalTargetNeedsForeground && !currentPresentationRunning) {
-                        (void)WarmSettledBrowseGpuHotRing();
+                        ArmSettledBrowseGpuHotRingWarm();
                     }
                     return 0;
                 }
@@ -30785,7 +30798,7 @@ void RefreshUiFeedbackTicker() {
         DispatchDeferredAdvancedPreviewBrowse();
         QueueAdjacentPrefetch();
         if (!finalTargetNeedsForeground && !currentPresentationRunning) {
-            (void)WarmSettledBrowseGpuHotRing();
+            ArmSettledBrowseGpuHotRingWarm();
         }
     }
 
@@ -38836,7 +38849,15 @@ void RefreshUiFeedbackTicker() {
         UpdateTitle();
     }
 
-    size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 4u) {
+    void ArmSettledBrowseGpuHotRingWarm() {
+        if (shuttingDown_.load()) return;
+        KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
+        // Queue GPU hot-ring work as a low-priority timer rather than uploading
+        // several speculative neighbours inline on the UI thread.
+        SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);
+    }
+
+    size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u) {
         if (maximumUploads == 0u || workspaceMode_ != WorkspaceMode::Normal ||
             SequenceActive() || IsCompareVisualMode() || windowMinimized_ ||
             navigationState_.fast || navigationHeldKey_ != 0 ||
@@ -38917,7 +38938,7 @@ void RefreshUiFeedbackTicker() {
             // If this completion was not the exact current navigation target,
             // continue the normal settled hot-ring GPU promotion.
             if (!navigationHandoffCommitted) {
-                (void)WarmSettledBrowseGpuHotRing();
+                ArmSettledBrowseGpuHotRingWarm();
             }
         }
         if (sequenceSession_.FpsRetargetPending()) {
