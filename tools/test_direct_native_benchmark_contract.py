@@ -47,6 +47,21 @@ require("action=foreground-full" in MAIN and
         "QueueCurrentDecode(path, generation, 0u, false, false, false);" in MAIN,
         "Direct-Native no longer reuses the existing foreground full-resolution lane")
 
+
+HARNESS_PATH = ROOT / "tools" / "benchmark_direct_ab.py"
+require(HARNESS_PATH.is_file(),
+        "tools/benchmark_direct_ab.py is missing; the Direct-Native seam has no executable A/B harness")
+if HARNESS_PATH.is_file():
+    HARNESS = HARNESS_PATH.read_text(encoding="utf-8")
+    require("--benchmark-direct-native" in HARNESS,
+            "A/B harness no longer launches the explicit Direct-Native leg")
+    require("proxy_native" in HARNESS and "direct_native" in HARNESS,
+            "A/B harness no longer labels both comparison legs")
+    for stage in ("navigation_display_latency", "d2d_upload", "monitor_icc", "icc_thread_cpu"):
+        require(stage in HARNESS, f"A/B harness no longer reports {stage}")
+    require("PERF_SUMMARY" in HARNESS,
+            "A/B harness no longer consumes process-local PERF_SUMMARY evidence")
+
 if FAILURES:
     print("DIRECT-NATIVE BENCHMARK CONTRACT FAILED:", *FAILURES, sep="\n- ")
     raise SystemExit(1)
