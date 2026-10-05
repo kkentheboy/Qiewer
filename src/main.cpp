@@ -38011,9 +38011,16 @@ void RefreshUiFeedbackTicker() {
         }
         FileIdentityRecord cachedIdentity = navigationCachedIdentity;
         std::shared_ptr<DecodedImage> image = navigationCachedViewport;
-        if (!image) {
+        const bool fitViewportOnlyCache =
+            fitMode_ && !benchmarkDirectNative && ViewportPrefetchPolicy(path);
+        if (!image && !fitViewportOnlyCache) {
             image = GetCachedImage(path, allowSequenceProxy, &cachedIdentity);
         }
+        // In normal Fit browsing, an oversized Native CPU payload is detail
+        // state, not a first-frame cache hit. If no ViewportReady representation
+        // was selected above, fall through to the bounded foreground/prefetch
+        // route instead of synchronously uploading Native on navigation.
+
         if (image && IsRawExtension(path) && image->fromRawPreview) {
             const auto rawAuthority = imageCache_.LookupRawPreviewAuthority(LogicalCacheKey(path), image.get());
             const auto sourceEdge = std::max(image->sourceWidth, image->sourceHeight);
