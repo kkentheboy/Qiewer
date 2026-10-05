@@ -341,6 +341,10 @@ else:
     prefetch_cancel = load.find('CancelSpeculativePrefetch();')
     need(viewport_cache_probe >= 0 and prefetch_cancel > viewport_cache_probe,
          'navigation still cancels the speculative working set before probing ViewportReady cache')
+    need('const bool fitViewportOnlyCache =' in load and
+         'fitMode_ && !benchmarkDirectNative && ViewportPrefetchPolicy(path)' in load and
+         'if (!image && !fitViewportOnlyCache)' in load,
+         'Fit navigation can still fall through from a ViewportReady miss to oversized Native cache')
     need('} else if (navigationCachedViewport) {' in load and
          'L"reason=viewport-cache-hit queued="' in load and
          'std::shared_ptr<DecodedImage> image = navigationCachedViewport;' in load,
