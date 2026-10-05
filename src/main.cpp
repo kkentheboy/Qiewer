@@ -37751,11 +37751,15 @@ void RefreshUiFeedbackTicker() {
         // Keep an exact in-flight ViewportReady target alive. Cancelling it here
         // would restart the same format-specific decode from byte zero.
         if (preserveTargetPrefetch) {
-            imageLoad_.SetForegroundActive(false);
-            // Keep the current epoch and already-useful neighbours alive, but do
-            // not recenter/expand speculative work before the selected target has
-            // painted. The in-flight target is the only work that matters on this
-            // path; post-first-paint housekeeping queues the new N±1/N±2 window.
+            // The exact in-flight target has become foreground-visible work. Keep
+            // the prefetch epoch so its decoder is not restarted, but raise the
+            // scheduling fence so other queued speculative neighbours cannot begin
+            // and compete with it before first paint. The target already running in
+            // a prefetch worker is unaffected by this fence.
+            imageLoad_.SetForegroundActive(true);
+            // Do not recenter/expand speculative work before the selected target
+            // has painted. Post-first-paint housekeeping queues the new N±1/N±2
+            // window and naturally wakes the prefetch workers again.
             fasticc::AppendDiagnosticLog(
                 L"NAV_PREFETCH_HANDOFF",
                 L"retain generation=" + std::to_wstring(generation) +
@@ -38017,7 +38021,10 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent()) {
-            imageLoad_.SetForegroundActive(false);
+            // Keep the scheduling fence raised while the exact background decode
+            // is serving the visible target. TryCommitNavigationPrefetchHandoff()
+            // releases it only after ViewportReady has been committed.
+            imageLoad_.SetForegroundActive(true);
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             UpdateTitle();
             UpdateToolbarState();
