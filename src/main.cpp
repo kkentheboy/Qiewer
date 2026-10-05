@@ -1832,6 +1832,11 @@ void SafeRelease(T*& ptr) noexcept {
     }
 }
 
+template <typename T>
+void ReleaseVectorStorage(std::vector<T>& values) noexcept {
+    std::vector<T>().swap(values);
+}
+
 struct D2dTiledPresentation {
     struct Resource {
         ID2D1Bitmap* bitmap = nullptr;
@@ -2762,6 +2767,7 @@ struct WorkerColorContextCache {
 
     IWICImagingFactory* factory = nullptr;
     IWICColorContext* srgb = nullptr;
+    IWICColorContext* adobeRgb = nullptr;
     IWICColorContext* monitor = nullptr;
     std::wstring monitorPath;
     FileIdentityRecord monitorIdentity{};
@@ -2772,6 +2778,7 @@ struct WorkerColorContextCache {
         for (auto& entry : embedded) entry.Clear();
         embeddedUseCounter = 0u;
         SafeRelease(monitor);
+        SafeRelease(adobeRgb);
         SafeRelease(srgb);
         factory = nullptr;
         monitorPath.clear();
@@ -2798,6 +2805,31 @@ HRESULT AcquireWorkerSrgbContext(IWICImagingFactory* factory, IWICColorContext**
     }
     gWorkerColorContextCache.srgb->AddRef();
     *output = gWorkerColorContextCache.srgb;
+    return S_OK;
+}
+
+HRESULT AcquireWorkerExifRgbContext(
+    IWICImagingFactory* factory,
+    UINT exifColorSpace,
+    IWICColorContext** output) {
+    if (!factory || !output || (exifColorSpace != 1u && exifColorSpace != 2u)) {
+        return E_INVALIDARG;
+    }
+    if (exifColorSpace == 1u) return AcquireWorkerSrgbContext(factory, output);
+    *output = nullptr;
+    ResetWorkerColorContextCacheIfFactoryChanged(factory);
+    if (!gWorkerColorContextCache.adobeRgb) {
+        HRESULT hr = factory->CreateColorContext(&gWorkerColorContextCache.adobeRgb);
+        if (SUCCEEDED(hr)) {
+            hr = gWorkerColorContextCache.adobeRgb->InitializeFromExifColorSpace(2u);
+        }
+        if (FAILED(hr)) {
+            SafeRelease(gWorkerColorContextCache.adobeRgb);
+            return hr;
+        }
+    }
+    gWorkerColorContextCache.adobeRgb->AddRef();
+    *output = gWorkerColorContextCache.adobeRgb;
     return S_OK;
 }
 
@@ -3755,9 +3787,7 @@ HRESULT ConvertExifRgbBgraToSrgb(
     IWICColorContext* sourceContext = nullptr;
     IWICColorContext* destination = nullptr;
     IWICBitmap* sourceBitmap = nullptr;
-    IWICColorTransform* transform = nullptr;
-    HRESULT hr = factory->CreateColorContext(&sourceContext);
-    if (SUCCEEDED(hr)) hr = sourceContext->InitializeFromExifColorSpace(exifColorSpace);
+    HRESULT hr = AcquireWorkerExifRgbContext(factory, exifColorSpace, &sourceContext);
     if (SUCCEEDED(hr)) hr = AcquireWorkerSrgbContext(factory, &destination);
     if (SUCCEEDED(hr)) {
         hr = factory->CreateBitmapFromMemory(
@@ -3765,15 +3795,11 @@ HRESULT ConvertExifRgbBgraToSrgb(
             static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
             const_cast<BYTE*>(sourcePixels.data()), &sourceBitmap);
     }
-    if (SUCCEEDED(hr)) hr = factory->CreateColorTransformer(&transform);
     if (SUCCEEDED(hr)) {
-        hr = transform->Initialize(
-            sourceBitmap, sourceContext, destination, GUID_WICPixelFormat32bppPBGRA);
+        hr = ConvertColorContextParallel(
+            factory, sourceBitmap, sourceContext, destination,
+            GUID_WICPixelFormat32bppPBGRA, width, height, srgbPixels, shouldCancel);
     }
-    if (SUCCEEDED(hr)) {
-        hr = CopyPixelsToVector(transform, width, height, srgbPixels, shouldCancel);
-    }
-    SafeRelease(transform);
     SafeRelease(sourceBitmap);
     SafeRelease(destination);
     SafeRelease(sourceContext);
@@ -4607,6 +4633,7 @@ HRESULT DecodeWicDecoder(
         if ((embeddedContextReported || forceIgnoredIcc) && SUCCEEDED(hr)) image->ignoredBrokenIcc=true;
     }
     SafeRelease(oriented); SafeRelease(decodeSource); SafeRelease(frame);
+    ReleaseVectorStorage(nativeScaleBacking);
     if (FAILED(hr) || image->srgbPixels.empty()) return FAILED(hr)?hr:WINCODEC_ERR_BADIMAGE;
     if (image->displayPixels.empty() &&
         FAILED(ConvertSrgbPixelsForMonitor(factory,image->width,image->height,image->srgbPixels,
@@ -5507,6 +5534,15 @@ HRESULT DecodePsdComposite(
         for (size_t i = 0; i < targetPixels; ++i) outputPixels[i * 4u + 3u] = separateAlpha[i];
     }
 
+    ReleaseVectorStorage(row);
+    ReleaseVectorStorage(compressedRow);
+    ReleaseVectorStorage(horizontal);
+    ReleaseVectorStorage(accumulated);
+    ReleaseVectorStorage(x0);
+    ReleaseVectorStorage(x1);
+    ReleaseVectorStorage(xWeight);
+    ReleaseVectorStorage(yContributions);
+
     bool usedDocumentIcc = false;
     bool ignoredDocumentIcc = false;
     std::vector<BYTE> srgbPixels;
@@ -5570,6 +5606,10 @@ HRESULT DecodePsdComposite(
             srgbPixels = std::move(outputPixels);
         }
     }
+
+    ReleaseVectorStorage(outputPixels);
+    ReleaseVectorStorage(cmykPixels);
+    ReleaseVectorStorage(separateAlpha);
 
     auto image = std::make_shared<DecodedImage>();
     image->width = targetWidth;
@@ -6480,6 +6520,9 @@ HRESULT DecodeImageFileLegacy(
                     draftImage->srgbPixels = std::move(draftJpeg.bgraPixels);
                 }
 
+                ReleaseVectorStorage(draftJpeg.bgraPixels);
+                ReleaseVectorStorage(draftJpeg.cmykPixels);
+
                 if (!draftImage->srgbPixels.empty() && !monitorProfilePath.empty()) {
                     const HRESULT monitorHr = ConvertSrgbPixelsForMonitor(
                         factory, draftImage->width, draftImage->height,
@@ -6579,6 +6622,8 @@ HRESULT DecodeImageFileLegacy(
             } else {
                 fastImage->srgbPixels = std::move(fastJpeg.bgraPixels);
             }
+            ReleaseVectorStorage(fastJpeg.bgraPixels);
+            ReleaseVectorStorage(fastJpeg.cmykPixels);
             if (maximumEdge > 0u &&
                 std::max(fastImage->width, fastImage->height) > maximumEdge) {
                 auto bounded = fasticc::BuildPreviewProxy(
@@ -55450,6 +55495,8 @@ void StartCustomCompression() {
                 } else {
                     fastImage->srgbPixels = std::move(fastJpeg.bgraPixels);
                 }
+                ReleaseVectorStorage(fastJpeg.bgraPixels);
+                ReleaseVectorStorage(fastJpeg.cmykPixels);
                 if (usedEmbeddedRawPreview && fastJpeg.orientation == 1u) {
                     const UINT rawContainerOrientation = ReadRawContainerOrientation(factory, path);
                     if (rawContainerOrientation != 1u &&

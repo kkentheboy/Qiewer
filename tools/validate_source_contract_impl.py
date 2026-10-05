@@ -1566,6 +1566,22 @@ def main() -> int:
             failures.append(f"fast JPEG decoder lost reduced-IDCT viewport selection: {token}")
     if "DecodeJpegFastMemory" not in main_cpp:
         failures.append("RAW embedded JPEG bytes no longer use the cancellable fast JPEG decoder")
+    exif_rgb_body = extract_function(main_cpp, "HRESULT ConvertExifRgbBgraToSrgb(")
+    for token in ("AcquireWorkerExifRgbContext(", "ConvertColorContextParallel("):
+        if token not in exif_rgb_body:
+            failures.append(f"Adobe RGB JPEG conversion lost worker-cache/parallel ICC path: {token}")
+    if "CreateColorTransformer" in exif_rgb_body:
+        failures.append("Adobe RGB JPEG conversion regressed to a dedicated serial color transform")
+    wic_decoder_body = extract_function(main_cpp, "HRESULT DecodeWicDecoder(")
+    if "ReleaseVectorStorage(nativeScaleBacking);" not in wic_decoder_body:
+        failures.append("WIC native-scale backing survives into monitor ICC allocation")
+    psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
+    for token in ("ReleaseVectorStorage(accumulated);", "ReleaseVectorStorage(outputPixels);",
+                  "ReleaseVectorStorage(cmykPixels);"):
+        if token not in psd_body:
+            failures.append(f"PSD viewport scratch/source buffer lifetime regression: {token}")
+    if main_cpp.count("ReleaseVectorStorage(fastJpeg.bgraPixels);") < 2:
+        failures.append("JPEG/RAW converted source buffers survive into monitor ICC allocation")
     thumbnail_prefetch_4513 = extract_function(main_cpp, "void QueueNormalThumbnailBrowserPrefetch()")
     if "imageCache_.IsViewportPrefetchPaused()" not in thumbnail_prefetch_4513:
         failures.append("viewport thumbnail decoding no longer yields while foreground interaction owns the viewport")
