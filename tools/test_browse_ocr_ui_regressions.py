@@ -32,8 +32,13 @@ need('RECT OcrWorkspaceImageRect() const' in main and 'RECT OcrWorkspacePanelRec
 
 # Fast navigation prompt only belongs to key release and tiny previews are used.
 need('快速切换中，正在加载最新图片…' not in main, 'old in-burst fast navigation prompt still exists')
-need('快速切换完成，正在加载当前图片…' in main and 'EndBrowseKeyHold' in main,
-     'fast navigation release prompt is missing')
+end_hold_start = main.find('void EndBrowseKeyHold(')
+end_hold_end = main.find('void HandleKeyUp(', end_hold_start)
+end_hold = main[end_hold_start:end_hold_end] if end_hold_start >= 0 and end_hold_end > end_hold_start else ''
+need('快速切换完成，正在加载当前图片…' not in main and
+     'LoadCurrent(true);' in end_hold and
+     'PromoteSettledBrowsePreviewIfNeeded();' in end_hold,
+     'fast navigation release does not settle immediately through the shared final-target path')
 need('kFastBrowsePreviewEdge = 720' in main and
      'request.fastBrowsePreview' in main, 'fast browse thumbnail/proxy path is missing')
 need('result->generation == currentGeneration' in main and 'SamePath(result->path, files_[currentIndex_])' in main,

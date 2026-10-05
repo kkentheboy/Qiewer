@@ -308,18 +308,25 @@ void TestBrowseRuntime() {
 
     BrowseNavigationState state{};
     state = AdvanceBrowseNavigation(state, 1, 1000u, 180u);
-    CHECK(state.burstCount == 1 && state.fast && state.lastDirection == 1);
+    CHECK(state.burstCount == 1 && !state.fast && !state.visualBurst && state.lastDirection == 1);
     state = AdvanceBrowseNavigation(state, 1, 1100u, 180u);
-    CHECK(state.burstCount == 2 && state.fast);
+    CHECK(state.burstCount == 2 && !state.fast && !state.visualBurst);
     state = AdvanceBrowseNavigation(state, -1, 1150u, 180u);
-    CHECK(state.burstCount == 3 && state.fast && state.lastDirection == -1);
+    CHECK(state.burstCount == 3 && !state.fast && !state.visualBurst && state.lastDirection == -1);
     state = AdvanceBrowseNavigation(state, -1, 1400u, 180u);
-    CHECK(state.burstCount == 1 && state.fast);
+    CHECK(state.burstCount == 1 && !state.fast && !state.visualBurst);
 
     BrowseNavigationState humanBurst{};
     humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2000u, 300u);
     humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2250u, 300u);
-    CHECK(humanBurst.burstCount == 2 && humanBurst.fast);
+    CHECK(humanBurst.burstCount == 2 && !humanBurst.fast && !humanBurst.visualBurst);
+
+    BrowseNavigationState heldBurst{};
+    heldBurst = AdvanceBrowseNavigation(heldBurst, 1, 3000u, 300u, false);
+    CHECK(heldBurst.burstCount == 1 && !heldBurst.fast && !heldBurst.visualBurst);
+    heldBurst = AdvanceBrowseNavigation(heldBurst, 1, 3060u, 300u, true);
+    CHECK(heldBurst.burstCount == 2 && heldBurst.fast && heldBurst.visualBurst &&
+        heldBurst.lastDirection == 1);
 
     CHECK(BuildSettledWorkingSetOffsets(1, 4u, 1u) ==
         std::vector<int>({1, -1, 2, 3, 4}));

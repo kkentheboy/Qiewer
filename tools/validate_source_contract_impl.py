@@ -1077,7 +1077,7 @@ def main() -> int:
     if "RequestFullForAction" in main_cpp or "PendingFullAction" in main_cpp:
         failures.append("explicit edits still promote the browsing proxy into a Full UI image")
     for token in ("HeavyImageOperationWithinBudget", "无法重新取得完整分辨率源图",
-                  "ArmCurrentFullUpgrade(250u, 0u)"):
+                  "ArmCurrentFullUpgrade(0u, 0u)", "QueueFullUpgrade("):
         if token not in main_cpp:
             failures.append(f"OOM-safe full-quality worker integration missing: {token}")
 
@@ -1559,8 +1559,11 @@ def main() -> int:
         failures.append("offline libjpeg-turbo link integration is missing")
     if "jpeg_abort_decompress" not in jpeg_fast or "output_scanline & 15u" not in jpeg_fast:
         failures.append("fast JPEG decoder is not cooperatively cancellable per scanline batch")
-    if "JpegScaleFraction" not in jpeg_fast or "numerator <= 8u" not in jpeg_fast:
-        failures.append("fast JPEG decoder lost quality-preserving 1/8-step scaled IDCT selection")
+    for token in ("JpegScaleFraction", "ChooseScaleFraction", "kNearTargetPercent = 90u",
+                  "JpegScaleFraction{1u, 8u}", "JpegScaleFraction{2u, 8u}",
+                  "JpegScaleFraction{4u, 8u}"):
+        if token not in jpeg_fast:
+            failures.append(f"fast JPEG decoder lost reduced-IDCT viewport selection: {token}")
     if "DecodeJpegFastMemory" not in main_cpp:
         failures.append("RAW embedded JPEG bytes no longer use the cancellable fast JPEG decoder")
     thumbnail_prefetch_4513 = extract_function(main_cpp, "void QueueNormalThumbnailBrowserPrefetch()")

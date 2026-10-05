@@ -39,7 +39,7 @@ if navto_start > 0 and navto_end > 0:
             "NavigateTo does not immediately update window title upon accepting logical target")
 
 # Verify LoadCurrent() synchronizes title immediately
-load_start = main.find("void LoadCurrent(bool finalTargetFastFallback = false)")
+load_start = main.find("void LoadCurrent(")
 load_end = main.find("void Navigate(int direction)", load_start)
 require(load_start > 0 and load_end > 0, "LoadCurrent() definition not found")
 if load_start > 0 and load_end > 0:

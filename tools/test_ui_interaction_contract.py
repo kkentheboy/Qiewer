@@ -430,7 +430,7 @@ require('FileIdentityRecord displayedSourceIdentity_' in main and
 save_current = block(main, 'bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})', 'void ReapCompareUpgradeThreads()')
 require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
         'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
-load_current = block(main, 'void LoadCurrent(bool finalTargetFastFallback = false)', 'void Navigate(int direction)')
+load_current = block(main, 'void LoadCurrent(', 'void Navigate(int direction)')
 display_loaded = block(main, 'void DisplayLoadedImage(', 'void QueueCurrentDecode(')
 edit_ready = block(main, 'bool IsCurrentImageReadyForEditing()', 'bool SequenceBufferingInteractionLocked()')
 require('currentImageMatchesSource_ = false;' in load_current and

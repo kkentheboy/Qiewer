@@ -55,7 +55,12 @@ settle = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void EndBro
 assert 'LookupNativeCpuImage(LogicalCacheKey(path), currentIdentity)' in settle
 assert 'SchedulePendingFullResolutionCommit(std::move(ready));' in settle
 promote = section('void PromoteSettledBrowsePreviewIfNeeded()', 'void EndBrowseKeyHold(')
-assert promote.find('ScheduleCurrentNativeCacheHitIfAvailable()') < promote.find('ArmCurrentFullUpgrade(250u, 0u)')
+cache_hit_pos = promote.find('ScheduleCurrentNativeCacheHitIfAvailable()')
+idle_gate_pos = promote.find('MaybeScheduleIdleRasterNative()')
+settled_native_pos = promote.find('ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u)')
+assert cache_hit_pos >= 0
+assert idle_gate_pos > cache_hit_pos
+assert settled_native_pos > cache_hit_pos
 cache_hit_helper = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void PromoteSettledBrowsePreviewIfNeeded()')
 assert 'QueueFullUpgrade' not in cache_hit_helper
 assert 'QueueCurrentDecode' not in cache_hit_helper

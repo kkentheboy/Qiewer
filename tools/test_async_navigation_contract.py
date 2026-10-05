@@ -200,7 +200,7 @@ else:
           'QueueFastBrowseFeedback(path, generation)' not in deferred,
           'rapid DeferredPreview2D does not dispatch its latest-wins PreviewCore browse immediately')
 
-load_start = main.find('void LoadCurrent(bool finalTargetFastFallback = false)')
+load_start = main.find('void LoadCurrent(')
 load_end = main.find('void Navigate(int direction)', load_start)
 if load_start < 0 or load_end < 0:
     failures.append('LoadCurrent fast-feedback branches missing')
@@ -246,8 +246,9 @@ else:
          'InvalidateFastBrowseFeedbackSession();' in settle_block and
          'LoadCurrent(true);' in settle_block,
          'settle boundary must briefly preserve only the current bounded decode before foreground fallback')
-    need('void LoadCurrent(bool finalTargetFastFallback = false)' in main and
-         '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in main,
+    need('bool finalTargetFastFallback = false' in load and
+         'bool allowPrefetchHandoff = true' in load and
+         '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in load,
          'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
