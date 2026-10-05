@@ -257,6 +257,7 @@ def main() -> int:
         failures.append("_deps.zip must not be shipped; dependencies must already be extracted under project/_deps")
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    wic_image_decode = (SRC / "wic_image_decode.cpp").read_text(encoding="utf-8")
     cmake_modules = (
         "settings.cpp", "file_scan.cpp", "raw_worker.cpp", "jpeg_transform.cpp", "jpeg_fast_decoder.cpp",
         "sequence_runtime.cpp", "animation_runtime.cpp", "playback_ticker.cpp", "ui_motion_runtime.cpp", "file_identity.cpp", "atomic_file_writer.cpp",
@@ -1513,7 +1514,6 @@ def main() -> int:
 
     # 4.5.13 JPEG/RAW+JPG/PSD/background-save/dead-code regressions.
     jpeg_fast = (SRC / "jpeg_fast_decoder.cpp").read_text(encoding="utf-8")
-    wic_image_decode = (SRC / "wic_image_decode.cpp").read_text(encoding="utf-8")
     raster_viewport_geometry = (SRC / "raster_viewport_geometry.h").read_text(encoding="utf-8")
     jpeg_header = (SRC / "jpeg_fast_decoder.h").read_text(encoding="utf-8")
     file_scan_header = (SRC / "file_scan.h").read_text(encoding="utf-8")

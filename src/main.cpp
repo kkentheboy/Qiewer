@@ -3230,7 +3230,7 @@ HRESULT DecodeEmbeddedThumbnailForFastBrowse(
     if (SUCCEEDED(hr) && (thumbWidth == 0u || thumbHeight == 0u)) hr = E_FAIL;
     if (SUCCEEDED(hr)) {
         UINT targetWidth = thumbWidth, targetHeight = thumbHeight;
-        ComputeScaledDimensions(thumbWidth, thumbHeight, maximumEdge, targetWidth, targetHeight);
+        fasticc::ComputeScaledDimensions(thumbWidth, thumbHeight, maximumEdge, targetWidth, targetHeight);
         hr = CreateScaledSource(factory, oriented, targetWidth, targetHeight, &scaled);
         if (SUCCEEDED(hr)) {
             SafeRelease(oriented);
