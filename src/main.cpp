@@ -30606,13 +30606,12 @@ void RefreshUiFeedbackTicker() {
             // Native/detail work yields to every neighbour that participates in
             // the shared ViewportReady contract, regardless of decoder format.
             if (!ViewportPrefetchPolicy(path)) continue;
-            const auto identity = CachedFolderIdentity(path);
-            const auto cached = imageCache_.LookupCpuImage(LogicalCacheKey(path), identity).image;
-            // Stage 6 current authority is strict: every existing ordinary-raster
-            // hot-ring N±1/N±2 entry must be Viewport Ready before idle Native.
-            // A terminal speculative failure may suppress retry in this epoch,
-            // but it is not equivalent to readiness and cannot open this gate.
-            if (!RasterReadyForViewport(cached)) return false;
+            // Use the same ViewportReady authority as navigation, prefetch
+            // scheduling and GPU warming. An oversized Native payload is not
+            // enough to open the idle-Native gate when the bounded neighbour
+            // representation still needs to be prepared.
+            const auto cached = GetCachedViewportImage(path);
+            if (!cached) return false;
         }
         return true;
     }
