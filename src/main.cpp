@@ -38043,7 +38043,8 @@ void RefreshUiFeedbackTicker() {
         if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent()) {
             // Keep the scheduling fence raised while the exact background decode
             // is serving the visible target. TryCommitNavigationPrefetchHandoff()
-            // releases it only after ViewportReady has been committed.
+            // carries this fence into presentation; post-first-paint housekeeping
+            // releases it only after the visible frame has reached EndDraw.
             imageLoad_.SetForegroundActive(true);
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             UpdateTitle();
