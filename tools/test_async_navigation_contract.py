@@ -288,7 +288,7 @@ need('ULONGLONG NavigationInputElapsedMs() const noexcept' in main and
 # Queueing prefetch/quality promotion inside the paint handler can keep the UI
 # thread busy after EndPaint and postpone compositor-visible navigation feedback.
 paint_start = main.find('case WM_PAINT:')
-paint_end = main.find('case kMessageTemporaryGroupAvailabilityReady:', paint_start)
+paint_end = main.find('case kMessagePostPaintBrowseHousekeeping:', paint_start)
 need('kMessagePostPaintBrowseHousekeeping = WM_APP + 80' in main,
      'post-first-paint browse housekeeping message is missing')
 if paint_start < 0 or paint_end < 0:
