@@ -57,6 +57,18 @@ need('L"NAV_GPU_HIT"' in main and 'L"NAV_GPU_MISS"' in main and
      'mode=sync-upload uploadMs=' in main,
      'navigation diagnostics do not distinguish reusable GPU hits from upload misses')
 
+display_start = main.find('void DisplayLoadedImage(')
+display_end = main.find('void QueueCurrentDecode(', display_start)
+display = main[display_start:display_end] if display_start >= 0 and display_end > display_start else ''
+need(display and
+     'const bool acquiredNavigationGpuUploadFence =' in display and
+     'navigationInputStartedAt_ != 0u && !usedNormalGpuCache' in display and
+     '!imageLoad_.IsForegroundActive()' in display and
+     'imageLoad_.SetForegroundActive(true);' in display and
+     display.count('imageLoad_.SetForegroundActive(false);') >= 2 and
+     display.count('imageCache_.NotifyPrefetchWorkers();') >= 2,
+     'navigation CPU-hit/GPU-miss synchronous upload is not fenced above speculative prefetch')
+
 # ViewportReady and Native may coexist in CPU cache. First-frame navigation,
 # prefetch handoff and the GPU hot ring must prefer the retained ViewportReady
 # proxy. A Native fallback is allowed only when the source itself already fits
