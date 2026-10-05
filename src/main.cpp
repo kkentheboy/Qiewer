@@ -38963,7 +38963,16 @@ void RefreshUiFeedbackTicker() {
     }
 
     void ArmSettledBrowseGpuHotRingWarm() {
-        if (shuttingDown_.load()) return;
+        if (shuttingDown_.load() || navigationState_.fast || navigationHeldKey_ != 0) return;
+        const ULONGLONG now = GetTickCount64();
+        if (navigationState_.lastTickMs != 0u && now >= navigationState_.lastTickMs &&
+            now - navigationState_.lastTickMs < kBrowseExpandedPrefetchSettleMs) {
+            // The first ~180 ms after a discrete step owns only the 1/1 working
+            // set. The expanded-prefetch timer will re-arm GPU hot-ring warming
+            // after the same quiet gate; do not let an already-cached N+2 sneak
+            // a speculative upload into the interaction-critical window.
+            return;
+        }
         KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         // Queue GPU hot-ring work as a low-priority timer rather than uploading
         // several speculative neighbours inline on the UI thread.
