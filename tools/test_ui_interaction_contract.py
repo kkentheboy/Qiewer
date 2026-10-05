@@ -433,10 +433,18 @@ require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in sa
 load_current = block(main, 'void LoadCurrent(', 'void Navigate(int direction)')
 display_loaded = block(main, 'void DisplayLoadedImage(', 'void QueueCurrentDecode(')
 edit_ready = block(main, 'bool IsCurrentImageReadyForEditing()', 'bool SequenceBufferingInteractionLocked()')
-require('currentImageMatchesSource_ = false;' in load_current and
-        'displayedSourceIdentity_ =' not in load_current and
-        'displayedSourceIdentityPath_.clear()' not in load_current,
-        'foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
+deferred_boundary = block(
+    load_current,
+    'const bool deferredPreviewOwnsPresentation =',
+    '// Ordinary host-raster browsing must not synchronously reset the')
+ordinary_load_current = load_current.replace(deferred_boundary, '')
+require('currentImageMatchesSource_ = false;' in ordinary_load_current and
+        'displayedSourceIdentity_ =' not in ordinary_load_current and
+        'displayedSourceIdentityPath_.clear()' not in ordinary_load_current,
+        'ordinary foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
+require('ReleaseCurrentImagePresentation();' in deferred_boundary and
+        'displayedSourceIdentityPath_.clear();' in deferred_boundary,
+        'DeferredPreview2D no longer retires the stale host presentation at the ownership boundary')
 require('currentImageMatchesSource_ = true;' in display_loaded and
         'displayedSourceIdentity_ = candidateIdentity;' in display_loaded and
         'displayedSourceIdentityPath_ = displayedPath;' in display_loaded,

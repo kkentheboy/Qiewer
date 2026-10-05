@@ -1148,6 +1148,33 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchQueue_.clear();
     }
+
+    std::size_t PruneQueuedViewportPrefetch(
+        std::uint64_t epoch,
+        const std::vector<LogicalPathKey>& keepPaths) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        std::unordered_set<LogicalPathKey> keep;
+        keep.reserve(keepPaths.size());
+        for (const auto& path : keepPaths) {
+            if (!path.empty()) keep.insert(path);
+        }
+        const std::size_t before = prefetchQueue_.size();
+        prefetchQueue_.erase(
+            std::remove_if(
+                prefetchQueue_.begin(), prefetchQueue_.end(),
+                [&](const PrefetchRequest& request) {
+                    const bool viewportReadyRequest =
+                        !request.sequenceProxy && !request.parallelThumbnail &&
+                        request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+                    return request.epoch == epoch && viewportReadyRequest &&
+                        keep.find(request.key) == keep.end();
+                }),
+            prefetchQueue_.end());
+        const std::size_t removed = before - prefetchQueue_.size();
+        if (removed != 0u) prefetchCondition_.notify_all();
+        return removed;
+    }
+
     std::size_t PendingPrefetchCount() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchQueue_.size();

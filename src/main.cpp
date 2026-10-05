@@ -33709,16 +33709,41 @@ void RefreshUiFeedbackTicker() {
         D2dTiledPresentation preparedTiledPresentation;
         const bool usedNormalGpuCache = !SequenceActive() && !IsCompareVisualMode() &&
             AcquireNormalGpuBitmap(displayedPath, image, &preparedBitmap, knownIdentity);
+        if (navigationInputStartedAt_ != 0u && usedNormalGpuCache) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_GPU_HIT",
+                L"mode=cache elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                L" path=" + displayedPath);
+        }
         if (!usedNormalGpuCache && ShouldUseCooperativePresentation(image)) {
             if (BeginCooperativeForegroundPresentation(
                     displayedPath, image, knownIdentity, baselineOverride,
                     previousImage, previousMatchesSource)) {
+                if (navigationInputStartedAt_ != 0u) {
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NAV_GPU_MISS",
+                        L"mode=cooperative elapsedMs=" +
+                            std::to_wstring(NavigationInputElapsedMs()) +
+                        L" path=" + displayedPath);
+                }
                 return;
             }
         }
+        const ULONGLONG gpuPrepareStartedAt = usedNormalGpuCache ? 0u : GetTickCount64();
         const HRESULT hr = usedNormalGpuCache
             ? S_OK
             : PrepareD2dPresentation(image, &preparedBitmap, preparedTiledPresentation);
+        if (navigationInputStartedAt_ != 0u && !usedNormalGpuCache) {
+            const ULONGLONG gpuPrepareEndedAt = GetTickCount64();
+            const ULONGLONG gpuPrepareElapsed =
+                gpuPrepareEndedAt >= gpuPrepareStartedAt
+                ? gpuPrepareEndedAt - gpuPrepareStartedAt : 0u;
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_GPU_MISS",
+                L"mode=sync-upload uploadMs=" + std::to_wstring(gpuPrepareElapsed) +
+                L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                L" path=" + displayedPath);
+        }
         if (SUCCEEDED(hr) && preparedBitmap) {
             ReleaseCurrentImagePresentation();
             bitmap_ = preparedBitmap;
@@ -58358,6 +58383,22 @@ void StartCustomCompression() {
                 candidates.push_back(candidate);
             }
         }
+        if (!settled) {
+            // Held-key navigation owns a strict latest 1/1 speculative window.
+            // Retire only queued ViewportReady work that has not started yet;
+            // an exact in-flight target remains eligible for the existing handoff
+            // path and is never restarted from byte zero by this pruning step.
+            const std::size_t pruned = imageCache_.PruneQueuedViewportPrefetch(
+                imageCache_.CurrentPrefetchEpoch(), LogicalCacheKeys(candidates));
+            if (pruned != 0u) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"PREFETCH_PRUNE",
+                    L"phase=rapid removed=" + std::to_wstring(pruned) +
+                    L" keep=" + std::to_wstring(candidates.size()) +
+                    L" direction=" + std::to_wstring(direction));
+            }
+        }
+
         std::vector<std::wstring> neighbourPaths;
         std::vector<std::wstring> additionalProtectedPaths;
         neighbourPaths.reserve(4u);

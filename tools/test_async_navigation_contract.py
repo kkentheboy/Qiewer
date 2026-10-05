@@ -6,6 +6,7 @@ main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
 browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
 browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
+image_cache_runtime = (root / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
 browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
 diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
 failures = []
@@ -33,6 +34,17 @@ need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main a
 need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime_header and
      main.count('FindDirectionalCandidateIndexNoWrap(') >= 3,
      'local working-set/hot-ring offsets no longer count browsable Image2D candidates like Explorer order')
+
+need('std::size_t PruneQueuedViewportPrefetch(' in image_cache_runtime and
+     'request.fitViewportWidth != 0u && request.fitViewportHeight != 0u' in image_cache_runtime and
+     'keep.find(request.key) == keep.end()' in image_cache_runtime,
+     'rapid prefetch cannot prune queued ViewportReady work outside the latest 1/1 window')
+need('imageCache_.PruneQueuedViewportPrefetch(' in main and
+     'L"PREFETCH_PRUNE"' in main,
+     'production rapid browse path does not trim obsolete queued ViewportReady work')
+need('L"NAV_GPU_HIT"' in main and 'L"NAV_GPU_MISS"' in main and
+     'mode=sync-upload uploadMs=' in main,
+     'navigation diagnostics do not distinguish reusable GPU hits from upload misses')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
@@ -209,7 +221,8 @@ else:
     need('navigationState_.lastTickMs = 0u;' not in navigate_to,
          'direct navigation still resets cadence history instead of sharing it')
 
-deferred_start = main.find('previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D')
+deferred_start = main.find(
+    'if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D)')
 deferred_end = main.find('FileIdentityRecord cachedIdentity = navigationCachedIdentity;', deferred_start)
 if deferred_start < 0 or deferred_end < 0:
     failures.append('DeferredPreview2D browse path missing')
