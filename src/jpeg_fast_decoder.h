@@ -48,6 +48,16 @@ bool DecodeJpegFast(
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft);
 
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight);
+
 bool DecodeJpegFastMemory(
     const std::vector<BYTE>& encodedJpeg,
     UINT maximumEdge,
