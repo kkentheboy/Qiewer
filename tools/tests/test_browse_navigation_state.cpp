@@ -23,6 +23,10 @@ int main() {
     Check(RasterViewportReady(600, 800, 600, 800, 1280, 960), "small native needs no overscan updecode");
     Check(RasterViewportReady(625, 2500, 2000, 8000, 1920, 2000), "portrait demand uses both axes");
     Check(!RasterViewportReady(1600, 1200, 8000, 6000, 2560, 1920), "resize makes old proxy insufficient");
+    Check(RasterViewportReady(3000, 2000, 6000, 4000, 3800, 2124),
+        "4K fit accepts half-IDCT within ten percent");
+    Check(!RasterViewportReady(2800, 1867, 6000, 4000, 3800, 2124),
+        "4K fit rejects a proxy below the ten-percent threshold");
     Check(!RasterViewportReady(1600, 1200, 0, 0, 1280, 960), "unknown source cannot prove ready");
     Check(!RasterViewportReady(1600, 200, 8000, 6000, 1280, 960), "edge alone cannot prove ready");
     for (unsigned stateBits = 0; stateBits < 32; ++stateBits) {
