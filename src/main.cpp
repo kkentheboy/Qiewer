@@ -37827,6 +37827,29 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewBrowsePending_ = false;
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
+
+        // Deferred PreviewCore 2D is a different presentation owner from the host
+        // D2D raster surface. Keeping the previous host bitmap while HDR/EXR/PIC/
+        // TGA/DDS prepares its first frame makes that old image masquerade as the
+        // newly selected file because OnCurrentFileChanged hides the PreviewCore
+        // child until the current generation commits. Retire only this old host
+        // presentation at the ownership boundary; ordinary JPG/RAW/PSD navigation
+        // still keeps its last complete frame until ViewportReady handoff.
+        const bool deferredPreviewOwnsPresentation =
+            previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D;
+        if (deferredPreviewOwnsPresentation) {
+            StopGifAnimation();
+            currentImage_.reset();
+            currentImageMatchesSource_ = false;
+            ReleaseCurrentImagePresentation();
+            displayedSourceIdentity_ = {};
+            displayedSourceIdentityPath_.clear();
+            fasticc::AppendDiagnosticLogVerbose(
+                L"PRESENTATION_BOUNDARY",
+                L"owner=previewcore2d action=retire-host-frame generation=" +
+                    std::to_wstring(generation) + L" path=" + requestedPath);
+        }
+
         // Ordinary host-raster browsing must not synchronously reset the
         // PreviewCore/3D worker before a ViewportReady cache hit can present.
         // Retarget only when the destination actually belongs to PreviewCore,
