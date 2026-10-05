@@ -1,5 +1,7 @@
 #include "jpeg_fast_decoder.h"
+#if defined(FASTICC_ENABLE_JPEG_TRACE)
 #include "diagnostics.h"
+#endif
 #include "performance_metrics.h"
 
 #include <algorithm>
@@ -105,6 +107,7 @@ void EmitJpegDecodeTrace(
     bool ok,
     bool cancelled,
     const JpegDecodeTrace& trace) noexcept {
+#if defined(FASTICC_ENABLE_JPEG_TRACE)
     try {
         std::wstring message = L"file=" + JpegTraceFileName(source) +
             L" input=" + (inputKind ? inputKind : L"unknown") +
@@ -132,6 +135,13 @@ void EmitJpegDecodeTrace(
         AppendDiagnosticLog(L"JPEG_TRACE", message);
     } catch (...) {
     }
+#else
+    (void)source;
+    (void)inputKind;
+    (void)ok;
+    (void)cancelled;
+    (void)trace;
+#endif
 }
 
 #endif
