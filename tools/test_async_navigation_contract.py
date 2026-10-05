@@ -280,6 +280,17 @@ else:
          'imageLoad_.SetForegroundActive(true);' in handoff_wait and
          'imageLoad_.SetForegroundActive(false);' not in handoff_wait,
          'ViewportReady handoff releases the speculative scheduling fence before commit')
+    handoff_commit_start = main.find('bool TryCommitNavigationPrefetchHandoff()')
+    handoff_commit_end = main.find('void LoadCurrent(', handoff_commit_start)
+    handoff_commit = main[handoff_commit_start:handoff_commit_end] if (
+        handoff_commit_start >= 0 and handoff_commit_end > handoff_commit_start) else ''
+    need(handoff_commit and
+         'postPaintReleaseHandoffFencePending_ = true;' in handoff_commit and
+         handoff_commit.find('imageLoad_.SetForegroundActive(true);') <
+             handoff_commit.find('DisplayLoadedImage(image, &identity);') and
+         'const bool presentationAccepted =' in handoff_commit and
+         'imageLoad_.SetForegroundActive(false);' in handoff_commit,
+         'ViewportReady handoff does not keep speculative workers fenced through accepted presentation')
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
@@ -356,14 +367,18 @@ else:
     housekeeping = main[housekeeping_start:housekeeping_end]
     need('static_cast<std::uint64_t>(wParam) != postPaintBrowseHousekeepingToken_' in housekeeping and
          'postPaintBrowsePrefetchPending_ = false;' in housekeeping and
+         'postPaintReleaseHandoffFencePending_' in housekeeping and
+         'imageLoad_.SetForegroundActive(false);' in housekeeping and
+         'imageCache_.NotifyPrefetchWorkers();' in housekeeping and
          'QueueAdjacentPrefetch();' in housekeeping and
          'QueueTemporaryGroupPrefetch();' in housekeeping and
          'PromoteSettledBrowsePreviewIfNeeded();' in housekeeping,
-         'post-first-paint browse housekeeping lost its generation-safe stale guard or continuation work')
+         'post-first-paint browse housekeeping lost its generation-safe stale guard or handoff-fence release')
 
 need('++postPaintBrowseHousekeepingToken_;' in main and
-     'std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;' in main,
-     'post-first-paint browse housekeeping token is not armed per foreground presentation')
+     'std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;' in main and
+     'bool postPaintReleaseHandoffFencePending_ = false;' in main,
+     'post-first-paint browse housekeeping token/fence state is not armed per foreground presentation')
 
 # Settled GPU hot-ring warming is speculative. It must never batch multiple
 # ViewportReady uploads inline on the UI thread ahead of input/paint.
