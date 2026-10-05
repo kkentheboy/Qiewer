@@ -418,3 +418,16 @@ if failures:
         print('-', failure)
     sys.exit(1)
 print('ASYNC NAVIGATION CONTRACT PASS')
+
+# Resource owners must publish one computed quota to both their local runtime
+# and ResourceBudgetCoordinator. Divergent local/coordinator ceilings recreate
+# the Stage 6 double-authority bug even if each individual value is reasonable.
+need('const std::size_t pdfCacheBudget = PdfCacheSoftQuotaBytes();' in main and
+     'pdfRuntime_.SetCacheByteBudget(pdfCacheBudget);' in main and
+     'UpdateSoftQuota(pdfResourceBudgetOwner_, pdfCacheBudget)' in main,
+     'PDF cache local budget and coordinator soft quota no longer share one authority')
+need('const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaBytes();' in main and
+     'advancedPreviewHost_.SetMaxRetained2DCpuBytes(retained2dBudget);' in main and
+     'advancedPreview2dResourceBudgetOwner_,' in main and
+     'retained2dBudget);' in main,
+     'AdvancedPreview retained-2D local budget and coordinator soft quota no longer share one authority')

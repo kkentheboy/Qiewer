@@ -65,6 +65,37 @@
         check(cpuResourceBudgetOwner_ != 0u && coordinatorHasCpuQuota(lowCpuQuota),
             L"second periodic observation propagates the lower owner quota");
 
+        // Sequence owns its larger item window while active; returning to Normal
+        // must immediately restore the hardware-adaptive ordinary-raster limit.
+        // Exercise the production quota updater directly so periodic observation
+        // cannot later overwrite the Sequence window or leave its large limit
+        // behind after exit.
+        const WorkspaceMode savedWorkspaceMode = workspaceMode_;
+        const bool savedSequenceBudgetMode =
+            imageCache_.SequenceBudgetMode().load(std::memory_order_acquire);
+        const std::size_t savedCacheItemLimit =
+            cacheItemLimit_.load(std::memory_order_acquire);
+        workspaceMode_ = WorkspaceMode::Sequence;
+        imageCache_.SequenceBudgetMode().store(true, std::memory_order_release);
+        cacheItemLimit_.store(96u, std::memory_order_release);
+        UpdateResourceBudgetQuotas();
+        check(cacheItemLimit_.load(std::memory_order_acquire) == 96u,
+            L"dynamic quota refresh preserves active Sequence item window");
+
+        workspaceMode_ = WorkspaceMode::Normal;
+        imageCache_.SequenceBudgetMode().store(false, std::memory_order_release);
+        UpdateResourceBudgetQuotas();
+        const std::size_t expectedNormalItemLimit =
+            fasticc::CalculateAdaptiveCacheItemLimit(controlledTotalPhysBytes_);
+        check(cacheItemLimit_.load(std::memory_order_acquire) == expectedNormalItemLimit,
+            L"Sequence exit restores adaptive Normal item limit");
+
+        workspaceMode_ = savedWorkspaceMode;
+        imageCache_.SequenceBudgetMode().store(
+            savedSequenceBudgetMode, std::memory_order_release);
+        cacheItemLimit_.store(savedCacheItemLimit, std::memory_order_release);
+        UpdateResourceBudgetQuotas();
+
         // Cache-local pressure policy: current and active presentation floors,
         // neighbour tiering, hard release, and sole non-current eviction.
         const auto identity = [&]() {
