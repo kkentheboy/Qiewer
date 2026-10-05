@@ -14,13 +14,19 @@ def need(ok, msg):
 need('state.fast = state.burstCount >= 1;' in browse_runtime,
      'the first accepted navigation still bypasses the bounded fast-preview lane')
 
-need('constexpr size_t kNormalPrefetchAhead = 1;' in main and
-     'constexpr size_t kNormalPrefetchBehind = 1;' in main,
-     'normal folder prefetch expanded beyond adjacent N+1/N-1 work')
+need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
+     'if (!settled)' in browse_runtime and
+     'horizon.ahead = 1u;' in browse_runtime and
+     'horizon.behind = 1u;' in browse_runtime,
+     'unsettled ordinary prefetch no longer contracts to adjacent 1/1')
+need('CalculateHardwareAdaptivePrefetchHorizon(' in main and
+     'BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)' in main,
+     'production folder prefetch bypasses the adaptive settled working-set authority')
 need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
      'RAW speculative prefetch expanded beyond one file ahead')
-need('for (int offset = -1; offset <= 1; ++offset)' in main,
-     'prefetch cache protection still pins a wider N+/-3 ring')
+need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
+     'imageCache_.SetPrefetchProtection(' in main,
+     'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.

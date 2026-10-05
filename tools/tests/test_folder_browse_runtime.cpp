@@ -484,9 +484,9 @@ int main(){
         latestWork.serial = 42u;
         serialRuntime.QueueOrderWork(std::move(oldWork));
         serialRuntime.QueueOrderWork(std::move(latestWork));
-        fasticc::ExplorerOrderWork taken;
-        Check(serialRuntime.WaitTakeOrderWork(taken), "latest order work is available");
-        Check(taken.serial == 42u, "pending Explorer order queue must retain only the latest serial");
+        fasticc::ExplorerOrderWork latestTakenOrder;
+        Check(serialRuntime.WaitTakeOrderWork(latestTakenOrder), "latest order work is available");
+        Check(latestTakenOrder.serial == 42u, "pending Explorer order queue must retain only the latest serial");
     }
 
     // F2.3: ExplorerOrderWindow usability and refresh candidate retention
