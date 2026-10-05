@@ -81,6 +81,12 @@ need(enqueue and
      'cachedSatisfies = GetCachedViewportImage(candidate) != nullptr;' in enqueue,
      'viewport prefetch scheduling can still treat an oversized Native payload as ViewportReady')
 
+worker_cache_probe = main.find('const std::shared_ptr<DecodedImage> cachedRequest = viewportRequest')
+need(worker_cache_probe >= 0 and
+     'GetCachedViewportImage(' in main[worker_cache_probe:worker_cache_probe + 500] and
+     'request.fitViewportWidth, request.fitViewportHeight' in main[worker_cache_probe:worker_cache_probe + 500],
+     'prefetch worker can still let an oversized Native payload short-circuit a queued ViewportReady decode')
+
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
 for forbidden in (
