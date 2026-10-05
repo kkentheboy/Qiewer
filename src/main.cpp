@@ -30573,7 +30573,12 @@ void RefreshUiFeedbackTicker() {
             // intentionally heavyweight document render rather than raster detail.
             if (CurrentSettledProxyNeedsNativeUpgrade() &&
                 !ScheduleCurrentNativeCacheHitIfAvailable()) {
-                ArmCurrentFullUpgrade(250u, 0u);
+                // RAW full development is materially heavier than an embedded-preview
+                // first frame. Give rapid JPG/RAW folder navigation time to move on
+                // before starting work that would immediately be cancelled again.
+                const UINT nativeUpgradeDelayMs =
+                    currentImage_ && currentImage_->fromRawPreview ? 800u : 250u;
+                ArmCurrentFullUpgrade(nativeUpgradeDelayMs, 0u);
             }
             return;
         }
@@ -37729,7 +37734,11 @@ void RefreshUiFeedbackTicker() {
                 // hit never blocks first paint but also no longer remains the
                 // permanent quality ceiling until the user zooms.
                 if (!navigationState_.fast) {
-                    ArmCurrentFullUpgrade(250u, 0u);
+                    // A cached RAW preview is already interactive. Avoid launching
+                    // RAW_FULL in the same 170-300 ms window used by rapid manual
+                    // navigation; ordinary raster proxies keep the existing delay.
+                    const UINT nativeUpgradeDelayMs = image->fromRawPreview ? 800u : 250u;
+                    ArmCurrentFullUpgrade(nativeUpgradeDelayMs, 0u);
                 }
             }
             return;
