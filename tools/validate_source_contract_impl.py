@@ -966,10 +966,12 @@ def main() -> int:
         if token not in browse_h:
             failures.append(f"browse runtime regression: missing {token}")
     for token in ("StartUpgradeWorker", "QueueFullUpgrade", "backgroundUpgrade",
-                  "CreateDecoderNativeScaledSource", "IWICBitmapSourceTransform",
                   "ForegroundPreviewEdge()", "THREAD_PRIORITY_BELOW_NORMAL"):
         if token not in main_cpp:
             failures.append(f"4.5.8 browsing pipeline regression: missing {token}")
+    for token in ("CreateDecoderNativeScaledSource", "IWICBitmapSourceTransform"):
+        if token not in wic_image_decode:
+            failures.append(f"4.5.8 WIC native-scaling regression: missing {token}")
     handle_ready_458 = extract_function(main_cpp, "void HandleAsyncImageReady(")
     if "QueueCurrentDecode(result->path, result->generation, 0u" in handle_ready_458:
         failures.append("foreground proxy still immediately queues a full decode")
