@@ -287,6 +287,7 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
 // approaches its native resolution; interaction never waits for the decode.
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
+constexpr UINT kDiscreteTapBurstSettleMs = 95u;
 constexpr UINT kBrowseSettleDelayMs = 340;
 // Native/detail work is never part of neighbour viewport prefetch. Only the
 // currently displayed file may enter the full-resolution lane after this quiet
@@ -6453,6 +6454,10 @@ HRESULT DecodeImageFileLegacy(
 
     if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
         fasticc::FastJpegDecoderAvailable()) {
+        if (backgroundPrefetch && PathologicalProgressiveCmykJpeg(path)) {
+            fasticc::AppendDiagnosticLog(L"JPEG_PREFETCH_DEFER", L"reason=ultralarge-progressive-cmyk path=" + path);
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         fasticc::FastJpegDecodeResult fastJpeg;
         std::wstring fastJpegError;
         fasticc::ProgressivePreviewCallback progressiveCallback;
@@ -9110,6 +9115,7 @@ private:
                     navigationState_.fast = false;
                     navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
+                    navigationTapSettlePending_ = false;
                     KillTimer(hwnd_, kBrowseSettleTimerId);
                     // Alt-Tab/focus loss can swallow the navigation key-up that
                     // normally dispatches EXR/HDR/TGA/DDS deferred 2D loading.
@@ -9497,30 +9503,28 @@ private:
                         ArmBrowseSettleTimer(120u);
                         return 0;
                     }
-                    // The current target may already own a cooperative upload.
-                    // Settling must not cancel it and stage the same cached pixels again.
+                    const bool settledHeldFast = navigationState_.fast;
+                    const bool tapSettlePending = navigationTapSettlePending_;
                     const bool currentPresentationRunning = IsCurrentPendingForeground();
                     if (currentPresentationRunning) {
                         fasticc::AppendDiagnosticLogVerbose(L"PRESENT", L"settle retains cooperative upload generation=" +
                             std::to_wstring(pendingForeground_.generation) + L" source=" + pendingForeground_.path);
                     }
-                    const bool finalTargetNeedsForeground = navigationState_.fast && !currentPresentationRunning &&
+                    const bool currentTargetViewportReady = !currentPresentationRunning &&
+                        currentImageMatchesSource_ && currentImage_ && !files_.empty() && currentIndex_ < files_.size() &&
+                        SamePath(displayedSourceIdentityPath_, files_[currentIndex_]) && RasterReadyForViewport(currentImage_);
+                    const bool heldFinalNeedsForeground = settledHeldFast && !currentPresentationRunning &&
                         (!currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size() ||
                          !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
-                    // The exact target may already be decoding in the bounded
-                    // FastView lane. Give that current request its remaining
-                    // short budget before replacing its generation and starting
-                    // the same decoder from byte zero in the foreground lane.
-                    // A stalled/failed request still falls through to foreground.
+                    const bool tapFinalNeedsForeground = tapSettlePending && !currentPresentationRunning &&
+                        !currentTargetViewportReady;
+                    const bool finalTargetNeedsForeground = heldFinalNeedsForeground || tapFinalNeedsForeground;
                     const ULONGLONG settleNow = GetTickCount64();
-                    const bool currentFastDecodeRunning = finalTargetNeedsForeground &&
+                    const bool currentFastDecodeRunning = settledHeldFast && finalTargetNeedsForeground &&
                         fastBrowseFeedbackSessionActive_ &&
-                        fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire) ==
-                            imageLoad_.CurrentGeneration() &&
-                        fastBrowseFeedbackPhase_.load(std::memory_order_acquire) ==
-                            FastBrowseFeedbackPhase::BoundedDecode;
-                    if (currentFastDecodeRunning && navigationFeedbackMissStartedAt_ != 0u &&
-                        settleNow >= navigationFeedbackMissStartedAt_ &&
+                        fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire) == imageLoad_.CurrentGeneration() &&
+                        fastBrowseFeedbackPhase_.load(std::memory_order_acquire) == FastBrowseFeedbackPhase::BoundedDecode;
+                    if (currentFastDecodeRunning && navigationFeedbackMissStartedAt_ != 0u && settleNow >= navigationFeedbackMissStartedAt_ &&
                         settleNow - navigationFeedbackMissStartedAt_ < 600u) {
                         ArmBrowseSettleTimer(80u);
                         return 0;
@@ -9528,29 +9532,17 @@ private:
                     navigationState_.fast = false;
                     navigationState_.visualBurst = false;
                     navigationState_.burstCount = 0;
+                    navigationTapSettlePending_ = false;
                     InvalidateFastBrowseFeedbackSession();
                     if (finalTargetNeedsForeground) {
-                        // The settled logical target must not wait behind a best-effort
-                        // FastView request and then pay for a second, larger decode.
-                        // Retire that transient session and give the existing latest-wins
-                        // foreground lane a clean 720px first-frame request.  LoadCurrent
-                        // mints the replacement generation; ImageLoadRuntime and
-                        // ViewerPipelineRuntime remain the only lifecycle/commit owners.
-                        LoadCurrent(true);
+                        if (settledHeldFast) LoadCurrent(true);
+                        else LoadCurrent(false);
                     } else if (!currentPresentationRunning) {
                         PromoteSettledBrowsePreviewIfNeeded();
                     }
                     DispatchDeferredAdvancedPreviewBrowse();
-                    // If settling had to request or finish presenting the final
-                    // target, first paint owns the critical path. Rebuild the
-                    // neighbour window only when the final target was already
-                    // fully presented before this settle edge; otherwise the
-                    // post-first-paint handler owns the continuation.
                     if (!finalTargetNeedsForeground && !currentPresentationRunning) {
                         QueueAdjacentPrefetch();
-                        // CPU prefetch may already have completed before this settle
-                        // edge, in which case no new prefetch-ready message will arrive
-                        // to trigger GPU promotion.
                         ArmSettledBrowseGpuHotRingWarm();
                     }
                     return 0;
@@ -12837,6 +12829,7 @@ void RefreshUiFeedbackTicker() {
             navigationProcessFeedbackActive_ = false;
             navigationAwaitingNewFrame_ = true;
             navigationVisualAckPending_ = true;
+            navigationTargetVisualAckPending_ = true;
             navigationProcessFeedbackStartedAt_ = 0u;
             navigationProcessFeedbackLastAt_ = 0u;
             navigationProcessPersistentRibbon_ = false;
@@ -12886,6 +12879,7 @@ void RefreshUiFeedbackTicker() {
         navigationProcessFeedbackActive_ = true;
         navigationAwaitingNewFrame_ = true;
         navigationVisualAckPending_ = true;
+        navigationTargetVisualAckPending_ = true;
 
         RefreshUiFeedbackTicker();
         InvalidateImagePresentation();
@@ -29532,6 +29526,15 @@ void RefreshUiFeedbackTicker() {
                     L" awaitingTarget=" + std::to_wstring(navigationAwaitingNewFrame_ ? 1 : 0) +
                     L" path=" + CurrentSourcePath());
             }
+            const bool targetRasterPainted = currentImageMatchesSource_ && currentImage_ && !files_.empty() &&
+                currentIndex_ < files_.size() && !displayedSourceIdentityPath_.empty() &&
+                SamePath(displayedSourceIdentityPath_, files_[currentIndex_]);
+            if (SUCCEEDED(hr) && navigationTargetVisualAckPending_ && navigationInputStartedAt_ != 0u && targetRasterPainted) {
+                navigationTargetVisualAckPending_ = false;
+                fasticc::AppendDiagnosticLog(L"NAV_TARGET_VISUAL_ACK",
+                    L"serial=" + std::to_wstring(navigationActiveSerial_) + L" source=raster elapsedMs=" +
+                    std::to_wstring(NavigationInputElapsedMs()) + L" path=" + displayedSourceIdentityPath_);
+            }
             if (SUCCEEDED(hr) && fullPresentationPaint) {
                 fullyPaintedPresentationSerial_ = presentationSerial_;
                 forceFullPresentationPaint_ = false;
@@ -30641,6 +30644,7 @@ void RefreshUiFeedbackTicker() {
             navigationState_.fast = false;
             navigationState_.visualBurst = false;
             navigationState_.burstCount = 0;
+            navigationTapSettlePending_ = false;
         }
         return false;
     }
@@ -30661,6 +30665,16 @@ void RefreshUiFeedbackTicker() {
             !fasticc::IsPdfDocumentPath(path) &&
             qiewer::integration::DecideBrowseRoute(path, false).route ==
                 qiewer::integration::BrowseRoute::QiewerRaster;
+    }
+
+    static bool PathologicalProgressiveCmykJpeg(const std::wstring& path) {
+        if (!HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) ||
+            !fasticc::FastJpegDecoderAvailable()) return false;
+        fasticc::JpegDecodeTraits traits{};
+        if (!fasticc::ProbeJpegDecodeTraits(path, traits)) return false;
+        constexpr std::uint64_t kSlowProgressiveCmykPixels = 50000000ull;
+        const std::uint64_t pixels = static_cast<std::uint64_t>(traits.width) * traits.height;
+        return traits.progressive && traits.cmyk && pixels > kSlowProgressiveCmykPixels;
     }
 
     bool RasterReadyForViewport(
@@ -30908,14 +30922,15 @@ void RefreshUiFeedbackTicker() {
         }
         navigationHeldKey_ = 0;
         navigationKeyDownTick_ = 0u;
-        KillTimer(hwnd_, kBrowseSettleTimerId);
 
-        // A normal tap never enters FastView and therefore has nothing to
-        // "settle". Do not manufacture a 340 ms delay after every key release.
+        // Isolated taps resolve immediately. A rapid discrete burst keeps its
+        // short latest-only settle timer alive across WM_KEYUP; this is not FastView.
         if (!wasFastNavigation) {
             navigationState_.visualBurst = false;
+            if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);
             return;
         }
+        KillTimer(hwnd_, kBrowseSettleTimerId);
 
         if (fastBrowseFeedbackSessionActive_) {
             imageLoad_.SetForegroundActive(false);
@@ -30932,6 +30947,7 @@ void RefreshUiFeedbackTicker() {
         navigationState_.fast = false;
         navigationState_.visualBurst = false;
         navigationState_.burstCount = 0;
+        navigationTapSettlePending_ = false;
         InvalidateFastBrowseFeedbackSession();
 
         if (finalTargetNeedsForeground) {
@@ -34401,7 +34417,7 @@ void RefreshUiFeedbackTicker() {
         }
         BeginImagePresentationEpoch(L"fast-browse-feedback");
         InvalidateImageViewport();
-        if (matchesLogicalTarget) {
+        if (matchesLogicalTarget && !navigationTapSettlePending_) {
             ScheduleCachedFastBrowseQualityUpgradeIfCurrent();
         }
         return true;
@@ -37834,6 +37850,7 @@ void RefreshUiFeedbackTicker() {
                 const ULONGLONG terminalElapsed = NavigationInputElapsedMs();
                 navigationAwaitingNewFrame_ = false;
                 navigationVisualAckPending_ = false;
+                navigationTargetVisualAckPending_ = false;
                 if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
                     InvalidateFastBrowseFeedbackSession();
                 }
@@ -37893,6 +37910,12 @@ void RefreshUiFeedbackTicker() {
                         L" source=previewcore2d elapsedMs=" +
                             std::to_wstring(firstPresentElapsed) +
                         L" awaitingTarget=0 path=" + path);
+                }
+                if (navigationTargetVisualAckPending_) {
+                    navigationTargetVisualAckPending_ = false;
+                    fasticc::AppendDiagnosticLog(L"NAV_TARGET_VISUAL_ACK",
+                        L"serial=" + std::to_wstring(navigationActiveSerial_) + L" source=previewcore2d elapsedMs=" +
+                        std::to_wstring(firstPresentElapsed) + L" path=" + path);
                 }
                 fasticc::AppendDiagnosticLog(
                     L"NAV_FIRST_PRESENT",
@@ -38061,7 +38084,8 @@ void RefreshUiFeedbackTicker() {
 
     void LoadCurrent(
         bool finalTargetFastFallback = false,
-        bool allowPrefetchHandoff = true) {
+        bool allowPrefetchHandoff = true,
+        bool deferForegroundUntilTapSettle = false) {
         pdfRuntime_.SetCacheByteBudget(PdfCacheSoftQuotaBytes());
         advancedPreviewHost_.SetMaxRetained2DCpuBytes(AdvancedPreviewRetained2DSoftQuotaBytes());
         CapturePresentedGifViewState();
@@ -38349,6 +38373,13 @@ void RefreshUiFeedbackTicker() {
                             std::to_wstring(generation) + L" path=" + path);
                 }
             }
+            if (deferForegroundUntilTapSettle) {
+                imageLoad_.SetForegroundActive(false);
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"NAV_TAP_SETTLE_DEFER",
+                    L"owner=previewcore2d generation=" + std::to_wstring(generation) + L" path=" + path);
+                return;
+            }
             if (navigationState_.fast) {
                 // DeferredPreview2D has no safe generic raster decoder.  Its former
                 // fast-browse branch merely queued feedback that this route rejects,
@@ -38553,6 +38584,15 @@ void RefreshUiFeedbackTicker() {
             }
         }
 
+        if (deferForegroundUntilTapSettle) {
+            imageLoad_.SetForegroundActive(false);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_TAP_SETTLE_DEFER",
+                L"owner=qiewer-raster generation=" + std::to_wstring(generation) + L" path=" + path);
+            (void)EnsureRenderTarget();
+            return;
+        }
+
         // Held-key FastView remains a separate interaction optimization. A
         // discrete tap never enters fast mode merely because its first-frame
         // fallback worker was queried.
@@ -38678,8 +38718,19 @@ void RefreshUiFeedbackTicker() {
         const bool persistentVisualBurst = navigationKeyAutoRepeat_ && navigationHeldKey_ != 0;
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
-        if (navigationState_.fast) ArmBrowseSettleTimer(kBrowseSettleDelayMs);
-        else KillTimer(hwnd_, kBrowseSettleTimerId);
+        const bool rapidDiscreteTap = !persistentVisualBurst && previousNavigationTick != 0u && navigationNow >= previousNavigationTick &&
+            navigationNow - previousNavigationTick <= kBrowseBurstWindowMs && navigationState_.burstCount >= 2;
+        const bool pathologicalSlowJpeg = !persistentVisualBurst && PathologicalProgressiveCmykJpeg(files_[target]);
+        navigationTapSettlePending_ = rapidDiscreteTap || pathologicalSlowJpeg;
+        if (navigationState_.fast) {
+            navigationTapSettlePending_ = false;
+            ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        } else if (navigationTapSettlePending_) {
+            ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
+            if (pathologicalSlowJpeg) fasticc::AppendDiagnosticLogVerbose(L"JPEG_NAV_DEFER", L"reason=ultralarge-progressive-cmyk path=" + files_[target]);
+        } else {
+            KillTimer(hwnd_, kBrowseSettleTimerId);
+        }
         // LoadCurrent owns Native/detail cancellation for an accepted navigation.
         // Keep the old RAW/native presentation intact until the target frame is
         // ready. currentImageMatchesSource_ is cleared in LoadCurrent(), so stale
@@ -38702,6 +38753,9 @@ void RefreshUiFeedbackTicker() {
         ResetEditSession();
         currentIndex_ = target;
         UpdateTitle();
+        fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
+            L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
         fasticc::AppendDiagnosticLogVerbose(
             L"NAV_TARGET_ACCEPTED",
             L"serial=" + std::to_wstring(navigationActiveSerial_) +
@@ -38718,7 +38772,7 @@ void RefreshUiFeedbackTicker() {
                 L" index=" + std::to_wstring(currentIndex_) + L" burst=" +
                 std::to_wstring(navigationState_.burstCount) + L" path=" + files_[currentIndex_]);
         }
-        LoadCurrent();
+        LoadCurrent(false, true, navigationTapSettlePending_);
     }
 
     void NavigateToBoundaryImage(bool last) {
@@ -38786,6 +38840,9 @@ void RefreshUiFeedbackTicker() {
         ResetEditSession();
         currentIndex_ = index;
         UpdateTitle();
+        fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
+            L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
             RefreshSequenceAvailability();
@@ -59886,6 +59943,8 @@ private:
     bool navigationProcessFeedbackActive_ = false;
     bool navigationAwaitingNewFrame_ = false;
     bool navigationVisualAckPending_ = false;
+    bool navigationTargetVisualAckPending_ = false;
+    bool navigationTapSettlePending_ = false;
     bool previewSurfaceRasterHandoffPending_ = false;
     bool retirePreviewSurfaceAfterRasterPaint_ = false;
     std::uint64_t navigationFeedbackMissSerial_ = 0u;
