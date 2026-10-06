@@ -12775,6 +12775,13 @@ void RefreshUiFeedbackTicker() {
         (void)toIndex;
         if (direction == 0) return;
         compareNavigationFeedbackRoleIndex_ = -1;
+        // SLA telemetry has its own input origin. The legacy navigationInputQpc_
+        // is cleared after the first painted target, which is too early when a
+        // thumbnail/draft is followed by a later ViewportReady replacement.
+        navigationSlaInputQpc_ = navigationInputQpc_;
+        navigationVisualAckMetricRecorded_ = false;
+        navigationFirstTargetMetricRecorded_ = false;
+        navigationViewportReadyMetricRecorded_ = false;
         if (!settings_.uiAnimations) {
             navigationProcessDirection_ = direction < 0 ? -1 : 1;
             navigationProcessBurst_ = burstOverride > 0 ? burstOverride : std::max(1, navigationState_.burstCount);
@@ -29462,14 +29469,9 @@ void RefreshUiFeedbackTicker() {
             if (SUCCEEDED(hr) && navigationVisualAckPending_ &&
                 navigationInputStartedAt_ != 0u) {
                 navigationVisualAckPending_ = false;
-                if (navigationInputQpc_ != 0) {
-                    const std::int64_t ackQpc = fasticc::QueryPerformanceTicks();
-                    if (ackQpc >= navigationInputQpc_) {
-                        fasticc::PerformanceMetrics::Global().RecordTicks(
-                            fasticc::PerformanceStage::NavigationVisualAck,
-                            ackQpc - navigationInputQpc_);
-                    }
-                }
+                RecordNavigationSlaMetric(
+                    fasticc::PerformanceStage::NavigationVisualAck,
+                    navigationVisualAckMetricRecorded_);
                 fasticc::AppendDiagnosticLog(
                     L"NAV_VISUAL_ACK",
                     L"serial=" + std::to_wstring(navigationActiveSerial_) +
@@ -33688,20 +33690,16 @@ void RefreshUiFeedbackTicker() {
         // post-paint neighbour scheduling to correct the cache centre.
         imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
         const bool firstTargetFrame = navigationAwaitingNewFrame_;
-        const ULONGLONG navigationElapsedMs =
-            navigationInputStartedAt_ != 0u ? NavigationInputElapsedMs() : 0u;
         navigationAwaitingNewFrame_ = false;
-        if (navigationInputStartedAt_ != 0u) {
-            if (firstTargetFrame) {
-                fasticc::PerformanceMetrics::Global().RecordMilliseconds(
-                    fasticc::PerformanceStage::NavigationFirstTarget,
-                    static_cast<double>(navigationElapsedMs));
-            }
-            if (RasterReadyForViewport(image)) {
-                fasticc::PerformanceMetrics::Global().RecordMilliseconds(
-                    fasticc::PerformanceStage::NavigationViewportReady,
-                    static_cast<double>(navigationElapsedMs));
-            }
+        if (firstTargetFrame) {
+            RecordNavigationSlaMetric(
+                fasticc::PerformanceStage::NavigationFirstTarget,
+                navigationFirstTargetMetricRecorded_);
+        }
+        if (RasterReadyForViewport(image)) {
+            RecordNavigationSlaMetric(
+                fasticc::PerformanceStage::NavigationViewportReady,
+                navigationViewportReadyMetricRecorded_);
         }
         // A discrete first-frame fallback is only useful until the real target
         // bitmap commits. Cancel its cache/thumbnail probe immediately so it
@@ -34182,6 +34180,9 @@ void RefreshUiFeedbackTicker() {
         fasticc::AppendDiagnosticLog(L"UPGRADE", L"atomic detail upgrade committed generation=" +
             std::to_wstring(result->generation) + L" path=" + result->path);
         if (RasterReadyForViewport(currentImage_)) {
+            RecordNavigationSlaMetric(
+                fasticc::PerformanceStage::NavigationViewportReady,
+                navigationViewportReadyMetricRecorded_);
             fasticc::AppendDiagnosticLogVerbose(L"VIEWPORT_READY", result->path);
         }
         if (cacheOrdinaryRaster && !result->image->displayProxy)
@@ -34272,9 +34273,9 @@ void RefreshUiFeedbackTicker() {
                 L" source=" + result.decodeSource + L" path=" + result.path);
         }
         if (firstFrameTarget) {
-            fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+            RecordNavigationSlaMetric(
                 fasticc::PerformanceStage::NavigationFirstTarget,
-                static_cast<double>(NavigationInputElapsedMs()));
+                navigationFirstTargetMetricRecorded_);
             fasticc::AppendDiagnosticLog(
                 L"NAV_FIRST_PRESENT",
                 L"source=" + (result.decodeSource.empty() ? std::wstring(L"fallback") : result.decodeSource) +
@@ -37725,6 +37726,7 @@ void RefreshUiFeedbackTicker() {
                 navigationFeedbackMissSerial_ = 0u;
                 navigationInputQpc_ = 0;
                 navigationInputStartedAt_ = 0u;
+                navigationSlaInputQpc_ = 0;
                 fasticc::AppendDiagnosticLog(
                     L"NAV_FIRSTFRAME_TERMINAL",
                     L"result=failed elapsedMs=" + std::to_wstring(terminalElapsed) +
@@ -37742,16 +37744,14 @@ void RefreshUiFeedbackTicker() {
                 const ULONGLONG firstPresentElapsed = NavigationInputElapsedMs();
                 const bool firstTargetFrame = navigationAwaitingNewFrame_;
                 navigationAwaitingNewFrame_ = false;
-                if (navigationInputStartedAt_ != 0u) {
-                    if (firstTargetFrame) {
-                        fasticc::PerformanceMetrics::Global().RecordMilliseconds(
-                            fasticc::PerformanceStage::NavigationFirstTarget,
-                            static_cast<double>(firstPresentElapsed));
-                    }
-                    fasticc::PerformanceMetrics::Global().RecordMilliseconds(
-                        fasticc::PerformanceStage::NavigationViewportReady,
-                        static_cast<double>(firstPresentElapsed));
+                if (firstTargetFrame) {
+                    RecordNavigationSlaMetric(
+                        fasticc::PerformanceStage::NavigationFirstTarget,
+                        navigationFirstTargetMetricRecorded_);
                 }
+                RecordNavigationSlaMetric(
+                    fasticc::PerformanceStage::NavigationViewportReady,
+                    navigationViewportReadyMetricRecorded_);
                 if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
                     InvalidateFastBrowseFeedbackSession();
                 }
@@ -37769,9 +37769,9 @@ void RefreshUiFeedbackTicker() {
                 navigationPresentedSerial_ = navigationActiveSerial_;
                 if (navigationVisualAckPending_) {
                     navigationVisualAckPending_ = false;
-                    fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                    RecordNavigationSlaMetric(
                         fasticc::PerformanceStage::NavigationVisualAck,
-                        static_cast<double>(firstPresentElapsed));
+                        navigationVisualAckMetricRecorded_);
                     fasticc::AppendDiagnosticLog(
                         L"NAV_VISUAL_ACK",
                         L"serial=" + std::to_wstring(navigationActiveSerial_) +
@@ -37852,6 +37852,17 @@ void RefreshUiFeedbackTicker() {
         if (navigationInputStartedAt_ == 0u) return 0u;
         const ULONGLONG now = GetTickCount64();
         return now >= navigationInputStartedAt_ ? now - navigationInputStartedAt_ : 0u;
+    }
+
+    void RecordNavigationSlaMetric(
+        fasticc::PerformanceStage stage,
+        bool& recorded) noexcept {
+        if (recorded || navigationSlaInputQpc_ == 0) return;
+        const std::int64_t now = fasticc::QueryPerformanceTicks();
+        if (now < navigationSlaInputQpc_) return;
+        fasticc::PerformanceMetrics::Global().RecordTicks(
+            stage, now - navigationSlaInputQpc_);
+        recorded = true;
     }
 
     void ClearNavigationPrefetchHandoff() {
@@ -59727,6 +59738,10 @@ private:
     std::array<UINT32, 4> compareHudFilenameBoldStart_{};
     std::array<UINT32, 4> compareHudFilenameBoldLength_{};
     std::int64_t navigationInputQpc_ = 0;
+    std::int64_t navigationSlaInputQpc_ = 0;
+    bool navigationVisualAckMetricRecorded_ = false;
+    bool navigationFirstTargetMetricRecorded_ = false;
+    bool navigationViewportReadyMetricRecorded_ = false;
     ULONGLONG navigationInputStartedAt_ = 0u;
     std::uint64_t navigationInputSerial_ = 0u;
     std::uint64_t navigationActiveSerial_ = 0u;

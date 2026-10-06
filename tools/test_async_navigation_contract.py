@@ -48,6 +48,20 @@ need(all(token in performance_metrics_h for token in (
      'PerformanceStage::NavigationViewportReady' in main,
      'navigation SLA metrics are not split into visual ACK, first target, and viewport ready')
 
+need('navigationSlaInputQpc_' in main and
+     'navigationVisualAckMetricRecorded_' in main and
+     'navigationFirstTargetMetricRecorded_' in main and
+     'navigationViewportReadyMetricRecorded_' in main and
+     'void RecordNavigationSlaMetric(' in main,
+     'navigation SLA metrics still depend on the legacy first-paint timer or can double-count')
+detail_start = main.find('bool CommitZoomDetailUpgradeAtomic(')
+detail_end = main.find('bool CommitFastBrowseFeedbackAtomic(', detail_start)
+detail_block = main[detail_start:detail_end] if detail_start >= 0 and detail_end > detail_start else ''
+need(detail_block and
+     'PerformanceStage::NavigationViewportReady' in detail_block and
+     'navigationViewportReadyMetricRecorded_' in detail_block,
+     'draft/thumbnail -> ViewportReady quality replacement is missing navigation viewport SLA telemetry')
+
 preview_completion_start = main.find('void HandleAdvancedPreviewCompletion(')
 preview_completion_end = main.find('ULONGLONG NavigationInputElapsedMs()', preview_completion_start)
 preview_completion = main[preview_completion_start:preview_completion_end] if (
