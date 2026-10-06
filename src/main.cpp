@@ -33507,6 +33507,12 @@ void RefreshUiFeedbackTicker() {
             PreviewSurfacePresentationActiveOrPending()) return false;
         if (image->IsAnimated()) return false;
         if (blackWhitePreview_) return false;
+        // ViewportReady is the navigation first-frame contract. Its bounded
+        // raster is intentionally small enough for one D2D upload; slicing it
+        // through WM_TIMER turns a ~5-15 ms upload into 100-300+ ms of visible
+        // latency. Keep cooperative staging only for oversized Native/detail
+        // payloads that are not already sufficient bounded browse frames.
+        if (image->displayProxy && RasterReadyForViewport(image)) return false;
         const uint64_t imageBytes = static_cast<uint64_t>(image->width) * image->height * 4ull;
         if (imageBytes < 8ull * 1024ull * 1024ull) return false;
         return true;
