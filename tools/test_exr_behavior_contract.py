@@ -55,7 +55,9 @@ assert 'currentImage_.reset();' not in boundary_block, "deferred PreviewCore mus
 assert 'ReleaseCurrentImagePresentation();' not in boundary_block, "deferred PreviewCore must not release the host bitmap before first target frame"
 assert 'displayedSourceIdentityPath_.clear();' not in boundary_block, "stale frame identity must remain paired with retained pixels"
 assert 'currentImageMatchesSource_ = false;' in boundary_block, "retained old pixels must be non-editable under the new logical target"
-assert 'deferredPreviewOwnsPresentation);' in load[boundary_end:deferred_branch], "PreviewCore retarget must preserve a visible old swap-chain frame"
+retarget_block = load[boundary_end:deferred_branch]
+assert 'advancedPreviewHost_.OnCurrentFileChanged(' in retarget_block, "PreviewCore retarget call missing"
+assert 'deferredPreviewOwnsPresentation || preserveRasterPreviewSurface' in retarget_block, "PreviewCore retarget must preserve the visible previous surface across either owner handoff"
 assert 'QueueFastBrowseFeedback(path, generation, true)' in load[deferred_branch:], "deferred cold navigation must probe cheap first-frame sources"
 assert boundary < boundary_end < deferred_branch, "first-frame retention must be established before deferred PreviewCore dispatch"
 
