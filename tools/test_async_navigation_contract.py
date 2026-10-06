@@ -61,6 +61,17 @@ need(first_frame_unavailable and
      first_frame_unavailable.find('if (navigationTapSettlePending_) {') <
          first_frame_unavailable.find('ClearNavigationPrefetchHandoff();'),
      'cheap first-frame miss can bypass rapid-tap settle and steal foreground ownership')
+
+prefetch_failed_start = main.find('void HandlePrefetchFailed()')
+prefetch_failed_end = main.find('void ToggleSequencePlayback()', prefetch_failed_start)
+prefetch_failed = main[prefetch_failed_start:prefetch_failed_end] if (
+    prefetch_failed_start >= 0 and prefetch_failed_end > prefetch_failed_start) else ''
+need(prefetch_failed and
+     'if (navigationTapSettlePending_) {' in prefetch_failed and
+     'prefetch-failed deferred-to-tap-settle' in prefetch_failed and
+     prefetch_failed.find('if (navigationTapSettlePending_) {') <
+         prefetch_failed.find('ClearNavigationPrefetchHandoff();'),
+     'prefetch failure can bypass rapid-tap settle and steal foreground ownership')
 need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
      'Failure/retirement notification can race a successful cache publish.' in main and
      'The worker may have completed and published the' in main,
