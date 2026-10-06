@@ -265,6 +265,38 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
+      - name: F3.2 real-machine Direct-Native A/B (temporary PR59 evidence)
+        id: f32_profile
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { throw 'Built Qiewer.exe not found for F3.2 profile' }
+
+          $samples = @(
+            'C:\Users\Ken\Desktop\testfile\115x75cm 拷贝.jpg',
+            'C:\Users\Ken\Desktop\testfile\blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
+          )
+          foreach ($sample in $samples) {
+            if (-not (Test-Path -LiteralPath $sample -PathType Leaf)) {
+              throw "Required F3.2 real-machine sample unavailable: $sample"
+            }
+          }
+
+          $out = Join-Path $PWD 'out\validation\f32-direct-ab.json'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
+          python tools/benchmark_direct_ab.py --exe $exe --repeat 3 --settle-seconds 4.0 --ready-timeout 30 --output $out @samples
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload F3.2 real-machine evidence
+        if: always() && steps.f32_profile.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiewer-f32-real-machine-evidence
+          path: out/validation/f32-direct-ab.json
+          if-no-files-found: warn
+
       - name: G5 Soak (temporary PR59 evidence)
         id: g5_soak
         continue-on-error: true
@@ -280,7 +312,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
         shell: powershell
         run: exit 1
 
