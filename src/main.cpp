@@ -8252,6 +8252,17 @@ private:
                 // Completion may have raced this cheap-source miss. Give the exact
                 // ViewportReady cache one final chance before changing owners.
                 if (TryCommitNavigationPrefetchHandoff()) return 0;
+                // During a rapid discrete-tap settle, an unavailable cheap sample
+                // must not steal foreground ownership early. Keep the exact in-flight
+                // prefetch handoff alive; the quiet-settle boundary will either
+                // consume it or promote only the final logical target.
+                if (navigationTapSettlePending_) {
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NAV_PREFETCH_HANDOFF",
+                        L"cheap-first-frame-unavailable deferred-to-tap-settle path=" +
+                            navigationPrefetchHandoff_.path);
+                    return 0;
+                }
                 const std::wstring fallbackPath = navigationPrefetchHandoff_.path;
                 ClearNavigationPrefetchHandoff();
                 fasticc::AppendDiagnosticLog(
