@@ -662,6 +662,7 @@ constexpr UINT kMessageControlledInputRoutingTest = WM_APP + 77;
 constexpr UINT kMessageExplorerOrderReady = WM_APP + 78;
 constexpr UINT kMessageThumbnailReclaimIntent = WM_APP + 79;
 constexpr UINT kMessagePostPaintBrowseHousekeeping = WM_APP + 80;
+constexpr UINT kMessageNavigationFirstFrameUnavailable = WM_APP + 81;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -8213,6 +8214,25 @@ private:
                 HandlePrefetchReady();
                 return 0;
 
+            case kMessageNavigationFirstFrameUnavailable: {
+                const std::uint64_t generation = static_cast<std::uint64_t>(wParam);
+                if (generation != imageLoad_.CurrentGeneration() ||
+                    !navigationAwaitingNewFrame_ ||
+                    !NavigationPrefetchHandoffCurrent()) {
+                    return 0;
+                }
+                // Completion may have raced this cheap-source miss. Give the exact
+                // ViewportReady cache one final chance before changing owners.
+                if (TryCommitNavigationPrefetchHandoff()) return 0;
+                const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
+                ClearNavigationPrefetchHandoff();
+                fasticc::AppendDiagnosticLog(
+                    L"NAV_PREFETCH_HANDOFF",
+                    L"fallback reason=cheap-first-frame-unavailable path=" + fallbackPath);
+                LoadCurrent(false, false);
+                return 0;
+            }
+
             case kMessagePrefetchFailed:
                 HandlePrefetchFailed();
                 return 0;
@@ -9394,6 +9414,12 @@ private:
                                 L" fast=" + std::to_wstring(navigationState_.fast ? 1 : 0) +
                                 L" ext=" + extension + L" path=" + targetPath);
                             if (NavigationPrefetchHandoffCurrent()) {
+                                // The worker may have completed and published the
+                                // ViewportReady cache just before its UI notification
+                                // was serviced. Re-probe before declaring the handoff
+                                // retired; otherwise navigation starts a duplicate
+                                // foreground decode after the useful pixels already exist.
+                                if (TryCommitNavigationPrefetchHandoff()) return 0;
                                 const bool targetStillInFlight =
                                     imageCache_.IsViewportPrefetchPathInFlight(
                                         LogicalCacheKey(navigationPrefetchHandoffPath_),
@@ -21943,10 +21969,15 @@ void RefreshUiFeedbackTicker() {
     }
 
     size_t AdvancedPreviewRetained2DSoftQuotaBytes() const noexcept {
+        // A 4K HDR/EXR viewport proxy is about 78 MiB in the current half-float
+        // pipeline. The old 128 MiB ceiling could not retain even two such
+        // neighbours, defeating the host's current + 2 retained-record policy.
+        // Keep this adaptive and under the shared CPU budget coordinator while
+        // allowing the intended small browse ring to survive normal navigation.
         return std::clamp<size_t>(
-            MaximumCacheBytes() / 8u,
-            32u * 1024u * 1024u,
-            128u * 1024u * 1024u);
+            MaximumCpuCacheBytes() / 3u,
+            160u * 1024u * 1024u,
+            256u * 1024u * 1024u);
     }
 
     void ClearGpuFrameCache() {
@@ -38368,6 +38399,19 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();
+            // An in-flight prefetch is not itself visual feedback. Probe only the
+            // cheap target sources in parallel. If none exists, the worker posts
+            // kMessageNavigationFirstFrameUnavailable and foreground ownership
+            // takes over instead of waiting seconds for a background decoder.
+            if (navigationInputStartedAt_ != 0u && navigationAwaitingNewFrame_ &&
+                !navigationState_.fast && !allowSequenceProxy) {
+                if (QueueFastBrowseFeedback(path, generation, true)) {
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NAV_FIRSTFRAME_SELECT",
+                        L"source=cheap-fallback owner=prefetch-handoff generation=" +
+                            std::to_wstring(generation) + L" path=" + path);
+                }
+            }
             (void)EnsureRenderTarget();
             return;
         }
@@ -56302,6 +56346,17 @@ void StartCustomCompression() {
                             L" raw=" + std::to_wstring(rawFastTarget ? 1 : 0) +
                             L" hr=" + std::to_wstring(static_cast<long long>(result->result)) +
                             L" path=" + request.path);
+                    }
+                    if (!cancelled() && request.firstFrameFallback &&
+                        (FAILED(result->result) || !result->image)) {
+                        // Cheap cache/Explorer/embedded sources are exhausted.
+                        // Tell the UI immediately so an exact in-flight background
+                        // prefetch cannot monopolize first-frame authority.
+                        if (hwnd_ && IsWindow(hwnd_)) {
+                            PostMessageW(
+                                hwnd_, kMessageNavigationFirstFrameUnavailable,
+                                static_cast<WPARAM>(request.generation), 0);
+                        }
                     }
                     if (cancelled()) continue;
                     if (FAILED(result->result) || !result->image) continue;
