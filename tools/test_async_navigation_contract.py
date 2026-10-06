@@ -9,6 +9,8 @@ runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
 image_cache_runtime = (root / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
 browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
 diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
+advanced_preview_host = (root / 'src' / 'advanced_preview_host.cpp').read_text(encoding='utf-8')
+advanced_preview_header = (root / 'src' / 'advanced_preview_host.h').read_text(encoding='utf-8')
 performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
 performance_metrics_cpp = (root / 'src' / 'performance_metrics.cpp').read_text(encoding='utf-8')
 failures = []
@@ -32,6 +34,46 @@ need('QueueFastBrowseFeedback(path, generation, true)' in main and
      'const bool firstFrameTarget =' in main and
      '(!navigationState_.fast && !firstFrameTarget)' in main,
      'discrete cache miss cannot present a cheap target frame before ViewportReady')
+
+# A selected target already decoding in prefetch still needs an immediate visual
+# fallback. If cheap sources are exhausted, foreground ownership replaces the
+# background handoff rather than waiting for an arbitrary miss timeout.
+need('kMessageNavigationFirstFrameUnavailable = WM_APP + 81' in main and
+     'request.firstFrameFallback &&' in main and
+     'kMessageNavigationFirstFrameUnavailable' in main and
+     'fallback reason=cheap-first-frame-unavailable' in main,
+     'in-flight prefetch can still monopolize first-frame authority when no cheap target pixels exist')
+need('owner=prefetch-handoff' in main and
+     'QueueFastBrowseFeedback(path, generation, true)' in main[
+         main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'):
+         main.find('const bool quickPreview', main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'))],
+     'selected in-flight prefetch does not probe cheap first-frame sources')
+need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
+     'Failure/retirement notification can race a successful cache publish.' in main and
+     'The worker may have completed and published the' in main,
+     'prefetch retirement/failure can discard an already-published ViewportReady result')
+
+# DeferredPreview2D stale-while-revalidate must preserve the D3D child itself.
+# Invalidating bridge source authority is not permission to reveal the old D2D
+# raster underneath, and EnsureSurface must not ResizeBuffers an unchanged view.
+need('preserveVisibleSurfaceUntilCommit_' in advanced_preview_header and
+     'const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();' in advanced_preview_host and
+     'preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;' in advanced_preview_host,
+     'DeferredPreview2D navigation lacks an explicit retained-presentation owner')
+need('if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;' in advanced_preview_host and
+     'preserveVisibleSurfaceUntilCommit_ = false;' in advanced_preview_host,
+     'retained HDR/EXR swap-chain surface can still be hidden before target commit')
+need('const bool sizeChanged =' in advanced_preview_host and
+     'if (allowGpuResize && sizeChanged)' in advanced_preview_host and
+     'if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible())' in advanced_preview_host,
+     'EnsureSurface can still discard the retained swap-chain via redundant ResizeBuffers')
+
+# The host retains current + two non-current 2D records. A 4K HDR/EXR proxy is
+# roughly 78 MiB, so the old 128 MiB ceiling caused immediate neighbour eviction.
+need('MaximumCpuCacheBytes() / 3u' in main and
+     '160u * 1024u * 1024u' in main and
+     '256u * 1024u * 1024u' in main,
+     'AdvancedPreview retained-2D byte budget still defeats its neighbour record policy')
 
 need('navigationVisualAckPending_' in main and
      'L"NAV_TARGET_ACCEPTED"' in main and
