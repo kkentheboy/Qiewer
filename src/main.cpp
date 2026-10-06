@@ -34020,6 +34020,7 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
         }
         navigationAwaitingNewFrame_ = false;
+        navigationTargetVisualAckPending_ = false;
         FinalizeExpiredNavigationFeedback();
         RefreshUiFeedbackTicker();
         fasticc::AppendDiagnosticLogVerbose(
@@ -34043,6 +34044,7 @@ void RefreshUiFeedbackTicker() {
             imageLoad_.SetForegroundActive(false);
             CompleteForegroundLoadOverlays(generation);
             navigationAwaitingNewFrame_ = false;
+            navigationTargetVisualAckPending_ = false;
             navigationProcessFeedbackActive_ = false;
                     RefreshUiFeedbackTicker();
             fasticc::AppendDiagnosticLog(L"STARTUP", L"unable to start image decode workers");
@@ -34645,6 +34647,7 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             navigationAwaitingNewFrame_ = false;
+            navigationTargetVisualAckPending_ = false;
             navigationProcessFeedbackActive_ = false;
             navigationProcessFeedbackStartedAt_ = 0u;
             RetirePreviewSurfaceRasterHandoffOnTerminal(L"decode-failed");
@@ -34713,6 +34716,7 @@ void RefreshUiFeedbackTicker() {
         }
         imageCache_.NotifyPrefetchWorkers();
         navigationAwaitingNewFrame_ = false;
+        navigationTargetVisualAckPending_ = false;
         navigationProcessFeedbackActive_ = false;
         navigationProcessFeedbackStartedAt_ = 0u;
         RetirePreviewSurfaceRasterHandoffOnTerminal(L"ui-terminal");
