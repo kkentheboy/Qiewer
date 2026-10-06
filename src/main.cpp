@@ -39427,6 +39427,9 @@ void RefreshUiFeedbackTicker() {
 
     void HandlePrefetchFailed() {
         imageCache_.ClearPrefetchNotificationPending(true);
+        if (NavigationPrefetchHandoffCurrent() && TryCommitNavigationPrefetchHandoff()) {
+            return;
+        }
         if (NavigationPrefetchHandoffCurrent() &&
             !imageCache_.IsViewportPrefetchPathInFlight(
                 LogicalCacheKey(navigationPrefetchHandoffPath_),
