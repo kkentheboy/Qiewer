@@ -12776,15 +12776,21 @@ void RefreshUiFeedbackTicker() {
         if (direction == 0) return;
         compareNavigationFeedbackRoleIndex_ = -1;
         if (!settings_.uiAnimations) {
+            const ULONGLONG now = GetTickCount64();
             navigationProcessDirection_ = direction < 0 ? -1 : 1;
             navigationProcessBurst_ = burstOverride > 0 ? burstOverride : std::max(1, navigationState_.burstCount);
-            navigationProcessFeedbackActive_ = false;
-            navigationAwaitingNewFrame_ = false;
-            navigationProcessFeedbackStartedAt_ = 0u;
-            navigationProcessFeedbackLastAt_ = 0u;
+            // Awaiting-new-frame is navigation authority, not an animation bit.
+            // Keep one static metadata-band paint as the visual ACK even when
+            // motion is disabled; no ticker is started, so this does not animate.
+            navigationProcessFeedbackActive_ = true;
+            navigationAwaitingNewFrame_ = true;
+            navigationVisualAckPending_ = true;
+            navigationProcessFeedbackStartedAt_ = now;
+            navigationProcessFeedbackLastAt_ = now;
             navigationProcessPersistentRibbon_ = false;
             navigationProcessPersistentReleasedAt_ = 0u;
             navigationProcessCadenceMs_ = 250.0f;
+            InvalidateImagePresentation();
             return;
         }
         // A new browsing target owns the canvas immediately. Never let a short
@@ -12827,7 +12833,7 @@ void RefreshUiFeedbackTicker() {
         navigationProcessFeedbackLastAt_ = now;
         navigationProcessFeedbackActive_ = true;
         navigationAwaitingNewFrame_ = true;
-
+        navigationVisualAckPending_ = true;
 
         RefreshUiFeedbackTicker();
         InvalidateImagePresentation();
@@ -29454,6 +29460,16 @@ void RefreshUiFeedbackTicker() {
                     L" source=" + displayedSourceIdentityPath_);
             }
             hr = renderTarget_->EndDraw();
+            if (SUCCEEDED(hr) && navigationVisualAckPending_ &&
+                navigationInputStartedAt_ != 0u) {
+                navigationVisualAckPending_ = false;
+                fasticc::AppendDiagnosticLog(
+                    L"NAV_VISUAL_ACK",
+                    L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                    L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                    L" awaitingTarget=" + std::to_wstring(navigationAwaitingNewFrame_ ? 1 : 0) +
+                    L" path=" + CurrentSourcePath());
+            }
             if (SUCCEEDED(hr) && fullPresentationPaint) {
                 fullyPaintedPresentationSerial_ = presentationSerial_;
                 forceFullPresentationPaint_ = false;
@@ -38391,6 +38407,12 @@ void RefreshUiFeedbackTicker() {
         StartNavigationProcessFeedback(direction, previousIndex, target);
         ResetEditSession();
         currentIndex_ = target;
+        fasticc::AppendDiagnosticLogVerbose(
+            L"NAV_TARGET_ACCEPTED",
+            L"serial=" + std::to_wstring(navigationActiveSerial_) +
+            L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+            L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration()) +
+            L" path=" + files_[currentIndex_]);
         UpdateTitle();
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
@@ -59555,6 +59577,7 @@ private:
     ULONGLONG navigationPrefetchHandoffStartedAt_ = 0u;
     bool navigationProcessFeedbackActive_ = false;
     bool navigationAwaitingNewFrame_ = false;
+    bool navigationVisualAckPending_ = false;
     std::uint64_t navigationFeedbackMissSerial_ = 0u;
     ULONGLONG navigationFeedbackMissStartedAt_ = 0u;
     ULONGLONG navigationProcessFeedbackStartedAt_ = 0u;

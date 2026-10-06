@@ -31,6 +31,19 @@ need('QueueFastBrowseFeedback(path, generation, true)' in main and
      '(!navigationState_.fast && !firstFrameTarget)' in main,
      'discrete cache miss cannot present a cheap target frame before ViewportReady')
 
+need('navigationVisualAckPending_' in main and
+     'L"NAV_TARGET_ACCEPTED"' in main and
+     'L"NAV_VISUAL_ACK"' in main and
+     'navigationAwaitingNewFrame_ = true;' in main,
+     'navigation first-frame authority/visual ACK diagnostics are missing')
+no_anim = main[main.index('if (!settings_.uiAnimations) {', main.index('void StartNavigationProcessFeedback')):]
+no_anim = no_anim[:no_anim.index('// A new browsing target owns the canvas immediately.')]
+need('navigationAwaitingNewFrame_ = true;' in no_anim and
+     'navigationVisualAckPending_ = true;' in no_anim and
+     'InvalidateImagePresentation();' in no_anim and
+     'navigationAwaitingNewFrame_ = false;' not in no_anim,
+     'disabling UI animations incorrectly disables navigation first-frame authority/visual ACK')
+
 need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
      'if (!settled)' in browse_runtime and
      'horizon.ahead = 1u;' in browse_runtime and
