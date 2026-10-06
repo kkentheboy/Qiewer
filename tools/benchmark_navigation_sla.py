@@ -181,18 +181,21 @@ def main() -> int:
         before_target_ack = tagged_count(before, "NAV_TARGET_VISUAL_ACK")
         post_tap(hwnd, key)
         step_started = time.perf_counter()
-        seen = False
+        first_present_seen = False
+        target_visual_seen = False
         while process.poll() is None and time.perf_counter() - step_started < args.step_timeout:
             lines = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
-            if target_present_count(lines) > before_present:
-                seen = True
+            first_present_seen = first_present_seen or target_present_count(lines) > before_present
+            if tagged_count(lines, "NAV_TARGET_VISUAL_ACK") > before_target_ack:
+                target_visual_seen = True
                 break
             time.sleep(0.025)
         after = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
         records.append({
             "index": index,
             "direction": "right" if key == VK_RIGHT else "left",
-            "first_present_seen": seen,
+            "first_present_seen": first_present_seen,
+            "target_visual_seen": target_visual_seen,
             "visual_ack_count_delta": tagged_count(after, "NAV_VISUAL_ACK") - before_ack,
             "input_ack_count_delta": tagged_count(after, "NAV_INPUT_ACK") - before_input_ack,
             "target_visual_ack_count_delta": tagged_count(after, "NAV_TARGET_VISUAL_ACK") - before_target_ack,
@@ -208,7 +211,7 @@ def main() -> int:
     selected = {stage: stages[stage] for stage in TARGET_STAGES if stage in stages}
 
     minimum = min(8, args.steps)
-    completed = sum(1 for item in records if item["first_present_seen"])
+    completed = sum(1 for item in records if item["target_visual_seen"])
     ack_n = int(selected.get("navigation_visual_ack", {}).get("n", 0))
     input_ack_n = tagged_count(lines, "NAV_INPUT_ACK")
     target_ack_n = tagged_count(lines, "NAV_TARGET_VISUAL_ACK")
@@ -219,7 +222,7 @@ def main() -> int:
     if not graceful:
         validity = "invalid:forced-shutdown"
     elif completed < minimum:
-        validity = f"invalid:first-present-steps-{completed}"
+        validity = f"invalid:target-visual-steps-{completed}"
     elif input_ack_n < minimum:
         validity = f"invalid:input-ack-samples-{input_ack_n}"
     elif ack_n < minimum:
@@ -252,7 +255,7 @@ def main() -> int:
         "note": "Measurement-only real-machine evidence; does not replace manual visual acceptance.",
     }
 
-    print(f"PR59 navigation SLA: validity={validity} steps={completed}/{args.steps}")
+    print(f"PR59 navigation SLA: validity={validity} target-visible-steps={completed}/{args.steps}")
     for stage, fields in selected.items():
         print(
             f"  {stage}: n={int(fields.get('n', 0))} "
