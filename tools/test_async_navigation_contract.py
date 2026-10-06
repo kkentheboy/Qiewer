@@ -98,6 +98,11 @@ need('navigationVisualAckPending_' in main and
      'navigationAwaitingNewFrame_ = true;' in main,
      'navigation first-frame authority/visual ACK diagnostics are missing')
 
+need('navigationTargetVisualAckPending_' in main and
+     'L"NAV_INPUT_ACK"' in main and
+     'L"NAV_TARGET_VISUAL_ACK"' in main,
+     'input acceptance and exact-target visual ACK are not independently observable')
+
 need(all(token in performance_metrics_h for token in (
          'NavigationVisualAck', 'NavigationFirstTarget', 'NavigationViewportReady')) and
      all(token in performance_metrics_cpp for token in (
@@ -316,6 +321,9 @@ else:
          'key release still treats manual cadence as held-key fast navigation')
     need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in release,
          'key release still adds the 340 ms held-key settle delay')
+    need('navigationTapSettlePending_' in release and
+         'if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);' in release,
+         'manual key-up destroys the short discrete-tap settle timer')
     need('InvalidateFastBrowseFeedbackSession();' in release and
          'LoadCurrent(true);' in release and
          'PromoteSettledBrowsePreviewIfNeeded();' in release,
@@ -764,6 +772,24 @@ else:
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
+need('ProbeJpegDecodeTraits(path, traits)' in main and
+     'L"JPEG_PREFETCH_DEFER"' in main and
+     'traits.progressive && traits.cmyk' in main and
+     '50000000ull' in main,
+     'ultra-large progressive CMYK JPEG can still occupy neighbour ViewportReady prefetch')
+
+
+navigate_start = main.find('void Navigate(int direction)')
+navigate_end = main.find('void NavigateToBoundaryImage', navigate_start)
+navigate_block = main[navigate_start:navigate_end] if navigate_start >= 0 and navigate_end > navigate_start else ''
+need(navigate_block and
+     'const bool rapidDiscreteTap =' in navigate_block and
+     'navigationState_.burstCount >= 2' in navigate_block and
+     'kDiscreteTapBurstSettleMs' in navigate_block and
+     'navigationTapSettlePending_ = rapidDiscreteTap || pathologicalSlowJpeg;' in navigate_block and
+     'LoadCurrent(false, true, navigationTapSettlePending_);' in navigate_block,
+     'rapid manual taps are not coalesced without entering held-key FastView')
+
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
 settle_block = main[settle:settle + 4800] if settle >= 0 else ''
 if settle < 0 or 'LoadCurrent(true);' not in settle_block:
@@ -776,10 +802,18 @@ else:
          'InvalidateFastBrowseFeedbackSession();' in settle_block and
          'LoadCurrent(true);' in settle_block,
          'settle boundary must briefly preserve only the current bounded decode before foreground fallback')
+    need('const bool tapSettlePending = navigationTapSettlePending_;' in settle_block and
+         'const bool tapFinalNeedsForeground =' in settle_block and
+         'if (settledHeldFast) LoadCurrent(true);' in settle_block and
+         'else LoadCurrent(false);' in settle_block,
+         'discrete-tap settle does not resolve only the final target through normal ViewportReady')
     need('bool finalTargetFastFallback = false' in load and
          'bool allowPrefetchHandoff = true' in load and
          '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in load,
          'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')
+    need('bool deferForegroundUntilTapSettle = false' in load and
+         'L"NAV_TAP_SETTLE_DEFER"' in load,
+         'rapid discrete taps can still launch a full foreground decode before quiet settle')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
 # for the complete 200 ms settle window. The retained result must still pass the
