@@ -2141,7 +2141,10 @@ def main() -> int:
             "monitorProfilePath_, initialPreviewEdge" not in startup_resolve_4529:
         failures.append("startup direct-file first frame is no longer a bounded draft before exact ViewportReady")
     startup_worker_4529 = extract_function(main_cpp, "void StartInitialPathResolveWorker()")
-    open_initial_4529 = extract_function(main_cpp, "case kMessageOpenInitialPath:")
+    open_initial_start_4529 = main_cpp.find("case kMessageOpenInitialPath:")
+    open_initial_end_4529 = main_cpp.find("case kMessageEditorsDetected:", open_initial_start_4529)
+    open_initial_4529 = main_cpp[open_initial_start_4529:open_initial_end_4529] if (
+        open_initial_start_4529 >= 0 and open_initial_end_4529 > open_initial_start_4529) else ""
     if "deferStartupMonitorProfile" not in run_4529 or \
             "monitorProfilePath_.clear();" not in run_4529 or \
             "resolvedMonitorProfile = QueryMonitorProfilePath(hwnd_);" not in startup_worker_4529 or \
