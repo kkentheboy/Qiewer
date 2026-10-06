@@ -29462,6 +29462,14 @@ void RefreshUiFeedbackTicker() {
             if (SUCCEEDED(hr) && navigationVisualAckPending_ &&
                 navigationInputStartedAt_ != 0u) {
                 navigationVisualAckPending_ = false;
+                if (navigationInputQpc_ != 0) {
+                    const std::int64_t ackQpc = fasticc::QueryPerformanceTicks();
+                    if (ackQpc >= navigationInputQpc_) {
+                        fasticc::PerformanceMetrics::Global().RecordTicks(
+                            fasticc::PerformanceStage::NavigationVisualAck,
+                            ackQpc - navigationInputQpc_);
+                    }
+                }
                 fasticc::AppendDiagnosticLog(
                     L"NAV_VISUAL_ACK",
                     L"serial=" + std::to_wstring(navigationActiveSerial_) +
@@ -33679,7 +33687,22 @@ void RefreshUiFeedbackTicker() {
         // arrive from a cache entry stored as non-current, so do not wait for
         // post-paint neighbour scheduling to correct the cache centre.
         imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
+        const bool firstTargetFrame = navigationAwaitingNewFrame_;
+        const ULONGLONG navigationElapsedMs =
+            navigationInputStartedAt_ != 0u ? NavigationInputElapsedMs() : 0u;
         navigationAwaitingNewFrame_ = false;
+        if (navigationInputStartedAt_ != 0u) {
+            if (firstTargetFrame) {
+                fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                    fasticc::PerformanceStage::NavigationFirstTarget,
+                    static_cast<double>(navigationElapsedMs));
+            }
+            if (RasterReadyForViewport(image)) {
+                fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                    fasticc::PerformanceStage::NavigationViewportReady,
+                    static_cast<double>(navigationElapsedMs));
+            }
+        }
         // A discrete first-frame fallback is only useful until the real target
         // bitmap commits. Cancel its cache/thumbnail probe immediately so it
         // cannot consume work or replace the higher-quality current frame.
@@ -34249,6 +34272,9 @@ void RefreshUiFeedbackTicker() {
                 L" source=" + result.decodeSource + L" path=" + result.path);
         }
         if (firstFrameTarget) {
+            fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                fasticc::PerformanceStage::NavigationFirstTarget,
+                static_cast<double>(NavigationInputElapsedMs()));
             fasticc::AppendDiagnosticLog(
                 L"NAV_FIRST_PRESENT",
                 L"source=" + (result.decodeSource.empty() ? std::wstring(L"fallback") : result.decodeSource) +
@@ -37714,7 +37740,18 @@ void RefreshUiFeedbackTicker() {
                 // of CommitNormalForegroundImage(): end first-frame authority here,
                 // otherwise HDR/EXR remains logically "awaiting" after pixels exist.
                 const ULONGLONG firstPresentElapsed = NavigationInputElapsedMs();
+                const bool firstTargetFrame = navigationAwaitingNewFrame_;
                 navigationAwaitingNewFrame_ = false;
+                if (navigationInputStartedAt_ != 0u) {
+                    if (firstTargetFrame) {
+                        fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                            fasticc::PerformanceStage::NavigationFirstTarget,
+                            static_cast<double>(firstPresentElapsed));
+                    }
+                    fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                        fasticc::PerformanceStage::NavigationViewportReady,
+                        static_cast<double>(firstPresentElapsed));
+                }
                 if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
                     InvalidateFastBrowseFeedbackSession();
                 }
@@ -37732,6 +37769,9 @@ void RefreshUiFeedbackTicker() {
                 navigationPresentedSerial_ = navigationActiveSerial_;
                 if (navigationVisualAckPending_) {
                     navigationVisualAckPending_ = false;
+                    fasticc::PerformanceMetrics::Global().RecordMilliseconds(
+                        fasticc::PerformanceStage::NavigationVisualAck,
+                        static_cast<double>(firstPresentElapsed));
                     fasticc::AppendDiagnosticLog(
                         L"NAV_VISUAL_ACK",
                         L"serial=" + std::to_wstring(navigationActiveSerial_) +

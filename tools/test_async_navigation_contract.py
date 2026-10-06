@@ -9,6 +9,8 @@ runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
 image_cache_runtime = (root / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
 browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
 diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
+performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
+performance_metrics_cpp = (root / 'src' / 'performance_metrics.cpp').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
@@ -36,6 +38,15 @@ need('navigationVisualAckPending_' in main and
      'L"NAV_VISUAL_ACK"' in main and
      'navigationAwaitingNewFrame_ = true;' in main,
      'navigation first-frame authority/visual ACK diagnostics are missing')
+
+need(all(token in performance_metrics_h for token in (
+         'NavigationVisualAck', 'NavigationFirstTarget', 'NavigationViewportReady')) and
+     all(token in performance_metrics_cpp for token in (
+         'navigation_visual_ack', 'navigation_first_target', 'navigation_viewport_ready')) and
+     'PerformanceStage::NavigationVisualAck' in main and
+     'PerformanceStage::NavigationFirstTarget' in main and
+     'PerformanceStage::NavigationViewportReady' in main,
+     'navigation SLA metrics are not split into visual ACK, first target, and viewport ready')
 
 preview_completion_start = main.find('void HandleAdvancedPreviewCompletion(')
 preview_completion_end = main.find('ULONGLONG NavigationInputElapsedMs()', preview_completion_start)
