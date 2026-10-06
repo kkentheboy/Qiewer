@@ -273,8 +273,10 @@ private:
     mutable std::mutex retainedMutex_;
     std::unordered_map<LogicalPathKey, Browse2DRetainedRecord> retained2D_;
     std::uint64_t retainedLastUseCounter_ = 0;
-    std::size_t maxRetainedNonCurrent_ = 2;
-    std::size_t maxRetainedCpuBytes_ = 128u * 1024u * 1024u;
+    // Keep enough recent non-current HDR/EXR proxies for a +/-2 browse hot ring.
+    // The byte budget remains the hard owner limit.
+    std::size_t maxRetainedNonCurrent_ = 4;
+    std::size_t maxRetainedCpuBytes_ = 192u * 1024u * 1024u;
     std::size_t currentRetainedCpuBytes_ = 0;
 };
 

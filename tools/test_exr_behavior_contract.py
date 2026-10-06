@@ -67,5 +67,8 @@ assert 'ConstrainHdrBrowsePayloadToViewport' in ADV_CPP, "HDR/EXR Browse2D lacks
 assert 'DEFERRED_2D_VIEWPORT_PROXY' in ADV_CPP, "viewport proxy diagnostics missing"
 assert 'viewport_too_small' in ADV_CPP, "retained viewport proxy cannot reject an undersized resize cache hit"
 assert 'sourceWidth' in ADV_H and 'sourceHeight' in ADV_H, "retained Browse2D record lacks source dimensions"
+assert 'maxRetainedNonCurrent_ = 4' in ADV_H, "HDR/EXR retained owner must keep a +/-2 hot ring"
+assert '192u * 1024u * 1024u' in ADV_H, "HDR/EXR retained owner fallback byte floor regressed"
+assert '384u * 1024u * 1024u' in MAIN, "64 GiB-class HDR/EXR retained soft quota must allow the hot ring"
 
-print("PASS: EXR behavior contract (shared thumbnail badge, viewport proxy, no-blank first-frame boundary)")
+print("PASS: EXR behavior contract (shared thumbnail badge, viewport proxy, retained hot ring, no-blank first-frame boundary)")

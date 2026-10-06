@@ -288,6 +288,9 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
 constexpr UINT kDiscreteTapBurstSettleMs = 95u;
+// Only pathological ultra-large progressive CMYK JPEGs get a longer discrete
+// tap grace period. Ordinary single-click navigation keeps the zero-delay path.
+constexpr UINT kPathologicalJpegTapSettleMs = 260u;
 constexpr UINT kBrowseSettleDelayMs = 340;
 // Native/detail work is never part of neighbour viewport prefetch. Only the
 // currently displayed file may enter the full-resolution lane after this quiet
@@ -21995,16 +21998,15 @@ void RefreshUiFeedbackTicker() {
     }
 
     size_t AdvancedPreviewRetained2DSoftQuotaBytes() const noexcept {
-        // A 4K HDR/EXR viewport proxy is about 78 MiB in the current half-float
-        // pipeline. The old 128 MiB ceiling could not retain even two such
-        // neighbours, defeating the host's current + 2 retained-record policy.
-        // Keep this adaptive and under the shared CPU budget coordinator while
-        // allowing the intended small browse ring to survive normal navigation.
+        // A 4K HDR/EXR viewport proxy is about 50-80 MiB in the current
+        // half-float pipeline. Keep enough headroom for current + a useful
+        // +/-2 hot ring on 64 GiB-class machines; byte pressure still wins
+        // before this owner can crowd out the ordinary raster cache.
         const size_t cpuBudget = MaximumCpuCacheBytes();
         const size_t retainedBudget = std::clamp<size_t>(
             cpuBudget / 3u,
-            160u * 1024u * 1024u,
-            256u * 1024u * 1024u);
+            192u * 1024u * 1024u,
+            384u * 1024u * 1024u);
         return std::min(cpuBudget, retainedBudget);
     }
 
@@ -29543,9 +29545,15 @@ void RefreshUiFeedbackTicker() {
                 SamePath(displayedSourceIdentityPath_, files_[currentIndex_]);
             if (SUCCEEDED(hr) && navigationTargetVisualAckPending_ && navigationInputStartedAt_ != 0u && targetRasterPainted) {
                 navigationTargetVisualAckPending_ = false;
+                const wchar_t* targetVisualSource = currentImage_->fromRawPreview
+                    ? L"raw-preview"
+                    : (currentImage_->fromPsdPreview ? L"psd-preview" : L"raster");
                 fasticc::AppendDiagnosticLog(L"NAV_TARGET_VISUAL_ACK",
-                    L"serial=" + std::to_wstring(navigationActiveSerial_) + L" source=raster elapsedMs=" +
-                    std::to_wstring(NavigationInputElapsedMs()) + L" path=" + displayedSourceIdentityPath_);
+                    L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                    L" source=" + std::wstring(targetVisualSource) +
+                    L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration()) +
+                    L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                    L" path=" + displayedSourceIdentityPath_);
             }
             if (SUCCEEDED(hr) && fullPresentationPaint) {
                 fullyPaintedPresentationSerial_ = presentationSerial_;
@@ -38563,10 +38571,11 @@ void RefreshUiFeedbackTicker() {
             PathologicalProgressiveCmykJpeg(path)) {
             navigationTapSettlePending_ = true;
             deferForegroundUntilTapSettle = true;
-            ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
+            ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);
             fasticc::AppendDiagnosticLogVerbose(
                 L"JPEG_NAV_DEFER",
-                L"reason=ultralarge-progressive-cmyk-cache-miss path=" + path);
+                L"reason=ultralarge-progressive-cmyk-cache-miss delayMs=" +
+                    std::to_wstring(kPathologicalJpegTapSettleMs) + L" path=" + path);
         }
         const bool quickPreview = ShouldUseForegroundRasterPreview(path);
         const bool rawPath = IsRawExtension(path) && !allowSequenceProxy;
@@ -38770,8 +38779,12 @@ void RefreshUiFeedbackTicker() {
         currentIndex_ = target;
         UpdateTitle();
         fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
-            L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
-            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
+            L"serial=" + std::to_wstring(navigationActiveSerial_) +
+            L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration() + 1u) +
+            L" direction=" + std::to_wstring(direction) +
+            L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) +
+            L" path=" + files_[currentIndex_]);
         if (navigationState_.fast) {
             navigationTapSettlePending_ = false;
             ArmBrowseSettleTimer(kBrowseSettleDelayMs);
@@ -38866,8 +38879,12 @@ void RefreshUiFeedbackTicker() {
         currentIndex_ = index;
         UpdateTitle();
         fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
-            L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
-            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
+            L"serial=" + std::to_wstring(navigationActiveSerial_) +
+            L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration() + 1u) +
+            L" direction=" + std::to_wstring(navigationDirection) +
+            L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+            L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) +
+            L" path=" + files_[currentIndex_]);
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
             RefreshSequenceAvailability();
@@ -57622,6 +57639,16 @@ void StartCustomCompression() {
             pendingUpgrade.contentRevision != contentMutationRevision_ || files_.empty() || currentIndex_ >= files_.size() ||
             !SamePath(path, files_[currentIndex_]) || !currentImage_ ||
             (!currentImage_->displayProxy && !currentImage_->fromRawPreview)) return;
+        // An ultra-large progressive CMYK JPEG can spend >1 s inside
+        // jpeg_start_decompress where cancellation is not observable. Never
+        // enter that work from Fit's idle Native cache lane; explicit 100% /
+        // zoom detail demand still uses the normal non-idle upgrade path.
+        if (pendingUpgrade.idleDetailCache && PathologicalProgressiveCmykJpeg(path)) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"JPEG_IDLE_NATIVE_SKIP",
+                L"reason=ultralarge-progressive-cmyk path=" + path);
+            return;
+        }
         fasticc::AppendDiagnosticLog(L"UPGRADE", L"queue full generation=" +
             std::to_wstring(generation) + L" path=" + path);
         if (editWorkspaceRuntime_.RecipeSourceImage() && !editWorkspaceRuntime_.Recipe().Empty()) {

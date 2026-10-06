@@ -1041,6 +1041,11 @@ need('const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaByt
      'retained2dBudget);' in main,
      'AdvancedPreview retained-2D local budget and coordinator soft quota no longer share one authority')
 
+need('L"NAV_INPUT_ACK"' in main and 'L"generation="' in main and 'L"direction="' in main,
+     'navigation input acknowledgement lacks generation/direction evidence')
+need('targetVisualSource' in main and 'L"raw-preview"' in main and 'L"NAV_TARGET_VISUAL_ACK"' in main,
+     'target visual acknowledgement cannot distinguish RAW preview presentation')
+
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')
     for failure in failures:

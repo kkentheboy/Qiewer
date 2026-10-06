@@ -51,6 +51,15 @@ assert 'std::vector<int>{direction, -direction}' in hot_ring
 assert 'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' not in hot_ring
 assert 'const int offsets[]' not in hot_ring
 
+# Pathological ultra-large progressive CMYK JPEGs are the one discrete-tap
+# exception: they get a longer settle grace and are forbidden from Fit's idle
+# Native lane because jpeg_start_decompress is not promptly cancellable.
+assert 'constexpr UINT kPathologicalJpegTapSettleMs = 260u;' in MAIN
+assert 'ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);' in MAIN
+dispatch_upgrade = section('void DispatchPendingFullUpgrade()', 'void HandleRecipePreviewReady(')
+assert 'pendingUpgrade.idleDetailCache && PathologicalProgressiveCmykJpeg(path)' in dispatch_upgrade
+assert 'JPEG_IDLE_NATIVE_SKIP' in dispatch_upgrade
+
 # Full source images use a separate short-lived Native GPU residency slot, so
 # caching Native cannot overwrite the bounded browsing proxy for the same path.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
