@@ -289,12 +289,30 @@ jobs:
           python tools/benchmark_direct_ab.py --exe $exe --repeat 3 --settle-seconds 4.0 --ready-timeout 30 --output $out @samples
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: F3.2 navigation first-frame SLA (temporary PR59 evidence)
+        id: f32_navigation
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $exe) { throw 'Built Qiewer.exe not found for navigation SLA profile' }
+          $start = 'C:\Users\Ken\Desktop\testfile\115x75cm 拷贝.jpg'
+          if (-not (Test-Path -LiteralPath $start -PathType Leaf)) {
+            throw "Required navigation SLA start image unavailable: $start"
+          }
+          $out = Join-Path $PWD 'out\validation\f32-navigation-sla.json'
+          python tools/benchmark_navigation_sla.py --exe $exe --start-image $start --steps 12 --settle-seconds 3.0 --step-timeout 4.0 --output $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload F3.2 real-machine evidence
-        if: always() && steps.f32_profile.outcome != 'skipped'
+        if: always() && (steps.f32_profile.outcome != 'skipped' || steps.f32_navigation.outcome != 'skipped')
         uses: actions/upload-artifact@v4
         with:
           name: qiewer-f32-real-machine-evidence
-          path: out/validation/f32-direct-ab.json
+          path: |
+            out/validation/f32-direct-ab.json
+            out/validation/f32-navigation-sla.json
           if-no-files-found: warn
 
       - name: G5 Soak (temporary PR59 evidence)
@@ -312,7 +330,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
         shell: powershell
         run: exit 1
 
