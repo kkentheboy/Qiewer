@@ -38462,13 +38462,13 @@ void RefreshUiFeedbackTicker() {
         StartNavigationProcessFeedback(direction, previousIndex, target);
         ResetEditSession();
         currentIndex_ = target;
+        UpdateTitle();
         fasticc::AppendDiagnosticLogVerbose(
             L"NAV_TARGET_ACCEPTED",
             L"serial=" + std::to_wstring(navigationActiveSerial_) +
             L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
             L" preLoadGeneration=" + std::to_wstring(imageLoad_.CurrentGeneration()) +
             L" path=" + files_[currentIndex_]);
-        UpdateTitle();
         if (!IsSequenceWorkspace()) {
             InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
             RefreshSequenceAvailability();

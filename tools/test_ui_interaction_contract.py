@@ -442,9 +442,11 @@ require('currentImageMatchesSource_ = false;' in ordinary_load_current and
         'displayedSourceIdentity_ =' not in ordinary_load_current and
         'displayedSourceIdentityPath_.clear()' not in ordinary_load_current,
         'ordinary foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
-require('ReleaseCurrentImagePresentation();' in deferred_boundary and
-        'displayedSourceIdentityPath_.clear();' in deferred_boundary,
-        'DeferredPreview2D no longer retires the stale host presentation at the ownership boundary')
+require('currentImageMatchesSource_ = false;' in deferred_boundary and
+        'action=retain-last-complete-frame' in deferred_boundary and
+        'ReleaseCurrentImagePresentation();' not in deferred_boundary and
+        'displayedSourceIdentityPath_.clear();' not in deferred_boundary,
+        'DeferredPreview2D no longer preserves the last complete frame as non-editable presentation-only state')
 require('currentImageMatchesSource_ = true;' in display_loaded and
         'displayedSourceIdentity_ = candidateIdentity;' in display_loaded and
         'displayedSourceIdentityPath_ = displayedPath;' in display_loaded,

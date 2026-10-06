@@ -43,17 +43,21 @@ load_start = MAIN.index('void LoadCurrent(')
 load_end = MAIN.index('void Navigate(int direction)', load_start)
 load = MAIN[load_start:load_end]
 boundary = load.index('const bool deferredPreviewOwnsPresentation =')
+boundary_end = load.index(
+    '// Ordinary host-raster browsing must not synchronously reset the',
+    boundary)
 deferred_branch = load.index(
     'if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D)',
-    boundary + 1)
-boundary_block = load[boundary:deferred_branch]
+    boundary_end)
+boundary_block = load[boundary:boundary_end]
 assert 'action=retain-last-complete-frame' in boundary_block, "deferred PreviewCore must retain the previous complete frame"
 assert 'currentImage_.reset();' not in boundary_block, "deferred PreviewCore must not blank the host image before first target frame"
 assert 'ReleaseCurrentImagePresentation();' not in boundary_block, "deferred PreviewCore must not release the host bitmap before first target frame"
 assert 'displayedSourceIdentityPath_.clear();' not in boundary_block, "stale frame identity must remain paired with retained pixels"
-assert 'deferredPreviewOwnsPresentation);' in boundary_block, "PreviewCore retarget must preserve a visible old swap-chain frame"
+assert 'currentImageMatchesSource_ = false;' in boundary_block, "retained old pixels must be non-editable under the new logical target"
+assert 'deferredPreviewOwnsPresentation);' in load[boundary_end:deferred_branch], "PreviewCore retarget must preserve a visible old swap-chain frame"
 assert 'QueueFastBrowseFeedback(path, generation, true)' in load[deferred_branch:], "deferred cold navigation must probe cheap first-frame sources"
-assert boundary < deferred_branch, "first-frame retention must be established before deferred PreviewCore dispatch"
+assert boundary < boundary_end < deferred_branch, "first-frame retention must be established before deferred PreviewCore dispatch"
 
 ADV_CPP = (ROOT / 'src/advanced_preview_host.cpp').read_text(encoding='utf-8')
 ADV_H = (ROOT / 'src/advanced_preview_host.h').read_text(encoding='utf-8')

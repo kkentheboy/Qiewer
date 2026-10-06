@@ -370,10 +370,11 @@ else:
          'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||' in load and
          'previewHostWasActive' in load,
          'ordinary raster navigation no longer gates PreviewCore host retargeting')
-    host_reset_pos = load.find('advancedPreviewHost_.OnCurrentFileChanged(requestedPath, generation);')
+    host_reset_pos = load.find('advancedPreviewHost_.OnCurrentFileChanged(')
     route_pos = load.find('const auto previewRoute =')
     model_route_pos = load.find('previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder')
-    need(route_pos >= 0 and host_reset_pos > route_pos and model_route_pos > host_reset_pos,
+    need(route_pos >= 0 and host_reset_pos > route_pos and model_route_pos > host_reset_pos and
+         'deferredPreviewOwnsPresentation' in load[host_reset_pos:host_reset_pos + 220],
          'PreviewCore host retarget ordering drifted back onto the pre-route raster hot path')
     probe_pos = load.find('advancedPreviewHost_.RequestProbe(requestedPath, generation);')
     need(probe_pos > host_reset_pos and
