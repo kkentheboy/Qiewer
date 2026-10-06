@@ -6454,17 +6454,6 @@ HRESULT DecodeImageFileLegacy(
 
     if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
         fasticc::FastJpegDecoderAvailable()) {
-        if (backgroundPrefetch) {
-            fasticc::JpegDecodeTraits traits{};
-            const bool pathologicalPrefetch = fasticc::ProbeJpegDecodeTraits(path, traits) &&
-                traits.progressive && traits.cmyk &&
-                static_cast<std::uint64_t>(traits.width) * traits.height > 50000000ull;
-            if (pathologicalPrefetch) {
-                fasticc::AppendDiagnosticLog(
-                    L"JPEG_PREFETCH_DEFER", L"reason=ultralarge-progressive-cmyk path=" + path);
-                return HRESULT_FROM_WIN32(ERROR_RETRY);
-            }
-        }
         fasticc::FastJpegDecodeResult fastJpeg;
         std::wstring fastJpegError;
         fasticc::ProgressivePreviewCallback progressiveCallback;
@@ -6544,7 +6533,12 @@ HRESULT DecodeImageFileLegacy(
         }
         const bool fastDecoded = fasticc::DecodeJpegFast(
             path, maximumEdge, shouldCancel, fastJpeg, &fastJpegError, progressiveCallback,
-            fitViewportWidth, fitViewportHeight);
+            fitViewportWidth, fitViewportHeight, backgroundPrefetch);
+        if (!fastDecoded && fastJpeg.rejectedPathologicalPrefetch) {
+            fasticc::AppendDiagnosticLog(
+                L"JPEG_PREFETCH_DEFER", L"reason=ultralarge-progressive-cmyk path=" + path);
+            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        }
         const bool haveFastPixels = fastJpeg.cmyk
             ? !fastJpeg.cmykPixels.empty() : !fastJpeg.bgraPixels.empty();
         if (fastDecoded && haveFastPixels) {
@@ -38107,7 +38101,8 @@ void RefreshUiFeedbackTicker() {
     void LoadCurrent(
         bool finalTargetFastFallback = false,
         bool allowPrefetchHandoff = true,
-        bool deferForegroundUntilTapSettle = false) {
+        bool deferForegroundUntilTapSettle = false,
+        bool allowPathologicalJpegTapDeferral = false) {
         pdfRuntime_.SetCacheByteBudget(PdfCacheSoftQuotaBytes());
         advancedPreviewHost_.SetMaxRetained2DCpuBytes(AdvancedPreviewRetained2DSoftQuotaBytes());
         CapturePresentedGifViewState();
@@ -38564,6 +38559,15 @@ void RefreshUiFeedbackTicker() {
             (void)EnsureRenderTarget();
             return;
         }
+        if (!deferForegroundUntilTapSettle && allowPathologicalJpegTapDeferral &&
+            PathologicalProgressiveCmykJpeg(path)) {
+            navigationTapSettlePending_ = true;
+            deferForegroundUntilTapSettle = true;
+            ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
+            fasticc::AppendDiagnosticLogVerbose(
+                L"JPEG_NAV_DEFER",
+                L"reason=ultralarge-progressive-cmyk-cache-miss path=" + path);
+        }
         const bool quickPreview = ShouldUseForegroundRasterPreview(path);
         const bool rawPath = IsRawExtension(path) && !allowSequenceProxy;
         // Every accepted 2D navigation already entered the bounded FastView lane.
@@ -38768,20 +38772,11 @@ void RefreshUiFeedbackTicker() {
         fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
             L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
             L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
-        // Input acceptance is already observable before this optional header-only
-        // JPEG probe. Normal isolated taps keep the existing immediate ViewportReady path.
-        const bool pathologicalSlowJpeg = !persistentVisualBurst &&
-            PathologicalProgressiveCmykJpeg(files_[currentIndex_]);
-        navigationTapSettlePending_ = navigationTapSettlePending_ || pathologicalSlowJpeg;
         if (navigationState_.fast) {
             navigationTapSettlePending_ = false;
             ArmBrowseSettleTimer(kBrowseSettleDelayMs);
         } else if (navigationTapSettlePending_) {
             ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
-            if (pathologicalSlowJpeg) {
-                fasticc::AppendDiagnosticLogVerbose(
-                    L"JPEG_NAV_DEFER", L"reason=ultralarge-progressive-cmyk path=" + files_[currentIndex_]);
-            }
         } else {
             KillTimer(hwnd_, kBrowseSettleTimerId);
         }
@@ -38801,7 +38796,7 @@ void RefreshUiFeedbackTicker() {
                 L" index=" + std::to_wstring(currentIndex_) + L" burst=" +
                 std::to_wstring(navigationState_.burstCount) + L" path=" + files_[currentIndex_]);
         }
-        LoadCurrent(false, true, navigationTapSettlePending_);
+        LoadCurrent(false, true, navigationTapSettlePending_, true);
     }
 
     void NavigateToBoundaryImage(bool last) {
