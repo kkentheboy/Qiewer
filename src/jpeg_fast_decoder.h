@@ -31,7 +31,15 @@ struct FastJpegDecodeResult {
 
 using ProgressivePreviewCallback = std::function<void(FastJpegDecodeResult&& draft)>;
 
+struct JpegDecodeTraits {
+    UINT width = 0u;
+    UINT height = 0u;
+    bool progressive = false;
+    bool cmyk = false;
+};
+
 bool FastJpegDecoderAvailable() noexcept;
+bool ProbeJpegDecodeTraits(const std::wstring& path, JpegDecodeTraits& traits) noexcept;
 
 bool DecodeJpegFast(
     const std::wstring& path,
