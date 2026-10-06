@@ -18,6 +18,19 @@ def need(ok, msg):
 need('state.fast = persistentVisualBurst;' in browse_runtime,
      'discrete navigation can still enter FastView without a real held-key autorepeat')
 
+# Discrete navigation has a separate first-frame fallback contract. It reuses
+# only cheap cache/thumbnail sources and must not mutate the held-key FastView
+# state or duplicate a bounded DecodePath beside the foreground ViewportReady job.
+need('bool firstFrameFallback = false;' in main and
+     '(!navigationState_.fast && !firstFrameFallback)' in main and
+     'request.firstFrameFallback ||' in main,
+     'discrete first-frame fallback is not separated from held-key FastView')
+need('QueueFastBrowseFeedback(path, generation, true)' in main and
+     'L"NAV_FIRSTFRAME_SELECT"' in main and
+     'const bool firstFrameTarget =' in main and
+     '(!navigationState_.fast && !firstFrameTarget)' in main,
+     'discrete cache miss cannot present a cheap target frame before ViewportReady')
+
 need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
      'if (!settled)' in browse_runtime and
      'horizon.ahead = 1u;' in browse_runtime and

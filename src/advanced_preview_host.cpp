@@ -101,7 +101,10 @@ void AdvancedPreviewHost::Shutdown() noexcept {
     ClearRetained2D();
 }
 
-void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
+void AdvancedPreviewHost::OnCurrentFileChanged(
+    const std::wstring& path,
+    std::uint64_t generation,
+    bool preserveVisibleSurface) {
     const LogicalPathKey key = MakeKey(path);
     workSerial_.fetch_add(1, std::memory_order_acq_rel);
     {
@@ -118,7 +121,11 @@ void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::ui
     stagedAdvanced_.reset();
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
     bridge_.OnCurrentFileChanged(path, generation);
-    HideSurface();
+    // Stale-while-revalidate for navigation: when the next target is another
+    // DeferredPreview2D source, keep the already-presented swap-chain pixels
+    // physically visible until the new generation commits. The bridge state has
+    // already been invalidated, so those pixels carry no current-source authority.
+    if (!preserveVisibleSurface) HideSurface();
 }
 
 bool AdvancedPreviewHost::EnsureWorker() {

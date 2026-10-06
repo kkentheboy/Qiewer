@@ -823,6 +823,9 @@ struct FastBrowseFeedbackRequest {
     ULONGLONG requestedAt = 0u;
     std::wstring path;
     std::wstring monitorProfilePath;
+    // Discrete navigation may reuse this worker as a cache/thumbnail-only
+    // first-frame fallback without entering held-key FastView.
+    bool firstFrameFallback = false;
 };
 
 enum class FastBrowseFeedbackPhase : std::uint8_t {
@@ -30449,8 +30452,12 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    bool QueueFastBrowseFeedback(const std::wstring& path, std::uint64_t generation) {
-        if (path.empty() || generation == 0u || !navigationState_.fast) return false;
+    bool QueueFastBrowseFeedback(
+        const std::wstring& path,
+        std::uint64_t generation,
+        bool firstFrameFallback = false) {
+        if (path.empty() || generation == 0u ||
+            (!navigationState_.fast && !firstFrameFallback)) return false;
         const int direction = navigationState_.lastDirection < 0 ? -1 : 1;
         BeginFastBrowseFeedbackSessionIfNeeded(direction);
         if (!EnsureFastBrowseFeedbackWorkerStarted()) return false;
@@ -30481,7 +30488,8 @@ void RefreshUiFeedbackTicker() {
             // feedback while a burst is still moving, but can never own the
             // settled target.  Do not turn this into a FIFO of old frames.
             fastBrowseFeedbackPending_ = FastBrowseFeedbackRequest{
-                session, generation, contentMutationRevision_, direction, GetTickCount64(), path, monitorProfilePath_};
+                session, generation, contentMutationRevision_, direction, GetTickCount64(),
+                path, monitorProfilePath_, firstFrameFallback};
         }
         fastBrowseFeedbackCondition_.notify_one();
         if (preemptBoundedDecode && fastBrowseFeedbackThread_.joinable()) {
@@ -30496,7 +30504,9 @@ void RefreshUiFeedbackTicker() {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_FEEDBACK",
                 L"queue session=" + std::to_wstring(session) +
-                L" generation=" + std::to_wstring(generation) + L" path=" + path);
+                L" generation=" + std::to_wstring(generation) +
+                L" firstFrame=" + std::to_wstring(firstFrameFallback ? 1 : 0) +
+                L" path=" + path);
         }
         return true;
     }
@@ -33643,6 +33653,12 @@ void RefreshUiFeedbackTicker() {
         // post-paint neighbour scheduling to correct the cache centre.
         imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));
         navigationAwaitingNewFrame_ = false;
+        // A discrete first-frame fallback is only useful until the real target
+        // bitmap commits. Cancel its cache/thumbnail probe immediately so it
+        // cannot consume work or replace the higher-quality current frame.
+        if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
+            InvalidateFastBrowseFeedbackSession();
+        }
         if (navigationInputStartedAt_ != 0u) {
             fasticc::AppendDiagnosticLogVerbose(
                 L"NAV_PRESENT",
@@ -34127,6 +34143,8 @@ void RefreshUiFeedbackTicker() {
         const std::uint64_t currentGeneration = imageLoad_.CurrentGeneration();
         const bool matchesLogicalTarget = !files_.empty() && currentIndex_ < files_.size() &&
             result.generation == currentGeneration && SamePath(result.path, files_[currentIndex_]);
+        const bool firstFrameTarget =
+            matchesLogicalTarget && navigationAwaitingNewFrame_ && !navigationState_.fast;
         const ULONGLONG now = GetTickCount64();
         const bool boundedRecentSample = result.generation < currentGeneration &&
             result.fastBrowseDirection != 0 &&
@@ -34137,7 +34155,8 @@ void RefreshUiFeedbackTicker() {
         if (!result.image || result.contentRevision != contentMutationRevision_ ||
             result.mayContainBakedBadge || explorerBadgeRisk ||
             !result.fastBrowseFeedbackOnly || result.fastBrowseSession == 0u ||
-            !fastBrowseFeedbackSessionActive_ || !navigationState_.fast ||
+            !fastBrowseFeedbackSessionActive_ ||
+            (!navigationState_.fast && !firstFrameTarget) ||
             result.fastBrowseSession != fastBrowseFeedbackSession_.load(std::memory_order_acquire) ||
             (!matchesLogicalTarget && !boundedRecentSample) ||
             result.generation <= fastBrowseFeedbackPresentedGeneration_) {
@@ -34195,8 +34214,17 @@ void RefreshUiFeedbackTicker() {
                 L"NAV_FEEDBACK",
                 L"present generation=" + std::to_wstring(result.generation) +
                 L" current=" + std::to_wstring(matchesLogicalTarget ? 1 : 0) +
+                L" firstFrame=" + std::to_wstring(firstFrameTarget ? 1 : 0) +
                 L" transient=" + std::to_wstring(boundedRecentSample ? 1 : 0) +
                 L" source=" + result.decodeSource + L" path=" + result.path);
+        }
+        if (firstFrameTarget) {
+            fasticc::AppendDiagnosticLog(
+                L"NAV_FIRST_PRESENT",
+                L"source=" + (result.decodeSource.empty() ? std::wstring(L"fallback") : result.decodeSource) +
+                L" viewportReady=0 elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
+                L" generation=" + std::to_wstring(result.generation) +
+                L" path=" + result.path);
         }
         BeginImagePresentationEpoch(L"fast-browse-feedback");
         InvalidateImageViewport();
@@ -37901,25 +37929,21 @@ void RefreshUiFeedbackTicker() {
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
 
-        // Deferred PreviewCore 2D is a different presentation owner from the host
-        // D2D raster surface. Keeping the previous host bitmap while HDR/EXR/PIC/
-        // TGA/DDS prepares its first frame makes that old image masquerade as the
-        // newly selected file because OnCurrentFileChanged hides the PreviewCore
-        // child until the current generation commits. Retire only this old host
-        // presentation at the ownership boundary; ordinary JPG/RAW/PSD navigation
-        // still keeps its last complete frame until ViewportReady handoff.
+        // Navigation first-frame contract: changing presentation owners must not
+        // create a blank interval. The accepted logical target/generation changes
+        // immediately, but the last complete D2D/D3D frame remains presentation-only
+        // until DeferredPreview2D commits its first target frame. Its old source
+        // identity is intentionally retained so editing can never treat stale pixels
+        // as the newly selected file.
         const bool deferredPreviewOwnsPresentation =
             previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D;
         if (deferredPreviewOwnsPresentation) {
             StopGifAnimation();
-            currentImage_.reset();
+            StopSequenceTimer();
             currentImageMatchesSource_ = false;
-            ReleaseCurrentImagePresentation();
-            displayedSourceIdentity_ = {};
-            displayedSourceIdentityPath_.clear();
             fasticc::AppendDiagnosticLogVerbose(
                 L"PRESENTATION_BOUNDARY",
-                L"owner=previewcore2d action=retire-host-frame generation=" +
+                L"owner=previewcore2d action=retain-last-complete-frame generation=" +
                     std::to_wstring(generation) + L" path=" + requestedPath);
         }
 
@@ -37929,7 +37953,8 @@ void RefreshUiFeedbackTicker() {
         // or when a previous advanced presentation must be torn down.
         if (previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||
             previewHostWasActive) {
-            advancedPreviewHost_.OnCurrentFileChanged(requestedPath, generation);
+            advancedPreviewHost_.OnCurrentFileChanged(
+                requestedPath, generation, deferredPreviewOwnsPresentation);
         }
         if (!requestedPath.empty() &&
             previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster) {
@@ -38012,6 +38037,15 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
             UpdateToolbarState();
             InvalidateImageViewport();
+            if (navigationInputStartedAt_ != 0u && navigationAwaitingNewFrame_ &&
+                !navigationState_.fast) {
+                if (QueueFastBrowseFeedback(path, generation, true)) {
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NAV_FIRSTFRAME_SELECT",
+                        L"source=cheap-fallback owner=previewcore2d generation=" +
+                            std::to_wstring(generation) + L" path=" + path);
+                }
+            }
             if (navigationState_.fast) {
                 // DeferredPreview2D has no safe generic raster decoder.  Its former
                 // fast-browse branch merely queued feedback that this route rejects,
@@ -38187,10 +38221,25 @@ void RefreshUiFeedbackTicker() {
         }
         UpdateToolbarState();
         InvalidateImageViewport();
-        // Ordinary static raster already has a viewport-sized decoder and viewport
-        // prefetch. Do not deliberately detour a discrete tap or the settled final
-        // target through a visibly soft 720px frame. Reserve FastView for a real
-        // held-key repeat; specialized/heavy formats retain their bounded path.
+        // A discrete cache miss gets a cache/Explorer/embedded-thumbnail-only
+        // first-frame probe in parallel with the real foreground ViewportReady
+        // request. This is latency hiding, not FastView: it never enables the
+        // held-key state machine and never falls through to a duplicate bounded
+        // DecodePath. If no cheap target pixels exist, the last complete frame
+        // remains visible while the foreground decoder owns the first target frame.
+        if (navigationInputStartedAt_ != 0u && navigationAwaitingNewFrame_ &&
+            !navigationState_.fast && !allowSequenceProxy) {
+            if (QueueFastBrowseFeedback(path, generation, true)) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"NAV_FIRSTFRAME_SELECT",
+                    L"source=cheap-fallback owner=qiewer-raster generation=" +
+                        std::to_wstring(generation) + L" path=" + path);
+            }
+        }
+
+        // Held-key FastView remains a separate interaction optimization. A
+        // discrete tap never enters fast mode merely because its first-frame
+        // fallback worker was queried.
         const bool fastBrowseCandidate =
             (navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy;
         const bool ordinaryViewportRaster = OrdinaryRasterViewportPolicy(path);
@@ -56012,7 +56061,8 @@ void StartCustomCompression() {
                             // to generic DecodePath while this transient lane is active.
                             // Their exact target uses the normal foreground route after
                             // the settle timer; ordinary raster may use the bounded path.
-                            const bool transientHeavy = IsPsdExtension(request.path) ||
+                            const bool transientHeavy = request.firstFrameFallback ||
+                                IsPsdExtension(request.path) ||
                                 qiewer::integration::DecideBrowseRoute(request.path, true).route ==
                                     qiewer::integration::BrowseRoute::DeferredPreview2D;
                             if (!result->image && !transientHeavy && !cancelled()) {

@@ -63,7 +63,10 @@ public:
     void RequestStop() noexcept;
     void Shutdown() noexcept;
 
-    void OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation);
+    void OnCurrentFileChanged(
+        const std::wstring& path,
+        std::uint64_t generation,
+        bool preserveVisibleSurface = false);
     void RequestProbe(const std::wstring& path, std::uint64_t generation);
     bool EnsureSurface(const RECT& viewport, std::wstring& error);
     void RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
