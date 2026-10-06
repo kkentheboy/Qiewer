@@ -449,11 +449,16 @@ if deferred_start < 0 or deferred_end < 0:
     failures.append('DeferredPreview2D browse path missing')
 else:
     deferred = main[deferred_start:deferred_end]
-    need('if (navigationState_.fast)' in deferred and
-          'DispatchDeferredAdvancedPreviewBrowse();' in deferred and
-          deferred.find('DispatchDeferredAdvancedPreviewBrowse();') < deferred.find('return;') and
+    tap_defer_pos = deferred.find('if (deferForegroundUntilTapSettle)')
+    fast_pos = deferred.find('if (navigationState_.fast)')
+    fast_dispatch_pos = deferred.find('DispatchDeferredAdvancedPreviewBrowse();', fast_pos)
+    fast_return_pos = deferred.find('return;', fast_dispatch_pos)
+    need(tap_defer_pos >= 0 and
+          'L"NAV_TAP_SETTLE_DEFER"' in deferred[tap_defer_pos:fast_pos] and
+          fast_pos > tap_defer_pos and fast_dispatch_pos > fast_pos and
+          fast_return_pos > fast_dispatch_pos and
           'QueueFastBrowseFeedback(path, generation)' not in deferred,
-          'rapid DeferredPreview2D does not dispatch its latest-wins PreviewCore browse immediately')
+          'DeferredPreview2D must defer discrete tap bursts but dispatch held-key FastView immediately')
 
 load_start = main.find('void LoadCurrent(')
 load_end = main.find('void Navigate(int direction)', load_start)
