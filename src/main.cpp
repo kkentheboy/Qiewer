@@ -1234,6 +1234,9 @@ struct InitialPathAsyncResult {
     // When a RAW launch is intentionally resolved to its same-stem raster
     // companion, retain the original camera path for the metadata HUD.
     std::wstring rawPath;
+    // Direct 2D cold launch resolves the monitor profile on this same worker so
+    // GetICMProfile cannot sit in front of the first UI message pump.
+    std::wstring monitorProfilePath;
     std::wstring error;
     std::shared_ptr<DecodedImage> predecodedImage;
 };
@@ -7369,22 +7372,30 @@ public:
             startupPath = settings_.lastViewedPath;
         }
 
-        // The startup profile lookup is intentionally limited to the lightweight
-        // GetICMProfile path. Never put WCS/profile-service calls here: this code runs
-        // before the first GetMessage(), so a blocking driver/service call would freeze
-        // the whole application before the UI message pump starts.
-        currentMonitor_ = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
-        monitorProfilePath_ = QueryMonitorProfilePath(hwnd_);
-
-        // Start filesystem/path resolution before the window is shown. The worker
-        // can probe the requested file while the UI thread creates and paints the
-        // window, removing a serial startup dependency.
+        // Establish launch kind before touching the monitor profile. A direct 2D
+        // image launch keeps GetICMProfile off the UI thread entirely: the existing
+        // InitialPath worker resolves the profile and decodes the first-frame draft
+        // with that exact profile. PDF/3D and empty-window startup retain the current
+        // synchronous profile path because they do not use the raster first-frame lane.
         startupHasInitialPath_ = !startupPath.empty();
         startupDirectModelEntryPending_ = !initialPath.empty() &&
             BrowseContentKindForPath(initialPath) == BrowseContentKind::Model3D;
         startupDirectModelPath_ = startupDirectModelEntryPending_ ? initialPath : std::wstring{};
         startupDirectPdfEntryPending_ = !initialPath.empty() && fasticc::IsPdfDocumentPath(initialPath);
         startupDirectPdfPath_ = startupDirectPdfEntryPending_ ? initialPath : std::wstring{};
+
+        currentMonitor_ = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        const bool deferStartupMonitorProfile =
+            startupHasInitialPath_ && !startupDirectModelEntryPending_ && !startupDirectPdfEntryPending_;
+        if (deferStartupMonitorProfile) {
+            monitorProfilePath_.clear();
+        } else {
+            monitorProfilePath_ = QueryMonitorProfilePath(hwnd_);
+        }
+
+        // Start filesystem/path resolution before the window is shown. The worker
+        // can probe the requested file and, for direct 2D cold launch, resolve the
+        // monitor profile in parallel with the UI becoming message-pump ready.
         if (startupHasInitialPath_) {
             StartInitialPathResolve(startupPath);
         }
@@ -8907,6 +8918,10 @@ private:
                 if (!result || result->generation != folderBrowse_.CurrentInitialPathGeneration() ||
                     !folderBrowse_.CanCommitInitialPath(result->ticket)) return 0;
                 CancelInitialPathResolveFeedback(result->generation);
+                if (!result->monitorProfilePath.empty() || monitorProfilePath_.empty()) {
+                    std::lock_guard<std::mutex> lock(imageCache_.CacheMutex());
+                    monitorProfilePath_ = result->monitorProfilePath;
+                }
                 if (!result->error.empty() || result->path.empty()) {
                     // A failed startup target leaves a blank Qiewer window.  Blank
                     // windows must expose the Open/Settings controls instead of
@@ -32399,6 +32414,20 @@ void RefreshUiFeedbackTicker() {
                                 ticket.cancellation.IsCancelled() ||
                                 generation != folderBrowse_.CurrentInitialPathGeneration();
                         };
+                        std::wstring resolvedMonitorProfile = request.monitorProfilePath;
+                        if (resolvedMonitorProfile.empty() && !shouldCancel()) {
+                            const ULONGLONG profileStartedAt = GetTickCount64();
+                            resolvedMonitorProfile = QueryMonitorProfilePath(hwnd_);
+                            if (fasticc::VerboseDiagnosticsEnabled()) {
+                                fasticc::AppendDiagnosticLogVerbose(
+                                    L"STARTUP_MONITOR_PROFILE",
+                                    L"worker=initial-path elapsedMs=" +
+                                        std::to_wstring(GetTickCount64() - profileStartedAt) +
+                                    L" resolved=" + std::to_wstring(resolvedMonitorProfile.empty() ? 0 : 1) +
+                                    L" path=" + path);
+                            }
+                        }
+                        result->monitorProfilePath = resolvedMonitorProfile;
                         // Let controlled transport tests reach the real foreground
                         // Draft route without a startup predecode winning first paint.
                         const bool skipTestPredecode = ControlledGuiValidationMode() &&
@@ -32412,7 +32441,7 @@ void RefreshUiFeedbackTicker() {
                             const UINT decodeEdge = ordinaryRaster || IsEditableExtension(path)
                                 ? request.maximumEdge : 0u;
                             const HRESULT hr = DecodePath(
-                                wicFactory, path, request.monitorProfilePath,
+                                wicFactory, path, resolvedMonitorProfile,
                                 predecoded, decodeEdge, false, false,
                                 shouldCancel);
                             if (SUCCEEDED(hr) && predecoded && !shouldCancel()) {

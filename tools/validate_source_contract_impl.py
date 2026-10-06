@@ -2140,6 +2140,15 @@ def main() -> int:
             "std::min<UINT>(normalPreviewEdge, kStartupFirstFramePreviewEdge)" not in startup_resolve_4529 or \
             "monitorProfilePath_, initialPreviewEdge" not in startup_resolve_4529:
         failures.append("startup direct-file first frame is no longer a bounded draft before exact ViewportReady")
+    startup_worker_4529 = extract_function(main_cpp, "void StartInitialPathResolveWorker()")
+    open_initial_4529 = extract_function(main_cpp, "case kMessageOpenInitialPath:")
+    if "deferStartupMonitorProfile" not in run_4529 or \
+            "monitorProfilePath_.clear();" not in run_4529 or \
+            "resolvedMonitorProfile = QueryMonitorProfilePath(hwnd_);" not in startup_worker_4529 or \
+            "result->monitorProfilePath = resolvedMonitorProfile;" not in startup_worker_4529 or \
+            "wicFactory, path, resolvedMonitorProfile" not in startup_worker_4529 or \
+            "monitorProfilePath_ = result->monitorProfilePath;" not in open_initial_4529:
+        failures.append("cold direct-image startup monitor profile lookup returned to the UI first-frame critical path")
 
 
     # 4.5.30 final transaction/chunk-preserving PNG regressions.
