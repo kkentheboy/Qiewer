@@ -13,6 +13,8 @@ advanced_preview_host = (root / 'src' / 'advanced_preview_host.cpp').read_text(e
 advanced_preview_header = (root / 'src' / 'advanced_preview_host.h').read_text(encoding='utf-8')
 performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
 performance_metrics_cpp = (root / 'src' / 'performance_metrics.cpp').read_text(encoding='utf-8')
+jpeg_fast_decoder = (root / 'src' / 'jpeg_fast_decoder.cpp').read_text(encoding='utf-8')
+jpeg_fast_decoder_header = (root / 'src' / 'jpeg_fast_decoder.h').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
@@ -783,11 +785,22 @@ else:
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
 
-need('ProbeJpegDecodeTraits(path, traits)' in main and
-     'L"JPEG_PREFETCH_DEFER"' in main and
-     'traits.progressive && traits.cmyk' in main and
-     '50000000ull' in main,
-     'ultra-large progressive CMYK JPEG can still occupy neighbour ViewportReady prefetch')
+jpeg_decode_start = main.find('if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"})')
+jpeg_decode_end = main.find('if (fastJpeg.cancelled ||', jpeg_decode_start)
+jpeg_decode_block = main[jpeg_decode_start:jpeg_decode_end] if (
+    jpeg_decode_start >= 0 and jpeg_decode_end > jpeg_decode_start) else ''
+need(jpeg_decode_block and
+     'ProbeJpegDecodeTraits(path, traits)' not in jpeg_decode_block and
+     'fitViewportWidth, fitViewportHeight, backgroundPrefetch' in jpeg_decode_block and
+     'fastJpeg.rejectedPathologicalPrefetch' in jpeg_decode_block and
+     'L"JPEG_PREFETCH_DEFER"' in jpeg_decode_block,
+     'JPEG background prefetch still double-reads the header or cannot reject the slow path in-decoder')
+need('bool rejectedPathologicalPrefetch = false;' in jpeg_fast_decoder_header and
+     'bool rejectPathologicalProgressiveCmyk' in jpeg_fast_decoder_header and
+     'rejectPathologicalProgressiveCmyk && isProgressive && sourceIsCmyk' in jpeg_fast_decoder and
+     'sourcePixels > 50000000ull' in jpeg_fast_decoder and
+     'output.rejectedPathologicalPrefetch = true;' in jpeg_fast_decoder,
+     'libjpeg pathological prefetch gate is not before the non-cancellable start_decompress path')
 
 
 navigate_start = main.find('void Navigate(int direction)')
@@ -798,9 +811,9 @@ need(navigate_block and
      'navigationState_.burstCount >= 2' in navigate_block and
      'kDiscreteTapBurstSettleMs' in navigate_block and
      'navigationTapSettlePending_ = rapidDiscreteTap;' in navigate_block and
-     'navigationTapSettlePending_ = navigationTapSettlePending_ || pathologicalSlowJpeg;' in navigate_block and
-     'LoadCurrent(false, true, navigationTapSettlePending_);' in navigate_block,
-     'rapid manual taps are not coalesced without entering held-key FastView')
+     'PathologicalProgressiveCmykJpeg(files_[currentIndex_])' not in navigate_block and
+     'LoadCurrent(false, true, navigationTapSettlePending_, true);' in navigate_block,
+     'rapid manual taps are not coalesced or normal JPEG taps still pay an eager header probe')
 
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
 settle_block = main[settle:settle + 4800] if settle >= 0 else ''
@@ -824,8 +837,12 @@ else:
          '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in load,
          'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')
     need('bool deferForegroundUntilTapSettle = false' in load and
+         'bool allowPathologicalJpegTapDeferral = false' in load and
+         'allowPathologicalJpegTapDeferral &&' in load and
+         'PathologicalProgressiveCmykJpeg(path)' in load and
+         'ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);' in load and
          'L"NAV_TAP_SETTLE_DEFER"' in load,
-         'rapid discrete taps can still launch a full foreground decode before quiet settle')
+         'rapid taps or slow progressive-CMYK cache misses can still launch heavy decode before quiet settle')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
 # for the complete 200 ms settle window. The retained result must still pass the
