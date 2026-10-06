@@ -81,6 +81,19 @@ if HARNESS_PATH.is_file():
     require("PERF_SUMMARY" in HARNESS,
             "A/B harness no longer consumes process-local PERF_SUMMARY evidence")
 
+GENERATOR_PATH = ROOT / "tools" / "generate_f32_corpus.py"
+require(GENERATOR_PATH.is_file(),
+        "runner-independent F3.2 fallback corpus generator is missing")
+if GENERATOR_PATH.is_file():
+    GENERATOR = GENERATOR_PATH.read_text(encoding="utf-8")
+    try:
+        compile(GENERATOR, str(GENERATOR_PATH), "exec")
+    except SyntaxError as error:
+        require(False, f"F3.2 corpus generator has invalid Python syntax: {error}")
+    require('6000' in GENERATOR and '4000' in GENERATOR and
+            '02_large.png' in GENERATOR and 'icc_profile' in GENERATOR,
+            "F3.2 fallback corpus no longer covers large raster + embedded ICC")
+
 if FAILURES:
     print("DIRECT-NATIVE BENCHMARK CONTRACT FAILED:", *FAILURES, sep="\n- ")
     raise SystemExit(1)
