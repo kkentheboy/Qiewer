@@ -21974,10 +21974,12 @@ void RefreshUiFeedbackTicker() {
         // neighbours, defeating the host's current + 2 retained-record policy.
         // Keep this adaptive and under the shared CPU budget coordinator while
         // allowing the intended small browse ring to survive normal navigation.
-        return std::clamp<size_t>(
-            MaximumCpuCacheBytes() / 3u,
+        const size_t cpuBudget = MaximumCpuCacheBytes();
+        const size_t retainedBudget = std::clamp<size_t>(
+            cpuBudget / 3u,
             160u * 1024u * 1024u,
             256u * 1024u * 1024u);
+        return std::min(cpuBudget, retainedBudget);
     }
 
     void ClearGpuFrameCache() {
@@ -39427,6 +39429,8 @@ void RefreshUiFeedbackTicker() {
 
     void HandlePrefetchFailed() {
         imageCache_.ClearPrefetchNotificationPending(true);
+        // Failure/retirement notification can race a successful cache publish.
+        // The completed selected frame wins before any foreground restart.
         if (NavigationPrefetchHandoffCurrent() && TryCommitNavigationPrefetchHandoff()) {
             return;
         }
