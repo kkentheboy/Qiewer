@@ -34037,12 +34037,33 @@ void RefreshUiFeedbackTicker() {
         }
 
         const std::wstring displayedPath = CurrentSourcePath();
+        const bool firstTargetFrame = navigationAwaitingNewFrame_ &&
+            navigationInputStartedAt_ != 0u && !displayedPath.empty();
         if (!displayedPath.empty()) {
             displayedSourceIdentity_ = (identity && identity->valid)
                 ? *identity : CachedFolderIdentity(displayedPath);
             displayedSourceIdentityPath_ = displayedPath;
         }
         RefreshCurrentImageFileInfo(identity);
+
+        // A progressive draft is real pixels from the selected target even though
+        // it is not yet the authoritative final raster. It therefore owns first
+        // presentation and must close the cheap-fallback race. Leaving
+        // navigationAwaitingNewFrame_ set allowed a late Explorer thumbnail to
+        // replace this better target frame and kept NAV_FEEDBACK_MISS running.
+        if (firstTargetFrame) {
+            navigationAwaitingNewFrame_ = false;
+            KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+            RecordNavigationSlaMetric(
+                fasticc::PerformanceStage::NavigationFirstTarget,
+                navigationFirstTargetMetricRecorded_);
+            fasticc::AppendDiagnosticLog(
+                L"NAV_FIRST_PRESENT",
+                L"source=progressive-draft viewportReady=0 elapsedMs=" +
+                    std::to_wstring(NavigationInputElapsedMs()) +
+                L" generation=" + std::to_wstring(imageLoad_.CurrentGeneration()) +
+                L" path=" + displayedPath);
+        }
 
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
         CancelDelayedLoadOverlay();
