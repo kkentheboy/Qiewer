@@ -1012,6 +1012,53 @@ bool FastJpegDecoderAvailable() noexcept {
 #endif
 }
 
+bool ProbeJpegDecodeTraits(const std::wstring& path, JpegDecodeTraits& traits) noexcept {
+    traits = JpegDecodeTraits{};
+#if !defined(FASTICC_HAVE_LIBJPEG)
+    (void)path;
+    return false;
+#else
+    if (path.empty()) return false;
+#ifdef _WIN32
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"rb") != 0) file = nullptr;
+#else
+    FILE* file = std::fopen(std::filesystem::path(path).string().c_str(), "rb");
+#endif
+    if (!file) return false;
+
+    jpeg_decompress_struct info{};
+    JpegErrorManager errors{};
+    info.err = jpeg_std_error(&errors.base);
+    errors.base.error_exit = JpegErrorExit;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4611)
+#endif
+    if (setjmp(errors.jump)) {
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        traits = JpegDecodeTraits{};
+        return false;
+    }
+    jpeg_create_decompress(&info);
+    jpeg_stdio_src(&info, file);
+    const int headerStatus = jpeg_read_header(&info, TRUE);
+    if (headerStatus == JPEG_HEADER_OK) {
+        traits.width = info.image_width;
+        traits.height = info.image_height;
+        traits.progressive = jpeg_has_multiple_scans(&info) != FALSE;
+        traits.cmyk = info.jpeg_color_space == JCS_CMYK || info.jpeg_color_space == JCS_YCCK;
+    }
+    jpeg_destroy_decompress(&info);
+    std::fclose(file);
+    return headerStatus == JPEG_HEADER_OK && traits.width != 0u && traits.height != 0u;
+#endif
+}
+
 bool DecodeJpegFast(
     const std::wstring& path,
     UINT maximumEdge,
