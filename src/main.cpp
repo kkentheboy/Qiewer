@@ -39614,6 +39614,12 @@ void RefreshUiFeedbackTicker() {
             !imageCache_.IsViewportPrefetchPathInFlight(
                 LogicalCacheKey(navigationPrefetchHandoff_.path),
                 navigationPrefetchHandoff_.prefetchEpoch)) {
+            if (navigationTapSettlePending_) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"NAV_PREFETCH_HANDOFF",
+                    L"prefetch-failed deferred-to-tap-settle path=" + navigationPrefetchHandoff_.path);
+                return;
+            }
             const std::wstring failedPath = navigationPrefetchHandoff_.path;
             ClearNavigationPrefetchHandoff();
             fasticc::AppendDiagnosticLog(
