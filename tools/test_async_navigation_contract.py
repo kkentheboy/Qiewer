@@ -548,6 +548,35 @@ else:
          'elapsed >= 600u' not in feedback_timer and
          '? L"timeout"' not in feedback_timer,
          'live ViewportReady handoff still restarts the same decoder on a wall-clock timeout')
+    # The handoff adopts one exact ViewportReady request identity. Reusing the
+    # same path in a newer prefetch epoch must not keep an older handoff alive.
+    handoff_state_start = main.find('struct NavigationPrefetchHandoff {')
+    handoff_state_end = main.find('void ClearNavigationPrefetchHandoff()', handoff_state_start)
+    handoff_state = main[handoff_state_start:handoff_state_end] if (
+        handoff_state_start >= 0 and handoff_state_end > handoff_state_start) else ''
+    need(handoff_state and
+         'std::uint64_t prefetchEpoch = 0u;' in handoff_state and
+         'NavigationPrefetchHandoff navigationPrefetchHandoff_;' in main and
+         'navigationPrefetchHandoffPath_' not in main and
+         'navigationPrefetchHandoffGeneration_' not in main and
+         'navigationPrefetchHandoffStartedAt_' not in main,
+         'navigation prefetch handoff identity is still split across primitive fields')
+    need('ArmNavigationPrefetchHandoff(requestedPath, generation, targetPrefetchEpoch);' in load,
+         'navigation handoff does not save the exact prefetch epoch it adopted')
+    need(feedback_timer and
+         'LogicalCacheKey(navigationPrefetchHandoff_.path)' in feedback_timer and
+         'navigationPrefetchHandoff_.prefetchEpoch' in feedback_timer and
+         'imageCache_.CurrentPrefetchEpoch()' not in feedback_timer,
+         'navigation miss watchdog can confuse a newer same-path epoch with the adopted handoff request')
+    prefetch_failed_start = main.find('void HandlePrefetchFailed()')
+    prefetch_failed_end = main.find('void ToggleSequencePlayback()', prefetch_failed_start)
+    prefetch_failed = main[prefetch_failed_start:prefetch_failed_end] if (
+        prefetch_failed_start >= 0 and prefetch_failed_end > prefetch_failed_start) else ''
+    need(prefetch_failed and
+         'LogicalCacheKey(navigationPrefetchHandoff_.path)' in prefetch_failed and
+         'navigationPrefetchHandoff_.prefetchEpoch' in prefetch_failed and
+         'imageCache_.CurrentPrefetchEpoch()' not in prefetch_failed,
+         'prefetch failure fallback can confuse a newer same-path epoch with the adopted handoff request')
     need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
          'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
 
@@ -567,6 +596,18 @@ else:
     need(pending_intent_start >= 0 and
          'CancelPendingFullUpgrade();' not in browse_order[pending_intent_start:],
          'Explorer-order navigation replay duplicates LoadCurrent Native/detail cancellation')
+    order_ready_start = browse_order.find('void HandleExplorerOrderReady(')
+    order_ready_end = browse_order.find('std::optional<std::wstring> ExplorerNeighbourPath', order_ready_start)
+    order_ready = browse_order[order_ready_start:order_ready_end] if (
+        order_ready_start >= 0 and order_ready_end > order_ready_start) else ''
+    first_order_mutation = order_ready.find('explorerOrderPending_ = false;')
+    first_pending_replay = order_ready.find('ProcessPendingNavigationIntent();')
+    need(order_ready and first_order_mutation > 0 and first_pending_replay > first_order_mutation and
+         order_ready.find('result->work.serial != explorerOrderPendingSerial_') < first_order_mutation and
+         order_ready.find('result->work.generation != folderBrowse_.CurrentScanGeneration()') < first_order_mutation and
+         order_ready.find('result->work.generation != explorerOrderPendingGeneration_') < first_order_mutation and
+         order_ready.find('!folderBrowse_.CanCommitScan(result->work.ticket)') < first_order_mutation,
+         'late Explorer order result can mutate or replay a newer PendingNavigationIntent before authority rejection')
 
 pipeline_snapshot_start = main.find('void LogPipelineRuntimeSnapshot(')
 pipeline_snapshot_end = main.find('void InvalidateCurrentImageInfoArea()', pipeline_snapshot_start)
