@@ -23,6 +23,9 @@ struct FastJpegDecodeResult {
     // 255 = full ink) so the caller can apply the embedded CMYK ICC profile.
     // RGB-family JPEGs continue to use bgraPixels.
     bool cmyk = false;
+    // Set only when a caller explicitly asks the file decoder to reject the
+    // known non-cancellable ultra-large progressive-CMYK path before start_decompress.
+    bool rejectedPathologicalPrefetch = false;
     bool progressiveDraft = false;
     std::vector<BYTE> bgraPixels;
     std::vector<BYTE> cmykPixels;
@@ -64,7 +67,8 @@ bool DecodeJpegFast(
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft,
     UINT fitViewportWidth,
-    UINT fitViewportHeight);
+    UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk = false);
 
 bool DecodeJpegFastMemory(
     const std::vector<BYTE>& encodedJpeg,
