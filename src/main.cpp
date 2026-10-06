@@ -8240,7 +8240,7 @@ private:
                 // Completion may have raced this cheap-source miss. Give the exact
                 // ViewportReady cache one final chance before changing owners.
                 if (TryCommitNavigationPrefetchHandoff()) return 0;
-                const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
+                const std::wstring fallbackPath = navigationPrefetchHandoff_.path;
                 ClearNavigationPrefetchHandoff();
                 fasticc::AppendDiagnosticLog(
                     L"NAV_PREFETCH_HANDOFF",
@@ -9442,10 +9442,10 @@ private:
                                 if (TryCommitNavigationPrefetchHandoff()) return 0;
                                 const bool targetStillInFlight =
                                     imageCache_.IsViewportPrefetchPathInFlight(
-                                        LogicalCacheKey(navigationPrefetchHandoffPath_),
-                                        imageCache_.CurrentPrefetchEpoch());
+                                        LogicalCacheKey(navigationPrefetchHandoff_.path),
+                                        navigationPrefetchHandoff_.prefetchEpoch);
                                 if (!targetStillInFlight) {
-                                    const std::wstring fallbackPath = navigationPrefetchHandoffPath_;
+                                    const std::wstring fallbackPath = navigationPrefetchHandoff_.path;
                                     ClearNavigationPrefetchHandoff();
                                     fasticc::AppendDiagnosticLog(
                                         L"NAV_PREFETCH_HANDOFF",
@@ -37993,29 +37993,45 @@ void RefreshUiFeedbackTicker() {
         recorded = true;
     }
 
+    struct NavigationPrefetchHandoff {
+        std::wstring path;
+        std::uint64_t generation = 0u;
+        std::uint64_t prefetchEpoch = 0u;
+        ULONGLONG startedAt = 0u;
+    };
+
     void ClearNavigationPrefetchHandoff() {
-        navigationPrefetchHandoffPath_.clear();
-        navigationPrefetchHandoffGeneration_ = 0u;
-        navigationPrefetchHandoffStartedAt_ = 0u;
+        navigationPrefetchHandoff_ = {};
+    }
+
+    void ArmNavigationPrefetchHandoff(
+        const std::wstring& path,
+        std::uint64_t generation,
+        std::uint64_t prefetchEpoch) {
+        navigationPrefetchHandoff_.path = path;
+        navigationPrefetchHandoff_.generation = generation;
+        navigationPrefetchHandoff_.prefetchEpoch = prefetchEpoch;
+        navigationPrefetchHandoff_.startedAt = GetTickCount64();
     }
 
     bool NavigationPrefetchHandoffCurrent() {
-        return navigationPrefetchHandoffGeneration_ != 0u &&
-            navigationPrefetchHandoffGeneration_ == imageLoad_.CurrentGeneration() &&
-            !navigationPrefetchHandoffPath_.empty() &&
-            SamePath(navigationPrefetchHandoffPath_, CurrentSourcePath());
+        return navigationPrefetchHandoff_.generation != 0u &&
+            navigationPrefetchHandoff_.generation == imageLoad_.CurrentGeneration() &&
+            navigationPrefetchHandoff_.prefetchEpoch != 0u &&
+            !navigationPrefetchHandoff_.path.empty() &&
+            SamePath(navigationPrefetchHandoff_.path, CurrentSourcePath());
     }
 
     bool TryCommitNavigationPrefetchHandoff() {
         if (!NavigationPrefetchHandoffCurrent()) return false;
-        const std::wstring path = navigationPrefetchHandoffPath_;
+        const std::wstring path = navigationPrefetchHandoff_.path;
         FileIdentityRecord identity{};
         std::shared_ptr<DecodedImage> image = GetCachedViewportImage(path, &identity);
         if (!image || !RasterReadyForViewport(image)) return false;
         const ULONGLONG now = GetTickCount64();
-        const ULONGLONG elapsed = navigationPrefetchHandoffStartedAt_ != 0u &&
-            now >= navigationPrefetchHandoffStartedAt_
-            ? now - navigationPrefetchHandoffStartedAt_ : 0u;
+        const ULONGLONG elapsed = navigationPrefetchHandoff_.startedAt != 0u &&
+            now >= navigationPrefetchHandoff_.startedAt
+            ? now - navigationPrefetchHandoff_.startedAt : 0u;
         ClearNavigationPrefetchHandoff();
         // Keep speculative workers fenced through the actual first paint. This
         // preserves the no-redecode handoff while preventing already-queued old
@@ -38087,9 +38103,7 @@ void RefreshUiFeedbackTicker() {
             imageCache_.IsViewportPrefetchPathInFlight(
                 LogicalCacheKey(requestedPath), targetPrefetchEpoch);
         if (preserveTargetPrefetch) {
-            navigationPrefetchHandoffPath_ = requestedPath;
-            navigationPrefetchHandoffGeneration_ = generation;
-            navigationPrefetchHandoffStartedAt_ = GetTickCount64();
+            ArmNavigationPrefetchHandoff(requestedPath, generation, targetPrefetchEpoch);
         }
 
         // A completed ViewportReady target is already foreground-quality browse
@@ -39516,9 +39530,9 @@ void RefreshUiFeedbackTicker() {
         }
         if (NavigationPrefetchHandoffCurrent() &&
             !imageCache_.IsViewportPrefetchPathInFlight(
-                LogicalCacheKey(navigationPrefetchHandoffPath_),
-                imageCache_.CurrentPrefetchEpoch())) {
-            const std::wstring failedPath = navigationPrefetchHandoffPath_;
+                LogicalCacheKey(navigationPrefetchHandoff_.path),
+                navigationPrefetchHandoff_.prefetchEpoch)) {
+            const std::wstring failedPath = navigationPrefetchHandoff_.path;
             ClearNavigationPrefetchHandoff();
             fasticc::AppendDiagnosticLog(
                 L"NAV_PREFETCH_HANDOFF", L"fallback reason=prefetch-failed path=" + failedPath);
@@ -59868,9 +59882,7 @@ private:
     fasticc::PendingNavigationIntent pendingNavigationIntent_;
     std::uint64_t settledProxyPromotionGeneration_ = 0u;
     UINT settledProxyPromotionRequestedEdge_ = 0u;
-    std::wstring navigationPrefetchHandoffPath_;
-    std::uint64_t navigationPrefetchHandoffGeneration_ = 0u;
-    ULONGLONG navigationPrefetchHandoffStartedAt_ = 0u;
+    NavigationPrefetchHandoff navigationPrefetchHandoff_;
     bool navigationProcessFeedbackActive_ = false;
     bool navigationAwaitingNewFrame_ = false;
     bool navigationVisualAckPending_ = false;
