@@ -70,9 +70,11 @@ need('const bool sizeChanged =' in advanced_preview_host and
 
 # The host retains current + two non-current 2D records. A 4K HDR/EXR proxy is
 # roughly 78 MiB, so the old 128 MiB ceiling caused immediate neighbour eviction.
-need('MaximumCpuCacheBytes() / 3u' in main and
+need('const size_t cpuBudget = MaximumCpuCacheBytes();' in main and
+     'cpuBudget / 3u' in main and
      '160u * 1024u * 1024u' in main and
-     '256u * 1024u * 1024u' in main,
+     '256u * 1024u * 1024u' in main and
+     'return std::min(cpuBudget, retainedBudget);' in main,
      'AdvancedPreview retained-2D byte budget still defeats its neighbour record policy')
 
 need('navigationVisualAckPending_' in main and
