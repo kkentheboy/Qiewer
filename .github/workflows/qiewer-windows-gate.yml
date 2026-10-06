@@ -53,6 +53,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
           if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
+      - name: Resolve F3.2 real-machine corpus
+        id: f32_corpus
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
+        shell: powershell
+        run: |
+          $jpegName = '115x75cm 拷贝.jpg'
+          $iccName = 'blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
+          $roots = @(
+            'C:\Users\Ken\Desktop',
+            'C:\Users\Ken\OneDrive\Desktop'
+          ) | Select-Object -Unique
+
+          function Find-ExactFixture([string]$name) {
+            foreach ($root in $roots) {
+              if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+              $expected = Join-Path $root ('testfile\' + $name)
+              if (Test-Path -LiteralPath $expected -PathType Leaf) {
+                return (Resolve-Path -LiteralPath $expected).Path
+              }
+              $match = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($match) { return $match.FullName }
+            }
+            return $null
+          }
+
+          $jpeg = Find-ExactFixture $jpegName
+          $icc = Find-ExactFixture $iccName
+          Write-Host "QIEWER_F32_JPEG_FOUND=$([int][bool]$jpeg)"
+          Write-Host "QIEWER_F32_ICC_FOUND=$([int][bool]$icc)"
+          if (-not $jpeg -or -not $icc) {
+            throw 'Required F3.2 real-machine corpus is not visible to this runner session.'
+          }
+          "QIEWER_F32_JPEG=$jpeg" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "QIEWER_F32_ICC=$icc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -265,44 +302,9 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
-      - name: Resolve F3.2 real-machine corpus
-        id: f32_corpus
-        continue-on-error: true
-        shell: powershell
-        run: |
-          $jpegName = '115x75cm 拷贝.jpg'
-          $iccName = 'blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
-          $roots = @(
-            'C:\Users\Ken\Desktop',
-            'C:\Users\Ken\OneDrive\Desktop'
-          ) | Select-Object -Unique
-
-          function Find-ExactFixture([string]$name) {
-            foreach ($root in $roots) {
-              if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-              $expected = Join-Path $root ('testfile\' + $name)
-              if (Test-Path -LiteralPath $expected -PathType Leaf) {
-                return (Resolve-Path -LiteralPath $expected).Path
-              }
-              $match = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if ($match) { return $match.FullName }
-            }
-            return $null
-          }
-
-          $jpeg = Find-ExactFixture $jpegName
-          $icc = Find-ExactFixture $iccName
-          Write-Host "QIEWER_F32_JPEG_FOUND=$([int][bool]$jpeg)"
-          Write-Host "QIEWER_F32_ICC_FOUND=$([int][bool]$icc)"
-          if (-not $jpeg -or -not $icc) {
-            throw 'Required F3.2 real-machine corpus is not visible to this runner session.'
-          }
-          "QIEWER_F32_JPEG=$jpeg" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "QIEWER_F32_ICC=$icc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: F3.2 real-machine Direct-Native A/B (temporary PR59 evidence)
         id: f32_profile
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
         continue-on-error: true
         shell: powershell
         run: |
@@ -320,6 +322,7 @@ jobs:
 
       - name: F3.2 navigation first-frame SLA (temporary PR59 evidence)
         id: f32_navigation
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
         continue-on-error: true
         shell: powershell
         run: |
@@ -334,7 +337,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload F3.2 real-machine evidence
-        if: always() && (steps.f32_profile.outcome != 'skipped' || steps.f32_navigation.outcome != 'skipped')
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.number == 59 && (steps.f32_profile.outcome != 'skipped' || steps.f32_navigation.outcome != 'skipped')
         uses: actions/upload-artifact@v4
         with:
           name: qiewer-f32-real-machine-evidence
@@ -344,7 +347,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_corpus.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure'
         shell: powershell
         run: exit 1
 
