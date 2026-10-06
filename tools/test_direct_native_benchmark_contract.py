@@ -94,6 +94,22 @@ if GENERATOR_PATH.is_file():
             '02_large.png' in GENERATOR and 'icc_profile' in GENERATOR,
             "F3.2 fallback corpus no longer covers large raster + embedded ICC")
 
+INTERACTIVE_RUNNER_PATH = ROOT / "tools" / "run_f32_interactive.ps1"
+require(INTERACTIVE_RUNNER_PATH.is_file(),
+        "interactive F3.2 desktop runner is missing")
+if INTERACTIVE_RUNNER_PATH.is_file():
+    INTERACTIVE_RUNNER = INTERACTIVE_RUNNER_PATH.read_text(encoding="utf-8")
+    require("Session-0 GitHub runner service" in INTERACTIVE_RUNNER,
+            "interactive F3.2 runner no longer rejects Session-0 service execution")
+    require("benchmark_direct_ab.py" in INTERACTIVE_RUNNER and
+            "benchmark_navigation_sla.py" in INTERACTIVE_RUNNER,
+            "interactive F3.2 runner no longer executes both required harnesses")
+
+WORKFLOW = (ROOT / ".github" / "workflows" / "qiewer-windows-gate.yml").read_text(encoding="utf-8")
+require("F3.2 real-machine Direct-Native A/B (temporary PR59 evidence)" not in WORKFLOW and
+        "F3.2 navigation first-frame SLA (temporary PR59 evidence)" not in WORKFLOW,
+        "interactive desktop F3.2 profiling leaked back into the Session-0 Windows Gate")
+
 if FAILURES:
     print("DIRECT-NATIVE BENCHMARK CONTRACT FAILED:", *FAILURES, sep="\n- ")
     raise SystemExit(1)
