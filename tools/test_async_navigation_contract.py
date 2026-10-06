@@ -36,6 +36,17 @@ need('navigationVisualAckPending_' in main and
      'L"NAV_VISUAL_ACK"' in main and
      'navigationAwaitingNewFrame_ = true;' in main,
      'navigation first-frame authority/visual ACK diagnostics are missing')
+
+preview_completion_start = main.find('void HandleAdvancedPreviewCompletion(')
+preview_completion_end = main.find('ULONGLONG NavigationInputElapsedMs()', preview_completion_start)
+preview_completion = main[preview_completion_start:preview_completion_end] if (
+    preview_completion_start >= 0 and preview_completion_end > preview_completion_start) else ''
+need(preview_completion and
+     'source=previewcore2d' in preview_completion and
+     'navigationAwaitingNewFrame_ = false;' in preview_completion and
+     'PerformanceStage::NavigationDisplayLatency' in preview_completion and
+     'KillTimer(hwnd_, kNavigationFeedbackMissTimerId);' in preview_completion,
+     'DeferredPreview2D first-frame commit does not retire navigation authority/timing')
 no_anim = main[main.index('if (!settings_.uiAnimations) {', main.index('void StartNavigationProcessFeedback')):]
 no_anim = no_anim[:no_anim.index('// A new browsing target owns the canvas immediately.')]
 need('navigationAwaitingNewFrame_ = true;' in no_anim and

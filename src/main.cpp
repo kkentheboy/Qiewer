@@ -37671,13 +37671,68 @@ void RefreshUiFeedbackTicker() {
             CancelDelayedLoadOverlay();
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             if (!success || !applied) {
+                const ULONGLONG terminalElapsed = NavigationInputElapsedMs();
+                navigationAwaitingNewFrame_ = false;
+                navigationVisualAckPending_ = false;
+                if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
+                    InvalidateFastBrowseFeedbackSession();
+                }
+                KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+                navigationFeedbackMissSerial_ = 0u;
+                navigationInputQpc_ = 0;
+                navigationInputStartedAt_ = 0u;
+                fasticc::AppendDiagnosticLog(
+                    L"NAV_FIRSTFRAME_TERMINAL",
+                    L"result=failed elapsedMs=" + std::to_wstring(terminalElapsed) +
+                    L" generation=" + std::to_wstring(generation) +
+                    L" path=" + path);
+                // Failure is terminal, not an in-flight blank state. Retire the
+                // stale PreviewCore surface and make the failure explicit.
                 advancedPreviewHost_.HideSurface();
                 SetErrorTitle(error.empty() ? L"无法加载二维预览" : error);
             } else {
-                // Browse2D has just committed the PreviewCore surface for the
-                // current navigation generation. The retained Qiewer raster may
-                // still belong to the previous source, so publish the committed
-                // surface identity separately and keep that raster non-editable.
+                // Browse2D has just committed and rendered the PreviewCore surface
+                // for the current navigation generation. This is the D3D equivalent
+                // of CommitNormalForegroundImage(): end first-frame authority here,
+                // otherwise HDR/EXR remains logically "awaiting" after pixels exist.
+                const ULONGLONG firstPresentElapsed = NavigationInputElapsedMs();
+                navigationAwaitingNewFrame_ = false;
+                if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
+                    InvalidateFastBrowseFeedbackSession();
+                }
+                KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+                navigationFeedbackMissSerial_ = 0u;
+                if (navigationInputQpc_ != 0) {
+                    const std::int64_t nowQpc = fasticc::QueryPerformanceTicks();
+                    if (nowQpc >= navigationInputQpc_) {
+                        fasticc::PerformanceMetrics::Global().RecordTicks(
+                            fasticc::PerformanceStage::NavigationDisplayLatency,
+                            nowQpc - navigationInputQpc_);
+                    }
+                    navigationInputQpc_ = 0;
+                }
+                navigationPresentedSerial_ = navigationActiveSerial_;
+                if (navigationVisualAckPending_) {
+                    navigationVisualAckPending_ = false;
+                    fasticc::AppendDiagnosticLog(
+                        L"NAV_VISUAL_ACK",
+                        L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                        L" source=previewcore2d elapsedMs=" +
+                            std::to_wstring(firstPresentElapsed) +
+                        L" awaitingTarget=0 path=" + path);
+                }
+                fasticc::AppendDiagnosticLog(
+                    L"NAV_FIRST_PRESENT",
+                    L"source=previewcore2d viewportReady=1 elapsedMs=" +
+                        std::to_wstring(firstPresentElapsed) +
+                    L" generation=" + std::to_wstring(generation) +
+                    L" path=" + path);
+                navigationInputStartedAt_ = 0u;
+                FinalizeExpiredNavigationFeedback();
+
+                // The retained Qiewer raster may still belong to the previous
+                // source, so publish the committed surface identity separately
+                // and keep that raster non-editable.
                 const FileIdentityRecord identity = completion->identity;
                 displayedSourceIdentity_ = identity;
                 displayedSourceIdentityPath_ = path;
