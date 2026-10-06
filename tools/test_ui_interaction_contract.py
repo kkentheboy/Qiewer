@@ -454,6 +454,11 @@ require('currentImageMatchesSource_ = true;' in display_loaded and
 require('currentImageMatchesSource_ && !displayedSourceIdentityPath_.empty()' in edit_ready and
         'SamePath(displayedSourceIdentityPath_, files_[currentIndex_])' in edit_ready,
         'edit readiness can accept old presented pixels under a new requested source')
+compare_transfer = block(main, 'bool IsEligibleForCompareTransfer(bool ignoreLease = false) const', 'void ReleaseCompareTransferLease()')
+require('!currentImage_ || !bitmap_ || !currentImageMatchesSource_' in compare_transfer and
+        '!displayedSourceIdentity_.valid' in compare_transfer and
+        '!SamePath(displayedSourceIdentityPath_, path)' in compare_transfer,
+        'Compare transfer can accept stale retained pixels after logical navigation moved to a new source')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
 require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_queue and
