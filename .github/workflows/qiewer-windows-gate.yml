@@ -265,6 +265,42 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
+      - name: Resolve F3.2 real-machine corpus
+        id: f32_corpus
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $jpegName = '115x75cm 拷贝.jpg'
+          $iccName = 'blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
+          $roots = @(
+            'C:\Users\Ken\Desktop',
+            'C:\Users\Ken\OneDrive\Desktop'
+          ) | Select-Object -Unique
+
+          function Find-ExactFixture([string]$name) {
+            foreach ($root in $roots) {
+              if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+              $expected = Join-Path $root ('testfile\' + $name)
+              if (Test-Path -LiteralPath $expected -PathType Leaf) {
+                return (Resolve-Path -LiteralPath $expected).Path
+              }
+              $match = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($match) { return $match.FullName }
+            }
+            return $null
+          }
+
+          $jpeg = Find-ExactFixture $jpegName
+          $icc = Find-ExactFixture $iccName
+          Write-Host "QIEWER_F32_JPEG_FOUND=$([int][bool]$jpeg)"
+          Write-Host "QIEWER_F32_ICC_FOUND=$([int][bool]$icc)"
+          if (-not $jpeg -or -not $icc) {
+            throw 'Required F3.2 real-machine corpus is not visible to this runner session.'
+          }
+          "QIEWER_F32_JPEG=$jpeg" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          "QIEWER_F32_ICC=$icc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: F3.2 real-machine Direct-Native A/B (temporary PR59 evidence)
         id: f32_profile
         continue-on-error: true
@@ -273,17 +309,10 @@ jobs:
           $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $exe) { throw 'Built Qiewer.exe not found for F3.2 profile' }
-
-          $samples = @(
-            'C:\Users\Ken\Desktop\testfile\115x75cm 拷贝.jpg',
-            'C:\Users\Ken\Desktop\testfile\blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
-          )
-          foreach ($sample in $samples) {
-            if (-not (Test-Path -LiteralPath $sample -PathType Leaf)) {
-              throw "Required F3.2 real-machine sample unavailable: $sample"
-            }
+          if (-not $env:QIEWER_F32_JPEG -or -not $env:QIEWER_F32_ICC) {
+            throw 'F3.2 corpus resolver did not publish valid sample paths.'
           }
-
+          $samples = @($env:QIEWER_F32_JPEG, $env:QIEWER_F32_ICC)
           $out = Join-Path $PWD 'out\validation\f32-direct-ab.json'
           New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
           python tools/benchmark_direct_ab.py --exe $exe --repeat 3 --settle-seconds 4.0 --ready-timeout 30 --output $out @samples
@@ -297,12 +326,11 @@ jobs:
           $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
             Select-Object -First 1 -ExpandProperty FullName
           if (-not $exe) { throw 'Built Qiewer.exe not found for navigation SLA profile' }
-          $start = 'C:\Users\Ken\Desktop\testfile\115x75cm 拷贝.jpg'
-          if (-not (Test-Path -LiteralPath $start -PathType Leaf)) {
-            throw "Required navigation SLA start image unavailable: $start"
+          if (-not $env:QIEWER_F32_JPEG) {
+            throw 'F3.2 corpus resolver did not publish the navigation start image.'
           }
           $out = Join-Path $PWD 'out\validation\f32-navigation-sla.json'
-          python tools/benchmark_navigation_sla.py --exe $exe --start-image $start --steps 12 --settle-seconds 3.0 --step-timeout 4.0 --output $out
+          python tools/benchmark_navigation_sla.py --exe $exe --start-image $env:QIEWER_F32_JPEG --steps 12 --settle-seconds 3.0 --step-timeout 4.0 --output $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload F3.2 real-machine evidence
@@ -315,22 +343,8 @@ jobs:
             out/validation/f32-navigation-sla.json
           if-no-files-found: warn
 
-      - name: G5 Soak (temporary PR59 evidence)
-        id: g5_soak
-        continue-on-error: true
-        shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Soak -BuildDir build -ForceSoak
-
-      - name: Upload G5 soak evidence
-        if: always() && steps.g5_soak.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
-        with:
-          name: qiewer-g5-soak-evidence
-          path: out/validation/soak-evidence.json
-          if-no-files-found: warn
-
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_corpus.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure'
         shell: powershell
         run: exit 1
 
