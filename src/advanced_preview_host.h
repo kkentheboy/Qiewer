@@ -232,6 +232,10 @@ private:
     HWND surface_ = nullptr;
     bool surfaceReady_ = false;
     bool initialized_ = false;
+    // During DeferredPreview2D -> DeferredPreview2D navigation the child keeps
+    // the last complete swap-chain frame visible until the target generation
+    // commits. Bridge source authority is still invalidated immediately.
+    bool preserveVisibleSurfaceUntilCommit_ = false;
     // Keep requested holes in owner-client coordinates. Applied holes are
     // surface-local and are rebuilt whenever the D3D child moves or resizes.
     std::vector<ParentOverlayOcclusion> parentOverlayRequested_;
