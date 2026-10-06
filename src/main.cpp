@@ -6454,9 +6454,16 @@ HRESULT DecodeImageFileLegacy(
 
     if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"}) &&
         fasticc::FastJpegDecoderAvailable()) {
-        if (backgroundPrefetch && PathologicalProgressiveCmykJpeg(path)) {
-            fasticc::AppendDiagnosticLog(L"JPEG_PREFETCH_DEFER", L"reason=ultralarge-progressive-cmyk path=" + path);
-            return HRESULT_FROM_WIN32(ERROR_RETRY);
+        if (backgroundPrefetch) {
+            fasticc::JpegDecodeTraits traits{};
+            const bool pathologicalPrefetch = fasticc::ProbeJpegDecodeTraits(path, traits) &&
+                traits.progressive && traits.cmyk &&
+                static_cast<std::uint64_t>(traits.width) * traits.height > 50000000ull;
+            if (pathologicalPrefetch) {
+                fasticc::AppendDiagnosticLog(
+                    L"JPEG_PREFETCH_DEFER", L"reason=ultralarge-progressive-cmyk path=" + path);
+                return HRESULT_FROM_WIN32(ERROR_RETRY);
+            }
         }
         fasticc::FastJpegDecodeResult fastJpeg;
         std::wstring fastJpegError;
