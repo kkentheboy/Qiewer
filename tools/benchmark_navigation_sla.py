@@ -19,6 +19,7 @@ from typing import Any
 
 from benchmark_direct_ab import (
     graceful_shutdown,
+    has_target_source_decode,
     has_viewport_ready,
     lines_for_pid,
     log_size,
@@ -106,6 +107,12 @@ def tagged_count(lines: list[str], tag: str) -> int:
     return sum(needle in line for line in lines)
 
 
+def target_present_count(lines: list[str]) -> int:
+    # Cheap first-frame fallback/PreviewCore commits use NAV_FIRST_PRESENT.
+    # Normal raster commits use the authoritative NAV_PRESENT marker.
+    return tagged_count(lines, "NAV_FIRST_PRESENT") + tagged_count(lines, "NAV_PRESENT")
+
+
 def elapsed_values(lines: list[str], tag: str) -> list[float]:
     out: list[float] = []
     needle = f"[{tag}]"
@@ -145,15 +152,21 @@ def main() -> int:
         raise SystemExit("Qiewer window did not appear")
 
     ready = False
+    ready_signal = ""
     while process.poll() is None and time.perf_counter() < deadline:
         lines = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
-        if has_viewport_ready(lines):
+        if has_viewport_ready(lines, image):
             ready = True
+            ready_signal = "viewport-ready"
+            break
+        if has_target_source_decode(lines, image):
+            ready = True
+            ready_signal = "target-source-decode"
             break
         time.sleep(0.05)
     if not ready:
         graceful_shutdown(process, args.close_timeout)
-        raise SystemExit("initial VIEWPORT_READY timeout")
+        raise SystemExit("initial target decode/ViewportReady timeout")
 
     time.sleep(max(0.0, args.settle_seconds))
     records: list[dict[str, Any]] = []
@@ -162,14 +175,14 @@ def main() -> int:
 
     for index, key in enumerate(directions, start=1):
         before = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
-        before_present = tagged_count(before, "NAV_FIRST_PRESENT")
+        before_present = target_present_count(before)
         before_ack = tagged_count(before, "NAV_VISUAL_ACK")
         post_tap(hwnd, key)
         step_started = time.perf_counter()
         seen = False
         while process.poll() is None and time.perf_counter() - step_started < args.step_timeout:
             lines = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
-            if tagged_count(lines, "NAV_FIRST_PRESENT") > before_present:
+            if target_present_count(lines) > before_present:
                 seen = True
                 break
             time.sleep(0.025)
@@ -216,10 +229,12 @@ def main() -> int:
         "steps": args.steps,
         "validity": validity,
         "shutdown": shutdown_method,
+        "initial_ready_signal": ready_signal,
         "stages": selected,
         "events": {
             "nav_visual_ack_ms": elapsed_values(lines, "NAV_VISUAL_ACK"),
             "nav_first_present_ms": elapsed_values(lines, "NAV_FIRST_PRESENT"),
+            "nav_present_ms": elapsed_values(lines, "NAV_PRESENT"),
         },
         "step_records": records,
         "note": "Measurement-only real-machine evidence; does not replace manual visual acceptance.",
