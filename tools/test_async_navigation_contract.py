@@ -48,6 +48,17 @@ need('owner=prefetch-handoff' in main and
          main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'):
          main.find('const bool quickPreview', main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'))],
      'selected in-flight prefetch does not probe cheap first-frame sources')
+
+first_frame_unavailable_start = main.find('case kMessageNavigationFirstFrameUnavailable: {')
+first_frame_unavailable_end = main.find('case kMessagePrefetchFailed:', first_frame_unavailable_start)
+first_frame_unavailable = main[first_frame_unavailable_start:first_frame_unavailable_end] if (
+    first_frame_unavailable_start >= 0 and first_frame_unavailable_end > first_frame_unavailable_start) else ''
+need(first_frame_unavailable and
+     'if (navigationTapSettlePending_) {' in first_frame_unavailable and
+     'cheap-first-frame-unavailable deferred-to-tap-settle' in first_frame_unavailable and
+     first_frame_unavailable.find('if (navigationTapSettlePending_) {') <
+         first_frame_unavailable.find('ClearNavigationPrefetchHandoff();'),
+     'cheap first-frame miss can bypass rapid-tap settle and steal foreground ownership')
 need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
      'Failure/retirement notification can race a successful cache publish.' in main and
      'The worker may have completed and published the' in main,
