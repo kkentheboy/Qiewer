@@ -786,7 +786,8 @@ need(navigate_block and
      'const bool rapidDiscreteTap =' in navigate_block and
      'navigationState_.burstCount >= 2' in navigate_block and
      'kDiscreteTapBurstSettleMs' in navigate_block and
-     'navigationTapSettlePending_ = rapidDiscreteTap || pathologicalSlowJpeg;' in navigate_block and
+     'navigationTapSettlePending_ = rapidDiscreteTap;' in navigate_block and
+     'navigationTapSettlePending_ = navigationTapSettlePending_ || pathologicalSlowJpeg;' in navigate_block and
      'LoadCurrent(false, true, navigationTapSettlePending_);' in navigate_block,
      'rapid manual taps are not coalesced without entering held-key FastView')
 
