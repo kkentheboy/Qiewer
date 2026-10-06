@@ -265,8 +265,22 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
+      - name: G5 Soak (temporary PR59 evidence)
+        id: g5_soak
+        continue-on-error: true
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Soak -BuildDir build -ForceSoak
+
+      - name: Upload G5 soak evidence
+        if: always() && steps.g5_soak.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qiewer-g5-soak-evidence
+          path: out/validation/soak-evidence.json
+          if-no-files-found: warn
+
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.g5_soak.outcome == 'failure'
         shell: powershell
         run: exit 1
 
