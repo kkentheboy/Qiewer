@@ -53,6 +53,21 @@ need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
      'The worker may have completed and published the' in main,
      'prefetch retirement/failure can discard an already-published ViewportReady result')
 
+# Progressive JPEG's first decoded scan is genuine target pixels. It must close
+# first-frame ownership immediately so a later cheap thumbnail cannot replace it
+# and the miss timer cannot keep reporting a target that is already visible.
+progressive_start = main.find('bool CommitProgressiveDraftAtomic(')
+progressive_end = main.find('void HandleProgressiveDraftReady(', progressive_start)
+progressive_commit = main[progressive_start:progressive_end] if (
+    progressive_start >= 0 and progressive_end > progressive_start) else ''
+need(progressive_commit and
+     'const bool firstTargetFrame = navigationAwaitingNewFrame_' in progressive_commit and
+     'navigationAwaitingNewFrame_ = false;' in progressive_commit and
+     'KillTimer(hwnd_, kNavigationFeedbackMissTimerId);' in progressive_commit and
+     'PerformanceStage::NavigationFirstTarget' in progressive_commit and
+     'source=progressive-draft' in progressive_commit,
+     'progressive JPEG draft does not become authoritative first-frame presentation')
+
 # DeferredPreview2D stale-while-revalidate must preserve the D3D child itself.
 # Invalidating bridge source authority is not permission to reveal the old D2D
 # raster underneath, and EnsureSurface must not ResizeBuffers an unchanged view.
