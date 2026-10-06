@@ -417,6 +417,12 @@ else:
          'advancedPreviewHost_.HideSurface();' in paint and
          'action=retire-previewcore-after-enddraw' in paint,
          'stale PreviewCore surface is not retired strictly after the target raster EndDraw')
+    need('void RetirePreviewSurfaceRasterHandoffOnTerminal(' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"decode-failed")' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"ui-terminal")' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"no-target")' in main and
+         'action=retire-previewcore-on-terminal' in main,
+         'retained PreviewCore surface can survive a terminal raster failure')
     probe_pos = load.find('advancedPreviewHost_.RequestProbe(requestedPath, generation);')
     need(probe_pos > host_reset_pos and
          'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster' in load[max(0, probe_pos-260):probe_pos],

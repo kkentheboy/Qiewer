@@ -34511,6 +34511,7 @@ void RefreshUiFeedbackTicker() {
             navigationAwaitingNewFrame_ = false;
             navigationProcessFeedbackActive_ = false;
             navigationProcessFeedbackStartedAt_ = 0u;
+            RetirePreviewSurfaceRasterHandoffOnTerminal(L"decode-failed");
             // A failed target still needs the directory index so navigation can
             // recover to a neighbouring image. Startup-only auxiliary work may
             // also proceed once the first requested file has conclusively failed.
@@ -34578,6 +34579,7 @@ void RefreshUiFeedbackTicker() {
         navigationAwaitingNewFrame_ = false;
         navigationProcessFeedbackActive_ = false;
         navigationProcessFeedbackStartedAt_ = 0u;
+        RetirePreviewSurfaceRasterHandoffOnTerminal(L"ui-terminal");
         CompleteForegroundLoadOverlays(imageLoad_.CurrentGeneration());
         QueueDeferredFolderScanMessage();
         if (!startupInitialImageRecorded_) QueueDeferredStartupInitialization();
@@ -37854,6 +37856,19 @@ void RefreshUiFeedbackTicker() {
         return now >= navigationInputStartedAt_ ? now - navigationInputStartedAt_ : 0u;
     }
 
+    void RetirePreviewSurfaceRasterHandoffOnTerminal(const wchar_t* reason) {
+        if (!previewSurfaceRasterHandoffPending_ && !retirePreviewSurfaceAfterRasterPaint_) return;
+        previewSurfaceRasterHandoffPending_ = false;
+        retirePreviewSurfaceAfterRasterPaint_ = false;
+        advancedPreviewHost_.HideSurface();
+        advancedPreviewHost_.SetParentOverlayOcclusions({});
+        fasticc::AppendDiagnosticLogVerbose(
+            L"PRESENTATION_BOUNDARY",
+            L"owner=qiewer-raster action=retire-previewcore-on-terminal reason=" +
+                std::wstring(reason ? reason : L"unknown") +
+            L" path=" + CurrentSourcePath());
+    }
+
     void RecordNavigationSlaMetric(
         fasticc::PerformanceStage stage,
         bool& recorded) noexcept {
@@ -38122,6 +38137,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (files_.empty() || currentIndex_ >= files_.size()) {
+            RetirePreviewSurfaceRasterHandoffOnTerminal(L"no-target");
             currentImage_.reset();
             currentImageMatchesSource_ = false;
             ReleaseCurrentImagePresentation();
