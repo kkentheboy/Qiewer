@@ -38727,17 +38727,7 @@ void RefreshUiFeedbackTicker() {
             navigationState_, direction, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
         const bool rapidDiscreteTap = !persistentVisualBurst && previousNavigationTick != 0u && navigationNow >= previousNavigationTick &&
             navigationNow - previousNavigationTick <= kBrowseBurstWindowMs && navigationState_.burstCount >= 2;
-        const bool pathologicalSlowJpeg = !persistentVisualBurst && PathologicalProgressiveCmykJpeg(files_[target]);
-        navigationTapSettlePending_ = rapidDiscreteTap || pathologicalSlowJpeg;
-        if (navigationState_.fast) {
-            navigationTapSettlePending_ = false;
-            ArmBrowseSettleTimer(kBrowseSettleDelayMs);
-        } else if (navigationTapSettlePending_) {
-            ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
-            if (pathologicalSlowJpeg) fasticc::AppendDiagnosticLogVerbose(L"JPEG_NAV_DEFER", L"reason=ultralarge-progressive-cmyk path=" + files_[target]);
-        } else {
-            KillTimer(hwnd_, kBrowseSettleTimerId);
-        }
+        navigationTapSettlePending_ = rapidDiscreteTap;
         // LoadCurrent owns Native/detail cancellation for an accepted navigation.
         // Keep the old RAW/native presentation intact until the target frame is
         // ready. currentImageMatchesSource_ is cleared in LoadCurrent(), so stale
@@ -38763,6 +38753,23 @@ void RefreshUiFeedbackTicker() {
         fasticc::AppendDiagnosticLog(L"NAV_INPUT_ACK",
             L"serial=" + std::to_wstring(navigationActiveSerial_) + L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs()) +
             L" from=" + std::to_wstring(previousIndex) + L" to=" + std::to_wstring(currentIndex_) + L" path=" + files_[currentIndex_]);
+        // Input acceptance is already observable before this optional header-only
+        // JPEG probe. Normal isolated taps keep the existing immediate ViewportReady path.
+        const bool pathologicalSlowJpeg = !persistentVisualBurst &&
+            PathologicalProgressiveCmykJpeg(files_[currentIndex_]);
+        navigationTapSettlePending_ = navigationTapSettlePending_ || pathologicalSlowJpeg;
+        if (navigationState_.fast) {
+            navigationTapSettlePending_ = false;
+            ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        } else if (navigationTapSettlePending_) {
+            ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);
+            if (pathologicalSlowJpeg) {
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"JPEG_NAV_DEFER", L"reason=ultralarge-progressive-cmyk path=" + files_[currentIndex_]);
+            }
+        } else {
+            KillTimer(hwnd_, kBrowseSettleTimerId);
+        }
         fasticc::AppendDiagnosticLogVerbose(
             L"NAV_TARGET_ACCEPTED",
             L"serial=" + std::to_wstring(navigationActiveSerial_) +
