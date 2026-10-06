@@ -39,10 +39,16 @@ for begin, end in (
     assert 'CancelPendingFullUpgrade();' not in body, begin
     assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in body, begin
 
-# Settled GPU warming must use the same forward-hot order as CPU ViewportReady
-# prefetch. Do not let a local +1/-1/+2/-2 array drift from the shared scheduler.
+# GPU warming has its own deliberately narrow near-neighbour authority.
+# Before the 180 ms quiet gate only +/-1 may upload; after settle the order is
+# forward1 -> reverse1 -> forward2 -> reverse2. The wider CPU working set remains
+# independently hardware-adaptive and forward-biased.
 hot_ring = section('size_t WarmSettledBrowseGpuHotRing(', 'void HandlePrefetchReady()')
-assert 'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' in hot_ring
+assert 'const bool quietSettled' in hot_ring
+assert 'warmNow - navigationState_.lastTickMs >= kBrowseExpandedPrefetchSettleMs' in hot_ring
+assert 'std::vector<int>{direction, -direction, direction * 2, -direction * 2}' in hot_ring
+assert 'std::vector<int>{direction, -direction}' in hot_ring
+assert 'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' not in hot_ring
 assert 'const int offsets[]' not in hot_ring
 
 # Full source images use a separate short-lived Native GPU residency slot, so
