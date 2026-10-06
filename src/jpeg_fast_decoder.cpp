@@ -483,6 +483,7 @@ bool DecodeOpenedJpeg(
     const ProgressivePreviewCallback& onProgressiveDraft,
     UINT fitViewportWidth,
     UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk,
     JpegDecodeTrace* trace) {
     ScopedPerformanceStage timing(PerformanceStage::JpegDecode);
     if (trace) {
@@ -579,11 +580,14 @@ bool DecodeOpenedJpeg(
     info.do_block_smoothing = TRUE;
 
     const bool isProgressive = jpeg_has_multiple_scans(&info) != FALSE;
-    const bool useProgressiveStreaming = isProgressive && static_cast<bool>(onProgressiveDraft);
-    if (trace) {
-        trace->progressive = isProgressive;
-        trace->progressiveStreaming = useProgressiveStreaming;
+    if (trace) trace->progressive = isProgressive;
+    if (rejectPathologicalProgressiveCmyk && isProgressive && sourceIsCmyk &&
+        sourcePixels > 50000000ull) {
+        output.rejectedPathologicalPrefetch = true;
+        return false;
     }
+    const bool useProgressiveStreaming = isProgressive && static_cast<bool>(onProgressiveDraft);
+    if (trace) trace->progressiveStreaming = useProgressiveStreaming;
     if (useProgressiveStreaming) {
         info.buffered_image = TRUE;
     }
@@ -1087,11 +1091,12 @@ bool DecodeJpegFast(
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft,
     UINT fitViewportWidth,
-    UINT fitViewportHeight) {
+    UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)path; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
-    (void)fitViewportWidth; (void)fitViewportHeight;
+    (void)fitViewportWidth; (void)fitViewportHeight; (void)rejectPathologicalProgressiveCmyk;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -1133,7 +1138,8 @@ bool DecodeJpegFast(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, fitViewportWidth, fitViewportHeight, &trace);
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight,
+        rejectPathologicalProgressiveCmyk, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
@@ -1208,7 +1214,7 @@ bool DecodeJpegFastMemory(
     JpegDecodeTrace trace{};
     const auto traceTotalStarted = JpegTraceClock::now();
     const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
-        onProgressiveDraft, fitViewportWidth, fitViewportHeight, &trace);
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight, false, &trace);
     trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);
