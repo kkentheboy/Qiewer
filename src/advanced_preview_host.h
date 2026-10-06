@@ -69,8 +69,12 @@ public:
         bool preserveVisibleSurface = false);
     void RequestProbe(const std::wstring& path, std::uint64_t generation);
     bool EnsureSurface(const RECT& viewport, std::wstring& error);
-    void RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
-                         const FileIdentityRecord& identity = {});
+    void RequestBrowse2D(
+        const std::wstring& path,
+        std::uint64_t generation,
+        const FileIdentityRecord& identity = {},
+        std::uint32_t viewportWidth = 0u,
+        std::uint32_t viewportHeight = 0u);
 
     struct Browse2DRetainedRecord {
         LogicalPathKey key;
@@ -78,6 +82,8 @@ public:
         FileIdentityRecord identity{};
         qiewer::preview::Browse2DCpuPayload payload{};
         std::size_t cpuBytes = 0;
+        std::uint32_t sourceWidth = 0;
+        std::uint32_t sourceHeight = 0;
         std::uint64_t lastUse = 0;
     };
 
@@ -196,11 +202,17 @@ private:
         bool stageOnly = false;
         std::optional<qiewer::preview::PreparedPreview> stagedPrepared;
         FileIdentityRecord identity{};
+        std::uint32_t viewportWidth = 0u;
+        std::uint32_t viewportHeight = 0u;
     };
 
     void TrimRetained2DLocked();
-    void StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
-                         const qiewer::preview::Browse2DCpuPayload& payload);
+    void StoreRetained2D(
+        const std::wstring& path,
+        const FileIdentityRecord& identity,
+        const qiewer::preview::Browse2DCpuPayload& payload,
+        std::uint32_t sourceWidth = 0u,
+        std::uint32_t sourceHeight = 0u);
     FileIdentityRecord ResolveWorkerIdentity(const WorkRequest& request) const;
     static FileIdentityRecord QueryWorkerIdentity(const std::wstring& path);
     LogicalPathKey CurrentPathKeySnapshot() const;

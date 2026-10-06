@@ -33,7 +33,7 @@ assert '[int]$CacheRevision = 25' in PS1, "PowerShell script CacheRevision not u
 dispatch = MAIN[MAIN.index('void DispatchDeferredAdvancedPreviewBrowse'):MAIN.index('struct PdfGalleryItemLayout')]
 assert 'Normal browsing is always flat 2D' in dispatch, "normal browse must remain flat 2D"
 assert 'allowAutomaticHdr360' not in dispatch and 'EnterAdvancedPreviewHdrAuto' not in dispatch, "automatic HDR360 switching must be absent"
-assert 'advancedPreviewHost_.RequestBrowse2D(path, generation);' in dispatch, "deferred browse must route to 2D browse mode"
+assert 'advancedPreviewHost_.RequestBrowse2D(' in dispatch and 'browseViewportWidth' in dispatch and 'browseViewportHeight' in dispatch, "deferred browse must route to viewport-bounded 2D browse mode"
 
 # 4. Navigation first-frame contract: Deferred PreviewCore keeps the last
 # complete presentation visible while the new HDR/EXR target prepares. Logical
@@ -55,4 +55,11 @@ assert 'deferredPreviewOwnsPresentation);' in boundary_block, "PreviewCore retar
 assert 'QueueFastBrowseFeedback(path, generation, true)' in load[deferred_branch:], "deferred cold navigation must probe cheap first-frame sources"
 assert boundary < deferred_branch, "first-frame retention must be established before deferred PreviewCore dispatch"
 
-print("PASS: EXR behavior contract (shared thumbnail badge, provider 1.25.0, 2D open mode, no-blank first-frame boundary)")
+ADV_CPP = (ROOT / 'src/advanced_preview_host.cpp').read_text(encoding='utf-8')
+ADV_H = (ROOT / 'src/advanced_preview_host.h').read_text(encoding='utf-8')
+assert 'ConstrainHdrBrowsePayloadToViewport' in ADV_CPP, "HDR/EXR Browse2D lacks a viewport proxy stage"
+assert 'DEFERRED_2D_VIEWPORT_PROXY' in ADV_CPP, "viewport proxy diagnostics missing"
+assert 'viewport_too_small' in ADV_CPP, "retained viewport proxy cannot reject an undersized resize cache hit"
+assert 'sourceWidth' in ADV_H and 'sourceHeight' in ADV_H, "retained Browse2D record lacks source dimensions"
+
+print("PASS: EXR behavior contract (shared thumbnail badge, viewport proxy, no-blank first-frame boundary)")

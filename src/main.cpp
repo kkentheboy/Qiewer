@@ -35441,7 +35441,13 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarState();
         SyncAdvancedPreviewToolbarOcclusion();
         InvalidateImageViewport();
-        advancedPreviewHost_.RequestBrowse2D(path, generation);
+        const RECT browseViewport = ImageCanvasRect();
+        const std::uint32_t browseViewportWidth = static_cast<std::uint32_t>(
+            std::max<LONG>(1, browseViewport.right - browseViewport.left));
+        const std::uint32_t browseViewportHeight = static_cast<std::uint32_t>(
+            std::max<LONG>(1, browseViewport.bottom - browseViewport.top));
+        advancedPreviewHost_.RequestBrowse2D(
+            path, generation, {}, browseViewportWidth, browseViewportHeight);
     }
 
     struct PdfGalleryItemLayout {
