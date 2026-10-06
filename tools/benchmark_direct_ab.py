@@ -41,6 +41,9 @@ DEFAULT_STAGES = (
     "icc_thread_cpu",
     "d2d_upload",
     "first_draw",
+    "navigation_visual_ack",
+    "navigation_first_target",
+    "navigation_viewport_ready",
 )
 EVENT_TAGS = (
     "NAV_CACHE",
