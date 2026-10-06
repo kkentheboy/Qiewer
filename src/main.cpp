@@ -38833,7 +38833,8 @@ void RefreshUiFeedbackTicker() {
         navigationState_ = fasticc::AdvanceBrowseNavigation(
             navigationState_, navigationDirection, navigationNow, kBrowseBurstWindowMs);
         // Direct thumbnail/Home/End navigation is discrete. It must never inherit
-        // the held-key 340 ms settle path.
+        // either the held-key 340 ms settle path or a previous rapid-tap settle.
+        navigationTapSettlePending_ = false;
         KillTimer(hwnd_, kBrowseSettleTimerId);
         navigationInputQpc_ = fasticc::QueryPerformanceTicks();
         navigationInputStartedAt_ = navigationNow;
