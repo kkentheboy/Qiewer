@@ -53,65 +53,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Runner Python is unavailable" }
           if ($version -ne '3.11') { throw "Runner Python 3.11 required, found $version" }
 
-      - name: Resolve F3.2 real-machine corpus
-        id: f32_corpus
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
-        shell: powershell
-        run: |
-          $jpegName = '115x75cm 拷贝.jpg'
-          $iccName = 'blue__01_icc_perceptual_cmyk - 副本 - 副本 - 副本.tif'
-          $roots = @(
-            'C:\Users\Ken\Desktop',
-            'C:\Users\Ken\OneDrive\Desktop',
-            'C:\Users\Ken\Pictures',
-            'C:\Users\Ken\Downloads',
-            'C:\Users\Ken\Documents'
-          ) | Select-Object -Unique
-
-          function Find-ExactFixture([string]$name) {
-            foreach ($root in $roots) {
-              if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-              $expected = Join-Path $root ('testfile\' + $name)
-              if (Test-Path -LiteralPath $expected -PathType Leaf) {
-                return (Resolve-Path -LiteralPath $expected).Path
-              }
-              $match = Get-ChildItem -LiteralPath $root -Filter $name -File -Recurse -ErrorAction SilentlyContinue |
-                Select-Object -First 1
-              if ($match) { return $match.FullName }
-            }
-            return $null
-          }
-
-          $jpeg = Find-ExactFixture $jpegName
-          $icc = Find-ExactFixture $iccName
-          $source = 'user-real'
-          Write-Host "QIEWER_F32_JPEG_FOUND=$([int][bool]$jpeg)"
-          Write-Host "QIEWER_F32_ICC_FOUND=$([int][bool]$icc)"
-
-          if (-not $jpeg -or -not $icc) {
-            $generated = Join-Path $PWD 'out\validation\f32-corpus'
-            New-Item -ItemType Directory -Force -Path $generated | Out-Null
-            python tools/generate_f32_corpus.py --output-dir $generated
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $jpeg = Join-Path $generated '00_start.jpg'
-            $icc = Join-Path $generated '04_icc.tif'
-            $png = Join-Path $generated '02_large.png'
-            foreach ($required in @($jpeg, $icc, $png)) {
-              if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-                throw "Generated F3.2 corpus member missing: $required"
-              }
-            }
-            $source = 'generated-representative'
-          }
-
-          Write-Host "QIEWER_F32_CORPUS_SOURCE=$source"
-          Write-Host "QIEWER_F32_JPEG=$jpeg"
-          Write-Host "QIEWER_F32_ICC=$icc"
-          "QIEWER_F32_CORPUS_SOURCE=$source" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "QIEWER_F32_JPEG=$jpeg" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "QIEWER_F32_ICC=$icc" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-
-
       - name: Setup MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -324,52 +265,8 @@ jobs:
         shell: powershell
         run: ctest --test-dir build --output-on-failure -C Release -LE soak
 
-      - name: F3.2 real-machine Direct-Native A/B (temporary PR59 evidence)
-        id: f32_profile
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
-        continue-on-error: true
-        shell: powershell
-        run: |
-          $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $exe) { throw 'Built Qiewer.exe not found for F3.2 profile' }
-          if (-not $env:QIEWER_F32_JPEG -or -not $env:QIEWER_F32_ICC) {
-            throw 'F3.2 corpus resolver did not publish valid sample paths.'
-          }
-          $samples = @($env:QIEWER_F32_JPEG, $env:QIEWER_F32_ICC)
-          $out = Join-Path $PWD 'out\validation\f32-direct-ab.json'
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $out) | Out-Null
-          python tools/benchmark_direct_ab.py --exe $exe --repeat 3 --settle-seconds 4.0 --ready-timeout 30 --output $out @samples
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: F3.2 navigation first-frame SLA (temporary PR59 evidence)
-        id: f32_navigation
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 59
-        continue-on-error: true
-        shell: powershell
-        run: |
-          $exe = Get-ChildItem -LiteralPath build -Filter Qiewer.exe -File -Recurse |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $exe) { throw 'Built Qiewer.exe not found for navigation SLA profile' }
-          if (-not $env:QIEWER_F32_JPEG) {
-            throw 'F3.2 corpus resolver did not publish the navigation start image.'
-          }
-          $out = Join-Path $PWD 'out\validation\f32-navigation-sla.json'
-          python tools/benchmark_navigation_sla.py --exe $exe --start-image $env:QIEWER_F32_JPEG --steps 12 --settle-seconds 3.0 --step-timeout 4.0 --output $out
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload F3.2 real-machine evidence
-        if: always() && github.event_name == 'pull_request' && github.event.pull_request.number == 59 && (steps.f32_profile.outcome != 'skipped' || steps.f32_navigation.outcome != 'skipped')
-        uses: actions/upload-artifact@v4
-        with:
-          name: qiewer-f32-real-machine-evidence
-          path: |
-            out/validation/f32-direct-ab.json
-            out/validation/f32-navigation-sla.json
-          if-no-files-found: warn
-
       - name: Fail on validation errors
-        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure' || steps.f32_profile.outcome == 'failure' || steps.f32_navigation.outcome == 'failure'
+        if: steps.build.outcome == 'failure' || steps.source_validation.outcome == 'failure' || steps.architecture_documentation.outcome == 'failure' || steps.final_architecture.outcome == 'failure' || steps.ctest.outcome == 'failure'
         shell: powershell
         run: exit 1
 
