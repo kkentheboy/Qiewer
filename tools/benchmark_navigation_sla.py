@@ -177,6 +177,8 @@ def main() -> int:
         before = lines_for_pid(read_log_delta(args.log, baseline), process.pid)
         before_present = target_present_count(before)
         before_ack = tagged_count(before, "NAV_VISUAL_ACK")
+        before_input_ack = tagged_count(before, "NAV_INPUT_ACK")
+        before_target_ack = tagged_count(before, "NAV_TARGET_VISUAL_ACK")
         post_tap(hwnd, key)
         step_started = time.perf_counter()
         seen = False
@@ -192,6 +194,8 @@ def main() -> int:
             "direction": "right" if key == VK_RIGHT else "left",
             "first_present_seen": seen,
             "visual_ack_count_delta": tagged_count(after, "NAV_VISUAL_ACK") - before_ack,
+            "input_ack_count_delta": tagged_count(after, "NAV_INPUT_ACK") - before_input_ack,
+            "target_visual_ack_count_delta": tagged_count(after, "NAV_TARGET_VISUAL_ACK") - before_target_ack,
             "wait_seconds": round(time.perf_counter() - step_started, 4),
         })
         time.sleep(0.12)
@@ -206,6 +210,8 @@ def main() -> int:
     minimum = min(8, args.steps)
     completed = sum(1 for item in records if item["first_present_seen"])
     ack_n = int(selected.get("navigation_visual_ack", {}).get("n", 0))
+    input_ack_n = tagged_count(lines, "NAV_INPUT_ACK")
+    target_ack_n = tagged_count(lines, "NAV_TARGET_VISUAL_ACK")
     first_n = int(selected.get("navigation_first_target", {}).get("n", 0))
     viewport_n = int(selected.get("navigation_viewport_ready", {}).get("n", 0))
 
@@ -214,8 +220,12 @@ def main() -> int:
         validity = "invalid:forced-shutdown"
     elif completed < minimum:
         validity = f"invalid:first-present-steps-{completed}"
+    elif input_ack_n < minimum:
+        validity = f"invalid:input-ack-samples-{input_ack_n}"
     elif ack_n < minimum:
         validity = f"invalid:visual-ack-samples-{ack_n}"
+    elif target_ack_n < minimum:
+        validity = f"invalid:target-visual-ack-samples-{target_ack_n}"
     elif first_n < minimum:
         validity = f"invalid:first-target-samples-{first_n}"
     elif viewport_n < minimum:
@@ -232,7 +242,9 @@ def main() -> int:
         "initial_ready_signal": ready_signal,
         "stages": selected,
         "events": {
+            "nav_input_ack_ms": elapsed_values(lines, "NAV_INPUT_ACK"),
             "nav_visual_ack_ms": elapsed_values(lines, "NAV_VISUAL_ACK"),
+            "nav_target_visual_ack_ms": elapsed_values(lines, "NAV_TARGET_VISUAL_ACK"),
             "nav_first_present_ms": elapsed_values(lines, "NAV_FIRST_PRESENT"),
             "nav_present_ms": elapsed_values(lines, "NAV_PRESENT"),
         },
