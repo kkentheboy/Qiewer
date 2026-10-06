@@ -49,8 +49,8 @@ EVENT_TAGS = (
     "NAV_CACHE",
     "SOURCE_DECODE",
     "SOURCE_DECODE_DONE",
-    "NATIVE_START",
-    "NATIVE_COMMIT",
+    "NATIVE_BEGIN",
+    "UPGRADE",
     "GPU_UPLOAD",
     "VIEWPORT_READY",
     "BENCHMARK_DIRECT_NATIVE",
@@ -141,8 +141,24 @@ def lines_for_pid(text: str, pid: int) -> list[str]:
     return [line for line in text.splitlines() if marker.search(line)]
 
 
-def has_viewport_ready(lines: list[str]) -> bool:
-    return any("[VIEWPORT_READY]" in line for line in lines)
+def _path_in_line(line: str, path: Path) -> bool:
+    return str(path).lower() in line.lower()
+
+
+def has_viewport_ready(lines: list[str], path: Path | None = None) -> bool:
+    if path is None:
+        return any("[VIEWPORT_READY]" in line for line in lines)
+    return any(
+        "[VIEWPORT_READY]" in line and _path_in_line(line, path)
+        for line in lines
+    )
+
+
+def has_target_source_decode(lines: list[str], path: Path) -> bool:
+    return any(
+        "[SOURCE_DECODE_DONE]" in line and _path_in_line(line, path)
+        for line in lines
+    )
 
 
 def close_windows_for_pid(pid: int) -> int:
@@ -195,10 +211,12 @@ def event_counts(lines: list[str]) -> dict[str, int]:
     return {tag.lower(): sum(f"[{tag}]" in line for line in lines) for tag in EVENT_TAGS}
 
 
-def source_decode_times(lines: list[str]) -> list[float]:
+def source_decode_times(lines: list[str], path: Path | None = None) -> list[float]:
     values: list[float] = []
     for line in lines:
         if "[SOURCE_DECODE_DONE]" not in line:
+            continue
+        if path is not None and not _path_in_line(line, path):
             continue
         match = re.search(r"elapsedMs=(\d+(?:\.\d+)?)", line)
         if match:
@@ -228,14 +246,24 @@ def run_one(
     started = time.perf_counter()
     process = subprocess.Popen(command, env=env)
     ready_seen = False
+    ready_signal = ""
     ready_seen_at: float | None = None
     deadline = started + ready_timeout
 
     while process.poll() is None and time.perf_counter() < deadline:
         text = read_log_delta(log_path, baseline)
         pid_lines = lines_for_pid(text, process.pid)
-        if has_viewport_ready(pid_lines):
+        if has_viewport_ready(pid_lines, image):
             ready_seen = True
+            ready_signal = "viewport-ready"
+            ready_seen_at = time.perf_counter()
+            break
+        if has_target_source_decode(pid_lines, image):
+            # Startup does not always emit VIEWPORT_READY even though the target
+            # foreground decode has completed.  Use this only as the live settle
+            # trigger; final validity below still proves the requested A/B path.
+            ready_seen = True
+            ready_signal = "target-source-decode"
             ready_seen_at = time.perf_counter()
             break
         time.sleep(0.05)
@@ -257,7 +285,7 @@ def run_one(
     pid_lines = lines_for_pid(delta, process.pid)
     stages = parse_perf_summary(pid_lines)
     events = event_counts(pid_lines)
-    decode_times = source_decode_times(pid_lines)
+    decode_times = source_decode_times(pid_lines, image)
 
     direct_probe_eligible = any(
         "[BENCHMARK_DIRECT_NATIVE]" in line and
@@ -268,9 +296,16 @@ def run_one(
         "action=foreground-full" in line
         for line in pid_lines)
     direct_marked = direct_probe_eligible and direct_foreground_full
-    native_started = events["native_start"] > 0
-    native_committed = events["native_commit"] > 0
-    source_decoded = events["source_decode_done"] > 0
+    native_started = any(
+        "[NATIVE_BEGIN]" in line and "full=1" in line and _path_in_line(line, image)
+        for line in pid_lines
+    )
+    native_committed = any(
+        "[UPGRADE]" in line and "atomic detail upgrade committed" in line and
+        _path_in_line(line, image)
+        for line in pid_lines
+    )
+    source_decoded = bool(decode_times)
     if not ready_seen:
         validity = "invalid:viewport-ready-timeout"
     elif process.returncode not in (0, None):
@@ -298,7 +333,8 @@ def run_one(
         "pid": process.pid,
         "exit_code": process.returncode,
         "elapsed_seconds": round(elapsed, 4),
-        "viewport_ready_seen": ready_seen,
+        "viewport_ready_seen": has_viewport_ready(pid_lines, image),
+        "ready_signal": ready_signal,
         "shutdown": shutdown_method,
         "validity": validity,
         "events": events,
