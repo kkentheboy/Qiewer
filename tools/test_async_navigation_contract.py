@@ -49,11 +49,12 @@ need(preview_completion and
      'DeferredPreview2D first-frame commit does not retire navigation authority/timing')
 no_anim = main[main.index('if (!settings_.uiAnimations) {', main.index('void StartNavigationProcessFeedback')):]
 no_anim = no_anim[:no_anim.index('// A new browsing target owns the canvas immediately.')]
-need('navigationAwaitingNewFrame_ = true;' in no_anim and
+need('navigationProcessFeedbackActive_ = false;' in no_anim and
+     'navigationAwaitingNewFrame_ = true;' in no_anim and
      'navigationVisualAckPending_ = true;' in no_anim and
      'InvalidateImagePresentation();' in no_anim and
      'navigationAwaitingNewFrame_ = false;' not in no_anim,
-     'disabling UI animations incorrectly disables navigation first-frame authority/visual ACK')
+     'disabling UI animations incorrectly enables navigation chrome or disables first-frame authority/visual ACK')
 
 need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
      'if (!settled)' in browse_runtime and
@@ -376,6 +377,21 @@ else:
     need(route_pos >= 0 and host_reset_pos > route_pos and model_route_pos > host_reset_pos and
          'deferredPreviewOwnsPresentation' in load[host_reset_pos:host_reset_pos + 220],
          'PreviewCore host retarget ordering drifted back onto the pre-route raster hot path')
+
+    need('const bool preserveRasterPreviewSurface =' in load and
+         'advancedPreviewHost_.SurfaceVisible()' in load and
+         'previewSurfaceRasterHandoffPending_ = preserveRasterPreviewSurface;' in load and
+         'deferredPreviewOwnsPresentation || preserveRasterPreviewSurface' in load,
+         'HDR/EXR -> raster owner handoff can still hide PreviewCore before target raster first paint')
+    paint_start = main.find('void Paint()')
+    paint_end = main.find('void DrawSharedPanelChrome(', paint_start)
+    paint = main[paint_start:paint_end] if paint_start >= 0 and paint_end > paint_start else ''
+    need(paint and
+         'retirePreviewSurfaceAfterRasterPaint_' in paint and
+         'fullyPaintedPresentationSerial_ == presentationSerial_' in paint and
+         'advancedPreviewHost_.HideSurface();' in paint and
+         'action=retire-previewcore-after-enddraw' in paint,
+         'stale PreviewCore surface is not retired strictly after the target raster EndDraw')
     probe_pos = load.find('advancedPreviewHost_.RequestProbe(requestedPath, generation);')
     need(probe_pos > host_reset_pos and
          'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster' in load[max(0, probe_pos-260):probe_pos],
