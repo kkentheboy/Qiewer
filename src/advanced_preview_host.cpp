@@ -221,12 +221,14 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
     pbrForceSelectedAsBaseColor_ = false;
     stagedAdvanced_.reset();
     if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();
+    preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;
     bridge_.OnCurrentFileChanged(path, generation);
     // Stale-while-revalidate for navigation: when the next target is another
     // DeferredPreview2D source, keep the already-presented swap-chain pixels
     // physically visible until the new generation commits. The bridge state has
     // already been invalidated, so those pixels carry no current-source authority.
-    if (!preserveVisibleSurface) HideSurface();
+    if (!retainPresentedPixels) HideSurface();
 }
 
 bool AdvancedPreviewHost::EnsureWorker() {
@@ -942,6 +944,9 @@ bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t 
     }
     if (completion.kind == CompletionKind::Advanced) stagedAdvanced_.reset();
     if (!bridge_.Commit(std::move(completion.prepared), currentGeneration, currentPath)) return false;
+    // The target now owns source authority and has a complete prepared surface.
+    // Only here may stale-while-revalidate release the previous swap-chain frame.
+    preserveVisibleSurfaceUntilCommit_ = false;
     RefreshSurfaceVisibility();
     bridge_.Render();
     return true;
@@ -959,6 +964,11 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     const int width = std::max<LONG>(1, viewport.right - viewport.left);
     const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
+    RECT previousClient{};
+    const bool havePreviousClient = GetClientRect(surface_, &previousClient) != FALSE;
+    const bool sizeChanged = !havePreviousClient ||
+        previousClient.right - previousClient.left != width ||
+        previousClient.bottom - previousClient.top != height;
     SetWindowPos(surface_, HWND_BOTTOM, viewport.left, viewport.top, width, height,
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
@@ -969,12 +979,16 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     // after live resize, DPI changes, restore, and first advanced-preview layout.
     ApplyParentOverlayOcclusion();
 
-    if (allowGpuResize) bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+    // ResizeBuffers discards the current swap-chain image. EnsureSurface() is
+    // called on every deferred navigation, so resizing an unchanged viewport
+    // used to erase the retained HDR/EXR frame before the next decode committed.
+    if (allowGpuResize && sizeChanged) {
+        bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+    }
     RefreshSurfaceVisibility();
-    // ResizeBuffers discards the presented back buffer.  Re-present immediately instead of
-    // waiting for the next mouse/key event, otherwise a successfully loaded model can appear
-    // as the Qiewer parent background after a resize/first layout.
-    if (allowGpuResize && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
+    // A real resize discards the presented back buffer. Re-present immediately
+    // when the bridge owns current pixels; unchanged navigation must not touch it.
+    if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
 }
 
 void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
@@ -1109,6 +1123,10 @@ void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int 
 void AdvancedPreviewHost::RefreshSurfaceVisibility() {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     if (!bridge_.SurfaceShouldBeVisible()) {
+        // Source authority is intentionally invalid while a new DeferredPreview2D
+        // target decodes, but presentation authority remains with the last complete
+        // swap-chain frame. Do not expose the stale parent D2D raster underneath.
+        if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;
         ShowWindow(surface_, SW_HIDE);
         return;
     }
@@ -1123,6 +1141,7 @@ void AdvancedPreviewHost::RefreshSurfaceVisibility() {
 }
 
 void AdvancedPreviewHost::HideSurface() {
+    preserveVisibleSurfaceUntilCommit_ = false;
     if (surface_ && IsWindow(surface_)) ShowWindow(surface_, SW_HIDE);
 }
 
