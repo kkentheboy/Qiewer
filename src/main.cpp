@@ -241,6 +241,11 @@ constexpr UINT kFullResolutionStableCommitMs = 200u;
 constexpr UINT kNavigationFeedbackMissMs = 160u;
 constexpr UINT kBrowseExpandedPrefetchSettleMs = 180u;
 constexpr UINT kStartupPresentationFallbackMs = 120u;
+// Cold direct-file launch gets a deliberately cheaper first-frame draft. 1440 px
+// crosses common 24 MP camera JPEGs down to libjpeg-turbo's 1/4 DCT rung while
+// remaining visually useful on a 4K Fit canvas; the real ViewportReady decode is
+// scheduled only after that first frame has been presented.
+constexpr UINT kStartupFirstFramePreviewEdge = 1440u;
 constexpr UINT kSettingsDebounceMs = 420;
 constexpr UINT kToolbarAutoHideDurationMs = 400;
 constexpr UINT kToolbarAutoShowDurationMs = 200;
@@ -32488,9 +32493,28 @@ void RefreshUiFeedbackTicker() {
         }
         const bool preferRasterCompanion = settings_.preferRasterCompanion &&
             settings_.browseSortMode != static_cast<int>(fasticc::BrowseSortMode::FollowExplorer);
+        // A cold direct-file launch used to predecode at the hidden window's
+        // provisional Fit edge (1780 px in the 4K acceptance trace), then decode
+        // the same source again once the real viewport became 3786x2000. Keep one
+        // resolver authority, but make its cold-launch result a genuine first-frame
+        // draft. The existing post-paint quality lane will replace it with the
+        // exact ViewportReady result without blocking initial presentation.
+        const bool coldLaunchFirstFrame =
+            startupHasInitialPath_ && !startupInitialImageRecorded_ && !IsWindowVisible(hwnd_);
+        const UINT normalPreviewEdge = ForegroundPreviewEdgeForPath(requestedPath);
+        const UINT initialPreviewEdge = coldLaunchFirstFrame
+            ? std::min<UINT>(normalPreviewEdge, kStartupFirstFramePreviewEdge)
+            : normalPreviewEdge;
+        if (coldLaunchFirstFrame && fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"STARTUP_FIRST_FRAME",
+                L"phase=queue edge=" + std::to_wstring(initialPreviewEdge) +
+                L" normalEdge=" + std::to_wstring(normalPreviewEdge) +
+                L" path=" + requestedPath);
+        }
         folderBrowse_.QueueInitialPathRequest(InitialPathResolveRequest{
             generation, ticket, requestedPath, preferRasterCompanion,
-            monitorProfilePath_, ForegroundPreviewEdgeForPath(requestedPath)});
+            monitorProfilePath_, initialPreviewEdge});
     }
 
     void CommitPredecodedInitialImage(

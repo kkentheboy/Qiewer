@@ -2133,6 +2133,13 @@ def main() -> int:
     run_4529 = extract_function(main_cpp, "int Run(")
     if "StartInitialPathResolve(startupPath)" not in run_4529 or "std::wstring startupPath = initialPath" not in run_4529:
         failures.append("4.5.30 initial path resolution is not fully backgrounded")
+    startup_resolve_4529 = extract_function(main_cpp, "void StartInitialPathResolve(")
+    if "constexpr UINT kStartupFirstFramePreviewEdge = 1440u;" not in main_cpp or \
+            "coldLaunchFirstFrame" not in startup_resolve_4529 or \
+            "startupHasInitialPath_ && !startupInitialImageRecorded_ && !IsWindowVisible(hwnd_)" not in startup_resolve_4529 or \
+            "std::min<UINT>(normalPreviewEdge, kStartupFirstFramePreviewEdge)" not in startup_resolve_4529 or \
+            "monitorProfilePath_, initialPreviewEdge" not in startup_resolve_4529:
+        failures.append("startup direct-file first frame is no longer a bounded draft before exact ViewportReady")
 
 
     # 4.5.30 final transaction/chunk-preserving PNG regressions.
