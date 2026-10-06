@@ -667,6 +667,14 @@ need(commit_present and
      'NAV_PRESENT is not emitted from the authoritative bitmap-commit point')
 need('imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));' in commit_present,
      'bitmap commit does not bind the cache centre to the newly presented path')
+cooperative_start = main.find('bool ShouldUseCooperativePresentation(')
+cooperative_end = main.find('bool BeginCooperativeForegroundPresentation(', cooperative_start)
+cooperative = main[cooperative_start:cooperative_end] if (
+    cooperative_start >= 0 and cooperative_end > cooperative_start) else ''
+need(cooperative and
+     'if (image->displayProxy && RasterReadyForViewport(image)) return false;' in cooperative and
+     'WM_TIMER turns a ~5-15 ms upload into 100-300+ ms' in cooperative,
+     'ViewportReady first frames can still be stretched across cooperative WM_TIMER uploads')
 need(main.count('L"NAV_PRESENT"') == 1,
      'NAV_PRESENT is duplicated outside the authoritative bitmap-commit point')
 need('L"NAV_PAINT"' in main and
