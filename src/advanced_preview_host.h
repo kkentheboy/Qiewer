@@ -88,6 +88,7 @@ public:
         std::uint32_t viewportWidth = 0u,
         std::uint32_t viewportHeight = 0u);
     bool Browse2DStageInFlight(const std::wstring& path) const;
+    void CancelBrowse2DStage();
 
     struct Browse2DRetainedRecord {
         LogicalPathKey key;
