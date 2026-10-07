@@ -38170,6 +38170,24 @@ void RefreshUiFeedbackTicker() {
                 navigationCachedViewport.reset();
                 navigationCachedIdentity = {};
             }
+            if (!navigationCachedViewport && IsRawExtension(requestedPath)) {
+                // RAW neighbour prefetch may already hold a trusted embedded
+                // preview that is slightly below strict ViewportReady quality on
+                // a 4K Fit canvas. Present those real target pixels immediately
+                // instead of re-running RAW_FG from byte zero; post-first-paint
+                // promotion owns the bounded quality replacement.
+                navigationCachedViewport =
+                    GetCachedRawFirstFrame(requestedPath, &navigationCachedIdentity);
+                if (navigationCachedViewport) {
+                    fasticc::AppendDiagnosticLog(
+                        L"RAW_NAV_HANDOFF",
+                        L"source=retained-preview viewportReady=0 edge=" +
+                            std::to_wstring(std::max(
+                                navigationCachedViewport->width,
+                                navigationCachedViewport->height)) +
+                        L" path=" + requestedPath);
+                }
+            }
             if (navigationCachedViewport && IsRawExtension(requestedPath) &&
                 navigationCachedViewport->fromRawPreview) {
                 const UINT sourceEdge = std::max(
@@ -58743,6 +58761,33 @@ void StartCustomCompression() {
             static_cast<UINT>(std::max<LONG>(1, viewport.bottom - viewport.top));
         return GetCachedViewportImage(
             path, currentIdentity, viewportWidth, viewportHeight, identityOut);
+    }
+
+    std::shared_ptr<DecodedImage> GetCachedRawFirstFrame(
+        const std::wstring& path,
+        FileIdentityRecord* identityOut = nullptr) {
+        if (!IsRawExtension(path)) {
+            if (identityOut) *identityOut = {};
+            return nullptr;
+        }
+        const FileIdentityRecord currentIdentity = CachedFolderIdentity(path);
+        if (!currentIdentity.valid) {
+            if (identityOut) *identityOut = {};
+            return nullptr;
+        }
+        const LogicalPathKey cacheKey = LogicalCacheKey(path);
+        const fasticc::CpuProxyLookupResult proxy =
+            imageCache_.LookupInteractiveDisplayProxy(cacheKey, currentIdentity);
+        if (!proxy.image || !proxy.identity.valid ||
+            !SameFileIdentity(currentIdentity, proxy.identity) ||
+            !proxy.image->fromRawPreview ||
+            !imageCache_.CanReuseRawPreview(
+                cacheKey, proxy.identity, kFastBrowsePreviewEdge)) {
+            if (identityOut) *identityOut = {};
+            return nullptr;
+        }
+        if (identityOut) *identityOut = proxy.identity;
+        return proxy.image;
     }
 
     std::shared_ptr<DecodedImage> GetCachedImage(

@@ -1046,6 +1046,22 @@ need('L"NAV_INPUT_ACK"' in main and 'L"generation="' in main and 'L"direction="'
 need('targetVisualSource' in main and 'L"raw-preview"' in main and 'L"NAV_TARGET_VISUAL_ACK"' in main,
      'target visual acknowledgement cannot distinguish RAW preview presentation')
 
+load_current_start = main.find('void LoadCurrent(')
+load_current_end = main.find('void Navigate(int direction)', load_current_start)
+if load_current_start < 0 or load_current_end < 0:
+    failures.append('LoadCurrent missing for RAW first-frame handoff contract')
+else:
+    load_current = main[load_current_start:load_current_end]
+    need('GetCachedRawFirstFrame(requestedPath, &navigationCachedIdentity)' in load_current,
+         'RAW retained preview is not promoted directly into navigation first-frame handoff')
+    need('L"RAW_NAV_HANDOFF"' in load_current,
+         'RAW first-frame cache promotion lacks production diagnostics')
+
+need('std::shared_ptr<DecodedImage> GetCachedRawFirstFrame(' in main and
+     'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
+     'CanReuseRawPreview(' in main,
+     'RAW first-frame cache helper must reuse only trusted retained preview authority')
+
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')
     for failure in failures:
