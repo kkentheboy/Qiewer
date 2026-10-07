@@ -59158,8 +59158,35 @@ void StartCustomCompression() {
             L" ahead=" + std::to_wstring(horizon.ahead) +
             L" behind=" + std::to_wstring(horizon.behind) +
             L" count=" + std::to_wstring(candidates.size()));
-        // Folder browsing prefetch is always viewport-bounded; edge=0 is reserved
-        // for the isolated detail/full upgrade lane only.
+        // DeferredPreview2D is intentionally excluded from the generic raster
+        // prefetch workers. Warm only the nearest HDR/EXR/PIC neighbour through
+        // AdvancedPreviewHost itself so foreground and speculative decode share
+        // one latest-wins worker, one retained cache, and one identity contract.
+        if (!navigationState_.fast && navigationHeldKey_ == 0 &&
+            !imageLoad_.IsForegroundActive() && !advancedPreviewBrowsePending_) {
+            const auto staged = std::find_if(
+                candidates.begin(), candidates.end(),
+                [&](const std::wstring& candidate) {
+                    return !SamePath(candidate, CurrentSourcePath()) &&
+                        HasExtension(candidate, {L".hdr", L".pic", L".exr"}) &&
+                        qiewer::integration::DecideBrowseRoute(candidate, false).route ==
+                            qiewer::integration::BrowseRoute::DeferredPreview2D;
+                });
+            if (staged != candidates.end()) {
+                const RECT browseViewport = ImageCanvasRect();
+                const std::uint32_t browseViewportWidth = static_cast<std::uint32_t>(
+                    std::max<LONG>(1, browseViewport.right - browseViewport.left));
+                const std::uint32_t browseViewportHeight = static_cast<std::uint32_t>(
+                    std::max<LONG>(1, browseViewport.bottom - browseViewport.top));
+                advancedPreviewHost_.RequestBrowse2DStage(
+                    *staged, imageLoad_.CurrentGeneration(),
+                    CachedFolderIdentity(*staged),
+                    browseViewportWidth, browseViewportHeight);
+            }
+        }
+
+        // Folder browsing raster prefetch is always viewport-bounded; edge=0 is
+        // reserved for the isolated detail/full upgrade lane only.
         EnqueuePrefetchCandidates(candidates, false, ForegroundPreviewEdge(), false);
     }
 
