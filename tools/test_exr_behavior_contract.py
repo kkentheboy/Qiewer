@@ -86,6 +86,10 @@ assert 'DEFERRED_2D_PREFETCH' in ADV_CPP, "PreviewCore neighbour staging diagnos
 assert 'request.stageOnly' in ADV_CPP and 'StoreRetained2D(' in ADV_CPP, "staged Browse2D must populate the retained CPU cache"
 assert 'advancedPreviewHost_.RequestBrowse2DStage(' in MAIN, "folder prefetch does not warm DeferredPreview2D neighbours"
 assert 'HasExtension(candidate, {L".hdr", L".pic", L".exr"})' in MAIN, "PreviewCore neighbour warmup must stay scoped to HDR/EXR/PIC"
+completion_start = MAIN.index('void HandleAdvancedPreviewCompletion')
+completion_end = MAIN.index('ULONGLONG NavigationInputElapsedMs()', completion_start)
+completion = MAIN[completion_start:completion_end]
+assert 'SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, 16u, nullptr)' in completion, "PreviewCore viewport-ready commit must resume settled neighbour warmup"
 
 assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
 assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
