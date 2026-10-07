@@ -419,10 +419,12 @@ else:
     need('result->pixelProvenance = ThumbnailPixelProvenance::ExplorerCache;' in feedback_worker and
          'result->mayContainBakedBadge = false;' in feedback_worker,
          'safe Explorer rapid feedback does not carry explicit pixel provenance')
-    need('const bool transientHeavy = request.firstFrameFallback ||' in feedback_worker and
+    need('const bool boundedFirstFrameSupported =' in feedback_worker and
+         'request.firstFrameFallback && (rawFastTarget || deferredPreview2D)' in feedback_worker and
          'IsPsdExtension(request.path)' in feedback_worker and
+         '(request.firstFrameFallback && !boundedFirstFrameSupported)' in feedback_worker and
          'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker,
-         'rapid/first-frame PSD, DeferredPreview2D, or discrete fallback can fall through to generic DecodePath')
+         'fast feedback no longer keeps ordinary/PSD work cheap-only while allowing bounded RAW/DeferredPreview2D first frames')
     need('result->fastBrowseDirection = request.direction;' in feedback_worker and
          'result->fastBrowseRequestedAt = request.requestedAt;' in feedback_worker and
          'session != fastBrowseFeedbackSession_.load' in feedback_worker and
