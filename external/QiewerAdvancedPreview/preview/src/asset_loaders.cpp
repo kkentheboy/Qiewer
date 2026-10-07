@@ -19,6 +19,7 @@
 #include <memory>
 #include <new>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,6 +29,7 @@
 #include <ImfFrameBuffer.h>
 #include <ImfChannelList.h>
 #include <ImfNamespace.h>
+#include <ImfThreading.h>
 #include <ImfEnvmapAttribute.h>
 
 namespace qiewer::preview {
@@ -809,6 +811,17 @@ static bool HeaderHasLatLongEnvmap(const OPENEXR_IMF_NAMESPACE::Header& header) 
     return attr && attr->value()==OPENEXR_IMF_NAMESPACE::ENVMAP_LATLONG;
 }
 
+static void ConfigureOpenExrThreads() noexcept {
+    static const bool configured = []() noexcept {
+        const unsigned hardwareThreads = std::thread::hardware_concurrency();
+        const unsigned desired = std::clamp<unsigned>(
+            hardwareThreads ? hardwareThreads / 2u : 4u, 2u, 6u);
+        OPENEXR_IMF_NAMESPACE::setGlobalThreadCount(static_cast<int>(desired));
+        return true;
+    }();
+    (void)configured;
+}
+
 static bool IsHdrColorChannel(const OPENEXR_IMF_NAMESPACE::Channel* channel) noexcept {
     return channel && (channel->type == OPENEXR_IMF_NAMESPACE::HALF ||
         channel->type == OPENEXR_IMF_NAMESPACE::FLOAT) &&
@@ -861,6 +874,7 @@ static void MaybeDumpExrCpuReference(const HdrImageData& image) noexcept {
 
 static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstring& error, const pbr::CancelFn& cancelled) {
     try {
+        ConfigureOpenExrThreads();
         const std::string utf8 = WideToUtf8(path);
         OPENEXR_IMF_NAMESPACE::InputFile file(utf8.c_str());
         const auto& header = file.header();
@@ -1011,6 +1025,143 @@ static bool LoadRadianceHdr(const std::wstring&path,HdrImageData&out,std::wstrin
         for(int sy=0;sy<info.height;++sy){if((sy&15)==0&&cancelled&&cancelled()){out={};error=L"HDR 解码已取消。";return false;}if(!DecodeRadianceScanline(f,info.width,scan)){error=L"HDR RGBE 像素数据损坏或截断。";return false;}int dy=info.flipY?(info.height-1-sy):sy;for(int sx=0;sx<info.width;++sx){int dx=info.flipX?(info.width-1-sx):sx;const uint8_t*r=&scan[(size_t)sx*4u];float rf=0,gf=0,bf=0;if(r[3]){float scale=std::ldexp(1.0f,(int)r[3]-(128+8));rf=std::min(65504.0f,r[0]*scale);gf=std::min(65504.0f,r[1]*scale);bf=std::min(65504.0f,r[2]*scale);}size_t di=((size_t)dy*info.width+dx)*4u;out.rgba16[di]=XMConvertFloatToHalf(rf);out.rgba16[di+1]=XMConvertFloatToHalf(gf);out.rgba16[di+2]=XMConvertFloatToHalf(bf);out.rgba16[di+3]=0x3c00u;}}
         const double ratio=(double)info.width/(double)info.height;out.explicitEquirectangular=false;out.suggestedEquirectangular=std::abs(ratio-2.0)<0.08;return true;
     }catch(const std::bad_alloc&){error=L"HDR 解码内存不足。";return false;}catch(...){error=L"HDR 解码失败。";return false;}
+}
+
+
+static bool LoadRadianceHdrBounded(const std::wstring& path, std::uint32_t maximumEdge,
+                                   HdrImageData& out, int& sourceWidth, int& sourceHeight,
+                                   std::wstring& error, const pbr::CancelFn& cancelled) {
+    try {
+        std::ifstream f(fs::path(path), std::ios::binary);
+        if (!f) { error=L"无法打开 HDR 文件。"; return false; }
+        RadianceInfo info;
+        if (!ParseRadianceHeader(f, info, error)) return false;
+        const uint64_t pixels=static_cast<uint64_t>(info.width)*static_cast<uint64_t>(info.height);
+        if (!pixels || pixels>kMaxHdrPreviewPixels) { error=L"HDR 尺寸或内存需求过大。"; return false; }
+        if (cancelled && cancelled()) { error=L"HDR 解码已取消。"; return false; }
+
+        sourceWidth=info.width;
+        sourceHeight=info.height;
+        const std::uint32_t edge=std::max<std::uint32_t>(1u, maximumEdge);
+        const double scale=std::min(1.0, static_cast<double>(edge) /
+            static_cast<double>(std::max(info.width, info.height)));
+        const int outWidth=std::max(1, static_cast<int>(std::lround(info.width*scale)));
+        const int outHeight=std::max(1, static_cast<int>(std::lround(info.height*scale)));
+
+        out={};
+        out.width=outWidth;
+        out.height=outHeight;
+        out.sourcePath=path;
+        out.rgba16.assign(static_cast<size_t>(outWidth)*static_cast<size_t>(outHeight)*4u, 0u);
+        for (size_t i=0; i<static_cast<size_t>(outWidth)*static_cast<size_t>(outHeight); ++i) {
+            out.rgba16[i*4u+3u]=0x3c00u;
+        }
+
+        // Radiance RGBE is a sequential scanline format. We still consume every
+        // compressed row, but only convert/store the rows and columns that the
+        // bounded proxy actually needs. This avoids millions of ldexp/half
+        // conversions and the full-resolution float16 allocation on navigation.
+        std::vector<int> outputRowForScanline(static_cast<size_t>(info.height), -1);
+        for (int oy=0; oy<outHeight; ++oy) {
+            const int displayY=std::min(info.height-1,
+                static_cast<int>((static_cast<int64_t>(oy)*info.height)/outHeight));
+            const int fileY=info.flipY ? (info.height-1-displayY) : displayY;
+            outputRowForScanline[static_cast<size_t>(fileY)]=oy;
+        }
+
+        std::vector<uint8_t> scan;
+        for (int sy=0; sy<info.height; ++sy) {
+            if ((sy&15)==0 && cancelled && cancelled()) {
+                out={}; error=L"HDR 解码已取消。"; return false;
+            }
+            if (!DecodeRadianceScanline(f, info.width, scan)) {
+                out={}; error=L"HDR RGBE 像素数据损坏或截断。"; return false;
+            }
+            const int oy=outputRowForScanline[static_cast<size_t>(sy)];
+            if (oy<0) continue;
+            for (int ox=0; ox<outWidth; ++ox) {
+                const int displayX=std::min(info.width-1,
+                    static_cast<int>((static_cast<int64_t>(ox)*info.width)/outWidth));
+                const int sx=info.flipX ? (info.width-1-displayX) : displayX;
+                const uint8_t* r=&scan[static_cast<size_t>(sx)*4u];
+                float rf=0.0f,gf=0.0f,bf=0.0f;
+                if (r[3]) {
+                    const float rgbeScale=std::ldexp(1.0f, static_cast<int>(r[3])-(128+8));
+                    rf=std::min(65504.0f, r[0]*rgbeScale);
+                    gf=std::min(65504.0f, r[1]*rgbeScale);
+                    bf=std::min(65504.0f, r[2]*rgbeScale);
+                }
+                const size_t di=(static_cast<size_t>(oy)*static_cast<size_t>(outWidth)+
+                    static_cast<size_t>(ox))*4u;
+                out.rgba16[di]=XMConvertFloatToHalf(rf);
+                out.rgba16[di+1u]=XMConvertFloatToHalf(gf);
+                out.rgba16[di+2u]=XMConvertFloatToHalf(bf);
+            }
+        }
+        const double ratio=static_cast<double>(info.width)/static_cast<double>(info.height);
+        out.explicitEquirectangular=false;
+        out.suggestedEquirectangular=std::abs(ratio-2.0)<0.08;
+        return true;
+    } catch (const std::bad_alloc&) {
+        out={}; error=L"HDR 解码内存不足。"; return false;
+    } catch (...) {
+        out={}; error=L"HDR 解码失败。"; return false;
+    }
+}
+
+bool LoadHdrImageBounded(const std::wstring& path, std::uint32_t maximumEdge,
+                         HdrImageData& out, int& sourceWidth, int& sourceHeight,
+                         std::wstring& formatLabel, std::wstring& error,
+                         const pbr::CancelFn& cancelled) {
+    gHdrDecodeCount.fetch_add(1, std::memory_order_relaxed);
+    sourceWidth=0;
+    sourceHeight=0;
+    const std::wstring ext=LowerExt(path);
+    if (ext==L".hdr" || ext==L".pic") {
+        formatLabel=L"HDR";
+        return LoadRadianceHdrBounded(
+            path, maximumEdge, out, sourceWidth, sourceHeight, error, cancelled);
+    }
+    if (ext==L".exr") {
+        formatLabel=L"EXR";
+        if (!LoadExrFile(path, out, error, cancelled)) return false;
+        sourceWidth=out.width;
+        sourceHeight=out.height;
+        const std::uint32_t edge=std::max<std::uint32_t>(1u, maximumEdge);
+        const int sourceEdge=std::max(out.width, out.height);
+        if (sourceEdge<=static_cast<int>(edge)) return true;
+
+        const double scale=static_cast<double>(edge)/static_cast<double>(sourceEdge);
+        const int width=std::max(1, static_cast<int>(std::lround(out.width*scale)));
+        const int height=std::max(1, static_cast<int>(std::lround(out.height*scale)));
+        HdrImageData proxy;
+        proxy.width=width;
+        proxy.height=height;
+        proxy.sourcePath=out.sourcePath;
+        proxy.explicitEquirectangular=out.explicitEquirectangular;
+        proxy.suggestedEquirectangular=out.suggestedEquirectangular;
+        proxy.rgba16.resize(static_cast<size_t>(width)*static_cast<size_t>(height)*4u);
+        for (int y=0; y<height; ++y) {
+            if ((y&15)==0 && cancelled && cancelled()) {
+                out={}; error=L"EXR 解码已取消。"; return false;
+            }
+            const int sy=std::min(out.height-1,
+                static_cast<int>((static_cast<int64_t>(y)*out.height)/height));
+            for (int x=0; x<width; ++x) {
+                const int sx=std::min(out.width-1,
+                    static_cast<int>((static_cast<int64_t>(x)*out.width)/width));
+                const size_t src=(static_cast<size_t>(sy)*static_cast<size_t>(out.width)+
+                    static_cast<size_t>(sx))*4u;
+                const size_t dst=(static_cast<size_t>(y)*static_cast<size_t>(width)+
+                    static_cast<size_t>(x))*4u;
+                std::memcpy(proxy.rgba16.data()+dst, out.rgba16.data()+src, 4u*sizeof(std::uint16_t));
+            }
+        }
+        out=std::move(proxy);
+        return true;
+    }
+    error=L"不支持的 HDR 图像格式。";
+    return false;
 }
 
 bool LoadHdrImage(const std::wstring&path,HdrImageData&out,std::wstring&formatLabel,std::wstring&error,const pbr::CancelFn& cancelled){
