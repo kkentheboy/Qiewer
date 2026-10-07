@@ -90,6 +90,10 @@ completion_start = MAIN.index('void HandleAdvancedPreviewCompletion')
 completion_end = MAIN.index('ULONGLONG NavigationInputElapsedMs()', completion_start)
 completion = MAIN[completion_start:completion_end]
 assert 'SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, 16u, nullptr)' in completion, "PreviewCore viewport-ready commit must resume settled neighbour warmup"
+assert 'Browse2DStageInFlight' in ADV_H and 'Browse2DStageInFlight' in ADV_CPP, "EXR exact-target stage handoff state missing"
+assert 'event=handoff-preserved' in ADV_CPP, "EXR navigation must preserve an exact in-flight PreviewCore stage"
+assert 'event=handoff-wait' in completion or 'event=handoff-wait' in MAIN, "foreground EXR dispatch must wait for the exact staged target"
+assert 'event=handoff-complete' in completion, "staged EXR completion must resume foreground presentation"
 
 assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
 assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
