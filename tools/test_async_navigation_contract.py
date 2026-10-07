@@ -107,14 +107,14 @@ need('const bool sizeChanged =' in advanced_preview_host and
      'if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible())' in advanced_preview_host,
      'EnsureSurface can still discard the retained swap-chain via redundant ResizeBuffers')
 
-# The host retains current + two non-current 2D records. A 4K HDR/EXR proxy is
-# roughly 78 MiB, so the old 128 MiB ceiling caused immediate neighbour eviction.
+# The host now retains a +/-2 non-current hot ring. A 4K HDR/EXR proxy is
+# commonly 50-80 MiB, so the owner needs more than the old 160-256 MiB envelope.
 need('const size_t cpuBudget = MaximumCpuCacheBytes();' in main and
      'cpuBudget / 3u' in main and
-     '160u * 1024u * 1024u' in main and
-     '256u * 1024u * 1024u' in main and
+     '192u * 1024u * 1024u' in main and
+     '384u * 1024u * 1024u' in main and
      'return std::min(cpuBudget, retainedBudget);' in main,
-     'AdvancedPreview retained-2D byte budget still defeats its neighbour record policy')
+     'AdvancedPreview retained-2D byte budget still defeats its +/-2 hot-ring policy')
 
 need('navigationVisualAckPending_' in main and
      'L"NAV_TARGET_ACCEPTED"' in main and
@@ -856,7 +856,7 @@ else:
          'bool allowPathologicalJpegTapDeferral = false' in load and
          'allowPathologicalJpegTapDeferral &&' in load and
          'PathologicalProgressiveCmykJpeg(path)' in load and
-         'ArmBrowseSettleTimer(kDiscreteTapBurstSettleMs);' in load and
+         'ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);' in load and
          'L"NAV_TAP_SETTLE_DEFER"' in load,
          'rapid taps or slow progressive-CMYK cache misses can still launch heavy decode before quiet settle')
 
