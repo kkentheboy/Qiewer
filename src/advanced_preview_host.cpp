@@ -43,6 +43,7 @@ bool IsExrStageHandoffPath(const std::wstring& path) {
 }
 
 constexpr std::uint32_t kRadianceBrowseFirstFrameEdge = 720u;
+constexpr std::uint32_t kExrBrowseFirstFrameEdge = 96u;
 
 bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
     std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
@@ -866,20 +867,17 @@ void AdvancedPreviewHost::WorkerMain() {
                             L"DEFERRED_2D_CPU_HIT",
                             L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
                     } else {
-                        // Radiance HDR has a genuinely bounded navigation decode:
-                        // scanline RLE is consumed once, while only the 720px rows/
-                        // columns needed for the first target frame are converted
-                        // and retained. Publish that real target frame immediately,
-                        // then keep this same worker/serial on the authoritative
-                        // viewport decode. A new navigation increments workSerial_
-                        // and cooperatively cancels the second stage.
-                        if (!request.stageOnly && IsRadianceFirstFramePath(request.path)) {
+                        // Publish a bounded target frame before the authoritative
+                        // viewport decode on this same worker/serial. EXR samples
+                        // fewer scanlines for cold navigation; OpenEXR still owns
+                        // compression-block decoding. Navigation cancels refinement.
+                        if (!request.stageOnly && (IsRadianceFirstFramePath(request.path) || IsExrStageHandoffPath(request.path))) {
                             qiewer::preview::Browse2DCpuPayload firstPayload;
                             std::uint32_t firstSourceWidth = 0u;
                             std::uint32_t firstSourceHeight = 0u;
                             std::wstring firstError;
                             if (bridge_.DecodeBrowse2DBoundedFor(
-                                    request.path, kRadianceBrowseFirstFrameEdge,
+                                    request.path, IsExrStageHandoffPath(request.path) ? kExrBrowseFirstFrameEdge : kRadianceBrowseFirstFrameEdge,
                                     firstPayload, firstSourceWidth, firstSourceHeight,
                                     firstError, cancelled) &&
                                 !firstPayload.empty() && !cancelled()) {

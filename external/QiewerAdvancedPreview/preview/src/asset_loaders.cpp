@@ -874,7 +874,7 @@ static void MaybeDumpExrCpuReference(const HdrImageData& image) noexcept {
     }
 }
 
-static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstring& error, const pbr::CancelFn& cancelled) {
+static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstring& error, const pbr::CancelFn& cancelled, std::uint32_t maximumEdge = 0u, int* sourceWidth = nullptr, int* sourceHeight = nullptr) {
     try {
         ConfigureOpenExrThreads();
         const std::string utf8 = WideToUtf8(path);
@@ -937,6 +937,52 @@ static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstrin
 
         const int dataW=static_cast<int>(dataW64);
         const int displayW=static_cast<int>(displayW64), displayH=static_cast<int>(displayH64);
+        if (sourceWidth) *sourceWidth = displayW;
+        if (sourceHeight) *sourceHeight = displayH;
+        if (maximumEdge != 0u && std::max(displayW, displayH) > static_cast<int>(maximumEdge)) {
+            // A real target first frame: decode only sampled scanlines into a
+            // single full-width row, then sample columns. OpenEXR still owns
+            // decompression (and may decode whole compression blocks); no full
+            // data/display-window pixel allocation or second worker is needed.
+            const double scale = static_cast<double>(maximumEdge) / std::max(displayW, displayH);
+            out = {};
+            out.width = std::max(1, static_cast<int>(std::lround(displayW * scale)));
+            out.height = std::max(1, static_cast<int>(std::lround(displayH * scale)));
+            out.sourcePath = path;
+            out.rgba16.assign(static_cast<size_t>(out.width) * out.height * 4u, 0u);
+            for (size_t i = 3u; i < out.rgba16.size(); i += 4u) out.rgba16[i] = 0x3c00u;
+            std::vector<uint16_t> row(static_cast<size_t>(dataW) * 4u, 0u);
+            for (size_t i = 3u; i < row.size(); i += 4u) row[i] = 0x3c00u;
+            const size_t stride = sizeof(uint16_t) * 4u;
+            char* base = reinterpret_cast<char*>(row.data()) -
+                static_cast<ptrdiff_t>(dw.min.x) * static_cast<ptrdiff_t>(stride);
+            OPENEXR_IMF_NAMESPACE::FrameBuffer fb;
+            using OPENEXR_IMF_NAMESPACE::Slice;
+            fb.insert(rName.c_str(), Slice(OPENEXR_IMF_NAMESPACE::HALF, base, stride, 0u, 1, 1, 0.0));
+            fb.insert(gName.c_str(), Slice(OPENEXR_IMF_NAMESPACE::HALF, base + sizeof(uint16_t), stride, 0u, 1, 1, 0.0));
+            fb.insert(bName.c_str(), Slice(OPENEXR_IMF_NAMESPACE::HALF, base + 2u * sizeof(uint16_t), stride, 0u, 1, 1, 0.0));
+            if (hasA) fb.insert(aName.c_str(), Slice(OPENEXR_IMF_NAMESPACE::HALF, base + 3u * sizeof(uint16_t), stride, 0u, 1, 1, 1.0));
+            file.setFrameBuffer(fb);
+            for (int y = 0; y < out.height; ++y) {
+                if (cancelled && cancelled()) { out = {}; error = L"EXR 解码已取消。"; return false; }
+                const int64_t sy = static_cast<int64_t>(display.min.y) +
+                    (static_cast<int64_t>(y) * displayH) / out.height;
+                if (sy < dw.min.y || sy > dw.max.y) continue;
+                file.readPixels(static_cast<int>(sy), static_cast<int>(sy));
+                for (int x = 0; x < out.width; ++x) {
+                    const int64_t sx = static_cast<int64_t>(display.min.x) +
+                        (static_cast<int64_t>(x) * displayW) / out.width;
+                    if (sx < dw.min.x || sx > dw.max.x) continue;
+                    const size_t source = static_cast<size_t>(sx - dw.min.x) * 4u;
+                    const size_t target = (static_cast<size_t>(y) * out.width + x) * 4u;
+                    std::copy_n(row.data() + source, 4u, out.rgba16.data() + target);
+                }
+            }
+            const double ratio = static_cast<double>(displayW) / displayH;
+            out.explicitEquirectangular = HeaderHasLatLongEnvmap(header);
+            out.suggestedEquirectangular = !out.explicitEquirectangular && std::abs(ratio - 2.0) < 0.08;
+            return true;
+        }
         const bool directDisplayWindow =
             dw.min.x==display.min.x && dw.min.y==display.min.y &&
             dw.max.x==display.max.x && dw.max.y==display.max.y;
@@ -1314,41 +1360,8 @@ bool LoadHdrImageBounded(const std::wstring& path, std::uint32_t maximumEdge,
     }
     if (ext==L".exr") {
         formatLabel=L"EXR";
-        if (!LoadExrFile(path, out, error, cancelled)) return false;
-        sourceWidth=out.width;
-        sourceHeight=out.height;
-        const std::uint32_t edge=std::max<std::uint32_t>(1u, maximumEdge);
-        const int sourceEdge=std::max(out.width, out.height);
-        if (sourceEdge<=static_cast<int>(edge)) return true;
-
-        const double scale=static_cast<double>(edge)/static_cast<double>(sourceEdge);
-        const int width=std::max(1, static_cast<int>(std::lround(out.width*scale)));
-        const int height=std::max(1, static_cast<int>(std::lround(out.height*scale)));
-        HdrImageData proxy;
-        proxy.width=width;
-        proxy.height=height;
-        proxy.sourcePath=out.sourcePath;
-        proxy.explicitEquirectangular=out.explicitEquirectangular;
-        proxy.suggestedEquirectangular=out.suggestedEquirectangular;
-        proxy.rgba16.resize(static_cast<size_t>(width)*static_cast<size_t>(height)*4u);
-        for (int y=0; y<height; ++y) {
-            if ((y&15)==0 && cancelled && cancelled()) {
-                out={}; error=L"EXR 解码已取消。"; return false;
-            }
-            const int sy=std::min(out.height-1,
-                static_cast<int>((static_cast<int64_t>(y)*out.height)/height));
-            for (int x=0; x<width; ++x) {
-                const int sx=std::min(out.width-1,
-                    static_cast<int>((static_cast<int64_t>(x)*out.width)/width));
-                const size_t src=(static_cast<size_t>(sy)*static_cast<size_t>(out.width)+
-                    static_cast<size_t>(sx))*4u;
-                const size_t dst=(static_cast<size_t>(y)*static_cast<size_t>(width)+
-                    static_cast<size_t>(x))*4u;
-                std::memcpy(proxy.rgba16.data()+dst, out.rgba16.data()+src, 4u*sizeof(std::uint16_t));
-            }
-        }
-        out=std::move(proxy);
-        return true;
+        return LoadExrFile(path, out, error, cancelled,
+            std::max<std::uint32_t>(1u, maximumEdge), &sourceWidth, &sourceHeight);
     }
     error=L"不支持的 HDR 图像格式。";
     return false;

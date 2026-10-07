@@ -233,6 +233,12 @@ feedback may show a verified target thumbnail while PreviewCore prepares source
 pixels, and never starts a second HDR/EXR/PIC decode. Radiance bounded and full
 reads consume RLE tokens through a bounded sequential buffer, including skipped
 rows; all byte counts, truncation checks and row cancellation remain enforced.
+Cold EXR first frames use sampled scanlines and a single full-width row buffer
+before the same PreviewCore request performs the viewport decode. Display/data
+window placement, HALF/FLOAT RGB-layer selection and alpha are unchanged.
+Compression blocks may still require wider decompression; bounded output does
+not claim a native pyramid. The small frame is presentation-only and never a
+Viewport Ready retained record.
 
 `AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
 

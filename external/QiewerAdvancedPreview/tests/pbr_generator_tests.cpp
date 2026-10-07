@@ -1,5 +1,9 @@
 #include <qiewer_preview/asset_loaders.h>
 #include <filesystem>
+#include <ImfOutputFile.h>
+#include <ImfHeader.h>
+#include <ImfChannelList.h>
+#include <ImfFrameBuffer.h>
 #include <fstream>
 #include <qiewer_preview/pbr/pbr_generator.h>
 #include <qiewer_preview/pbr/pbr_export.h>
@@ -49,6 +53,52 @@ static void TestRadianceBoundedStream() {
     std::filesystem::remove(path);
 }
 
+static void TestExrBoundedScanlines() {
+    using namespace qiewer::preview;
+    namespace exr = OPENEXR_IMF_NAMESPACE;
+    const auto path = std::filesystem::path("bounded-window-fixture.exr");
+    // Layered FLOAT RGB/A, negative origin and a data window smaller than display.
+    exr::Header header(12, 8);
+    header.displayWindow() = IMATH_NAMESPACE::Box2i({-4, -3}, {7, 4});
+    header.dataWindow() = IMATH_NAMESPACE::Box2i({-2, -1}, {5, 2});
+    for (const char* channel : {"beauty.R", "beauty.G", "beauty.B", "beauty.A"})
+        header.channels().insert(channel, exr::Channel(exr::FLOAT));
+    std::vector<float> pixels(8u * 4u * 4u);
+    for (std::size_t i = 0; i < pixels.size(); ++i) pixels[i] = float(i % 13u) / 16.0f;
+    const auto pixelStride = sizeof(float) * 4u;
+    const auto rowStride = pixelStride * 8u;
+    char* base = reinterpret_cast<char*>(pixels.data()) + 2 * pixelStride + rowStride;
+    exr::FrameBuffer frame;
+    int channelIndex = 0;
+    for (const char* channel : {"beauty.R", "beauty.G", "beauty.B", "beauty.A"}) {
+        frame.insert(channel, exr::Slice(exr::FLOAT, base + channelIndex * sizeof(float),
+            pixelStride, rowStride));
+        ++channelIndex;
+    }
+    {
+        exr::OutputFile file(path.string().c_str(), header);
+        file.setFrameBuffer(frame);
+        file.writePixels(4);
+    }
+    HdrImageData full, bounded;
+    std::wstring label, error;
+    int width = 0, height = 0;
+    assert(LoadHdrImage(path.wstring(), full, label, error));
+    assert(LoadHdrImageBounded(path.wstring(), 6u, bounded, width, height, label, error));
+    assert(width == 12 && height == 8 && bounded.width == 6 && bounded.height == 4);
+    for (int y = 0; y < bounded.height; ++y) {
+        for (int x = 0; x < bounded.width; ++x) {
+            const auto dst = (y * bounded.width + x) * 4u;
+            const auto src = ((y * height / bounded.height) * width + x * width / bounded.width) * 4u;
+            assert(std::equal(bounded.rgba16.begin() + dst, bounded.rgba16.begin() + dst + 4u,
+                full.rgba16.begin() + src));
+        }
+    }
+    assert(!LoadHdrImageBounded(path.wstring(), 6u, bounded, width, height, label, error,
+        [] { return true; }));
+    std::filesystem::remove(path);
+}
+
 static std::vector<std::uint8_t> MakeGradient(std::uint32_t w, std::uint32_t h) {
     std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4u, 255u);
     for (std::uint32_t y = 0; y < h; ++y) {
@@ -75,6 +125,7 @@ static std::vector<std::uint8_t> MakeChecker(std::uint32_t w, std::uint32_t h) {
 
 int main() {
     TestRadianceBoundedStream();
+    TestExrBoundedScanlines();
     constexpr std::uint32_t w = 64u, h = 32u;
     auto rgba = MakeGradient(w, h);
     Rgba8View view{rgba.data(), w, h, static_cast<std::size_t>(w) * 4u};
