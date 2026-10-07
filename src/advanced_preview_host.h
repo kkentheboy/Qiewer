@@ -78,6 +78,15 @@ public:
         const FileIdentityRecord& identity = {},
         std::uint32_t viewportWidth = 0u,
         std::uint32_t viewportHeight = 0u);
+    // Speculative neighbour warmup uses the same PreviewCore worker/retained
+    // owner as foreground Browse2D. It never prepares GPU state or commits a
+    // presentation; a later foreground request reuses the retained CPU payload.
+    bool RequestBrowse2DStage(
+        const std::wstring& path,
+        std::uint64_t generation,
+        const FileIdentityRecord& identity = {},
+        std::uint32_t viewportWidth = 0u,
+        std::uint32_t viewportHeight = 0u);
 
     struct Browse2DRetainedRecord {
         LogicalPathKey key;
@@ -258,6 +267,9 @@ private:
     mutable std::mutex workMutex_;
     std::condition_variable workCv_;
     std::optional<WorkRequest> pending_;
+    // Protected by workMutex_. Prevent the 180 ms settled timer from restarting
+    // the exact same speculative PreviewCore decode while it is still running.
+    std::wstring activeBrowse2DStagePath_;
     std::thread worker_;
     std::atomic<bool> stop_{false};
     std::atomic<std::uint64_t> workSerial_{0};
