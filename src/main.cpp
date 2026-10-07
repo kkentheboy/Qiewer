@@ -38323,6 +38323,13 @@ void RefreshUiFeedbackTicker() {
             modelStaticPreviewActive_ || modelRealtimeActivationPending_;
         const auto previewRoute =
             qiewer::integration::DecideBrowseRoute(requestedPath, navigationState_.fast);
+        // PreviewCore neighbour staging is speculative only. If the newly
+        // selected target belongs to Qiewer's raster pipeline, cancel any
+        // in-flight HDR/EXR/PIC stage immediately so it cannot steal CPU or
+        // storage bandwidth from the visible JPG/RAW/PSD first frame.
+        if (previewRoute.route == qiewer::integration::BrowseRoute::QiewerRaster) {
+            advancedPreviewHost_.CancelBrowse2DStage();
+        }
         advancedPreviewBrowsePending_ = false;
         advancedPreviewActivationPending_ = false;
         advancedPreviewPendingMode_ = qiewer::preview::AdvancedPreviewMode::None;
