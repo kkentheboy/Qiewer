@@ -78,6 +78,15 @@ assert 'maxRetainedNonCurrent_ = 4' in ADV_H, "HDR/EXR retained owner must keep 
 assert '192u * 1024u * 1024u' in ADV_H, "HDR/EXR retained owner fallback byte floor regressed"
 assert '384u * 1024u * 1024u' in MAIN, "64 GiB-class HDR/EXR retained soft quota must allow the hot ring"
 
+# Adjacent HDR/EXR/PIC must warm through PreviewCore's retained owner rather
+# than a second generic decode worker. One staged neighbour is enough to make
+# the common forward-navigation cold miss a retained CPU hit.
+assert 'RequestBrowse2DStage' in ADV_H and 'RequestBrowse2DStage' in ADV_CPP, "PreviewCore neighbour staging API missing"
+assert 'DEFERRED_2D_PREFETCH' in ADV_CPP, "PreviewCore neighbour staging diagnostics missing"
+assert 'request.stageOnly' in ADV_CPP and 'StoreRetained2D(' in ADV_CPP, "staged Browse2D must populate the retained CPU cache"
+assert 'advancedPreviewHost_.RequestBrowse2DStage(' in MAIN, "folder prefetch does not warm DeferredPreview2D neighbours"
+assert 'HasExtension(candidate, {L".hdr", L".pic", L".exr"})' in MAIN, "PreviewCore neighbour warmup must stay scoped to HDR/EXR/PIC"
+
 assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
 assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
 assert 'DecodeBrowse2DBoundedFor' in ADV_CPP, "Radiance HDR first-frame must stay inside the PreviewCore decode ownership chain"
