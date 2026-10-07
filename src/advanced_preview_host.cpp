@@ -34,6 +34,14 @@ bool IsRadianceFirstFramePath(const std::wstring& path) {
     return ext == L".hdr" || ext == L".pic";
 }
 
+bool IsExrStageHandoffPath(const std::wstring& path) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return ext == L".exr";
+}
+
 constexpr std::uint32_t kRadianceBrowseFirstFrameEdge = 720u;
 
 bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
@@ -217,8 +225,15 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
     std::uint64_t generation,
     bool preserveVisibleSurface) {
     const LogicalPathKey key = MakeKey(path);
-    workSerial_.fetch_add(1, std::memory_order_acq_rel);
-    {
+    // An EXR neighbour may already be almost finished on this same PreviewCore
+    // worker. Preserve that exact-target stage across the logical navigation
+    // change instead of throwing away ~200 ms and decoding the same file again.
+    // HDR/PIC deliberately do not use this handoff: their bounded real first
+    // frame is cheaper than waiting for a potentially long full stage.
+    const bool preserveExrStage =
+        IsExrStageHandoffPath(path) && Browse2DStageInFlight(path);
+    if (!preserveExrStage) {
+        workSerial_.fetch_add(1, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
     }
@@ -230,7 +245,13 @@ void AdvancedPreviewHost::OnCurrentFileChanged(
     }
     pbrForceSelectedAsBaseColor_ = false;
     stagedAdvanced_.reset();
-    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    if (!preserveExrStage && worker_.joinable()) {
+        CancelSynchronousIo(worker_.native_handle());
+    } else if (preserveExrStage) {
+        fasticc::AppendDiagnosticLog(
+            L"DEFERRED_2D_PREFETCH",
+            L"event=handoff-preserved path=" + path);
+    }
     const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();
     preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;
     bridge_.OnCurrentFileChanged(path, generation);
@@ -266,6 +287,12 @@ void AdvancedPreviewHost::Queue(WorkRequest request) {
 }
 
 void AdvancedPreviewHost::RequestProbe(const std::wstring& path, std::uint64_t generation) {
+    if (IsExrStageHandoffPath(path) && Browse2DStageInFlight(path)) {
+        // The preserved stage already performed the same lightweight probe.
+        // Queuing another Probe would increment the serial and cancel the useful
+        // exact-target decode we are intentionally handing off.
+        return;
+    }
     Queue(WorkRequest{WorkKind::Probe, path, generation, qiewer::preview::AdvancedPreviewMode::None});
 }
 
@@ -385,6 +412,15 @@ bool AdvancedPreviewHost::RequestBrowse2DStage(
             std::to_wstring(viewportHeight) +
         L" path=" + path);
     return true;
+}
+
+bool AdvancedPreviewHost::Browse2DStageInFlight(const std::wstring& path) const {
+    if (path.empty()) return false;
+    const std::wstring normalized = NormalizePath(path);
+    std::lock_guard<std::mutex> lock(workMutex_);
+    if (activeBrowse2DStagePath_ == normalized) return true;
+    return pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly &&
+        NormalizePath(pending_->path) == normalized;
 }
 
 LogicalPathKey AdvancedPreviewHost::MakeKey(const std::wstring& path) const {
