@@ -55883,25 +55883,25 @@ void StartCustomCompression() {
         }
 
         qiewer::preview::HdrImageData source;
+        int sourceWidth = 0;
+        int sourceHeight = 0;
         std::wstring label;
         std::wstring error;
-        const bool loadOk = qiewer::preview::LoadHdrImage(path, source, label, error, shouldCancel);
+        const bool loadOk = qiewer::preview::LoadHdrImageBounded(
+            path, maximumEdge, source, sourceWidth, sourceHeight, label, error, shouldCancel);
         const bool loadCancelled = shouldCancel && shouldCancel();
 
         if (!loadOk || source.empty() || source.width <= 0 || source.height <= 0) {
             return loadCancelled ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
         }
 
-        const UINT edge = std::max<UINT>(1u, maximumEdge);
-        const float scale = std::min(1.0f, static_cast<float>(edge) /
-            static_cast<float>(std::max(source.width, source.height)));
-        const UINT width = std::max<UINT>(1u, static_cast<UINT>(std::lround(source.width * scale)));
-        const UINT height = std::max<UINT>(1u, static_cast<UINT>(std::lround(source.height * scale)));
+        const UINT width = static_cast<UINT>(source.width);
+        const UINT height = static_cast<UINT>(source.height);
         auto image = std::make_shared<DecodedImage>();
         image->width = width;
         image->height = height;
-        image->sourceWidth = static_cast<UINT>(source.width);
-        image->sourceHeight = static_cast<UINT>(source.height);
+        image->sourceWidth = static_cast<UINT>(sourceWidth > 0 ? sourceWidth : source.width);
+        image->sourceHeight = static_cast<UINT>(sourceHeight > 0 ? sourceHeight : source.height);
         image->maximumDecodedEdge = std::max(width, height);
         image->displayProxy = true;
         try {
@@ -55915,11 +55915,9 @@ void StartCustomCompression() {
             if ((y & 15u) == 0u && shouldCancel && shouldCancel()) {
                 return HRESULT_FROM_WIN32(ERROR_CANCELLED);
             }
-            const UINT sourceY = std::min<UINT>(static_cast<UINT>(source.height - 1),
-                static_cast<UINT>(static_cast<std::uint64_t>(y) * source.height / height));
+            const UINT sourceY = y;
             for (UINT x = 0u; x < width; ++x) {
-                const UINT sourceX = std::min<UINT>(static_cast<UINT>(source.width - 1),
-                    static_cast<UINT>(static_cast<std::uint64_t>(x) * source.width / width));
+                const UINT sourceX = x;
                 const std::size_t sourceOffset = (static_cast<std::size_t>(sourceY) * source.width + sourceX) * 4u;
                 const std::size_t outputOffset = (static_cast<std::size_t>(y) * width + x) * 4u;
                 const auto tone = [](std::uint16_t half) {
@@ -56518,8 +56516,16 @@ void StartCustomCompression() {
                                 qiewer::integration::DecideBrowseRoute(request.path, true).route;
                             const bool deferredPreview2D =
                                 feedbackRoute == qiewer::integration::BrowseRoute::DeferredPreview2D;
+                            // Radiance HDR can produce a genuinely bounded proxy while
+                            // consuming its sequential RGBE stream. Scanline EXR cannot:
+                            // the old 720px lane still decoded the full EXR and raced the
+                            // authoritative PreviewCore decode for the same file. Let EXR
+                            // have one owner and reserve the bounded lane for HDR/PIC.
+                            const bool deferredRadianceFirstFrame =
+                                deferredPreview2D && HasExtension(request.path, {L".hdr", L".pic"});
                             const bool boundedFirstFrameSupported =
-                                request.firstFrameFallback && (rawFastTarget || deferredPreview2D);
+                                request.firstFrameFallback &&
+                                (rawFastTarget || deferredRadianceFirstFrame);
                             const bool transientHeavy =
                                 IsPsdExtension(request.path) ||
                                 (request.firstFrameFallback && !boundedFirstFrameSupported) ||
@@ -56539,7 +56545,7 @@ void StartCustomCompression() {
                                 if (SUCCEEDED(result->result) && result->image) {
                                     result->decodeSource = rawFastTarget
                                         ? L"raw-bounded-first-frame"
-                                        : (deferredPreview2D
+                                        : (deferredRadianceFirstFrame
                                             ? L"previewcore2d-bounded-first-frame"
                                             : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode"));
                                 }
