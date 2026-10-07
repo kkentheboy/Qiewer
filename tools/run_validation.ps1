@@ -109,6 +109,10 @@ function Invoke-Preflight {
         }
     }
 
+    Invoke-Native "Validation timing and evidence reuse tests" {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root "tools/tests/test_validation_policy.ps1")
+    }
+
     Invoke-Native "Git diff check" {
         & $Git -C $Root diff --check
     }
@@ -234,7 +238,7 @@ function Invoke-Soak {
 
 function Invoke-Auto {
     Invoke-Preflight
-    $changed = Get-ChangedFiles
+    $changed = @(Get-ChangedFiles)
     if ($changed.Count -eq 0) {
         Write-Host "[AUTO] No changed files; G0 only"
         return
@@ -252,7 +256,7 @@ function Invoke-Auto {
         if (Test-AnyPattern -Path $file -Patterns @($Policy.groups.production)) {
             $production = $true
         }
-        if (Test-AnyPattern -Path $file -Patterns @($Policy.groups.model3d)) {
+        if (Test-AnyPattern -Path $file -Patterns @($Policy.soak.scope)) {
             $needsSoak = $true
         }
     }
@@ -267,7 +271,11 @@ function Invoke-Auto {
         Write-Host "[AUTO] validation/tooling-only => G0 complete; run affected runtime gate explicitly"
     }
     if ($needsSoak) {
-        Invoke-Soak
+        Write-Host "[DEFER] 3D stability scope changed; check G5 at acceptance after implementation and fast tests are complete"
+        Write-Host "[DEFER] Run -Mode Soak -BuildDir $BuildDir then; matching PASS evidence is reused"
+    }
+    if ($ForceSoak) {
+        Write-Host "[INFO] Auto runs fast validation only; use -Mode Soak -ForceSoak for an explicit long test"
     }
 }
 
