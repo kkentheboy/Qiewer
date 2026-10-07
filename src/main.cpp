@@ -35647,6 +35647,14 @@ void RefreshUiFeedbackTicker() {
             std::max<LONG>(1, browseViewport.right - browseViewport.left));
         const std::uint32_t browseViewportHeight = static_cast<std::uint32_t>(
             std::max<LONG>(1, browseViewport.bottom - browseViewport.top));
+        if (HasExtension(path, {L".exr"}) &&
+            advancedPreviewHost_.Browse2DStageInFlight(path)) {
+            fasticc::AppendDiagnosticLog(
+                L"DEFERRED_2D_PREFETCH",
+                L"event=handoff-wait generation=" + std::to_wstring(generation) +
+                L" path=" + path);
+            return;
+        }
         advancedPreviewHost_.RequestBrowse2D(
             path, generation, {}, browseViewportWidth, browseViewportHeight);
     }
@@ -37818,6 +37826,24 @@ void RefreshUiFeedbackTicker() {
         if (!completion) return;
         const std::uint64_t generation = imageLoad_.CurrentGeneration();
         const std::wstring path = CurrentSourcePath();
+        // An EXR exact-target stage can survive the logical navigation change.
+        // Its completion still carries the generation that originally scheduled
+        // the speculative work, so intercept it before the normal generation
+        // gate and convert the retained payload into the foreground cache-hit
+        // presentation instead of discarding useful completed work.
+        if (completion->kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D &&
+            completion->stageOnly && !path.empty() &&
+            SamePath(completion->path, path) &&
+            advancedPreviewHost_.CompletionSerialStillCurrent(*completion)) {
+            fasticc::AppendDiagnosticLog(
+                L"DEFERRED_2D_PREFETCH",
+                L"event=handoff-complete success=" +
+                    std::to_wstring(completion->success ? 1 : 0) +
+                L" path=" + path);
+            advancedPreviewBrowsePending_ = false;
+            DispatchDeferredAdvancedPreviewBrowse();
+            return;
+        }
         if (completion->generation != generation || path.empty() || !SamePath(completion->path, path)) return;
 
         const auto snapshotIdentity = CachedFolderIdentity(path);
