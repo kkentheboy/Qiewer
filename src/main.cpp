@@ -37953,6 +37953,16 @@ void RefreshUiFeedbackTicker() {
                         L" path=" + path);
                     navigationInputStartedAt_ = 0u;
                     FinalizeExpiredNavigationFeedback();
+
+                    // D3D PreviewCore commits do not pass through the parent's
+                    // first-paint housekeeping path used by ordinary raster.
+                    // Re-arm the existing settled prefetch timer here so an
+                    // EXR/HDR/PIC can warm its next neighbour just like JPG/RAW.
+                    if (!navigationState_.fast && navigationHeldKey_ == 0 &&
+                        !windowMinimized_ && !imageCache_.IsViewportPrefetchPaused()) {
+                        KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
+                        SetTimer(hwnd_, kBrowseExpandedPrefetchTimerId, 16u, nullptr);
+                    }
                 }
 
                 const FileIdentityRecord identity = completion->identity;
