@@ -61,6 +61,13 @@ assert 'deferredPreviewOwnsPresentation || preserveRasterPreviewSurface' in reta
 assert 'QueueFastBrowseFeedback(path, generation, true)' in load[deferred_branch:], "deferred cold navigation must probe cheap first-frame sources"
 assert boundary < boundary_end < deferred_branch, "first-frame retention must be established before deferred PreviewCore dispatch"
 
+feedback_start = MAIN.index('// Ordinary discrete navigation remains cache/thumbnail-only')
+feedback_end = MAIN.index('if (!cancelled() && fastElapsedMs >= 120u)', feedback_start)
+feedback = MAIN[feedback_start:feedback_end]
+assert 'deferredRadianceFirstFrame' not in feedback, "fast-feedback worker must not own a second HDR/PIC bounded decode"
+assert 'previewcore2d-bounded-first-frame' not in feedback, "HDR first frame must be decoded only by PreviewCore"
+assert 'deferredPreview2D ||' in feedback, "DeferredPreview2D must stay cache/thumbnail-only in fast-feedback worker"
+
 ADV_CPP = (ROOT / 'src/advanced_preview_host.cpp').read_text(encoding='utf-8')
 ADV_H = (ROOT / 'src/advanced_preview_host.h').read_text(encoding='utf-8')
 assert 'ConstrainHdrBrowsePayloadToViewport' in ADV_CPP, "HDR/EXR Browse2D lacks a viewport proxy stage"
@@ -85,6 +92,11 @@ assert 'viewportReady=" +' in MAIN, "navigation first-present diagnostics must r
 LOADERS = (ROOT / 'external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp').read_text(encoding='utf-8')
 assert 'kExrCancelChunkRows = 256' in LOADERS, "OpenEXR reads are too small to use the configured internal thread pool effectively"
 assert 'RgbeChannelToHalf' in LOADERS, "Radiance HDR hot loop regressed to per-pixel float exponent/half conversion"
+assert 'SkipRadianceScanline' in LOADERS, "bounded Radiance decode must skip unsampled rows without expanding them"
+bounded_radiance_start = LOADERS.index('static bool LoadRadianceHdrBounded')
+bounded_radiance_end = LOADERS.index('bool LoadHdrImageBounded', bounded_radiance_start)
+bounded_radiance = LOADERS[bounded_radiance_start:bounded_radiance_end]
+assert 'if (oy<0)' in bounded_radiance and 'SkipRadianceScanline(f, info.width)' in bounded_radiance, "unsampled Radiance rows must use the compressed skip path"
 radiance_start = LOADERS.index('static bool LoadRadianceHdr(')
 radiance_end = LOADERS.index('static bool LoadRadianceHdrBounded', radiance_start)
 assert 'XMConvertFloatToHalf' not in LOADERS[radiance_start:radiance_end], "Radiance full decode must use the RGBE-to-half lookup fast path"
