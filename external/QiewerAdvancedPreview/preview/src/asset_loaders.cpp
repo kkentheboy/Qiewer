@@ -1050,6 +1050,60 @@ static bool DecodeRadianceScanline(std::ifstream&f,int width,std::vector<uint8_t
     return true;
 }
 
+static bool SkipRadianceScanline(std::ifstream& f, int width) {
+    uint8_t head[4]{};
+    if (!f.read(reinterpret_cast<char*>(head), 4)) return false;
+
+    // Modern Radiance RLE stores four channel streams. For rows that are not
+    // sampled by the bounded proxy, consume the compressed stream without
+    // expanding width*4 bytes into a temporary scanline.
+    if (width >= 8 && width <= 32767 &&
+        head[0] == 2 && head[1] == 2 && !(head[2] & 0x80) &&
+        (((int)head[2] << 8) | head[3]) == width) {
+        for (int c = 0; c < 4; ++c) {
+            int x = 0;
+            while (x < width) {
+                uint8_t code = 0;
+                if (!f.read(reinterpret_cast<char*>(&code), 1)) return false;
+                if (code > 128) {
+                    const int count = code - 128;
+                    if (count <= 0 || x + count > width) return false;
+                    uint8_t value = 0;
+                    if (!f.read(reinterpret_cast<char*>(&value), 1)) return false;
+                    x += count;
+                } else {
+                    const int count = code;
+                    if (count <= 0 || x + count > width) return false;
+                    f.seekg(count, std::ios::cur);
+                    if (!f) return false;
+                    x += count;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Old RGBE scanline encoding may use chained repeat markers. No pixel
+    // values are needed for a skipped row, only the logical output count.
+    int x = 1;
+    int shift = 0;
+    while (x < width) {
+        std::array<uint8_t, 4> pixel{};
+        if (!f.read(reinterpret_cast<char*>(pixel.data()), 4)) return false;
+        if (pixel[0] == 1 && pixel[1] == 1 && pixel[2] == 1) {
+            if (shift >= 16) return false;
+            const int count = static_cast<int>(pixel[3]) << shift;
+            if (count <= 0 || x + count > width) return false;
+            x += count;
+            shift += 8;
+        } else {
+            ++x;
+            shift = 0;
+        }
+    }
+    return true;
+}
+
 static uint16_t RgbeChannelToHalf(uint8_t value, uint8_t exponent) noexcept {
     // RGBE stores an 8-bit mantissa plus a shared exponent. The old hot loop
     // performed ldexp + clamp + float-to-half three times per pixel. A 4K HDR
@@ -1169,11 +1223,16 @@ static bool LoadRadianceHdrBounded(const std::wstring& path, std::uint32_t maxim
             if ((sy&15)==0 && cancelled && cancelled()) {
                 out={}; error=L"HDR 解码已取消。"; return false;
             }
+            const int oy=outputRowForScanline[static_cast<size_t>(sy)];
+            if (oy<0) {
+                if (!SkipRadianceScanline(f, info.width)) {
+                    out={}; error=L"HDR RGBE 像素数据损坏或截断。"; return false;
+                }
+                continue;
+            }
             if (!DecodeRadianceScanline(f, info.width, scan)) {
                 out={}; error=L"HDR RGBE 像素数据损坏或截断。"; return false;
             }
-            const int oy=outputRowForScanline[static_cast<size_t>(sy)];
-            if (oy<0) continue;
             for (int ox=0; ox<outWidth; ++ox) {
                 const int displayX=std::min(info.width-1,
                     static_cast<int>((static_cast<int64_t>(ox)*info.width)/outWidth));
