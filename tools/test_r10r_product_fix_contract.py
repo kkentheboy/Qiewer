@@ -26,9 +26,14 @@ require("fastBrowseFeedbackAbortGeneration_" in main and
         "new FastView generation cannot preempt active bounded decode")
 require("GIF_HANDOFF" in main and "defer-view-reset until bitmap swap" in main,
         "GIF navigation can still mutate Fit/zoom before replacement bitmap swap")
-require("ReadRawContainerOrientation" in main and
-        "embedded=missing fallback=container" in main,
-        "RAW embedded-preview orientation does not fall back to container metadata")
+require("UINT* containerOrientation = nullptr" in raw_header and
+        "tag == 0x0112u" in raw_worker and
+        "*containerOrientation = static_cast<UINT>(value);" in raw_worker and
+        "UINT rawContainerOrientation = 0u;" in main and
+        "&embeddedPreviewEdge, &rawContainerOrientation" in main and
+        "source=container-parser" in main and
+        "ReadRawContainerOrientation" not in main,
+        "RAW embedded-preview orientation is not captured during container scan or still reopens RAW through WIC")
 require("RAW_PREVIEW_COLOR_AUTHORITY" in main and
         "IsConservativelyMonochromeBgra" in main and
         "HasMeaningfulBgraColor" in main,
