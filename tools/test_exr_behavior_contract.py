@@ -71,4 +71,11 @@ assert 'maxRetainedNonCurrent_ = 4' in ADV_H, "HDR/EXR retained owner must keep 
 assert '192u * 1024u * 1024u' in ADV_H, "HDR/EXR retained owner fallback byte floor regressed"
 assert '384u * 1024u * 1024u' in MAIN, "64 GiB-class HDR/EXR retained soft quota must allow the hot ring"
 
+LOADERS = (ROOT / 'external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp').read_text(encoding='utf-8')
+assert 'kExrCancelChunkRows = 256' in LOADERS, "OpenEXR reads are too small to use the configured internal thread pool effectively"
+assert 'RgbeChannelToHalf' in LOADERS, "Radiance HDR hot loop regressed to per-pixel float exponent/half conversion"
+radiance_start = LOADERS.index('static bool LoadRadianceHdr(')
+radiance_end = LOADERS.index('static bool LoadRadianceHdrBounded', radiance_start)
+assert 'XMConvertFloatToHalf' not in LOADERS[radiance_start:radiance_end], "Radiance full decode must use the RGBE-to-half lookup fast path"
+
 print("PASS: EXR behavior contract (shared thumbnail badge, viewport proxy, retained hot ring, no-blank first-frame boundary)")
