@@ -423,6 +423,32 @@ bool AdvancedPreviewHost::Browse2DStageInFlight(const std::wstring& path) const 
         NormalizePath(pending_->path) == normalized;
 }
 
+void AdvancedPreviewHost::CancelBrowse2DStage() {
+    bool cancelActive = false;
+    bool cancelledPending = false;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        cancelActive = !activeBrowse2DStagePath_.empty();
+        if (pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly) {
+            pending_.reset();
+            cancelledPending = true;
+        }
+    }
+    if (!cancelActive && !cancelledPending) return;
+
+    // Invalidate the stage cancellation token without disturbing ordinary
+    // foreground decode ownership elsewhere in Qiewer. This seam is used when
+    // navigation leaves DeferredPreview2D for a normal raster target.
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    if (cancelActive && worker_.joinable()) {
+        CancelSynchronousIo(worker_.native_handle());
+    }
+    fasticc::AppendDiagnosticLogVerbose(
+        L"DEFERRED_2D_PREFETCH",
+        L"event=cancel-for-raster active=" + std::to_wstring(cancelActive ? 1 : 0) +
+        L" pending=" + std::to_wstring(cancelledPending ? 1 : 0));
+}
+
 LogicalPathKey AdvancedPreviewHost::MakeKey(const std::wstring& path) const {
     if (keyResolver_) return keyResolver_(path);
     return MakeLogicalPathKey(path, L"");
