@@ -500,7 +500,8 @@ void ParseTiffPreviewCandidates(
     const BYTE* bytes,
     std::size_t length,
     std::size_t tiffBase,
-    std::vector<EmbeddedPreviewCandidate>& candidates) {
+    std::vector<EmbeddedPreviewCandidate>& candidates,
+    UINT* containerOrientation) {
     if (!bytes || tiffBase > length || length - tiffBase < 8u) return;
     const bool littleEndian = bytes[tiffBase] == 'I' && bytes[tiffBase + 1] == 'I';
     const bool bigEndian = bytes[tiffBase] == 'M' && bytes[tiffBase + 1] == 'M';
@@ -539,7 +540,14 @@ void ParseTiffPreviewCandidates(
                 continue;
             }
             std::uint32_t value = 0;
-            if (tag == 0x0201u && ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value)) {
+            if (tag == 0x0112u && containerOrientation && *containerOrientation == 0u &&
+                ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value) &&
+                value >= 1u && value <= 8u) {
+                // RAW container orientation belongs to the same TIFF/IFD metadata
+                // walk that discovers embedded previews. Capture it here so the
+                // UI first-frame path never has to reopen the RAW through WIC.
+                *containerOrientation = static_cast<UINT>(value);
+            } else if (tag == 0x0201u && ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value)) {
                 jpegOffset = value;
             } else if (tag == 0x0202u && ReadTiffUnsignedValue(bytes, length, tiffBase, entry, littleEndian, type, count, 0u, value)) {
                 jpegLength = value;
@@ -581,7 +589,8 @@ bool FindStructuredEmbeddedPreview(
     const BYTE* bytes,
     std::size_t length,
     UINT requestedEdge,
-    EmbeddedPreviewCandidate& best) {
+    EmbeddedPreviewCandidate& best,
+    UINT* containerOrientation) {
     if (!bytes || length < 8u) return false;
     std::vector<EmbeddedPreviewCandidate> candidates;
     const std::size_t headerSearch = std::min<std::size_t>(length, 1024u * 1024u);
@@ -590,7 +599,7 @@ bool FindStructuredEmbeddedPreview(
             ((bytes[offset] == 'I' && bytes[offset + 1] == 'I' && bytes[offset + 2] == 42 && bytes[offset + 3] == 0) ||
              (bytes[offset] == 'M' && bytes[offset + 1] == 'M' && bytes[offset + 2] == 0 && bytes[offset + 3] == 42));
         if (!tiffHeader) continue;
-        ParseTiffPreviewCandidates(bytes, length, offset, candidates);
+        ParseTiffPreviewCandidates(bytes, length, offset, candidates, containerOrientation);
         offset += 3u;
     }
     for (const auto& candidate : candidates) {
@@ -604,9 +613,11 @@ bool ExtractEmbeddedJpegToBytes(
     std::vector<BYTE>& output,
     UINT requestedEdge = 0u,
     const std::function<bool()>& shouldCancel = {},
-    UINT* actualEdge = nullptr) {
+    UINT* actualEdge = nullptr,
+    UINT* containerOrientation = nullptr) {
     output.clear();
     if (actualEdge) *actualEdge = 0u;
+    if (containerOrientation) *containerOrientation = 0u;
     if (shouldCancel && shouldCancel()) return false;
     requestedEdge = requestedEdge == 0u ? 0u : NormalizeRawPreviewEdge(requestedEdge);
     HANDLE file = CreateFileW(
@@ -633,7 +644,7 @@ bool ExtractEmbeddedJpegToBytes(
 
     const std::size_t length = static_cast<std::size_t>(fileSize.QuadPart);
     EmbeddedPreviewCandidate best{};
-    FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best);
+    FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best, containerOrientation);
 
     auto enough = [&]() noexcept {
         return requestedEdge != 0u && PreviewDisplayRank(best) >= 3 &&
@@ -1254,8 +1265,10 @@ bool ExtractEmbeddedRawPreview(
     UINT requestedEdge,
     std::vector<BYTE>& encodedPreview,
     const std::function<bool()>& shouldCancel,
-    UINT* actualEdge) {
-    return ExtractEmbeddedJpegToBytes(sourcePath, encodedPreview, requestedEdge, shouldCancel, actualEdge);
+    UINT* actualEdge,
+    UINT* containerOrientation) {
+    return ExtractEmbeddedJpegToBytes(
+        sourcePath, encodedPreview, requestedEdge, shouldCancel, actualEdge, containerOrientation);
 }
 
 bool IsRawWorkerInvocation(int argc, wchar_t** argv) {

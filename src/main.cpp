@@ -3029,21 +3029,6 @@ UINT ReadExifOrientation(IWICBitmapFrameDecode* frame) {
     return orientation;
 }
 
-UINT ReadRawContainerOrientation(IWICImagingFactory* factory, const std::wstring& path) {
-    if (!factory || path.empty()) return 1u;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    UINT orientation = 1u;
-    if (SUCCEEDED(factory->CreateDecoderFromFilename(
-            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) && decoder &&
-        SUCCEEDED(decoder->GetFrame(0u, &frame)) && frame) {
-        orientation = ReadExifOrientation(frame);
-    }
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    return orientation >= 1u && orientation <= 8u ? orientation : 1u;
-}
-
 WICBitmapTransformOptions OrientationToTransform(UINT orientation) {
     switch (orientation) {
         case 2: return WICBitmapTransformFlipHorizontal;
@@ -56131,6 +56116,7 @@ void StartCustomCompression() {
         bool usedEmbeddedRawPreview = false;
         const bool orfPath = ToLower(std::filesystem::path(path).extension().wstring()) == L".orf";
         UINT embeddedPreviewEdge = 0u;
+        UINT rawContainerOrientation = 0u;
         // Embedded JPEG extraction is plain file parsing and is safe in-process.
         // Prefer it before spawning the isolated RAW preview helper. A viewport
         // prefetch is allowed to use that helper when the embedded preview cannot
@@ -56140,7 +56126,8 @@ void StartCustomCompression() {
             backgroundPrefetch && fitViewportWidth != 0u && fitViewportHeight != 0u;
         const bool extractedEmbedded = !(shouldCancel && shouldCancel()) &&
             fasticc::ExtractEmbeddedRawPreview(
-                path, requestedEdge, raw.encodedPreview, shouldCancel, &embeddedPreviewEdge) &&
+                path, requestedEdge, raw.encodedPreview, shouldCancel,
+                &embeddedPreviewEdge, &rawContainerOrientation) &&
             !raw.encodedPreview.empty();
         const bool embeddedCoversViewportRequest =
             !viewportPrefetch || embeddedPreviewEdge >= requestedEdge;
@@ -56245,13 +56232,23 @@ void StartCustomCompression() {
                 ReleaseVectorStorage(fastJpeg.bgraPixels);
                 ReleaseVectorStorage(fastJpeg.cmykPixels);
                 if (usedEmbeddedRawPreview && fastJpeg.orientation == 1u) {
-                    const UINT rawContainerOrientation = ReadRawContainerOrientation(factory, path);
-                    if (rawContainerOrientation != 1u &&
-                        ApplyRawContainerOrientation(fastImage, rawContainerOrientation, shouldCancel)) {
+                    // Orientation was collected while the RAW container was already
+                    // memory-mapped for embedded-preview discovery. Never reopen a
+                    // CR2/CR3/ARW through an opaque WIC RAW codec on the first-frame
+                    // path merely to read tag 0x0112.
+                    const UINT parsedOrientation =
+                        rawContainerOrientation >= 1u && rawContainerOrientation <= 8u
+                            ? rawContainerOrientation : 1u;
+                    if (parsedOrientation != 1u &&
+                        ApplyRawContainerOrientation(fastImage, parsedOrientation, shouldCancel)) {
                         fasticc::AppendDiagnosticLog(
                             L"RAW_ORIENTATION",
-                            L"embedded=missing fallback=container orientation=" +
-                                std::to_wstring(rawContainerOrientation) + L" path=" + path);
+                            L"embedded=missing source=container-parser orientation=" +
+                                std::to_wstring(parsedOrientation) + L" path=" + path);
+                    } else if (rawContainerOrientation == 0u && fasticc::VerboseDiagnosticsEnabled()) {
+                        fasticc::AppendDiagnosticLogVerbose(
+                            L"RAW_ORIENTATION",
+                            L"embedded=missing source=container-parser orientation=unknown-assume-1 path=" + path);
                     }
                     if (shouldCancel && shouldCancel()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 }
@@ -56507,14 +56504,23 @@ void StartCustomCompression() {
                                     }
                                 }
                             }
-                            // PSD/PSB and DeferredPreview2D targets never fall through
-                            // to generic DecodePath while this transient lane is active.
-                            // Their exact target uses the normal foreground route after
-                            // the settle timer; ordinary raster may use the bounded path.
-                            const bool transientHeavy = request.firstFrameFallback ||
+                            // Ordinary discrete navigation remains cache/thumbnail-only
+                            // so it does not duplicate the foreground ViewportReady job.
+                            // Special formats are different: RAW has no Explorer/embedded
+                            // thumbnail lane here, while DeferredPreview2D otherwise keeps
+                            // the previous D3D frame until a full PreviewCore decode ends.
+                            // Permit one cancellable bounded decode only for those cold
+                            // first-frame cases; PSD/PSB remains on its dedicated route.
+                            const auto feedbackRoute =
+                                qiewer::integration::DecideBrowseRoute(request.path, true).route;
+                            const bool deferredPreview2D =
+                                feedbackRoute == qiewer::integration::BrowseRoute::DeferredPreview2D;
+                            const bool boundedFirstFrameSupported =
+                                request.firstFrameFallback && (rawFastTarget || deferredPreview2D);
+                            const bool transientHeavy =
                                 IsPsdExtension(request.path) ||
-                                qiewer::integration::DecideBrowseRoute(request.path, true).route ==
-                                    qiewer::integration::BrowseRoute::DeferredPreview2D;
+                                (request.firstFrameFallback && !boundedFirstFrameSupported) ||
+                                (deferredPreview2D && !boundedFirstFrameSupported);
                             if (!result->image && !transientHeavy && !cancelled()) {
                                 const bool gifFirstFrameOnly = HasExtension(request.path, {L".gif"});
                                 fastBrowseFeedbackPhase_.store(
@@ -56528,9 +56534,11 @@ void StartCustomCompression() {
                                     result->image, kFastBrowsePreviewEdge, false, gifFirstFrameOnly,
                                     cancelled, {}, true, &result->rawPreviewAuthority);
                                 if (SUCCEEDED(result->result) && result->image) {
-                                    result->decodeSource = IsRawExtension(request.path)
-                                        ? L"raw-clean-preview"
-                                        : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode");
+                                    result->decodeSource = rawFastTarget
+                                        ? L"raw-bounded-first-frame"
+                                        : (deferredPreview2D
+                                            ? L"previewcore2d-bounded-first-frame"
+                                            : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode"));
                                 }
                                 fastBrowseFeedbackPhase_.store(
                                     FastBrowseFeedbackPhase::CheapSample, std::memory_order_release);

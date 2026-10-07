@@ -11,6 +11,8 @@ browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding
 diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
 advanced_preview_host = (root / 'src' / 'advanced_preview_host.cpp').read_text(encoding='utf-8')
 advanced_preview_header = (root / 'src' / 'advanced_preview_host.h').read_text(encoding='utf-8')
+raw_worker = (root / 'src' / 'raw_worker.cpp').read_text(encoding='utf-8')
+raw_worker_header = (root / 'src' / 'raw_worker.h').read_text(encoding='utf-8')
 performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
 performance_metrics_cpp = (root / 'src' / 'performance_metrics.cpp').read_text(encoding='utf-8')
 jpeg_fast_decoder = (root / 'src' / 'jpeg_fast_decoder.cpp').read_text(encoding='utf-8')
@@ -24,18 +26,34 @@ def need(ok, msg):
 need('state.fast = persistentVisualBurst;' in browse_runtime,
      'discrete navigation can still enter FastView without a real held-key autorepeat')
 
-# Discrete navigation has a separate first-frame fallback contract. It reuses
-# only cheap cache/thumbnail sources and must not mutate the held-key FastView
-# state or duplicate a bounded DecodePath beside the foreground ViewportReady job.
+# Discrete navigation has a separate first-frame fallback contract. Ordinary
+# raster remains cheap cache/thumbnail-only, but RAW and DeferredPreview2D need
+# one cancellable bounded target path because neither has a reliable cheap shell
+# frame. This is still separate from held-key FastView.
 need('bool firstFrameFallback = false;' in main and
      '(!navigationState_.fast && !firstFrameFallback)' in main and
-     'request.firstFrameFallback ||' in main,
-     'discrete first-frame fallback is not separated from held-key FastView')
+     'const bool boundedFirstFrameSupported =' in main and
+     'request.firstFrameFallback && (rawFastTarget || deferredPreview2D)' in main and
+     '(request.firstFrameFallback && !boundedFirstFrameSupported)' in main,
+     'special-format first-frame fallback is not separated from held-key FastView')
 need('QueueFastBrowseFeedback(path, generation, true)' in main and
      'L"NAV_FIRSTFRAME_SELECT"' in main and
      'const bool firstFrameTarget =' in main and
      '(!navigationState_.fast && !firstFrameTarget)' in main,
      'discrete cache miss cannot present a cheap target frame before ViewportReady')
+
+need('previewcore2d-bounded-first-frame' in main and
+     'raw-bounded-first-frame' in main and
+     'deferredPreview2D && !boundedFirstFrameSupported' in main,
+     'cold RAW/HDR/EXR targets still have no bounded first-frame path')
+
+need('UINT* containerOrientation = nullptr' in raw_worker_header and
+     'tag == 0x0112u' in raw_worker and
+     '*containerOrientation = static_cast<UINT>(value);' in raw_worker and
+     'UINT rawContainerOrientation = 0u;' in main and
+     '&embeddedPreviewEdge, &rawContainerOrientation' in main and
+     'UINT ReadRawContainerOrientation(' not in main,
+     'RAW first-frame orientation still reopens the container through WIC instead of the embedded-preview TIFF scan')
 
 # A selected target already decoding in prefetch still needs an immediate visual
 # fallback. If cheap sources are exhausted, foreground ownership replaces the
