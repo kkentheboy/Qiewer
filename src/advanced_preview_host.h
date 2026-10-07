@@ -87,6 +87,7 @@ public:
         const FileIdentityRecord& identity = {},
         std::uint32_t viewportWidth = 0u,
         std::uint32_t viewportHeight = 0u);
+    bool Browse2DStageInFlight(const std::wstring& path) const;
 
     struct Browse2DRetainedRecord {
         LogicalPathKey key;
