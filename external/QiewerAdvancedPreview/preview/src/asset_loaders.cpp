@@ -19,7 +19,6 @@
 #include <memory>
 #include <new>
 #include <sstream>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -813,9 +812,12 @@ static bool HeaderHasLatLongEnvmap(const OPENEXR_IMF_NAMESPACE::Header& header) 
 
 static void ConfigureOpenExrThreads() noexcept {
     static const bool configured = []() noexcept {
-        const unsigned hardwareThreads = std::thread::hardware_concurrency();
+        // PreviewCore never owns/schedules threads. It only tells OpenEXR's
+        // internal pool how much parallelism it may use; host lifecycle remains
+        // outside the loader as required by the PreviewCore contract.
+        const DWORD logicalProcessors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
         const unsigned desired = std::clamp<unsigned>(
-            hardwareThreads ? hardwareThreads / 2u : 4u, 2u, 6u);
+            logicalProcessors ? static_cast<unsigned>(logicalProcessors) / 2u : 4u, 2u, 6u);
         OPENEXR_IMF_NAMESPACE::setGlobalThreadCount(static_cast<int>(desired));
         return true;
     }();
