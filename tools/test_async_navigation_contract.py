@@ -29,17 +29,20 @@ need('state.fast = persistentVisualBurst;' in browse_runtime,
      'discrete navigation can still enter FastView without a real held-key autorepeat')
 
 # Discrete navigation has a separate first-frame fallback contract. Ordinary
-# raster remains cheap cache/thumbnail-only. RAW and sequential Radiance HDR
-# get one cancellable bounded target path; EXR stays with its authoritative
-# PreviewCore decode so two full OpenEXR decodes cannot race each other.
-# This is still separate from held-key FastView.
+# raster remains cheap cache/thumbnail-only. RAW keeps its bounded embedded
+# preview in the fast-feedback worker. DeferredPreview2D is strictly single-
+# owner: HDR/PIC bounded first-frame decode and EXR authoritative decode both
+# stay inside AdvancedPreviewHost/PreviewCore, separate from held-key FastView.
 need('bool firstFrameFallback = false;' in main and
      '(!navigationState_.fast && !firstFrameFallback)' in main and
      'const bool boundedFirstFrameSupported =' in main and
-     'const bool deferredRadianceFirstFrame =' in main and
-     'deferredPreview2D && HasExtension(request.path, {L".hdr", L".pic"})' in main and
-     '(rawFastTarget || deferredRadianceFirstFrame)' in main and
-     '(request.firstFrameFallback && !boundedFirstFrameSupported)' in main,
+     'request.firstFrameFallback && rawFastTarget' in main and
+     'const bool deferredPreview2D =' in main and
+     'IsPsdExtension(request.path) ||' in main and
+     'deferredPreview2D ||' in main and
+     '(request.firstFrameFallback && !boundedFirstFrameSupported)' in main and
+     'DEFERRED_2D_FIRST_FRAME' in advanced_preview_host and
+     'DecodeBrowse2DBoundedFor' in advanced_preview_host,
      'special-format first-frame fallback is not separated from held-key FastView')
 need('QueueFastBrowseFeedback(path, generation, true)' in main and
      'L"NAV_FIRSTFRAME_SELECT"' in main and
@@ -47,9 +50,11 @@ need('QueueFastBrowseFeedback(path, generation, true)' in main and
      '(!navigationState_.fast && !firstFrameTarget)' in main,
      'discrete cache miss cannot present a cheap target frame before ViewportReady')
 
-need('previewcore2d-bounded-first-frame' in main and
-     'raw-bounded-first-frame' in main and
-     'deferredPreview2D && !boundedFirstFrameSupported' in main,
+need('raw-bounded-first-frame' in main and
+     'DEFERRED_2D_FIRST_FRAME' in advanced_preview_host and
+     'IsRadianceFirstFramePath(request.path)' in advanced_preview_host and
+     'kRadianceBrowseFirstFrameEdge = 720u' in advanced_preview_host and
+     'DecodeBrowse2DBoundedFor' in advanced_preview_host,
      'cold RAW/Radiance HDR targets still have no bounded first-frame path')
 
 need('maximumEdge <= kFastBrowsePreviewEdge' in main[
@@ -437,12 +442,14 @@ else:
          'result->mayContainBakedBadge = false;' in feedback_worker,
          'safe Explorer rapid feedback does not carry explicit pixel provenance')
     need('const bool boundedFirstFrameSupported =' in feedback_worker and
-         'const bool deferredRadianceFirstFrame =' in feedback_worker and
-         '(rawFastTarget || deferredRadianceFirstFrame)' in feedback_worker and
+         'request.firstFrameFallback && rawFastTarget' in feedback_worker and
+         'const bool deferredPreview2D =' in feedback_worker and
          'IsPsdExtension(request.path)' in feedback_worker and
+         'deferredPreview2D ||' in feedback_worker and
          '(request.firstFrameFallback && !boundedFirstFrameSupported)' in feedback_worker and
-         'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker,
-         'fast feedback no longer keeps ordinary/PSD/EXR work single-owner while allowing bounded RAW/Radiance HDR first frames')
+         'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker and
+         'previewcore2d-bounded-first-frame' not in feedback_worker,
+         'fast feedback no longer keeps ordinary/PSD/HDR/EXR work single-owner while allowing bounded RAW first frames')
     need('result->fastBrowseDirection = request.direction;' in feedback_worker and
          'result->fastBrowseRequestedAt = request.requestedAt;' in feedback_worker and
          'session != fastBrowseFeedbackSession_.load' in feedback_worker and
