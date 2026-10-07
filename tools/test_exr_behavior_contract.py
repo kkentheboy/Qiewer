@@ -94,6 +94,12 @@ assert 'Browse2DStageInFlight' in ADV_H and 'Browse2DStageInFlight' in ADV_CPP, 
 assert 'event=handoff-preserved' in ADV_CPP, "EXR navigation must preserve an exact in-flight PreviewCore stage"
 assert 'event=handoff-wait' in completion or 'event=handoff-wait' in MAIN, "foreground EXR dispatch must wait for the exact staged target"
 assert 'event=handoff-complete' in completion, "staged EXR completion must resume foreground presentation"
+assert 'CancelBrowse2DStage' in ADV_H and 'CancelBrowse2DStage' in ADV_CPP, "speculative PreviewCore stage cancellation seam missing"
+assert 'event=cancel-for-raster' in ADV_CPP, "raster navigation cancellation diagnostic missing"
+load_start = MAIN.index('void LoadCurrent(')
+load_end = MAIN.index('void Navigate(int direction)', load_start)
+load = MAIN[load_start:load_end]
+assert 'advancedPreviewHost_.CancelBrowse2DStage();' in load, "normal raster navigation must cancel HDR/EXR/PIC speculative stage"
 
 assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
 assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
