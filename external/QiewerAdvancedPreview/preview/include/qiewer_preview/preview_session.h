@@ -74,6 +74,11 @@ public:
 
     bool DecodeBrowse2D(const std::wstring& path, Browse2DCpuPayload& outPayload,
                         std::wstring& error, const pbr::CancelFn& cancelled = {}) const;
+    bool DecodeBrowse2DBounded(const std::wstring& path, std::uint32_t maximumEdge,
+                               Browse2DCpuPayload& outPayload,
+                               std::uint32_t& sourceWidth, std::uint32_t& sourceHeight,
+                               std::wstring& error,
+                               const pbr::CancelFn& cancelled = {}) const;
     bool PrepareFromCpu(const Browse2DCpuPayload& payload, std::uint64_t generation,
                         const std::wstring& sourcePath, PreparedPreview& out,
                         std::wstring& error) const;

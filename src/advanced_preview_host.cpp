@@ -26,6 +26,16 @@ std::wstring NormalizePath(const std::wstring& path) {
     return value;
 }
 
+bool IsRadianceFirstFramePath(const std::wstring& path) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return ext == L".hdr" || ext == L".pic";
+}
+
+constexpr std::uint32_t kRadianceBrowseFirstFrameEdge = 720u;
+
 bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
     std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
     if (!out) { error = "无法创建输出文件。"; return false; }
@@ -734,6 +744,74 @@ void AdvancedPreviewHost::WorkerMain() {
                             L"DEFERRED_2D_CPU_HIT",
                             L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
                     } else {
+                        // Radiance HDR has a genuinely bounded navigation decode:
+                        // scanline RLE is consumed once, while only the 720px rows/
+                        // columns needed for the first target frame are converted
+                        // and retained. Publish that real target frame immediately,
+                        // then keep this same worker/serial on the authoritative
+                        // viewport decode. A new navigation increments workSerial_
+                        // and cooperatively cancels the second stage.
+                        if (IsRadianceFirstFramePath(request.path)) {
+                            qiewer::preview::Browse2DCpuPayload firstPayload;
+                            std::uint32_t firstSourceWidth = 0u;
+                            std::uint32_t firstSourceHeight = 0u;
+                            std::wstring firstError;
+                            if (bridge_.DecodeBrowse2DBoundedFor(
+                                    request.path, kRadianceBrowseFirstFrameEdge,
+                                    firstPayload, firstSourceWidth, firstSourceHeight,
+                                    firstError, cancelled) &&
+                                !firstPayload.empty() && !cancelled()) {
+                                qiewer::preview::PreparedPreview firstPrepared;
+                                std::wstring firstPrepareError;
+                                if (bridge_.PrepareFromCpuFor(
+                                        firstPayload, request.generation, request.path,
+                                        firstPrepared, firstPrepareError) &&
+                                    !cancelled()) {
+                                    const FileIdentityRecord firstIdentityAfter =
+                                        QueryWorkerIdentity(request.path);
+                                    const bool identitySafe = firstIdentityAfter.valid &&
+                                        (!identityBefore.valid ||
+                                         SameFileIdentity(identityBefore, firstIdentityAfter));
+                                    if (identitySafe) {
+                                        auto first = std::make_unique<Completion>();
+                                        first->kind = CompletionKind::Browse2D;
+                                        first->path = request.path;
+                                        first->generation = request.generation;
+                                        first->serial = request.serial;
+                                        first->success = true;
+                                        first->browseViewportReady = false;
+                                        // Same fail-closed identity rule as the
+                                        // authoritative cold decode: a request
+                                        // that began with unknown identity may be
+                                        // shown, but it cannot claim authority.
+                                        if (identityBefore.valid) {
+                                            first->identity = firstIdentityAfter;
+                                        }
+                                        first->prepared = std::move(firstPrepared);
+                                        fasticc::AppendDiagnosticLog(
+                                            L"DEFERRED_2D_FIRST_FRAME",
+                                            L"size=" + std::to_wstring(firstPayload.Width()) + L"x" +
+                                                std::to_wstring(firstPayload.Height()) +
+                                            L" source=" + std::to_wstring(firstSourceWidth) + L"x" +
+                                                std::to_wstring(firstSourceHeight) +
+                                            L" bytes=" + std::to_wstring(firstPayload.ByteSize()) +
+                                            L" path=" + request.path);
+                                        Completion* firstRaw = first.release();
+                                        if (!owner_ || !PostMessageW(
+                                                owner_, completionMessage_, 0,
+                                                reinterpret_cast<LPARAM>(firstRaw))) {
+                                            delete firstRaw;
+                                        }
+                                    }
+                                }
+                            }
+                            if (cancelled()) {
+                                completion->success = false;
+                                completion->error = L"二维预览已取消。";
+                                break;
+                            }
+                        }
+
                         fasticc::AppendDiagnosticLog(
                             L"DEFERRED_2D_DECODE",
                             L"path=" + request.path + L" reason=cache_miss");

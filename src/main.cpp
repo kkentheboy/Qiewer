@@ -37851,11 +37851,24 @@ void RefreshUiFeedbackTicker() {
             // Probe only updates capability state. Folder browsing stays on the
             // static model preview; realtime activation is owned by first interaction.
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Browse2D) {
-            advancedPreviewBrowsePending_ = false;
-            imageLoad_.SetForegroundActive(false);
+            const bool browseViewportReady = completion->browseViewportReady;
+            // A bounded HDR first frame is still part of the same foreground
+            // request. Keep the decode fence/pending bit until the authoritative
+            // viewport-quality completion arrives, but remove visual load chrome
+            // as soon as real target pixels are committed.
+            if (browseViewportReady) {
+                advancedPreviewBrowsePending_ = false;
+                imageLoad_.SetForegroundActive(false);
+            }
             CancelDelayedLoadOverlay();
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ForegroundLoad);
             if (!success || !applied) {
+                if (!browseViewportReady) {
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"DEFERRED_2D_FIRST_FRAME",
+                        L"result=discarded path=" + path);
+                    return;
+                }
                 const ULONGLONG terminalElapsed = NavigationInputElapsedMs();
                 navigationAwaitingNewFrame_ = false;
                 navigationVisualAckPending_ = false;
@@ -37873,76 +37886,83 @@ void RefreshUiFeedbackTicker() {
                     L"result=failed elapsedMs=" + std::to_wstring(terminalElapsed) +
                     L" generation=" + std::to_wstring(generation) +
                     L" path=" + path);
-                // Failure is terminal, not an in-flight blank state. Retire the
-                // stale PreviewCore surface and make the failure explicit.
                 advancedPreviewHost_.HideSurface();
                 SetErrorTitle(error.empty() ? L"无法加载二维预览" : error);
             } else {
-                // Browse2D has just committed and rendered the PreviewCore surface
-                // for the current navigation generation. This is the D3D equivalent
-                // of CommitNormalForegroundImage(): end first-frame authority here,
-                // otherwise HDR/EXR remains logically "awaiting" after pixels exist.
-                const ULONGLONG firstPresentElapsed = NavigationInputElapsedMs();
+                const ULONGLONG presentElapsed = NavigationInputElapsedMs();
                 const bool firstTargetFrame = navigationAwaitingNewFrame_;
-                navigationAwaitingNewFrame_ = false;
                 if (firstTargetFrame) {
+                    navigationAwaitingNewFrame_ = false;
                     RecordNavigationSlaMetric(
                         fasticc::PerformanceStage::NavigationFirstTarget,
                         navigationFirstTargetMetricRecorded_);
-                }
-                RecordNavigationSlaMetric(
-                    fasticc::PerformanceStage::NavigationViewportReady,
-                    navigationViewportReadyMetricRecorded_);
-                if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
-                    InvalidateFastBrowseFeedbackSession();
-                }
-                KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
-                navigationFeedbackMissSerial_ = 0u;
-                if (navigationInputQpc_ != 0) {
-                    const std::int64_t nowQpc = fasticc::QueryPerformanceTicks();
-                    if (nowQpc >= navigationInputQpc_) {
-                        fasticc::PerformanceMetrics::Global().RecordTicks(
-                            fasticc::PerformanceStage::NavigationDisplayLatency,
-                            nowQpc - navigationInputQpc_);
+                    KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+                    navigationFeedbackMissSerial_ = 0u;
+                    if (!navigationState_.fast && fastBrowseFeedbackSessionActive_) {
+                        InvalidateFastBrowseFeedbackSession();
                     }
-                    navigationInputQpc_ = 0;
-                }
-                navigationPresentedSerial_ = navigationActiveSerial_;
-                if (navigationVisualAckPending_) {
-                    navigationVisualAckPending_ = false;
-                    RecordNavigationSlaMetric(
-                        fasticc::PerformanceStage::NavigationVisualAck,
-                        navigationVisualAckMetricRecorded_);
+                    navigationPresentedSerial_ = navigationActiveSerial_;
+                    if (navigationVisualAckPending_) {
+                        navigationVisualAckPending_ = false;
+                        RecordNavigationSlaMetric(
+                            fasticc::PerformanceStage::NavigationVisualAck,
+                            navigationVisualAckMetricRecorded_);
+                        fasticc::AppendDiagnosticLog(
+                            L"NAV_VISUAL_ACK",
+                            L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                            L" source=previewcore2d elapsedMs=" +
+                                std::to_wstring(presentElapsed) +
+                            L" awaitingTarget=0 path=" + path);
+                    }
+                    if (navigationTargetVisualAckPending_) {
+                        navigationTargetVisualAckPending_ = false;
+                        fasticc::AppendDiagnosticLog(
+                            L"NAV_TARGET_VISUAL_ACK",
+                            L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                            L" source=previewcore2d elapsedMs=" +
+                                std::to_wstring(presentElapsed) +
+                            L" path=" + path);
+                    }
                     fasticc::AppendDiagnosticLog(
-                        L"NAV_VISUAL_ACK",
-                        L"serial=" + std::to_wstring(navigationActiveSerial_) +
-                        L" source=previewcore2d elapsedMs=" +
-                            std::to_wstring(firstPresentElapsed) +
-                        L" awaitingTarget=0 path=" + path);
+                        L"NAV_FIRST_PRESENT",
+                        L"source=previewcore2d viewportReady=" +
+                            std::to_wstring(browseViewportReady ? 1 : 0) +
+                        L" elapsedMs=" + std::to_wstring(presentElapsed) +
+                        L" generation=" + std::to_wstring(generation) +
+                        L" path=" + path);
                 }
-                if (navigationTargetVisualAckPending_) {
-                    navigationTargetVisualAckPending_ = false;
-                    fasticc::AppendDiagnosticLog(L"NAV_TARGET_VISUAL_ACK",
-                        L"serial=" + std::to_wstring(navigationActiveSerial_) + L" source=previewcore2d elapsedMs=" +
-                        std::to_wstring(firstPresentElapsed) + L" path=" + path);
-                }
-                fasticc::AppendDiagnosticLog(
-                    L"NAV_FIRST_PRESENT",
-                    L"source=previewcore2d viewportReady=1 elapsedMs=" +
-                        std::to_wstring(firstPresentElapsed) +
-                    L" generation=" + std::to_wstring(generation) +
-                    L" path=" + path);
-                navigationInputStartedAt_ = 0u;
-                FinalizeExpiredNavigationFeedback();
 
-                // The retained Qiewer raster may still belong to the previous
-                // source, so publish the committed surface identity separately
-                // and keep that raster non-editable.
+                if (browseViewportReady) {
+                    RecordNavigationSlaMetric(
+                        fasticc::PerformanceStage::NavigationViewportReady,
+                        navigationViewportReadyMetricRecorded_);
+                    if (navigationInputQpc_ != 0) {
+                        const std::int64_t nowQpc = fasticc::QueryPerformanceTicks();
+                        if (nowQpc >= navigationInputQpc_) {
+                            fasticc::PerformanceMetrics::Global().RecordTicks(
+                                fasticc::PerformanceStage::NavigationDisplayLatency,
+                                nowQpc - navigationInputQpc_);
+                        }
+                        navigationInputQpc_ = 0;
+                    }
+                    fasticc::AppendDiagnosticLogVerbose(
+                        L"NAV_VIEWPORT_READY",
+                        L"source=previewcore2d elapsedMs=" +
+                            std::to_wstring(presentElapsed) +
+                        L" generation=" + std::to_wstring(generation) +
+                        L" path=" + path);
+                    navigationInputStartedAt_ = 0u;
+                    FinalizeExpiredNavigationFeedback();
+                }
+
                 const FileIdentityRecord identity = completion->identity;
                 displayedSourceIdentity_ = identity;
                 displayedSourceIdentityPath_ = path;
                 RefreshCurrentImageFileInfo(&identity);
-                BeginImagePresentationEpoch(L"advanced-preview-browse2d");
+                BeginImagePresentationEpoch(
+                    browseViewportReady
+                        ? L"advanced-preview-browse2d"
+                        : L"advanced-preview-browse2d-first-frame");
                 UpdateTitle();
             }
         } else if (kind == fasticc::AdvancedPreviewHost::CompletionKind::Advanced) {

@@ -43,6 +43,9 @@ public:
         bool hasProbe = false;
         bool success = false;
         bool stageOnly = false;
+        // Browse2D may publish a real low-resolution target frame first and
+        // then atomically upgrade the same generation to viewport quality.
+        bool browseViewportReady = true;
         std::uint64_t serial = 0;
         std::wstring error;
         // Captured by the background owner. The UI compares this with its

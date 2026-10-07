@@ -71,6 +71,13 @@ assert 'maxRetainedNonCurrent_ = 4' in ADV_H, "HDR/EXR retained owner must keep 
 assert '192u * 1024u * 1024u' in ADV_H, "HDR/EXR retained owner fallback byte floor regressed"
 assert '384u * 1024u * 1024u' in MAIN, "64 GiB-class HDR/EXR retained soft quota must allow the hot ring"
 
+assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
+assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
+assert 'DecodeBrowse2DBoundedFor' in ADV_CPP, "Radiance HDR first-frame must stay inside the PreviewCore decode ownership chain"
+assert 'kRadianceBrowseFirstFrameEdge = 720u' in ADV_CPP, "Radiance HDR first-frame edge contract regressed"
+assert 'browseViewportReady = completion->browseViewportReady' in MAIN, "UI cannot distinguish bounded target first-frame from final viewport quality"
+assert 'viewportReady=" +' in MAIN, "navigation first-present diagnostics must report bounded-vs-viewport quality"
+
 LOADERS = (ROOT / 'external/QiewerAdvancedPreview/preview/src/asset_loaders.cpp').read_text(encoding='utf-8')
 assert 'kExrCancelChunkRows = 256' in LOADERS, "OpenEXR reads are too small to use the configured internal thread pool effectively"
 assert 'RgbeChannelToHalf' in LOADERS, "Radiance HDR hot loop regressed to per-pixel float exponent/half conversion"
