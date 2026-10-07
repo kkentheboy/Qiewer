@@ -45,7 +45,7 @@ void TestTransientInteractionPrecedence() {
     ctx.normalActive = true;
     ctx.ocrBoxSelectionActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, kVkEscape, false) == fasticc::KeyRouteOwner::OcrBoxSelection);
-    CHECK(fasticc::ResolveKeyRoute(ctx, 'A', false) == fasticc::KeyRouteOwner::NormalMode);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'A', false) == fasticc::KeyRouteOwner::OcrBoxSelection);
 
     ctx.ocrBoxSelectionActive = false;
     ctx.colorSamplerActive = true;
@@ -78,6 +78,12 @@ void TestMajorModePrecedence() {
     ctx.advanced2DActive = false;
     ctx.thumbnailBrowserVisible = false;
 
+    // OCR box selection is modal for every key, not only Escape.
+    ctx.ocrBoxSelectionActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::OcrBoxSelection);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 0x2E, false) == fasticc::KeyRouteOwner::OcrBoxSelection); // VK_DELETE
+    ctx.ocrBoxSelectionActive = false;
+
     // Edit 模式
     ctx.editWorkspaceActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 'C', false) == fasticc::KeyRouteOwner::EditWorkspace);
@@ -88,12 +94,29 @@ void TestMajorModePrecedence() {
     ctx.compareActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 'D', false) == fasticc::KeyRouteOwner::CompareMode);
     CHECK(fasticc::ResolveKeyRoute(ctx, 'V', true) == fasticc::KeyRouteOwner::CompareMode);
+
+    // CompressionCompare must win even if a broader visual-compare predicate is also true.
+    ctx.compressionCompareActive = true;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    ctx.compressionCompareActive = false;
     ctx.compareActive = false;
 
     // Sequence 模式
     ctx.sequenceActive = true;
     CHECK(fasticc::ResolveKeyRoute(ctx, 0x20, false) == fasticc::KeyRouteOwner::SequenceMode); // VK_SPACE
     ctx.sequenceActive = false;
+
+    // CompressionCompare 模式
+    ctx.compressionCompareActive = true;
+    ctx.normalActive = false;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'O', true) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::CompressionCompareMode);
+    ctx.compressionCompareActive = false;
+
+    // 未建模的非 Normal 模式不能逃逸为 NormalMode
+    ctx.normalActive = false;
+    CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::Ignore);
+    ctx.normalActive = true;
 
     // Normal 模式
     CHECK(fasticc::ResolveKeyRoute(ctx, 'F', false) == fasticc::KeyRouteOwner::NormalMode);
@@ -147,6 +170,9 @@ void TestResolveEscapeAction() {
     ctx.ocrSplitWorkspaceActive = false;
 
     ctx.pdfActive = true;
+    ctx.pdfPageScrubActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfPageScrub);
+    ctx.pdfPageScrubActive = false;
     ctx.pdfPageSelectionActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfPageSelection);
     ctx.pdfPageSelectionActive = false;
@@ -290,10 +316,12 @@ void TestPointerInteractionOwner() {
     CHECK(fasticc::IsPointerInteractionActive(Owner::CropDrag));
     CHECK(fasticc::IsPointerInteractionActive(Owner::OcrBox));
     CHECK(fasticc::IsPointerInteractionActive(Owner::ThumbnailMarquee));
+    CHECK(fasticc::IsPointerInteractionActive(Owner::PdfPageScrub));
 
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::None)) == "None");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ViewportPan)) == "ViewportPan");
     CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::ComparePan)) == "ComparePan");
+    CHECK(std::string(fasticc::PointerInteractionOwnerName(Owner::PdfPageScrub)) == "PdfPageScrub");
 }
 
 }  // namespace

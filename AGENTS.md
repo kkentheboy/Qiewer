@@ -57,7 +57,8 @@
 
 ## 验证分级 Authority
 - `tools/validation_policy.json` 是验证分类的机器 Authority，`tools/run_validation.ps1` 是统一执行入口；不得在 workflow / BAT 中再维护第二套独立分类表。
-- 所有改动先跑 G0 Preflight；普通完整 CTest 必须排除 `soak` 标签。长稳态测试只在对应 scope fingerprint 变化、显式强制或缺少有效 PASS 证据时执行。
+- 所有改动先跑 G0 Preflight；普通完整 CTest 必须排除 `soak` 标签。开发/PR 迭代的 Auto 只跑快速验证，命中 soak scope 时提示交付前检查，不直接执行长稳态测试。
+- 相关实现收敛、构建与快速验证通过后，在交付验收/正式发布阶段通过统一入口执行 Soak；匹配的 PASS 可复用，scope fingerprint 变化或缺少有效 PASS 时执行。显式稳态诊断使用 `-Mode Soak`，强制重跑使用 `-Mode Soak -ForceSoak`。
 - 已 PASS 的长 Gate 可在 scope 未变化时复用；修文档、PNG/Release 脚本、Installer 或其它无关模块不得机械重跑 15 分钟 3D soak。
 - Release 脚本引用的 `tools/*.py|ps1|bat` 必须在任何编译前完成存在性和 Python syntax 校验，禁止运行十几分钟后才发现失效入口。
 

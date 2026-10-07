@@ -2,6 +2,8 @@
 #include "diagnostics.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <cwctype>
 #include <exception>
 #include <new>
@@ -24,6 +26,25 @@ std::wstring NormalizePath(const std::wstring& path) {
     return value;
 }
 
+bool IsRadianceFirstFramePath(const std::wstring& path) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return ext == L".hdr" || ext == L".pic";
+}
+
+bool IsExrStageHandoffPath(const std::wstring& path) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+    });
+    return ext == L".exr";
+}
+
+constexpr std::uint32_t kRadianceBrowseFirstFrameEdge = 720u;
+constexpr std::uint32_t kExrBrowseFirstFrameEdge = 96u;
+
 bool WriteBytes(const std::wstring& path, const std::vector<std::uint8_t>& bytes, std::string& error) {
     std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
     if (!out) { error = "无法创建输出文件。"; return false; }
@@ -39,6 +60,105 @@ std::wstring Utf8ErrorToWide(const std::string& text) {
     std::wstring out(static_cast<std::size_t>(count), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), count);
     return out;
+}
+
+bool RetainedBrowsePayloadCoversViewport(
+    const AdvancedPreviewHost::Browse2DRetainedRecord& record,
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight) {
+    if (record.payload.empty()) return false;
+    if (viewportWidth == 0u || viewportHeight == 0u ||
+        record.sourceWidth == 0u || record.sourceHeight == 0u) {
+        return true;
+    }
+    const double fitScale = std::min(1.0, std::min(
+        static_cast<double>(viewportWidth) / record.sourceWidth,
+        static_cast<double>(viewportHeight) / record.sourceHeight));
+    const auto requiredWidth = static_cast<int>(std::ceil(record.sourceWidth * fitScale));
+    const auto requiredHeight = static_cast<int>(std::ceil(record.sourceHeight * fitScale));
+    return record.payload.Width() + 1 >= requiredWidth &&
+        record.payload.Height() + 1 >= requiredHeight;
+}
+
+bool ConstrainHdrBrowsePayloadToViewport(
+    qiewer::preview::Browse2DCpuPayload& payload,
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight,
+    std::size_t retainedBudgetBytes,
+    const qiewer::preview::pbr::CancelFn& cancelled,
+    std::uint32_t& sourceWidth,
+    std::uint32_t& sourceHeight) {
+    if (payload.kind != qiewer::preview::Browse2DCpuPayload::Kind::Hdr ||
+        !payload.hdr || payload.hdr->empty()) return false;
+
+    const auto& source = *payload.hdr;
+    sourceWidth = static_cast<std::uint32_t>(std::max(0, source.width));
+    sourceHeight = static_cast<std::uint32_t>(std::max(0, source.height));
+    if (sourceWidth == 0u || sourceHeight == 0u ||
+        viewportWidth == 0u || viewportHeight == 0u) return false;
+
+    // Browse2D is a viewport rendition, not Native/Advanced quality. Keep a
+    // modest 15% oversample so the renderer's linear filtering has headroom,
+    // then cap the retained half-float payload below the owner's soft budget.
+    double scale = std::min(1.0, std::min(
+        static_cast<double>(viewportWidth) / sourceWidth,
+        static_cast<double>(viewportHeight) / sourceHeight) * 1.15);
+    if (retainedBudgetBytes != 0u) {
+        constexpr double kBytesPerPixel = 4.0 * sizeof(std::uint16_t);
+        const double usableBytes = static_cast<double>(retainedBudgetBytes) * 0.90;
+        const double sourcePixels =
+            static_cast<double>(sourceWidth) * static_cast<double>(sourceHeight);
+        if (sourcePixels > 0.0 && usableBytes > 0.0) {
+            const double budgetScale = std::sqrt(
+                usableBytes / (sourcePixels * kBytesPerPixel));
+            scale = std::min(scale, budgetScale);
+        }
+    }
+    scale = std::clamp(scale, 0.0, 1.0);
+    if (scale >= 0.999) return false;
+
+    const int targetWidth = std::max(1, static_cast<int>(std::floor(source.width * scale)));
+    const int targetHeight = std::max(1, static_cast<int>(std::floor(source.height * scale)));
+    if (targetWidth >= source.width && targetHeight >= source.height) return false;
+
+    auto proxy = std::make_shared<qiewer::preview::HdrImageData>();
+    proxy->width = targetWidth;
+    proxy->height = targetHeight;
+    proxy->sourcePath = source.sourcePath;
+    proxy->explicitEquirectangular = source.explicitEquirectangular;
+    proxy->suggestedEquirectangular = source.suggestedEquirectangular;
+    proxy->rgba16.resize(
+        static_cast<std::size_t>(targetWidth) *
+        static_cast<std::size_t>(targetHeight) * 4u);
+
+    // Half-float values are copied without reinterpretation. Sampling source
+    // pixel centres avoids conversion/roundtrip cost on the first-frame worker;
+    // the 15% oversample is linearly filtered by D3D at final Fit size.
+    for (int y = 0; y < targetHeight; ++y) {
+        if ((y & 31) == 0 && cancelled && cancelled()) return false;
+        const std::uint64_t sourceY = std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(source.height - 1),
+            (static_cast<std::uint64_t>(2 * y + 1) *
+                static_cast<std::uint64_t>(source.height)) /
+                static_cast<std::uint64_t>(2 * targetHeight));
+        for (int x = 0; x < targetWidth; ++x) {
+            const std::uint64_t sourceX = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(source.width - 1),
+                (static_cast<std::uint64_t>(2 * x + 1) *
+                    static_cast<std::uint64_t>(source.width)) /
+                    static_cast<std::uint64_t>(2 * targetWidth));
+            const std::size_t src =
+                (static_cast<std::size_t>(sourceY) * static_cast<std::size_t>(source.width) +
+                 static_cast<std::size_t>(sourceX)) * 4u;
+            const std::size_t dst =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(targetWidth) +
+                 static_cast<std::size_t>(x)) * 4u;
+            std::memcpy(proxy->rgba16.data() + dst, source.rgba16.data() + src,
+                        4u * sizeof(std::uint16_t));
+        }
+    }
+    payload.hdr = std::move(proxy);
+    return true;
 }
 } // namespace
 
@@ -101,10 +221,20 @@ void AdvancedPreviewHost::Shutdown() noexcept {
     ClearRetained2D();
 }
 
-void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation) {
+void AdvancedPreviewHost::OnCurrentFileChanged(
+    const std::wstring& path,
+    std::uint64_t generation,
+    bool preserveVisibleSurface) {
     const LogicalPathKey key = MakeKey(path);
-    workSerial_.fetch_add(1, std::memory_order_acq_rel);
-    {
+    // An EXR neighbour may already be almost finished on this same PreviewCore
+    // worker. Preserve that exact-target stage across the logical navigation
+    // change instead of throwing away ~200 ms and decoding the same file again.
+    // HDR/PIC deliberately do not use this handoff: their bounded real first
+    // frame is cheaper than waiting for a potentially long full stage.
+    const bool preserveExrStage =
+        IsExrStageHandoffPath(path) && Browse2DStageInFlight(path);
+    if (!preserveExrStage) {
+        workSerial_.fetch_add(1, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lock(workMutex_);
         pending_.reset();
     }
@@ -116,9 +246,21 @@ void AdvancedPreviewHost::OnCurrentFileChanged(const std::wstring& path, std::ui
     }
     pbrForceSelectedAsBaseColor_ = false;
     stagedAdvanced_.reset();
-    if (worker_.joinable()) CancelSynchronousIo(worker_.native_handle());
+    if (!preserveExrStage && worker_.joinable()) {
+        CancelSynchronousIo(worker_.native_handle());
+    } else if (preserveExrStage) {
+        fasticc::AppendDiagnosticLog(
+            L"DEFERRED_2D_PREFETCH",
+            L"event=handoff-preserved path=" + path);
+    }
+    const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();
+    preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;
     bridge_.OnCurrentFileChanged(path, generation);
-    HideSurface();
+    // Stale-while-revalidate for navigation: when the next target is another
+    // DeferredPreview2D source, keep the already-presented swap-chain pixels
+    // physically visible until the new generation commits. The bridge state has
+    // already been invalidated, so those pixels carry no current-source authority.
+    if (!retainPresentedPixels) HideSurface();
 }
 
 bool AdvancedPreviewHost::EnsureWorker() {
@@ -146,6 +288,12 @@ void AdvancedPreviewHost::Queue(WorkRequest request) {
 }
 
 void AdvancedPreviewHost::RequestProbe(const std::wstring& path, std::uint64_t generation) {
+    if (IsExrStageHandoffPath(path) && Browse2DStageInFlight(path)) {
+        // The preserved stage already performed the same lightweight probe.
+        // Queuing another Probe would increment the serial and cancel the useful
+        // exact-target decode we are intentionally handing off.
+        return;
+    }
     Queue(WorkRequest{WorkKind::Probe, path, generation, qiewer::preview::AdvancedPreviewMode::None});
 }
 
@@ -200,8 +348,12 @@ bool AdvancedPreviewHost::EnsureSurface(const RECT& viewport, std::wstring& erro
     return true;
 }
 
-void AdvancedPreviewHost::RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
-                                         const FileIdentityRecord& identity) {
+void AdvancedPreviewHost::RequestBrowse2D(
+    const std::wstring& path,
+    std::uint64_t generation,
+    const FileIdentityRecord& identity,
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight) {
     if (!surfaceReady_) return;
     FileIdentityRecord resolved = identity;
     if (!resolved.valid && identityResolver_) {
@@ -209,7 +361,93 @@ void AdvancedPreviewHost::RequestBrowse2D(const std::wstring& path, std::uint64_
     }
     WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
     request.identity = resolved;
+    request.viewportWidth = viewportWidth;
+    request.viewportHeight = viewportHeight;
     Queue(std::move(request));
+}
+
+bool AdvancedPreviewHost::RequestBrowse2DStage(
+    const std::wstring& path,
+    std::uint64_t generation,
+    const FileIdentityRecord& identity,
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) || path.empty()) return false;
+
+    FileIdentityRecord resolved = identity;
+    if (!resolved.valid && identityResolver_) {
+        resolved = identityResolver_(path);
+    }
+    const LogicalPathKey key = MakeKey(path);
+    if (resolved.valid) {
+        std::lock_guard<std::mutex> lock(retainedMutex_);
+        const auto it = retained2D_.find(key);
+        if (it != retained2D_.end() &&
+            SameFileIdentity(it->second.identity, resolved) &&
+            RetainedBrowsePayloadCoversViewport(
+                it->second, viewportWidth, viewportHeight)) {
+            return false;
+        }
+    }
+
+    const std::wstring normalized = NormalizePath(path);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        if (activeBrowse2DStagePath_ == normalized) return false;
+        if (pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly &&
+            NormalizePath(pending_->path) == normalized) {
+            return false;
+        }
+    }
+
+    WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
+    request.identity = resolved;
+    request.viewportWidth = viewportWidth;
+    request.viewportHeight = viewportHeight;
+    request.stageOnly = true;
+    Queue(std::move(request));
+    fasticc::AppendDiagnosticLogVerbose(
+        L"DEFERRED_2D_PREFETCH",
+        L"event=queued generation=" + std::to_wstring(generation) +
+        L" viewport=" + std::to_wstring(viewportWidth) + L"x" +
+            std::to_wstring(viewportHeight) +
+        L" path=" + path);
+    return true;
+}
+
+bool AdvancedPreviewHost::Browse2DStageInFlight(const std::wstring& path) const {
+    if (path.empty()) return false;
+    const std::wstring normalized = NormalizePath(path);
+    std::lock_guard<std::mutex> lock(workMutex_);
+    if (activeBrowse2DStagePath_ == normalized) return true;
+    return pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly &&
+        NormalizePath(pending_->path) == normalized;
+}
+
+void AdvancedPreviewHost::CancelBrowse2DStage() {
+    bool cancelActive = false;
+    bool cancelledPending = false;
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        cancelActive = !activeBrowse2DStagePath_.empty();
+        if (pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly) {
+            pending_.reset();
+            cancelledPending = true;
+        }
+    }
+    if (!cancelActive && !cancelledPending) return;
+
+    // Invalidate the stage cancellation token without disturbing ordinary
+    // foreground decode ownership elsewhere in Qiewer. This seam is used when
+    // navigation leaves DeferredPreview2D for a normal raster target.
+    workSerial_.fetch_add(1, std::memory_order_acq_rel);
+    if (cancelActive && worker_.joinable()) {
+        CancelSynchronousIo(worker_.native_handle());
+    }
+    fasticc::AppendDiagnosticLogVerbose(
+        L"DEFERRED_2D_PREFETCH",
+        L"event=cancel-for-raster active=" + std::to_wstring(cancelActive ? 1 : 0) +
+        L" pending=" + std::to_wstring(cancelledPending ? 1 : 0));
 }
 
 LogicalPathKey AdvancedPreviewHost::MakeKey(const std::wstring& path) const {
@@ -325,8 +563,12 @@ void AdvancedPreviewHost::TrimRetained2DLocked() {
     }
 }
 
-void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
-                                          const qiewer::preview::Browse2DCpuPayload& payload) {
+void AdvancedPreviewHost::StoreRetained2D(
+    const std::wstring& path,
+    const FileIdentityRecord& identity,
+    const qiewer::preview::Browse2DCpuPayload& payload,
+    std::uint32_t sourceWidth,
+    std::uint32_t sourceHeight) {
     if (payload.empty() || !identity.valid) return;
     const std::size_t bytes = payload.ByteSize();
     const LogicalPathKey key = MakeKey(path);
@@ -378,6 +620,10 @@ void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileId
         it->second.identity = identity;
         it->second.payload = payload;
         it->second.cpuBytes = bytes;
+        it->second.sourceWidth = sourceWidth != 0u
+            ? sourceWidth : static_cast<std::uint32_t>(std::max(0, payload.Width()));
+        it->second.sourceHeight = sourceHeight != 0u
+            ? sourceHeight : static_cast<std::uint32_t>(std::max(0, payload.Height()));
         it->second.lastUse = ++retainedLastUseCounter_;
         currentRetainedCpuBytes_ += bytes;
     } else {
@@ -387,6 +633,10 @@ void AdvancedPreviewHost::StoreRetained2D(const std::wstring& path, const FileId
         rec.identity = identity;
         rec.payload = payload;
         rec.cpuBytes = bytes;
+        rec.sourceWidth = sourceWidth != 0u
+            ? sourceWidth : static_cast<std::uint32_t>(std::max(0, payload.Width()));
+        rec.sourceHeight = sourceHeight != 0u
+            ? sourceHeight : static_cast<std::uint32_t>(std::max(0, payload.Height()));
         rec.lastUse = ++retainedLastUseCounter_;
         retained2D_.emplace(key, std::move(rec));
         currentRetainedCpuBytes_ += bytes;
@@ -472,6 +722,9 @@ void AdvancedPreviewHost::WorkerMain() {
             if (stop_.load(std::memory_order_acquire)) break;
             request = std::move(*pending_);
             pending_.reset();
+            if (request.kind == WorkKind::Browse2D && request.stageOnly) {
+                activeBrowse2DStagePath_ = NormalizePath(request.path);
+            }
         }
 
         std::unique_ptr<Completion> completion;
@@ -528,6 +781,16 @@ void AdvancedPreviewHost::WorkerMain() {
                                     L"DEFERRED_2D_MISS",
                                     L"reason=identity_mismatch path=" + request.path);
                                 EraseRetained2DLocked(key);
+                            } else if (!RetainedBrowsePayloadCoversViewport(
+                                           it->second, request.viewportWidth, request.viewportHeight)) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_MISS",
+                                    L"reason=viewport_too_small cached=" +
+                                        std::to_wstring(it->second.payload.Width()) + L"x" +
+                                        std::to_wstring(it->second.payload.Height()) +
+                                        L" viewport=" + std::to_wstring(request.viewportWidth) + L"x" +
+                                        std::to_wstring(request.viewportHeight) +
+                                        L" path=" + request.path);
                             } else {
                                 it->second.lastUse = ++retainedLastUseCounter_;
                                 cached = it->second;
@@ -541,6 +804,14 @@ void AdvancedPreviewHost::WorkerMain() {
                     }
 
                     if (cacheHit) {
+                        if (request.stageOnly) {
+                            completion->success = true;
+                            fasticc::AppendDiagnosticLogVerbose(
+                                L"DEFERRED_2D_PREFETCH",
+                                L"event=retained-hit bytes=" + std::to_wstring(cached.cpuBytes) +
+                                L" path=" + request.path);
+                            break;
+                        }
                         // The GPU preparation is part of the untrusted window:
                         // a replacement can happen while the CPU payload is
                         // being uploaded.  Do not qualify this as a hit until
@@ -596,6 +867,71 @@ void AdvancedPreviewHost::WorkerMain() {
                             L"DEFERRED_2D_CPU_HIT",
                             L"path=" + request.path + L" bytes=" + std::to_wstring(cached.cpuBytes));
                     } else {
+                        // Publish a bounded target frame before the authoritative
+                        // viewport decode on this same worker/serial. EXR samples
+                        // fewer scanlines for cold navigation; OpenEXR still owns
+                        // compression-block decoding. Navigation cancels refinement.
+                        if (!request.stageOnly && (IsRadianceFirstFramePath(request.path) || IsExrStageHandoffPath(request.path))) {
+                            qiewer::preview::Browse2DCpuPayload firstPayload;
+                            std::uint32_t firstSourceWidth = 0u;
+                            std::uint32_t firstSourceHeight = 0u;
+                            std::wstring firstError;
+                            if (bridge_.DecodeBrowse2DBoundedFor(
+                                    request.path, IsExrStageHandoffPath(request.path) ? kExrBrowseFirstFrameEdge : kRadianceBrowseFirstFrameEdge,
+                                    firstPayload, firstSourceWidth, firstSourceHeight,
+                                    firstError, cancelled) &&
+                                !firstPayload.empty() && !cancelled()) {
+                                qiewer::preview::PreparedPreview firstPrepared;
+                                std::wstring firstPrepareError;
+                                if (bridge_.PrepareFromCpuFor(
+                                        firstPayload, request.generation, request.path,
+                                        firstPrepared, firstPrepareError) &&
+                                    !cancelled()) {
+                                    const FileIdentityRecord firstIdentityAfter =
+                                        QueryWorkerIdentity(request.path);
+                                    const bool identitySafe = firstIdentityAfter.valid &&
+                                        (!identityBefore.valid ||
+                                         SameFileIdentity(identityBefore, firstIdentityAfter));
+                                    if (identitySafe) {
+                                        auto first = std::make_unique<Completion>();
+                                        first->kind = CompletionKind::Browse2D;
+                                        first->path = request.path;
+                                        first->generation = request.generation;
+                                        first->serial = request.serial;
+                                        first->success = true;
+                                        first->browseViewportReady = false;
+                                        // Same fail-closed identity rule as the
+                                        // authoritative cold decode: a request
+                                        // that began with unknown identity may be
+                                        // shown, but it cannot claim authority.
+                                        if (identityBefore.valid) {
+                                            first->identity = firstIdentityAfter;
+                                        }
+                                        first->prepared = std::move(firstPrepared);
+                                        fasticc::AppendDiagnosticLog(
+                                            L"DEFERRED_2D_FIRST_FRAME",
+                                            L"size=" + std::to_wstring(firstPayload.Width()) + L"x" +
+                                                std::to_wstring(firstPayload.Height()) +
+                                            L" source=" + std::to_wstring(firstSourceWidth) + L"x" +
+                                                std::to_wstring(firstSourceHeight) +
+                                            L" bytes=" + std::to_wstring(firstPayload.ByteSize()) +
+                                            L" path=" + request.path);
+                                        Completion* firstRaw = first.release();
+                                        if (!owner_ || !PostMessageW(
+                                                owner_, completionMessage_, 0,
+                                                reinterpret_cast<LPARAM>(firstRaw))) {
+                                            delete firstRaw;
+                                        }
+                                    }
+                                }
+                            }
+                            if (cancelled()) {
+                                completion->success = false;
+                                completion->error = L"二维预览已取消。";
+                                break;
+                            }
+                        }
+
                         fasticc::AppendDiagnosticLog(
                             L"DEFERRED_2D_DECODE",
                             L"path=" + request.path + L" reason=cache_miss");
@@ -608,6 +944,67 @@ void AdvancedPreviewHost::WorkerMain() {
                                 completion->error = L"二维预览已取消。";
                                 break;
                             }
+                            std::uint32_t sourceWidth =
+                                static_cast<std::uint32_t>(std::max(0, payload.Width()));
+                            std::uint32_t sourceHeight =
+                                static_cast<std::uint32_t>(std::max(0, payload.Height()));
+                            std::size_t retainedBudget = 0u;
+                            {
+                                std::lock_guard<std::mutex> lock(retainedMutex_);
+                                retainedBudget = maxRetainedCpuBytes_;
+                            }
+                            const std::size_t decodedBytes = payload.ByteSize();
+                            const bool constrained = ConstrainHdrBrowsePayloadToViewport(
+                                payload, request.viewportWidth, request.viewportHeight,
+                                retainedBudget, cancelled, sourceWidth, sourceHeight);
+                            if (cancelled()) {
+                                completion->success = false;
+                                completion->error = L"二维预览已取消。";
+                                break;
+                            }
+                            if (constrained) {
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_VIEWPORT_PROXY",
+                                    L"source=" + std::to_wstring(sourceWidth) + L"x" +
+                                        std::to_wstring(sourceHeight) +
+                                        L" proxy=" + std::to_wstring(payload.Width()) + L"x" +
+                                        std::to_wstring(payload.Height()) +
+                                        L" beforeBytes=" + std::to_wstring(decodedBytes) +
+                                        L" afterBytes=" + std::to_wstring(payload.ByteSize()) +
+                                        L" viewport=" + std::to_wstring(request.viewportWidth) + L"x" +
+                                        std::to_wstring(request.viewportHeight) +
+                                        L" path=" + request.path);
+                            }
+                            if (request.stageOnly) {
+                                const FileIdentityRecord identityAfter =
+                                    QueryWorkerIdentity(request.path);
+                                if (!identityBefore.valid || !identityAfter.valid ||
+                                    !SameFileIdentity(identityBefore, identityAfter)) {
+                                    completion->identity = {};
+                                    completion->success = false;
+                                    completion->error = L"二维预览预热期间文件身份发生变化或不可用。";
+                                    fasticc::AppendDiagnosticLogVerbose(
+                                        L"DEFERRED_2D_PREFETCH",
+                                        L"event=identity-rejected path=" + request.path);
+                                    break;
+                                }
+                                StoreRetained2D(
+                                    request.path, identityAfter, payload,
+                                    sourceWidth, sourceHeight);
+                                completion->identity = identityAfter;
+                                completion->success = true;
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_PREFETCH",
+                                    L"event=stored source=" +
+                                        std::to_wstring(sourceWidth) + L"x" +
+                                        std::to_wstring(sourceHeight) +
+                                    L" retained=" + std::to_wstring(payload.Width()) + L"x" +
+                                        std::to_wstring(payload.Height()) +
+                                    L" bytes=" + std::to_wstring(payload.ByteSize()) +
+                                    L" path=" + request.path);
+                                break;
+                            }
+
                             const bool prepared = bridge_.PrepareFromCpuFor(
                                 payload, request.generation, request.path,
                                 completion->prepared, completion->error);
@@ -659,7 +1056,9 @@ void AdvancedPreviewHost::WorkerMain() {
                             // retained record: the payload could have been
                             // decoded before the file became identifiable.
                             if (identityBefore.valid) {
-                                StoreRetained2D(request.path, identityAfter, payload);
+                                StoreRetained2D(
+                                    request.path, identityAfter, payload,
+                                    sourceWidth, sourceHeight);
                                 completion->identity = identityAfter;
                             } else {
                                 fasticc::AppendDiagnosticLog(
@@ -712,6 +1111,12 @@ void AdvancedPreviewHost::WorkerMain() {
             completion->error = L"高级预览发生未知异常，已取消本次加载。";
         }
 
+        if (request.kind == WorkKind::Browse2D && request.stageOnly) {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (activeBrowse2DStagePath_ == NormalizePath(request.path)) {
+                activeBrowse2DStagePath_.clear();
+            }
+        }
         if (stop_.load(std::memory_order_acquire)) break;
         Completion* raw = completion.release();
         if (!owner_ || !PostMessageW(owner_, completionMessage_, 0, reinterpret_cast<LPARAM>(raw))) {
@@ -773,6 +1178,9 @@ bool AdvancedPreviewHost::ApplyCompletion(Completion& completion, std::uint64_t 
     }
     if (completion.kind == CompletionKind::Advanced) stagedAdvanced_.reset();
     if (!bridge_.Commit(std::move(completion.prepared), currentGeneration, currentPath)) return false;
+    // The target now owns source authority and has a complete prepared surface.
+    // Only here may stale-while-revalidate release the previous swap-chain frame.
+    preserveVisibleSurfaceUntilCommit_ = false;
     RefreshSurfaceVisibility();
     bridge_.Render();
     return true;
@@ -790,6 +1198,11 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     const int width = std::max<LONG>(1, viewport.right - viewport.left);
     const int height = std::max<LONG>(1, viewport.bottom - viewport.top);
+    RECT previousClient{};
+    const bool havePreviousClient = GetClientRect(surface_, &previousClient) != FALSE;
+    const bool sizeChanged = !havePreviousClient ||
+        previousClient.right - previousClient.left != width ||
+        previousClient.bottom - previousClient.top != height;
     SetWindowPos(surface_, HWND_BOTTOM, viewport.left, viewport.top, width, height,
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
@@ -800,12 +1213,16 @@ void AdvancedPreviewHost::Resize(const RECT& viewport, bool allowGpuResize) {
     // after live resize, DPI changes, restore, and first advanced-preview layout.
     ApplyParentOverlayOcclusion();
 
-    if (allowGpuResize) bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+    // ResizeBuffers discards the current swap-chain image. EnsureSurface() is
+    // called on every deferred navigation, so resizing an unchanged viewport
+    // used to erase the retained HDR/EXR frame before the next decode committed.
+    if (allowGpuResize && sizeChanged) {
+        bridge_.Resize(static_cast<unsigned>(width), static_cast<unsigned>(height));
+    }
     RefreshSurfaceVisibility();
-    // ResizeBuffers discards the presented back buffer.  Re-present immediately instead of
-    // waiting for the next mouse/key event, otherwise a successfully loaded model can appear
-    // as the Qiewer parent background after a resize/first layout.
-    if (allowGpuResize && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
+    // A real resize discards the presented back buffer. Re-present immediately
+    // when the bridge owns current pixels; unchanged navigation must not touch it.
+    if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible()) bridge_.Render();
 }
 
 void AdvancedPreviewHost::ResetAppliedParentOverlayOcclusion() {
@@ -940,6 +1357,10 @@ void AdvancedPreviewHost::SetParentOverlayOcclusion(const RECT* parentRect, int 
 void AdvancedPreviewHost::RefreshSurfaceVisibility() {
     if (!surfaceReady_ || !surface_ || !IsWindow(surface_)) return;
     if (!bridge_.SurfaceShouldBeVisible()) {
+        // Source authority is intentionally invalid while a new DeferredPreview2D
+        // target decodes, but presentation authority remains with the last complete
+        // swap-chain frame. Do not expose the stale parent D2D raster underneath.
+        if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;
         ShowWindow(surface_, SW_HIDE);
         return;
     }
@@ -954,6 +1375,7 @@ void AdvancedPreviewHost::RefreshSurfaceVisibility() {
 }
 
 void AdvancedPreviewHost::HideSurface() {
+    preserveVisibleSurfaceUntilCommit_ = false;
     if (surface_ && IsWindow(surface_)) ShowWindow(surface_, SW_HIDE);
 }
 

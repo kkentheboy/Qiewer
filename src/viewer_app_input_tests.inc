@@ -149,7 +149,15 @@
         check(folderBrowse_.CanCommitScan(unrelated) && !unrelated.cancellation.IsCancelled() && folderBrowse_.FolderScanPending(), L"search cancellation preserves unrelated refresh");
         folderBrowse_.CancelScanAuthority(); folderBrowse_.SetFolderScanPending(false);
         normal();
-        normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
+        settings_ = fasticc::AppSettings{};
+        settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_DELETE);
+        normalThumbnailSelection_ = {b};
+        key(hwnd_, VK_DELETE);
+        check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
+            L"configured Delete-key binding is consumed before destructive wall fallback");
+
+        settings_ = fasticc::AppSettings{};
+        normal(); normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
         key(hwnd_, VK_DELETE);
         check(controlledInputDeleteTarget_ == b && controlledInputActions_.size() == 1u, L"Delete uses explicit B while source A and hover C");
         for (const auto& selection : std::vector<std::vector<std::wstring>>{{}, {a,b}, {(root/L"stale.png").wstring()}}) {
@@ -184,6 +192,31 @@
         pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
         CancelPendingPostCommitActions();
         check(!pendingThumbnailDeletePresentation_, L"existing post-action cancellation retires selection metadata");
+
+        normal();
+        controlledInputActions_.clear();
+        controlledInputDeleteTarget_.clear();
+        pendingThumbnailDeletePresentation_ =
+            ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        const std::uint64_t supersededAuthority = postCommitActionAuthority_.Begin();
+        RetirePostCommitActionAuthority(supersededAuthority);
+        check(!postCommitActionAuthority_.Active() && pendingThumbnailDeletePresentation_ &&
+              pendingThumbnailDeletePresentation_->authority == 0u,
+            L"retiring old authority preserves newly staged unbound delete metadata");
+        pendingThumbnailDeletePresentation_.reset();
+
+        pendingThumbnailDeletePresentation_ =
+            ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
+        const std::uint64_t staleAuthority = postCommitActionAuthority_.Begin();
+        pendingThumbnailDeletePresentation_->authority = staleAuthority;
+        fasticc::SourceRevisionToken staleToken{};
+        ExecutePostCommitActionIfCurrent(
+            MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, b),
+            staleAuthority, staleToken, 1u, 1u, b, {});
+        check(!postCommitActionAuthority_.Active() && !pendingThumbnailDeletePresentation_ &&
+              controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
+            L"stale source token retires post-action authority without deleting");
+
         normal(); normalThumbnailSelection_ = {a};
         settings_.autoSaveEdits = true; dirty_ = true;
         key(hwnd_, VK_DELETE);
@@ -282,15 +315,79 @@
         settings_.shortcutCopy = fasticc::MakeShortcutBinding('C');
         key(hwnd_, 'C');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Copy"}, L"Compare declared configured Copy reaches production action");
+        // F0 production lifecycle: capture/focus loss must cancel the
+        // authoritative PDF page-scrub owner instead of leaving a stuck drag.
+        normal(); normalThumbnailBrowserState_.Reset(true);
+        pdfPageScrubbing_ = true;
+        pdfPageScrubInitialPage_ = 0u;
+        pdfPageScrubTargetPage_ = 1u;
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfPageScrub);
+        SendMessageW(hwnd_, WM_CAPTURECHANGED, 0, 0);
+        check(!pdfPageScrubbing_ &&
+              pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+            L"PDF scrub capture loss cancels pointer owner");
+
+        pdfPageScrubbing_ = true;
+        pdfPageScrubInitialPage_ = 0u;
+        pdfPageScrubTargetPage_ = 1u;
+        BeginPointerInteraction(fasticc::PointerInteractionOwner::PdfPageScrub);
+        SendMessageW(hwnd_, WM_KILLFOCUS, 0, 0);
+        check(!pdfPageScrubbing_ &&
+              pointerInteractionOwner_ == fasticc::PointerInteractionOwner::None,
+            L"PDF scrub focus loss cancels pointer owner");
+
         normal(); normalThumbnailBrowserState_.Reset(true);
         pdfRuntime_.BeginDocumentOpen((root/L"test.pdf").wstring(), 0u);
         settings_ = fasticc::AppSettings{};
         key(hwnd_, VK_F11);
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen"}, L"PDF declared window fullscreen executes");
         controlledInputActions_.clear();
+
+        settings_.shortcutFullscreen = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, VK_F11);
+        check(controlledInputActions_.empty(), L"PDF rebound fullscreen retires old F11");
+        key(hwnd_, 'Q');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fullscreen"}, L"PDF rebound fullscreen uses configured key");
+        controlledInputActions_.clear();
+
+        settings_ = fasticc::AppSettings{};
         settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        key(hwnd_, '0');
+        check(controlledInputActions_.empty(), L"PDF rebound Fit retires old 0");
         key(hwnd_, 'Q');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
+        settings_ = fasticc::AppSettings{};
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        controlledInputActions_.clear();
+        HandleSplitKeyRoute('0', false);
+        HandleSplitKeyRoute('1', false);
+        check(controlledInputActions_.empty(), L"Split rebound Fit/Actual retire old 0/1");
+        HandleSplitKeyRoute('Q', false);
+        HandleSplitKeyRoute('W', false);
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"Split uses configured Fit/Actual bindings");
+        controlledInputActions_.clear();
+        HandleChromaKeyRoute('0');
+        HandleChromaKeyRoute('1');
+        check(controlledInputActions_.empty(), L"Chroma rebound Fit/Actual retire old 0/1");
+        HandleChromaKeyRoute('Q');
+        HandleChromaKeyRoute('W');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"Chroma uses configured Fit/Actual bindings");
+
+        settings_ = fasticc::AppSettings{};
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        controlledInputActions_.clear();
+        HandleColorSamplerKeyRoute('0');
+        HandleColorSamplerKeyRoute('1');
+        check(controlledInputActions_.empty(), L"ColorSampler rebound Fit/Actual retire old 0/1");
+        HandleColorSamplerKeyRoute('Q');
+        HandleColorSamplerKeyRoute('W');
+        check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
+            L"ColorSampler uses configured Fit/Actual bindings");
+
         settings_ = fasticc::AppSettings{};
         normal();
         settings_.shortcutSave = fasticc::MakeShortcutBinding('Q');

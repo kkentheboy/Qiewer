@@ -3,9 +3,9 @@
   "authority": "tools/run_validation.ps1",
   "modes": {
     "Preflight": "G0 cheap source/reference/syntax checks",
-    "Auto": "Classify changed files and run only required fast gates",
+    "Auto": "Classify changed files, run required fast gates, and report soak due at acceptance without executing it",
     "Full": "G0 + build validation targets + CTest excluding soak",
-    "Soak": "Fingerprint-gated long stability tests only",
+    "Soak": "Acceptance/release or explicit diagnostic long stability tests; reuse matching PASS unless forced",
     "Fingerprint": "Print current long-gate scope fingerprint"
   },
   "groups": {
@@ -22,7 +22,26 @@
   "soak": {
     "label": "soak",
     "evidence_path": "out/validation/soak-evidence.json",
-    "scope": ["external/QiewerAdvancedPreview/**", "src/advanced_preview_host.cpp", "src/advanced_preview_host.h", "tools/model_preview_host.cpp", "CMakeLists.txt"],
+    "scope": [
+      "external/QiewerAdvancedPreview/CMakeLists.txt",
+      "external/QiewerAdvancedPreview/preview/src/**",
+      "external/QiewerAdvancedPreview/preview/include/**",
+      "external/QiewerAdvancedPreview/integration/qiewer/**",
+      "external/QiewerAdvancedPreview/third_party/**",
+      "external/QiewerAdvancedPreview/tools/model_worker.cpp",
+      "external/QiewerAdvancedPreview/tools/prepare_deps.ps1",
+      "external/QiewerAdvancedPreview/tests/model_worker_soak_tests.cpp",
+      "src/advanced_preview_host.cpp",
+      "src/advanced_preview_host.h",
+      "src/ipc/model_worker_client_win.h",
+      "src/ipc/model_worker_preview_bridge.h",
+      "src/ipc/model_worker_protocol.h",
+      "src/ipc/process_contract.h",
+      "src/ipc/shared_surface_win.h",
+      "src/resource_budget.h",
+      "tools/model_preview_host.cpp",
+      "CMakeLists.txt"
+    ],
     "ignore_version_only_in": ["CMakeLists.txt"]
   }
 }

@@ -1,6 +1,7 @@
 #include "wic_image_decode.h"
 
 #include "performance_metrics.h"
+#include "raster_viewport_geometry.h"
 
 #include <propidl.h>
 #include <propvarutil.h>
@@ -20,6 +21,7 @@ void ReleaseCom(T*& value) noexcept {
         value = nullptr;
     }
 }
+
 
 }  // namespace
 
@@ -141,6 +143,29 @@ void ComputeScaledDimensions(
         static_cast<double>(std::max(sourceWidth, sourceHeight));
     targetWidth = std::max<UINT>(1u, static_cast<UINT>(std::llround(sourceWidth * scale)));
     targetHeight = std::max<UINT>(1u, static_cast<UINT>(std::llround(sourceHeight * scale)));
+}
+
+void ComputeViewportScaledDimensions(
+    UINT sourceWidth,
+    UINT sourceHeight,
+    UINT maximumEdge,
+    UINT viewportWidth,
+    UINT viewportHeight,
+    UINT& targetWidth,
+    UINT& targetHeight) noexcept {
+    UINT effectiveEdge = maximumEdge;
+    // maximumEdge == 0 is the Native/Full contract. Exact Fit dimensions are
+    // advisory only for bounded ViewportReady requests and must never shrink
+    // an explicit full-resolution decode.
+    if (effectiveEdge != 0u) {
+        const UINT fitEdge = FitViewportTargetEdge(
+            sourceWidth, sourceHeight, viewportWidth, viewportHeight);
+        if (fitEdge != 0u && fitEdge < effectiveEdge) {
+            effectiveEdge = fitEdge;
+        }
+    }
+    ComputeScaledDimensions(
+        sourceWidth, sourceHeight, effectiveEdge, targetWidth, targetHeight);
 }
 
 HRESULT CreateDecoderNativeScaledSource(

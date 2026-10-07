@@ -58,6 +58,16 @@ bool QiewerPreviewBridge::DecodeBrowse2DFor(const std::wstring& path,
     return session_.DecodeBrowse2D(path, outPayload, error, cancelled);
 }
 
+bool QiewerPreviewBridge::DecodeBrowse2DBoundedFor(
+    const std::wstring& path, std::uint32_t maximumEdge,
+    qiewer::preview::Browse2DCpuPayload& outPayload,
+    std::uint32_t& sourceWidth, std::uint32_t& sourceHeight,
+    std::wstring& error,
+    const qiewer::preview::pbr::CancelFn& cancelled) const {
+    return session_.DecodeBrowse2DBounded(
+        path, maximumEdge, outPayload, sourceWidth, sourceHeight, error, cancelled);
+}
+
 bool QiewerPreviewBridge::PrepareFromCpuFor(const qiewer::preview::Browse2DCpuPayload& payload,
                                             std::uint64_t generation,
                                             const std::wstring& sourcePath,

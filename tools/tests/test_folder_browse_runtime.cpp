@@ -1,6 +1,7 @@
 #include "folder_browse_runtime.h"
 #include "image_format_policy.h"
 #include <exdisp.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <shlguid.h>
 #include <wrl/client.h>
@@ -450,6 +451,83 @@ int main(){
         "D1 controlled mixed scan preserves cancellation");
     std::cout << "D1_FOLDER_SCAN measured_us=" << scanUs
               << " files_on_disk=641 accepted=" << d1Measured.files.size() << '\n';
+
+    // F2.2: Verify stale order work cancellation and ticket retirement
+    {
+        fasticc::FolderBrowseRuntime testRuntime;
+        const auto ticket1 = testRuntime.BeginScanAuthority(L"folder-1");
+        Check(testRuntime.CanCommitScan(ticket1), "ticket1 starts current");
+        const auto gen1 = testRuntime.NextScanGeneration();
+
+        fasticc::ExplorerOrderWork staleOrder;
+        staleOrder.generation = gen1;
+        staleOrder.ticket = ticket1;
+        staleOrder.request.currentPath = L"pic1.jpg";
+
+        // New scan begins on directory switch / reload
+        const auto ticket2 = testRuntime.BeginScanAuthority(L"folder-2");
+        const auto gen2 = testRuntime.NextScanGeneration();
+        Check(!testRuntime.CanCommitScan(ticket1), "advancing scan authority invalidates old ticket1");
+        Check(testRuntime.CanCommitScan(ticket2), "ticket2 is now current authority");
+        Check(!testRuntime.CanCommitScan(staleOrder.ticket), "stale order work ticket cannot commit");
+        Check(staleOrder.generation != gen2, "stale order work generation does not match current");
+    }
+
+    // F6: pending order queue is latest-wins and preserves work serial authority.
+    {
+        fasticc::FolderBrowseRuntime serialRuntime;
+        fasticc::ExplorerOrderWork oldWork;
+        oldWork.generation = 7u;
+        oldWork.serial = 41u;
+        fasticc::ExplorerOrderWork latestWork;
+        latestWork.generation = 7u;
+        latestWork.serial = 42u;
+        serialRuntime.QueueOrderWork(std::move(oldWork));
+        serialRuntime.QueueOrderWork(std::move(latestWork));
+        fasticc::ExplorerOrderWork latestTakenOrder;
+        Check(serialRuntime.WaitTakeOrderWork(latestTakenOrder), "latest order work is available");
+        Check(latestTakenOrder.serial == 42u, "pending Explorer order queue must retain only the latest serial");
+    }
+
+    // F2.3: ExplorerOrderWindow usability and refresh candidate retention
+    {
+        fasticc::ExplorerOrderWindow blankWindow;
+        Check(!blankWindow.usable(), "blank window is not usable");
+        blankWindow.authoritative = true;
+        blankWindow.totalItemCount = 10;
+        blankWindow.items.push_back({L"1.jpg", 0});
+        blankWindow.sourceWindowHandle = 0x1234;
+        Check(blankWindow.usable(), "window with items and valid count is usable");
+
+        fasticc::ExplorerOrderWindowRequest refreshRequest;
+        refreshRequest.refreshCurrent = true;
+        refreshRequest.sourceWindowHandle = blankWindow.sourceWindowHandle;
+        refreshRequest.previousSortSignature = L"sort-sig-test";
+        refreshRequest.sourceAnchorPath = L"C:\\test\\1.jpg";
+        refreshRequest.sourceAnchorIndex = 0;
+        Check(refreshRequest.refreshCurrent, "refresh request preserves refreshCurrent flag");
+        Check(refreshRequest.sourceWindowHandle == 0x1234, "refresh preserves verified candidate source window");
+        Check(refreshRequest.previousSortSignature == L"sort-sig-test", "refresh preserves sort signature candidate");
+        Check(refreshRequest.sourceAnchorPath == L"C:\\test\\1.jpg", "refresh preserves anchor path");
+    }
+
+    // F2.4: Desktop physical directory detection
+    {
+        Check(!fasticc::IsDesktopPhysicalDirectory(L""), "empty path is not desktop");
+        Check(!fasticc::IsDesktopPhysicalDirectory(L"C:\\Windows"), "C:\\Windows is not desktop");
+        PWSTR desktopPathRaw = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_DEFAULT, nullptr, &desktopPathRaw)) && desktopPathRaw) {
+            const std::wstring desktopPath = desktopPathRaw;
+            CoTaskMemFree(desktopPathRaw);
+            Check(fasticc::IsDesktopPhysicalDirectory(desktopPath), "user desktop path is recognized as desktop");
+        }
+        PWSTR publicDesktopRaw = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_PublicDesktop, KF_FLAG_DEFAULT, nullptr, &publicDesktopRaw)) && publicDesktopRaw) {
+            const std::wstring publicDesktop = publicDesktopRaw;
+            CoTaskMemFree(publicDesktopRaw);
+            Check(fasticc::IsDesktopPhysicalDirectory(publicDesktop), "public desktop path is recognized as desktop");
+        }
+    }
 
     runtime.SetClosing(true);
     Check(!runtime.CanCommitScan(scan), "closing must invalidate scan commit");

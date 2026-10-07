@@ -176,6 +176,27 @@ int main() {
         } else std::cout << "CASE_SENSITIVE_DIRECTORY=NOT_TESTED error=" << error << "\n";
     }
 
+    // Terminal ordinary prefetch failure blocks duplicate requeue only for its
+    // owning epoch. It is failure bookkeeping, not a substitute for Viewport
+    // Ready in the viewer's strict N±1/N±2 idle-Native admission gate.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"broken-hot-ring.jpg");
+        const auto epoch = cache.CurrentPrefetchEpoch();
+        assert(cache.RecordPrefetchFailure(key, epoch, false, false, 0u));
+        assert(cache.IsPrefetchFailedForEpoch(key, epoch));
+        fasticc::PrefetchRequest retry;
+        retry.path = key.DisplayPath();
+        retry.key = key;
+        retry.epoch = epoch;
+        assert(!cache.QueuePrefetchCandidate(retry, false, 0u, 8u));
+        const auto nextEpoch = cache.AdvancePrefetchEpoch();
+        assert(nextEpoch != epoch);
+        assert(!cache.IsPrefetchFailedForEpoch(key, nextEpoch));
+        retry.epoch = nextEpoch;
+        assert(cache.QueuePrefetchCandidate(retry, false, 0u, 8u));
+    }
+
     runtime.SetViewportPrefetchPaused(true);
     assert(runtime.IsViewportPrefetchPaused());
     runtime.SetViewportPrefetchPaused(false);
@@ -242,6 +263,8 @@ int main() {
     request.key = K(L"prefetch-a");
     request.epoch = runtime.CurrentPrefetchEpoch();
     request.maximumEdge = 720u;
+    request.fitViewportWidth = 1280u;
+    request.fitViewportHeight = 720u;
     assert(runtime.QueuePrefetchCandidate(
         request, false, 0u, 8u));
     assert(runtime.PendingPrefetchCount() == 1u);
@@ -254,6 +277,9 @@ int main() {
     assert(runtime.TryBeginPrefetch(taken));
     assert(runtime.InFlightPrefetchCount() == 1u);
     assert(runtime.IsPrefetchPathInFlight(taken.key, taken.epoch));
+    assert(runtime.IsViewportPrefetchPathInFlight(taken.key, taken.epoch));
+    assert(runtime.IsViewportPrefetchPathAnyEpochInFlight(taken.key));
+    assert(!runtime.IsViewportPrefetchPathInFlight(taken.key, taken.epoch + 1u));
     runtime.CompletePrefetchInFlight(taken.key, taken.epoch);
     assert(runtime.InFlightPrefetchCount() == 0u);
 
@@ -477,6 +503,10 @@ int main() {
         assert(rawCache.LookupRawPreviewAuthority(rawKey, rawImg.get()) ==
             fasticc::RawPreviewAuthority::ValidatedEmbedded);
         assert(rawCache.PeekCpuImage(rawKey) == rawNative);
+        // Native becoming the primary cpuCache_ slot must not make the retained
+        // authoritative RAW ViewportReady proxy suddenly non-reusable.
+        assert(rawCache.LookupInteractiveDisplayProxy(rawKey, idA).image == rawImg);
+        assert(rawCache.CanReuseRawPreview(rawKey, idA, 16u));
         // Keep the byte limit at the retained proxy size: this exercises the
         // Native-to-Proxy downgrade without asking the whole-path pressure
         // tier to evict a sole non-current proxy.

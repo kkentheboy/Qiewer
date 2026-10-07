@@ -43,6 +43,9 @@ public:
         bool hasProbe = false;
         bool success = false;
         bool stageOnly = false;
+        // Browse2D may publish a real low-resolution target frame first and
+        // then atomically upgrade the same generation to viewport quality.
+        bool browseViewportReady = true;
         std::uint64_t serial = 0;
         std::wstring error;
         // Captured by the background owner. The UI compares this with its
@@ -63,11 +66,29 @@ public:
     void RequestStop() noexcept;
     void Shutdown() noexcept;
 
-    void OnCurrentFileChanged(const std::wstring& path, std::uint64_t generation);
+    void OnCurrentFileChanged(
+        const std::wstring& path,
+        std::uint64_t generation,
+        bool preserveVisibleSurface = false);
     void RequestProbe(const std::wstring& path, std::uint64_t generation);
     bool EnsureSurface(const RECT& viewport, std::wstring& error);
-    void RequestBrowse2D(const std::wstring& path, std::uint64_t generation,
-                         const FileIdentityRecord& identity = {});
+    void RequestBrowse2D(
+        const std::wstring& path,
+        std::uint64_t generation,
+        const FileIdentityRecord& identity = {},
+        std::uint32_t viewportWidth = 0u,
+        std::uint32_t viewportHeight = 0u);
+    // Speculative neighbour warmup uses the same PreviewCore worker/retained
+    // owner as foreground Browse2D. It never prepares GPU state or commits a
+    // presentation; a later foreground request reuses the retained CPU payload.
+    bool RequestBrowse2DStage(
+        const std::wstring& path,
+        std::uint64_t generation,
+        const FileIdentityRecord& identity = {},
+        std::uint32_t viewportWidth = 0u,
+        std::uint32_t viewportHeight = 0u);
+    bool Browse2DStageInFlight(const std::wstring& path) const;
+    void CancelBrowse2DStage();
 
     struct Browse2DRetainedRecord {
         LogicalPathKey key;
@@ -75,6 +96,8 @@ public:
         FileIdentityRecord identity{};
         qiewer::preview::Browse2DCpuPayload payload{};
         std::size_t cpuBytes = 0;
+        std::uint32_t sourceWidth = 0;
+        std::uint32_t sourceHeight = 0;
         std::uint64_t lastUse = 0;
     };
 
@@ -116,6 +139,10 @@ public:
     bool CompletionStillCurrent(const Completion& completion, std::uint64_t currentGeneration,
                                 const std::wstring& currentPath,
                                 const FileIdentityRecord& currentIdentity = {}) const;
+    bool CompletionSerialStillCurrent(const Completion& completion) const noexcept {
+        return completion.serial != 0u &&
+            completion.serial == workSerial_.load(std::memory_order_acquire);
+    }
 
     void Resize(const RECT& viewport, bool allowGpuResize = true);
     // The D3D swap-chain is a child HWND. Parent-painted chrome/HUD would otherwise
@@ -189,11 +216,17 @@ private:
         bool stageOnly = false;
         std::optional<qiewer::preview::PreparedPreview> stagedPrepared;
         FileIdentityRecord identity{};
+        std::uint32_t viewportWidth = 0u;
+        std::uint32_t viewportHeight = 0u;
     };
 
     void TrimRetained2DLocked();
-    void StoreRetained2D(const std::wstring& path, const FileIdentityRecord& identity,
-                         const qiewer::preview::Browse2DCpuPayload& payload);
+    void StoreRetained2D(
+        const std::wstring& path,
+        const FileIdentityRecord& identity,
+        const qiewer::preview::Browse2DCpuPayload& payload,
+        std::uint32_t sourceWidth = 0u,
+        std::uint32_t sourceHeight = 0u);
     FileIdentityRecord ResolveWorkerIdentity(const WorkRequest& request) const;
     static FileIdentityRecord QueryWorkerIdentity(const std::wstring& path);
     LogicalPathKey CurrentPathKeySnapshot() const;
@@ -213,6 +246,10 @@ private:
     HWND surface_ = nullptr;
     bool surfaceReady_ = false;
     bool initialized_ = false;
+    // During DeferredPreview2D -> DeferredPreview2D navigation the child keeps
+    // the last complete swap-chain frame visible until the target generation
+    // commits. Bridge source authority is still invalidated immediately.
+    bool preserveVisibleSurfaceUntilCommit_ = false;
     // Keep requested holes in owner-client coordinates. Applied holes are
     // surface-local and are rebuilt whenever the D3D child moves or resizes.
     std::vector<ParentOverlayOcclusion> parentOverlayRequested_;
@@ -232,6 +269,9 @@ private:
     mutable std::mutex workMutex_;
     std::condition_variable workCv_;
     std::optional<WorkRequest> pending_;
+    // Protected by workMutex_. Prevent the 180 ms settled timer from restarting
+    // the exact same speculative PreviewCore decode while it is still running.
+    std::wstring activeBrowse2DStagePath_;
     std::thread worker_;
     std::atomic<bool> stop_{false};
     std::atomic<std::uint64_t> workSerial_{0};
@@ -250,8 +290,10 @@ private:
     mutable std::mutex retainedMutex_;
     std::unordered_map<LogicalPathKey, Browse2DRetainedRecord> retained2D_;
     std::uint64_t retainedLastUseCounter_ = 0;
-    std::size_t maxRetainedNonCurrent_ = 2;
-    std::size_t maxRetainedCpuBytes_ = 128u * 1024u * 1024u;
+    // Keep enough recent non-current HDR/EXR proxies for a +/-2 browse hot ring.
+    // The byte budget remains the hard owner limit.
+    std::size_t maxRetainedNonCurrent_ = 4;
+    std::size_t maxRetainedCpuBytes_ = 192u * 1024u * 1024u;
     std::size_t currentRetainedCpuBytes_ = 0;
 };
 

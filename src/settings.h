@@ -355,8 +355,6 @@ inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
         action = ShortcutAction::Reload;
     } else if (binding == MakeShortcutBinding('I')) {
         action = ShortcutAction::ColorSampler;
-    } else if (binding == MakeShortcutBinding(VK_F11)) {
-        action = ShortcutAction::Fullscreen;
     } else if (binding == MakeShortcutBinding(VK_DELETE)) {
         action = ShortcutAction::Delete;
     } else if (binding == MakeShortcutBinding('V', kShortcutModifierCtrl)) {

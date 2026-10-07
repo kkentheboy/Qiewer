@@ -37,6 +37,13 @@ struct PrefetchRequest {
     LogicalPathKey key;
     // Performance evidence only; not scheduling/currentness authority.
     std::uint64_t queuedTick = 0u;
+    std::uint32_t fitViewportWidth = 0u;
+    std::uint32_t fitViewportHeight = 0u;
+    // Optional alternate physical source for a logical viewport target. This is
+    // scheduler provenance only: path/key above remain the file the user is
+    // navigating to. RAW may point here at its indexed same-stem camera JPEG.
+    std::wstring viewportSourcePath;
+    LogicalPathKey viewportSourceKey;
 };
 
 struct PrefetchInFlightState {
@@ -44,6 +51,7 @@ struct PrefetchInFlightState {
     std::uint32_t maximumEdge = 0;
     bool sequenceProxy = false;
     bool parallelThumbnail = false;
+    bool viewportReadyRequest = false;
 };
 
 struct GpuFrameEntry {
@@ -383,8 +391,8 @@ public:
         // 2. Whole-path/proxy eviction when bytes still exceed limit (fixes the all-proxy break gap).
         // Eviction order:
         //   Tier 1: Unprotected, non-neighbour entries (ordinary LRU).
-        //   Tier 2: Protected distant prefetch (e.g. +2 in protectedCachePaths_ but not neighbourCachePaths_).
-        //   Tier 3: Non-current +/-1 neighbour Viewport Ready entries after
+        //   Tier 2: Protected distant/warm-window prefetch outside the current hot ring.
+        //   Tier 3: Non-current hot-ring neighbour (current policy: N+/-1 and N+/-2) Viewport Ready entries after
         //           lower-value entries are exhausted.  Soft pressure may
         //           release them under residual overage; Hard uses the same
         //           ordering without treating neighbours as a floor.
@@ -412,7 +420,7 @@ public:
                 }
                 if (bestCandidate != cpuCache_.end()) return bestCandidate;
 
-                // Tier 2: Protected distant prefetch (not +/-1 neighbour)
+                // Tier 2: Protected distant/warm-window prefetch outside the hot ring
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (isCurrentOrActive(iterator->first)) continue;
                     const bool isNeighbour = neighbourCachePaths_.find(iterator->first) != neighbourCachePaths_.end();
@@ -426,7 +434,7 @@ public:
                 }
                 if (bestCandidate != cpuCache_.end()) return bestCandidate;
 
-                // Tier 3: +/-1 neighbour Viewport Ready after lower-value
+                // Tier 3: Hot-ring neighbour Viewport Ready after lower-value
                 // entries.  Neighbours are a priority, not a permanent pin.
                 for (auto iterator = cpuCache_.begin(); iterator != cpuCache_.end(); ++iterator) {
                     if (isCurrentOrActive(iterator->first)) continue;
@@ -504,10 +512,25 @@ public:
         if (authIt == rawPreviewAuthority_.end()) return false;
         const auto idIt = cacheIdentity_.find(path);
         if (idIt == cacheIdentity_.end()) return false;
-        const auto imgIt = cpuCache_.find(path);
-        const DecodedImage* preview = (imgIt != cpuCache_.end() && imgIt->second) ? imgIt->second.get() : nullptr;
         const auto retained = authIt->second.payload.lock();
-        if (!retained || retained.get() != preview) return false;
+        if (!retained) return false;
+
+        // Native and ViewportReady RAW payloads may coexist. Authority is bound
+        // to the exact preview object, so prefer the retained proxy slot when it
+        // owns that object instead of assuming cpuCache_ is still the preview.
+        const DecodedImage* preview = nullptr;
+        const auto proxyIt = cpuProxyCache_.find(path);
+        if (proxyIt != cpuProxyCache_.end() && proxyIt->second &&
+            proxyIt->second.get() == retained.get()) {
+            preview = proxyIt->second.get();
+        } else {
+            const auto imageIt = cpuCache_.find(path);
+            if (imageIt != cpuCache_.end() && imageIt->second &&
+                imageIt->second.get() == retained.get()) {
+                preview = imageIt->second.get();
+            }
+        }
+        if (!preview) return false;
         return fasticc::CanReuseRawPreview(
             authIt->second.authority, idIt->second, currentIdentity, requestedQuality, preview);
     }
@@ -715,6 +738,18 @@ public:
     bool IsPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchInFlight_.find(path) != prefetchInFlight_.end();
+    }
+    bool IsViewportPrefetchPathInFlight(
+        const LogicalPathKey& path, std::uint64_t epoch) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchInFlight_.find(path);
+        return found != prefetchInFlight_.end() &&
+            found->second.epoch == epoch && found->second.viewportReadyRequest;
+    }
+    bool IsViewportPrefetchPathAnyEpochInFlight(const LogicalPathKey& path) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchInFlight_.find(path);
+        return found != prefetchInFlight_.end() && found->second.viewportReadyRequest;
     }
     bool IsSequencePrefetchFailed(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -1128,6 +1163,33 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         prefetchQueue_.clear();
     }
+
+    std::size_t PruneQueuedViewportPrefetch(
+        std::uint64_t epoch,
+        const std::vector<LogicalPathKey>& keepPaths) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        std::unordered_set<LogicalPathKey> keep;
+        keep.reserve(keepPaths.size());
+        for (const auto& path : keepPaths) {
+            if (!path.empty()) keep.insert(path);
+        }
+        const std::size_t before = prefetchQueue_.size();
+        prefetchQueue_.erase(
+            std::remove_if(
+                prefetchQueue_.begin(), prefetchQueue_.end(),
+                [&](const PrefetchRequest& request) {
+                    const bool viewportReadyRequest =
+                        !request.sequenceProxy && !request.parallelThumbnail &&
+                        request.fitViewportWidth != 0u && request.fitViewportHeight != 0u;
+                    return request.epoch == epoch && viewportReadyRequest &&
+                        keep.find(request.key) == keep.end();
+                }),
+            prefetchQueue_.end());
+        const std::size_t removed = before - prefetchQueue_.size();
+        if (removed != 0u) prefetchCondition_.notify_all();
+        return removed;
+    }
+
     std::size_t PendingPrefetchCount() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchQueue_.size();
@@ -1178,7 +1240,12 @@ public:
         if (request.key.empty() || stopPrefetch_ || request.epoch != prefetchEpoch_.load(std::memory_order_acquire) ||
             prefetchInFlight_.find(request.key) != prefetchInFlight_.end()) return false;
         prefetchInFlight_[request.key] = PrefetchInFlightState{
-            request.epoch, request.maximumEdge, request.sequenceProxy, request.parallelThumbnail};
+            request.epoch,
+            request.maximumEdge,
+            request.sequenceProxy,
+            request.parallelThumbnail,
+            request.fitViewportWidth != 0u && request.fitViewportHeight != 0u &&
+                !request.sequenceProxy};
         return true;
     }
     void CompletePrefetchInFlight(const LogicalPathKey& path, std::uint64_t epoch) {

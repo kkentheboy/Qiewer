@@ -154,7 +154,9 @@ assert 'QueueEditCommit' in keys and ('RequestExitEditWorkspace' in keys or 'Esc
 assert 'if (!CurrentOperationGate().CanMutateImage().allowed) {' in keys
 assert 'state.editSaveBusy = editWorkspaceRuntime_.SaveBusy();' in MAIN
 assert 'if (state_.editSaveBusy) return Block(OperationGateBlock::EditSaveBusy);' in OP_GATE
-assert "if (key == '0') { SetFitMode(); return; }" in keys
+assert "if (ShortcutMatches(settings_.shortcutFit, key)) { SetFitMode(); return; }" in keys
+assert "if (ShortcutMatches(settings_.shortcutActual, key)) { SetActualSize(); return; }" in keys
+assert "if (ShortcutMatches(settings_.shortcutFullscreen, key)) { ToggleFullscreen(); return; }" in keys
 assert 'No browser/global shortcut is' in keys and keys.rstrip().endswith('}')
 
 # C is the single ordinary crop shortcut: it selects Edit Crop and never enters the legacy WorkspaceMode::Crop path.

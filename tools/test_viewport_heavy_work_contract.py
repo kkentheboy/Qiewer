@@ -39,6 +39,27 @@ for begin, end in (
     assert 'CancelPendingFullUpgrade();' not in body, begin
     assert 'DemoteCurrentDetailToInteractiveProxyForGesture();' not in body, begin
 
+# GPU warming has its own deliberately narrow near-neighbour authority.
+# Before the 180 ms quiet gate only +/-1 may upload; after settle the order is
+# forward1 -> reverse1 -> forward2 -> reverse2. The wider CPU working set remains
+# independently hardware-adaptive and forward-biased.
+hot_ring = section('size_t WarmSettledBrowseGpuHotRing(', 'void HandlePrefetchReady()')
+assert 'const bool quietSettled' in hot_ring
+assert 'warmNow - navigationState_.lastTickMs >= kBrowseExpandedPrefetchSettleMs' in hot_ring
+assert 'std::vector<int>{direction, -direction, direction * 2, -direction * 2}' in hot_ring
+assert 'std::vector<int>{direction, -direction}' in hot_ring
+assert 'BuildSettledWorkingSetOffsets(direction, 2u, 2u)' not in hot_ring
+assert 'const int offsets[]' not in hot_ring
+
+# Pathological ultra-large progressive CMYK JPEGs are the one discrete-tap
+# exception: they get a longer settle grace and are forbidden from Fit's idle
+# Native lane because jpeg_start_decompress is not promptly cancellable.
+assert 'constexpr UINT kPathologicalJpegTapSettleMs = 260u;' in MAIN
+assert 'ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);' in MAIN
+dispatch_upgrade = section('void DispatchPendingFullUpgrade()', 'void HandleRecipePreviewReady(')
+assert 'pendingUpgrade.idleDetailCache && PathologicalProgressiveCmykJpeg(path)' in dispatch_upgrade
+assert 'JPEG_IDLE_NATIVE_SKIP' in dispatch_upgrade
+
 # Full source images use a separate short-lived Native GPU residency slot, so
 # caching Native cannot overwrite the bounded browsing proxy for the same path.
 gpu_cache = section('bool CacheNormalGpuBitmap(', 'HRESULT CreateBitmapForImage(')
@@ -47,18 +68,44 @@ assert 'PeekNativeGpuFrame' in gpu_cache
 assert 'PeekGpuFrame' in gpu_cache
 assert 'entry.nativeDetail = nativeDetail;' in gpu_cache
 
-# A fast A -> B -> A may present the retained Proxy first. True detail demand
-# must query the Native CPU slot before arming another full decode; ordinary
-# Fit stops at Viewport Ready and may only warm Native in the idle cache lane. Cache reuse goes through
-# the same stable-presentation gate and never dispatches decoder work itself.
+# A fast A -> B -> A presents the retained ViewportReady proxy first. Native
+# cache reuse is still Native work: in Fit it must pass the same 800 ms idle gate
+# as a new full decode, because the full-resolution GPU replacement can consume
+# enough bandwidth to disturb the next navigation. Explicit detail demand may
+# reuse the same cache immediately.
 settle = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void EndBrowseKeyHold(')
 assert 'LookupNativeCpuImage(LogicalCacheKey(path), currentIdentity)' in settle
 assert 'SchedulePendingFullResolutionCommit(std::move(ready));' in settle
+assert 'constexpr UINT kSettledNativeUpgradeDelayMs = 800;' in MAIN
 promote = section('void PromoteSettledBrowsePreviewIfNeeded()', 'void EndBrowseKeyHold(')
-assert promote.find('ScheduleCurrentNativeCacheHitIfAvailable()') < promote.find('ArmCurrentFullUpgrade(250u, 0u)')
+fit_start = promote.find('if (fitMode_ && ViewportPrefetchPolicy(path))')
+fit_end = promote.find('// Non-Fit quality replacement remains demand-driven.', fit_start)
+assert fit_start >= 0 and fit_end > fit_start
+fit_branch = promote[fit_start:fit_end]
+assert 'MaybeScheduleIdleRasterNative();' in fit_branch
+assert 'ScheduleCurrentNativeCacheHitIfAvailable()' not in fit_branch
+non_fit = promote[fit_end:]
+assert 'ScheduleCurrentNativeCacheHitIfAvailable()' in non_fit
+assert 'ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u)' in non_fit
+idle_scheduler = section('void MaybeScheduleIdleRasterNative()', 'bool CurrentSettledProxyNeedsNativeUpgrade()')
+assert 'ArmCurrentFullUpgrade(kSettledNativeUpgradeDelayMs, 0u, true);' in idle_scheduler
+dispatch = section('void DispatchPendingFullUpgrade()', 'void HandleRecipePreviewReady(')
+idle_guard_pos = dispatch.find('if (pendingUpgrade.idleDetailCache &&')
+cache_reuse_pos = dispatch.find('ScheduleCurrentNativeCacheHitIfAvailable()')
+decode_pos = dispatch.find('QueueFullUpgrade(path, generation, maximumEdge, pendingUpgrade.idleDetailCache);')
+assert idle_guard_pos >= 0 and cache_reuse_pos > idle_guard_pos and decode_pos > cache_reuse_pos
 cache_hit_helper = section('bool ScheduleCurrentNativeCacheHitIfAvailable()', 'void PromoteSettledBrowsePreviewIfNeeded()')
 assert 'QueueFullUpgrade' not in cache_hit_helper
 assert 'QueueCurrentDecode' not in cache_hit_helper
+
+# Ordinary Fit lookup must choose the retained ViewportReady quality slot before
+# the generic/native CPU slot. Otherwise a resident Native can force a full-size
+# upload even though the browse proxy and its GPU frame are already hot.
+get_cached = section('std::shared_ptr<DecodedImage> GetCachedImage(', 'FileIdentityRecord StoreCachedImage(')
+proxy_lookup_pos = get_cached.find('LookupInteractiveDisplayProxy')
+generic_lookup_pos = get_cached.find('LookupCpuImage')
+assert 'OrdinaryRasterViewportPolicy(path)' in get_cached
+assert proxy_lookup_pos >= 0 and generic_lookup_pos > proxy_lookup_pos
 
 # HEIC/HEIF/AVIF remain on their bounded foreground path until format-specific
 # Direct-Native A/B evidence says otherwise. CMYK source provenance raises the

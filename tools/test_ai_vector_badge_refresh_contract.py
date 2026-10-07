@@ -92,7 +92,7 @@ ai_thumbnail = function_body(MAIN, "HRESULT DecodePdfCompatibleAiThumbnail(", "H
 need('L"Qiewer_ai_native_"' in ai_thumbnail and 'nativeTempPath' in ai_thumbnail,
      "native Illustrator PDF does not use a dedicated temporary path")
 native_stream = ai_thumbnail.index("std::ofstream nativeTemp")
-native_render = ai_thumbnail.index("RenderPdfPagePreview(\n                    nativeTempPath")
+native_render = ai_thumbnail.index("rendered = RenderAiPdfViewportPreview(", native_stream)
 need(native_stream < native_render and 'if (!nativeTempPath.empty()) DeleteFileW(nativeTempPath.c_str());' in ai_thumbnail and
      'DeleteFileW(tempPath.c_str());' in ai_thumbnail,
      "native/original AI PDF temporary files are not separately closed and cleaned")

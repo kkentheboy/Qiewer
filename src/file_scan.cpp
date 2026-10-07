@@ -192,7 +192,7 @@ bool KnownFolderPath(REFKNOWNFOLDERID id, std::wstring& path) {
     return !path.empty();
 }
 
-bool IsDesktopPhysicalDirectory(const std::wstring& directory) {
+bool IsDesktopDirectoryInternal(const std::wstring& directory) {
     const std::wstring target = NormalizeFolderPath(directory);
     if (target.empty()) return false;
     std::wstring userDesktop, publicDesktop;
@@ -213,7 +213,7 @@ bool ReadDesktopViewVisualOrder(
     std::vector<std::wstring>& orderedPaths,
     const std::function<bool()>& shouldCancel) {
     orderedPaths.clear();
-    if (!IsDesktopPhysicalDirectory(directory) || (shouldCancel && shouldCancel())) return false;
+    if (!IsDesktopDirectoryInternal(directory) || (shouldCancel && shouldCancel())) return false;
     ComApartment apartment;
     if (!apartment.usable()) return false;
     IShellWindows* shellWindows = nullptr;
@@ -661,14 +661,14 @@ bool SortImagePathsByExplorerView(
     // background folder scan has no startup source HWND, so it must use its
     // deterministic local fallback and leave verified order to the bounded
     // API above.
-    if (sourceWindowHandle == 0u) return false;
+    if (sourceWindowHandle == 0u && !IsDesktopDirectoryInternal(directory)) return false;
     if (files.size() > kMaximumExplorerLiveOrderItems) {
         // Large folders must stay independent of Explorer's live item list. The
         // filesystem scan above already has everything Qiewer needs to browse.
         return false;
     }
     std::vector<std::wstring> orderedPaths;
-    if (IsDesktopPhysicalDirectory(directory) &&
+    if (IsDesktopDirectoryInternal(directory) &&
         ReadDesktopViewVisualOrder(directory, orderedPaths, shouldCancel) && !orderedPaths.empty()) {
         if (shouldCancel && shouldCancel()) return false;
         return ApplyExplorerLiveOrder(files, orderedPaths);
@@ -1237,6 +1237,10 @@ bool ReadExplorerOrderRange(
 }
 
 }  // namespace
+
+bool IsDesktopPhysicalDirectory(const std::wstring& directory) {
+    return IsDesktopDirectoryInternal(directory);
+}
 
 ExplorerOrderWindowRange ComputeExplorerOrderWindowRange(
     std::size_t totalItemCount,

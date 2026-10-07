@@ -131,3 +131,11 @@
 - PDFium 准备步骤可成功取得固定 revision 的 GitHub Release metadata，却在 `browser_download_url` 下载时报连接失败；这是依赖准备失败，不能归因产品编译或测试。
 - 同一 asset 的官方 API 支持 `Accept: application/octet-stream` 下载。直链连接失败时可改走该 API；仍需在解包/复制 DLL 前执行原有 asset digest 校验，不能借备用路径换版本、接受错误字节或跳过校验。
 - 排错应先看完整失败步骤，验证正常下载、备用下载、摘要不匹配和两路失败，再提交最小修复；不要修改 Runner 系统代理或用反复 push 来诊断网络。
+
+## 已踩坑 10：静态架构契约过度耦合具体函数参数字面量
+
+**实际发生：Stage 2 PR #51**
+
+- Stage 2 为 RAW provenance 扩展了 `StoreCpuImage` 参数，但旧静态契约脚本仍逐字要求 4 个参数的调用字符串，导致 Gate 报 Final Architecture Acceptance 失败。
+- 静态架构契约应验证关键架构不变式（如通过 ImageCacheRuntime 写入、ViewerApp 不直接访问内部容器、RAW 携带 provenance），避免锁死函数的完整调用字面量或临时参数个数。
+- 演进生产 API 时，必须同步更新受影响的契约测试，确保 CI/Gate 整体结论真正全绿。

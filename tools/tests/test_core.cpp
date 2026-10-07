@@ -303,31 +303,38 @@ fasticc::DecodedImage MakeGrayDistribution(
 void TestBrowseRuntime() {
     using fasticc::AdvanceBrowseNavigation;
     using fasticc::BrowseNavigationState;
-    using fasticc::BuildDirectionalPrefetchOffsets;
+    using fasticc::BuildSettledWorkingSetOffsets;
     using fasticc::WrapBrowseIndex;
 
     BrowseNavigationState state{};
     state = AdvanceBrowseNavigation(state, 1, 1000u, 180u);
-    CHECK(state.burstCount == 1 && state.fast && state.lastDirection == 1);
+    CHECK(state.burstCount == 1 && !state.fast && !state.visualBurst && state.lastDirection == 1);
     state = AdvanceBrowseNavigation(state, 1, 1100u, 180u);
-    CHECK(state.burstCount == 2 && state.fast);
+    CHECK(state.burstCount == 2 && !state.fast && !state.visualBurst);
     state = AdvanceBrowseNavigation(state, -1, 1150u, 180u);
-    CHECK(state.burstCount == 3 && state.fast && state.lastDirection == -1);
+    CHECK(state.burstCount == 3 && !state.fast && !state.visualBurst && state.lastDirection == -1);
     state = AdvanceBrowseNavigation(state, -1, 1400u, 180u);
-    CHECK(state.burstCount == 1 && state.fast);
+    CHECK(state.burstCount == 1 && !state.fast && !state.visualBurst);
 
     BrowseNavigationState humanBurst{};
     humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2000u, 300u);
     humanBurst = AdvanceBrowseNavigation(humanBurst, 1, 2250u, 300u);
-    CHECK(humanBurst.burstCount == 2 && humanBurst.fast);
+    CHECK(humanBurst.burstCount == 2 && !humanBurst.fast && !humanBurst.visualBurst);
 
-    CHECK(BuildDirectionalPrefetchOffsets(1, false, 4u, 1u, 2u) ==
-        std::vector<int>({1, -1, 2, 3, 4}));
-    CHECK(BuildDirectionalPrefetchOffsets(-1, false, 4u, 1u, 2u) ==
-        std::vector<int>({-1, 1, -2, -3, -4}));
-    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u) ==
-        std::vector<int>({1, -1, 2}));
-    CHECK(BuildDirectionalPrefetchOffsets(1, true, 4u, 1u, 2u, 0u) ==
+    BrowseNavigationState heldBurst{};
+    heldBurst = AdvanceBrowseNavigation(heldBurst, 1, 3000u, 300u, false);
+    CHECK(heldBurst.burstCount == 1 && !heldBurst.fast && !heldBurst.visualBurst);
+    heldBurst = AdvanceBrowseNavigation(heldBurst, 1, 3060u, 300u, true);
+    CHECK(heldBurst.burstCount == 2 && heldBurst.fast && heldBurst.visualBurst &&
+        heldBurst.lastDirection == 1);
+
+    CHECK(BuildSettledWorkingSetOffsets(1, 4u, 1u) ==
+        std::vector<int>({1, 2, -1, 3, 4}));
+    CHECK(BuildSettledWorkingSetOffsets(-1, 4u, 1u) ==
+        std::vector<int>({-1, -2, 1, -3, -4}));
+    CHECK(BuildSettledWorkingSetOffsets(1, 2u, 1u) ==
+        std::vector<int>({1, 2, -1}));
+    CHECK(BuildSettledWorkingSetOffsets(1, 2u, 0u) ==
         std::vector<int>({1, 2}));
 
     CHECK(WrapBrowseIndex(0u, 5u, -1) == 4u);
@@ -1372,12 +1379,13 @@ void TestFastJpegDecoder() {
     CHECK(decoded.width == 16u && decoded.height == 8u);
     CHECK(decoded.bgraPixels.size() == static_cast<std::size_t>(decoded.width) * decoded.height * 4u);
 
-    // A non-power-of-two viewport request must not be undersampled. The scaled
-    // IDCT should choose 3/8 here (24px) rather than dropping to a 1/4 16px
-    // decode and then magnifying it on screen.
+    // Reduced-IDCT browsing deliberately uses only the fast 1/8, 1/4 and 1/2
+    // tiers. A 1/4 decode would cover only 80% of this 20px request, below the
+    // 90% acceptance threshold, so the decoder must choose 1/2 (32px) rather
+    // than reintroducing the old arbitrary 3/8 tier.
     fasticc::FastJpegDecodeResult fractional;
     CHECK(fasticc::DecodeJpegFast(path.wstring(), 20u, {}, fractional, &message));
-    CHECK(fractional.width == 24u && fractional.height == 12u);
+    CHECK(fractional.width == 32u && fractional.height == 16u);
 
     std::ifstream encodedStream(path, std::ios::binary);
     std::vector<BYTE> encoded((std::istreambuf_iterator<char>(encodedStream)),

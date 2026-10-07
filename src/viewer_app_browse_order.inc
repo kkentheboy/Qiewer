@@ -14,7 +14,59 @@
         return folderBrowse_.FindNavigationIndex(key);
     }
 
+    bool HasPendingNavigationSteps() const noexcept {
+        return !pendingNavigationIntent_.Empty() &&
+            pendingNavigationIntent_.generation == folderBrowse_.CurrentScanGeneration();
+    }
+
+    void ClearPendingNavigationSteps() noexcept {
+        pendingNavigationIntent_.Clear();
+    }
+
+    void QueuePendingNavigationStep(int direction) {
+        if (direction == 0) return;
+        pendingNavigationIntent_.Add(direction, folderBrowse_.CurrentScanGeneration());
+    }
+
+    void RetireStaleExplorerOrderPending() {
+        if (explorerOrderPending_ && (explorerOrderPendingGeneration_ != folderBrowse_.CurrentScanGeneration() ||
+            !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket))) {
+            explorerOrderPending_ = false;
+            explorerOrderPendingGeneration_ = 0u;
+            explorerOrderPendingSerial_ = 0u;
+        }
+    }
+
+    void RetireExplorerOrderPending(
+        bool fallbackLocal = true,
+        bool clearNavigationIntent = true) {
+        // Advancing the work serial invalidates a request that is already
+        // executing on the order worker even when generation/ticket are
+        // otherwise still current.
+        if (explorerOrderPendingSerial_ != 0u) {
+            explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        explorerOrderPending_ = false;
+        explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
+        if (fallbackLocal && folderBrowse_.OrderWindow().usable()) {
+            folderBrowse_.OrderWindow() = {};
+            fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-authority-retired");
+        }
+        if (clearNavigationIntent) ClearPendingNavigationSteps();
+    }
+
     void QueueExplorerOrderWork(fasticc::ExplorerOrderWork work) {
+        RetireStaleExplorerOrderPending();
+        if (work.generation != folderBrowse_.CurrentScanGeneration() ||
+            !folderBrowse_.CanCommitScan(work.ticket)) {
+            folderBrowse_.OrderWindow() = {};
+            explorerOrderPending_ = false;
+            explorerOrderPendingGeneration_ = 0u;
+            explorerOrderPendingSerial_ = 0u;
+            fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-work-invalid-authority");
+            return;
+        }
         if (!folderBrowse_.OrderWorkerJoinable()) {
             try {
                 folderBrowse_.StartOrderWorker([this]() {
@@ -24,7 +76,9 @@
                     while (folderBrowse_.WaitTakeOrderWork(request)) {
                         const auto cancelled = [this, &request]() {
                             return shuttingDown_.load() || request.ticket.cancellation.IsCancelled() ||
-                                request.generation != folderBrowse_.CurrentScanGeneration();
+                                request.generation != folderBrowse_.CurrentScanGeneration() ||
+                                request.serial == 0u ||
+                                request.serial != explorerOrderWorkSerial_.load(std::memory_order_acquire);
                         };
                         std::unique_ptr<ExplorerOrderAsyncResult> result;
                         try {
@@ -67,7 +121,7 @@
                                 });
                             } catch (...) { /* Transport owns/releases an unposted payload. */ }
                             if (!delivered && !cancelled()) PostMessageW(hwnd_, kMessageExplorerOrderReady,
-                                0, static_cast<LPARAM>(request.generation));
+                                0, static_cast<LPARAM>(request.serial));
                         }
                     }
                     if (SUCCEEDED(com)) CoUninitialize();
@@ -78,27 +132,36 @@
                 return;
             }
         }
+        work.serial = explorerOrderWorkSerial_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         explorerOrderPending_ = true;
+        explorerOrderPendingGeneration_ = work.generation;
+        explorerOrderPendingSerial_ = work.serial;
         folderBrowse_.QueueOrderWork(std::move(work));
     }
 
-    void HandleExplorerOrderTransportFailure(std::uint64_t generation) {
-        if (generation != folderBrowse_.CurrentScanGeneration() ||
+    void HandleExplorerOrderTransportFailure(std::uint64_t serial) {
+        if (serial == 0u || serial != explorerOrderPendingSerial_ ||
+            explorerOrderPendingGeneration_ != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(folderBrowse_.OrderContext().ticket)) return;
         explorerOrderPending_ = false;
+        explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
         folderBrowse_.OrderWindow() = {};
         fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-transport-unavailable");
-        if (pendingInitialNavigationDirection_ != 0) {
-            const int direction = pendingInitialNavigationDirection_;
-            pendingInitialNavigationDirection_ = 0;
-            Navigate(direction);
+        if (HasPendingNavigationSteps()) {
+            ProcessPendingNavigationIntent();
         }
     }
 
     void HandleExplorerOrderReady(std::unique_ptr<ExplorerOrderAsyncResult> result) {
-        if (!result || result->work.generation != folderBrowse_.CurrentScanGeneration() ||
+        if (!result || result->work.serial == 0u ||
+            result->work.serial != explorerOrderPendingSerial_ ||
+            result->work.generation != folderBrowse_.CurrentScanGeneration() ||
+            result->work.generation != explorerOrderPendingGeneration_ ||
             !folderBrowse_.CanCommitScan(result->work.ticket)) return;
         explorerOrderPending_ = false;
+        explorerOrderPendingGeneration_ = 0u;
+        explorerOrderPendingSerial_ = 0u;
         auto& window = folderBrowse_.OrderWindow();
         fasticc::AppendDiagnosticLogVerbose(fasticc::ExplorerOrderWindowReasonName(result->window.reason),
             L"reason=" + std::wstring(fasticc::ExplorerOrderWindowReasonDetail(result->window.reason)) +
@@ -154,11 +217,8 @@
                 folderBrowse_.BindOrderSource(window.sourceWindowHandle);
             }
         }
-        if (pendingInitialNavigationDirection_ != 0) {
-            const int direction = pendingInitialNavigationDirection_;
-            pendingInitialNavigationDirection_ = 0;
-            explorerOrderNavigationValidated_ = true;
-            Navigate(direction);
+        if (HasPendingNavigationSteps()) {
+            ProcessPendingNavigationIntent();
         } else QueueAdjacentPrefetch();
     }
 
@@ -190,7 +250,8 @@
             : std::optional<std::wstring>(L"");
     }
 
-    bool MaybeExtendExplorerOrder(int direction, bool validateOnly = false) {
+    bool MaybeExtendExplorerOrder(int direction) {
+        RetireStaleExplorerOrderPending();
         const auto& window = folderBrowse_.OrderWindow();
         if (!window.usable() || explorerOrderPending_) return false;
         const auto key = LogicalCacheKey(CurrentSourcePath());
@@ -202,10 +263,22 @@
         const auto distance = forward ? window.windowEndIndex - found->explorerIndex - 1u
             : found->explorerIndex - window.windowStartIndex;
         const bool hasMore = forward ? window.windowEndIndex < window.totalItemCount : window.windowStartIndex > 0;
-        if (!validateOnly && (!hasMore || distance > 96u)) return false;
+        if (!hasMore || distance > 96u) return false;
         auto work = folderBrowse_.OrderContext();
+        if (work.generation != folderBrowse_.CurrentScanGeneration() ||
+            !folderBrowse_.CanCommitScan(work.ticket)) {
+            if (window.usable() && IsWindow(reinterpret_cast<HWND>(window.sourceWindowHandle)) &&
+                SamePath(work.request.directory, std::filesystem::path(CurrentSourcePath()).parent_path().wstring())) {
+                work.generation = folderBrowse_.CurrentScanGeneration();
+                work.ticket = folderBrowse_.OrderContext().ticket;
+            } else {
+                folderBrowse_.OrderWindow() = {};
+                fasticc::AppendDiagnosticLogVerbose(L"ORDER_FALLBACK_LOCAL", L"reason=order-context-superseded");
+                return false;
+            }
+        }
         work.request.extend = true;
-        work.request.validateOnly = validateOnly;
+        work.request.validateOnly = false;
         work.request.extendForward = forward;
         work.request.previousWindowStartIndex = window.windowStartIndex;
         work.request.previousWindowEndIndex = window.windowEndIndex;
@@ -217,4 +290,115 @@
         work.request.previousTotalItemCount = window.totalItemCount;
         QueueExplorerOrderWork(std::move(work));
         return explorerOrderPending_;
+    }
+
+    void ProcessPendingNavigationIntent() {
+        if (!HasPendingNavigationSteps() || files_.empty()) {
+            ClearPendingNavigationSteps();
+            return;
+        }
+        const std::int64_t stepDelta = pendingNavigationIntent_.stepDelta;
+        const std::uint64_t acceptedCount = pendingNavigationIntent_.acceptedCount;
+        const int lastDirection = pendingNavigationIntent_.lastDirection;
+        ClearPendingNavigationSteps();
+        if (acceptedCount == 0u) return;
+
+        if (acceptedCount == 1u) {
+            Navigate(lastDirection);
+            return;
+        }
+
+        const BrowseContentKind targetKind = BrowseContentKind::Image2D;
+        size_t target = (ToolbarRotationAutoSaveDisplayedSourceMatches() &&
+            toolbarRotationAutoSave_.deferredTarget &&
+            *toolbarRotationAutoSave_.deferredTarget < files_.size())
+            ? *toolbarRotationAutoSave_.deferredTarget
+            : currentIndex_;
+
+        const int replayDirection = stepDelta < 0 ? -1 : 1;
+        std::uint64_t stepsRemaining = stepDelta < 0
+            ? static_cast<std::uint64_t>(-(stepDelta + 1)) + 1u
+            : static_cast<std::uint64_t>(stepDelta);
+        while (stepsRemaining > 0u) {
+            const auto explorerTarget = ExplorerNeighbourPath(files_[target], replayDirection);
+            if (explorerTarget && !explorerTarget->empty()) {
+                if (const auto index = NavigationIndexForPath(*explorerTarget)) {
+                    target = *index;
+                    --stepsRemaining;
+                    continue;
+                }
+                folderBrowse_.OrderWindow() = {};
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"ORDER_FALLBACK_LOCAL", L"reason=order-path-not-indexed");
+            } else if (explorerTarget && explorerTarget->empty()) {
+                folderBrowse_.OrderWindow() = {};
+                fasticc::AppendDiagnosticLogVerbose(
+                    L"ORDER_FALLBACK_LOCAL", L"reason=known-order-boundary-local-wrap");
+            }
+
+            target = fasticc::AdvanceNavigationCandidateIndex(
+                target, files_.size(), replayDirection, stepsRemaining,
+                [&](std::size_t index) {
+                    return BrowseContentKindForPath(files_[index]) == targetKind;
+                });
+            stepsRemaining = 0u;
+        }
+
+        if (target == currentIndex_) {
+            QueueAdjacentPrefetch();
+            return;
+        }
+
+        if (DeferToolbarRotationNavigation(target)) return;
+        if (!ConfirmSaveOrDiscardEdits()) return;
+        ClearDirectCompareRecall();
+
+        const ULONGLONG navigationNow = GetTickCount64();
+        const ULONGLONG previousNavigationTick = navigationState_.lastTickMs;
+        navigationInputCadenceMs_ = previousNavigationTick != 0u && navigationNow >= previousNavigationTick &&
+            navigationNow - previousNavigationTick <= 700u
+            ? static_cast<float>(std::clamp<ULONGLONG>(navigationNow - previousNavigationTick, 50u, 300u))
+            : 250.0f;
+        const int effectiveDirection = lastDirection != 0 ? lastDirection : replayDirection;
+        InvalidateFastBrowseFeedbackForDirectionChange(effectiveDirection);
+        const bool persistentVisualBurst = navigationKeyAutoRepeat_ && navigationHeldKey_ != 0;
+        navigationState_ = fasticc::AdvanceBrowseNavigation(
+            navigationState_, effectiveDirection, navigationNow, kBrowseBurstWindowMs, persistentVisualBurst);
+        const std::uint64_t extraAccepted = acceptedCount > 1u ? acceptedCount - 1u : 0u;
+        navigationState_.burstCount = std::min(
+            32, navigationState_.burstCount +
+                static_cast<int>(std::min<std::uint64_t>(extraAccepted, 32u)));
+        ArmBrowseSettleTimer(kBrowseSettleDelayMs);
+        // LoadCurrent is the single owner of Native/detail cancellation for every
+        // accepted navigation, including replayed Explorer-order intent.
+        const size_t previousIndex = currentIndex_;
+        navigationInputQpc_ = fasticc::QueryPerformanceTicks();
+        navigationInputStartedAt_ = navigationNow;
+        navigationActiveSerial_ = ++navigationInputSerial_;
+        ArmNavigationFeedbackMissWatch();
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(
+                L"NAV_INPUT",
+                L"serial=" + std::to_wstring(navigationActiveSerial_) +
+                L" steps=" + std::to_wstring(acceptedCount) +
+                L" delta=" + std::to_wstring(stepDelta) +
+                L" from=" + std::to_wstring(previousIndex) +
+                L" to=" + std::to_wstring(target) +
+                L" path=" + files_[target]);
+        }
+        StartNavigationProcessFeedback(effectiveDirection, previousIndex, target);
+        ResetEditSession();
+        currentIndex_ = target;
+        UpdateTitle();
+        if (!IsSequenceWorkspace()) {
+            InvalidateRetainedSequenceCacheIfUnrelated(files_[currentIndex_]);
+            RefreshSequenceAvailability();
+        }
+        if (IsSequenceWorkspace()) DetectSequenceForCurrent();
+        if (fasticc::VerboseDiagnosticsEnabled()) {
+            fasticc::AppendDiagnosticLogVerbose(L"NAV", L"direction=" + std::to_wstring(effectiveDirection) +
+                L" index=" + std::to_wstring(currentIndex_) + L" burst=" +
+                std::to_wstring(navigationState_.burstCount) + L" path=" + files_[currentIndex_]);
+        }
+        LoadCurrent();
     }

@@ -66,6 +66,38 @@ bool PreviewSession::DecodeBrowse2D(const std::wstring& path, Browse2DCpuPayload
     }
 }
 
+bool PreviewSession::DecodeBrowse2DBounded(
+    const std::wstring& path, std::uint32_t maximumEdge,
+    Browse2DCpuPayload& outPayload,
+    std::uint32_t& sourceWidth, std::uint32_t& sourceHeight,
+    std::wstring& error, const pbr::CancelFn& cancelled) const {
+    outPayload = {};
+    sourceWidth = 0u;
+    sourceHeight = 0u;
+    const auto ext = ProbeExtensionOnly(path);
+    if (ext.browsePolicy != BrowseLoadPolicy::DeferredPreview2D ||
+        ext.sourceKind != PreviewSourceKind::PreviewHdr2D) {
+        error = L"当前文件不属于 HDR/EXR 二维有界解码路径。";
+        return false;
+    }
+
+    auto image = std::make_shared<HdrImageData>();
+    std::wstring label;
+    int decodedSourceWidth = 0;
+    int decodedSourceHeight = 0;
+    if (!LoadHdrImageBounded(path, maximumEdge, *image,
+                             decodedSourceWidth, decodedSourceHeight,
+                             label, error, cancelled)) {
+        return false;
+    }
+    sourceWidth = static_cast<std::uint32_t>(std::max(0, decodedSourceWidth));
+    sourceHeight = static_cast<std::uint32_t>(std::max(0, decodedSourceHeight));
+    outPayload.kind = Browse2DCpuPayload::Kind::Hdr;
+    outPayload.formatLabel = std::move(label);
+    outPayload.hdr = std::move(image);
+    return true;
+}
+
 bool PreviewSession::PrepareFromCpu(const Browse2DCpuPayload& payload, std::uint64_t generation,
                                     const std::wstring& sourcePath, PreparedPreview& out,
                                     std::wstring& error) const {

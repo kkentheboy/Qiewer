@@ -1,9 +1,14 @@
 #include "jpeg_fast_decoder.h"
+#if defined(FASTICC_ENABLE_JPEG_TRACE)
+#include "diagnostics.h"
+#endif
 #include "performance_metrics.h"
+#include "raster_viewport_geometry.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <csetjmp>
 #include <cstdlib>
 #include <cstdio>
@@ -53,6 +58,97 @@ void JpegErrorExit(j_common_ptr common) {
     }
     std::longjmp(manager->jump, 1);
 }
+using JpegTraceClock = std::chrono::steady_clock;
+
+double JpegTraceMilliseconds(JpegTraceClock::time_point started) noexcept {
+    return std::chrono::duration<double, std::milli>(
+        JpegTraceClock::now() - started).count();
+}
+
+struct JpegDecodeTrace {
+    UINT requestedTargetEdge = 0u;
+    UINT effectiveTargetEdge = 0u;
+    UINT fitViewportWidth = 0u;
+    UINT fitViewportHeight = 0u;
+    UINT sourceWidth = 0u;
+    UINT sourceHeight = 0u;
+    UINT decodedWidth = 0u;
+    UINT decodedHeight = 0u;
+    UINT outputWidth = 0u;
+    UINT outputHeight = 0u;
+    UINT orientation = 1u;
+    unsigned int scaleNumerator = 8u;
+    unsigned int scaleDenominator = 8u;
+    bool progressive = false;
+    bool progressiveStreaming = false;
+    bool cmyk = false;
+    bool draftCallback = false;
+    double headerMs = 0.0;
+    double metadataMs = 0.0;
+    double startDecompressMs = 0.0;
+    double allocationMs = 0.0;
+    double decodeBodyMs = 0.0;
+    double finishMs = 0.0;
+    double orientationMs = 0.0;
+    double totalMs = 0.0;
+};
+
+std::wstring JpegTraceFileName(const std::wstring& source) {
+    if (source.empty()) return L"<unknown>";
+    if (source.front() == L'<') return source;
+    try {
+        const std::wstring name = std::filesystem::path(source).filename().wstring();
+        return name.empty() ? source : name;
+    } catch (...) {
+        return source;
+    }
+}
+
+void EmitJpegDecodeTrace(
+    const std::wstring& source,
+    const wchar_t* inputKind,
+    bool ok,
+    bool cancelled,
+    const JpegDecodeTrace& trace) noexcept {
+#if defined(FASTICC_ENABLE_JPEG_TRACE)
+    try {
+        std::wstring message = L"file=" + JpegTraceFileName(source) +
+            L" input=" + (inputKind ? inputKind : L"unknown") +
+            L" ok=" + std::to_wstring(ok ? 1 : 0) +
+            L" cancelled=" + std::to_wstring(cancelled ? 1 : 0) +
+            L" requestedTargetEdge=" + std::to_wstring(trace.requestedTargetEdge) +
+            L" effectiveTargetEdge=" + std::to_wstring(trace.effectiveTargetEdge) +
+            L" viewport=" + std::to_wstring(trace.fitViewportWidth) + L"x" +
+                std::to_wstring(trace.fitViewportHeight) +
+            L" source=" + std::to_wstring(trace.sourceWidth) + L"x" + std::to_wstring(trace.sourceHeight) +
+            L" scale=" + std::to_wstring(trace.scaleNumerator) + L"/" + std::to_wstring(trace.scaleDenominator) +
+            L" decoded=" + std::to_wstring(trace.decodedWidth) + L"x" + std::to_wstring(trace.decodedHeight) +
+            L" output=" + std::to_wstring(trace.outputWidth) + L"x" + std::to_wstring(trace.outputHeight) +
+            L" orientation=" + std::to_wstring(trace.orientation) +
+            L" progressive=" + std::to_wstring(trace.progressive ? 1 : 0) +
+            L" streaming=" + std::to_wstring(trace.progressiveStreaming ? 1 : 0) +
+            L" cmyk=" + std::to_wstring(trace.cmyk ? 1 : 0) +
+            L" draftCallback=" + std::to_wstring(trace.draftCallback ? 1 : 0) +
+            L" headerMs=" + std::to_wstring(trace.headerMs) +
+            L" metadataMs=" + std::to_wstring(trace.metadataMs) +
+            L" startMs=" + std::to_wstring(trace.startDecompressMs) +
+            L" allocMs=" + std::to_wstring(trace.allocationMs) +
+            L" bodyMs=" + std::to_wstring(trace.decodeBodyMs) +
+            L" finishMs=" + std::to_wstring(trace.finishMs) +
+            L" orientMs=" + std::to_wstring(trace.orientationMs) +
+            L" totalMs=" + std::to_wstring(trace.totalMs);
+        AppendDiagnosticLog(L"JPEG_TRACE", message);
+    } catch (...) {
+    }
+#else
+    (void)source;
+    (void)inputKind;
+    (void)ok;
+    (void)cancelled;
+    (void)trace;
+#endif
+}
+
 #endif
 
 std::wstring WidenAscii(const char* text) {
@@ -338,21 +434,45 @@ struct JpegScaleFraction {
     unsigned int denominator = 8u;
 };
 
-JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdge) {
-    // libjpeg-turbo supports scaled IDCT output in 1/8 increments. Choose the
-    // smallest native decode that is still at least as large as the requested
-    // viewport, then perform one high-quality exact resize if necessary. This
-    // avoids the old 4000 -> 2000 undershoot for a 2560px viewport while still
-    // skipping most DCT work on 40-60 MP camera JPEGs.
+constexpr JpegScaleFraction ChooseScaleFraction(UINT sourceEdge, UINT maximumEdge) {
+    // Keep JPEG viewport decode on the fast reduced-IDCT ratios instead of
+    // selecting arbitrary 1/8 steps such as 5/8, 6/8 or 7/8. A small
+    // undershoot is intentional: when 1/4 or 1/2 reaches at least 90% of the
+    // requested edge, accept the <=10% shortfall and let the final viewport
+    // resampler make up the difference. This keeps a typical 6000px camera
+    // JPEG on the 1/2 path for a ~3240px 4K-fit viewport, while a materially
+    // larger target still falls back to full-resolution decode.
     if (maximumEdge == 0u || sourceEdge <= maximumEdge) return {};
-    for (unsigned int numerator = 1u; numerator <= 8u; ++numerator) {
-        const std::uint64_t scaled =
-            (static_cast<std::uint64_t>(sourceEdge) * numerator + 7u) / 8u;
-        if (scaled >= maximumEdge) return JpegScaleFraction{numerator, 8u};
+
+    constexpr std::uint64_t kNearTargetPercent = 90u;
+    const std::uint64_t nearTargetThreshold =
+        static_cast<std::uint64_t>(maximumEdge) * kNearTargetPercent;
+
+    const std::uint64_t oneEighth =
+        (static_cast<std::uint64_t>(sourceEdge) + 7u) / 8u;
+    if (oneEighth >= maximumEdge) return JpegScaleFraction{1u, 8u};
+
+    const std::uint64_t oneQuarter =
+        (static_cast<std::uint64_t>(sourceEdge) * 2u + 7u) / 8u;
+    if (oneQuarter >= maximumEdge || oneQuarter * 100u >= nearTargetThreshold) {
+        return JpegScaleFraction{2u, 8u};
     }
+
+    const std::uint64_t oneHalf =
+        (static_cast<std::uint64_t>(sourceEdge) * 4u + 7u) / 8u;
+    if (oneHalf >= maximumEdge || oneHalf * 100u >= nearTargetThreshold) {
+        return JpegScaleFraction{4u, 8u};
+    }
+
     return {};
 }
 
+static_assert(ChooseScaleFraction(6000u, 3240u).numerator == 4u,
+    "4K-fit camera JPEG should accept the near-target 1/2 decode");
+static_assert(ChooseScaleFraction(6000u, 3840u).numerator == 8u,
+    "materially undersized 1/2 decode must fall back to full resolution");
+static_assert(ChooseScaleFraction(6000u, 1500u).numerator == 2u,
+    "quarter-scale decode should remain available for smaller viewports");
 
 bool DecodeOpenedJpeg(
     jpeg_decompress_struct& info,
@@ -360,14 +480,29 @@ bool DecodeOpenedJpeg(
     UINT maximumEdge,
     const std::function<bool()>& shouldCancel,
     FastJpegDecodeResult& output,
-    const ProgressivePreviewCallback& onProgressiveDraft = {}) {
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk,
+    JpegDecodeTrace* trace) {
     ScopedPerformanceStage timing(PerformanceStage::JpegDecode);
+    if (trace) {
+        trace->requestedTargetEdge = maximumEdge;
+        trace->fitViewportWidth = fitViewportWidth;
+        trace->fitViewportHeight = fitViewportHeight;
+        trace->draftCallback = static_cast<bool>(onProgressiveDraft);
+    }
     jpeg_save_markers(&info, JPEG_APP0 + 1, 0xFFFFu);
     jpeg_save_markers(&info, JPEG_APP0 + 2, 0xFFFFu);
-    if (jpeg_read_header(&info, TRUE) != JPEG_HEADER_OK) return false;
+    const auto headerStarted = JpegTraceClock::now();
+    const int headerStatus = jpeg_read_header(&info, TRUE);
+    if (trace) trace->headerMs = JpegTraceMilliseconds(headerStarted);
+    if (headerStatus != JPEG_HEADER_OK) return false;
 
     UINT orientation = 1u;
+    const auto metadataStarted = JpegTraceClock::now();
     ExtractSavedMarkers(info, orientation, output.exifRgbColorSpace, output.iccProfile);
+    if (trace) trace->metadataMs = JpegTraceMilliseconds(metadataStarted);
     const UINT sourceFrameWidth = info.image_width;
     const UINT sourceFrameHeight = info.image_height;
     if (sourceFrameWidth == 0u || sourceFrameHeight == 0u) return false;
@@ -375,6 +510,11 @@ bool DecodeOpenedJpeg(
     output.sourceWidth = swapSourceAxes ? sourceFrameHeight : sourceFrameWidth;
     output.sourceHeight = swapSourceAxes ? sourceFrameWidth : sourceFrameHeight;
     output.orientation = orientation;
+    if (trace) {
+        trace->sourceWidth = output.sourceWidth;
+        trace->sourceHeight = output.sourceHeight;
+        trace->orientation = orientation;
+    }
 
     // libjpeg-turbo deliberately does not perform CMYK -> RGB color management.
     // Preserve four channels and keep the legacy Adobe inversion normalization only
@@ -397,6 +537,7 @@ bool DecodeOpenedJpeg(
         sourceIsCmyk && info.saw_Adobe_marker != FALSE &&
         (info.Adobe_transform == 0u || info.Adobe_transform == 2u);
     output.cmyk = sourceIsCmyk;
+    if (trace) trace->cmyk = sourceIsCmyk;
 
     const UINT sourceEdge = std::max(output.sourceWidth, output.sourceHeight);
     UINT effectiveMaximumEdge = maximumEdge;
@@ -413,9 +554,19 @@ bool DecodeOpenedJpeg(
         sourcePixels > kUltraLargeForegroundPixels) {
         effectiveMaximumEdge = kUltraLargeFirstPaintEdge;
     }
+    const UINT fitTargetEdge = FitViewportTargetEdge(
+        output.sourceWidth, output.sourceHeight, fitViewportWidth, fitViewportHeight);
+    if (fitTargetEdge != 0u && effectiveMaximumEdge != 0u) {
+        effectiveMaximumEdge = std::min(effectiveMaximumEdge, fitTargetEdge);
+    }
     const JpegScaleFraction scale = ChooseScaleFraction(sourceEdge, effectiveMaximumEdge);
     info.scale_num = scale.numerator;
     info.scale_denom = scale.denominator;
+    if (trace) {
+        trace->effectiveTargetEdge = effectiveMaximumEdge;
+        trace->scaleNumerator = scale.numerator;
+        trace->scaleDenominator = scale.denominator;
+    }
     if (sourceIsCmyk) {
         info.out_color_space = JCS_CMYK;
     } else {
@@ -429,15 +580,29 @@ bool DecodeOpenedJpeg(
     info.do_block_smoothing = TRUE;
 
     const bool isProgressive = jpeg_has_multiple_scans(&info) != FALSE;
+    if (trace) trace->progressive = isProgressive;
+    if (rejectPathologicalProgressiveCmyk && isProgressive && sourceIsCmyk &&
+        sourcePixels > 50000000ull) {
+        output.rejectedPathologicalPrefetch = true;
+        return false;
+    }
     const bool useProgressiveStreaming = isProgressive && static_cast<bool>(onProgressiveDraft);
+    if (trace) trace->progressiveStreaming = useProgressiveStreaming;
     if (useProgressiveStreaming) {
         info.buffered_image = TRUE;
     }
 
-    if (!jpeg_start_decompress(&info)) return false;
+    const auto startDecompressStarted = JpegTraceClock::now();
+    const boolean startOk = jpeg_start_decompress(&info);
+    if (trace) trace->startDecompressMs = JpegTraceMilliseconds(startDecompressStarted);
+    if (!startOk) return false;
 
     const UINT decodedWidth = info.output_width;
     const UINT decodedHeight = info.output_height;
+    if (trace) {
+        trace->decodedWidth = decodedWidth;
+        trace->decodedHeight = decodedHeight;
+    }
     if (decodedWidth == 0u || decodedHeight == 0u ||
         static_cast<std::uint64_t>(decodedWidth) * decodedHeight >
             static_cast<std::uint64_t>(SIZE_MAX / 4u)) {
@@ -447,6 +612,7 @@ bool DecodeOpenedJpeg(
     const std::size_t unrotatedBytes =
         static_cast<std::size_t>(decodedWidth) * decodedHeight * 4u;
     const bool directOutput = orientation == 1u;
+    const auto allocationStarted = JpegTraceClock::now();
     BYTE* unrotated = nullptr;
     if (directOutput) {
         try {
@@ -466,6 +632,7 @@ bool DecodeOpenedJpeg(
         std::memset(unrotated, sourceIsCmyk ? 0 : 255, unrotatedBytes);
     }
     errors.scratch1 = directOutput ? nullptr : unrotated;
+    if (trace) trace->allocationMs = JpegTraceMilliseconds(allocationStarted);
     const auto releaseUnrotated = [&]() {
         if (directOutput) {
             if (sourceIsCmyk) output.cmykPixels.clear();
@@ -477,6 +644,7 @@ bool DecodeOpenedJpeg(
     };
 
     const std::size_t fourChannelStride = static_cast<std::size_t>(decodedWidth) * 4u;
+    const auto decodeBodyStarted = JpegTraceClock::now();
     if (useProgressiveStreaming) {
         while (info.input_scan_number == 0 || !jpeg_input_complete(&info)) {
             if (shouldCancel && shouldCancel()) {
@@ -692,25 +860,33 @@ bool DecodeOpenedJpeg(
 #endif
     }
 
+    if (trace) trace->decodeBodyMs = JpegTraceMilliseconds(decodeBodyStarted);
     if (info.output_scanline != info.output_height) {
         if (useProgressiveStreaming) jpeg_finish_output(&info);
         jpeg_abort_decompress(&info);
         releaseUnrotated();
         return false;
     }
+    const auto finishStarted = JpegTraceClock::now();
     if (useProgressiveStreaming) {
         jpeg_finish_output(&info);
     }
     jpeg_finish_decompress(&info);
+    if (trace) trace->finishMs = JpegTraceMilliseconds(finishStarted);
     if (directOutput) {
         output.width = decodedWidth;
         output.height = decodedHeight;
+        if (trace) {
+            trace->outputWidth = output.width;
+            trace->outputHeight = output.height;
+        }
         errors.scratch1 = nullptr;
         output.usedLibjpeg = sourceIsCmyk
             ? !output.cmykPixels.empty() : !output.bgraPixels.empty();
         return output.usedLibjpeg;
     }
 
+    const auto orientationStarted = JpegTraceClock::now();
     ScopedPerformanceStage orientationTiming(PerformanceStage::Orientation);
     bool orientationComplete = false;
     try {
@@ -731,6 +907,11 @@ bool DecodeOpenedJpeg(
         output.cmykPixels.clear();
         releaseUnrotated();
         return false;
+    }
+    if (trace) {
+        trace->orientationMs = JpegTraceMilliseconds(orientationStarted);
+        trace->outputWidth = output.width;
+        trace->outputHeight = output.height;
     }
     std::free(unrotated);
     errors.scratch1 = nullptr;
@@ -835,6 +1016,53 @@ bool FastJpegDecoderAvailable() noexcept {
 #endif
 }
 
+bool ProbeJpegDecodeTraits(const std::wstring& path, JpegDecodeTraits& traits) noexcept {
+    traits = JpegDecodeTraits{};
+#if !defined(FASTICC_HAVE_LIBJPEG)
+    (void)path;
+    return false;
+#else
+    if (path.empty()) return false;
+#ifdef _WIN32
+    FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"rb") != 0) file = nullptr;
+#else
+    FILE* file = std::fopen(std::filesystem::path(path).string().c_str(), "rb");
+#endif
+    if (!file) return false;
+
+    jpeg_decompress_struct info{};
+    JpegErrorManager errors{};
+    info.err = jpeg_std_error(&errors.base);
+    errors.base.error_exit = JpegErrorExit;
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4611)
+#endif
+    if (setjmp(errors.jump)) {
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+        jpeg_destroy_decompress(&info);
+        std::fclose(file);
+        traits = JpegDecodeTraits{};
+        return false;
+    }
+    jpeg_create_decompress(&info);
+    jpeg_stdio_src(&info, file);
+    const int headerStatus = jpeg_read_header(&info, TRUE);
+    if (headerStatus == JPEG_HEADER_OK) {
+        traits.width = info.image_width;
+        traits.height = info.image_height;
+        traits.progressive = jpeg_has_multiple_scans(&info) != FALSE;
+        traits.cmyk = info.jpeg_color_space == JCS_CMYK || info.jpeg_color_space == JCS_YCCK;
+    }
+    jpeg_destroy_decompress(&info);
+    std::fclose(file);
+    return headerStatus == JPEG_HEADER_OK && traits.width != 0u && traits.height != 0u;
+#endif
+}
+
 bool DecodeJpegFast(
     const std::wstring& path,
     UINT maximumEdge,
@@ -851,9 +1079,24 @@ bool DecodeJpegFast(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft) {
+    return DecodeJpegFast(path, maximumEdge, shouldCancel, output, errorMessage,
+        onProgressiveDraft, 0u, 0u);
+}
+
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)path; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
+    (void)fitViewportWidth; (void)fitViewportHeight; (void)rejectPathologicalProgressiveCmyk;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -892,9 +1135,15 @@ bool DecodeJpegFast(
     }
     jpeg_create_decompress(&info);
     jpeg_stdio_src(&info, file);
-    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output, onProgressiveDraft);
+    JpegDecodeTrace trace{};
+    const auto traceTotalStarted = JpegTraceClock::now();
+    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight,
+        rejectPathologicalProgressiveCmyk, &trace);
+    trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
     std::fclose(file);
+    EmitJpegDecodeTrace(path, L"stdio", ok, output.cancelled, trace);
     return ok;
 #endif
 }
@@ -915,9 +1164,24 @@ bool DecodeJpegFastMemory(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft) {
+    return DecodeJpegFastMemory(
+        encodedJpeg, maximumEdge, shouldCancel, output, errorMessage,
+        onProgressiveDraft, 0u, 0u);
+}
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight) {
     output = FastJpegDecodeResult{};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)encodedJpeg; (void)maximumEdge; (void)shouldCancel; (void)onProgressiveDraft;
+    (void)fitViewportWidth; (void)fitViewportHeight;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -947,8 +1211,13 @@ bool DecodeJpegFastMemory(
     jpeg_create_decompress(&info);
     jpeg_mem_src(&info, const_cast<unsigned char*>(encodedJpeg.data()),
         static_cast<unsigned long>(encodedJpeg.size()));
-    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output, onProgressiveDraft);
+    JpegDecodeTrace trace{};
+    const auto traceTotalStarted = JpegTraceClock::now();
+    const bool ok = DecodeOpenedJpeg(info, errors, maximumEdge, shouldCancel, output,
+        onProgressiveDraft, fitViewportWidth, fitViewportHeight, false, &trace);
+    trace.totalMs = JpegTraceMilliseconds(traceTotalStarted);
     jpeg_destroy_decompress(&info);
+    EmitJpegDecodeTrace(L"<memory>", L"memory", ok, output.cancelled, trace);
     return ok;
 #endif
 }

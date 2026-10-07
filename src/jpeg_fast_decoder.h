@@ -23,6 +23,9 @@ struct FastJpegDecodeResult {
     // 255 = full ink) so the caller can apply the embedded CMYK ICC profile.
     // RGB-family JPEGs continue to use bgraPixels.
     bool cmyk = false;
+    // Set only when a caller explicitly asks the file decoder to reject the
+    // known non-cancellable ultra-large progressive-CMYK path before start_decompress.
+    bool rejectedPathologicalPrefetch = false;
     bool progressiveDraft = false;
     std::vector<BYTE> bgraPixels;
     std::vector<BYTE> cmykPixels;
@@ -31,7 +34,15 @@ struct FastJpegDecodeResult {
 
 using ProgressivePreviewCallback = std::function<void(FastJpegDecodeResult&& draft)>;
 
+struct JpegDecodeTraits {
+    UINT width = 0u;
+    UINT height = 0u;
+    bool progressive = false;
+    bool cmyk = false;
+};
+
 bool FastJpegDecoderAvailable() noexcept;
+bool ProbeJpegDecodeTraits(const std::wstring& path, JpegDecodeTraits& traits) noexcept;
 
 bool DecodeJpegFast(
     const std::wstring& path,
@@ -48,6 +59,17 @@ bool DecodeJpegFast(
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft);
 
+bool DecodeJpegFast(
+    const std::wstring& path,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight,
+    bool rejectPathologicalProgressiveCmyk = false);
+
 bool DecodeJpegFastMemory(
     const std::vector<BYTE>& encodedJpeg,
     UINT maximumEdge,
@@ -62,6 +84,16 @@ bool DecodeJpegFastMemory(
     FastJpegDecodeResult& output,
     std::wstring* errorMessage,
     const ProgressivePreviewCallback& onProgressiveDraft);
+
+bool DecodeJpegFastMemory(
+    const std::vector<BYTE>& encodedJpeg,
+    UINT maximumEdge,
+    const std::function<bool()>& shouldCancel,
+    FastJpegDecodeResult& output,
+    std::wstring* errorMessage,
+    const ProgressivePreviewCallback& onProgressiveDraft,
+    UINT fitViewportWidth,
+    UINT fitViewportHeight);
 
 struct FastJpegEncodeOptions {
     int quality = 92;

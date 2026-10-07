@@ -257,6 +257,7 @@ def main() -> int:
         failures.append("_deps.zip must not be shipped; dependencies must already be extracted under project/_deps")
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    wic_image_decode = (SRC / "wic_image_decode.cpp").read_text(encoding="utf-8")
     cmake_modules = (
         "settings.cpp", "file_scan.cpp", "raw_worker.cpp", "jpeg_transform.cpp", "jpeg_fast_decoder.cpp",
         "sequence_runtime.cpp", "animation_runtime.cpp", "playback_ticker.cpp", "ui_motion_runtime.cpp", "file_identity.cpp", "atomic_file_writer.cpp",
@@ -958,14 +959,20 @@ def main() -> int:
     # 4.5.8 browsing-pipeline regressions: current-image proxy work must stay
     # independent from full-resolution upgrades and background prefetch.
     browse_cpp = (SRC / "browse_runtime.cpp").read_text(encoding="utf-8")
-    for token in ("AdvanceBrowseNavigation", "BuildDirectionalPrefetchOffsets", "burstCount"):
+    browse_h = (SRC / "browse_runtime.h").read_text(encoding="utf-8")
+    for token in ("AdvanceBrowseNavigation", "burstCount"):
         if token not in browse_cpp:
             failures.append(f"browse runtime regression: missing {token}")
+    for token in ("BuildSettledWorkingSetOffsets", "FindDirectionalCandidateIndexNoWrap"):
+        if token not in browse_h:
+            failures.append(f"browse runtime regression: missing {token}")
     for token in ("StartUpgradeWorker", "QueueFullUpgrade", "backgroundUpgrade",
-                  "CreateDecoderNativeScaledSource", "IWICBitmapSourceTransform",
                   "ForegroundPreviewEdge()", "THREAD_PRIORITY_BELOW_NORMAL"):
         if token not in main_cpp:
             failures.append(f"4.5.8 browsing pipeline regression: missing {token}")
+    for token in ("CreateDecoderNativeScaledSource", "IWICBitmapSourceTransform"):
+        if token not in wic_image_decode:
+            failures.append(f"4.5.8 WIC native-scaling regression: missing {token}")
     handle_ready_458 = extract_function(main_cpp, "void HandleAsyncImageReady(")
     if "QueueCurrentDecode(result->path, result->generation, 0u" in handle_ready_458:
         failures.append("foreground proxy still immediately queues a full decode")
@@ -1073,7 +1080,7 @@ def main() -> int:
     if "RequestFullForAction" in main_cpp or "PendingFullAction" in main_cpp:
         failures.append("explicit edits still promote the browsing proxy into a Full UI image")
     for token in ("HeavyImageOperationWithinBudget", "无法重新取得完整分辨率源图",
-                  "ArmCurrentFullUpgrade(250u, 0u)"):
+                  "ArmCurrentFullUpgrade(0u, 0u)", "QueueFullUpgrade("):
         if token not in main_cpp:
             failures.append(f"OOM-safe full-quality worker integration missing: {token}")
 
@@ -1507,6 +1514,7 @@ def main() -> int:
 
     # 4.5.13 JPEG/RAW+JPG/PSD/background-save/dead-code regressions.
     jpeg_fast = (SRC / "jpeg_fast_decoder.cpp").read_text(encoding="utf-8")
+    raster_viewport_geometry = (SRC / "raster_viewport_geometry.h").read_text(encoding="utf-8")
     jpeg_header = (SRC / "jpeg_fast_decoder.h").read_text(encoding="utf-8")
     file_scan_header = (SRC / "file_scan.h").read_text(encoding="utf-8")
     file_scan_cpp = (SRC / "file_scan.cpp").read_text(encoding="utf-8")
@@ -1555,16 +1563,87 @@ def main() -> int:
         failures.append("offline libjpeg-turbo link integration is missing")
     if "jpeg_abort_decompress" not in jpeg_fast or "output_scanline & 15u" not in jpeg_fast:
         failures.append("fast JPEG decoder is not cooperatively cancellable per scanline batch")
-    if "JpegScaleFraction" not in jpeg_fast or "numerator <= 8u" not in jpeg_fast:
-        failures.append("fast JPEG decoder lost quality-preserving 1/8-step scaled IDCT selection")
+    for token in ("JpegScaleFraction", "ChooseScaleFraction", "kNearTargetPercent = 90u",
+                  "JpegScaleFraction{1u, 8u}", "JpegScaleFraction{2u, 8u}",
+                  "JpegScaleFraction{4u, 8u}"):
+        if token not in jpeg_fast:
+            failures.append(f"fast JPEG decoder lost reduced-IDCT viewport selection: {token}")
     if "DecodeJpegFastMemory" not in main_cpp:
         failures.append("RAW embedded JPEG bytes no longer use the cancellable fast JPEG decoder")
+    exif_rgb_body = extract_function(main_cpp, "HRESULT ConvertExifRgbBgraToSrgb(")
+    for token in ("AcquireWorkerExifRgbContext(", "ConvertColorContextParallel("):
+        if token not in exif_rgb_body:
+            failures.append(f"Adobe RGB JPEG conversion lost worker-cache/parallel ICC path: {token}")
+    if "CreateColorTransformer" in exif_rgb_body:
+        failures.append("Adobe RGB JPEG conversion regressed to a dedicated serial color transform")
+    wic_decoder_body = extract_function(main_cpp, "HRESULT DecodeWicDecoder(")
+    if "ReleaseVectorStorage(nativeScaleBacking);" not in wic_decoder_body:
+        failures.append("WIC native-scale backing survives into monitor ICC allocation")
+    for token in ("fitViewportWidth", "fitViewportHeight",
+                  "ComputeViewportScaledDimensions("):
+        if token not in wic_decoder_body:
+            failures.append(f"WIC ViewportReady sizing no longer consumes exact Fit dimensions: {token}")
+    if "ComputeViewportScaledDimensions" not in wic_image_decode:
+        failures.append("WIC viewport sizing helper is missing")
+    if "FitViewportTargetEdge(" not in raster_viewport_geometry:
+        failures.append("shared raster Fit geometry authority is missing")
+    for unit_name, unit in (("JPEG", jpeg_fast), ("WIC", wic_image_decode)):
+        if '#include "raster_viewport_geometry.h"' not in unit:
+            failures.append(f"{unit_name} decoder no longer uses shared raster Fit geometry")
+        if "constexpr UINT FitViewportTargetEdge(" in unit:
+            failures.append(f"{unit_name} decoder duplicated raster Fit geometry authority")
+    embedded_preview_body = extract_function(main_cpp, "HRESULT DecodeEmbeddedPreview(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "DecodeWithWicMemory("):
+        if token not in embedded_preview_body:
+            failures.append(f"embedded raster preview no longer consumes exact Fit geometry: {token}")
+    shell_thumbnail_body = extract_function(main_cpp, "HRESULT DecodeShellThumbnail(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "ComputeViewportScaledDimensions("):
+        if token not in shell_thumbnail_body:
+            failures.append(f"Shell raster fallback no longer consumes exact Fit geometry: {token}")
+    gdi_fallback_body = extract_function(main_cpp, "HRESULT DecodeWithGdiPlusIgnoringIcc(")
+    for token in ("fitViewportWidth", "fitViewportHeight", "ComputeViewportScaledDimensions("):
+        if token not in gdi_fallback_body:
+            failures.append(f"GDI broken-ICC fallback no longer consumes exact Fit geometry: {token}")
+    ai_pdf_body = extract_function(main_cpp, "HRESULT DecodePdfCompatibleAiThumbnail(")
+    ai_native_body = extract_function(main_cpp, "HRESULT DecodeNativeAiVectorThumbnail(")
+    ai_render_body = extract_function(main_cpp, "bool RenderAiPdfViewportPreview(")
+    for label, body in (("PDF-compatible AI", ai_pdf_body), ("native AI", ai_native_body)):
+        for token in ("fitViewportWidth", "fitViewportHeight", "RenderAiPdfViewportPreview("):
+            if token not in body:
+                failures.append(f"{label} viewport reraster lost exact Fit geometry: {token}")
+    for token in ("PdfDocumentSession::Open(", "PageDescriptor(", "ResolveAiPdfViewportEdge("):
+        if token not in ai_render_body:
+            failures.append(f"AI viewport PDF renderer lost session/geometry contract: {token}")
+    if "FitViewportAspectTargetEdge(" not in raster_viewport_geometry:
+        failures.append("shared vector/raster Fit aspect authority is missing")
+    if '#include "raster_viewport_geometry.h"' not in main_cpp:
+        failures.append("AI viewport reraster no longer includes shared Fit geometry authority")
+    if "HRESULT CreateDecoderNativeScaledSource(" in main_cpp:
+        failures.append("dead duplicate WIC native-scale helper returned to main.cpp")
+    if "void ComputeScaledDimensions(" in main_cpp:
+        failures.append("dead duplicate raster edge scaler returned to main.cpp")
+    if "HRESULT CreateScaledSource(" in main_cpp:
+        failures.append("dead duplicate WIC scaler returned to main.cpp")
+    psd_body = extract_function(main_cpp, "HRESULT DecodePsdComposite(")
+    for token in ("fitViewportWidth", "fitViewportHeight",
+                  "ComputeViewportScaledDimensions("):
+        if token not in psd_body:
+            failures.append(f"PSD ViewportReady sizing no longer consumes exact Fit dimensions: {token}")
+    for token in ("ReleaseVectorStorage(accumulated);", "ReleaseVectorStorage(outputPixels);",
+                  "ReleaseVectorStorage(cmykPixels);"):
+        if token not in psd_body:
+            failures.append(f"PSD viewport scratch/source buffer lifetime regression: {token}")
+    if main_cpp.count("ReleaseVectorStorage(fastJpeg.bgraPixels);") < 2:
+        failures.append("JPEG/RAW converted source buffers survive into monitor ICC allocation")
     thumbnail_prefetch_4513 = extract_function(main_cpp, "void QueueNormalThumbnailBrowserPrefetch()")
     if "imageCache_.IsViewportPrefetchPaused()" not in thumbnail_prefetch_4513:
         failures.append("viewport thumbnail decoding no longer yields while foreground interaction owns the viewport")
     proactive_4513 = extract_function(main_cpp, "void QueueProactiveFolderPrefetch()")
-    if "kNormalPrefetchBehind, 3u" not in proactive_4513:
-        failures.append("burst browsing should retain a bounded three-photo directional horizon")
+    if ("CalculateHardwareAdaptivePrefetchHorizon(" not in proactive_4513 or
+            "BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)" not in proactive_4513 or
+            "const bool navigationQuiet = !navigationState_.fast && navigationHeldKey_ == 0;" not in proactive_4513 or
+            "quietElapsed >= kBrowseExpandedPrefetchSettleMs" not in proactive_4513):
+        failures.append("folder prefetch no longer uses the adaptive settled/unsettled working-set authority")
     for token in ("struct PhotoAsset", "displayPath", "rawPath"):
         if token not in file_scan_header:
             failures.append(f"logical RAW+JPG PhotoAsset missing: {token}")
@@ -1588,9 +1667,9 @@ def main() -> int:
             failures.append(f"zombie viewport-upgrade state survived: {forbidden}")
     set_actual = extract_function(main_cpp, "void SetActualSize()")
     toggle_actual = extract_function(main_cpp, "void StartToggleFitActualZoom(")
-    if "ArmCurrentFullUpgrade(250u, 0u)" not in set_actual or \
-            "ArmCurrentFullUpgrade(250u, 0u)" not in toggle_actual:
-        failures.append("explicit 100%/actual-size no longer owns source-detail promotion")
+    if "ArmCurrentFullUpgrade(0u, 0u)" not in set_actual or \
+            "ArmCurrentFullUpgrade(0u, 0u)" not in toggle_actual:
+        failures.append("explicit 100%/actual-size is no longer an immediate source-detail demand")
     save_worker_4513 = extract_function(main_cpp, "void StartRecipeSaveWorker()")
     for token in ("CoCreateInstance", "SaveRenderedRecipeResult", "diskSaveAttempted", "diskSaved"):
         if token not in save_worker_4513:
@@ -2054,6 +2133,25 @@ def main() -> int:
     run_4529 = extract_function(main_cpp, "int Run(")
     if "StartInitialPathResolve(startupPath)" not in run_4529 or "std::wstring startupPath = initialPath" not in run_4529:
         failures.append("4.5.30 initial path resolution is not fully backgrounded")
+    startup_resolve_4529 = extract_function(main_cpp, "void StartInitialPathResolve(")
+    if "constexpr UINT kStartupFirstFramePreviewEdge = 1440u;" not in main_cpp or \
+            "coldLaunchFirstFrame" not in startup_resolve_4529 or \
+            "startupHasInitialPath_ && !startupInitialImageRecorded_ && !IsWindowVisible(hwnd_)" not in startup_resolve_4529 or \
+            "std::min<UINT>(normalPreviewEdge, kStartupFirstFramePreviewEdge)" not in startup_resolve_4529 or \
+            "monitorProfilePath_, initialPreviewEdge" not in startup_resolve_4529:
+        failures.append("startup direct-file first frame is no longer a bounded draft before exact ViewportReady")
+    startup_worker_4529 = extract_function(main_cpp, "void StartInitialPathResolveWorker()")
+    open_initial_start_4529 = main_cpp.find("case kMessageOpenInitialPath:")
+    open_initial_end_4529 = main_cpp.find("case kMessageEditorsDetected:", open_initial_start_4529)
+    open_initial_4529 = main_cpp[open_initial_start_4529:open_initial_end_4529] if (
+        open_initial_start_4529 >= 0 and open_initial_end_4529 > open_initial_start_4529) else ""
+    if "deferStartupMonitorProfile" not in run_4529 or \
+            "monitorProfilePath_.clear();" not in run_4529 or \
+            "resolvedMonitorProfile = QueryMonitorProfilePath(hwnd_);" not in startup_worker_4529 or \
+            "result->monitorProfilePath = resolvedMonitorProfile;" not in startup_worker_4529 or \
+            "wicFactory, path, resolvedMonitorProfile" not in startup_worker_4529 or \
+            "monitorProfilePath_ = result->monitorProfilePath;" not in open_initial_4529:
+        failures.append("cold direct-image startup monitor profile lookup returned to the UI first-frame critical path")
 
 
     # 4.5.30 final transaction/chunk-preserving PNG regressions.

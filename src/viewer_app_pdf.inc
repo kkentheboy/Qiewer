@@ -3,6 +3,7 @@
 
 // PR01_MOVED: CommitPdfPageEdit
     void CommitPdfPageEdit() {
+        if (pdfPageEditReverting_) return;
         if (!pdfPageEdit_ || !pdfRuntime_.DocumentActive() || pdfRuntime_.Document().PageCount() == 0u) return;
         wchar_t buffer[32]{};
         GetWindowTextW(pdfPageEdit_, buffer, static_cast<int>(std::size(buffer)));
@@ -24,10 +25,12 @@
 // PR01_MOVED: RevertPdfPageEdit
     void RevertPdfPageEdit() {
         if (pdfPageEdit_ && pdfRuntime_.DocumentActive()) {
+            pdfPageEditReverting_ = true;
             SetControlTextIfChanged(pdfPageEdit_, std::to_wstring(pdfRuntime_.PageIndex() + 1u));
             if (GetFocus() == pdfPageEdit_) {
                 SetFocus(hwnd_);
             }
+            pdfPageEditReverting_ = false;
         }
     }
 

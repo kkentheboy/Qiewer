@@ -31,6 +31,14 @@ void ComputeScaledDimensions(
     UINT maximumEdge,
     UINT& targetWidth,
     UINT& targetHeight) noexcept;
+void ComputeViewportScaledDimensions(
+    UINT sourceWidth,
+    UINT sourceHeight,
+    UINT maximumEdge,
+    UINT viewportWidth,
+    UINT viewportHeight,
+    UINT& targetWidth,
+    UINT& targetHeight) noexcept;
 HRESULT CreateDecoderNativeScaledSource(
     IWICImagingFactory* factory,
     IWICBitmapFrameDecode* frame,

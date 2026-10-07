@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <vector>
 
 namespace fasticc {
@@ -36,12 +38,142 @@ std::size_t WrapBrowseIndex(
     std::size_t itemCount,
     int direction) noexcept;
 
-std::vector<int> BuildDirectionalPrefetchOffsets(
+// Resolve the Nth candidate in one direction without wrapping. This is the
+// local-folder counterpart to ExplorerNeighbourPath(): offset +2 means the
+// second browsable candidate, not merely currentIndex + 2 in a mixed folder.
+template<class IsCandidate>
+std::optional<std::size_t> FindDirectionalCandidateIndexNoWrap(
+    std::size_t currentIndex,
+    std::size_t itemCount,
     int direction,
-    bool fastBrowse,
-    std::size_t normalAhead,
-    std::size_t normalBehind,
-    std::size_t fastAhead = 2u,
-    std::size_t fastBehind = 1u);
+    std::size_t ordinal,
+    IsCandidate&& isCandidate) {
+    if (itemCount == 0u || currentIndex >= itemCount || direction == 0 || ordinal == 0u)
+        return std::nullopt;
+
+    std::size_t index = currentIndex;
+    std::size_t remaining = ordinal;
+    while (remaining != 0u) {
+        if (direction > 0) {
+            if (index + 1u >= itemCount) return std::nullopt;
+            ++index;
+        } else {
+            if (index == 0u) return std::nullopt;
+            --index;
+        }
+        if (isCandidate(index)) --remaining;
+    }
+    return index;
+}
+
+// Resolve an arbitrary number of accepted navigation steps over a filtered
+// circular candidate set in O(itemCount), independent of the number of inputs.
+// If currentIndex is not itself a candidate, the first step enters the nearest
+// candidate in the requested direction, matching repeated WrapBrowseIndex logic.
+template<class IsCandidate>
+std::size_t AdvanceNavigationCandidateIndex(
+    std::size_t currentIndex,
+    std::size_t itemCount,
+    int direction,
+    std::uint64_t stepCount,
+    IsCandidate&& isCandidate) {
+    if (itemCount == 0u || direction == 0 || stepCount == 0u) return currentIndex;
+
+    std::vector<std::size_t> candidates;
+    candidates.reserve(itemCount);
+    for (std::size_t index = 0u; index < itemCount; ++index) {
+        if (isCandidate(index)) candidates.push_back(index);
+    }
+    if (candidates.empty()) return currentIndex;
+
+    std::size_t rank = candidates.size();
+    for (std::size_t i = 0u; i < candidates.size(); ++i) {
+        if (candidates[i] == currentIndex) {
+            rank = i;
+            break;
+        }
+    }
+
+    std::uint64_t remaining = stepCount;
+    if (rank == candidates.size()) {
+        std::size_t probe = currentIndex;
+        for (std::size_t attempt = 0u; attempt < itemCount; ++attempt) {
+            probe = WrapBrowseIndex(probe, itemCount, direction);
+            for (std::size_t i = 0u; i < candidates.size(); ++i) {
+                if (candidates[i] != probe) continue;
+                rank = i;
+                --remaining;
+                break;
+            }
+            if (rank != candidates.size()) break;
+        }
+        if (rank == candidates.size() || remaining == 0u) {
+            return rank == candidates.size() ? currentIndex : candidates[rank];
+        }
+    }
+
+    const std::size_t count = candidates.size();
+    const std::size_t offset = static_cast<std::size_t>(remaining % count);
+    if (direction > 0) {
+        rank = (rank + offset) % count;
+    } else {
+        rank = (rank + count - offset) % count;
+    }
+    return candidates[rank];
+}
+
+struct AdaptivePrefetchHorizon {
+    std::size_t ahead = 1u;
+    std::size_t behind = 1u;
+};
+
+AdaptivePrefetchHorizon CalculateHardwareAdaptivePrefetchHorizon(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes,
+    bool settled) noexcept;
+
+std::size_t CalculateHardwareAdaptiveCpuSoftQuota(
+    std::uint64_t totalPhysBytes,
+    std::uint64_t availablePhysBytes) noexcept;
+
+std::size_t CalculateAdaptiveCacheItemLimit(
+    std::uint64_t totalPhysBytes) noexcept;
+
+std::vector<int> BuildSettledWorkingSetOffsets(
+    int direction,
+    std::size_t ahead,
+    std::size_t behind);
+
+struct PendingNavigationIntent {
+    std::uint64_t generation = 0u;
+    std::int64_t stepDelta = 0;
+    std::uint64_t acceptedCount = 0u;
+    int lastDirection = 0;
+
+    void Clear() noexcept {
+        generation = 0u;
+        stepDelta = 0;
+        acceptedCount = 0u;
+        lastDirection = 0;
+    }
+    bool Empty() const noexcept { return acceptedCount == 0u; }
+    void Add(int direction, std::uint64_t currentGeneration) noexcept {
+        if (direction == 0) return;
+        if (generation != currentGeneration) {
+            Clear();
+            generation = currentGeneration;
+        }
+        const int normalized = direction < 0 ? -1 : 1;
+        if (normalized > 0 && stepDelta < (std::numeric_limits<std::int64_t>::max)()) ++stepDelta;
+        if (normalized < 0 && stepDelta > (std::numeric_limits<std::int64_t>::min)()) --stepDelta;
+        if (acceptedCount < (std::numeric_limits<std::uint64_t>::max)()) ++acceptedCount;
+        lastDirection = normalized;
+    }
+};
+
+std::size_t ReplayNavigationSteps(
+    std::size_t startIndex,
+    std::size_t itemCount,
+    const std::vector<int>& steps) noexcept;
 
 }  // namespace fasticc

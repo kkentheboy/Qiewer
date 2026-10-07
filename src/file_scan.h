@@ -177,6 +177,8 @@ struct ExplorerOrderWindow {
     }
 };
 
+bool IsDesktopPhysicalDirectory(const std::wstring& directory);
+
 // Acquires one bounded copy of the verified source view.  An extension request
 // reads only the next edge batch and returns those paths with global Explorer
 // indices; the caller owns merging them into its transient window.  Every COM

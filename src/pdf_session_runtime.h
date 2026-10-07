@@ -40,6 +40,68 @@ struct PdfTextWork {
     std::uint64_t searchGeneration=0u;
     std::shared_ptr<std::atomic<bool>> cancel;
 };
+struct PdfScrollIndicatorMetrics {
+    float railLeft = 0.0f;
+    float railRight = 0.0f;
+    float railWidth = 0.0f;
+    float thumbLeft = 0.0f;
+    float thumbWidth = 0.0f;
+    float travel = 0.0f;
+    float top = 0.0f;
+    float height = 0.0f;
+    bool canScrub = false;
+};
+
+inline std::uint32_t MapPdfScrubRatioToPage(float positionRatio, std::uint32_t pageCount) noexcept {
+    if (pageCount <= 1u) return 0u;
+    const float clamped = std::clamp(positionRatio, 0.0f, 1.0f);
+    const float mapped = std::round(clamped * static_cast<float>(pageCount - 1u));
+    return std::clamp<std::uint32_t>(static_cast<std::uint32_t>(mapped), 0u, pageCount - 1u);
+}
+
+inline float MapPdfPageToScrubRatio(std::uint32_t pageIndex, std::uint32_t pageCount) noexcept {
+    if (pageCount <= 1u) return 0.0f;
+    return std::clamp(static_cast<float>(std::min(pageIndex, pageCount - 1u)) /
+        static_cast<float>(pageCount - 1u), 0.0f, 1.0f);
+}
+
+inline PdfScrollIndicatorMetrics ComputePdfScrollIndicatorMetrics(
+    float clientLeft, float clientTop, float clientWidth,
+    std::uint32_t pageCount, float currentPositionRatio,
+    float uiScale = 1.0f) noexcept {
+    PdfScrollIndicatorMetrics m{};
+    if (pageCount == 0u) return m;
+    const float indicatorLeft = clientLeft + 12.0f * uiScale;
+    const float indicatorRight = clientLeft + clientWidth - 12.0f * uiScale;
+    const float indicatorWidth = indicatorRight - indicatorLeft;
+    if (indicatorWidth <= 8.0f * uiScale) return m;
+
+    const float availableRailWidth = std::max(80.0f * uiScale, clientWidth - 24.0f * uiScale);
+    m.railWidth = std::min(availableRailWidth, std::max(320.0f * uiScale, clientWidth * 0.50f));
+    m.railLeft = clientLeft + (clientWidth - m.railWidth) * 0.5f;
+    m.railRight = m.railLeft + m.railWidth;
+
+    const float originalThumbWidth = pageCount <= 1u
+        ? indicatorWidth
+        : std::clamp(indicatorWidth / static_cast<float>(pageCount), 18.0f * uiScale, indicatorWidth);
+    m.thumbWidth = std::min(originalThumbWidth, m.railWidth);
+    m.travel = m.railWidth - m.thumbWidth;
+    m.canScrub = (pageCount > 1u && m.travel > 0.001f);
+
+    const float pos = pageCount <= 1u ? 0.0f : std::clamp(currentPositionRatio, 0.0f, 1.0f);
+    m.thumbLeft = m.railLeft + m.travel * pos;
+    m.top = clientTop + 5.0f * uiScale;
+    m.height = 4.0f * uiScale;
+    return m;
+}
+
+inline float ComputePdfScrubRatioFromPointer(
+    const PdfScrollIndicatorMetrics& m, float pointerX, float grabOffset) noexcept {
+    if (!m.canScrub || m.travel <= 0.001f) return 0.0f;
+    const float targetThumbLeft = pointerX - grabOffset;
+    return std::clamp((targetThumbLeft - m.railLeft) / m.travel, 0.0f, 1.0f);
+}
+
 class PdfSessionRuntime {
 public:
     struct PageCacheEntry {

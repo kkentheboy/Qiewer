@@ -27,7 +27,7 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     }
 
     // 2. 最高临时交互动作优先（Transient interactions）
-    if (ctx.ocrBoxSelectionActive && key == kVkEscape) {
+    if (ctx.ocrBoxSelectionActive) {
         return KeyRouteOwner::OcrBoxSelection;
     }
 
@@ -74,6 +74,9 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
     if (ctx.sequenceActive) {
         return KeyRouteOwner::SequenceMode;
     }
+    if (ctx.compressionCompareActive) {
+        return KeyRouteOwner::CompressionCompareMode;
+    }
     if (ctx.compareActive) {
         return KeyRouteOwner::CompareMode;
     }
@@ -81,7 +84,7 @@ KeyRouteOwner ResolveKeyRoute(const KeyRouteContext& ctx, unsigned int key, bool
         return KeyRouteOwner::NormalMode;
     }
 
-    return KeyRouteOwner::NormalMode;
+    return KeyRouteOwner::Ignore;
 }
 
 EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
@@ -102,6 +105,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
 
     if (ctx.pdfActive) {
+        if (ctx.pdfPageScrubActive) return EscapeActionTarget::PdfPageScrub;
         if (ctx.pdfPageSelectionActive) return EscapeActionTarget::PdfPageSelection;
         if (ctx.pdfSearchPanelActive) return EscapeActionTarget::PdfSearch;
         return EscapeActionTarget::PdfWorkspace;
@@ -197,6 +201,7 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::None: return "None";
         case PointerInteractionOwner::OcrBox: return "OcrBox";
         case PointerInteractionOwner::PdfSelection: return "PdfSelection";
+        case PointerInteractionOwner::PdfPageScrub: return "PdfPageScrub";
         case PointerInteractionOwner::ThumbnailMarquee: return "ThumbnailMarquee";
         case PointerInteractionOwner::TemporaryGroupLeft: return "TemporaryGroupLeft";
         case PointerInteractionOwner::TemporaryGroupRight: return "TemporaryGroupRight";

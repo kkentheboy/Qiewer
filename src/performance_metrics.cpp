@@ -36,6 +36,9 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::ZoomFrameInterval: return L"zoom_frame_interval";
         case PerformanceStage::UiPaint: return L"ui_paint";
         case PerformanceStage::GestureTrailPaint: return L"gesture_trail_paint";
+        case PerformanceStage::NavigationVisualAck: return L"navigation_visual_ack";
+        case PerformanceStage::NavigationFirstTarget: return L"navigation_first_target";
+        case PerformanceStage::NavigationViewportReady: return L"navigation_viewport_ready";
         case PerformanceStage::NavigationDisplayLatency: return L"navigation_display_latency";
         case PerformanceStage::CompareNavigationDisplayLatency: return L"compare_navigation_display_latency";
         case PerformanceStage::RawPreviewDecode: return L"raw_preview_decode";

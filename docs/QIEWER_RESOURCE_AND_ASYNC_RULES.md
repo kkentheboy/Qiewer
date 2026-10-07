@@ -76,7 +76,7 @@ The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but 
 - stale work is discarded; it cannot overwrite newer state;
 - IPC `CanCommit()` only checks a nonzero equal GenerationTag; the host capability may additionally require current path/page/request/serial;
 - worker success does not imply UI commit eligibility;
-- once the current ordinary 2D target already has a committed FastView/proxy/draft frame, every later same-target quality replacement uses one stable-presentation gate regardless of whether the pixels came from the Foreground lane, Upgrade lane, RAW full decode or high-resolution edit-recipe replay. The first frame for a new target may present immediately; a later replacement waits for the view to remain stable for the presentation settle window, then revalidates its original lane authority plus generation/path and any lane-specific epoch/revision before atomic presentation. Fit/100%, wheel zoom, pan and ordinary resize only restart that presentation window; they do not cancel/demote reusable native pixels or force a RAW re-decode. Retention does not mint a generation, ticket, cache or second pipeline authority;
+- first-frame navigation and later quality replacement are different contracts. The first target frame never waits for the stable-presentation gate. On a discrete cache miss, ViewerApp may query the existing fast-feedback worker for cache/Explorer/embedded-thumbnail pixels only, without entering held-key FastView or starting a duplicate bounded DecodePath. If no target pixels are cheaply available, the last complete presentation stays visible but non-editable while the logical target/generation has already advanced. DeferredPreview2D applies the same stale-while-revalidate rule to the PreviewCore child surface instead of clearing to blank; its successful Browse2D commit is also the explicit navigation first-frame retirement point. The reverse PreviewCore -> raster handoff keeps the old child physically visible (and its parent-overlay occlusion intact) until the target raster's full D2D EndDraw succeeds, then retires that stale child. This, clearing the await/miss watch and recording target-display latency just like the ordinary D2D commit. Normal HDR/EXR Browse2D also downscales the decoded half-float payload to a canvas-sized retained proxy before GPU preparation, preserving source dimensions for viewport-coverage checks; oversize Native/Advanced HDR data is not admitted as the browse-cache representation. Once the current ordinary 2D target already has a committed FastView/proxy/draft frame, every later same-target quality replacement uses one stable-presentation gate regardless of whether the pixels came from the Foreground lane, Upgrade lane, RAW full decode or high-resolution edit-recipe replay. A later replacement waits for the view to remain stable for the presentation settle window, then revalidates its original lane authority plus generation/path and any lane-specific epoch/revision before atomic presentation. Fit/100%, wheel zoom, pan and ordinary resize only restart that presentation window; they do not cancel/demote reusable native pixels or force a RAW re-decode. Retention does not mint a generation, ticket, cache or second pipeline authority;
 - presentation resources are created/applied only after the owning Host/Runtime accepts the result;
 - when an accepted ordinary 2D image exceeds the active D2D render target maximum bitmap dimension, `ViewerApp` may materialize the same CPU image as bounded D2D presentation tiles. This is a presentation-only resource split: no new decode request, generation, cache owner or quality authority is created. Tile GPU resources are released with the render target/current pane and rebuilt from the owner-retained `DecodedImage` after device loss. Normal and Compare drawing map logical full-image coordinates onto the tile set with the same pan/zoom/rotation/flip transform used by a single bitmap; linear-filtered tiles retain source-pixel gutters to avoid seams.
 - cancelled or old requests cannot re-enter through a later callback.
@@ -224,6 +224,22 @@ remain diagnostic and are not a scheduling or validation gate.
 
 ## 6.5 DeferredPreview2D retained CPU working set
 
+Discrete and held-key navigation dispatch the selected DeferredPreview2D target
+immediately on the existing latest-wins PreviewCore worker. Tap-settle may defer
+raster quality work, but never this target's first frame; settling retains an
+already-running Browse2D request without replacing its generation, including
+key release. Cache-only
+feedback may show a verified target thumbnail while PreviewCore prepares source
+pixels, and never starts a second HDR/EXR/PIC decode. Radiance bounded and full
+reads consume RLE tokens through a bounded sequential buffer, including skipped
+rows; all byte counts, truncation checks and row cancellation remain enforced.
+Cold EXR first frames use sampled scanlines and a single full-width row buffer
+before the same PreviewCore request performs the viewport decode. Display/data
+window placement, HALF/FLOAT RGB-layer selection and alpha are unchanged.
+Compression blocks may still require wider decompression; bounded output does
+not claim a native pyramid. The small frame is presentation-only and never a
+Viewport Ready retained record.
+
 `AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
 
 - **Two-phase decouple**: The PreviewCore pipeline cleanly decouples CPU decoding (`DecodeBrowse2D`) from GPU presentation upload (`PrepareFromCpu`). CPU payloads contain immutable decoded pixel/texture buffers (`HdrImageData` or `TextureImageData`) independent of D3D11 device contexts.
@@ -337,15 +353,22 @@ forwarding use that operation after native IME and the actual inner PDF/OCR tool
 
 ### Ordinary raster browse priorities and Explorer path windows
 
-The current image reaches Viewport Ready first. Confirmed immediate neighbours
-in both directions precede the next two or three directional neighbours during
-rapid navigation. Idle current Native is lower priority: it requires current and
-immediate ordinary neighbours ready, no navigation/foreground interaction and
-available existing peak-memory admission. Farther reconstructable work follows.
-This policy uses existing foreground, upgrade and prefetch lanes and budgets.
+The current image reaches Viewport Ready first. While accepted navigation is still
+unsettled, Qiewer does not build a complete directional window for every passed
+image; latest-wins current presentation remains P0 and stale distant work yields.
+After the existing browse-settle authority fires, ordinary raster browsing builds
+one hardware-adaptive sliding working set. With 64 GiB total RAM and healthy
+available memory, the anchor is eight images ahead and four behind. The nearest
+two usable neighbours on each side form the hot ring (N±1/N±2); they reach
+Viewport Ready and receive stronger protection before the remaining warm window.
+The working set slides incrementally and reuses resident overlap rather than
+redecoding the whole window after each settled step.
 
-Idle Native uses Background execution, preserves adjacent prefetch and commits
-only to CPU detail residency when Fit already meets viewport demand. Explicit
+Idle current Native is lower priority: it requires the current Viewport Ready
+presentation, all existing hot-ring N±1/N±2 entries Viewport Ready, settled
+navigation, no foreground/interaction conflict and resource admission. It does
+not wait for the entire warm 8/4 window. Idle Native uses Background execution
+and commits only to CPU detail residency when Fit already meets viewport demand. Explicit
 100 percent/zoom/edit demand retains the existing preemption and stable commit
 path. Navigation immediately supersedes old work using existing generations,
 upgrade epochs, queue replacement, synchronous-I/O interruption and cooperative

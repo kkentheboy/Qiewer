@@ -467,6 +467,112 @@ void TestInactiveDirectoryPolicyInvalidation() {
     }
 }
 
+void TestPdfScrubLatestWinsLargeDocument() {
+    PdfSessionRuntime s;
+    s.BeginDocumentOpen(L"scrub-1000.pdf", 0u);
+    s.AbortPageRequestStart();
+
+    const auto active = s.BeginPageRequest(0u);
+    CHECK(active.cancel && !active.cancel->load(std::memory_order_relaxed));
+
+    // A scrub can generate far more pointer updates than renders. The runtime
+    // must coalesce them into exactly one latest queued request.
+    for (std::uint32_t page = 0u; page < 1000u; ++page) {
+        s.QueuePageRequest({page, 2200u, true});
+        CHECK(s.QueuedPageRequest().has_value());
+        CHECK(s.QueuedPageRequest()->pageIndex == page);
+    }
+    CHECK(active.cancel->load(std::memory_order_relaxed));
+    CHECK(s.PendingPageIndex().has_value() && *s.PendingPageIndex() == 999u);
+
+    const auto completed = s.FinishPageRequest(0u);
+    CHECK(!completed.expected);
+    CHECK(completed.queued.has_value());
+    CHECK(completed.queued->pageIndex == 999u);
+    CHECK(completed.queued->preserveView);
+    CHECK(!s.QueuedPageRequest().has_value());
+
+    const auto finalWork = s.BeginPageRequest(completed.queued->pageIndex);
+    CHECK(finalWork.operationGeneration > active.operationGeneration);
+    CHECK(s.PageBusy());
+    CHECK(s.PendingPageIndex().has_value() && *s.PendingPageIndex() == 999u);
+
+    // 1000-page scrub mapping must preserve exact endpoints and monotonicity.
+    std::uint32_t previous = 0u;
+    for (std::uint32_t sample = 0u; sample <= 1000u; ++sample) {
+        const float ratio = static_cast<float>(sample) / 1000.0f;
+        const auto page = fasticc::MapPdfScrubRatioToPage(ratio, 1000u);
+        CHECK(page >= previous);
+        CHECK(page < 1000u);
+        previous = page;
+    }
+    CHECK(fasticc::MapPdfScrubRatioToPage(0.0f, 1000u) == 0u);
+    CHECK(fasticc::MapPdfScrubRatioToPage(1.0f, 1000u) == 999u);
+}
+
+void TestPdfScrollIndicatorMetricsAndScrubbing() {
+    // Zero or single page documents cannot scrub
+    {
+        const auto m0 = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, 1000.0f, 0u, 0.0f, 1.0f);
+        CHECK(!m0.canScrub);
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.5f, 0u) == 0u);
+        CHECK(fasticc::MapPdfPageToScrubRatio(0u, 0u) == 0.0f);
+
+        const auto m1 = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, 1000.0f, 1u, 0.0f, 1.0f);
+        CHECK(!m1.canScrub);
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.5f, 1u) == 0u);
+        CHECK(fasticc::MapPdfPageToScrubRatio(0u, 1u) == 0.0f);
+    }
+
+    // Multi-page layout metrics
+    {
+        const float clientWidth = 1000.0f;
+        const std::uint32_t pageCount = 10u;
+        const auto m = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, clientWidth, pageCount, 0.0f, 1.0f);
+        CHECK(m.canScrub);
+        CHECK(m.railWidth == 500.0f); // 1000 * 0.5f = 500
+        CHECK(m.railLeft == 250.0f);  // centered: (1000 - 500) / 2
+        CHECK(m.railRight == 750.0f);
+        CHECK(m.travel > 0.0f);
+        CHECK(m.thumbLeft == m.railLeft);
+
+        // When position is 1.0 (last page)
+        const auto mLast = fasticc::ComputePdfScrollIndicatorMetrics(0.0f, 0.0f, clientWidth, pageCount, 1.0f, 1.0f);
+        CHECK(std::abs((mLast.thumbLeft + mLast.thumbWidth) - mLast.railRight) < 0.01f);
+
+        // Scrub ratio from pointer
+        // Click at left edge of thumb with grabOffset 0
+        const float ratio0 = fasticc::ComputePdfScrubRatioFromPointer(m, m.railLeft, 0.0f);
+        CHECK(std::abs(ratio0 - 0.0f) < 0.001f);
+
+        // Click past right edge
+        const float ratioPast = fasticc::ComputePdfScrubRatioFromPointer(m, 2000.0f, 0.0f);
+        CHECK(ratioPast == 1.0f);
+
+        // Click before left edge
+        const float ratioBefore = fasticc::ComputePdfScrubRatioFromPointer(m, -500.0f, 0.0f);
+        CHECK(ratioBefore == 0.0f);
+    }
+
+    // Page mapping rounding and clamping
+    {
+        const std::uint32_t pageCount = 5u; // pages 0, 1, 2, 3, 4
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.0f, pageCount) == 0u);
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.24f, pageCount) == 1u); // 0.24 * 4 = 0.96 -> 1
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.26f, pageCount) == 1u); // 0.26 * 4 = 1.04 -> 1
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.50f, pageCount) == 2u); // 0.50 * 4 = 2.0 -> 2
+        CHECK(fasticc::MapPdfScrubRatioToPage(0.75f, pageCount) == 3u); // 0.75 * 4 = 3.0 -> 3
+        CHECK(fasticc::MapPdfScrubRatioToPage(1.00f, pageCount) == 4u);
+        CHECK(fasticc::MapPdfScrubRatioToPage(1.50f, pageCount) == 4u); // clamped
+        CHECK(fasticc::MapPdfScrubRatioToPage(-0.5f, pageCount) == 0u); // clamped
+
+        CHECK(fasticc::MapPdfPageToScrubRatio(0u, pageCount) == 0.0f);
+        CHECK(fasticc::MapPdfPageToScrubRatio(2u, pageCount) == 0.5f);
+        CHECK(fasticc::MapPdfPageToScrubRatio(4u, pageCount) == 1.0f);
+        CHECK(fasticc::MapPdfPageToScrubRatio(10u, pageCount) == 1.0f); // clamped
+    }
+}
+
 int main() {
     TestCancellationBeforeRetirement(); TestLifecycle(); TestSingleEvictionAndTouch(); TestFullCacheUpdateAndQuality();
     TestProtectionAndReset(); TestOldDocumentPrefetch(); TestCacheCommitSupersedesPageWork();
@@ -475,5 +581,7 @@ int main() {
     TestInactiveDocumentInvalidation();
     TestOpenedIdentityAndSharedBudget();
     TestInactiveDirectoryPolicyInvalidation();
+    TestPdfScrubLatestWinsLargeDocument();
+    TestPdfScrollIndicatorMetricsAndScrubbing();
     return failures==0?0:1;
 }

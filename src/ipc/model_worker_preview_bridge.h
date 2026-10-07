@@ -91,6 +91,21 @@ public:
         return legacy_.DecodeBrowse2DFor(path, outPayload, error, cancelled);
     }
 
+    bool DecodeBrowse2DBoundedFor(
+        const std::wstring& path,
+        std::uint32_t maximumEdge,
+        qiewer::preview::Browse2DCpuPayload& outPayload,
+        std::uint32_t& sourceWidth,
+        std::uint32_t& sourceHeight,
+        std::wstring& error,
+        const qiewer::preview::pbr::CancelFn& cancelled = {}) const {
+        // Only Model3D work leaves the process. HDR/EXR Browse2D remains on the
+        // legacy PreviewCore path and must preserve the host's single worker /
+        // generation / commit authority.
+        return legacy_.DecodeBrowse2DBoundedFor(
+            path, maximumEdge, outPayload, sourceWidth, sourceHeight, error, cancelled);
+    }
+
     bool PrepareFromCpuFor(
         const qiewer::preview::Browse2DCpuPayload& payload,
         std::uint64_t generation,

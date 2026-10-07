@@ -2,6 +2,7 @@
 
 #include <qiewer_preview/preview_asset.h>
 #include <qiewer_preview/pbr/pbr_generator.h>
+#include <cstdint>
 #include <string>
 
 namespace qiewer::preview {
@@ -9,6 +10,10 @@ namespace qiewer::preview {
 bool LoadModelAsset(const std::wstring& path, ModelData& out, std::wstring& error);
 bool LoadHdrImage(const std::wstring& path, HdrImageData& out, std::wstring& formatLabel, std::wstring& error,
                   const pbr::CancelFn& cancelled = {});
+bool LoadHdrImageBounded(const std::wstring& path, std::uint32_t maximumEdge,
+                         HdrImageData& out, int& sourceWidth, int& sourceHeight,
+                         std::wstring& formatLabel, std::wstring& error,
+                         const pbr::CancelFn& cancelled = {});
 bool LoadTexturePreview(const std::wstring& path, TextureImagePtr& out, std::wstring& error);
 bool LoadPbrMaterialPreview(const std::wstring& selectedTexture, PreviewShape shape,
                             ModelData& out, std::wstring& error,

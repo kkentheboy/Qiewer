@@ -430,13 +430,23 @@ require('FileIdentityRecord displayedSourceIdentity_' in main and
 save_current = block(main, 'bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {})', 'void ReapCompareUpgradeThreads()')
 require('(overwriteRequested || recipeSave) && !sourceStillMatchesDisplay' in save_current,
         'recipe save-as-copy can re-decode a source that changed after the displayed pixels were loaded')
-load_current = block(main, 'void LoadCurrent(bool finalTargetFastFallback = false)', 'void Navigate(int direction)')
+load_current = block(main, 'void LoadCurrent(', 'void Navigate(int direction)')
 display_loaded = block(main, 'void DisplayLoadedImage(', 'void QueueCurrentDecode(')
 edit_ready = block(main, 'bool IsCurrentImageReadyForEditing()', 'bool SequenceBufferingInteractionLocked()')
-require('currentImageMatchesSource_ = false;' in load_current and
-        'displayedSourceIdentity_ =' not in load_current and
-        'displayedSourceIdentityPath_.clear()' not in load_current,
-        'foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
+deferred_boundary = block(
+    load_current,
+    'const bool deferredPreviewOwnsPresentation =',
+    '// Ordinary host-raster browsing must not synchronously reset the')
+ordinary_load_current = load_current.replace(deferred_boundary, '')
+require('currentImageMatchesSource_ = false;' in ordinary_load_current and
+        'displayedSourceIdentity_ =' not in ordinary_load_current and
+        'displayedSourceIdentityPath_.clear()' not in ordinary_load_current,
+        'ordinary foreground navigation no longer preserves the old presented identity while it blocks editing stale pixels')
+require('currentImageMatchesSource_ = false;' in deferred_boundary and
+        'action=retain-last-complete-frame' in deferred_boundary and
+        'ReleaseCurrentImagePresentation();' not in deferred_boundary and
+        'displayedSourceIdentityPath_.clear();' not in deferred_boundary,
+        'DeferredPreview2D no longer preserves the last complete frame as non-editable presentation-only state')
 require('currentImageMatchesSource_ = true;' in display_loaded and
         'displayedSourceIdentity_ = candidateIdentity;' in display_loaded and
         'displayedSourceIdentityPath_ = displayedPath;' in display_loaded,
@@ -444,6 +454,11 @@ require('currentImageMatchesSource_ = true;' in display_loaded and
 require('currentImageMatchesSource_ && !displayedSourceIdentityPath_.empty()' in edit_ready and
         'SamePath(displayedSourceIdentityPath_, files_[currentIndex_])' in edit_ready,
         'edit readiness can accept old presented pixels under a new requested source')
+compare_transfer = block(main, 'bool IsEligibleForCompareTransfer(bool ignoreLease = false) const', 'void ReleaseCompareTransferLease()')
+require('!currentImage_ || !bitmap_ || !currentImageMatchesSource_' in compare_transfer and
+        '!displayedSourceIdentity_.valid' in compare_transfer and
+        '!SamePath(displayedSourceIdentityPath_, path)' in compare_transfer,
+        'Compare transfer can accept stale retained pixels after logical navigation moved to a new source')
 recipe_queue = block(main, 'bool QueueRecipeSaveSnapshot(', 'bool QueueRecipeSave(')
 recipe_save = block(main, 'bool SaveRenderedRecipeResult(', 'void HandleRecipeSaveReady(')
 require('result->sourceToken.sourceIdentity = sourceFileIdentity;' in recipe_queue and

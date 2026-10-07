@@ -4,23 +4,304 @@ import sys
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
 browse_runtime = (root / 'src' / 'browse_runtime.cpp').read_text(encoding='utf-8')
+browse_runtime_header = (root / 'src' / 'browse_runtime.h').read_text(encoding='utf-8')
 runtime_tuning = (root / 'src' / 'runtime_tuning.h').read_text(encoding='utf-8')
+image_cache_runtime = (root / 'src' / 'image_cache_runtime.h').read_text(encoding='utf-8')
+browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding='utf-8')
+diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
+advanced_preview_host = (root / 'src' / 'advanced_preview_host.cpp').read_text(encoding='utf-8')
+advanced_preview_header = (root / 'src' / 'advanced_preview_host.h').read_text(encoding='utf-8')
+preview_asset_loader = (root / 'external' / 'QiewerAdvancedPreview' / 'preview' / 'src' / 'asset_loaders.cpp').read_text(encoding='utf-8')
+preview_asset_loader_header = (root / 'external' / 'QiewerAdvancedPreview' / 'preview' / 'include' / 'qiewer_preview' / 'asset_loaders.h').read_text(encoding='utf-8')
+raw_worker = (root / 'src' / 'raw_worker.cpp').read_text(encoding='utf-8')
+raw_worker_header = (root / 'src' / 'raw_worker.h').read_text(encoding='utf-8')
+performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
+performance_metrics_cpp = (root / 'src' / 'performance_metrics.cpp').read_text(encoding='utf-8')
+jpeg_fast_decoder = (root / 'src' / 'jpeg_fast_decoder.cpp').read_text(encoding='utf-8')
+jpeg_fast_decoder_header = (root / 'src' / 'jpeg_fast_decoder.h').read_text(encoding='utf-8')
 failures = []
 
 def need(ok, msg):
     if not ok:
         failures.append(msg)
 
-need('state.fast = state.burstCount >= 1;' in browse_runtime,
-     'the first accepted navigation still bypasses the bounded fast-preview lane')
+need('state.fast = persistentVisualBurst;' in browse_runtime,
+     'discrete navigation can still enter FastView without a real held-key autorepeat')
 
-need('constexpr size_t kNormalPrefetchAhead = 1;' in main and
-     'constexpr size_t kNormalPrefetchBehind = 1;' in main,
-     'normal folder prefetch expanded beyond adjacent N+1/N-1 work')
+# Discrete navigation has a separate first-frame fallback contract. Ordinary
+# raster remains cheap cache/thumbnail-only. RAW keeps its bounded embedded
+# preview in the fast-feedback worker. DeferredPreview2D is strictly single-
+# owner: HDR/PIC bounded first-frame decode and EXR authoritative decode both
+# stay inside AdvancedPreviewHost/PreviewCore, separate from held-key FastView.
+need('bool firstFrameFallback = false;' in main and
+     '(!navigationState_.fast && !firstFrameFallback)' in main and
+     'const bool boundedFirstFrameSupported =' in main and
+     'request.firstFrameFallback && rawFastTarget' in main and
+     'const bool deferredPreview2D =' in main and
+     'IsPsdExtension(request.path) ||' in main and
+     'deferredPreview2D ||' in main and
+     '(request.firstFrameFallback && !boundedFirstFrameSupported)' in main and
+     'DEFERRED_2D_FIRST_FRAME' in advanced_preview_host and
+     'DecodeBrowse2DBoundedFor' in advanced_preview_host,
+     'special-format first-frame fallback is not separated from held-key FastView')
+need('QueueFastBrowseFeedback(path, generation, true)' in main and
+     'L"NAV_FIRSTFRAME_SELECT"' in main and
+     'const bool firstFrameTarget =' in main and
+     '(!navigationState_.fast && !firstFrameTarget)' in main,
+     'discrete cache miss cannot present a cheap target frame before ViewportReady')
+
+need('raw-bounded-first-frame' in main and
+     'DEFERRED_2D_FIRST_FRAME' in advanced_preview_host and
+     'IsRadianceFirstFramePath(request.path)' in advanced_preview_host and
+     'kRadianceBrowseFirstFrameEdge = 720u' in advanced_preview_host and
+     'DecodeBrowse2DBoundedFor' in advanced_preview_host,
+     'cold RAW/Radiance HDR targets still have no bounded first-frame path')
+
+need('maximumEdge <= kFastBrowsePreviewEdge' in main[
+         main.find('bool ShouldUsePreviewCoreThumbnailFallback('):
+         main.find('HRESULT DecodePath(', main.find('bool ShouldUsePreviewCoreThumbnailFallback('))] and
+     'LoadHdrImageBounded(' in main and
+     'LoadHdrImageBounded(' in preview_asset_loader_header and
+     'LoadRadianceHdrBounded(' in preview_asset_loader and
+     'outputRowForScanline' in preview_asset_loader,
+     'Radiance HDR bounded first-frame decode still materializes the full float image')
+need('ConfigureOpenExrThreads()' in preview_asset_loader and
+     'setGlobalThreadCount' in preview_asset_loader,
+     'OpenEXR decode still runs without the bounded worker thread pool')
+
+need('UINT* containerOrientation = nullptr' in raw_worker_header and
+     'tag == 0x0112u' in raw_worker and
+     '*containerOrientation = static_cast<UINT>(value);' in raw_worker and
+     'UINT rawContainerOrientation = 0u;' in main and
+     '&embeddedPreviewEdge, &rawContainerOrientation' in main and
+     'UINT ReadRawContainerOrientation(' not in main,
+     'RAW first-frame orientation still reopens the container through WIC instead of the embedded-preview TIFF scan')
+
+# A selected target already decoding in prefetch still needs an immediate visual
+# fallback. If cheap sources are exhausted, foreground ownership replaces the
+# background handoff rather than waiting for an arbitrary miss timeout.
+need('kMessageNavigationFirstFrameUnavailable = WM_APP + 81' in main and
+     'request.firstFrameFallback &&' in main and
+     'kMessageNavigationFirstFrameUnavailable' in main and
+     'fallback reason=cheap-first-frame-unavailable' in main,
+     'in-flight prefetch can still monopolize first-frame authority when no cheap target pixels exist')
+need('owner=prefetch-handoff' in main and
+     'QueueFastBrowseFeedback(path, generation, true)' in main[
+         main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'):
+         main.find('const bool quickPreview', main.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())'))],
+     'selected in-flight prefetch does not probe cheap first-frame sources')
+
+first_frame_unavailable_start = main.find('case kMessageNavigationFirstFrameUnavailable: {')
+first_frame_unavailable_end = main.find('case kMessagePrefetchFailed:', first_frame_unavailable_start)
+first_frame_unavailable = main[first_frame_unavailable_start:first_frame_unavailable_end] if (
+    first_frame_unavailable_start >= 0 and first_frame_unavailable_end > first_frame_unavailable_start) else ''
+need(first_frame_unavailable and
+     'if (navigationTapSettlePending_) {' in first_frame_unavailable and
+     'cheap-first-frame-unavailable deferred-to-tap-settle' in first_frame_unavailable and
+     first_frame_unavailable.find('if (navigationTapSettlePending_) {') <
+         first_frame_unavailable.find('ClearNavigationPrefetchHandoff();'),
+     'cheap first-frame miss can bypass rapid-tap settle and steal foreground ownership')
+
+prefetch_failed_start = main.find('void HandlePrefetchFailed()')
+prefetch_failed_end = main.find('void ToggleSequencePlayback()', prefetch_failed_start)
+prefetch_failed = main[prefetch_failed_start:prefetch_failed_end] if (
+    prefetch_failed_start >= 0 and prefetch_failed_end > prefetch_failed_start) else ''
+need(prefetch_failed and
+     'if (navigationTapSettlePending_) {' in prefetch_failed and
+     'prefetch-failed deferred-to-tap-settle' in prefetch_failed and
+     prefetch_failed.find('if (navigationTapSettlePending_) {') <
+         prefetch_failed.find('ClearNavigationPrefetchHandoff();'),
+     'prefetch failure can bypass rapid-tap settle and steal foreground ownership')
+need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
+     'Failure/retirement notification can race a successful cache publish.' in main and
+     'The worker may have completed and published the' in main,
+     'prefetch retirement/failure can discard an already-published ViewportReady result')
+
+# Progressive JPEG's first decoded scan is genuine target pixels. It must close
+# first-frame ownership immediately so a later cheap thumbnail cannot replace it
+# and the miss timer cannot keep reporting a target that is already visible.
+progressive_start = main.find('bool CommitProgressiveDraftAtomic(')
+progressive_end = main.find('void HandleProgressiveDraftReady(', progressive_start)
+progressive_commit = main[progressive_start:progressive_end] if (
+    progressive_start >= 0 and progressive_end > progressive_start) else ''
+need(progressive_commit and
+     'const bool firstTargetFrame = navigationAwaitingNewFrame_' in progressive_commit and
+     'navigationAwaitingNewFrame_ = false;' in progressive_commit and
+     'KillTimer(hwnd_, kNavigationFeedbackMissTimerId);' in progressive_commit and
+     'PerformanceStage::NavigationFirstTarget' in progressive_commit and
+     'source=progressive-draft' in progressive_commit,
+     'progressive JPEG draft does not become authoritative first-frame presentation')
+
+# DeferredPreview2D stale-while-revalidate must preserve the D3D child itself.
+# Invalidating bridge source authority is not permission to reveal the old D2D
+# raster underneath, and EnsureSurface must not ResizeBuffers an unchanged view.
+need('preserveVisibleSurfaceUntilCommit_' in advanced_preview_header and
+     'const bool retainPresentedPixels = preserveVisibleSurface && SurfaceVisible();' in advanced_preview_host and
+     'preserveVisibleSurfaceUntilCommit_ = retainPresentedPixels;' in advanced_preview_host,
+     'DeferredPreview2D navigation lacks an explicit retained-presentation owner')
+need('if (preserveVisibleSurfaceUntilCommit_ && IsWindowVisible(surface_)) return;' in advanced_preview_host and
+     'preserveVisibleSurfaceUntilCommit_ = false;' in advanced_preview_host,
+     'retained HDR/EXR swap-chain surface can still be hidden before target commit')
+need('const bool sizeChanged =' in advanced_preview_host and
+     'if (allowGpuResize && sizeChanged)' in advanced_preview_host and
+     'if (allowGpuResize && sizeChanged && bridge_.SurfaceShouldBeVisible())' in advanced_preview_host,
+     'EnsureSurface can still discard the retained swap-chain via redundant ResizeBuffers')
+
+# The host now retains a +/-2 non-current hot ring. A 4K HDR/EXR proxy is
+# commonly 50-80 MiB, so the owner needs more than the old 160-256 MiB envelope.
+need('const size_t cpuBudget = MaximumCpuCacheBytes();' in main and
+     'cpuBudget / 3u' in main and
+     '192u * 1024u * 1024u' in main and
+     '384u * 1024u * 1024u' in main and
+     'return std::min(cpuBudget, retainedBudget);' in main,
+     'AdvancedPreview retained-2D byte budget still defeats its +/-2 hot-ring policy')
+
+need('navigationVisualAckPending_' in main and
+     'L"NAV_TARGET_ACCEPTED"' in main and
+     'L"NAV_VISUAL_ACK"' in main and
+     'navigationAwaitingNewFrame_ = true;' in main,
+     'navigation first-frame authority/visual ACK diagnostics are missing')
+
+need('navigationTargetVisualAckPending_' in main and
+     'L"NAV_INPUT_ACK"' in main and
+     'L"NAV_TARGET_VISUAL_ACK"' in main,
+     'input acceptance and exact-target visual ACK are not independently observable')
+
+need(all(token in performance_metrics_h for token in (
+         'NavigationVisualAck', 'NavigationFirstTarget', 'NavigationViewportReady')) and
+     all(token in performance_metrics_cpp for token in (
+         'navigation_visual_ack', 'navigation_first_target', 'navigation_viewport_ready')) and
+     'PerformanceStage::NavigationVisualAck' in main and
+     'PerformanceStage::NavigationFirstTarget' in main and
+     'PerformanceStage::NavigationViewportReady' in main,
+     'navigation SLA metrics are not split into visual ACK, first target, and viewport ready')
+
+need('navigationSlaInputQpc_' in main and
+     'navigationVisualAckMetricRecorded_' in main and
+     'navigationFirstTargetMetricRecorded_' in main and
+     'navigationViewportReadyMetricRecorded_' in main and
+     'void RecordNavigationSlaMetric(' in main,
+     'navigation SLA metrics still depend on the legacy first-paint timer or can double-count')
+detail_start = main.find('bool CommitZoomDetailUpgradeAtomic(')
+detail_end = main.find('bool CommitFastBrowseFeedbackAtomic(', detail_start)
+detail_block = main[detail_start:detail_end] if detail_start >= 0 and detail_end > detail_start else ''
+need(detail_block and
+     'PerformanceStage::NavigationViewportReady' in detail_block and
+     'navigationViewportReadyMetricRecorded_' in detail_block,
+     'draft/thumbnail -> ViewportReady quality replacement is missing navigation viewport SLA telemetry')
+
+preview_completion_start = main.find('void HandleAdvancedPreviewCompletion(')
+preview_completion_end = main.find('ULONGLONG NavigationInputElapsedMs()', preview_completion_start)
+preview_completion = main[preview_completion_start:preview_completion_end] if (
+    preview_completion_start >= 0 and preview_completion_end > preview_completion_start) else ''
+need(preview_completion and
+     'source=previewcore2d' in preview_completion and
+     'navigationAwaitingNewFrame_ = false;' in preview_completion and
+     'PerformanceStage::NavigationDisplayLatency' in preview_completion and
+     'KillTimer(hwnd_, kNavigationFeedbackMissTimerId);' in preview_completion,
+     'DeferredPreview2D first-frame commit does not retire navigation authority/timing')
+no_anim = main[main.index('if (!settings_.uiAnimations) {', main.index('void StartNavigationProcessFeedback')):]
+no_anim = no_anim[:no_anim.index('// A new browsing target owns the canvas immediately.')]
+need('navigationProcessFeedbackActive_ = false;' in no_anim and
+     'navigationAwaitingNewFrame_ = true;' in no_anim and
+     'navigationVisualAckPending_ = true;' in no_anim and
+     'InvalidateImagePresentation();' in no_anim and
+     'navigationAwaitingNewFrame_ = false;' not in no_anim,
+     'disabling UI animations incorrectly enables navigation chrome or disables first-frame authority/visual ACK')
+
+need('CalculateHardwareAdaptivePrefetchHorizon(' in browse_runtime and
+     'if (!settled)' in browse_runtime and
+     'horizon.ahead = 1u;' in browse_runtime and
+     'horizon.behind = 1u;' in browse_runtime,
+     'unsettled ordinary prefetch no longer contracts to adjacent 1/1')
+need('CalculateHardwareAdaptivePrefetchHorizon(' in main and
+     'BuildSettledWorkingSetOffsets(direction, horizon.ahead, horizon.behind)' in main,
+     'production folder prefetch bypasses the adaptive settled working-set authority')
+
+need('kBrowseExpandedPrefetchSettleMs = 180u' in main and
+     'kBrowseExpandedPrefetchTimerId = 136' in main and
+     'quietElapsed >= kBrowseExpandedPrefetchSettleMs' in main,
+     'discrete navigation no longer holds the expanded working set behind the 180 ms quiet gate')
+expanded_timer_start = main.find('if (wParam == kBrowseExpandedPrefetchTimerId)')
+expanded_timer_end = main.find('if (wParam == kBrowseGpuHotRingWarmTimerId)', expanded_timer_start)
+need(expanded_timer_start >= 0 and expanded_timer_end > expanded_timer_start and
+     'QueueAdjacentPrefetch();' in main[expanded_timer_start:expanded_timer_end] and
+     'ArmSettledBrowseGpuHotRingWarm();' in main[expanded_timer_start:expanded_timer_end],
+     'expanded prefetch timer does not resume CPU/GPU warm work after quiet settle')
 need('inline constexpr std::size_t kRawPrefetchAhead = 1;' in runtime_tuning,
      'RAW speculative prefetch expanded beyond one file ahead')
-need('for (int offset = -1; offset <= 1; ++offset)' in main,
-     'prefetch cache protection still pins a wider N+/-3 ring')
+need('if (settled && std::abs(offset) > 2 &&' in main and
+     'rawExtendedUsed++ >= rawAheadLimit' in main and
+     'rawAheadUsed' not in main,
+     'RAW rapid browsing no longer shares the same format-neutral 1/1 ViewportReady window')
+need('if (std::abs(offset) <= 2) neighbourPaths.push_back(candidate);' in main and
+     'imageCache_.SetPrefetchProtection(' in main,
+     'ordinary raster hot-ring protection no longer covers existing N+/-1 and N+/-2 entries')
+need('FindDirectionalCandidateIndexNoWrap(' in browse_runtime_header and
+     main.count('FindDirectionalCandidateIndexNoWrap(') >= 3,
+     'local working-set/hot-ring offsets no longer count browsable Image2D candidates like Explorer order')
+
+need('std::size_t PruneQueuedViewportPrefetch(' in image_cache_runtime and
+     'request.fitViewportWidth != 0u && request.fitViewportHeight != 0u' in image_cache_runtime and
+     'keep.find(request.key) == keep.end()' in image_cache_runtime,
+     'rapid prefetch cannot prune queued ViewportReady work outside the latest 1/1 window')
+need('imageCache_.PruneQueuedViewportPrefetch(' in main and
+     'L"PREFETCH_PRUNE"' in main,
+     'production rapid browse path does not trim obsolete queued ViewportReady work')
+need('L"NAV_GPU_HIT"' in main and 'L"NAV_GPU_MISS"' in main and
+     'mode=sync-upload uploadMs=' in main,
+     'navigation diagnostics do not distinguish reusable GPU hits from upload misses')
+
+display_start = main.find('void DisplayLoadedImage(')
+display_end = main.find('void QueueCurrentDecode(', display_start)
+display = main[display_start:display_end] if display_start >= 0 and display_end > display_start else ''
+need(display and
+     'const bool acquiredNavigationGpuUploadFence =' in display and
+     'navigationInputStartedAt_ != 0u && !usedNormalGpuCache' in display and
+     '!imageLoad_.IsForegroundActive()' in display and
+     'imageLoad_.SetForegroundActive(true);' in display and
+     display.count('imageLoad_.SetForegroundActive(false);') >= 2 and
+     display.count('imageCache_.NotifyPrefetchWorkers();') >= 2,
+     'navigation CPU-hit/GPU-miss synchronous upload is not fenced above speculative prefetch')
+
+# ViewportReady and Native may coexist in CPU cache. First-frame navigation,
+# prefetch handoff and the GPU hot ring must prefer the retained ViewportReady
+# proxy. A Native fallback is allowed only when the source itself already fits
+# the viewport at 1:1, so small images remain cache hits without letting an
+# oversized RAW/PSD full-detail payload become speculative GPU work.
+need('std::shared_ptr<DecodedImage> GetCachedViewportImage(' in main and
+     'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
+     'RasterReadyForViewport(proxy.image)' in main and
+     'LookupNativeCpuImage(cacheKey, currentIdentity)' in main and
+     'sourceWidth <= viewportWidth && sourceHeight <= viewportHeight' in main,
+     'viewport-first cache selector lost proxy priority or safe small-native fallback')
+need('GetCachedViewportImage(path, &identity)' in main and
+     'GetCachedViewportImage(requestedPath, &navigationCachedIdentity)' in main and
+     'GetCachedViewportImage(candidate, &identity)' in main,
+     'navigation handoff/cache probe/GPU hot ring do not share the viewport-only selector')
+
+idle_neighbours_start = main.find('bool ImmediateRasterNeighboursReady()')
+idle_neighbours_end = main.find('void MaybeScheduleIdleRasterNative()', idle_neighbours_start)
+idle_neighbours = main[idle_neighbours_start:idle_neighbours_end] if (
+    idle_neighbours_start >= 0 and idle_neighbours_end > idle_neighbours_start) else ''
+need(idle_neighbours and
+     'GetCachedViewportImage(path)' in idle_neighbours and
+     'LookupCpuImage(' not in idle_neighbours,
+     'idle Native can start from an oversized neighbour Native payload before ViewportReady exists')
+
+enqueue_start = main.find('void EnqueuePrefetchCandidates(')
+enqueue_end = main.find('void QueueProactiveFolderPrefetch()', enqueue_start)
+enqueue = main[enqueue_start:enqueue_end] if enqueue_start >= 0 and enqueue_end > enqueue_start else ''
+need(enqueue and
+     '} else if (viewportRequest) {' in enqueue and
+     'cachedSatisfies = GetCachedViewportImage(candidate) != nullptr;' in enqueue,
+     'viewport prefetch scheduling can still treat an oversized Native payload as ViewportReady')
+
+worker_cache_probe = main.find('const std::shared_ptr<DecodedImage> cachedRequest = viewportRequest')
+need(worker_cache_probe >= 0 and
+     'GetCachedViewportImage(' in main[worker_cache_probe:worker_cache_probe + 500] and
+     'request.fitViewportWidth, request.fitViewportHeight' in main[worker_cache_probe:worker_cache_probe + 500],
+     'prefetch worker can still let an oversized Native payload short-circuit a queued ViewportReady decode')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
@@ -85,24 +366,51 @@ if pos >= 0:
          'compare detail worker is not gate-cancelled')
 
 # There is no separate RAW navigation debounce authority. Every accepted 2D
-# navigation is generation/latest-wins through the shared FastView lane.
+# navigation is generation/latest-wins; FastView is only a held-key autorepeat lane.
 need('kRawNavigationDebounceTimerId' not in main and
      'DispatchPendingRawNavigation' not in main and
      'PendingRawNavigation' not in main,
      'obsolete RAW-only navigation debounce authority is still present')
 
-# Fast mode is timing/hysteresis based: a discrete key tap must not retire the
-# feedback lane before the settle timer requests the exact final target.
+# Discrete taps must never pay the held-key settle delay. A real autorepeat
+# burst has an explicit WM_KEYUP edge, so it retires FastView immediately and
+# requests/promotes the exact final target without another 340 ms hysteresis.
 release_start = main.find('void EndBrowseKeyHold(WPARAM key)')
 release_end = main.find('void HandleKeyUp(', release_start)
 if release_start < 0 or release_end < 0:
     failures.append('EndBrowseKeyHold missing')
 else:
     release = main[release_start:release_end]
-    need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' in release,
-         'key release does not preserve rapid mode until the hysteresis boundary')
-    need('InvalidateFastBrowseFeedbackSession();' not in release,
-         'key release prematurely cancels rapid feedback')
+    need('const bool wasFastNavigation = navigationState_.fast;' in release,
+         'key release still treats manual cadence as held-key fast navigation')
+    need('ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in release,
+         'key release still adds the 340 ms held-key settle delay')
+    need('navigationTapSettlePending_' in release and
+         'if (!navigationTapSettlePending_) KillTimer(hwnd_, kBrowseSettleTimerId);' in release,
+         'manual key-up destroys the short discrete-tap settle timer')
+    need('InvalidateFastBrowseFeedbackSession();' in release and
+         'LoadCurrent(true);' in release and
+         'PromoteSettledBrowsePreviewIfNeeded();' in release,
+         'held-key release does not immediately retire FastView and resolve the final target')
+    release_safe_prefetch = release.find(
+        'if (!finalTargetNeedsForeground && !currentPresentationRunning) {')
+    need(release_safe_prefetch >= 0 and
+         'QueueAdjacentPrefetch();' not in release[:release_safe_prefetch] and
+         'QueueAdjacentPrefetch();' in release[release_safe_prefetch:],
+         'held-key release restarts neighbour prefetch before a requested final target first paint')
+
+settle_timer_start = main.find('if (wParam == kBrowseSettleTimerId)')
+settle_timer_end = main.find('if (wParam == kInitialPathFeedbackTimerId)', settle_timer_start)
+if settle_timer_start < 0 or settle_timer_end < 0:
+    failures.append('browse settle timer handler missing')
+else:
+    settle_timer = main[settle_timer_start:settle_timer_end]
+    settle_safe_prefetch = settle_timer.find(
+        'if (!finalTargetNeedsForeground && !currentPresentationRunning) {')
+    need(settle_safe_prefetch >= 0 and
+         'QueueAdjacentPrefetch();' not in settle_timer[:settle_safe_prefetch] and
+         'QueueAdjacentPrefetch();' in settle_timer[settle_safe_prefetch:],
+         'browse settle timer restarts neighbour prefetch before a requested final target first paint')
 
 feedback_start = main.find('bool CommitFastBrowseFeedbackAtomic(')
 feedback_end = main.find('void HandleAsyncImageReady(', feedback_start)
@@ -133,9 +441,15 @@ else:
     need('result->pixelProvenance = ThumbnailPixelProvenance::ExplorerCache;' in feedback_worker and
          'result->mayContainBakedBadge = false;' in feedback_worker,
          'safe Explorer rapid feedback does not carry explicit pixel provenance')
-    need('const bool transientHeavy = IsPsdExtension(request.path)' in feedback_worker and
-         'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker,
-         'rapid PSD/PSB or DeferredPreview2D feedback can fall through to generic DecodePath')
+    need('const bool boundedFirstFrameSupported =' in feedback_worker and
+         'request.firstFrameFallback && rawFastTarget' in feedback_worker and
+         'const bool deferredPreview2D =' in feedback_worker and
+         'IsPsdExtension(request.path)' in feedback_worker and
+         'deferredPreview2D ||' in feedback_worker and
+         '(request.firstFrameFallback && !boundedFirstFrameSupported)' in feedback_worker and
+         'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker and
+         'previewcore2d-bounded-first-frame' not in feedback_worker,
+         'fast feedback no longer keeps ordinary/PSD/HDR/EXR work single-owner while allowing bounded RAW first frames')
     need('result->fastBrowseDirection = request.direction;' in feedback_worker and
          'result->fastBrowseRequestedAt = request.requestedAt;' in feedback_worker and
          'session != fastBrowseFeedbackSession_.load' in feedback_worker and
@@ -167,25 +481,34 @@ if navigate_to_start < 0 or navigate_to_end < 0:
 else:
     navigate_to = main[navigate_to_start:navigate_to_end]
     need('AdvanceBrowseNavigation(' in navigate_to and
-         'ArmBrowseSettleTimer(kBrowseSettleDelayMs);' in navigate_to,
-         'direct thumbnail/Home/End navigation bypasses the shared FastView timing lane')
-    need('navigationState_.fast = false;' not in navigate_to and
-         'navigationState_.lastTickMs = 0u;' not in navigate_to,
-         'direct navigation still resets FastView authority instead of sharing it')
+         'KillTimer(hwnd_, kBrowseSettleTimerId);' in navigate_to and
+         'ArmBrowseSettleTimer(kBrowseSettleDelayMs);' not in navigate_to,
+         'direct thumbnail/Home/End navigation still enters the held-key settle path')
+    need('navigationState_.lastTickMs = 0u;' not in navigate_to,
+         'direct navigation still resets cadence history instead of sharing it')
 
-deferred_start = main.find('previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D')
-deferred_end = main.find('FileIdentityRecord cachedIdentity{};', deferred_start)
+deferred_start = main.find(
+    'if (!allowSequenceProxy && previewRoute.route == qiewer::integration::BrowseRoute::DeferredPreview2D)')
+deferred_end = main.find('FileIdentityRecord cachedIdentity = navigationCachedIdentity;', deferred_start)
 if deferred_start < 0 or deferred_end < 0:
     failures.append('DeferredPreview2D browse path missing')
 else:
     deferred = main[deferred_start:deferred_end]
-    need('if (navigationState_.fast)' in deferred and
-          'DispatchDeferredAdvancedPreviewBrowse();' in deferred and
-          deferred.find('DispatchDeferredAdvancedPreviewBrowse();') < deferred.find('return;') and
-          'QueueFastBrowseFeedback(path, generation)' not in deferred,
-          'rapid DeferredPreview2D does not dispatch its latest-wins PreviewCore browse immediately')
+    fast_pos = deferred.find('if (navigationState_.fast)')
+    fast_dispatch_pos = deferred.find('DispatchDeferredAdvancedPreviewBrowse();', fast_pos)
+    need('if (deferForegroundUntilTapSettle)' not in deferred and
+         'navigationTapSettlePending_ = false;' in deferred and
+         fast_dispatch_pos > fast_pos and
+         'QueueFastBrowseFeedback(path, generation)' not in deferred,
+         'DeferredPreview2D target frames must dispatch without tap-settle delay or duplicate decoding')
+    need('const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_' in main and
+         'const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning' in main,
+         'settle must retain the already-running PreviewCore target request')
+    need('const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_' in release and
+         'const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning' in release,
+         'key release must retain the already-running PreviewCore target request')
 
-load_start = main.find('void LoadCurrent(bool finalTargetFastFallback = false)')
+load_start = main.find('void LoadCurrent(')
 load_end = main.find('void Navigate(int direction)', load_start)
 if load_start < 0 or load_end < 0:
     failures.append('LoadCurrent fast-feedback branches missing')
@@ -209,6 +532,313 @@ else:
          'CachedImageNeedsBoundedFastFeedback(image)' in load and
          'ScheduleCachedFastBrowseQualityUpgradeIfCurrent();' in main,
          'large native cache hits do not preserve GPU-cache first paint or retire stale quality state')
+    # Host-raster cache-hit navigation must not synchronously reset/probe
+    # PreviewCore/ModelWorker before the first frame. The host is retargeted only
+    # for PreviewCore-routed content or to tear down an active preview.
+    need('const bool previewHostWasActive =' in load and
+         'const auto previewRoute =' in load and
+         'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster ||' in load and
+         'previewHostWasActive' in load,
+         'ordinary raster navigation no longer gates PreviewCore host retargeting')
+    host_reset_pos = load.find('advancedPreviewHost_.OnCurrentFileChanged(')
+    route_pos = load.find('const auto previewRoute =')
+    model_route_pos = load.find('previewRoute.route == qiewer::integration::BrowseRoute::ModelPlaceholder')
+    need(route_pos >= 0 and host_reset_pos > route_pos and model_route_pos > host_reset_pos and
+         'deferredPreviewOwnsPresentation' in load[host_reset_pos:host_reset_pos + 220],
+         'PreviewCore host retarget ordering drifted back onto the pre-route raster hot path')
+
+    need('const bool preserveRasterPreviewSurface =' in load and
+         'advancedPreviewHost_.SurfaceVisible()' in load and
+         'previewSurfaceRasterHandoffPending_ = preserveRasterPreviewSurface;' in load and
+         'deferredPreviewOwnsPresentation || preserveRasterPreviewSurface' in load,
+         'HDR/EXR -> raster owner handoff can still hide PreviewCore before target raster first paint')
+    paint_start = main.find('void Paint()')
+    paint_end = main.find('void DrawSharedPanelChrome(', paint_start)
+    paint = main[paint_start:paint_end] if paint_start >= 0 and paint_end > paint_start else ''
+    need(paint and
+         'retirePreviewSurfaceAfterRasterPaint_' in paint and
+         'fullyPaintedPresentationSerial_ == presentationSerial_' in paint and
+         'advancedPreviewHost_.HideSurface();' in paint and
+         'action=retire-previewcore-after-enddraw' in paint,
+         'stale PreviewCore surface is not retired strictly after the target raster EndDraw')
+    need('void RetirePreviewSurfaceRasterHandoffOnTerminal(' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"decode-failed")' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"ui-terminal")' in main and
+         'RetirePreviewSurfaceRasterHandoffOnTerminal(L"no-target")' in main and
+         'action=retire-previewcore-on-terminal' in main,
+         'retained PreviewCore surface can survive a terminal raster failure')
+    probe_pos = load.find('advancedPreviewHost_.RequestProbe(requestedPath, generation);')
+    need(probe_pos > host_reset_pos and
+         'previewRoute.route != qiewer::integration::BrowseRoute::QiewerRaster' in load[max(0, probe_pos-260):probe_pos],
+         'ordinary raster navigation still queues a PreviewCore probe')
+
+    pbr_start = main.find('void EnterPbrFromCurrentBaseColor()')
+    pbr_end = main.find('bool HandlePbrUiCommand(', pbr_start)
+    if pbr_start < 0 or pbr_end < 0:
+        failures.append('EnterPbrFromCurrentBaseColor missing')
+    else:
+        pbr = main[pbr_start:pbr_end]
+        need('advancedPreviewHost_.OnCurrentFileChanged(path, imageLoad_.CurrentGeneration());' in pbr and
+             pbr.find('OnCurrentFileChanged') < pbr.find('RequestAdvanced'),
+             'explicit PBR entry does not synchronize a raster path skipped by navigation')
+
+    viewport_cache_probe = load.find(
+        'navigationCachedViewport =\n                GetCachedViewportImage(requestedPath, &navigationCachedIdentity);')
+    prefetch_cancel = load.find('CancelSpeculativePrefetch();')
+    need(viewport_cache_probe >= 0 and prefetch_cancel > viewport_cache_probe,
+         'navigation still cancels the speculative working set before probing ViewportReady cache')
+    need('const bool fitViewportOnlyCache =' in load and
+         'fitMode_ && !benchmarkDirectNative && ViewportPrefetchPolicy(path)' in load and
+         'if (!image && !fitViewportOnlyCache)' in load,
+         'Fit navigation can still fall through from a ViewportReady miss to oversized Native cache')
+    need('} else if (navigationCachedViewport) {' in load and
+         'L"reason=viewport-cache-hit queued="' in load and
+         'std::shared_ptr<DecodedImage> image = navigationCachedViewport;' in load,
+         'ViewportReady cache-hit navigation does not preserve/reuse the existing prefetch working set')
+    handoff_branch_start = load.find('if (preserveTargetPrefetch) {')
+    handoff_branch_end = load.find('} else if (navigationCachedViewport) {', handoff_branch_start)
+    handoff_branch = load[handoff_branch_start:handoff_branch_end] if (
+        handoff_branch_start >= 0 and handoff_branch_end > handoff_branch_start) else ''
+    need(handoff_branch and
+         'imageLoad_.SetForegroundActive(true);' in handoff_branch and
+         'imageLoad_.SetForegroundActive(false);' not in handoff_branch and
+         'QueueAdjacentPrefetch();' not in handoff_branch,
+         'in-flight ViewportReady handoff no longer fences speculative neighbours until first paint')
+    handoff_wait_start = load.find('if (preserveTargetPrefetch && NavigationPrefetchHandoffCurrent())')
+    handoff_wait_end = load.find('const bool quickPreview =', handoff_wait_start)
+    handoff_wait = load[handoff_wait_start:handoff_wait_end] if (
+        handoff_wait_start >= 0 and handoff_wait_end > handoff_wait_start) else ''
+    need(handoff_wait and
+         'imageLoad_.SetForegroundActive(true);' in handoff_wait and
+         'imageLoad_.SetForegroundActive(false);' not in handoff_wait,
+         'ViewportReady handoff releases the speculative scheduling fence before commit')
+    handoff_commit_start = main.find('bool TryCommitNavigationPrefetchHandoff()')
+    handoff_commit_end = main.find('void LoadCurrent(', handoff_commit_start)
+    handoff_commit = main[handoff_commit_start:handoff_commit_end] if (
+        handoff_commit_start >= 0 and handoff_commit_end > handoff_commit_start) else ''
+    need(handoff_commit and
+         'postPaintReleaseHandoffFencePending_ = true;' in handoff_commit and
+         handoff_commit.find('imageLoad_.SetForegroundActive(true);') <
+             handoff_commit.find('DisplayLoadedImage(image, &identity);') and
+         'const bool presentationAccepted =' in handoff_commit and
+         'imageLoad_.SetForegroundActive(false);' in handoff_commit,
+         'ViewportReady handoff does not keep speculative workers fenced through accepted presentation')
+    feedback_timer_start = main.find('if (wParam == kNavigationFeedbackMissTimerId)')
+    feedback_timer_end = main.find('if (wParam == kBrowseGpuHotRingWarmTimerId)', feedback_timer_start)
+    feedback_timer = main[feedback_timer_start:feedback_timer_end] if (
+        feedback_timer_start >= 0 and feedback_timer_end > feedback_timer_start) else ''
+    need(feedback_timer and
+         'if (!targetStillInFlight)' in feedback_timer and
+         'fallback reason=retired' in feedback_timer and
+         'elapsed >= 600u' not in feedback_timer and
+         '? L"timeout"' not in feedback_timer,
+         'live ViewportReady handoff still restarts the same decoder on a wall-clock timeout')
+    # The handoff adopts one exact ViewportReady request identity. Reusing the
+    # same path in a newer prefetch epoch must not keep an older handoff alive.
+    handoff_state_start = main.find('struct NavigationPrefetchHandoff {')
+    handoff_state_end = main.find('void ClearNavigationPrefetchHandoff()', handoff_state_start)
+    handoff_state = main[handoff_state_start:handoff_state_end] if (
+        handoff_state_start >= 0 and handoff_state_end > handoff_state_start) else ''
+    need(handoff_state and
+         'std::uint64_t prefetchEpoch = 0u;' in handoff_state and
+         'NavigationPrefetchHandoff navigationPrefetchHandoff_;' in main and
+         'navigationPrefetchHandoffPath_' not in main and
+         'navigationPrefetchHandoffGeneration_' not in main and
+         'navigationPrefetchHandoffStartedAt_' not in main,
+         'navigation prefetch handoff identity is still split across primitive fields')
+    need('ArmNavigationPrefetchHandoff(requestedPath, generation, targetPrefetchEpoch);' in load,
+         'navigation handoff does not save the exact prefetch epoch it adopted')
+    need(feedback_timer and
+         'LogicalCacheKey(navigationPrefetchHandoff_.path)' in feedback_timer and
+         'navigationPrefetchHandoff_.prefetchEpoch' in feedback_timer and
+         'imageCache_.CurrentPrefetchEpoch()' not in feedback_timer,
+         'navigation miss watchdog can confuse a newer same-path epoch with the adopted handoff request')
+    prefetch_failed_start = main.find('void HandlePrefetchFailed()')
+    prefetch_failed_end = main.find('void ToggleSequencePlayback()', prefetch_failed_start)
+    prefetch_failed = main[prefetch_failed_start:prefetch_failed_end] if (
+        prefetch_failed_start >= 0 and prefetch_failed_end > prefetch_failed_start) else ''
+    need(prefetch_failed and
+         'LogicalCacheKey(navigationPrefetchHandoff_.path)' in prefetch_failed and
+         'navigationPrefetchHandoff_.prefetchEpoch' in prefetch_failed and
+         'imageCache_.CurrentPrefetchEpoch()' not in prefetch_failed,
+         'prefetch failure fallback can confuse a newer same-path epoch with the adopted handoff request')
+    need('imageCache_.CanReuseRawPreview(' in load[viewport_cache_probe:prefetch_cancel],
+         'RAW cache reuse is not validated before a cache hit is allowed to retain the prefetch epoch')
+
+    need('CancelPendingFullUpgrade();' in load,
+         'LoadCurrent lost ownership of Native/detail cancellation')
+    navigate_start = main.find('void Navigate(int direction)')
+    navigate_end = main.find('void NavigateToBoundaryImage(bool last)', navigate_start)
+    navigate_to_start = main.find('void NavigateTo(size_t index)')
+    navigate_to_end = main.find('void NavigateSingleComparePane(int direction)', navigate_to_start)
+    need(navigate_start >= 0 and navigate_end > navigate_start and
+         'CancelPendingFullUpgrade();' not in main[navigate_start:navigate_end],
+         'Navigate duplicates LoadCurrent Native/detail cancellation')
+    need(navigate_to_start >= 0 and navigate_to_end > navigate_to_start and
+         'CancelPendingFullUpgrade();' not in main[navigate_to_start:navigate_to_end],
+         'NavigateTo duplicates LoadCurrent Native/detail cancellation')
+    pending_intent_start = browse_order.find('void ProcessPendingNavigationIntent()')
+    need(pending_intent_start >= 0 and
+         'CancelPendingFullUpgrade();' not in browse_order[pending_intent_start:],
+         'Explorer-order navigation replay duplicates LoadCurrent Native/detail cancellation')
+    order_ready_start = browse_order.find('void HandleExplorerOrderReady(')
+    order_ready_end = browse_order.find('std::optional<std::wstring> ExplorerNeighbourPath', order_ready_start)
+    order_ready = browse_order[order_ready_start:order_ready_end] if (
+        order_ready_start >= 0 and order_ready_end > order_ready_start) else ''
+    first_order_mutation = order_ready.find('explorerOrderPending_ = false;')
+    first_pending_replay = order_ready.find('ProcessPendingNavigationIntent();')
+    need(order_ready and first_order_mutation > 0 and first_pending_replay > first_order_mutation and
+         order_ready.find('result->work.serial != explorerOrderPendingSerial_') < first_order_mutation and
+         order_ready.find('result->work.generation != folderBrowse_.CurrentScanGeneration()') < first_order_mutation and
+         order_ready.find('result->work.generation != explorerOrderPendingGeneration_') < first_order_mutation and
+         order_ready.find('!folderBrowse_.CanCommitScan(result->work.ticket)') < first_order_mutation,
+         'late Explorer order result can mutate or replay a newer PendingNavigationIntent before authority rejection')
+
+pipeline_snapshot_start = main.find('void LogPipelineRuntimeSnapshot(')
+pipeline_snapshot_end = main.find('void InvalidateCurrentImageInfoArea()', pipeline_snapshot_start)
+if pipeline_snapshot_start < 0 or pipeline_snapshot_end < 0:
+    failures.append('LogPipelineRuntimeSnapshot missing')
+else:
+    pipeline_snapshot = main[pipeline_snapshot_start:pipeline_snapshot_end]
+    need('CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD' not in pipeline_snapshot and
+         'THREADENTRY32' not in pipeline_snapshot and
+         'processThreads=' not in pipeline_snapshot,
+         'navigation diagnostics reintroduced a process-wide thread snapshot on the UI hot path')
+
+for hot_snapshot in (
+    'LogPipelineRuntimeSnapshot(L"browse-settle")',
+    'LogPipelineRuntimeSnapshot(L"browse-keyup-settle")',
+    'LogPipelineRuntimeSnapshot(L"presentation-commit")',
+    'LogPipelineRuntimeSnapshot(L"navigation-input")',
+    'LogPipelineRuntimeSnapshot(L"navigation-to-input")',
+):
+    need(hot_snapshot not in main,
+         f'full pipeline snapshot re-entered navigation/presentation hot path: {hot_snapshot}')
+
+need('LogPipelineRuntimeSnapshot(L"navigation-input-pending-intent")' not in browse_order,
+     'Explorer-order replay reintroduced a full pipeline snapshot on the navigation hot path')
+need('ULONGLONG NavigationInputElapsedMs() const noexcept' in main and
+     'ULONGLONG navigationInputStartedAt_ = 0u;' in main and
+     main.count('navigationInputStartedAt_ = navigationNow;') >= 2 and
+     'navigationInputStartedAt_ = navigationNow;' in browse_order,
+     'per-navigation lightweight elapsed timing is not armed on every normal browse entry path')
+
+# First-frame browse work must yield the window procedure after WM_PAINT.
+# Queueing prefetch/quality promotion inside the paint handler can keep the UI
+# thread busy after EndPaint and postpone compositor-visible navigation feedback.
+paint_start = main.find('case WM_PAINT:')
+paint_end = main.find('case kMessagePostPaintBrowseHousekeeping:', paint_start)
+need('kMessagePostPaintBrowseHousekeeping = WM_APP + 80' in main,
+     'post-first-paint browse housekeeping message is missing')
+if paint_start < 0 or paint_end < 0:
+    failures.append('main WM_PAINT browse section missing')
+else:
+    paint_block = main[paint_start:paint_end]
+    need('const std::uint64_t firstDrawHousekeepingToken =' in paint_block and
+         'static_cast<WPARAM>(firstDrawHousekeepingToken)' in paint_block,
+         'WM_PAINT post-first-paint housekeeping is not bound to the completed frame arm')
+    need('QueueAdjacentPrefetch();' not in paint_block and
+         'QueueTemporaryGroupPrefetch();' not in paint_block and
+         'PromoteSettledBrowsePreviewIfNeeded();' not in paint_block,
+         'browse housekeeping still runs inside WM_PAINT')
+
+housekeeping_start = main.find('case kMessagePostPaintBrowseHousekeeping:')
+housekeeping_end = main.find('case kMessageTemporaryGroupAvailabilityReady:', housekeeping_start)
+if housekeeping_start < 0 or housekeeping_end < 0:
+    failures.append('post-first-paint browse housekeeping handler missing')
+else:
+    housekeeping = main[housekeeping_start:housekeeping_end]
+    need('static_cast<std::uint64_t>(wParam) != postPaintBrowseHousekeepingToken_' in housekeeping and
+         'postPaintBrowsePrefetchPending_ = false;' in housekeeping and
+         'postPaintReleaseHandoffFencePending_' in housekeeping and
+         'imageLoad_.SetForegroundActive(false);' in housekeeping and
+         'imageCache_.NotifyPrefetchWorkers();' in housekeeping and
+         'QueueAdjacentPrefetch();' in housekeeping and
+         'QueueTemporaryGroupPrefetch();' in housekeeping and
+         'PromoteSettledBrowsePreviewIfNeeded();' in housekeeping,
+         'post-first-paint browse housekeeping lost its generation-safe stale guard or handoff-fence release')
+
+need('++postPaintBrowseHousekeepingToken_;' in main and
+     'std::uint64_t postPaintBrowseHousekeepingToken_ = 0u;' in main and
+     'bool postPaintReleaseHandoffFencePending_ = false;' in main,
+     'post-first-paint browse housekeeping token/fence state is not armed per foreground presentation')
+
+prefetch_ready_start = main.find('void HandlePrefetchReady()')
+prefetch_ready_end = main.find('void HandlePrefetchFailed()', prefetch_ready_start)
+if prefetch_ready_start < 0 or prefetch_ready_end < 0:
+    failures.append('HandlePrefetchReady missing')
+else:
+    prefetch_ready = main[prefetch_ready_start:prefetch_ready_end]
+    handoff_commit_pos = prefetch_ready.find('const bool navigationHandoffCommitted = TryCommitNavigationPrefetchHandoff();')
+    handoff_yield_pos = prefetch_ready.find('if (navigationHandoffCommitted) {', handoff_commit_pos)
+    hot_ring_pos = prefetch_ready.find('ArmSettledBrowseGpuHotRingWarm();', handoff_commit_pos)
+    native_pos = prefetch_ready.find('MaybeScheduleIdleRasterNative();', handoff_commit_pos)
+    need(handoff_commit_pos >= 0 and handoff_yield_pos > handoff_commit_pos and
+         'return;' in prefetch_ready[handoff_yield_pos:hot_ring_pos] and
+         hot_ring_pos > handoff_yield_pos and native_pos > hot_ring_pos,
+         'prefetch-ready handoff still runs speculative/UI housekeeping before the committed first paint')
+
+# Settled GPU hot-ring warming is speculative. It must never batch multiple
+# ViewportReady uploads inline on the UI thread ahead of input/paint.
+need('constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;' in main,
+     'browse GPU hot-ring low-priority timer is missing')
+need('size_t WarmSettledBrowseGpuHotRing(size_t maximumUploads = 1u)' in main,
+     'browse GPU hot-ring can batch more than one speculative upload per pump')
+need('const bool quietSettled =' in main and
+     'warmNow - navigationState_.lastTickMs >= kBrowseExpandedPrefetchSettleMs' in main and
+     '? std::vector<int>{direction, -direction, direction * 2, -direction * 2}' in main and
+     ': std::vector<int>{direction, -direction};' in main,
+     'GPU hot-ring lost the 1/1 quiet-window scope or forward1/reverse1/forward2/reverse2 priority')
+need('KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);' in load,
+     'accepted navigation does not retire a stale GPU hot-ring timer from the previous centre')
+need('if (wParam == kBrowseGpuHotRingWarmTimerId)' in main and
+     'if (shuttingDown_.load()) return 0;' in main and
+     'const size_t uploaded = WarmSettledBrowseGpuHotRing(1u);' in main and
+     'SetTimer(hwnd_, kBrowseGpuHotRingWarmTimerId, 1u, nullptr);' in main,
+     'browse GPU hot-ring timer no longer yields between speculative uploads')
+need(main.count('ArmSettledBrowseGpuHotRingWarm();') >= 4 and
+     '(void)WarmSettledBrowseGpuHotRing();' not in main,
+     'a direct multi-upload GPU hot-ring call re-entered a navigation/prefetch hot path')
+commit_present_start = main.find('void CommitNormalForegroundImage(')
+commit_present_end = main.find('void DisplayLoadedImage(', commit_present_start)
+commit_present = main[commit_present_start:commit_present_end] if (
+    commit_present_start >= 0 and commit_present_end > commit_present_start) else ''
+need(commit_present and
+     'L"NAV_PRESENT"' in commit_present and
+     'L"elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in commit_present and
+     'L" gpuCache=" + std::to_wstring(usedNormalGpuCache ? 1 : 0)' in commit_present,
+     'NAV_PRESENT is not emitted from the authoritative bitmap-commit point')
+need('imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));' in commit_present,
+     'bitmap commit does not bind the cache centre to the newly presented path')
+cooperative_start = main.find('bool ShouldUseCooperativePresentation(')
+cooperative_end = main.find('bool BeginCooperativeForegroundPresentation(', cooperative_start)
+cooperative = main[cooperative_start:cooperative_end] if (
+    cooperative_start >= 0 and cooperative_end > cooperative_start) else ''
+need(cooperative and
+     'if (image->displayProxy && RasterReadyForViewport(image)) return false;' in cooperative and
+     'WM_TIMER turns a ~5-15 ms upload into 100-300+ ms' in cooperative,
+     'ViewportReady first frames can still be stretched across cooperative WM_TIMER uploads')
+need(main.count('L"NAV_PRESENT"') == 1,
+     'NAV_PRESENT is duplicated outside the authoritative bitmap-commit point')
+need('L"NAV_PAINT"' in main and
+     'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in main and
+     'navigationInputStartedAt_ = 0u;' in main,
+     'NAV_PAINT no longer exposes cheap per-navigation input-to-paint latency')
+
+append_log_start = diagnostics.find('void AppendDiagnosticLog(')
+append_log_end = diagnostics.find('void PrepareCurrentThreadCrashDiagnostics()', append_log_start)
+if append_log_start < 0 or append_log_end < 0:
+    failures.append('AppendDiagnosticLog missing')
+else:
+    append_log = diagnostics[append_log_start:append_log_end]
+    need('HANDLE gLogFile = INVALID_HANDLE_VALUE;' in diagnostics and
+         'std::wstring gLogFilePath;' in diagnostics,
+         'diagnostics lost its process-lifetime append-handle state')
+    need('if (gLogFile == INVALID_HANDLE_VALUE || gLogFilePath != path)' in append_log and
+         'gLogFile = CreateFileW(path.c_str(), FILE_APPEND_DATA' in append_log and
+         'WriteFile(gLogFile,' in append_log,
+         'verbose diagnostics reopened Qiewer.log for every navigation line')
+
 
 prefetch_start = main.find('void QueueProactiveFolderPrefetch()')
 prefetch_end = main.find('void QueueAdjacentPrefetch()', prefetch_start)
@@ -218,6 +848,36 @@ else:
     prefetch = main[prefetch_start:prefetch_end]
     need('if (navigationState_.fast && IsPsdExtension(candidate)) continue;' in prefetch,
          'rapid speculative PSD/PSB prefetch may enter generic DecodePath')
+
+jpeg_decode_start = main.find('if (HasExtension(path, {L".jpg", L".jpeg", L".jpe", L".jfif"})')
+jpeg_decode_end = main.find('if (fastJpeg.cancelled ||', jpeg_decode_start)
+jpeg_decode_block = main[jpeg_decode_start:jpeg_decode_end] if (
+    jpeg_decode_start >= 0 and jpeg_decode_end > jpeg_decode_start) else ''
+need(jpeg_decode_block and
+     'ProbeJpegDecodeTraits(path, traits)' not in jpeg_decode_block and
+     'fitViewportWidth, fitViewportHeight, backgroundPrefetch' in jpeg_decode_block and
+     'fastJpeg.rejectedPathologicalPrefetch' in jpeg_decode_block and
+     'L"JPEG_PREFETCH_DEFER"' in jpeg_decode_block,
+     'JPEG background prefetch still double-reads the header or cannot reject the slow path in-decoder')
+need('bool rejectedPathologicalPrefetch = false;' in jpeg_fast_decoder_header and
+     'bool rejectPathologicalProgressiveCmyk' in jpeg_fast_decoder_header and
+     'rejectPathologicalProgressiveCmyk && isProgressive && sourceIsCmyk' in jpeg_fast_decoder and
+     'sourcePixels > 50000000ull' in jpeg_fast_decoder and
+     'output.rejectedPathologicalPrefetch = true;' in jpeg_fast_decoder,
+     'libjpeg pathological prefetch gate is not before the non-cancellable start_decompress path')
+
+
+navigate_start = main.find('void Navigate(int direction)')
+navigate_end = main.find('void NavigateToBoundaryImage', navigate_start)
+navigate_block = main[navigate_start:navigate_end] if navigate_start >= 0 and navigate_end > navigate_start else ''
+need(navigate_block and
+     'const bool rapidDiscreteTap =' in navigate_block and
+     'navigationState_.burstCount >= 2' in navigate_block and
+     'kDiscreteTapBurstSettleMs' in navigate_block and
+     'navigationTapSettlePending_ = rapidDiscreteTap;' in navigate_block and
+     'PathologicalProgressiveCmykJpeg(files_[currentIndex_])' not in navigate_block and
+     'LoadCurrent(false, true, navigationTapSettlePending_, true);' in navigate_block,
+     'rapid manual taps are not coalesced or normal JPEG taps still pay an eager header probe')
 
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
 settle_block = main[settle:settle + 4800] if settle >= 0 else ''
@@ -231,9 +891,22 @@ else:
          'InvalidateFastBrowseFeedbackSession();' in settle_block and
          'LoadCurrent(true);' in settle_block,
          'settle boundary must briefly preserve only the current bounded decode before foreground fallback')
-    need('void LoadCurrent(bool finalTargetFastFallback = false)' in main and
-         '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in main,
+    need('const bool tapSettlePending = navigationTapSettlePending_;' in settle_block and
+         'const bool tapFinalNeedsForeground =' in settle_block and
+         'if (settledHeldFast) LoadCurrent(true);' in settle_block and
+         'else LoadCurrent(false);' in settle_block,
+         'discrete-tap settle does not resolve only the final target through normal ViewportReady')
+    need('bool finalTargetFastFallback = false' in load and
+         'bool allowPrefetchHandoff = true' in load and
+         '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in load,
          'settled final target does not enter the existing foreground lane with a bounded first-frame fallback')
+    need('bool deferForegroundUntilTapSettle = false' in load and
+         'bool allowPathologicalJpegTapDeferral = false' in load and
+         'allowPathologicalJpegTapDeferral &&' in load and
+         'PathologicalProgressiveCmykJpeg(path)' in load and
+         'ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);' in load and
+         'L"NAV_TAP_SETTLE_DEFER"' in load,
+         'rapid taps or slow progressive-CMYK cache misses can still launch heavy decode before quiet settle')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
 # for the complete 200 ms settle window. The retained result must still pass the
@@ -402,6 +1075,40 @@ else:
          'ordinary pan demotes a committed native/RAW frame and forces avoidable re-decode')
     need('NextRecipePreviewGeneration();' not in pan,
          'ordinary pan invalidates high-resolution recipe work even though only the view changed')
+
+# Resource owners must publish one computed quota to both their local runtime
+# and ResourceBudgetCoordinator. Divergent local/coordinator ceilings recreate
+# the Stage 6 double-authority bug even if each individual value is reasonable.
+need('const std::size_t pdfCacheBudget = PdfCacheSoftQuotaBytes();' in main and
+     'pdfRuntime_.SetCacheByteBudget(pdfCacheBudget);' in main and
+     'UpdateSoftQuota(pdfResourceBudgetOwner_, pdfCacheBudget)' in main,
+     'PDF cache local budget and coordinator soft quota no longer share one authority')
+need('const std::size_t retained2dBudget = AdvancedPreviewRetained2DSoftQuotaBytes();' in main and
+     'advancedPreviewHost_.SetMaxRetained2DCpuBytes(retained2dBudget);' in main and
+     'advancedPreview2dResourceBudgetOwner_,' in main and
+     'retained2dBudget);' in main,
+     'AdvancedPreview retained-2D local budget and coordinator soft quota no longer share one authority')
+
+need('L"NAV_INPUT_ACK"' in main and 'L"generation="' in main and 'L"direction="' in main,
+     'navigation input acknowledgement lacks generation/direction evidence')
+need('targetVisualSource' in main and 'L"raw-preview"' in main and 'L"NAV_TARGET_VISUAL_ACK"' in main,
+     'target visual acknowledgement cannot distinguish RAW preview presentation')
+
+load_current_start = main.find('void LoadCurrent(')
+load_current_end = main.find('void Navigate(int direction)', load_current_start)
+if load_current_start < 0 or load_current_end < 0:
+    failures.append('LoadCurrent missing for RAW first-frame handoff contract')
+else:
+    load_current = main[load_current_start:load_current_end]
+    need('GetCachedRawFirstFrame(requestedPath, &navigationCachedIdentity)' in load_current,
+         'RAW retained preview is not promoted directly into navigation first-frame handoff')
+    need('L"RAW_NAV_HANDOFF"' in load_current,
+         'RAW first-frame cache promotion lacks production diagnostics')
+
+need('std::shared_ptr<DecodedImage> GetCachedRawFirstFrame(' in main and
+     'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
+     'CanReuseRawPreview(' in main,
+     'RAW first-frame cache helper must reuse only trusted retained preview authority')
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

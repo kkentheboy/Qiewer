@@ -84,6 +84,28 @@ distinct from human visual acceptance.
   changing the machine clipboard. It uses project-local fixtures/settings and
   closes its own process. This automated evidence does not replace visual review.
 
+## Validation timing
+
+`tools/validation_policy.json` remains the machine authority for validation
+classification and soak scope; `tools/run_validation.ps1` is the execution entry.
+During development and PR iteration, `Auto` runs fast validation and reports
+affected soak scope for later acceptance; it never starts the long test, including
+when `-ForceSoak` is supplied. `Full` continues to exclude the `soak` label.
+
+Once the relevant implementation is complete and its build/fast tests pass,
+acceptance or formal release invokes `-Mode Soak -BuildDir <candidate-build>`.
+A matching PASS is reused; changed scope or missing valid evidence requires the
+full long test. Explicit long-running diagnosis uses `-Mode Soak`; add
+`-ForceSoak` to rerun despite matching evidence. The release build retains this
+check before packaging, unless its caller defers it to the final acceptance step.
+
+Scope follows worker, rendering, loading, transport and shared resource
+dependencies plus the soak test itself, rather than the whole AdvancedPreview
+directory. Unrelated tests, demos and documentation do not invalidate evidence.
+Shared HDR/2D loaders remain covered because the 3D worker also uses them for
+textures and environments; a filename cannot prove a change is 2D-only.
+The existing 15-minute duration and resource-growth assertions are unchanged.
+
 ## Dependency status
 
 Adopted/current:
