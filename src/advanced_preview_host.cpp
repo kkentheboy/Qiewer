@@ -338,6 +338,55 @@ void AdvancedPreviewHost::RequestBrowse2D(
     Queue(std::move(request));
 }
 
+bool AdvancedPreviewHost::RequestBrowse2DStage(
+    const std::wstring& path,
+    std::uint64_t generation,
+    const FileIdentityRecord& identity,
+    std::uint32_t viewportWidth,
+    std::uint32_t viewportHeight) {
+    if (!initialized_ || stop_.load(std::memory_order_acquire) || path.empty()) return false;
+
+    FileIdentityRecord resolved = identity;
+    if (!resolved.valid && identityResolver_) {
+        resolved = identityResolver_(path);
+    }
+    const LogicalPathKey key = MakeKey(path);
+    if (resolved.valid) {
+        std::lock_guard<std::mutex> lock(retainedMutex_);
+        const auto it = retained2D_.find(key);
+        if (it != retained2D_.end() &&
+            SameFileIdentity(it->second.identity, resolved) &&
+            RetainedBrowsePayloadCoversViewport(
+                it->second, viewportWidth, viewportHeight)) {
+            return false;
+        }
+    }
+
+    const std::wstring normalized = NormalizePath(path);
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        if (activeBrowse2DStagePath_ == normalized) return false;
+        if (pending_ && pending_->kind == WorkKind::Browse2D && pending_->stageOnly &&
+            NormalizePath(pending_->path) == normalized) {
+            return false;
+        }
+    }
+
+    WorkRequest request{WorkKind::Browse2D, path, generation, qiewer::preview::AdvancedPreviewMode::None};
+    request.identity = resolved;
+    request.viewportWidth = viewportWidth;
+    request.viewportHeight = viewportHeight;
+    request.stageOnly = true;
+    Queue(std::move(request));
+    fasticc::AppendDiagnosticLogVerbose(
+        L"DEFERRED_2D_PREFETCH",
+        L"event=queued generation=" + std::to_wstring(generation) +
+        L" viewport=" + std::to_wstring(viewportWidth) + L"x" +
+            std::to_wstring(viewportHeight) +
+        L" path=" + path);
+    return true;
+}
+
 LogicalPathKey AdvancedPreviewHost::MakeKey(const std::wstring& path) const {
     if (keyResolver_) return keyResolver_(path);
     return MakeLogicalPathKey(path, L"");
@@ -610,6 +659,9 @@ void AdvancedPreviewHost::WorkerMain() {
             if (stop_.load(std::memory_order_acquire)) break;
             request = std::move(*pending_);
             pending_.reset();
+            if (request.kind == WorkKind::Browse2D && request.stageOnly) {
+                activeBrowse2DStagePath_ = NormalizePath(request.path);
+            }
         }
 
         std::unique_ptr<Completion> completion;
@@ -689,6 +741,14 @@ void AdvancedPreviewHost::WorkerMain() {
                     }
 
                     if (cacheHit) {
+                        if (request.stageOnly) {
+                            completion->success = true;
+                            fasticc::AppendDiagnosticLogVerbose(
+                                L"DEFERRED_2D_PREFETCH",
+                                L"event=retained-hit bytes=" + std::to_wstring(cached.cpuBytes) +
+                                L" path=" + request.path);
+                            break;
+                        }
                         // The GPU preparation is part of the untrusted window:
                         // a replacement can happen while the CPU payload is
                         // being uploaded.  Do not qualify this as a hit until
@@ -751,7 +811,7 @@ void AdvancedPreviewHost::WorkerMain() {
                         // then keep this same worker/serial on the authoritative
                         // viewport decode. A new navigation increments workSerial_
                         // and cooperatively cancels the second stage.
-                        if (IsRadianceFirstFramePath(request.path)) {
+                        if (!request.stageOnly && IsRadianceFirstFramePath(request.path)) {
                             qiewer::preview::Browse2DCpuPayload firstPayload;
                             std::uint32_t firstSourceWidth = 0u;
                             std::uint32_t firstSourceHeight = 0u;
@@ -855,6 +915,36 @@ void AdvancedPreviewHost::WorkerMain() {
                                         std::to_wstring(request.viewportHeight) +
                                         L" path=" + request.path);
                             }
+                            if (request.stageOnly) {
+                                const FileIdentityRecord identityAfter =
+                                    QueryWorkerIdentity(request.path);
+                                if (!identityBefore.valid || !identityAfter.valid ||
+                                    !SameFileIdentity(identityBefore, identityAfter)) {
+                                    completion->identity = {};
+                                    completion->success = false;
+                                    completion->error = L"二维预览预热期间文件身份发生变化或不可用。";
+                                    fasticc::AppendDiagnosticLogVerbose(
+                                        L"DEFERRED_2D_PREFETCH",
+                                        L"event=identity-rejected path=" + request.path);
+                                    break;
+                                }
+                                StoreRetained2D(
+                                    request.path, identityAfter, payload,
+                                    sourceWidth, sourceHeight);
+                                completion->identity = identityAfter;
+                                completion->success = true;
+                                fasticc::AppendDiagnosticLog(
+                                    L"DEFERRED_2D_PREFETCH",
+                                    L"event=stored source=" +
+                                        std::to_wstring(sourceWidth) + L"x" +
+                                        std::to_wstring(sourceHeight) +
+                                    L" retained=" + std::to_wstring(payload.Width()) + L"x" +
+                                        std::to_wstring(payload.Height()) +
+                                    L" bytes=" + std::to_wstring(payload.ByteSize()) +
+                                    L" path=" + request.path);
+                                break;
+                            }
+
                             const bool prepared = bridge_.PrepareFromCpuFor(
                                 payload, request.generation, request.path,
                                 completion->prepared, completion->error);
@@ -961,6 +1051,12 @@ void AdvancedPreviewHost::WorkerMain() {
             completion->error = L"高级预览发生未知异常，已取消本次加载。";
         }
 
+        if (request.kind == WorkKind::Browse2D && request.stageOnly) {
+            std::lock_guard<std::mutex> lock(workMutex_);
+            if (activeBrowse2DStagePath_ == NormalizePath(request.path)) {
+                activeBrowse2DStagePath_.clear();
+            }
+        }
         if (stop_.load(std::memory_order_acquire)) break;
         Completion* raw = completion.release();
         if (!owner_ || !PostMessageW(owner_, completionMessage_, 0, reinterpret_cast<LPARAM>(raw))) {
