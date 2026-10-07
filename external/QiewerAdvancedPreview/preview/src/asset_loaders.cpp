@@ -934,17 +934,41 @@ static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstrin
         }
 
         const int dataW=static_cast<int>(dataW64);
-        std::vector<uint16_t> decoded(static_cast<size_t>(dataPixels) * 4u, 0u);
-        for (size_t i=0; i<static_cast<size_t>(dataPixels); ++i) decoded[i*4u+3u]=0x3c00u;
+        const int displayW=static_cast<int>(displayW64), displayH=static_cast<int>(displayH64);
+        const bool directDisplayWindow =
+            dw.min.x==display.min.x && dw.min.y==display.min.y &&
+            dw.max.x==display.max.x && dw.max.y==display.max.y;
+
+        out={};
+        out.width=displayW;
+        out.height=displayH;
+        out.sourcePath=path;
+
+        std::vector<uint16_t> decoded;
+        uint16_t* decodePixels=nullptr;
+        size_t decodePixelCount=0u;
+        if (directDisplayWindow) {
+            // Common EXR case: dataWindow already is the visible canvas. Decode
+            // directly into the final storage instead of allocating a second
+            // full-resolution buffer and copying the whole image afterward.
+            out.rgba16.assign(static_cast<size_t>(displayPixels)*4u,0u);
+            decodePixels=out.rgba16.data();
+            decodePixelCount=static_cast<size_t>(displayPixels);
+        } else {
+            decoded.assign(static_cast<size_t>(dataPixels)*4u,0u);
+            decodePixels=decoded.data();
+            decodePixelCount=static_cast<size_t>(dataPixels);
+        }
+        for (size_t i=0; i<decodePixelCount; ++i) decodePixels[i*4u+3u]=0x3c00u;
+
         const size_t pixelStride=sizeof(uint16_t)*4u;
         const size_t rowStride=static_cast<size_t>(dataW)*pixelStride;
         // OpenEXR addresses scanlines in absolute dataWindow coordinates. Anchor the
-        // FrameBuffer so (dw.min.x,dw.min.y) maps to decoded[0], then later place that
-        // decoded data into displayWindow coordinates. This separates decode layout from
-        // the visible canvas and fixes non-zero/cropped dataWindow EXRs.
+        // FrameBuffer so (dw.min.x,dw.min.y) maps to the decode target's first pixel.
         const ptrdiff_t origin = static_cast<ptrdiff_t>(dw.min.x) +
             static_cast<ptrdiff_t>(dw.min.y) * static_cast<ptrdiff_t>(dataW);
-        char* base = reinterpret_cast<char*>(decoded.data()) - origin * static_cast<ptrdiff_t>(pixelStride);
+        char* base = reinterpret_cast<char*>(decodePixels) -
+            origin * static_cast<ptrdiff_t>(pixelStride);
         OPENEXR_IMF_NAMESPACE::FrameBuffer fb;
         using OPENEXR_IMF_NAMESPACE::Slice;
         fb.insert(rName.c_str(),Slice(OPENEXR_IMF_NAMESPACE::HALF,base+0*sizeof(uint16_t),pixelStride,rowStride,1,1,0.0));
@@ -958,25 +982,29 @@ static bool LoadExrFile(const std::wstring& path, HdrImageData& out, std::wstrin
             file.readPixels(y, std::min(dw.max.y, y+kExrCancelChunkRows-1));
         }
 
-        const int displayW=static_cast<int>(displayW64), displayH=static_cast<int>(displayH64);
-        out={}; out.width=displayW; out.height=displayH; out.sourcePath=path;
-        out.rgba16.assign(static_cast<size_t>(displayPixels)*4u,0u);
-        for (size_t i=0; i<static_cast<size_t>(displayPixels); ++i) out.rgba16[i*4u+3u]=0x3c00u;
-        const int64_t copyMinX = std::max<int64_t>(dw.min.x, display.min.x);
-        const int64_t copyMaxX = std::min<int64_t>(dw.max.x, display.max.x);
-        const int64_t copyMinY = std::max<int64_t>(dw.min.y, display.min.y);
-        const int64_t copyMaxY = std::min<int64_t>(dw.max.y, display.max.y);
-        if (copyMinX <= copyMaxX && copyMinY <= copyMaxY) {
-            const size_t copyPixels = static_cast<size_t>(copyMaxX-copyMinX+1);
-            for (int64_t y=copyMinY; y<=copyMaxY; ++y) {
-                if (((y-copyMinY)&31)==0 && cancelled && cancelled()) { out={}; error=L"EXR 解码已取消。"; return false; }
-                const size_t srcX=static_cast<size_t>(copyMinX-dw.min.x);
-                const size_t srcY=static_cast<size_t>(y-dw.min.y);
-                const size_t dstX=static_cast<size_t>(copyMinX-display.min.x);
-                const size_t dstY=static_cast<size_t>(y-display.min.y);
-                std::memcpy(out.rgba16.data()+(dstY*static_cast<size_t>(displayW)+dstX)*4u,
-                    decoded.data()+(srcY*static_cast<size_t>(dataW)+srcX)*4u,
-                    copyPixels*4u*sizeof(uint16_t));
+        if (!directDisplayWindow) {
+            out.rgba16.assign(static_cast<size_t>(displayPixels)*4u,0u);
+            for (size_t i=0; i<static_cast<size_t>(displayPixels); ++i) out.rgba16[i*4u+3u]=0x3c00u;
+            const int64_t copyMinX = std::max<int64_t>(dw.min.x, display.min.x);
+            const int64_t copyMaxX = std::min<int64_t>(dw.max.x, display.max.x);
+            const int64_t copyMinY = std::max<int64_t>(dw.min.y, display.min.y);
+            const int64_t copyMaxY = std::min<int64_t>(dw.max.y, display.max.y);
+            if (copyMinX <= copyMaxX && copyMinY <= copyMaxY) {
+                const size_t copyPixels = static_cast<size_t>(copyMaxX-copyMinX+1);
+                for (int64_t y=copyMinY; y<=copyMaxY; ++y) {
+                    if (((y-copyMinY)&31)==0 && cancelled && cancelled()) {
+                        out={}; error=L"EXR 解码已取消。"; return false;
+                    }
+                    const size_t srcX=static_cast<size_t>(copyMinX-dw.min.x);
+                    const size_t srcY=static_cast<size_t>(y-dw.min.y);
+                    const size_t dstX=static_cast<size_t>(copyMinX-display.min.x);
+                    const size_t dstY=static_cast<size_t>(y-display.min.y);
+                    std::memcpy(out.rgba16.data()+
+                            (dstY*static_cast<size_t>(displayW)+dstX)*4u,
+                        decoded.data()+
+                            (srcY*static_cast<size_t>(dataW)+srcX)*4u,
+                        copyPixels*4u*sizeof(uint16_t));
+                }
             }
         }
         const double ratio=displayH>0?static_cast<double>(displayW)/static_cast<double>(displayH):0.0;
