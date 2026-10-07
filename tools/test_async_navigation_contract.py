@@ -47,6 +47,11 @@ need('previewcore2d-bounded-first-frame' in main and
      'deferredPreview2D && !boundedFirstFrameSupported' in main,
      'cold RAW/HDR/EXR targets still have no bounded first-frame path')
 
+need('maximumEdge <= kFastBrowsePreviewEdge' in main[
+         main.find('bool ShouldUsePreviewCoreThumbnailFallback('):
+         main.find('HRESULT DecodePath(', main.find('bool ShouldUsePreviewCoreThumbnailFallback('))],
+     '720px HDR/EXR first-frame decode cannot reach the PreviewCore bounded fallback')
+
 need('UINT* containerOrientation = nullptr' in raw_worker_header and
      'tag == 0x0112u' in raw_worker and
      '*containerOrientation = static_cast<UINT>(value);' in raw_worker and

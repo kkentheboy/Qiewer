@@ -55946,7 +55946,10 @@ void StartCustomCompression() {
     bool ShouldUsePreviewCoreThumbnailFallback(
         const std::wstring& candidate, UINT maximumEdge) const {
         const bool hdrThumbnail = HasExtension(candidate, {L".hdr"});
-        return maximumEdge > 0u && maximumEdge <= kThumbnailPreviewEdge &&
+        // This decoder backs both 192px thumbnail work and the 720px cold
+        // navigation first-frame lane. Exact HDR/EXR presentation remains owned
+        // by AdvancedPreviewHost; this path is only a cancellable display proxy.
+        return maximumEdge > 0u && maximumEdge <= kFastBrowsePreviewEdge &&
             qiewer::integration::DecideBrowseRoute(candidate, false).route ==
                 qiewer::integration::BrowseRoute::DeferredPreview2D &&
             (hdrThumbnail || HasExtension(candidate, {L".exr", L".pic"}));
