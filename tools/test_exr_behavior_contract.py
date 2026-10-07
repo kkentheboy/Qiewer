@@ -74,6 +74,10 @@ assert '384u * 1024u * 1024u' in MAIN, "64 GiB-class HDR/EXR retained soft quota
 assert 'browseViewportReady = true' in ADV_H, "Browse2D completion cannot distinguish first-frame from viewport-ready"
 assert 'DEFERRED_2D_FIRST_FRAME' in ADV_CPP, "Radiance HDR cold navigation lacks a real target first-frame stage"
 assert 'DecodeBrowse2DBoundedFor' in ADV_CPP, "Radiance HDR first-frame must stay inside the PreviewCore decode ownership chain"
+MODEL_BRIDGE = (ROOT / 'src/ipc/model_worker_preview_bridge.h').read_text(encoding='utf-8')
+assert 'DecodeBrowse2DBoundedFor' in MODEL_BRIDGE, "Model-worker compatibility bridge must forward bounded Browse2D without changing ownership"
+assert 'legacy_.DecodeBrowse2DBoundedFor' in MODEL_BRIDGE, "bounded Browse2D must stay in the in-process PreviewCore path"
+
 assert 'kRadianceBrowseFirstFrameEdge = 720u' in ADV_CPP, "Radiance HDR first-frame edge contract regressed"
 assert 'browseViewportReady = completion->browseViewportReady' in MAIN, "UI cannot distinguish bounded target first-frame from final viewport quality"
 assert 'viewportReady=" +' in MAIN, "navigation first-present diagnostics must report bounded-vs-viewport quality"
