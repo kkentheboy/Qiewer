@@ -11,6 +11,8 @@ browse_order = (root / 'src' / 'viewer_app_browse_order.inc').read_text(encoding
 diagnostics = (root / 'src' / 'diagnostics.cpp').read_text(encoding='utf-8')
 advanced_preview_host = (root / 'src' / 'advanced_preview_host.cpp').read_text(encoding='utf-8')
 advanced_preview_header = (root / 'src' / 'advanced_preview_host.h').read_text(encoding='utf-8')
+preview_asset_loader = (root / 'external' / 'QiewerAdvancedPreview' / 'preview' / 'src' / 'asset_loaders.cpp').read_text(encoding='utf-8')
+preview_asset_loader_header = (root / 'external' / 'QiewerAdvancedPreview' / 'preview' / 'include' / 'qiewer_preview' / 'asset_loaders.h').read_text(encoding='utf-8')
 raw_worker = (root / 'src' / 'raw_worker.cpp').read_text(encoding='utf-8')
 raw_worker_header = (root / 'src' / 'raw_worker.h').read_text(encoding='utf-8')
 performance_metrics_h = (root / 'src' / 'performance_metrics.h').read_text(encoding='utf-8')
@@ -27,13 +29,16 @@ need('state.fast = persistentVisualBurst;' in browse_runtime,
      'discrete navigation can still enter FastView without a real held-key autorepeat')
 
 # Discrete navigation has a separate first-frame fallback contract. Ordinary
-# raster remains cheap cache/thumbnail-only, but RAW and DeferredPreview2D need
-# one cancellable bounded target path because neither has a reliable cheap shell
-# frame. This is still separate from held-key FastView.
+# raster remains cheap cache/thumbnail-only. RAW and sequential Radiance HDR
+# get one cancellable bounded target path; EXR stays with its authoritative
+# PreviewCore decode so two full OpenEXR decodes cannot race each other.
+# This is still separate from held-key FastView.
 need('bool firstFrameFallback = false;' in main and
      '(!navigationState_.fast && !firstFrameFallback)' in main and
      'const bool boundedFirstFrameSupported =' in main and
-     'request.firstFrameFallback && (rawFastTarget || deferredPreview2D)' in main and
+     'const bool deferredRadianceFirstFrame =' in main and
+     'deferredPreview2D && HasExtension(request.path, {L".hdr", L".pic"})' in main and
+     '(rawFastTarget || deferredRadianceFirstFrame)' in main and
      '(request.firstFrameFallback && !boundedFirstFrameSupported)' in main,
      'special-format first-frame fallback is not separated from held-key FastView')
 need('QueueFastBrowseFeedback(path, generation, true)' in main and
@@ -45,12 +50,19 @@ need('QueueFastBrowseFeedback(path, generation, true)' in main and
 need('previewcore2d-bounded-first-frame' in main and
      'raw-bounded-first-frame' in main and
      'deferredPreview2D && !boundedFirstFrameSupported' in main,
-     'cold RAW/HDR/EXR targets still have no bounded first-frame path')
+     'cold RAW/Radiance HDR targets still have no bounded first-frame path')
 
 need('maximumEdge <= kFastBrowsePreviewEdge' in main[
          main.find('bool ShouldUsePreviewCoreThumbnailFallback('):
-         main.find('HRESULT DecodePath(', main.find('bool ShouldUsePreviewCoreThumbnailFallback('))],
-     '720px HDR/EXR first-frame decode cannot reach the PreviewCore bounded fallback')
+         main.find('HRESULT DecodePath(', main.find('bool ShouldUsePreviewCoreThumbnailFallback('))] and
+     'LoadHdrImageBounded(' in main and
+     'LoadHdrImageBounded(' in preview_asset_loader_header and
+     'LoadRadianceHdrBounded(' in preview_asset_loader and
+     'outputRowForScanline' in preview_asset_loader,
+     'Radiance HDR bounded first-frame decode still materializes the full float image')
+need('ConfigureOpenExrThreads()' in preview_asset_loader and
+     'setGlobalThreadCount' in preview_asset_loader,
+     'OpenEXR decode still runs without the bounded worker thread pool')
 
 need('UINT* containerOrientation = nullptr' in raw_worker_header and
      'tag == 0x0112u' in raw_worker and
@@ -425,11 +437,12 @@ else:
          'result->mayContainBakedBadge = false;' in feedback_worker,
          'safe Explorer rapid feedback does not carry explicit pixel provenance')
     need('const bool boundedFirstFrameSupported =' in feedback_worker and
-         'request.firstFrameFallback && (rawFastTarget || deferredPreview2D)' in feedback_worker and
+         'const bool deferredRadianceFirstFrame =' in feedback_worker and
+         '(rawFastTarget || deferredRadianceFirstFrame)' in feedback_worker and
          'IsPsdExtension(request.path)' in feedback_worker and
          '(request.firstFrameFallback && !boundedFirstFrameSupported)' in feedback_worker and
          'if (!result->image && !transientHeavy && !cancelled())' in feedback_worker,
-         'fast feedback no longer keeps ordinary/PSD work cheap-only while allowing bounded RAW/DeferredPreview2D first frames')
+         'fast feedback no longer keeps ordinary/PSD/EXR work single-owner while allowing bounded RAW/Radiance HDR first frames')
     need('result->fastBrowseDirection = request.direction;' in feedback_worker and
          'result->fastBrowseRequestedAt = request.requestedAt;' in feedback_worker and
          'session != fastBrowseFeedbackSession_.load' in feedback_worker and
