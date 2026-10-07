@@ -56527,29 +56527,20 @@ void StartCustomCompression() {
                             }
                             // Ordinary discrete navigation remains cache/thumbnail-only
                             // so it does not duplicate the foreground ViewportReady job.
-                            // Special formats are different: RAW has no Explorer/embedded
-                            // thumbnail lane here, while DeferredPreview2D otherwise keeps
-                            // the previous D3D frame until a full PreviewCore decode ends.
-                            // Permit one cancellable bounded decode only for those cold
-                            // first-frame cases; PSD/PSB remains on its dedicated route.
+                            // RAW keeps its cheap embedded-preview first frame here. All
+                            // DeferredPreview2D formats stay cache/Explorer/embedded-only
+                            // in this worker: PreviewCore is the single decode owner for
+                            // HDR/PIC/EXR, including Radiance's bounded 720px first frame.
                             const auto feedbackRoute =
                                 qiewer::integration::DecideBrowseRoute(request.path, true).route;
                             const bool deferredPreview2D =
                                 feedbackRoute == qiewer::integration::BrowseRoute::DeferredPreview2D;
-                            // Radiance HDR can produce a genuinely bounded proxy while
-                            // consuming its sequential RGBE stream. Scanline EXR cannot:
-                            // the old 720px lane still decoded the full EXR and raced the
-                            // authoritative PreviewCore decode for the same file. Let EXR
-                            // have one owner and reserve the bounded lane for HDR/PIC.
-                            const bool deferredRadianceFirstFrame =
-                                deferredPreview2D && HasExtension(request.path, {L".hdr", L".pic"});
                             const bool boundedFirstFrameSupported =
-                                request.firstFrameFallback &&
-                                (rawFastTarget || deferredRadianceFirstFrame);
+                                request.firstFrameFallback && rawFastTarget;
                             const bool transientHeavy =
                                 IsPsdExtension(request.path) ||
-                                (request.firstFrameFallback && !boundedFirstFrameSupported) ||
-                                (deferredPreview2D && !boundedFirstFrameSupported);
+                                deferredPreview2D ||
+                                (request.firstFrameFallback && !boundedFirstFrameSupported);
                             if (!result->image && !transientHeavy && !cancelled()) {
                                 const bool gifFirstFrameOnly = HasExtension(request.path, {L".gif"});
                                 fastBrowseFeedbackPhase_.store(
@@ -56565,9 +56556,7 @@ void StartCustomCompression() {
                                 if (SUCCEEDED(result->result) && result->image) {
                                     result->decodeSource = rawFastTarget
                                         ? L"raw-bounded-first-frame"
-                                        : (deferredRadianceFirstFrame
-                                            ? L"previewcore2d-bounded-first-frame"
-                                            : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode"));
+                                        : (gifFirstFrameOnly ? L"animated-first-frame" : L"bounded-decode");
                                 }
                                 fastBrowseFeedbackPhase_.store(
                                     FastBrowseFeedbackPhase::CheapSample, std::memory_order_release);
