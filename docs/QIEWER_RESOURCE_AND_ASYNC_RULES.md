@@ -224,6 +224,16 @@ remain diagnostic and are not a scheduling or validation gate.
 
 ## 6.5 DeferredPreview2D retained CPU working set
 
+Discrete and held-key navigation dispatch the selected DeferredPreview2D target
+immediately on the existing latest-wins PreviewCore worker. Tap-settle may defer
+raster quality work, but never this target's first frame; settling retains an
+already-running Browse2D request without replacing its generation, including
+key release. Cache-only
+feedback may show a verified target thumbnail while PreviewCore prepares source
+pixels, and never starts a second HDR/EXR/PIC decode. Radiance bounded and full
+reads consume RLE tokens through a bounded sequential buffer, including skipped
+rows; all byte counts, truncation checks and row cancellation remain enforced.
+
 `AdvancedPreviewHost` maintains a dedicated bounded CPU working set (`Browse2DCpuPayload`) for recent 2D deferred preview formats (EXR, HDR, PIC, TGA, DDS):
 
 - **Two-phase decouple**: The PreviewCore pipeline cleanly decouples CPU decoding (`DecodeBrowse2D`) from GPU presentation upload (`PrepareFromCpu`). CPU payloads contain immutable decoded pixel/texture buffers (`HdrImageData` or `TextureImageData`) independent of D3D11 device contexts.

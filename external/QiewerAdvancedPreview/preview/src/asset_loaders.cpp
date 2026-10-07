@@ -1038,21 +1038,63 @@ static bool ParseRadianceHeader(std::ifstream& f,RadianceInfo& info,std::wstring
     info.height=n1;info.width=n2;info.flipY=a[0]=='+';info.flipX=b[0]=='-';return true;
 }
 
-static bool DecodeRadianceScanline(std::ifstream&f,int width,std::vector<uint8_t>&scan){
-    scan.assign((size_t)width*4u,0);uint8_t head[4]{};if(!f.read((char*)head,4))return false;
+// Pixel reads stay sequential after header parsing. Amortize stream sentry and
+// file-buffer overhead across RLE tokens without seeking past unvalidated bytes.
+class RadiancePixelReader {
+public:
+    explicit RadiancePixelReader(std::ifstream& source) : source_(source) {}
+    bool Read(void* destination, size_t count) {
+        auto* output = static_cast<uint8_t*>(destination);
+        while (count != 0u) {
+            if (!Available()) return false;
+            const size_t take = std::min(count, size_ - offset_);
+            std::memcpy(output, buffer_.data() + offset_, take);
+            output += take;
+            offset_ += take;
+            count -= take;
+        }
+        return true;
+    }
+    bool Skip(size_t count) {
+        while (count != 0u) {
+            if (!Available()) return false;
+            const size_t take = std::min(count, size_ - offset_);
+            offset_ += take;
+            count -= take;
+        }
+        return true;
+    }
+private:
+    bool Available() {
+        if (offset_ < size_) return true;
+        if (!source_) return false;
+        source_.read(reinterpret_cast<char*>(buffer_.data()),
+            static_cast<std::streamsize>(buffer_.size()));
+        size_ = static_cast<size_t>(source_.gcount());
+        offset_ = 0u;
+        return !source_.bad() && size_ != 0u;
+    }
+    std::ifstream& source_;
+    std::array<uint8_t, 64u * 1024u> buffer_{};
+    size_t offset_ = 0u;
+    size_t size_ = 0u;
+};
+
+static bool DecodeRadianceScanline(RadiancePixelReader&f,int width,std::vector<uint8_t>&scan){
+    scan.assign((size_t)width*4u,0);uint8_t head[4]{};if(!f.Read((char*)head,4))return false;
     if(width>=8&&width<=32767&&head[0]==2&&head[1]==2&&!(head[2]&0x80)&&(((int)head[2]<<8)|head[3])==width){
-        for(int c=0;c<4;++c){int x=0;while(x<width){uint8_t code=0;if(!f.read((char*)&code,1))return false;if(code>128){int count=code-128;if(count<=0||x+count>width)return false;uint8_t v=0;if(!f.read((char*)&v,1))return false;for(int i=0;i<count;++i)scan[((size_t)(x+i))*4u+c]=v;x+=count;}else{int count=code;if(count<=0||x+count>width)return false;for(int i=0;i<count;++i){uint8_t v=0;if(!f.read((char*)&v,1))return false;scan[((size_t)(x+i))*4u+c]=v;}x+=count;}}}return true;
+        for(int c=0;c<4;++c){int x=0;while(x<width){uint8_t code=0;if(!f.Read((char*)&code,1))return false;if(code>128){int count=code-128;if(count<=0||x+count>width)return false;uint8_t v=0;if(!f.Read((char*)&v,1))return false;for(int i=0;i<count;++i)scan[((size_t)(x+i))*4u+c]=v;x+=count;}else{int count=code;if(count<=0||x+count>width)return false;for(int i=0;i<count;++i){uint8_t v=0;if(!f.Read((char*)&v,1))return false;scan[((size_t)(x+i))*4u+c]=v;}x+=count;}}}return true;
     }
     std::array<uint8_t,4> prev{head[0],head[1],head[2],head[3]};int x=0,shift=0;
     auto put=[&](const std::array<uint8_t,4>&p){if(x>=width)return false;for(int c=0;c<4;++c)scan[(size_t)x*4u+c]=p[c];++x;return true;};
     if(!put(prev))return false;
-    while(x<width){std::array<uint8_t,4>p{};if(!f.read((char*)p.data(),4))return false;if(p[0]==1&&p[1]==1&&p[2]==1){if(shift>=16)return false;int count=(int)p[3]<<shift;if(count<=0||x+count>width)return false;for(int i=0;i<count;++i)if(!put(prev))return false;shift+=8;}else{prev=p;shift=0;if(!put(prev))return false;}}
+    while(x<width){std::array<uint8_t,4>p{};if(!f.Read((char*)p.data(),4))return false;if(p[0]==1&&p[1]==1&&p[2]==1){if(shift>=16)return false;int count=(int)p[3]<<shift;if(count<=0||x+count>width)return false;for(int i=0;i<count;++i)if(!put(prev))return false;shift+=8;}else{prev=p;shift=0;if(!put(prev))return false;}}
     return true;
 }
 
-static bool SkipRadianceScanline(std::ifstream& f, int width) {
+static bool SkipRadianceScanline(RadiancePixelReader& f, int width) {
     uint8_t head[4]{};
-    if (!f.read(reinterpret_cast<char*>(head), 4)) return false;
+    if (!f.Read(reinterpret_cast<char*>(head), 4)) return false;
 
     // Modern Radiance RLE stores four channel streams. For rows that are not
     // sampled by the bounded proxy, consume the compressed stream without
@@ -1064,18 +1106,17 @@ static bool SkipRadianceScanline(std::ifstream& f, int width) {
             int x = 0;
             while (x < width) {
                 uint8_t code = 0;
-                if (!f.read(reinterpret_cast<char*>(&code), 1)) return false;
+                if (!f.Read(reinterpret_cast<char*>(&code), 1)) return false;
                 if (code > 128) {
                     const int count = code - 128;
                     if (count <= 0 || x + count > width) return false;
                     uint8_t value = 0;
-                    if (!f.read(reinterpret_cast<char*>(&value), 1)) return false;
+                    if (!f.Read(reinterpret_cast<char*>(&value), 1)) return false;
                     x += count;
                 } else {
                     const int count = code;
                     if (count <= 0 || x + count > width) return false;
-                    f.seekg(count, std::ios::cur);
-                    if (!f) return false;
+                    if (!f.Skip(static_cast<size_t>(count))) return false;
                     x += count;
                 }
             }
@@ -1089,7 +1130,7 @@ static bool SkipRadianceScanline(std::ifstream& f, int width) {
     int shift = 0;
     while (x < width) {
         std::array<uint8_t, 4> pixel{};
-        if (!f.read(reinterpret_cast<char*>(pixel.data()), 4)) return false;
+        if (!f.Read(reinterpret_cast<char*>(pixel.data()), 4)) return false;
         if (pixel[0] == 1 && pixel[1] == 1 && pixel[2] == 1) {
             if (shift >= 16) return false;
             const int count = static_cast<int>(pixel[3]) << shift;
@@ -1135,6 +1176,7 @@ static bool LoadRadianceHdr(const std::wstring& path, HdrImageData& out,
         if (!f) { error=L"无法打开 HDR 文件。"; return false; }
         RadianceInfo info;
         if (!ParseRadianceHeader(f, info, error)) return false;
+        RadiancePixelReader compressedPixels(f);
         const uint64_t pixels=static_cast<uint64_t>(info.width)*static_cast<uint64_t>(info.height);
         if (!pixels || pixels>kMaxHdrPreviewPixels) {
             error=L"HDR 尺寸或内存需求过大。"; return false;
@@ -1151,7 +1193,7 @@ static bool LoadRadianceHdr(const std::wstring& path, HdrImageData& out,
             if ((sy&15)==0 && cancelled && cancelled()) {
                 out={}; error=L"HDR 解码已取消。"; return false;
             }
-            if (!DecodeRadianceScanline(f, info.width, scan)) {
+            if (!DecodeRadianceScanline(compressedPixels, info.width, scan)) {
                 error=L"HDR RGBE 像素数据损坏或截断。"; return false;
             }
             const int dy=info.flipY ? (info.height-1-sy) : sy;
@@ -1185,6 +1227,7 @@ static bool LoadRadianceHdrBounded(const std::wstring& path, std::uint32_t maxim
         if (!f) { error=L"无法打开 HDR 文件。"; return false; }
         RadianceInfo info;
         if (!ParseRadianceHeader(f, info, error)) return false;
+        RadiancePixelReader compressedPixels(f);
         const uint64_t pixels=static_cast<uint64_t>(info.width)*static_cast<uint64_t>(info.height);
         if (!pixels || pixels>kMaxHdrPreviewPixels) { error=L"HDR 尺寸或内存需求过大。"; return false; }
         if (cancelled && cancelled()) { error=L"HDR 解码已取消。"; return false; }
@@ -1225,12 +1268,12 @@ static bool LoadRadianceHdrBounded(const std::wstring& path, std::uint32_t maxim
             }
             const int oy=outputRowForScanline[static_cast<size_t>(sy)];
             if (oy<0) {
-                if (!SkipRadianceScanline(f, info.width)) {
+                if (!SkipRadianceScanline(compressedPixels, info.width)) {
                     out={}; error=L"HDR RGBE 像素数据损坏或截断。"; return false;
                 }
                 continue;
             }
-            if (!DecodeRadianceScanline(f, info.width, scan)) {
+            if (!DecodeRadianceScanline(compressedPixels, info.width, scan)) {
                 out={}; error=L"HDR RGBE 像素数据损坏或截断。"; return false;
             }
             for (int ox=0; ox<outWidth; ++ox) {

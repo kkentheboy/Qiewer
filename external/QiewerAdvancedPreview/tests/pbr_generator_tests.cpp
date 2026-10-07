@@ -1,3 +1,6 @@
+#include <qiewer_preview/asset_loaders.h>
+#include <filesystem>
+#include <fstream>
 #include <qiewer_preview/pbr/pbr_generator.h>
 #include <qiewer_preview/pbr/pbr_export.h>
 #include <qiewer_preview/pbr/pbr_preview_state.h>
@@ -10,6 +13,41 @@
 #include <vector>
 
 using namespace qiewer::preview::pbr;
+
+static void TestRadianceBoundedStream() {
+    using namespace qiewer::preview;
+    const auto path = std::filesystem::path("radiance-reader-fixture.hdr");
+    const auto write = [&](bool truncated) {
+        std::ofstream file(path, std::ios::binary);
+        file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 8\n";
+        for (int y = 0; y < 8; ++y) {
+            const char header[] = {2, 2, 0, 8};
+            file.write(header, sizeof(header));
+            for (int channel = 0; channel < 4; ++channel) {
+                file.put(8); // literal packet, including unsampled rows
+                for (int x = 0; x < 8; ++x) {
+                    if (truncated && y == 1 && channel == 0 && x == 3) return;
+                    file.put(static_cast<char>(channel == 3 ? 128 : 32 + x + y));
+                }
+            }
+        }
+    };
+    HdrImageData full, bounded;
+    std::wstring label, error;
+    int width = 0, height = 0;
+    write(false);
+    assert(LoadHdrImage(path.wstring(), full, label, error));
+    assert(LoadHdrImageBounded(path.wstring(), 1u, bounded, width, height, label, error));
+    assert(width == 8 && height == 8 && bounded.width == 1 && bounded.height == 1);
+    assert(std::equal(bounded.rgba16.begin(), bounded.rgba16.end(), full.rgba16.begin()));
+    write(true);
+    // Row 1 is skipped at edge=1. Skipping must still detect missing bytes.
+    assert(!LoadHdrImageBounded(path.wstring(), 1u, bounded, width, height, label, error));
+    assert(!LoadHdrImage(path.wstring(), full, label, error));
+    assert(!LoadHdrImageBounded(path.wstring(), 1u, bounded, width, height, label, error,
+        [] { return true; }));
+    std::filesystem::remove(path);
+}
 
 static std::vector<std::uint8_t> MakeGradient(std::uint32_t w, std::uint32_t h) {
     std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4u, 255u);
@@ -36,6 +74,7 @@ static std::vector<std::uint8_t> MakeChecker(std::uint32_t w, std::uint32_t h) {
 }
 
 int main() {
+    TestRadianceBoundedStream();
     constexpr std::uint32_t w = 64u, h = 32u;
     auto rgba = MakeGradient(w, h);
     Rgba8View view{rgba.data(), w, h, static_cast<std::size_t>(w) * 4u};

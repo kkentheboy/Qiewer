@@ -9518,7 +9518,11 @@ private:
                          !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
                     const bool tapFinalNeedsForeground = tapSettlePending && !currentPresentationRunning &&
                         !currentTargetViewportReady;
-                    const bool finalTargetNeedsForeground = heldFinalNeedsForeground || tapFinalNeedsForeground;
+                    const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_ &&
+                        qiewer::integration::DecideBrowseRoute(CurrentSourcePath(), false).route ==
+                            qiewer::integration::BrowseRoute::DeferredPreview2D;
+                    const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning &&
+                        (heldFinalNeedsForeground || tapFinalNeedsForeground);
                     const ULONGLONG settleNow = GetTickCount64();
                     const bool currentFastDecodeRunning = settledHeldFast && finalTargetNeedsForeground &&
                         fastBrowseFeedbackSessionActive_ &&
@@ -30946,7 +30950,10 @@ void RefreshUiFeedbackTicker() {
         // settle timer remains only as a fallback for inputs that have no reliable
         // release edge or for abnormal lost-input recovery.
         const bool currentPresentationRunning = IsCurrentPendingForeground();
-        const bool finalTargetNeedsForeground = !currentPresentationRunning &&
+        const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_ &&
+            qiewer::integration::DecideBrowseRoute(CurrentSourcePath(), false).route ==
+                qiewer::integration::BrowseRoute::DeferredPreview2D;
+        const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning && !currentPresentationRunning &&
             (!currentImageMatchesSource_ || files_.empty() || currentIndex_ >= files_.size() ||
              !SamePath(displayedSourceIdentityPath_, files_[currentIndex_]));
         navigationState_.fast = false;
@@ -38464,13 +38471,11 @@ void RefreshUiFeedbackTicker() {
                             std::to_wstring(generation) + L" path=" + path);
                 }
             }
-            if (deferForegroundUntilTapSettle) {
-                imageLoad_.SetForegroundActive(false);
-                fasticc::AppendDiagnosticLogVerbose(
-                    L"NAV_TAP_SETTLE_DEFER",
-                    L"owner=previewcore2d generation=" + std::to_wstring(generation) + L" path=" + path);
-                return;
-            }
+            // A tap burst may defer raster quality work, never this target's
+            // first PreviewCore frame. The same latest-wins owner cancels stale
+            // decodes; clearing tap settle also prevents a generation restart.
+            navigationTapSettlePending_ = false;
+            if (!navigationState_.fast) KillTimer(hwnd_, kBrowseSettleTimerId);
             if (navigationState_.fast) {
                 // DeferredPreview2D has no safe generic raster decoder.  Its former
                 // fast-browse branch merely queued feedback that this route rejects,

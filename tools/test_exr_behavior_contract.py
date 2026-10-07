@@ -119,7 +119,7 @@ assert 'SkipRadianceScanline' in LOADERS, "bounded Radiance decode must skip uns
 bounded_radiance_start = LOADERS.index('static bool LoadRadianceHdrBounded')
 bounded_radiance_end = LOADERS.index('bool LoadHdrImageBounded', bounded_radiance_start)
 bounded_radiance = LOADERS[bounded_radiance_start:bounded_radiance_end]
-assert 'if (oy<0)' in bounded_radiance and 'SkipRadianceScanline(f, info.width)' in bounded_radiance, "unsampled Radiance rows must use the compressed skip path"
+assert 'if (oy<0)' in bounded_radiance and 'SkipRadianceScanline(' in bounded_radiance, "unsampled Radiance rows must use the compressed skip path"
 radiance_start = LOADERS.index('static bool LoadRadianceHdr(')
 radiance_end = LOADERS.index('static bool LoadRadianceHdrBounded', radiance_start)
 assert 'XMConvertFloatToHalf' not in LOADERS[radiance_start:radiance_end], "Radiance full decode must use the RGBE-to-half lookup fast path"

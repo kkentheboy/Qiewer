@@ -494,16 +494,19 @@ if deferred_start < 0 or deferred_end < 0:
     failures.append('DeferredPreview2D browse path missing')
 else:
     deferred = main[deferred_start:deferred_end]
-    tap_defer_pos = deferred.find('if (deferForegroundUntilTapSettle)')
     fast_pos = deferred.find('if (navigationState_.fast)')
     fast_dispatch_pos = deferred.find('DispatchDeferredAdvancedPreviewBrowse();', fast_pos)
-    fast_return_pos = deferred.find('return;', fast_dispatch_pos)
-    need(tap_defer_pos >= 0 and
-          'L"NAV_TAP_SETTLE_DEFER"' in deferred[tap_defer_pos:fast_pos] and
-          fast_pos > tap_defer_pos and fast_dispatch_pos > fast_pos and
-          fast_return_pos > fast_dispatch_pos and
-          'QueueFastBrowseFeedback(path, generation)' not in deferred,
-          'DeferredPreview2D must defer discrete tap bursts but dispatch held-key FastView immediately')
+    need('if (deferForegroundUntilTapSettle)' not in deferred and
+         'navigationTapSettlePending_ = false;' in deferred and
+         fast_dispatch_pos > fast_pos and
+         'QueueFastBrowseFeedback(path, generation)' not in deferred,
+         'DeferredPreview2D target frames must dispatch without tap-settle delay or duplicate decoding')
+    need('const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_' in main and
+         'const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning' in main,
+         'settle must retain the already-running PreviewCore target request')
+    need('const bool currentDeferredPreviewRunning = advancedPreviewBrowsePending_' in release and
+         'const bool finalTargetNeedsForeground = !currentDeferredPreviewRunning' in release,
+         'key release must retain the already-running PreviewCore target request')
 
 load_start = main.find('void LoadCurrent(')
 load_end = main.find('void Navigate(int direction)', load_start)
