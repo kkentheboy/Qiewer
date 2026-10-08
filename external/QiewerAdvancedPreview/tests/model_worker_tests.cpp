@@ -1,13 +1,7 @@
 #include <Windows.h>
 #include <winioctl.h>
-#include <d3d11_1.h>
-#include <dxgi1_2.h>
-#include <wrl/client.h>
-
-#include "ipc/model_worker_client_win.h"
-#include "ipc/model_worker_protocol.h"
-
 #include <array>
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,9 +9,23 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include "ipc/model_worker_protocol.h"
+#include "ipc/shared_surface_win.h"
+#define private public
+#include "ipc/model_worker_client_win.h"
+#undef private
 
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
@@ -29,22 +37,60 @@ using fasticc::ipc::model3d::SurfaceReply;
 
 namespace {
 
+bool OpenAndConsumeSharedSurface(const SurfaceReply& reply);
+
 bool Check(bool condition, const char* message) {
     if (condition) return true;
     std::cerr << "FAIL: " << message << '\n';
     return false;
 }
 
+std::string ToUtf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int chars = static_cast<int>(value.size());
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value.data(), chars, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return "<wide diagnostic conversion failed>";
+    std::string result(static_cast<std::size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, value.data(), chars, result.data(), bytes, nullptr, nullptr) != bytes) {
+        return "<wide diagnostic conversion failed>";
+    }
+    return result;
+}
+
+void PrintError(const std::wstring& error) {
+    std::cerr << "  " << (error.empty() ? "<empty>" : ToUtf8(error)) << '\n';
+}
+
 struct TempTree final {
+    fs::path projectRoot;
     fs::path root;
     TempTree() {
-        wchar_t tempPath[MAX_PATH]{};
-        const DWORD count = GetTempPathW(MAX_PATH, tempPath);
-        if (count == 0u || count >= MAX_PATH) return;
-        root = fs::path(tempPath) /
+        wchar_t modulePath[32768]{};
+        const DWORD count = GetModuleFileNameW(nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+        fs::path cursor = count == 0u || count >= std::size(modulePath)
+            ? fs::current_path()
+            : fs::path(modulePath, modulePath + count).parent_path();
+        for (int depth = 0; depth != 8 && !cursor.empty(); ++depth) {
+            std::error_code ec;
+            if (fs::is_regular_file(cursor / L"CMakeLists.txt", ec) &&
+                fs::is_directory(cursor / L"src", ec)) {
+                break;
+            }
+            const fs::path parent = cursor.parent_path();
+            if (parent == cursor) break;
+            cursor = parent;
+        }
+        projectRoot = cursor;
+        const fs::path base = cursor / L"out" / L"temp" / L"QiewerModelWorkerTests";
+        std::error_code ec;
+        fs::create_directories(base, ec);
+        if (ec) return;
+        const std::wstring baseString = base.wstring();
+        if (!SetEnvironmentVariableW(L"TEMP", baseString.c_str()) ||
+            !SetEnvironmentVariableW(L"TMP", baseString.c_str())) return;
+        root = base /
             (L"QiewerModelWorkerTests_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
              std::to_wstring(GetTickCount64()));
-        std::error_code ec;
         fs::create_directories(root, ec);
     }
     ~TempTree() {
@@ -53,6 +99,312 @@ struct TempTree final {
         fs::remove_all(root, ec);
     }
 };
+
+struct FakeClientChannel final {
+    ModelWorkerClient client;
+    fasticc::ipc::UniqueWinHandle commandRead{};
+    fasticc::ipc::UniqueWinHandle responseWrite{};
+
+    bool Start() {
+        HANDLE commandReadRaw = nullptr;
+        HANDLE commandWriteRaw = nullptr;
+        HANDLE responseReadRaw = nullptr;
+        HANDLE responseWriteRaw = nullptr;
+        if (!CreatePipe(&commandReadRaw, &commandWriteRaw, nullptr, 0u) ||
+            !CreatePipe(&responseReadRaw, &responseWriteRaw, nullptr, 0u)) {
+            if (commandReadRaw) CloseHandle(commandReadRaw);
+            if (commandWriteRaw) CloseHandle(commandWriteRaw);
+            if (responseReadRaw) CloseHandle(responseReadRaw);
+            if (responseWriteRaw) CloseHandle(responseWriteRaw);
+            return false;
+        }
+
+        wchar_t modulePath[32768]{};
+        const DWORD count = GetModuleFileNameW(nullptr, modulePath, static_cast<DWORD>(std::size(modulePath)));
+        if (count == 0u || count >= std::size(modulePath)) {
+            CloseHandle(commandReadRaw);
+            CloseHandle(commandWriteRaw);
+            CloseHandle(responseReadRaw);
+            CloseHandle(responseWriteRaw);
+            return false;
+        }
+        std::wstring commandLine = L"\"" + std::wstring(modulePath, count) + L"\" --qiewer-fake-worker";
+        std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
+        mutableCommand.push_back(L'\0');
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        PROCESS_INFORMATION processInfo{};
+        const BOOL created = CreateProcessW(
+            modulePath, mutableCommand.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+            nullptr, nullptr, &startup.StartupInfo, &processInfo);
+        if (!created) {
+            CloseHandle(commandReadRaw);
+            CloseHandle(commandWriteRaw);
+            CloseHandle(responseReadRaw);
+            CloseHandle(responseWriteRaw);
+            return false;
+        }
+        CloseHandle(processInfo.hThread);
+        commandRead.Reset(commandReadRaw);
+        responseWrite.Reset(responseWriteRaw);
+        client.commandWrite_.Reset(commandWriteRaw);
+        client.process_.Reset(processInfo.hProcess);
+        client.responseRead_.Reset(responseReadRaw);
+        return true;
+    }
+
+    bool WriteResponse(const void* data, std::size_t size) {
+        if (size > std::numeric_limits<DWORD>::max()) return false;
+        const auto* cursor = static_cast<const std::byte*>(data);
+        DWORD remaining = static_cast<DWORD>(size);
+        while (remaining != 0u) {
+            DWORD written = 0u;
+            if (!WriteFile(responseWrite.Get(), cursor, remaining, &written, nullptr) || written == 0u) {
+                return false;
+            }
+            cursor += written;
+            remaining -= written;
+        }
+        return true;
+    }
+
+    void CloseResponse() noexcept { responseWrite.Reset(); }
+};
+
+std::vector<std::uint8_t> TextResponse(
+    MessageType type,
+    fasticc::ipc::model3d::Status status,
+    std::uint64_t generation,
+    fasticc::ipc::RequestId requestId,
+    const std::wstring& message) {
+    using fasticc::ipc::model3d::ResultPayload;
+    MessageHeader header{};
+    header.type = fasticc::ipc::model3d::WireType(type);
+    header.requestId = requestId;
+    header.generation = fasticc::GenerationTag(generation);
+    ResultPayload payload{};
+    payload.status = status;
+    payload.messageChars = static_cast<std::uint32_t>(message.size());
+    header.payloadSize = static_cast<std::uint32_t>(sizeof(payload) + message.size() * sizeof(wchar_t));
+    std::vector<std::uint8_t> bytes(sizeof(header) + header.payloadSize);
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(header), &payload, sizeof(payload));
+    if (!message.empty()) {
+        std::memcpy(bytes.data() + sizeof(header) + sizeof(payload), message.data(),
+                    message.size() * sizeof(wchar_t));
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> MalformedSurfaceResponse(
+    std::uint64_t generation,
+    fasticc::ipc::RequestId requestId) {
+    using fasticc::ipc::HandleType;
+    using fasticc::ipc::SurfaceTransport;
+    using fasticc::ipc::WirePixelFormat;
+    using fasticc::ipc::model3d::SurfaceReadyPayload;
+    HANDLE staleHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (staleHandle != nullptr && staleHandle != INVALID_HANDLE_VALUE) CloseHandle(staleHandle);
+
+    MessageHeader header{};
+    header.type = fasticc::ipc::model3d::WireType(MessageType::SurfaceReady);
+    header.requestId = requestId;
+    header.generation = fasticc::GenerationTag(generation);
+    header.resourceId = 1u;
+    header.payloadSize = sizeof(SurfaceReadyPayload);
+    SurfaceReadyPayload payload{};
+    payload.surface.width = 1u;
+    payload.surface.height = 1u;
+    payload.surface.rowStrideBytes = 4u;
+    payload.surface.byteSize = 4u;
+    payload.surface.pixelFormat = WirePixelFormat::Rgba8Unorm;
+    payload.surface.transport = SurfaceTransport::DxgiSharedNtHandle;
+    payload.surface.handleType = HandleType::DxgiNtHandle;
+    payload.lease.resourceId = 1u;
+    payload.lease.leaseId = 1u;
+    payload.lease.byteSize = 4u;
+    payload.lease.handleValue = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(staleHandle));
+    payload.lease.handleType = HandleType::DxgiNtHandle;
+    std::vector<std::uint8_t> bytes(sizeof(header) + header.payloadSize);
+    std::memcpy(bytes.data(), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(header), &payload, sizeof(payload));
+    return bytes;
+}
+
+bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::path& environmentHdr) {
+    constexpr std::uint64_t generation = 41u;
+
+    // A complete, correlated domain error is consumed and leaves the worker
+    // usable for the next request.
+    {
+        FakeClientChannel channel;
+        if (!Check(channel.Start(), "could not start fake worker for domain error")) return false;
+        const std::vector<std::uint8_t> errorResponse = TextResponse(
+            MessageType::Error, fasticc::ipc::model3d::Status::LoadFailed,
+            generation, 1u, L"domain failure");
+        const std::vector<std::uint8_t> successResponse = TextResponse(
+            MessageType::Result, fasticc::ipc::model3d::Status::Ok,
+            generation, 2u, {});
+        std::vector<std::uint8_t> response;
+        response.reserve(errorResponse.size() + successResponse.size());
+        response.insert(response.end(), errorResponse.begin(), errorResponse.end());
+        response.insert(response.end(), successResponse.begin(), successResponse.end());
+        if (!Check(channel.WriteResponse(response.data(), response.size()),
+                   "could not write complete fake domain error")) return false;
+        SurfaceReply surface;
+        std::wstring error;
+        if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
+                   "domain error unexpectedly succeeded")) return false;
+        if (!Check(error == L"domain failure", "domain error text was not preserved")) return false;
+        error.clear();
+        if (!Check(channel.client.SetEnvironment(environmentHdr.wstring(), generation, true, error),
+                   "domain error incorrectly poisoned the next valid response")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(channel.client.WorkerAlive(), "complete domain error retired the worker")) return false;
+        channel.CloseResponse();
+        channel.client.ResetForNavigation();
+    }
+
+    // A response for another request is a protocol fault.  The unread channel
+    // is retired immediately so it cannot desynchronise the next request.
+    {
+        FakeClientChannel channel;
+        if (!Check(channel.Start(), "could not start fake worker for correlation fault")) return false;
+        const std::vector<std::uint8_t> response = TextResponse(
+            MessageType::Error, fasticc::ipc::model3d::Status::LoadFailed,
+            generation, 2u, L"wrong request");
+        if (!Check(channel.WriteResponse(response.data(), response.size()),
+                   "could not write mismatched fake response")) return false;
+        channel.CloseResponse();
+        SurfaceReply surface;
+        std::wstring error;
+        if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
+                   "mismatched request unexpectedly succeeded")) return false;
+        if (!Check(!channel.client.WorkerAlive(), "mismatched request left worker alive")) return false;
+        error.clear();
+        SurfaceReply recoveredSurface;
+        if (!Check(channel.client.LoadModel(recoveryModel.wstring(), generation + 1u, 320u, 240u, false,
+                                            &recoveredSurface, error),
+                   "client did not relaunch after protocol reset")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
+                   "recovered surface was not consumed after protocol reset")) return false;
+        error.clear();
+        if (!Check(channel.client.SetEnvironment(environmentHdr.wstring(), generation + 1u, true, error),
+                   "environment recovery failed after protocol reset")) {
+            PrintError(error);
+            return false;
+        }
+        channel.client.ResetForNavigation();
+    }
+
+    // A malformed result is a protocol fault and must retire the channel. The
+    // next request proves the client can launch a fresh worker after reset.
+    {
+        FakeClientChannel channel;
+        if (!Check(channel.Start(), "could not start fake worker for malformed result")) return false;
+        const std::vector<std::uint8_t> response = TextResponse(
+            MessageType::Result, static_cast<fasticc::ipc::model3d::Status>(0x7fffffffu),
+            generation, 1u, {});
+        if (!Check(channel.WriteResponse(response.data(), response.size()),
+                   "could not write malformed fake result")) return false;
+        channel.CloseResponse();
+        std::wstring error;
+        if (!Check(!channel.client.SetEnvironment(L"environment.hdr", generation, true, error),
+                   "malformed result unexpectedly succeeded")) return false;
+        if (!Check(!channel.client.WorkerAlive(), "malformed result left worker alive")) return false;
+        error.clear();
+        SurfaceReply recoveredSurface;
+        if (!Check(channel.client.LoadModel(recoveryModel.wstring(), generation + 1u, 320u, 240u, false,
+                                            &recoveredSurface, error),
+                   "client did not recover after malformed result")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
+                   "recovered surface was not consumed after malformed result")) return false;
+        error.clear();
+        if (!Check(channel.client.SetEnvironment(environmentHdr.wstring(), generation + 1u, true, error),
+                   "environment recovery failed after malformed result")) {
+            PrintError(error);
+            return false;
+        }
+        channel.client.ResetForNavigation();
+    }
+
+    // A malformed surface descriptor follows the same retirement path and is
+    // followed by a real worker request to prove recovery is functional.
+    {
+        FakeClientChannel channel;
+        if (!Check(channel.Start(), "could not start fake worker for malformed surface")) return false;
+        const std::vector<std::uint8_t> response = MalformedSurfaceResponse(generation, 1u);
+        if (!Check(channel.WriteResponse(response.data(), response.size()),
+                   "could not write malformed fake surface")) return false;
+        channel.CloseResponse();
+        SurfaceReply surface;
+        std::wstring error;
+        if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
+                   "malformed surface unexpectedly succeeded")) return false;
+        if (!Check(!channel.client.WorkerAlive(), "malformed surface left worker alive")) return false;
+        error.clear();
+        SurfaceReply recoveredSurface;
+        if (!Check(channel.client.LoadModel(recoveryModel.wstring(), generation + 1u, 320u, 240u, false,
+                                            &recoveredSurface, error),
+                   "client did not recover after malformed surface")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
+                   "recovered surface was not consumed after malformed surface")) return false;
+        error.clear();
+        if (!Check(channel.client.SetEnvironment(environmentHdr.wstring(), generation + 1u, true, error),
+                   "environment recovery failed after malformed surface")) {
+            PrintError(error);
+            return false;
+        }
+        channel.client.ResetForNavigation();
+    }
+
+    // The result reader has the same transport boundary: an incomplete
+    // response is not a domain error and forces a clean reset.
+    {
+        FakeClientChannel channel;
+        if (!Check(channel.Start(), "could not start fake worker for truncated result")) return false;
+        MessageHeader partial{};
+        partial.type = fasticc::ipc::model3d::WireType(MessageType::Result);
+        partial.requestId = 1u;
+        partial.generation = fasticc::GenerationTag(generation);
+        if (!Check(channel.WriteResponse(&partial, sizeof(partial) / 2u),
+                   "could not write truncated fake result")) return false;
+        channel.CloseResponse();
+        std::wstring error;
+        if (!Check(!channel.client.SetEnvironment(L"environment.hdr", generation, true, error),
+                   "truncated result unexpectedly succeeded")) return false;
+        if (!Check(!channel.client.WorkerAlive(), "truncated result left worker alive")) return false;
+        error.clear();
+        SurfaceReply recoveredSurface;
+        if (!Check(channel.client.LoadModel(recoveryModel.wstring(), generation + 1u, 320u, 240u, false,
+                                            &recoveredSurface, error),
+                   "client did not recover after truncated result")) {
+            PrintError(error);
+            return false;
+        }
+        if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
+                   "recovered surface was not consumed after truncated result")) return false;
+        error.clear();
+        if (!Check(channel.client.SetEnvironment(environmentHdr.wstring(), generation + 1u, true, error),
+                   "environment recovery failed after truncated result")) {
+            PrintError(error);
+            return false;
+        }
+        channel.client.ResetForNavigation();
+    }
+    return true;
+}
 
 bool WriteText(const fs::path& path, const std::string& text) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -180,8 +532,27 @@ bool OpenAndConsumeSharedSurface(const SurfaceReply& reply) {
     return SUCCEEDED(keyed->ReleaseSync(0u));
 }
 
+bool WriteEnvironmentHdr(const fs::path& path) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return false;
+    constexpr int width = 16;
+    constexpr int height = 8;
+    file << "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n";
+    for (int y = 0; y < height; ++y) {
+        const char header[] = {2, 2, 0, width};
+        file.write(header, sizeof(header));
+        for (int channel = 0; channel < 4; ++channel) {
+            file.put(static_cast<char>(width));
+            for (int x = 0; x < width; ++x) {
+                file.put(static_cast<char>(channel == 3 ? 128 : 32 + x + y));
+            }
+        }
+    }
+    return static_cast<bool>(file);
+}
+
 bool BuildFixtures(TempTree& temp, std::vector<fs::path>& models, fs::path& texturedObj, fs::path& badObj,
-                   fs::path& hugeGltf) {
+                   fs::path& hugeGltf, fs::path& environmentHdr) {
     if (temp.root.empty()) return false;
 
     const fs::path obj = temp.root / L"triangle.obj";
@@ -236,19 +607,35 @@ bool BuildFixtures(TempTree& temp, std::vector<fs::path>& models, fs::path& text
     hugeGltf = temp.root / L"oversized.gltf";
     if (!CreateSparseOversizedFile(hugeGltf)) return false;
 
+    const fs::path corpusEnvironment =
+        temp.projectRoot / L"tools" / L"test_assets" / L"pbr_fixture" / L"Fixture_Environment.hdr";
+    if (!fs::is_regular_file(corpusEnvironment)) {
+        environmentHdr = temp.root / L"environment.hdr";
+        if (!WriteEnvironmentHdr(environmentHdr)) return false;
+    } else {
+        environmentHdr = corpusEnvironment;
+    }
+
     models = {obj, fbx, gltf, glb};
     return true;
 }
 
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && argv[1] != nullptr && std::wstring(argv[1]) == L"--qiewer-fake-worker") {
+        Sleep(INFINITE);
+        return 0;
+    }
+
     TempTree temp;
     std::vector<fs::path> models;
     fs::path texturedObj;
     fs::path badObj;
     fs::path hugeGltf;
-    if (!Check(BuildFixtures(temp, models, texturedObj, badObj, hugeGltf), "failed to build model fixtures")) return 1;
+    fs::path environmentHdr;
+    if (!Check(BuildFixtures(temp, models, texturedObj, badObj, hugeGltf, environmentHdr),
+               "failed to build model fixtures")) return 1;
 
     // Protocol fault injection stays at the contract boundary: malformed version,
     // oversized control payload, and unknown type must all be rejected before allocation.
@@ -269,6 +656,9 @@ int wmain() {
     malformed.generation = fasticc::GenerationTag(1u);
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
                "unknown protocol message was not rejected")) return 1;
+
+    if (!Check(TestResponseCorrelationAndReset(models.front(), environmentHdr),
+               "response correlation/reset checks failed")) return 1;
 
     ModelWorkerClient client;
     std::wstring error;

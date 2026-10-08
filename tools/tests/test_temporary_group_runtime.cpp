@@ -1,6 +1,12 @@
 #include "temporary_group_runtime.h"
+#include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
+#include <atomic>
+#include <thread>
+#include <windows.h>
 
 namespace {
 void Check(bool value, const char* message) {
@@ -98,6 +104,128 @@ int main() {
     runtime.RequestAvailabilityWorkerStop();
     Check(!runtime.WaitTakeAvailabilityRequest().has_value(),
           "stopped availability worker must not consume pending work");
+
+    namespace fs = std::filesystem;
+    const fs::path storeRoot = fs::current_path() / L"temporary_group_store_runtime_test";
+    std::error_code error;
+    fs::remove_all(storeRoot, error);
+    fs::create_directories(storeRoot, error);
+    Check(!error, "temporary group store fixture directory should be created");
+
+    fasticc::TemporaryGroupStoreOptions storeOptions;
+    storeOptions.statePath = (storeRoot / L"temporary_group.dat").wstring();
+    storeOptions.mutexName = L"Local\\Qiewer.TemporaryGroupStoreTest." +
+        std::to_wstring(GetCurrentProcessId());
+    const auto missing = fasticc::LoadTemporaryGroupStateResult(storeOptions);
+    Check(missing.status == fasticc::TemporaryGroupLoadStatus::NotFound,
+          "missing temporary group must be typed as NotFound");
+
+    fasticc::TemporaryGroupState updated;
+    Check(fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& state) {
+        state.open = true;
+        state.paths = {L"first"};
+    }, updated, storeOptions), "NotFound store must allow first mutation");
+    Check(updated.revision == 1u && updated.paths.size() == 1u,
+          "first mutation must publish a revisioned group");
+    const auto loaded = fasticc::LoadTemporaryGroupStateResult(storeOptions);
+    Check(loaded.status == fasticc::TemporaryGroupLoadStatus::Loaded &&
+        loaded.state.revision == 1u && loaded.state.paths == std::vector<std::wstring>{L"first"},
+        "healthy store must load as Loaded");
+
+    // A valid empty group is different from a failed read and remains writable.
+    Check(fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& state) {
+        state.paths.clear();
+        state.open = false;
+    }, updated, storeOptions), "Loaded store must allow clearing to a valid empty group");
+    const auto validEmpty = fasticc::LoadTemporaryGroupStateResult(storeOptions);
+    Check(validEmpty.status == fasticc::TemporaryGroupLoadStatus::Loaded &&
+        validEmpty.state.paths.empty() && validEmpty.state.revision == 2u,
+        "valid empty group must remain Loaded");
+
+    const fs::path corruptPath = storeRoot / L"corrupt.dat";
+    {
+        std::ofstream corrupt(corruptPath, std::ios::binary);
+        corrupt << "QIEWER_TEMP_GROUP_V1\nrevision=bad\nopen=1\ncollapsed=0\n";
+    }
+    fasticc::TemporaryGroupStoreOptions corruptOptions = storeOptions;
+    corruptOptions.statePath = corruptPath.wstring();
+    corruptOptions.mutexName += L".corrupt";
+    const auto corruptLoad = fasticc::LoadTemporaryGroupStateResult(corruptOptions);
+    Check(corruptLoad.status == fasticc::TemporaryGroupLoadStatus::Corrupt,
+          "malformed known-version store must be Corrupt");
+    fasticc::TemporaryGroupState rejectedUpdate;
+    Check(!fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& state) {
+        state.paths = {L"must-not-publish"};
+    }, rejectedUpdate, corruptOptions),
+          "Corrupt store must reject mutation");
+    std::ifstream corruptAfter(corruptPath, std::ios::binary);
+    const std::string corruptBytes((std::istreambuf_iterator<char>(corruptAfter)),
+        std::istreambuf_iterator<char>());
+    corruptAfter.close();
+    Check(corruptBytes.find("revision=bad") != std::string::npos,
+          "rejected corrupt mutation must preserve the original file");
+
+    const fs::path unsupportedPath = storeRoot / L"unsupported.dat";
+    {
+        std::ofstream unsupported(unsupportedPath, std::ios::binary);
+        unsupported << "QIEWER_TEMP_GROUP_V2\nrevision=1\nopen=0\ncollapsed=0\n";
+    }
+    fasticc::TemporaryGroupStoreOptions unsupportedOptions = storeOptions;
+    unsupportedOptions.statePath = unsupportedPath.wstring();
+    unsupportedOptions.mutexName += L".unsupported";
+    Check(fasticc::LoadTemporaryGroupStateResult(unsupportedOptions).status ==
+        fasticc::TemporaryGroupLoadStatus::Unsupported,
+        "future temporary group version must be Unsupported");
+    Check(!fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState&) {}, rejectedUpdate,
+        unsupportedOptions), "Unsupported store must reject mutation");
+
+    std::atomic<bool> mutexHolderReady{false};
+    std::atomic<bool> mutexHolderAcquired{false};
+    std::atomic<bool> mutexHolderRelease{false};
+    std::thread mutexHolder([&] {
+        HANDLE handle = CreateMutexW(nullptr, FALSE, storeOptions.mutexName.c_str());
+        const bool acquired = handle && WaitForSingleObject(handle, 0u) == WAIT_OBJECT_0;
+        mutexHolderAcquired.store(acquired, std::memory_order_release);
+        mutexHolderReady.store(true, std::memory_order_release);
+        if (acquired) {
+            while (!mutexHolderRelease.load(std::memory_order_acquire)) Sleep(1u);
+            ReleaseMutex(handle);
+        }
+        if (handle) CloseHandle(handle);
+    });
+    while (!mutexHolderReady.load(std::memory_order_acquire)) Sleep(1u);
+    const bool holderAcquired = mutexHolderAcquired.load(std::memory_order_acquire);
+    const bool busy = holderAcquired &&
+        fasticc::LoadTemporaryGroupStateResult(storeOptions).status ==
+            fasticc::TemporaryGroupLoadStatus::Busy;
+    mutexHolderRelease.store(true, std::memory_order_release);
+    mutexHolder.join();
+    Check(holderAcquired, "fixture mutex must be held for Busy test");
+    Check(busy, "held fixture mutex must be Busy");
+
+    fasticc::TemporaryGroupStoreOptions readErrorOptions = storeOptions;
+    const fs::path directoryPath = storeRoot / L"read_error_directory";
+    fs::create_directories(directoryPath, error);
+    readErrorOptions.statePath = directoryPath.wstring();
+    readErrorOptions.mutexName += L".read-error";
+    Check(fasticc::LoadTemporaryGroupStateResult(readErrorOptions).status ==
+        fasticc::TemporaryGroupLoadStatus::ReadError,
+        "unreadable fixture path must be ReadError");
+
+    // Sequential updates through the same injected store emulate two instances
+    // and must reload the newest state under the cross-process lock.
+    Check(fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& state) {
+        state.paths.push_back(L"second");
+    }, updated, storeOptions), "first instance mutation should succeed");
+    Check(fasticc::UpdateTemporaryGroupState([](fasticc::TemporaryGroupState& state) {
+        state.paths.push_back(L"third");
+    }, updated, storeOptions), "second instance mutation should merge");
+    const auto merged = fasticc::LoadTemporaryGroupStateResult(storeOptions);
+    Check(merged.status == fasticc::TemporaryGroupLoadStatus::Loaded &&
+        merged.state.paths == std::vector<std::wstring>{L"second", L"third"},
+        "successive instance mutations must not discard each other");
+
+    fs::remove_all(storeRoot, error);
 
     std::cout << "PASS: temporary group runtime behavior\n";
     return 0;

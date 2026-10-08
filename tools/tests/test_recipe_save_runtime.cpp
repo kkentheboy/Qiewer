@@ -1,7 +1,15 @@
 #include "recipe_save_runtime.h"
+#include "file_commit_transaction.h"
 
+#include <condition_variable>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <mutex>
+#include <thread>
+#include <windows.h>
 
 namespace {
 void Check(bool value, const char* message) {
@@ -26,10 +34,338 @@ std::unique_ptr<fasticc::RecipeSaveAsyncResult> MakeResult(
     result->latestGenerationToken = authority.token;
     return result;
 }
+
+void WriteBytes(const std::filesystem::path& path, const std::string& value) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    Check(stream.good(), "boundary fixture must open for writing");
+    stream.write(value.data(), static_cast<std::streamsize>(value.size()));
+    stream.close();
+    Check(stream.good(), "boundary fixture must finish writing");
+}
+
+std::string ReadBytes(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    Check(stream.good(), "published boundary fixture must open for reading");
+    return std::string(
+        std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path MakeBoundaryRoot() {
+    const std::filesystem::path root = std::filesystem::current_path() /
+        L"out" / L"temp" /
+        (L"recipe_save_commit_boundary_" + std::to_wstring(GetCurrentProcessId()));
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    error.clear();
+    std::filesystem::create_directories(root, error);
+    Check(!error, "boundary fixture directory must be created under the build output");
+    return root;
+}
+
+void CheckCommitCancellationWins() {
+    fasticc::RecipeSaveRuntime runtime;
+    const auto authority = runtime.BeginSubmission(L"cancel-before-commit.jpg", 41u);
+    runtime.EnqueueLatest(MakeResult(
+        L"cancel-before-commit.jpg", 41u, authority), SamePath);
+    auto running = runtime.WaitTakeNext();
+    Check(running && running->generation == authority.generation,
+          "cancel boundary test must take the exact request");
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool cancellationStarted = false;
+    bool cancellationDone = false;
+    std::thread canceller([&]() {
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            cancellationStarted = true;
+        }
+        gate.notify_one();
+        const auto result = runtime.RequestCancellation(
+            L"cancel-before-commit.jpg", authority.generation, 41u);
+        Check(result == fasticc::RecipeSaveCancellationDecision::Cancelled,
+              "cancellation must win before the commit transition");
+        {
+            std::lock_guard<std::mutex> lock(gateMutex);
+            cancellationDone = true;
+        }
+        gate.notify_one();
+    });
+    {
+        std::unique_lock<std::mutex> lock(gateMutex);
+        gate.wait(lock, [&]() { return cancellationStarted; });
+        gate.wait(lock, [&]() { return cancellationDone; });
+    }
+    canceller.join();
+
+    Check(runtime.TryBeginCommit(
+               L"cancel-before-commit.jpg", authority.generation, 41u) ==
+              fasticc::RecipeSaveCommitDecision::Cancelled,
+          "a cancellation that wins the boundary must prevent submission");
+    const auto completion = runtime.AccountTerminalRecord(
+        fasticc::RecipeSaveTerminalRecord{
+            L"cancel-before-commit.jpg", authority.generation, 41u,
+            fasticc::RecipeSaveTerminalKind::Cancelled});
+    Check(completion.accounted && completion.remaining == 0u,
+          "cancelled request must have one terminal accounting step");
+}
+
+void CheckCommitWinsCancellationCompletes() {
+    fasticc::RecipeSaveRuntime runtime;
+    const auto authority = runtime.BeginSubmission(L"commit-wins.jpg", 42u);
+    runtime.EnqueueLatest(MakeResult(L"commit-wins.jpg", 42u, authority), SamePath);
+    auto running = runtime.WaitTakeNext();
+    Check(running && running->generation == authority.generation,
+          "commit boundary test must take the exact request");
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::OpenExternalEditor;
+    Check(runtime.AttachPostActionToLatest(L"commit-wins.jpg", 42u, action, 4201u),
+          "delivered commit test action must attach");
+    Check(runtime.MarkReadyToCommit(
+              L"commit-wins.jpg", authority.generation, 42u),
+          "rendered request must enter ready-to-commit state");
+    Check(runtime.TryBeginCommit(
+               L"commit-wins.jpg", authority.generation, 42u) ==
+              fasticc::RecipeSaveCommitDecision::Started,
+          "commit must acquire the boundary before cancellation");
+    Check(runtime.RequestCancellation(
+              L"commit-wins.jpg", authority.generation, 42u) ==
+              fasticc::RecipeSaveCancellationDecision::CommitInProgress,
+          "cancellation after commit start must report commit ownership");
+    Check(runtime.CompleteCommit(
+              L"commit-wins.jpg", authority.generation, 42u, true),
+          "commit owner must be able to publish completion after cancellation");
+    const auto completion = runtime.AccountCompletion(
+        L"commit-wins.jpg", authority.generation, 42u);
+    Check(completion.accounted && completion.latestForSource &&
+              completion.remaining == 0u,
+          "commit-winner completion must retire its exact source bookkeeping");
+    Check(runtime.PendingPostActionAuthority(L"commit-wins.jpg").value_or(0u) == 4201u,
+          "delivered accounting must leave post action for the UI handler to take");
+    Check(runtime.TakePostAction(
+              L"commit-wins.jpg", authority.generation, 42u).has_value(),
+          "UI handler must still be able to consume delivered post action");
+    Check(!runtime.HasQueuedSource(L"commit-wins.jpg"),
+          "commit-winner completion must clear queued source state");
+}
+
+void CheckUndeliveredResultPayload() {
+    fasticc::RecipeSaveRuntime runtime;
+    const auto authority = runtime.BeginSubmission(L"undelivered.jpg", 43u);
+    runtime.EnqueueLatest(MakeResult(L"undelivered.jpg", 43u, authority), SamePath);
+    auto running = runtime.WaitTakeNext();
+    Check(running && running->generation == authority.generation,
+          "undelivered test must retain the worker payload");
+    running->backupPath = L"undelivered.jpg.qiewer-backup";
+    fasticc::RecipeSaveAsyncResult* originalPayload = running.get();
+    fasticc::EditCommitPostAction action;
+    action.kind = fasticc::EditCommitPostActionKind::OpenExternalEditor;
+    Check(runtime.AttachPostActionToLatest(L"undelivered.jpg", 43u, action, 4301u),
+          "undelivered test action must attach");
+
+    std::thread failedPost([&]() {
+        Check(runtime.RecordUndeliveredResult(std::move(running)),
+              "worker must publish the exact undelivered result payload");
+    });
+    failedPost.join();
+    Check(runtime.PendingCount() == 1u && runtime.HasQueuedSource(L"undelivered.jpg") &&
+              runtime.PendingPostActionAuthority(L"undelivered.jpg").value_or(0u) == 4301u,
+          "result publication must not mutate UI maps before UI consumption");
+
+    auto results = runtime.TakeUndeliveredResults();
+    Check(results.size() == 1u && results.front().get() == originalPayload &&
+              results.front()->backupPath == L"undelivered.jpg.qiewer-backup",
+          "UI must receive the original undelivered payload with backup diagnostics");
+    const auto completion = runtime.AccountCompletion(
+        results.front()->sourcePath, results.front()->generation,
+        results.front()->recipeRevision, fasticc::RecipeSaveTerminalKind::Undelivered);
+    Check(completion.accounted && completion.remaining == 0u,
+          "UI terminal consumption must decrement pending exactly once");
+    Check(completion.retiredPostActionAuthority == 4301u,
+          "terminal accounting must return the exact UI post-action authority");
+    Check(!runtime.HasQueuedSource(L"undelivered.jpg") &&
+              !runtime.PendingPostActionAuthority(L"undelivered.jpg"),
+          "UI terminal consumption must clear source and post-action maps");
+    const auto duplicate = runtime.AccountCompletion(
+        results.front()->sourcePath, results.front()->generation,
+        results.front()->recipeRevision, fasticc::RecipeSaveTerminalKind::Undelivered);
+    Check(!duplicate.accounted && runtime.PendingCount() == 0u,
+          "duplicate terminal consumption must not decrement again");
+}
+
+void CheckRealCommitBoundaryWithTransaction() {
+    const std::filesystem::path root = MakeBoundaryRoot();
+    const std::filesystem::path source = root / L"source.bin";
+    const std::filesystem::path cancelledStage = root / L"cancelled-stage.bin";
+    const std::filesystem::path cancelledDestination = root / L"cancelled.bin";
+    WriteBytes(source, "source");
+    WriteBytes(cancelledStage, "must-not-publish");
+
+    // The barrier is placed between the render/verify handoff and
+    // TryBeginCommit.  Cancellation wins this owner transition, so the real
+    // FileCommitTransaction is never entered and its staging file remains
+    // available for the caller's cancellation cleanup.
+    fasticc::RecipeSaveRuntime cancelRuntime;
+    const auto cancelledAuthority = cancelRuntime.BeginSubmission(source.wstring(), 51u);
+    cancelRuntime.EnqueueLatest(MakeResult(
+        source.wstring(), 51u, cancelledAuthority), SamePath);
+    auto cancelledResult = cancelRuntime.WaitTakeNext();
+    Check(cancelledResult != nullptr, "cancel barrier must take its request");
+    Check(cancelRuntime.MarkReadyToCommit(
+              source.wstring(), cancelledAuthority.generation, 51u),
+          "cancel barrier must mark the request ready");
+
+    std::mutex cancelMutex;
+    std::condition_variable cancelCondition;
+    bool cancelAttemptReady = false;
+    bool releaseCancelAttempt = false;
+    std::atomic<fasticc::RecipeSaveCommitDecision> cancelDecision{
+        fasticc::RecipeSaveCommitDecision::Stale};
+    std::thread cancelAttempt([&]() {
+        {
+            std::lock_guard<std::mutex> lock(cancelMutex);
+            cancelAttemptReady = true;
+        }
+        cancelCondition.notify_one();
+        {
+            std::unique_lock<std::mutex> lock(cancelMutex);
+            cancelCondition.wait(lock, [&]() { return releaseCancelAttempt; });
+        }
+        cancelDecision.store(cancelRuntime.TryBeginCommit(
+            source.wstring(), cancelledAuthority.generation, 51u));
+    });
+    {
+        std::unique_lock<std::mutex> lock(cancelMutex);
+        cancelCondition.wait(lock, [&]() { return cancelAttemptReady; });
+    }
+    Check(cancelRuntime.RequestCancellation(
+              source.wstring(), cancelledAuthority.generation, 51u) ==
+              fasticc::RecipeSaveCancellationDecision::Cancelled,
+          "cancel barrier must win before TryBeginCommit");
+    {
+        std::lock_guard<std::mutex> lock(cancelMutex);
+        releaseCancelAttempt = true;
+    }
+    cancelCondition.notify_one();
+    cancelAttempt.join();
+    Check(cancelDecision.load() == fasticc::RecipeSaveCommitDecision::Cancelled,
+          "cancelled request must never acquire commit ownership");
+    Check(!std::filesystem::exists(cancelledDestination) &&
+              std::filesystem::exists(cancelledStage),
+          "cancel-before-commit must not publish through FileCommitTransaction");
+    const auto cancelledAccounting = cancelRuntime.AccountCompletion(
+        source.wstring(), cancelledAuthority.generation, 51u,
+        fasticc::RecipeSaveTerminalKind::Cancelled);
+    Check(cancelledAccounting.accounted && cancelledAccounting.remaining == 0u,
+          "cancel-before-commit must have one terminal accounting step");
+
+    // The second barrier lets TryBeginCommit win first.  A cancellation and a
+    // newer same-source generation then arrive while the real transaction is
+    // paused, so the published result must still be completed/accounted.
+    const std::filesystem::path committedStage = root / L"committed-stage.bin";
+    const std::filesystem::path committedDestination = root / L"committed.bin";
+    WriteBytes(committedStage, "published-by-commit-winner");
+
+    fasticc::RecipeSaveRuntime commitRuntime;
+    const auto committedAuthority = commitRuntime.BeginSubmission(source.wstring(), 61u);
+    commitRuntime.EnqueueLatest(MakeResult(
+        source.wstring(), 61u, committedAuthority), SamePath);
+    auto committedResult = commitRuntime.WaitTakeNext();
+    Check(committedResult != nullptr, "commit barrier must take its request");
+    Check(commitRuntime.MarkReadyToCommit(
+              source.wstring(), committedAuthority.generation, 61u),
+          "commit barrier must mark the request ready");
+
+    std::mutex commitMutex;
+    std::condition_variable commitCondition;
+    bool beginAttemptReady = false;
+    bool releaseBeginAttempt = false;
+    bool commitStarted = false;
+    bool releasePublish = false;
+    std::atomic<fasticc::RecipeSaveCommitDecision> commitDecision{
+        fasticc::RecipeSaveCommitDecision::Stale};
+    std::atomic<bool> published{false};
+    std::thread commitAttempt([&]() {
+        {
+            std::lock_guard<std::mutex> lock(commitMutex);
+            beginAttemptReady = true;
+        }
+        commitCondition.notify_one();
+        {
+            std::unique_lock<std::mutex> lock(commitMutex);
+            commitCondition.wait(lock, [&]() { return releaseBeginAttempt; });
+        }
+        const auto decision = commitRuntime.TryBeginCommit(
+            source.wstring(), committedAuthority.generation, 61u);
+        commitDecision.store(decision);
+        if (decision != fasticc::RecipeSaveCommitDecision::Started) return;
+        {
+            std::lock_guard<std::mutex> lock(commitMutex);
+            commitStarted = true;
+        }
+        commitCondition.notify_one();
+        {
+            std::unique_lock<std::mutex> lock(commitMutex);
+            commitCondition.wait(lock, [&]() { return releasePublish; });
+        }
+        const auto publication = fasticc::FileCommitTransaction::PublishNew(
+            committedStage.wstring(), committedDestination.wstring());
+        published.store(publication.committed);
+        Check(commitRuntime.CompleteCommit(
+                  source.wstring(), committedAuthority.generation, 61u,
+                  publication.committed),
+              "commit winner must complete after the real transaction returns");
+    });
+    {
+        std::unique_lock<std::mutex> lock(commitMutex);
+        commitCondition.wait(lock, [&]() { return beginAttemptReady; });
+        releaseBeginAttempt = true;
+    }
+    commitCondition.notify_one();
+    {
+        std::unique_lock<std::mutex> lock(commitMutex);
+        commitCondition.wait(lock, [&]() { return commitStarted; });
+    }
+    Check(commitDecision.load() == fasticc::RecipeSaveCommitDecision::Started,
+          "commit winner must acquire the boundary before cancellation");
+    Check(commitRuntime.RequestCancellation(
+              source.wstring(), committedAuthority.generation, 61u) ==
+              fasticc::RecipeSaveCancellationDecision::CommitInProgress,
+          "cancellation after TryBeginCommit must retain commit responsibility");
+    const auto supersedingAuthority = commitRuntime.BeginSubmission(source.wstring(), 62u);
+    commitRuntime.EnqueueLatest(MakeResult(
+        source.wstring(), 62u, supersedingAuthority), SamePath);
+    {
+        std::lock_guard<std::mutex> lock(commitMutex);
+        releasePublish = true;
+    }
+    commitCondition.notify_one();
+    commitAttempt.join();
+    Check(published.load() && std::filesystem::exists(committedDestination) &&
+              ReadBytes(committedDestination) == "published-by-commit-winner",
+          "commit winner must publish the real transaction result");
+    const auto committedAccounting = commitRuntime.AccountCompletion(
+        source.wstring(), committedAuthority.generation, 61u);
+    Check(committedAccounting.accounted && !committedAccounting.latestForSource &&
+              committedAccounting.remaining == 1u,
+          "superseded committed result must still be accounted exactly once");
+    const std::size_t dropped = commitRuntime.CancelGenerationsAndDropQueued();
+    Check(dropped == 1u && commitRuntime.PendingCount() == 0u,
+          "superseding queued request must retire without touching the committed result");
+
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    Check(!error, "boundary fixture cleanup must finish");
+}
 }
 
 int main() {
     fasticc::RecipeSaveRuntime runtime;
+
+    CheckCommitCancellationWins();
+    CheckCommitWinsCancellationCompletes();
+    CheckUndeliveredResultPayload();
+    CheckRealCommitBoundaryWithTransaction();
 
     const auto firstAuthority = runtime.BeginSubmission(L"a.jpg", 1u);
     Check(firstAuthority.generation > 0u && firstAuthority.token,

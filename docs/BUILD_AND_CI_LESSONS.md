@@ -139,3 +139,20 @@
 - Stage 2 为 RAW provenance 扩展了 `StoreCpuImage` 参数，但旧静态契约脚本仍逐字要求 4 个参数的调用字符串，导致 Gate 报 Final Architecture Acceptance 失败。
 - 静态架构契约应验证关键架构不变式（如通过 ImageCacheRuntime 写入、ViewerApp 不直接访问内部容器、RAW 携带 provenance），避免锁死函数的完整调用字面量或临时参数个数。
 - 演进生产 API 时，必须同步更新受影响的契约测试，确保 CI/Gate 整体结论真正全绿。
+
+## 已踩坑 11：PowerShell 7 启动 Windows PowerShell 时继承错误模块路径
+
+- 从 PowerShell 7 经 MSVC 环境启动 `powershell.exe -NoProfile`，继承的 `PSModulePath` 可令 Windows PowerShell 无法自动加载自带 Utility 模块，表现为既有验证脚本中的 `Get-FileHash` 不存在。此时不是产品代码或摘要验证失败。
+- 为该构建子进程显式设置 Windows PowerShell 的内置模块目录后，同一 G0 验证可通过。只修正子进程环境，不修改系统模块、注册表、用户 profile，也不删除摘要验证。
+
+## 已踩坑 12：MSVC include 输出语言不一致令 NMake 漏掉头文件依赖
+
+- 已复现：新增格式头文件修改后，`preview_probe.cpp.obj` 未重编译，独立生产路由宿主仍读取旧的 feature 值；对应 `.obj.d` 为空，`compiler_depend.make` 仅记录源 `.cpp`。构建成功和旧测试通过不能证明新头文件已经进入所有对象。
+- CMake 的 `CMAKE_*_CL_SHOWINCLUDES_PREFIX` 与编译器实际输出的语言和字节编码必须一致。本机只安装了 2052 编译器语言资源，设置 `VSLANG=1033` 不会生成英文 include 行；构建子进程使用 UTF-8 console code page 后，既有中文前缀才可正常解析。仅调整本地构建子进程和构建目录配置，无需安装语言包或修改系统语言、注册表、用户配置。
+- 修复后必须确认实际 `.obj.d` 记录受影响头文件，并重编其生产与测试消费者、运行实际行为测试；单纯改时间戳或做前置检查不能代替重编和测量。
+
+## 已踩坑 13：资源窗口按循环吞吐加权，不能代表同长窗口的时间分布
+
+- 3D Soak 的每个五分钟窗口曾将每轮观测都放入 median/P95 向量；实际窗口循环数相差最高约八倍。快时段被过度加权，窗口间吞吐变化会改变统计总体。已用确定性回归复现：低句柄状态仅占前三分之一时间、循环却快十倍时，循环中位数为 391，时间中位数为 395；交换循环速度后时间统计应保持一致。
+- 保留每轮真实加载、消费、释放 barrier、指标读取与 extrema；仅将 median/P95 统计按同一 `steady_clock` 时间网格采样。慢循环错过时间点时不复制样本补齐，不让补采突发再次改变权重；日志分别输出 cycles 与 statistics-samples，三个窗口的统计向量仍须非空。
+- 不因重分布放宽句柄 median `+2` / P95 `+4`、内存/显存阈值或增长判定，不延长 warmup 吸收晚到资源，不缩短十五分钟及三个窗口。采样回归同时检查持续多出四个句柄仍在原有失败范围；短诊断不能代替完整 Soak。

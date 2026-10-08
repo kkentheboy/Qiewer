@@ -123,6 +123,20 @@ bool EditWorkspaceRuntime::AdoptOriginalDiskPath(std::wstring path) {
     return true;
 }
 
+void EditWorkspaceRuntime::SetOriginalPreview(std::shared_ptr<DecodedImage> preview) noexcept {
+    // DecodedImage is the immutable pixel backing for the edit session. A
+    // different backing therefore starts a new preview lifetime even when the
+    // document/session identity is unchanged (for example, a prepared proxy
+    // replacing the initially decoded preview).
+    if (originalPreview_ == preview) return;
+    CancelRestoreRequest();
+    contextEpoch_.fetch_add(1u, std::memory_order_acq_rel);
+    previewGeneration_.fetch_add(1u, std::memory_order_acq_rel);
+    ClearRenderedPreviewCache();
+    (void)session_.ClearRestoreRuntimeMetadata();
+    originalPreview_ = std::move(preview);
+}
+
 void EditWorkspaceRuntime::TruncateRecipe(std::size_t operationCount) {
     if (recipe_.operations.size() <= operationCount) return;
     recipe_.operations.resize(operationCount);
@@ -165,23 +179,47 @@ void EditWorkspaceRuntime::SetClosing(bool closing) {
     if (closing) CancelRestoreRequest();
 }
 
+EditWorkspaceRuntime::RestoreRequestToken EditWorkspaceRuntime::BeginRestoreRequest() noexcept {
+    return BeginRestoreRequest(contextEpoch_.load(std::memory_order_acquire));
+}
+
 EditWorkspaceRuntime::RestoreRequestToken EditWorkspaceRuntime::BeginRestoreRequest(
     std::uint64_t sourceRevision) noexcept {
+    // Publish the active marker last so a worker cannot observe a partially
+    // initialized request while the UI replaces an existing one.
+    restoreRequestActive_.store(false, std::memory_order_release);
     const std::uint64_t generation = restoreGeneration_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     const std::uint64_t requestId = activeRestoreRequestId_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     activeRestoreSourceRevision_.store(sourceRevision, std::memory_order_release);
+    restoreRequestActive_.store(true, std::memory_order_release);
     return RestoreRequestToken{requestId, generation, sourceRevision};
 }
 
 void EditWorkspaceRuntime::CancelRestoreRequest() noexcept {
+    restoreRequestActive_.store(false, std::memory_order_release);
     restoreGeneration_.fetch_add(1u, std::memory_order_acq_rel);
     activeRestoreRequestId_.store(0u, std::memory_order_release);
     activeRestoreSourceRevision_.store(0u, std::memory_order_release);
 }
 
+bool EditWorkspaceRuntime::CompleteRestoreRequest(
+    const RestoreRequestToken& token) noexcept {
+    // Completion is a UI-owner operation. Worker threads only call the
+    // atomic-only IsRestoreRequestCurrent() predicate; Begin/Cancel/Complete
+    // are serialized by the existing workspace owner.
+    if (!IsRestoreRequestCurrent(token)) return false;
+    restoreRequestActive_.store(false, std::memory_order_release);
+    activeRestoreRequestId_.store(0u, std::memory_order_release);
+    activeRestoreSourceRevision_.store(0u, std::memory_order_release);
+    return true;
+}
+
 bool EditWorkspaceRuntime::IsRestoreRequestCurrent(
     const RestoreRequestToken& token) const noexcept {
-    return active_ && !closing_.load(std::memory_order_acquire) && token.Valid() &&
+    // This method is called by Restore workers. Workspace/session fields are
+    // UI-owned and may be changing concurrently; currentness here is strictly
+    // the atomic request identity published by the runtime owner.
+    return restoreRequestActive_.load(std::memory_order_acquire) && token.Valid() &&
         token.generation == restoreGeneration_.load(std::memory_order_acquire) &&
         token.requestId == activeRestoreRequestId_.load(std::memory_order_acquire) &&
         token.sourceRevision == activeRestoreSourceRevision_.load(std::memory_order_acquire);
@@ -191,7 +229,11 @@ bool EditWorkspaceRuntime::CanCommitRestore(
     const RestoreRequestToken& token,
     const std::wstring& sourcePath) const noexcept {
     if (!IsRestoreRequestCurrent(token)) return false;
-    return sourcePath_ == sourcePath && token.sourceRevision == recipe_.revision;
+    // This is the UI-owner boundary. Revalidate the mutable session/workspace
+    // identity and the original-preview lifetime before accepting worker data.
+    return active_ && session_.Active() && !closing_.load(std::memory_order_acquire) &&
+        sourcePath_ == sourcePath &&
+        token.sourceRevision == contextEpoch_.load(std::memory_order_acquire);
 }
 
 RenderedPreviewCacheKey EditWorkspaceRuntime::MakePreviewKey(std::uint32_t stageOrVariant) const {

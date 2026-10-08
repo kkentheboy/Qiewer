@@ -66,7 +66,20 @@ public:
         OcrRequestContext context,
         OcrResult result)>;
 
-    OcrController();
+    // The production controller leaves these hooks empty and uses the Windows
+    // OCR adapter.  Tests can provide a finite recognizer and failure hooks so
+    // registration/launch/terminal paths are exercised without WinRT or
+    // network work.  The hooks do not own controller state or worker threads.
+    struct TestingHooks {
+        std::function<OcrResult(
+            const std::wstring& imagePath,
+            const std::atomic<bool>& cancelled)> localRecognize;
+        std::function<void()> beforeLocalWorkerRegistration;
+        std::function<void()> beforeLocalWorkerLaunch;
+        std::function<void()> afterLocalWorkerLaunch;
+    };
+
+    explicit OcrController(TestingHooks hooks = {});
     ~OcrController();
 
     OcrController(const OcrController&) = delete;
@@ -93,6 +106,12 @@ private:
     TencentOcrClient client_;
     std::vector<LocalWorkerRecord> localWorkers_;
     std::shared_ptr<std::atomic<bool>> currentLocalCancel_;
+    std::function<OcrResult(
+        const std::wstring& imagePath,
+        const std::atomic<bool>& cancelled)> localRecognize_;
+    std::function<void()> beforeLocalWorkerRegistration_;
+    std::function<void()> beforeLocalWorkerLaunch_;
+    std::function<void()> afterLocalWorkerLaunch_;
     std::atomic<bool> running_{false};
     std::atomic<OcrState> state_{OcrState::Idle};
     std::atomic<std::uint64_t> requestEpoch_{0u};

@@ -1,6 +1,8 @@
 #include "restore_engine.h"
 #include "../third_party/restore_sdk/include/restore_sdk.h"
 
+#include <opencv2/core.hpp>
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>

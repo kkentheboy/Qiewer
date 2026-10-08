@@ -1,4 +1,5 @@
 #include "qiewer_preview_route.h"
+#include <qiewer_preview/format_catalogue.h>
 
 namespace qiewer::integration {
 
@@ -44,11 +45,13 @@ BrowseDecision DecideBrowseRoute(const std::wstring& path, bool fastNavigation) 
 }
 
 bool ShouldRunSequenceDetection(const std::wstring& path) {
-    const auto ext = qiewer::preview::ProbeExtensionOnly(path);
     // Only host-raster 2D images participate in Qiewer sequence detection. Model3D
     // is a standalone single-file viewer, while PreviewCore-only 2D formats keep
-    // ordinary folder navigation but are not sequence candidates.
-    return ext.browsePolicy == qiewer::preview::BrowseLoadPolicy::HostRaster;
+    // ordinary folder navigation but are not sequence candidates. SVG's Shell
+    // raster is browseable without adding source-pixel sequence authority.
+    return qiewer::preview::HasFormatFeature(
+        qiewer::preview::DescribeFormat(path).features,
+        qiewer::preview::FormatFeature::SequenceCandidate);
 }
 
 } // namespace qiewer::integration

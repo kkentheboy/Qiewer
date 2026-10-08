@@ -1,10 +1,12 @@
 #pragma once
 
-#include <opencv2/core.hpp>
-
 #include <functional>
 #include <memory>
 #include <string>
+
+namespace cv {
+class Mat;
+}
 
 namespace fasticc {
 

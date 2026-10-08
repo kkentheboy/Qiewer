@@ -667,32 +667,40 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
             }
             CloseHandle(empty);
         }
-        struct Field { const wchar_t* section; const wchar_t* key; };
-        static constexpr std::array<Field, 43> fields = {{
-            {L"Playback", L"DefaultFps"}, {L"Playback", L"AutoLoop"}, {L"Editing", L"CropJpegQuality"},
-            {L"Compression", L"QuickJpegQuality"}, {L"Compression", L"QuickPngQuality"}, {L"Editing", L"OverwriteOriginal"},
-            {L"Editing", L"RotateAutoSave"}, {L"Viewing", L"AutoFit"}, {L"Viewing", L"FileDetailsHidden"}, {L"Viewing", L"ToolbarShowOnStartup"},
-            {L"Viewing", L"ToolbarAutoHideEnabled"}, {L"Viewing", L"ToolbarAutoHideSeconds"}, {L"Interaction", L"RightMouseGestures"},
-            {L"Interaction", L"ShowGestureResultHint"}, {L"Interaction", L"PreserveTemporaryGroup"}, {L"Interaction", L"CompareDefaultSync"},
-            {L"Viewing", L"RememberZoomMode"}, {L"Interaction", L"ConfirmDelete"}, {L"Interaction", L"AutoRefreshExternalChanges"},
-            {L"Viewing", L"UiAnimations"}, {L"Window", L"StartMaximized"}, {L"Session", L"OpenLastOnStartup"},
-            {L"Editing", L"AutoSaveEdits"}, {L"Editing", L"ReplaceSourceAfterFormatChange"}, {L"Editing", L"ChromaLastCombineMode"},
-            {L"Editing", L"StaticEditorExecutable"}, {L"Editing", L"RawEditorExecutable"}, {L"Editing", L"PsdEditorExecutable"},
-            {L"Editing", L"AiEditorExecutable"}, {L"Editing", L"EditorAutoDetectionCompleted"}, {L"Session", L"LastViewedPath"},
-            {L"Window", L"NormalPlacementValid"}, {L"Window", L"NormalLeft"}, {L"Window", L"NormalTop"},
-            {L"Window", L"NormalWidth"}, {L"Window", L"NormalHeight"}, {L"Window", L"NormalDpi"},
-            {L"OCR", L"SecretId"}, {L"OCR", L"SecretKey"}, {L"General", L"PreferRasterCompanion"},
-            {L"General", L"DefaultsRevision"}, {L"General", L"AssociationExtensionMask"}, {L"Performance", L"Reserved"}
-        }};
+        // EncodeSettingsIni is the single source for the fields owned by this
+        // store.  Keep the existing file as the base so keys owned by newer or
+        // older versions survive, then overwrite each encoded field in place.
+        // Shortcuts remain a validated group: when the caller did not edit that
+        // group, leave even a malformed on-disk group untouched for diagnosis
+        // and an explicit repair.
+        const std::wstring encoded = SerializeSettingsIni(document);
+        std::wstring section;
         bool ok = true;
-        for (const Field& field : fields) {
-            if (std::wstring_view(field.section) == L"Performance") continue;
-            const std::wstring value = document.Get(field.section, field.key);
-            if (!WritePrivateProfileStringW(field.section, field.key, value.c_str(), temporary.c_str())) {
-                lastError_ = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
-                ok = false;
-                break;
+        std::size_t cursor = 0u;
+        while (ok && cursor <= encoded.size()) {
+            const std::size_t end = encoded.find_first_of(L"\r\n", cursor);
+            const std::wstring line = Trim(std::wstring_view(encoded).substr(cursor,
+                end == std::wstring::npos ? encoded.size() - cursor : end - cursor));
+            if (!line.empty() && line.front() == L'[' && line.back() == L']' && line.size() >= 3u) {
+                section = Trim(std::wstring_view(line).substr(1u, line.size() - 2u));
+            } else if (!line.empty() && !section.empty()) {
+                const std::size_t equals = line.find(L'=');
+                if (equals != std::wstring::npos && equals != 0u) {
+                    const std::wstring key = Trim(std::wstring_view(line).substr(0u, equals));
+                    if (!key.empty() && NormalizeIniToken(section) != L"shortcuts") {
+                        const std::wstring value = line.substr(equals + 1u);
+                        if (!WritePrivateProfileStringW(section.c_str(), key.c_str(), value.c_str(),
+                                temporary.c_str())) {
+                            lastError_ = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
             }
+            if (end == std::wstring::npos) break;
+            cursor = end + 1u;
+            if (encoded[end] == L'\r' && cursor < encoded.size() && encoded[cursor] == L'\n') ++cursor;
         }
         if (ok && (shortcutGroupChanged || !settingsFileExists)) {
             for (const auto& definition : kShortcutDefinitions) {

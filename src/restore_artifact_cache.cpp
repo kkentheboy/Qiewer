@@ -81,7 +81,8 @@ bool HasAnimationPayload(const DecodedImage& image) noexcept {
         !image.animationDelaysMs.empty();
 }
 
-std::uint64_t DecodedImageFingerprint(const std::shared_ptr<DecodedImage>& image) noexcept {
+std::uint64_t DecodedImageFingerprint(
+    const std::shared_ptr<const DecodedImage>& image) noexcept {
     if (!image) return 0u;
     Fnv1a64 fingerprint;
     fingerprint.AddU64(image->width);
@@ -94,7 +95,7 @@ std::uint64_t DecodedImageFingerprint(const std::shared_ptr<DecodedImage>& image
 }
 
 std::shared_ptr<const DecodedImage> FreezeDecodedImage(
-    const std::shared_ptr<DecodedImage>& source) {
+    const std::shared_ptr<const DecodedImage>& source) {
     return source ? std::make_shared<const DecodedImage>(*source) : nullptr;
 }
 
@@ -138,8 +139,8 @@ std::shared_ptr<const RestoreArtifact> RestoreArtifactCache::Find(
 
 RestoreArtifactRef RestoreArtifactCache::Store(
     const RestoreArtifactKey& key,
-    std::shared_ptr<DecodedImage> luminance,
-    std::shared_ptr<DecodedImage> color,
+    std::shared_ptr<const DecodedImage> luminance,
+    std::shared_ptr<const DecodedImage> color,
     bool* determinismMismatch) {
     if (determinismMismatch) *determinismMismatch = false;
     // Restore artifacts are static-image payloads. Animation frames belong to

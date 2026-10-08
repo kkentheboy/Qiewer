@@ -11,6 +11,9 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 
 namespace {
 
@@ -37,6 +40,33 @@ OcrResult WaitForResult(TencentOcrClient& client, const std::wstring& path) {
     return future.get();
 }
 
+OcrResult FiniteLocalResult(
+    const std::wstring&,
+    const std::atomic<bool>& cancelled) {
+    OcrResult result;
+    if (cancelled.load(std::memory_order_acquire)) {
+        result.errorKind = OcrErrorKind::Cancelled;
+        return result;
+    }
+    result.success = true;
+    result.errorKind = OcrErrorKind::None;
+    result.text = L"finite local worker";
+    result.lines.push_back(result.text);
+    return result;
+}
+
+OcrResult CancelAwareLocalResult(
+    const std::wstring& path,
+    const std::atomic<bool>& cancelled) {
+    while (!cancelled.load(std::memory_order_acquire)) {
+        Sleep(1u);
+    }
+    OcrResult result;
+    result.errorKind = OcrErrorKind::Cancelled;
+    result.errorCode = path;
+    return result;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -60,6 +90,101 @@ int main(int argc, char** argv) {
     emptySettings.ocrSecretKey = L"secret-example";
     ok &= Check(CheckOcrConfiguration(LoadOcrConfiguration(emptySettings)) == OcrConfigState::Ready,
         "settings reports complete OCR credentials");
+
+    const OcrConfiguration localConfiguration{OcrEngine::WindowsLocal, {}};
+    const OcrRequestContext localContext{L"finite-local.jpg", L"source.jpg", 1u, false};
+    {
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = FiniteLocalResult;
+        hooks.beforeLocalWorkerRegistration = [] {
+            throw std::runtime_error("injected registration allocation failure");
+        };
+        OcrController controller(std::move(hooks));
+        std::uint64_t requestId = 0u;
+        const OcrRequestStart start = controller.Start(localContext, localConfiguration, {}, &requestId);
+        ok &= Check(start == OcrRequestStart::Failed && requestId == 0u,
+            "local worker registration failure returns Failed without a joinable stack thread");
+    }
+    {
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = FiniteLocalResult;
+        hooks.beforeLocalWorkerLaunch = [] {
+            throw std::runtime_error("injected worker launch failure");
+        };
+        OcrController controller(std::move(hooks));
+        const OcrRequestStart start = controller.Start(localContext, localConfiguration, {});
+        ok &= Check(start == OcrRequestStart::Failed,
+            "local worker launch failure rolls back the registered slot");
+    }
+    {
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = CancelAwareLocalResult;
+        hooks.afterLocalWorkerLaunch = [] {
+            throw std::runtime_error("injected post-launch registration failure");
+        };
+        OcrController controller(std::move(hooks));
+        const OcrRequestStart start = controller.Start(localContext, localConfiguration, {});
+        ok &= Check(start == OcrRequestStart::Failed,
+            "post-launch registration failure cancels and joins the finite worker");
+    }
+    {
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = FiniteLocalResult;
+        OcrController controller(std::move(hooks));
+        std::atomic<bool> callbackEntered{false};
+        const std::filesystem::path callbackCleanupPath =
+            std::filesystem::temp_directory_path() / L"qiewer_ocr_local_worker_test.tmp";
+        {
+            std::ofstream output(callbackCleanupPath, std::ios::binary | std::ios::trunc);
+            output << "temporary OCR input";
+        }
+        const OcrRequestStart first = controller.Start(
+            OcrRequestContext{callbackCleanupPath.wstring(), L"source.jpg", 1u, true},
+            localConfiguration,
+            [&callbackEntered](std::uint64_t, OcrRequestContext, OcrResult) {
+                callbackEntered.store(true, std::memory_order_release);
+                throw std::runtime_error("injected completion failure");
+            });
+        ok &= Check(first == OcrRequestStart::Started,
+            "finite local adapter starts before completion failure injection");
+        for (int attempt = 0; attempt < 200 &&
+                !callbackEntered.load(std::memory_order_acquire); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ok &= Check(callbackEntered.load(std::memory_order_acquire),
+            "completion failure injection reaches the worker callback");
+        for (int attempt = 0; attempt < 200 &&
+                std::filesystem::exists(callbackCleanupPath); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ok &= Check(!std::filesystem::exists(callbackCleanupPath),
+            "completion exception still retires the temporary OCR image");
+        std::error_code callbackCleanupError;
+        std::filesystem::remove(callbackCleanupPath, callbackCleanupError);
+        const OcrRequestStart retry = controller.Start(localContext, localConfiguration, {});
+        ok &= Check(retry == OcrRequestStart::Started,
+            "completion exception does not leave the controller Busy or terminate the process");
+        controller.Cancel();
+    }
+    {
+        OcrController::TestingHooks hooks;
+        hooks.localRecognize = CancelAwareLocalResult;
+        OcrController controller(std::move(hooks));
+        const OcrRequestStart first = controller.Start(
+            OcrRequestContext{L"cancel-first.jpg", L"source.jpg", 2u, false},
+            localConfiguration, {});
+        ok &= Check(first == OcrRequestStart::Started, "cancel/new-request first local worker starts");
+        controller.Cancel();
+        const OcrRequestStart second = controller.Start(
+            OcrRequestContext{L"cancel-second.jpg", L"source.jpg", 3u, false},
+            localConfiguration, {});
+        ok &= Check(second == OcrRequestStart::Started,
+            "a new local request starts after cancellation while the old worker unwinds");
+        const OcrRequestStart overlap = controller.Start(localContext, localConfiguration, {});
+        ok &= Check(overlap == OcrRequestStart::Busy,
+            "a stale local callback cannot clear Busy for the replacement epoch");
+        controller.Cancel();
+    }
 
     TencentOcrCredentials credentials{L"AKIDEXAMPLE", L"SECRETEXAMPLE"};
     std::string authorization;

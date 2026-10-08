@@ -1,10 +1,15 @@
 #include "ocr_controller.h"
 
+#include <windows.h>
+
 #include <algorithm>
+#include <cstddef>
 #include <cwctype>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <sstream>
+#include <utility>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Imaging.h>
@@ -114,7 +119,11 @@ OcrConfigState CheckOcrConfiguration(const OcrConfiguration& configuration) noex
     return OcrConfigState::Ready;
 }
 
-OcrController::OcrController() = default;
+OcrController::OcrController(TestingHooks hooks)
+    : localRecognize_(std::move(hooks.localRecognize)),
+      beforeLocalWorkerRegistration_(std::move(hooks.beforeLocalWorkerRegistration)),
+      beforeLocalWorkerLaunch_(std::move(hooks.beforeLocalWorkerLaunch)),
+      afterLocalWorkerLaunch_(std::move(hooks.afterLocalWorkerLaunch)) {}
 
 void OcrController::ReapLocalWorkers() {
     for (auto it = localWorkers_.begin(); it != localWorkers_.end();) {
@@ -170,34 +179,106 @@ OcrRequestStart OcrController::Start(
     const std::uint64_t epoch = requestEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     if (configuration.engine == OcrEngine::WindowsLocal) {
         ReapLocalWorkers();
-        auto cancel = std::make_shared<std::atomic<bool>>(false);
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        currentLocalCancel_ = cancel;
-        state_.store(OcrState::Requesting, std::memory_order_release);
         const std::uint64_t id = epoch;
         if (requestId) *requestId = id;
+        const std::size_t registrationIndex = localWorkers_.size();
+        std::shared_ptr<std::atomic<bool>> cancel;
+        std::shared_ptr<std::atomic<bool>> done;
+        std::shared_ptr<OcrRequestContext> cleanupContext;
         try {
-            LocalWorkerRecord worker{};
+            // Claim a vector slot before starting the thread.  If this
+            // allocation fails, no joinable local object is left on the stack
+            // for unwinding to destroy (which would call std::terminate()).
+            if (beforeLocalWorkerRegistration_) beforeLocalWorkerRegistration_();
+            cancel = std::make_shared<std::atomic<bool>>(false);
+            done = std::make_shared<std::atomic<bool>>(false);
+            // Keep a pre-registered owning copy for exceptional completion
+            // and no-callback paths. The worker never allocates while trying
+            // to retire a temporary input file.
+            cleanupContext = std::make_shared<OcrRequestContext>(context);
+            currentLocalCancel_ = cancel;
+            state_.store(OcrState::Requesting, std::memory_order_release);
+            localWorkers_.emplace_back();
+            LocalWorkerRecord& worker = localWorkers_.back();
             worker.cancel = cancel;
             worker.done = done;
-            worker.thread = std::thread([this, id, epoch, cancel, done,
+
+            if (beforeLocalWorkerLaunch_) beforeLocalWorkerLaunch_();
+            worker.thread = std::thread([this, id, epoch, cancel, done, cleanupContext,
                 context = std::move(context), completion = std::move(completion)]() mutable {
-                OcrResult result = RecognizeWindowsLocalSync(context.imagePath, *cancel);
-                if (requestEpoch_.load(std::memory_order_acquire) == epoch) {
-                    state_.store(OcrState::ShowingResult, std::memory_order_release);
-                    running_.store(false, std::memory_order_release);
-                    state_.store(OcrState::Idle, std::memory_order_release);
+                auto finishCurrentRequest = [this, epoch]() noexcept {
+                    if (requestEpoch_.load(std::memory_order_acquire) == epoch) {
+                        state_.store(OcrState::ShowingResult, std::memory_order_release);
+                        running_.store(false, std::memory_order_release);
+                        state_.store(OcrState::Idle, std::memory_order_release);
+                    }
+                };
+                const auto cleanupTemporaryImage = [cleanupContext]() noexcept {
+                    if (cleanupContext && cleanupContext->deleteImageAfterRequest &&
+                        !cleanupContext->imagePath.empty()) {
+                        DeleteFileW(cleanupContext->imagePath.c_str());
+                    }
+                };
+
+                try {
+                    OcrResult result;
+                    try {
+                        if (localRecognize_) {
+                            result = localRecognize_(context.imagePath, *cancel);
+                        } else {
+                            result = RecognizeWindowsLocalSync(context.imagePath, *cancel);
+                        }
+                    } catch (const std::bad_alloc&) {
+                        result.errorKind = OcrErrorKind::Internal;
+                        result.errorCode = L"OutOfMemory";
+                        result.errorMessage = L"Windows 本地 OCR 请求内存不足。";
+                    } catch (...) {
+                        result.errorKind = OcrErrorKind::Internal;
+                        result.errorCode = L"InternalError";
+                        result.errorMessage = L"Windows 本地 OCR 初始化或识别失败。";
+                    }
+
+                    finishCurrentRequest();
+                    if (completion) {
+                        try {
+                            completion(id, std::move(context), std::move(result));
+                        } catch (...) {
+                            // A completion is a transport boundary.  Its
+                            // exception must not terminate this worker or
+                            // strand a temporary OCR image; the controller
+                            // performs the same cleanup the normal callback
+                            // owns, then marks the worker terminal below.
+                            cleanupTemporaryImage();
+                        }
+                    } else {
+                        cleanupTemporaryImage();
+                    }
+                } catch (...) {
+                    // Cover allocation and adapter exceptions that occur while
+                    // constructing a fallback result or invoking cleanup.
+                    // The worker still has to retire its request and become
+                    // joinable for the owner to reap safely.
+                    cleanupTemporaryImage();
+                    finishCurrentRequest();
                 }
-                if (completion) completion(id, std::move(context), std::move(result));
                 done->store(true, std::memory_order_release);
             });
-            localWorkers_.push_back(std::move(worker));
+            // This hook deliberately runs after launch.  A thrown registration
+            // failure therefore exercises cancel+join of an already-running
+            // worker, rather than relying on a reserve-size guess.
+            if (afterLocalWorkerLaunch_) afterLocalWorkerLaunch_();
             return OcrRequestStart::Started;
         } catch (...) {
-            cancel->store(true, std::memory_order_release);
+            if (cancel) cancel->store(true, std::memory_order_release);
+            if (registrationIndex < localWorkers_.size()) {
+                LocalWorkerRecord& worker = localWorkers_[registrationIndex];
+                if (worker.thread.joinable()) worker.thread.join();
+                localWorkers_.erase(localWorkers_.begin() + static_cast<std::ptrdiff_t>(registrationIndex));
+            }
             currentLocalCancel_.reset();
             running_.store(false, std::memory_order_release);
             state_.store(OcrState::Idle, std::memory_order_release);
+            if (requestId) *requestId = 0u;
             return OcrRequestStart::Failed;
         }
     }

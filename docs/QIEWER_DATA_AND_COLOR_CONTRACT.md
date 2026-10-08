@@ -39,6 +39,20 @@ Empty profile identity is allowed for legacy adapters that cannot reconstruct an
 
 A rendition is result data. It does not own the generation or request lifecycle.
 
+Extension-only browse classification is derived from
+`external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h`
+by both the host image policy and PreviewCore probe. PDF remains under the
+document authority. A recognized extension does not prove codec availability,
+successful pixel decode, or Native quality. SVG retains the existing Shell
+rendition path; its output cannot invent source-pixel dimensions or satisfy the
+ordinary raster ViewportReady/Native contract. Its browse route does not admit
+sequence detection; the shared catalogue carries that existing boundary.
+
+For Sequence, a request's proxy route is not proof of pixel quality. Decoded
+dimensions and full/native provenance decide whether CPU/GPU pixels satisfy
+the current edge demand. A retained low-quality frame can display as fallback
+while the existing Sequence owner requests and replaces it with better pixels.
+
 A higher-quality replay of the same raster edit state is still rendition data.
 It cannot create a document checkpoint or change the saved-state comparison.
 Raster action/history and normalized crop/flip semantics belong to the existing
@@ -208,3 +222,12 @@ specialized format/detail policies retain their existing feedback routes.
 Viewport Ready performs the existing ICC/display preparation. `icc` wall-time
 percentiles and `icc_thread_cpu` thread CPU totals in existing diagnostics measure
 work, including parallel ICC tasks; they do not grant quality or commit eligibility.
+
+A bounded JPEG Fit request applies the same aspect-correct viewport bound to
+the final working raster, not only to reduced-IDCT selection. A fast IDCT rung
+may return Native-sized pixels when its smaller rung cannot cover the viewport;
+the existing preview resampler then produces the requested Fit rendition before
+monitor preparation and cache admission. Preserve oriented source dimensions,
+ICC outcome, cancellation and the separate Native/detail slot. Edge-zero requests
+remain full-resolution, and oversized Native payloads do not become speculative
+Fit cache hits merely because this bounded decode has already run.

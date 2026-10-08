@@ -253,6 +253,26 @@ FileIdentityRecord QueryFileIdentity(
     return record;
 }
 
+FileIdentityRecord QueryFileHandleIdentity(HANDLE file) noexcept {
+    FileIdentityRecord record;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (file == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return record;
+    record.fileIndex = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+    if (!record.fileIndex) return record;
+    record.fileSize = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32u) | info.nFileSizeLow;
+    record.lastWrite = info.ftLastWriteTime;
+    record.volumeSerialNumber = info.dwVolumeSerialNumber;
+    record.hasStableFileId = true;
+    FILE_BASIC_INFO basic{};
+    if (GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        record.changeTime = basic.ChangeTime.QuadPart;
+        record.hasChangeTime = true;
+    }
+    record.valid = true;
+    return record;
+}
+
 std::wstring FormatFileIdentityPerformanceSummary() noexcept {
     try {
         const auto& counters = IdentityPerf();

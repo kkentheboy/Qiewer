@@ -1,5 +1,13 @@
 # Qiewer Process Boundary
 
+Temporary-group store access keeps the existing bounded named-mutex wait.
+Lock contention is a typed `Busy` result, never a valid empty store. Read,
+parse and unsupported-version failures similarly prohibit mutation, so another
+process's store cannot be replaced because the current process could not read
+it. Controlled GUI checks redirect both store and mutex identity to their
+project-local test root/process; production persistence retains its original
+location and synchronization owner.
+
 Status: **Current**. Process isolation changes execution location, never business authority by itself.
 
 ## 1. Common wire contract
@@ -82,7 +90,15 @@ Worker side:
 - model protocol supports load/stage/activate, environment, control, release and shutdown;
 - rendered surfaces are returned through a DXGI shared NT handle + `ResourceLease`.
 
-`ModelWorkerClient` resets a broken worker/pipe; later work may launch it again. A worker exit cannot make an old generation current.
+`ModelWorkerClient` correlates each Result/Error/SurfaceReady response with the
+existing request id and carried generation, and validates its response type,
+bounded payload and status. A completely consumed backend error leaves the
+channel usable. Transport failure or protocol corruption retires the entire
+channel through the existing worker reset; it never drains an untrusted size or
+guesses another frame boundary. Later work may launch the worker again. Error
+text is diagnostic only and cannot decide reset. A worker exit cannot make an
+old generation current, and an unvalidated wire handle is never adopted or
+closed as though it were a client-owned resource.
 
 ## 6. Ordinary PDF worker
 

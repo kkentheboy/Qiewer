@@ -1210,6 +1210,303 @@ void TestParallelForNestedStarvation() {
     }
 }
 
+void TestParallelForFailureInjection() {
+    using namespace fasticc;
+    const auto waitFor = [](auto&& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();
+        }
+        return true;
+    };
+
+    // A submitted child captures the caller's fn reference and remains in
+    // flight while another thread shuts the pool down. The owner is paused
+    // before its next Submit, so the main test thread can prove that Submit
+    // rejects while the child is still held. The owner then observes the
+    // rejection and must remain blocked until that child is released.
+    {
+        ThreadPool pool(3u);
+        std::atomic<int> ownerChecks{0};
+        std::atomic<bool> allowSubmitContinuation{false};
+        std::atomic<bool> ownerSubmitAttempted{false};
+        std::atomic<bool> childReady{false};
+        std::atomic<bool> releaseChild{false};
+        std::atomic<bool> childFinished{false};
+        std::atomic<bool> ownerChildFinishedBeforeReturn{false};
+        std::atomic<bool> shutdownStarted{false};
+        std::atomic<bool> shutdownFinished{false};
+        std::atomic<bool> childHeldWhenSubmitRejected{false};
+        std::atomic<bool> ownerCaughtSubmitFailure{false};
+        std::promise<bool> ownerPromise;
+        std::future<bool> ownerFuture = ownerPromise.get_future();
+        std::thread owner([&]() {
+            try {
+                const bool completed = ParallelFor(
+                    0u, 300u, 10u,
+                    [&](std::size_t first, std::size_t) {
+                        if (first != 0u) return;
+                        childReady.store(true, std::memory_order_release);
+                        while (!releaseChild.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        childFinished.store(true, std::memory_order_release);
+                    },
+                    [&]() {
+                        if (pool.IsCurrentWorker()) return false;
+                        const int check = ownerChecks.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        if (check == 3) {
+                            while (!allowSubmitContinuation.load(std::memory_order_acquire)) {
+                                std::this_thread::yield();
+                            }
+                            ownerSubmitAttempted.store(true, std::memory_order_release);
+                        }
+                        return false;
+                    },
+                    TaskPriority::Normal, &pool);
+                ownerChildFinishedBeforeReturn.store(
+                    childFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(!completed);
+            } catch (const std::runtime_error& error) {
+                const bool expected = std::string(error.what()) == "thread pool is stopping";
+                ownerCaughtSubmitFailure.store(expected, std::memory_order_release);
+                ownerChildFinishedBeforeReturn.store(
+                    childFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(expected);
+            } catch (...) {
+                ownerChildFinishedBeforeReturn.store(
+                    childFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(false);
+            }
+        });
+        std::thread shutdownThread;
+
+        bool orchestrationFailed = false;
+        if (!waitFor([&]() { return childReady.load(std::memory_order_acquire); })) {
+            orchestrationFailed = true;
+        } else {
+            try {
+                shutdownThread = std::thread([&]() {
+                    shutdownStarted.store(true, std::memory_order_release);
+                    pool.Shutdown(true);
+                    shutdownFinished.store(true, std::memory_order_release);
+                });
+            } catch (...) {
+                orchestrationFailed = true;
+            }
+            if (!orchestrationFailed &&
+                !waitFor([&]() { return shutdownStarted.load(std::memory_order_acquire); })) {
+                orchestrationFailed = true;
+            }
+            bool submitRejected = false;
+            if (!orchestrationFailed) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!submitRejected && std::chrono::steady_clock::now() < deadline) {
+                    try {
+                        (void)pool.Submit([]() {});
+                    } catch (const std::runtime_error& error) {
+                        submitRejected = std::string(error.what()) == "thread pool is stopping";
+                    } catch (...) {
+                        orchestrationFailed = true;
+                        break;
+                    }
+                    if (!submitRejected) std::this_thread::yield();
+                }
+                childHeldWhenSubmitRejected.store(
+                    submitRejected && !childFinished.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                if (!submitRejected) orchestrationFailed = true;
+                allowSubmitContinuation.store(true, std::memory_order_release);
+                if (!orchestrationFailed &&
+                    !waitFor([&]() { return ownerSubmitAttempted.load(std::memory_order_acquire); })) {
+                    orchestrationFailed = true;
+                }
+                if (!orchestrationFailed &&
+                    ownerFuture.wait_for(std::chrono::milliseconds(40)) !=
+                        std::future_status::timeout) {
+                    orchestrationFailed = true;
+                }
+            } else {
+                allowSubmitContinuation.store(true, std::memory_order_release);
+            }
+        }
+
+        allowSubmitContinuation.store(true, std::memory_order_release);
+        releaseChild.store(true, std::memory_order_release);
+        if (owner.joinable()) owner.join();
+        if (shutdownThread.joinable()) shutdownThread.join();
+
+        bool ownerReportedExpected = false;
+        try {
+            ownerReportedExpected = ownerFuture.get();
+        } catch (...) {
+            orchestrationFailed = true;
+        }
+        CHECK(!orchestrationFailed);
+        CHECK(ownerReportedExpected);
+        CHECK(ownerCaughtSubmitFailure.load(std::memory_order_acquire));
+        CHECK(ownerChecks.load(std::memory_order_acquire) == 3);
+        CHECK(childHeldWhenSubmitRejected.load(std::memory_order_acquire));
+        CHECK(ownerChildFinishedBeforeReturn.load(std::memory_order_acquire));
+        CHECK(shutdownFinished.load(std::memory_order_acquire));
+    }
+
+    // One child reports an exception while a sibling remains held. The owner
+    // thread must remain blocked until the sibling is released and joined;
+    // the return-side flag is recorded by that owner before its promise is
+    // fulfilled so a later coordinator cannot mask an early return.
+    {
+        ThreadPool pool(2u);
+        std::atomic<bool> throwStarted{false};
+        std::atomic<bool> heldStarted{false};
+        std::atomic<bool> releaseHeld{false};
+        std::atomic<bool> heldFinished{false};
+        std::atomic<bool> sawThrowWithSiblingHeld{false};
+        std::atomic<bool> ownerChildFinishedBeforeReturn{false};
+        std::promise<bool> ownerPromise;
+        std::future<bool> ownerFuture = ownerPromise.get_future();
+        std::thread owner([&]() {
+            try {
+                (void)ParallelFor(
+                    0u, 100u, 10u,
+                    [&](std::size_t first, std::size_t) {
+                        if (first == 0u) {
+                            throwStarted.store(true, std::memory_order_release);
+                            throw std::runtime_error("parallel task failure injection");
+                        }
+                        heldStarted.store(true, std::memory_order_release);
+                        while (!releaseHeld.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        heldFinished.store(true, std::memory_order_release);
+                    },
+                    {}, TaskPriority::Normal, &pool);
+                ownerChildFinishedBeforeReturn.store(
+                    heldFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(false);
+            } catch (const std::runtime_error& error) {
+                const bool expected = std::string(error.what()) ==
+                    "parallel task failure injection";
+                ownerChildFinishedBeforeReturn.store(
+                    heldFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(expected);
+            } catch (...) {
+                ownerChildFinishedBeforeReturn.store(
+                    heldFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(false);
+            }
+        });
+
+        bool orchestrationFailed = false;
+        if (!waitFor([&]() {
+                return throwStarted.load(std::memory_order_acquire) &&
+                    heldStarted.load(std::memory_order_acquire);
+            })) {
+            orchestrationFailed = true;
+        } else {
+            sawThrowWithSiblingHeld.store(
+                !heldFinished.load(std::memory_order_acquire), std::memory_order_release);
+            if (ownerFuture.wait_for(std::chrono::milliseconds(40)) !=
+                std::future_status::timeout) {
+                orchestrationFailed = true;
+            }
+        }
+
+        releaseHeld.store(true, std::memory_order_release);
+        if (owner.joinable()) owner.join();
+        bool ownerReportedExpected = false;
+        try {
+            ownerReportedExpected = ownerFuture.get();
+        } catch (...) {
+            orchestrationFailed = true;
+        }
+        CHECK(!orchestrationFailed);
+        CHECK(ownerReportedExpected);
+        CHECK(sawThrowWithSiblingHeld.load(std::memory_order_acquire));
+        CHECK(ownerChildFinishedBeforeReturn.load(std::memory_order_acquire));
+        CHECK(heldFinished.load(std::memory_order_acquire));
+    }
+
+    // Cancellation is requested on the owner's third check, after one child
+    // has been submitted and held. The owner must not return while that
+    // in-flight child is still held, and its return-side flag records the
+    // join ordering directly.
+    {
+        ThreadPool pool(2u);
+        std::atomic<int> ownerChecks{0};
+        std::atomic<bool> childStarted{false};
+        std::atomic<bool> releaseChild{false};
+        std::atomic<bool> cancelRequested{false};
+        std::atomic<bool> childFinished{false};
+        std::atomic<bool> sawInFlightAtCancel{false};
+        std::atomic<bool> ownerChildFinishedBeforeReturn{false};
+        std::promise<bool> ownerPromise;
+        std::future<bool> ownerFuture = ownerPromise.get_future();
+        std::thread owner([&]() {
+            const auto shouldCancel = [&]() {
+                if (pool.IsCurrentWorker()) return false;
+                const int check = ownerChecks.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (check >= 3) {
+                    cancelRequested.store(true, std::memory_order_release);
+                    return true;
+                }
+                return false;
+            };
+            try {
+                const bool completed = ParallelFor(
+                    0u, 100u, 10u,
+                    [&](std::size_t first, std::size_t) {
+                        if (first != 0u) return;
+                        childStarted.store(true, std::memory_order_release);
+                        while (!releaseChild.load(std::memory_order_acquire)) {
+                            std::this_thread::yield();
+                        }
+                        childFinished.store(true, std::memory_order_release);
+                    },
+                    shouldCancel, TaskPriority::Normal, &pool);
+                ownerChildFinishedBeforeReturn.store(
+                    childFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(!completed);
+            } catch (...) {
+                ownerChildFinishedBeforeReturn.store(
+                    childFinished.load(std::memory_order_acquire), std::memory_order_release);
+                ownerPromise.set_value(false);
+            }
+        });
+
+        bool orchestrationFailed = false;
+        if (!waitFor([&]() {
+                return cancelRequested.load(std::memory_order_acquire) &&
+                    childStarted.load(std::memory_order_acquire);
+            })) {
+            orchestrationFailed = true;
+        } else {
+            sawInFlightAtCancel.store(
+                !childFinished.load(std::memory_order_acquire), std::memory_order_release);
+            if (ownerFuture.wait_for(std::chrono::milliseconds(40)) !=
+                std::future_status::timeout) {
+                orchestrationFailed = true;
+            }
+        }
+
+        releaseChild.store(true, std::memory_order_release);
+        if (owner.joinable()) owner.join();
+        bool ownerReportedCancelled = false;
+        try {
+            ownerReportedCancelled = ownerFuture.get();
+        } catch (...) {
+            orchestrationFailed = true;
+        }
+        CHECK(!orchestrationFailed);
+        CHECK(ownerReportedCancelled);
+        CHECK(ownerChecks.load(std::memory_order_acquire) >= 3);
+        CHECK(sawInFlightAtCancel.load(std::memory_order_acquire));
+        CHECK(ownerChildFinishedBeforeReturn.load(std::memory_order_acquire));
+        CHECK(childFinished.load(std::memory_order_acquire));
+    }
+}
+
 // Stage 4 D3 measures only production paths that actually use fasticc::ParallelFor.
  // With FASTICC_HAVE_OPENCV, Auto Optimize's public product path is owned by
  // auto_optimize_restore_adapter.cpp and uses OpenCV's cv::parallel_for_;
@@ -2560,16 +2857,17 @@ void TestSplitAutoOptimizeAndInvert() {
     CHECK(color->srgbPixels != source.srgbPixels);
     CHECK(lum->srgbPixels != color->srgbPixels);
 
-    std::shared_ptr<DecodedImage> combinedLum;
-    std::shared_ptr<DecodedImage> combinedColor;
-    CHECK(BuildAutoOptimizeComponents(source, plan, combinedLum, combinedColor, {}, false, &restoreService));
-    CHECK(combinedLum != nullptr && combinedColor != nullptr);
-    CHECK(combinedLum->displayPixels.empty());
-    CHECK(combinedColor->displayPixels.empty());
+    const AutoOptimizeComponentsResult combined =
+        BuildAutoOptimizeComponentsResult(source, plan, {}, false, &restoreService);
+    CHECK(combined.Succeeded());
+    CHECK(combined.ArtifactEligible());
+    CHECK(combined.luminance != nullptr && combined.color != nullptr);
+    CHECK(combined.luminance->displayPixels.empty());
+    CHECK(combined.color->displayPixels.empty());
     auto onlyLum = ComposeAutoOptimizeComponents(
-        source, *combinedLum, *combinedColor, 1.0f, 0.0f, false);
+        source, *combined.luminance, *combined.color, 1.0f, 0.0f, false);
     auto onlyColor = ComposeAutoOptimizeComponents(
-        source, *combinedLum, *combinedColor, 0.0f, 1.0f, false);
+        source, *combined.luminance, *combined.color, 0.0f, 1.0f, false);
     CHECK(onlyLum != nullptr && onlyColor != nullptr);
     CHECK(onlyLum->srgbPixels == lum->srgbPixels);
     CHECK(onlyColor->srgbPixels == color->srgbPixels);
@@ -2624,6 +2922,7 @@ int main() {
     TestRequestedSplitImage();
     TestThreadPoolPriority();
     TestParallelForNestedStarvation();
+    TestParallelForFailureInjection();
     TestStage4ParallelAlgorithmEvidence();
     TestStage4ParallelSizingEvidence();
     TestPreviewProxyAndRecipe();

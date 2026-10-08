@@ -1,0 +1,719 @@
+// Controlled, project-local format loading seam.  The production ViewerApp
+// owns the decode, cache and D2D helpers exercised here; this method only
+// exposes a bounded observation entry point for WM_APP+77 case 15.
+int RunControlledViewObservation() {
+    if (!ControlledGuiValidationMode() || !currentImage_ || !bitmap_ ||
+        !currentImageMatchesSource_ ||
+        !SamePath(displayedSourceIdentityPath_, CurrentSourcePath())) return -1;
+    fasticc::AppendDiagnosticLog(L"VIEW_OBSERVATION",
+        L"fit=" + std::to_wstring(fitMode_ ? 1 : 0) +
+        L" zoom=" + std::to_wstring(actualZoom_) +
+        L" decodedWidth=" + std::to_wstring(currentImage_->width) +
+        L" sourceWidth=" + std::to_wstring(currentImage_->sourceWidth) +
+        L" animated=" + std::to_wstring(currentImage_->IsAnimated() ? 1 : 0) +
+        L" animationSource=" + std::to_wstring(currentImage_->animationSource ? 1 : 0) +
+        L" frame=" + std::to_wstring(currentAnimationFrame_) +
+        L" path=" + CurrentSourcePath());
+    return 0;
+}
+
+int RunControlledFormatLoadingTests() {
+    if (!ControlledGuiValidationMode()) return -1;
+
+    auto readEnvironment = [](const wchar_t* name) {
+        DWORD length = GetEnvironmentVariableW(name, nullptr, 0u);
+        if (length == 0u) return std::wstring{};
+        std::vector<wchar_t> buffer(static_cast<std::size_t>(length), L'\0');
+        const DWORD copied = GetEnvironmentVariableW(name, buffer.data(), length);
+        return copied == 0u || copied >= length
+            ? std::wstring{}
+            : std::wstring(buffer.data(), copied);
+    };
+
+    const std::wstring controlledRoot = readEnvironment(L"QIEWER_CONTROLLED_GUI_TEST_ROOT");
+    if (controlledRoot.empty()) return -1;
+
+    const std::filesystem::path root(controlledRoot);
+    const std::wstring requestedSample = readEnvironment(L"QIEWER_FORMAT_LOADING_SAMPLE");
+    const std::filesystem::path samplePath = requestedSample.empty()
+        ? std::filesystem::path(CurrentSourcePath())
+        : std::filesystem::path(requestedSample);
+    const std::filesystem::path outputPath = root / L"format-loading-result.json";
+    wchar_t moduleBuffer[32768]{};
+    const DWORD moduleLength = GetModuleFileNameW(
+        nullptr, moduleBuffer, static_cast<DWORD>(std::size(moduleBuffer)));
+    const std::filesystem::path projectRoot = moduleLength != 0u &&
+        moduleLength < std::size(moduleBuffer)
+        ? std::filesystem::path(moduleBuffer).parent_path().parent_path()
+        : std::filesystem::path{};
+    std::error_code pathError;
+    const std::filesystem::path normalizedRoot = projectRoot.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::weakly_canonical(projectRoot, pathError);
+    const std::filesystem::path normalizedSample = samplePath.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::weakly_canonical(samplePath, pathError);
+    const std::filesystem::path normalizedOutput = outputPath.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::weakly_canonical(outputPath.parent_path(), pathError) /
+            outputPath.filename();
+    const auto insideProject = [&](const std::filesystem::path& candidate) {
+        if (candidate.empty() || normalizedRoot.empty()) return false;
+        const std::filesystem::path relative = candidate.lexically_relative(normalizedRoot);
+        if (relative.empty() || relative == L"..") return false;
+        const std::wstring text = relative.wstring();
+        return text.rfind(L"..\\", 0u) != 0u && text.rfind(L"../", 0u) != 0u;
+    };
+    if (samplePath.empty() || !std::filesystem::is_regular_file(samplePath) ||
+        !std::filesystem::is_directory(root) || !insideProject(normalizedSample) ||
+        !insideProject(normalizedRoot) || !insideProject(normalizedOutput)) {
+        return -1;
+    }
+
+    auto toUtf8 = [](const std::wstring& value) {
+        if (value.empty()) return std::string{};
+        const int required = WideCharToMultiByte(
+            CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+            nullptr, 0, nullptr, nullptr);
+        if (required <= 0) return std::string{};
+        std::string output(static_cast<std::size_t>(required), '\0');
+        if (WideCharToMultiByte(
+                CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
+                output.data(), required, nullptr, nullptr) <= 0) {
+            return std::string{};
+        }
+        return output;
+    };
+    auto jsonEscape = [&](const std::wstring& value) {
+        const std::string utf8 = toUtf8(value);
+        std::string escaped;
+        escaped.reserve(utf8.size() + 8u);
+        for (const unsigned char character : utf8) {
+            switch (character) {
+                case '\\': escaped += "\\\\"; break;
+                case '"': escaped += "\\\""; break;
+                case '\b': escaped += "\\b"; break;
+                case '\f': escaped += "\\f"; break;
+                case '\n': escaped += "\\n"; break;
+                case '\r': escaped += "\\r"; break;
+                case '\t': escaped += "\\t"; break;
+                default:
+                    if (character < 0x20u) {
+                        escaped += "\\u00";
+                        constexpr char hex[] = "0123456789abcdef";
+                        escaped.push_back(hex[(character >> 4u) & 0x0fu]);
+                        escaped.push_back(hex[character & 0x0fu]);
+                    } else {
+                        escaped.push_back(static_cast<char>(character));
+                    }
+                    break;
+            }
+        }
+        return escaped;
+    };
+    auto routeName = [](qiewer::integration::BrowseRoute route) {
+        switch (route) {
+            case qiewer::integration::BrowseRoute::QiewerRaster: return std::wstring(L"QiewerRaster");
+            case qiewer::integration::BrowseRoute::DeferredPreview2D: return std::wstring(L"DeferredPreview2D");
+            case qiewer::integration::BrowseRoute::ModelPlaceholder: return std::wstring(L"ModelPlaceholder");
+            case qiewer::integration::BrowseRoute::Reject: break;
+        }
+        return std::wstring(L"Reject");
+    };
+    auto hresultValue = [](HRESULT value) {
+        return static_cast<long long>(static_cast<LONG>(value));
+    };
+
+    const auto route = qiewer::integration::DecideBrowseRoute(samplePath.wstring(), false);
+    const FileIdentityRecord sourceIdentity = QueryFileIdentity(samplePath.wstring());
+    const std::uint64_t deadlineOverride = [&]() {
+        const std::wstring value = readEnvironment(L"QIEWER_FORMAT_LOADING_DEADLINE_MS");
+        if (value.empty()) return std::uint64_t{12000u};
+        wchar_t* end = nullptr;
+        const unsigned long long parsed = std::wcstoull(value.c_str(), &end, 10);
+        if (!end || *end != L'\0' || parsed < 1000ull || parsed > 120000ull) {
+            return std::uint64_t{12000u};
+        }
+        return static_cast<std::uint64_t>(parsed);
+    }();
+
+    std::shared_ptr<DecodedImage> bounded;
+    std::shared_ptr<DecodedImage> native;
+    fasticc::RawPreviewAuthority boundedAuthority = fasticc::RawPreviewAuthority::Unknown;
+    fasticc::RawPreviewAuthority nativeAuthority = fasticc::RawPreviewAuthority::Unknown;
+    HRESULT boundedHr = E_FAIL;
+    HRESULT nativeHr = E_FAIL;
+    ULONGLONG boundedElapsed = 0u;
+    ULONGLONG nativeElapsed = 0u;
+    bool boundedException = false;
+    bool nativeException = false;
+    const bool routeSupported =
+        route.route == qiewer::integration::BrowseRoute::QiewerRaster;
+
+    const auto decode = [&](UINT maximumEdge,
+                            bool backgroundPrefetch,
+                            std::shared_ptr<DecodedImage>& image,
+                            fasticc::RawPreviewAuthority& authority,
+                            HRESULT& result,
+                            ULONGLONG& elapsed,
+                            bool& hadException) {
+        image.reset();
+        authority = fasticc::RawPreviewAuthority::Unknown;
+        hadException = false;
+        const ULONGLONG started = GetTickCount64();
+        const ULONGLONG deadline = started + deadlineOverride;
+        const auto cancelled = [deadline]() {
+            return GetTickCount64() >= deadline;
+        };
+        try {
+            result = DecodePath(
+                wicFactory_, samplePath.wstring(), monitorProfilePath_, image,
+                maximumEdge, false, backgroundPrefetch, cancelled, {}, false,
+                &authority, 1024u, 768u);
+        } catch (...) {
+            hadException = true;
+            result = E_FAIL;
+            image.reset();
+        }
+        elapsed = GetTickCount64() >= started ? GetTickCount64() - started : 0u;
+    };
+
+    const bool identityBefore = sourceIdentity.valid;
+    if (routeSupported) {
+        decode(1024u, true, bounded, boundedAuthority, boundedHr, boundedElapsed,
+            boundedException);
+    }
+    const FileIdentityRecord boundedAfterIdentity = QueryFileIdentity(samplePath.wstring());
+    const bool boundedIdentityStable = identityBefore && boundedAfterIdentity.valid &&
+        SameFileIdentity(sourceIdentity, boundedAfterIdentity);
+
+    bool boundedPixels = bounded && bounded->width > 0u && bounded->height > 0u &&
+        (!bounded->srgbPixels.empty() || !bounded->displayPixels.empty());
+    FileIdentityRecord boundedStoredIdentity{};
+    FileIdentityRecord boundedCacheIdentity{};
+    FileIdentityRecord boundedViewportIdentity{};
+    std::shared_ptr<DecodedImage> boundedCache;
+    std::shared_ptr<DecodedImage> boundedViewport;
+    bool cpuStore = false;
+    bool cpuLookup = false;
+    bool viewportLookup = false;
+    bool gpuStore = false;
+    bool gpuLookup = false;
+    bool renderTargetAvailable = false;
+    if (identityBefore && boundedPixels && boundedIdentityStable) {
+        boundedStoredIdentity = StoreCachedImage(
+            samplePath.wstring(), bounded, &sourceIdentity, boundedAuthority);
+        boundedCache = GetCachedImage(samplePath.wstring(), true, &boundedCacheIdentity);
+        boundedViewport = GetCachedViewportImage(
+            samplePath.wstring(), sourceIdentity, 1024u, 768u, &boundedViewportIdentity);
+        cpuStore = boundedStoredIdentity.valid;
+        cpuLookup = boundedCache && boundedCacheIdentity.valid &&
+            SameFileIdentity(sourceIdentity, boundedCacheIdentity);
+        viewportLookup = boundedViewport && boundedViewportIdentity.valid &&
+            SameFileIdentity(sourceIdentity, boundedViewportIdentity);
+
+        renderTargetAvailable = SUCCEEDED(EnsureRenderTarget()) && renderTarget_ != nullptr;
+        if (renderTargetAvailable) {
+            gpuStore = CacheNormalGpuBitmap(
+                samplePath.wstring(), bounded, &sourceIdentity, boundedAuthority);
+            ID2D1Bitmap* acquired = nullptr;
+            gpuLookup = AcquireNormalGpuBitmap(
+                samplePath.wstring(), bounded, &acquired, &sourceIdentity);
+            SafeRelease(acquired);
+        }
+    }
+
+    // A separate foreground/native request proves the quality replacement path.
+    // It intentionally does not reuse the bounded result or relabel it as Native.
+    if (routeSupported && boundedPixels) {
+        decode(0u, false, native, nativeAuthority, nativeHr, nativeElapsed,
+            nativeException);
+    }
+    const FileIdentityRecord nativeAfterIdentity = QueryFileIdentity(samplePath.wstring());
+    const bool nativeIdentityStable = identityBefore && nativeAfterIdentity.valid &&
+        SameFileIdentity(sourceIdentity, nativeAfterIdentity);
+    const bool nativePixels = native && native->width > 0u && native->height > 0u &&
+        (!native->srgbPixels.empty() || !native->displayPixels.empty());
+    FileIdentityRecord nativeCacheIdentity{};
+    std::shared_ptr<DecodedImage> nativeCache;
+    fasticc::CpuNativeLookupResult nativeCpu{};
+    fasticc::CpuProxyLookupResult nativeAnimationCache{};
+    fasticc::RawPreviewAuthority nativeCachedAuthority =
+        fasticc::RawPreviewAuthority::Unknown;
+    bool nativeStore = false;
+    bool nativeLookup = false;
+    bool nativeDisplayLookup = false;
+    bool nativeAnimationLookup = false;
+    bool nativeRawPreviewLookup = false;
+    bool nativeGpuStore = false;
+    bool nativeGpuLookup = false;
+    bool qualityReplacement = true;
+    // Animated Native playback must own a writable presentation bitmap. Keep
+    // the retained frame-0 cache object observable so this controlled process
+    // can catch CopyFromMemory mutating the cache entry itself.
+    bool animationGpuIsolationApplicable = false;
+    bool animationGpuIsolation = false;
+    bool animationGpuMutationResult = false;
+    bool animationGpuPresentResult = false;
+    bool animationGpuRetainedLookup = false;
+    bool animationGpuCacheStable = false;
+    bool animationGpuDisplayedDistinct = false;
+    bool animationGpuAcquireResult = false;
+    bool animationGpuAcquireDistinct = false;
+    std::uintptr_t animationGpuRetainedBitmap = 0u;
+    std::uintptr_t animationGpuDisplayedBitmap = 0u;
+    std::uintptr_t animationGpuAcquiredBitmap = 0u;
+    HRESULT animationGpuCopyHr = E_FAIL;
+    const bool nativeAnimatedComplete = nativePixels && native->IsAnimated();
+    const bool nativeStatic = nativePixels && !nativeAnimatedComplete &&
+        !native->animationSource && !native->displayProxy &&
+        !native->sequenceProxy && !native->fromRawPreview;
+    const bool nativeRawPreview = nativePixels && native->fromRawPreview;
+    const bool nativeAnimatedPartial = nativePixels && native->animationSource &&
+        !nativeAnimatedComplete;
+    const bool nativeProxyFallback = nativePixels && !nativeStatic &&
+        !nativeAnimatedComplete && !nativeRawPreview && !nativeAnimatedPartial;
+    const bool nativeQualityAvailable = nativeStatic || nativeAnimatedComplete;
+    const std::wstring nativeSemantic = nativeStatic
+        ? L"staticNative"
+        : (nativeAnimatedComplete
+            ? L"animatedComplete"
+            : (nativeRawPreview
+                ? L"rawPreview"
+                : (nativeAnimatedPartial
+                    ? L"animatedPartial"
+                    : (nativeProxyFallback ? L"proxyFallback" : L"unavailable"))));
+    const bool nativeRawAuthorityTrusted = nativeAuthority ==
+            fasticc::RawPreviewAuthority::ValidatedEmbedded ||
+        nativeAuthority == fasticc::RawPreviewAuthority::ValidatedLibRaw;
+    if (identityBefore && nativePixels && boundedIdentityStable && nativeIdentityStable) {
+        const bool boundedWasProxy = bounded && bounded->displayProxy;
+        const bool nativeIsFull = nativeStatic || nativeAnimatedComplete;
+        const FileIdentityRecord storedNativeIdentity = StoreCachedImage(
+            samplePath.wstring(), native, &sourceIdentity, nativeAuthority);
+        nativeCache = GetCachedImage(samplePath.wstring(), true, &nativeCacheIdentity);
+        nativeCpu = imageCache_.LookupNativeCpuImage(
+            LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+        nativeAnimationCache = imageCache_.LookupAnimationCpuImage(
+            LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+        nativeStore = storedNativeIdentity.valid;
+        nativeDisplayLookup = nativeCache && nativeCacheIdentity.valid &&
+            SameFileIdentity(sourceIdentity, nativeCacheIdentity);
+        nativeAnimationLookup = nativeAnimationCache.image &&
+            nativeAnimationCache.identity.valid &&
+            SameFileIdentity(sourceIdentity, nativeAnimationCache.identity) &&
+            nativeAnimationCache.image.get() == native.get();
+        const bool staticNativeLookup = nativeCpu.image && nativeCpu.identity.valid &&
+            SameFileIdentity(sourceIdentity, nativeCpu.identity) &&
+            nativeCpu.image.get() == native.get();
+        nativeLookup = nativeStatic ? staticNativeLookup : nativeAnimationLookup;
+        nativeCachedAuthority = imageCache_.LookupRawPreviewAuthority(
+            LogicalCacheKey(samplePath.wstring()), native.get());
+        nativeRawPreviewLookup = nativeRawPreview && nativeRawAuthorityTrusted &&
+            nativeStore && imageCache_.CanReuseRawPreview(
+                LogicalCacheKey(samplePath.wstring()), sourceIdentity,
+                std::max(native->width, native->height));
+        if (!nativeRawPreview) nativeCachedAuthority = fasticc::RawPreviewAuthority::Unknown;
+        if (nativeRawPreview) nativeLookup = false;
+        if (nativeAnimatedComplete) nativeLookup = nativeAnimationLookup;
+        if (nativeStatic) nativeLookup = staticNativeLookup;
+        qualityReplacement = !boundedWasProxy ||
+            (nativeStatic && nativeIsFull && nativeLookup && !native->displayProxy) ||
+            (nativeAnimatedComplete && nativeIsFull && nativeAnimationLookup);
+        if (renderTargetAvailable) {
+            nativeGpuStore = CacheNormalGpuBitmap(
+                samplePath.wstring(), native, &sourceIdentity, nativeAuthority);
+            ID2D1Bitmap* acquired = nullptr;
+            nativeGpuLookup = AcquireNormalGpuBitmap(
+                samplePath.wstring(), native, &acquired, &sourceIdentity);
+            SafeRelease(acquired);
+        }
+        // Keep this after the ordinary Native CPU/GPU cache observations. The
+        // real foreground path must acquire/display the animation, stop its
+        // ticker without resetting the frame, mutate frame 1, and only then
+        // may the test inspect the retained cache object. This is a resource
+        // identity test; it does not read back or judge monitor pixels.
+        animationGpuIsolationApplicable = nativeAnimatedComplete && renderTargetAvailable;
+        if (animationGpuIsolationApplicable) {
+            const LogicalPathKey animationKey = LogicalCacheKey(samplePath.wstring());
+            const std::wstring currentPath = CurrentSourcePath();
+            const FileIdentityRecord displayedIdentity = QueryFileIdentity(currentPath);
+            const bool currentSourceProtected = SamePath(currentPath, samplePath.wstring()) &&
+                sourceIdentity.valid && displayedIdentity.valid &&
+                SameFileIdentity(sourceIdentity, displayedIdentity);
+            GpuFrameEntry retained{};
+            animationGpuRetainedLookup = imageCache_.PeekGpuFrame(animationKey, retained) &&
+                retained.bitmap && retained.identity.valid && sourceIdentity.valid &&
+                SameFileIdentity(sourceIdentity, retained.identity);
+            animationGpuRetainedBitmap = retained.bitmap
+                ? reinterpret_cast<std::uintptr_t>(retained.bitmap) : 0u;
+            if (currentSourceProtected && animationGpuRetainedLookup &&
+                native->animationSrgbFrames.size() > 1u) {
+                DisplayLoadedImage(native, &sourceIdentity);
+                const bool displayedNative = currentImage_ && currentImage_.get() == native.get() &&
+                    currentImageMatchesSource_ && bitmap_ &&
+                    SamePath(displayedSourceIdentityPath_, samplePath.wstring()) &&
+                    displayedSourceIdentity_.valid &&
+                    SameFileIdentity(displayedSourceIdentity_, sourceIdentity);
+                if (displayedNative) {
+                    StopGifAnimation(false);
+                    currentAnimationFrame_ = 1u;
+                    const ID2D1Bitmap* bitmapBeforePresent = bitmap_;
+                    animationGpuPresentResult = PresentCurrentAnimationFrame();
+                    animationGpuDisplayedBitmap = bitmap_
+                        ? reinterpret_cast<std::uintptr_t>(bitmap_) : 0u;
+                    animationGpuDisplayedDistinct = bitmap_ &&
+                        bitmap_ != retained.bitmap;
+                    // PresentCurrentAnimationFrame owns the production call.
+                    // Repeat the same row copy only to expose its real D2D
+                    // HRESULT in this seam; no pixels are read back.
+                    const auto& framePixels = native->animationSrgbFrames[1u];
+                    if (bitmap_ && !framePixels.empty()) {
+                        animationGpuCopyHr = bitmap_->CopyFromMemory(
+                            nullptr, framePixels.data(), native->width * 4u);
+                    }
+                    animationGpuMutationResult = SUCCEEDED(animationGpuCopyHr);
+                    if (bitmapBeforePresent && bitmap_ != bitmapBeforePresent) {
+                        animationGpuMutationResult = false;
+                    }
+                    GpuFrameEntry afterMutation{};
+                    const bool cacheAfterMutation = imageCache_.PeekGpuFrame(
+                        animationKey, afterMutation) && afterMutation.bitmap &&
+                        afterMutation.identity.valid && sourceIdentity.valid &&
+                        SameFileIdentity(sourceIdentity, afterMutation.identity);
+                    animationGpuCacheStable = cacheAfterMutation &&
+                        afterMutation.bitmap == retained.bitmap;
+                    animationGpuDisplayedDistinct = animationGpuDisplayedDistinct &&
+                        cacheAfterMutation && afterMutation.bitmap != bitmap_;
+                    ID2D1Bitmap* acquiredPlayback = nullptr;
+                    animationGpuAcquireResult = AcquireNormalGpuBitmap(
+                        samplePath.wstring(), native, &acquiredPlayback, &sourceIdentity) &&
+                        acquiredPlayback != nullptr;
+                    animationGpuAcquiredBitmap = acquiredPlayback
+                        ? reinterpret_cast<std::uintptr_t>(acquiredPlayback) : 0u;
+                    animationGpuAcquireDistinct = animationGpuAcquireResult &&
+                        acquiredPlayback != retained.bitmap;
+                    SafeRelease(acquiredPlayback);
+                    animationGpuIsolation = animationGpuPresentResult &&
+                        animationGpuMutationResult && animationGpuRetainedLookup &&
+                        animationGpuCacheStable && animationGpuDisplayedDistinct &&
+                        animationGpuAcquireDistinct;
+                }
+            }
+        }
+    }
+
+    const bool boundedSuccess = routeSupported && SUCCEEDED(boundedHr) &&
+        boundedPixels && boundedIdentityStable;
+    const bool nativeSuccess = SUCCEEDED(nativeHr) && nativePixels;
+    const bool animated = bounded && (bounded->IsAnimated() || bounded->animationSource);
+    const bool cpuSuccess = boundedSuccess && cpuStore && (cpuLookup || viewportLookup);
+    const bool viewportExpected = boundedSuccess && !animated;
+    const bool viewportSuccess = !viewportExpected || viewportLookup;
+    const bool gpuExpected = boundedSuccess && renderTargetAvailable;
+    const bool gpuSuccess = !gpuExpected || (gpuStore && gpuLookup);
+    const bool nativeExpected = boundedSuccess;
+    const bool nativeCacheApplicable = nativeStatic || nativeAnimatedComplete || nativeRawPreview;
+    const bool nativeCacheSuccess = !nativeSuccess ||
+        (nativeStatic && nativeStore && nativeLookup && qualityReplacement) ||
+        (nativeAnimatedComplete && nativeStore && nativeAnimationLookup && qualityReplacement) ||
+        (nativeRawPreview && (!nativeRawAuthorityTrusted ||
+            (nativeStore && nativeRawPreviewLookup)));
+    const bool nativeAnimationGpuSuccess = !animationGpuIsolationApplicable ||
+        animationGpuIsolation;
+    const bool nativeGpuSuccess = !nativeSuccess || !renderTargetAvailable ||
+        ((nativeGpuStore && nativeGpuLookup) && nativeAnimationGpuSuccess);
+    const bool nativeCacheContractFailure = nativeCacheApplicable &&
+        (!nativeCacheSuccess || !nativeGpuSuccess);
+
+    // Export only the production sRGB/BGRA payload used by the decode/cache
+    // path.  The monitor-prepared displayPixels payload is intentionally not
+    // exported: this fixture is for decoder measurements, not a screen-pixel
+    // or D2D readback test.  For animated images srgbPixels is the decoded
+    // frame zero; frame count and delays below preserve the full animation
+    // evidence separately.
+    const auto writeSrgbFrameZero = [&](const std::filesystem::path& path,
+                                        const std::shared_ptr<DecodedImage>& image) {
+        if (!image || image->width == 0u || image->height == 0u ||
+            image->srgbPixels.empty()) {
+            return false;
+        }
+        const std::uint64_t expected64 = static_cast<std::uint64_t>(image->width) *
+            static_cast<std::uint64_t>(image->height) * 4ull;
+        if (expected64 == 0u || expected64 > image->srgbPixels.size() ||
+            expected64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+            return false;
+        }
+        std::ofstream raw(path, std::ios::binary | std::ios::trunc);
+        if (!raw) return false;
+        raw.write(reinterpret_cast<const char*>(image->srgbPixels.data()),
+            static_cast<std::streamsize>(expected64));
+        return raw.good();
+    };
+    const auto frameCount = [](const std::shared_ptr<DecodedImage>& image) {
+        if (!image) return std::size_t{0u};
+        if (!image->animationSrgbFrames.empty()) return image->animationSrgbFrames.size();
+        return image->srgbPixels.empty() ? std::size_t{0u} : std::size_t{1u};
+    };
+    const auto alphaStats = [](const std::vector<BYTE>& pixels,
+                               UINT width, UINT height) {
+        std::ostringstream output;
+        const std::uint64_t expected = static_cast<std::uint64_t>(width) * height * 4ull;
+        const std::size_t count = expected == 0u
+            ? 0u
+            : std::min<std::size_t>(pixels.size() / 4u, static_cast<std::size_t>(expected / 4u));
+        if (count == 0u) {
+            output << "{\"available\":false,\"min\":0,\"max\":0,"
+                      "\"zeroPixels\":0,\"opaquePixels\":0,\"nonOpaquePixels\":0}";
+            return output.str();
+        }
+        unsigned minimum = 255u;
+        unsigned maximum = 0u;
+        std::uint64_t zeroPixels = 0u;
+        std::uint64_t opaquePixels = 0u;
+        for (std::size_t index = 0u; index < count; ++index) {
+            const unsigned alpha = pixels[index * 4u + 3u];
+            minimum = std::min(minimum, alpha);
+            maximum = std::max(maximum, alpha);
+            if (alpha == 0u) ++zeroPixels;
+            if (alpha == 255u) ++opaquePixels;
+        }
+        output << "{\"available\":true,\"min\":" << minimum
+               << ",\"max\":" << maximum
+               << ",\"zeroPixels\":" << zeroPixels
+               << ",\"opaquePixels\":" << opaquePixels
+               << ",\"nonOpaquePixels\":" << (count - opaquePixels) << "}";
+        return output.str();
+    };
+    const std::wstring boundedRawName = L"bounded-srgb-bgra.bin";
+    const std::wstring nativeRawName = L"native-srgb-bgra.bin";
+    const bool boundedRawExport = writeSrgbFrameZero(root / boundedRawName, bounded);
+    const bool nativeRawExport = writeSrgbFrameZero(root / nativeRawName, native);
+    const std::size_t boundedFrameCount = frameCount(bounded);
+    const std::size_t nativeFrameCount = frameCount(native);
+    const std::vector<BYTE> emptyPixelBuffer;
+    const auto& boundedSrgbForStats = bounded ? bounded->srgbPixels : emptyPixelBuffer;
+    const auto& nativeSrgbForStats = native ? native->srgbPixels : emptyPixelBuffer;
+    const std::string boundedAlpha = alphaStats(
+        boundedSrgbForStats,
+        bounded ? bounded->width : 0u, bounded ? bounded->height : 0u);
+    const std::string nativeAlpha = alphaStats(
+        nativeSrgbForStats,
+        native ? native->width : 0u, native ? native->height : 0u);
+    const std::wstring nativeCheck = !nativeExpected
+        ? L"SKIP"
+        : (!nativeSuccess
+            ? L"UNAVAILABLE"
+            : (nativeQualityAvailable
+                ? ((nativeCacheSuccess && nativeGpuSuccess) ? L"PASS" : L"FAIL")
+                : L"UNAVAILABLE"));
+
+    std::wstring overall = L"PASS";
+    std::wstring unavailableReason;
+    if (!identityBefore) {
+        overall = L"SKIP";
+        unavailableReason = L"identity_unavailable";
+    } else if (route.route != qiewer::integration::BrowseRoute::QiewerRaster) {
+        // Extension-policy observations (for example an APNG payload named
+        // .apng when only .png is browseable) are typed SKIP. Do not let a
+        // direct WIC decode bypass the production route policy.
+        overall = L"SKIP";
+        unavailableReason = L"route_reject";
+    } else if (boundedException) {
+        overall = L"FAIL";
+        unavailableReason = L"bounded_decode_exception";
+    } else if (!boundedSuccess) {
+        overall = L"UNAVAILABLE";
+        unavailableReason = !boundedIdentityStable
+            ? L"identity_changed_during_bounded_decode"
+            : L"bounded_codec_or_deadline";
+    } else if (!nativeIdentityStable) {
+        overall = L"UNAVAILABLE";
+        unavailableReason = L"identity_changed_during_native_decode";
+    } else if (nativeException) {
+        overall = L"FAIL";
+        unavailableReason = L"native_decode_exception";
+    } else if (!nativeSuccess) {
+        // A format can provide a usable bounded frame while its Native/full
+        // decoder is unavailable or times out. Preserve that typed outcome;
+        // a codec failure is evidence, not a cache-contract failure.
+        overall = L"UNAVAILABLE";
+        unavailableReason = L"native_codec_or_deadline";
+    } else if (!nativeQualityAvailable) {
+        if (nativeCacheContractFailure) {
+            overall = L"FAIL";
+            unavailableReason = L"native_fallback_cache_contract";
+        } else {
+            overall = L"UNAVAILABLE";
+            unavailableReason = nativeRawPreview
+                ? (nativeRawAuthorityTrusted
+                    ? L"native_raw_preview_fallback"
+                    : L"native_raw_preview_untrusted")
+                : (nativeAnimatedPartial
+                    ? L"native_animation_incomplete"
+                    : L"native_proxy_fallback");
+        }
+    } else if (!cpuSuccess || !viewportSuccess || !gpuSuccess ||
+               !nativeCacheSuccess || !nativeGpuSuccess) {
+        overall = L"FAIL";
+        unavailableReason = L"cache_or_gpu_contract";
+    } else if (!renderTargetAvailable) {
+        overall = L"UNAVAILABLE";
+        unavailableReason = L"d2d_render_target_unavailable";
+    }
+
+    const auto dimension = [](const std::shared_ptr<DecodedImage>& image, bool width) {
+        return image ? (width ? image->width : image->height) : 0u;
+    };
+    const auto sourceDimension = [](const std::shared_ptr<DecodedImage>& image, bool width) {
+        return image ? (width ? image->sourceWidth : image->sourceHeight) : 0u;
+    };
+    std::ofstream json(outputPath, std::ios::binary | std::ios::trunc);
+    if (!json) return -1;
+    json << "{\n"
+         << "  \"schema\": \"format-loading-v1\",\n"
+         << "  \"status\": \"" << jsonEscape(overall) << "\",\n"
+         << "  \"reason\": \"" << jsonEscape(unavailableReason) << "\",\n"
+         << "  \"route\": \"" << jsonEscape(routeName(route.route)) << "\",\n"
+         << "  \"sample\": \"" << jsonEscape(samplePath.wstring()) << "\",\n"
+         << "  \"extension\": \"" << jsonEscape(samplePath.extension().wstring()) << "\",\n"
+         << "  \"identityValid\": " << (identityBefore ? "true" : "false") << ",\n"
+         << "  \"identityBytes\": " << (sourceIdentity.valid ? sourceIdentity.fileSize : 0u) << ",\n"
+         << "  \"boundedIdentityBytesAfter\": " <<
+            (boundedAfterIdentity.valid ? boundedAfterIdentity.fileSize : 0u) << ",\n"
+         << "  \"nativeIdentityBytesAfter\": " <<
+            (nativeAfterIdentity.valid ? nativeAfterIdentity.fileSize : 0u) << ",\n"
+         << "  \"boundedIdentityStable\": " << (boundedIdentityStable ? "true" : "false") << ",\n"
+         << "  \"nativeIdentityStable\": " << (nativeIdentityStable ? "true" : "false") << ",\n"
+         << "  \"boundedException\": " << (boundedException ? "true" : "false") << ",\n"
+         << "  \"nativeException\": " << (nativeException ? "true" : "false") << ",\n"
+         << "  \"bounded\": {\n"
+         << "    \"hr\": " << hresultValue(boundedHr) << ",\n"
+         << "    \"elapsedMs\": " << boundedElapsed << ",\n"
+         << "    \"width\": " << dimension(bounded, true) << ",\n"
+         << "    \"height\": " << dimension(bounded, false) << ",\n"
+         << "    \"sourceWidth\": " << sourceDimension(bounded, true) << ",\n"
+         << "    \"sourceHeight\": " << sourceDimension(bounded, false) << ",\n"
+         << "    \"displayProxy\": " << (bounded && bounded->displayProxy ? "true" : "false") << ",\n"
+         << "    \"animated\": " << (animated ? "true" : "false") << ",\n"
+         << "    \"fromRawPreview\": " << (bounded && bounded->fromRawPreview ? "true" : "false") << ",\n"
+         << "    \"fromPsdPreview\": " << (bounded && bounded->fromPsdPreview ? "true" : "false") << ",\n"
+         << "    \"usedEmbeddedIcc\": " << (bounded && bounded->usedEmbeddedIcc ? "true" : "false") << ",\n"
+         << "    \"rawAuthority\": \"" <<
+            jsonEscape(std::wstring(fasticc::RawPreviewAuthorityName(boundedAuthority))) << "\",\n"
+         << "    \"pixelFormat\": \"BGRA8\",\n"
+         << "    \"alphaMode\": \"Premultiplied\",\n"
+         << "    \"srgbRawFile\": \"" <<
+            jsonEscape(boundedRawExport ? boundedRawName : std::wstring{}) << "\",\n"
+         << "    \"srgbRawBytes\": " <<
+            (boundedRawExport && bounded
+                ? static_cast<std::uint64_t>(bounded->width) * bounded->height * 4ull
+                : 0ull) << ",\n"
+         << "    \"rowStrideBytes\": " <<
+            (bounded ? static_cast<std::uint64_t>(bounded->width) * 4ull : 0ull) << ",\n"
+         << "    \"frameCount\": " << boundedFrameCount << ",\n"
+         << "    \"frameDelaysMs\": [";
+    for (std::size_t index = 0u; bounded && index < bounded->animationDelaysMs.size(); ++index) {
+        if (index != 0u) json << ",";
+        json << bounded->animationDelaysMs[index];
+    }
+    json << "],\n"
+         << "    \"alpha\": " << boundedAlpha << "\n"
+         << "  },\n"
+         << "  \"boundedCache\": {\n"
+         << "    \"store\": " << (cpuStore ? "true" : "false") << ",\n"
+         << "    \"lookup\": " << (cpuLookup ? "true" : "false") << ",\n"
+         << "    \"viewportLookup\": " << (viewportLookup ? "true" : "false") << ",\n"
+         << "    \"gpuStore\": " << (gpuStore ? "true" : "false") << ",\n"
+         << "    \"gpuLookup\": " << (gpuLookup ? "true" : "false") << ",\n"
+         << "    \"renderTarget\": " << (renderTargetAvailable ? "true" : "false") << "\n"
+         << "  },\n"
+         << "  \"native\": {\n"
+         << "    \"hr\": " << hresultValue(nativeHr) << ",\n"
+         << "    \"elapsedMs\": " << nativeElapsed << ",\n"
+         << "    \"available\": " << (nativeSuccess ? "true" : "false") << ",\n"
+         << "    \"semantic\": \"" << jsonEscape(nativeSemantic) << "\",\n"
+         << "    \"qualityAvailable\": " << (nativeQualityAvailable ? "true" : "false") << ",\n"
+         << "    \"width\": " << dimension(native, true) << ",\n"
+         << "    \"height\": " << dimension(native, false) << ",\n"
+         << "    \"sourceWidth\": " << sourceDimension(native, true) << ",\n"
+         << "    \"sourceHeight\": " << sourceDimension(native, false) << ",\n"
+         << "    \"displayProxy\": " << (native && native->displayProxy ? "true" : "false") << ",\n"
+         << "    \"animated\": " << (native && native->IsAnimated() ? "true" : "false") << ",\n"
+         << "    \"fromRawPreview\": " << (native && native->fromRawPreview ? "true" : "false") << ",\n"
+         << "    \"fromPsdPreview\": " << (native && native->fromPsdPreview ? "true" : "false") << ",\n"
+         << "    \"rawAuthority\": \"" <<
+            jsonEscape(std::wstring(fasticc::RawPreviewAuthorityName(nativeAuthority))) << "\",\n"
+         << "    \"rawAuthorityCached\": \"" <<
+            jsonEscape(std::wstring(fasticc::RawPreviewAuthorityName(nativeCachedAuthority))) << "\",\n"
+         << "    \"pixelFormat\": \"BGRA8\",\n"
+         << "    \"alphaMode\": \"Premultiplied\",\n"
+         << "    \"rawAuthorityTrusted\": " << (nativeRawAuthorityTrusted ? "true" : "false") << ",\n"
+         << "    \"animationComplete\": " << (nativeAnimatedComplete ? "true" : "false") << ",\n"
+         << "    \"store\": " << (nativeStore ? "true" : "false") << ",\n"
+         << "    \"lookup\": " << (nativeLookup ? "true" : "false") << ",\n"
+         << "    \"displayLookup\": " << (nativeDisplayLookup ? "true" : "false") << ",\n"
+         << "    \"animationLookup\": " << (nativeAnimationLookup ? "true" : "false") << ",\n"
+         << "    \"rawPreviewLookup\": " << (nativeRawPreviewLookup ? "true" : "false") << ",\n"
+         << "    \"qualityReplacement\": " << (qualityReplacement ? "true" : "false") << ",\n"
+         << "    \"gpuStore\": " << (nativeGpuStore ? "true" : "false") << ",\n"
+         << "    \"gpuLookup\": " << (nativeGpuLookup ? "true" : "false") << ",\n"
+         << "    \"srgbRawFile\": \"" <<
+            jsonEscape(nativeRawExport ? nativeRawName : std::wstring{}) << "\",\n"
+         << "    \"srgbRawBytes\": " <<
+            (nativeRawExport && native
+                ? static_cast<std::uint64_t>(native->width) * native->height * 4ull
+                : 0ull) << ",\n"
+         << "    \"rowStrideBytes\": " <<
+            (native ? static_cast<std::uint64_t>(native->width) * 4ull : 0ull) << ",\n"
+         << "    \"frameCount\": " << nativeFrameCount << ",\n"
+         << "    \"frameDelaysMs\": [";
+    for (std::size_t index = 0u; native && index < native->animationDelaysMs.size(); ++index) {
+        if (index != 0u) json << ",";
+        json << native->animationDelaysMs[index];
+    }
+    json << "],\n"
+         << "    \"alpha\": " << nativeAlpha << "\n"
+         << "  },\n"
+         << "  \"nativeCache\": {\n"
+         << "    \"animationGpuIsolationApplicable\": " <<
+            (animationGpuIsolationApplicable ? "true" : "false") << ",\n"
+         << "    \"animationGpuIsolation\": " <<
+            (animationGpuIsolation ? "true" : "false") << ",\n"
+         << "    \"mutationResult\": " <<
+            (animationGpuMutationResult ? "true" : "false") << ",\n"
+         << "    \"presentResult\": " <<
+            (animationGpuPresentResult ? "true" : "false") << ",\n"
+         << "    \"retainedLookup\": " <<
+            (animationGpuRetainedLookup ? "true" : "false") << ",\n"
+         << "    \"cacheStable\": " <<
+            (animationGpuCacheStable ? "true" : "false") << ",\n"
+         << "    \"displayedDistinct\": " <<
+            (animationGpuDisplayedDistinct ? "true" : "false") << ",\n"
+         << "    \"acquireResult\": " <<
+            (animationGpuAcquireResult ? "true" : "false") << ",\n"
+         << "    \"acquireDistinct\": " <<
+            (animationGpuAcquireDistinct ? "true" : "false") << ",\n"
+         << "    \"retainedBitmap\": " << animationGpuRetainedBitmap << ",\n"
+         << "    \"displayedBitmap\": " << animationGpuDisplayedBitmap << ",\n"
+         << "    \"acquiredBitmap\": " << animationGpuAcquiredBitmap << ",\n"
+         << "    \"copyHr\": " << hresultValue(animationGpuCopyHr) << "\n"
+         << "  },\n"
+         << "  \"checks\": {\n"
+         << "    \"cpu\": \"" << (cpuSuccess ? "PASS" : (boundedSuccess ? "FAIL" : "UNAVAILABLE")) << "\",\n"
+         << "    \"viewport\": \"" << (!boundedSuccess ? "UNAVAILABLE" :
+             (animated ? "EXPECTED_ANIMATED" : (viewportSuccess ? "PASS" : "FAIL"))) << "\",\n"
+         << "    \"gpu\": \"" << (gpuExpected ? (gpuSuccess ? "PASS" : "FAIL") : "UNAVAILABLE") << "\",\n"
+         << "    \"native\": \"" << jsonEscape(nativeCheck) << "\"\n"
+         << "  }\n"
+         << "}\n";
+    json.flush();
+    const bool writeOk = json.good();
+    fasticc::AppendDiagnosticLog(
+        L"FORMAT_LOADING_TEST",
+        L"status=" + overall + L" route=" + routeName(route.route) +
+        L" boundedHr=" + std::to_wstring(hresultValue(boundedHr)) +
+        L" nativeHr=" + std::to_wstring(hresultValue(nativeHr)) +
+        L" path=" + samplePath.wstring());
+    return writeOk ? (overall == L"FAIL" ? 1 : 0) : -1;
+}

@@ -16,12 +16,11 @@ PROBE = (ROOT/'external/QiewerAdvancedPreview/preview/src/preview_probe.cpp').re
 m = re.search(r'kAllSupportedThumbnailExtensions\s*=\s*\{(.*?)\};', CPP, re.S)
 assert m, 'complete thumbnail extension table missing'
 registered = set(re.findall(r'L"(\.[^"]+)"', m.group(1)))
-# Source-of-truth browse support = Qiewer image policy + AdvancedPreview 2D/model + PDF.
-required = set(re.findall(r'L"(\.[A-Za-z0-9]+)"', POLICY))
-for function in ('Preview2DExt', 'ModelExt'):
-    fm = re.search(rf'bool {function}\([^)]*\) \{{(.*?)\n\}}', PROBE, re.S)
-    assert fm, function
-    required.update(re.findall(r'L"(\.[A-Za-z0-9]+)"', fm.group(1)))
+# Browse policy and PreviewCore now derive their classifications from the same
+# catalogue. Keep checking the independent registration table against it.
+catalogue = (ROOT/'external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h').read_text(encoding='utf-8-sig')
+required = set(re.findall(r'\{L"(\.[A-Za-z0-9]+)",\s*FormatRoute::(?:HostRaster|DeferredPreview2D|Model3D)', catalogue))
+assert 'DescribeFormat' in POLICY and 'DescribeFormat' in PROBE
 required.add('.pdf')
 assert len(required) == 64, sorted(required)
 assert registered == required, f'missing={sorted(required-registered)} extra={sorted(registered-required)}'

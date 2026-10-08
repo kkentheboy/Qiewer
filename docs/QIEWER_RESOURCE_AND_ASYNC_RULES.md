@@ -34,6 +34,12 @@ Use the narrowest identity already owned by the capability:
 
 A RequestId is not a generation. A GenerationTag is not a RequestId.
 
+The 3D client validates both values against the exact outstanding call under
+its existing I/O mutex. A complete backend error retires the call, while a
+malformed or incomplete response retires the channel and its worker resources.
+The Host retains its path/generation and last complete presentation; transport
+recovery cannot give an older result or lease commit authority.
+
 ## 2.1 Exact-ticket retirement for ordinary foreground work
 
 For the ordinary image pipeline, image generation and request ticket are separate identities. Multiple foreground tickets may occur inside one image generation (for example proxy/decode followed by a later foreground presentation handoff). Therefore:
@@ -70,6 +76,53 @@ Shutdown
 ```
 
 The names need not literally be `Begin/Cancel/CanCommit/Complete/Shutdown`, but the responsibilities must exist and have one owner.
+
+Recipe disk saves serialize cancellation and acquisition of commit ownership
+inside `RecipeSaveRuntime`. Rendering and verified staging precede
+`ReadyToCommit`; only `TryBeginCommit` may enter `Committing`. Cancellation
+before that transition prevents publication. Cancellation or supersession
+after it cannot compensate by deleting a published output: the transaction
+settles as committed or failed, and completion retires the exact request once.
+An already committed stale result still invalidates its disk caches and
+transfers or retains its undo checkpoint, without executing a stale post action.
+
+Recipe, clipboard copy/paste, compression and external-editor preparation/probe
+results use the existing `UiPayloadMailbox` for ownership until consumption.
+Transport ids do not grant currentness. A failed post retains its payload for
+the next owner action; shutdown transfers pending payloads to owner cleanup
+after stopping workers. Cleanup retires only the matching request generation,
+releases its temporary file/lease and removes its queued or post-action state.
+It must not clear a newer request's busy state. Recipe's undelivered queue is a
+fallback when mailbox admission is unavailable, and shares the same exact
+request accounting.
+
+Overlay presentation may synchronously dispatch window messages. Save/close
+lease cleanup clears the owner's stored token and retires action authority
+before refreshing presentation. A newly created lease remains local until the
+refresh returns and the owner confirms the request/drain is still active;
+reentrant completion must not resurrect a retired lease or replace a newer one.
+
+Publication captures committed file identity from the owned staging file's
+open handle, rather than adopting a later file at the destination path.
+Recipe undo boundaries retain that identity. If another writer replaced the
+committed output before completion, the checkpoint stays on disk for recovery
+and the stale continuation retires. WebP output cleanup uses a DELETE handle
+that denies shared deletion, compares its identity and marks that same file
+object for deletion; a failed publication never owns the candidate filename.
+Save-triggered deletion carries expected identity into backup creation and
+revalidates the captured post-backup identities before recycling files.
+
+Local OCR registers its owning worker record before launching a thread. Any
+registration/launch failure cancels and joins a launched worker, retires the
+request, and releases its temporary input. Completion exceptions also leave a
+terminal, reapable worker; an old completion cannot clear a newer OCR request.
+
+Temporary-group persistence distinguishes loaded (including valid empty),
+missing, busy, read-error, corrupt and unsupported stores. Only loaded or
+missing results permit mutation. Failed reads preserve the UI's last valid
+projection and may not authorize an empty overwrite. Editor detection's normal
+and deferred completions share one intent retirement path: launch once only
+when path, load generation, content revision and source identity still match.
 
 ## 5. Commit rules
 
@@ -251,6 +304,49 @@ Viewport Ready retained record.
 
 ## 7. Worker ownership
 
+Embedded-animation presentation starts at original-pixel 100 percent on open,
+navigation and cache return, regardless of source size, auto-fit, remembered
+static zoom or the Normal view lock. This applies to GIF and decoder-identified
+animated PNG/WebP, including an identified first-frame proxy. ViewerApp remains
+the presentation owner; proxy scale uses source width divided by decoded width.
+Complete playback replaces that proxy at the same original-pixel default.
+Manual viewport commands remain available until the next navigation. Static
+images retain their existing preferences and navigation policy.
+
+Embedded-animation browse cache separates frame coverage from playback completeness.
+An identity-validated speculative first frame may satisfy a repeated prefetch and
+serve the navigation handoff when its actual axes cover the existing Fit demand;
+it remains non-terminal for static Viewport Ready and still requests foreground
+playback after the first paint. A complete playable animation takes precedence
+over a larger first-frame-only payload in the existing CPU slots. A late partial
+frame cannot demote that playback result, while identity changes still invalidate
+both slots. The stable quality commit retains the complete animation through
+the existing CPU/GPU cache owner before retiring the foreground result.
+Revisit reuses complete playback and its exact-payload GPU bitmap;
+resize or insufficient actual dimensions retain the existing quality request.
+The retained animation bitmap owns immutable frame zero. Playback receives a
+separate bitmap through a GPU copy before any frame mutation; cache acquisition
+never shares the object subsequently written by `CopyFromMemory`. The existing
+cache owner accounts for the retained bitmap and applies its normal byte quota;
+the current presentation owns the writable playback bitmap.
+Complete WebP timing is read from the source RIFF ANMF durations before publication,
+then normalized by the existing animation delay policy. GIF-specific WIC metadata
+must not manufacture WebP frame timing. A malformed WebP timing stream or cancelled
+read cannot publish a complete animation; a different content signature keeps its
+own decoder metadata even when its filename ends in `.webp`.
+No animation lookup bypasses file identity, prefetch epoch, generation, cancellation
+or the owner's byte budget. Full-animation memory limits and static raster quality
+requirements remain separate and unchanged.
+
+Sequence quality demand is evaluated by the existing ImageCacheRuntime quality
+policy at scheduling, worker reuse, CPU retention, GPU upload and display. A
+lower-edge frame remains a playback fallback while a higher-edge request is
+pending; its presence cannot suppress that upgrade. Actual decoded dimensions
+prove proxy quality, while a complete native source is terminal even if smaller
+than the viewport. Late smaller Sequence proxies cannot downgrade a better
+resident frame for the same source version. GPU replacement preserves the
+existing residency count, byte budget and device-loss rebuild lifecycle.
+
 Worker process/thread responsibilities are deliberately narrow:
 
 - execute parse/decode/render/text/heavy compute;
@@ -279,6 +375,39 @@ recompute through the composition-owned `RestoreExecutionService`; the new
 runtime id is not a history, dirty-state, or render-key input. This is a
 bounded-RAM guarantee, not a claim that an evicted artifact is permanently
 available for pixel-perfect replay.
+
+The production cache key keeps the existing DocumentId and original-preview
+ContextEpoch as separate source fields, together with engine/color versions.
+Canonical SDK components use unit strengths; user strengths are composition
+inputs. Only typed successful canonical-source results are stored. Cache hits
+continue through the remaining Session render pipeline; baseline/chroma replay
+uses its actual input and cannot consume canonical raw-source components.
+
+Restore misses use the existing EditWorkspaceRuntime worker registry and
+UiPayloadMailbox transport. Workers observe only atomic cancellation identity;
+UI delivery validates the complete preview identity and retires the exact
+request. Failed message posting retains the owned payload for the next owner
+action, and shutdown closes transport before joining workers and shutting down
+the composition-owned service. Degraded/unavailable results are neither
+successful CPU/GPU preview entries nor artifacts, so a later explicit retry
+can recover through the same service.
+
+File-backed workers verify the source identity before and after rendering; UI
+delivery compares the carried identity with the existing folder snapshot.
+Edit-preview GPU residents bind the exact immutable CPU payload and its variant.
+A current failed terminal without pixels may report an execution error even if
+the final source query could not complete; it cannot commit pixels or artifacts.
+
+Speculative CPU admission validates the existing prefetch epoch while holding
+the same cache mutex as epoch retirement. RAW/JPG invalidation retires that
+epoch before erasing the physical source and logical alias; a producer that
+already passed identity checks cannot reinsert pixels after this boundary.
+Ordinary foreground Store retains its existing authority. Handoff feedback
+recovery remains necessary when retirement has no UI terminal notification;
+the expanded-prefetch and held-key settle phases remain separate.
+Prefetch in-flight ownership lasts through cache admission before notifying
+the UI. The existing held-key settle timer preserves a physically pressed key
+and recovers a missing release through the same owner end-of-hold transition.
 
 ## 8. ResourceLease and handles
 

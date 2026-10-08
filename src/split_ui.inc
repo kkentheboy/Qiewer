@@ -901,11 +901,14 @@
         const std::wstring ordinal = std::wstring(index + 1u < 10u ? L"0" : L"") + std::to_wstring(index + 1u);
         const std::wstring base = source.stem().wstring() + L"_" + ordinal;
         std::filesystem::path candidate = source.parent_path() / (base + extension);
-        std::error_code existsError;
-        for (unsigned int suffix = 2u; std::filesystem::exists(candidate, existsError) && !existsError && suffix < 10000u; ++suffix) {
-            candidate = source.parent_path() / (base + L"_" + std::to_wstring(suffix) + extension);
+        for (unsigned int suffix = 1u; suffix < 10000u; ++suffix) {
+            std::error_code existsError;
+            const bool exists = std::filesystem::exists(candidate, existsError);
+            if (existsError) return {};
+            if (!exists) return candidate.wstring();
+            candidate = source.parent_path() / (base + L"_" + std::to_wstring(suffix + 1u) + extension);
         }
-        return candidate.wstring();
+        return {};
     }
 
     std::vector<std::size_t> UnsafeSplitExportRectIndices(int safetyInset = 1) const {
@@ -999,11 +1002,14 @@
                                 std::memcpy(destinationRow, sourceRow, static_cast<std::size_t>(slice->width) * 4u);
                             }
                             const std::wstring outputPath = BuildSplitOutputPath(sourcePath, index, extension);
-                            const HRESULT encode = EncodeImageToFile(outputPath, container, *slice, 100, {}, factory, false, 0u);
-                            if (FAILED(encode)) {
-                                DeleteFileW(outputPath.c_str());
-                                result->result = encode;
-                                result->error = L"第 " + std::to_wstring(index + 1u) + L" 张切片写入失败。";
+                            std::wstring publicationError;
+                            if (outputPath.empty() || !SaveImageToChosenPath(*slice,
+                                    outputPath, container, {}, &publicationError, factory,
+                                    nullptr, cancelled, nullptr, 100, false, 0u)) {
+                                result->result = E_FAIL;
+                                result->error = L"第 " + std::to_wstring(index + 1u) +
+                                    L" 张切片未发布。" + (outputPath.empty()
+                                        ? L"无法取得可用输出名称。" : publicationError);
                                 break;
                             }
                             result->outputs.push_back(outputPath);
@@ -1016,7 +1022,7 @@
                 if (cancelled()) result->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 SafeRelease(factory);
                 if (SUCCEEDED(com)) CoUninitialize();
-                if (!cancelled() && PostMessageW(hwnd_, kMessageSplitExportReady, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+                if (PostMessageW(hwnd_, kMessageSplitExportReady, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
             });
         } catch (...) {
             ++splitGeneration_;
@@ -1033,7 +1039,11 @@
         splitExporting_ = false;
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
         if (FAILED(result->result)) {
-            const std::wstring message = result->error.empty() ? L"切片导出失败。" : result->error;
+            const std::wstring message = (result->error.empty() ? L"切片导出未完成。" : result->error) +
+                L"\n已完整发布 " + std::to_wstring(result->outputs.size()) +
+                L" 张切片，已保留这些文件和原图。" +
+                (result->outputs.empty() ? std::wstring{} : L"\n输出目录：" +
+                    std::filesystem::path(result->outputs.front()).parent_path().wstring());
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
             UpdateToolbarState();
             InvalidateImageViewport();

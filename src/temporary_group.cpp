@@ -24,13 +24,19 @@ constexpr char kTemporaryGroupThumbnailHeader[] = "QIEWER_TEMP_THUMB_V1\n";
 
 class ScopedNamedMutex final {
 public:
-    explicit ScopedNamedMutex(DWORD timeoutMs = 8u) {
-        handle_ = CreateMutexW(nullptr, FALSE, kTemporaryGroupMutexName);
+    explicit ScopedNamedMutex(const TemporaryGroupStoreOptions& options) {
+        const bool controlled = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u &&
+            GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", nullptr, 0u) > 0u;
+        const std::wstring testName = std::wstring(kTemporaryGroupMutexName) + L".controlled." +
+            std::to_wstring(GetCurrentProcessId());
+        const wchar_t* mutexName = options.mutexName.empty()
+            ? (controlled ? testName.c_str() : kTemporaryGroupMutexName) : options.mutexName.c_str();
+        handle_ = CreateMutexW(nullptr, FALSE, mutexName);
         if (!handle_) return;
         // The temporary group is convenience state, never a reason to stall the UI.
         // Cross-process contention therefore gets only a tiny try-lock window; the
         // caller keeps its last known state and a later activation/update retries.
-        const DWORD wait = WaitForSingleObject(handle_, timeoutMs);
+        const DWORD wait = WaitForSingleObject(handle_, static_cast<DWORD>(options.lockTimeoutMs));
         acquired_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
     }
 
@@ -146,6 +152,13 @@ bool WriteSmallFileAtomically(const std::wstring& path, const std::string& bytes
 }
 
 std::wstring StateDirectoryPath() {
+    if (GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u) {
+        wchar_t testRoot[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", testRoot,
+            static_cast<DWORD>(std::size(testRoot)));
+        if (length > 0u && length < std::size(testRoot))
+            return (std::filesystem::path(testRoot) / L"temporary-group").wstring();
+    }
     PWSTR localAppData = nullptr;
     std::wstring path;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_CREATE, nullptr, &localAppData)) &&
@@ -200,38 +213,94 @@ void NormalizeState(TemporaryGroupState& state) {
     if (!state.open) state.collapsed = false;
 }
 
-TemporaryGroupState ParseState(const std::string& bytes) {
+TemporaryGroupLoadResult MakeLoadResult(
+    TemporaryGroupLoadStatus status, TemporaryGroupState state = {}) {
+    TemporaryGroupLoadResult result;
+    result.status = status;
+    result.state = std::move(state);
+    return result;
+}
+
+bool ParseUint64(std::string_view text, std::uint64_t& value) {
+    if (text.empty()) return false;
+    std::uint64_t parsed = 0u;
+    for (const char digit : text) {
+        if (digit < '0' || digit > '9') return false;
+        const std::uint64_t numeric = static_cast<std::uint64_t>(digit - '0');
+        if (parsed > (std::numeric_limits<std::uint64_t>::max() - numeric) / 10u) return false;
+        parsed = parsed * 10u + numeric;
+    }
+    value = parsed;
+    return true;
+}
+
+bool HasUnsupportedVersionHeader(const std::string& bytes) {
+    constexpr std::string_view prefix = "QIEWER_TEMP_GROUP_V";
+    if (bytes.rfind(prefix, 0u) != 0u) return false;
+    const std::size_t end = bytes.find('\n', prefix.size());
+    if (end == std::string::npos || end == prefix.size()) return false;
+    std::uint64_t version = 0u;
+    return ParseUint64(std::string_view(bytes).substr(prefix.size(), end - prefix.size()), version) &&
+        version != 1u;
+}
+
+TemporaryGroupLoadResult ParseState(const std::string& bytes) {
+    if (bytes.rfind(kTemporaryGroupHeader, 0u) != 0u) {
+        return MakeLoadResult(HasUnsupportedVersionHeader(bytes)
+                ? TemporaryGroupLoadStatus::Unsupported
+                : TemporaryGroupLoadStatus::Corrupt);
+    }
     TemporaryGroupState state;
-    if (bytes.rfind(kTemporaryGroupHeader, 0u) != 0u) return state;
+    bool hasRevision = false;
+    bool hasOpen = false;
+    bool hasCollapsed = false;
     std::size_t cursor = sizeof(kTemporaryGroupHeader) - 1u;
     while (cursor < bytes.size()) {
         const std::size_t end = bytes.find('\n', cursor);
         const std::size_t length = (end == std::string::npos ? bytes.size() : end) - cursor;
         std::string line = bytes.substr(cursor, length);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("revision=", 0u) == 0u) {
-            try {
-                state.revision = static_cast<std::uint64_t>(std::stoull(line.substr(9u)));
-            } catch (...) {
-                state.revision = 0u;
+        if (line.empty()) {
+            // A trailing newline is produced by SerializeState. Ignore blank
+            // lines so a hand-edited file can still be read without changing
+            // the on-disk format.
+        } else if (line.rfind("revision=", 0u) == 0u) {
+            if (hasRevision || !ParseUint64(std::string_view(line).substr(9u), state.revision)) {
+                return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
             }
-        } else if (line == "open=1") {
-            state.open = true;
-        } else if (line == "open=0") {
-            state.open = false;
-        } else if (line == "collapsed=1") {
-            state.collapsed = true;
-        } else if (line == "collapsed=0") {
-            state.collapsed = false;
+            hasRevision = true;
+        } else if (line == "open=1" || line == "open=0") {
+            if (hasOpen) return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
+            state.open = line.back() == '1';
+            hasOpen = true;
+        } else if (line == "collapsed=1" || line == "collapsed=0") {
+            if (hasCollapsed) return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
+            state.collapsed = line.back() == '1';
+            hasCollapsed = true;
         } else if (line.rfind("path=", 0u) == 0u) {
-            const std::wstring path = Utf8ToWide(line.substr(5u));
-            if (!path.empty()) state.paths.push_back(path);
+            const std::string encoded = line.substr(5u);
+            const std::wstring path = Utf8ToWide(encoded);
+            if (encoded.empty() || path.empty() || state.paths.size() >= kTemporaryGroupMaximumItems) {
+                return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
+            }
+            const auto duplicate = std::find_if(
+                state.paths.begin(), state.paths.end(),
+                [&](const std::wstring& candidate) {
+                    return _wcsicmp(candidate.c_str(), path.c_str()) == 0;
+                });
+            if (duplicate != state.paths.end()) return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
+            state.paths.push_back(path);
+        } else {
+            return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
         }
         if (end == std::string::npos) break;
         cursor = end + 1u;
     }
+    if (!hasRevision || !hasOpen || !hasCollapsed) {
+        return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
+    }
     NormalizeState(state);
-    return state;
+    return MakeLoadResult(TemporaryGroupLoadStatus::Loaded, std::move(state));
 }
 
 std::string SerializeState(TemporaryGroupState state) {
@@ -247,22 +316,32 @@ std::string SerializeState(TemporaryGroupState state) {
     return bytes;
 }
 
-TemporaryGroupState LoadUnlocked(const std::wstring& path) {
-    TemporaryGroupState state;
+TemporaryGroupLoadResult LoadUnlocked(const std::wstring& path) {
     HANDLE file = CreateFileW(
         path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return state;
+    if (file == INVALID_HANDLE_VALUE) {
+        const DWORD error = GetLastError();
+        return MakeLoadResult(error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+                ? TemporaryGroupLoadStatus::NotFound
+                : TemporaryGroupLoadStatus::ReadError);
+    }
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 256 * 1024) {
+    if (!GetFileSizeEx(file, &size)) {
         CloseHandle(file);
-        return state;
+        return MakeLoadResult(TemporaryGroupLoadStatus::ReadError);
+    }
+    if (size.QuadPart <= 0 || size.QuadPart > 256 * 1024) {
+        CloseHandle(file);
+        return MakeLoadResult(TemporaryGroupLoadStatus::Corrupt);
     }
     std::string bytes(static_cast<std::size_t>(size.QuadPart), '\0');
     DWORD read = 0u;
     const BOOL ok = ReadFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr);
     CloseHandle(file);
-    if (!ok || static_cast<std::size_t>(read) != bytes.size()) return state;
+    if (!ok || static_cast<std::size_t>(read) != bytes.size()) {
+        return MakeLoadResult(TemporaryGroupLoadStatus::ReadError);
+    }
     return ParseState(bytes);
 }
 
@@ -280,27 +359,35 @@ bool SaveUnlocked(const std::wstring& path, const TemporaryGroupState& state) {
 }  // namespace
 
 std::wstring TemporaryGroupStateFilePath() {
+    return TemporaryGroupStateFilePath(TemporaryGroupStoreOptions{});
+}
+
+std::wstring TemporaryGroupStateFilePath(const TemporaryGroupStoreOptions& options) {
+    if (!options.statePath.empty()) return options.statePath;
     const std::wstring directory = StateDirectoryPath();
     if (directory.empty()) return {};
     return (std::filesystem::path(directory) / L"temporary_group.dat").wstring();
 }
 
-TemporaryGroupState LoadTemporaryGroupState() {
-    const std::wstring path = TemporaryGroupStateFilePath();
-    if (path.empty()) return {};
-    ScopedNamedMutex lock;
-    if (!lock.acquired()) return {};
+TemporaryGroupLoadResult LoadTemporaryGroupStateResult(const TemporaryGroupStoreOptions& options) {
+    const std::wstring path = TemporaryGroupStateFilePath(options);
+    if (path.empty()) return MakeLoadResult(TemporaryGroupLoadStatus::ReadError);
+    ScopedNamedMutex lock(options);
+    if (!lock.acquired()) return MakeLoadResult(TemporaryGroupLoadStatus::Busy);
     return LoadUnlocked(path);
 }
 
 bool UpdateTemporaryGroupState(
     const std::function<void(TemporaryGroupState&)>& mutation,
-    TemporaryGroupState& updatedState) {
-    const std::wstring path = TemporaryGroupStateFilePath();
+    TemporaryGroupState& updatedState,
+    const TemporaryGroupStoreOptions& options) {
+    const std::wstring path = TemporaryGroupStateFilePath(options);
     if (path.empty() || !mutation) return false;
-    ScopedNamedMutex lock;
+    ScopedNamedMutex lock(options);
     if (!lock.acquired()) return false;
-    TemporaryGroupState state = LoadUnlocked(path);
+    const TemporaryGroupLoadResult loaded = LoadUnlocked(path);
+    if (!loaded.canMutate()) return false;
+    TemporaryGroupState state = loaded.state;
     const std::uint64_t previousRevision = state.revision;
     mutation(state);
     NormalizeState(state);
@@ -308,6 +395,12 @@ bool UpdateTemporaryGroupState(
     if (!SaveUnlocked(path, state)) return false;
     updatedState = std::move(state);
     return true;
+}
+
+bool UpdateTemporaryGroupState(
+    const std::function<void(TemporaryGroupState&)>& mutation,
+    TemporaryGroupState& updatedState) {
+    return UpdateTemporaryGroupState(mutation, updatedState, TemporaryGroupStoreOptions{});
 }
 
 

@@ -108,10 +108,10 @@ public:
     const FileIdentityRecord& SourceIdentity() const noexcept { return sourceIdentity_; }
     const std::wstring& SourcePath() const noexcept { return sourcePath_; }
     const std::wstring& OriginalDiskPath() const noexcept { return originalDiskPath_; }
-    void SetOriginalPreview(std::shared_ptr<DecodedImage> preview) noexcept {
-        ClearRenderedPreviewCache();
-        originalPreview_ = std::move(preview);
-    }
+    // Replacing the source pixels starts a new preview lifecycle. The
+    // implementation retires Restore work and runtime-only artifact metadata
+    // before publishing the new immutable preview.
+    void SetOriginalPreview(std::shared_ptr<DecodedImage> preview) noexcept;
     void SetSourceIdentity(FileIdentityRecord identity) noexcept { sourceIdentity_ = std::move(identity); }
     bool AdoptOriginalDiskPath(std::wstring path);
 
@@ -139,8 +139,15 @@ public:
     void SetWindowAlive(bool alive);
     void SetClosing(bool closing);
 
+    RestoreRequestToken BeginRestoreRequest() noexcept;
+    // The source revision is the original-preview ContextEpoch carried by the
+    // caller, never the editable recipe revision.
     RestoreRequestToken BeginRestoreRequest(std::uint64_t sourceRevision) noexcept;
     void CancelRestoreRequest() noexcept;
+    bool CompleteRestoreRequest(const RestoreRequestToken& token) noexcept;
+    bool RestoreRequestActive() const noexcept {
+        return restoreRequestActive_.load(std::memory_order_acquire);
+    }
     bool IsRestoreRequestCurrent(const RestoreRequestToken& token) const noexcept;
     bool CanCommitRestore(
         const RestoreRequestToken& token,
@@ -209,6 +216,7 @@ private:
     std::atomic<std::uint64_t> restoreGeneration_{0u};
     std::atomic<std::uint64_t> activeRestoreRequestId_{0u};
     std::atomic<std::uint64_t> activeRestoreSourceRevision_{0u};
+    std::atomic_bool restoreRequestActive_{false};
     std::atomic_bool closing_{false};
 };
 

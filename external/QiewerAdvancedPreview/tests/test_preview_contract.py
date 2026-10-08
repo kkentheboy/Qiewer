@@ -41,6 +41,40 @@ for shader in re.findall(r'R"\((.*?)\)";',renderer,re.S):
     check(not missing,f'HLSL uses undeclared samplers: {sorted(missing)}')
 probe=text('preview/src/preview_probe.cpp')
 check('std::array<const wchar_t*, 51>' not in probe,'Brittle fixed HostRaster extension count remains')
+catalogue=text('preview/include/qiewer_preview/format_catalogue.h')
+check('DescribeFormat' in probe and 'format_catalogue.h' in probe,
+      'Preview probe does not use the shared format catalogue')
+for token in ['L".svg"', 'L".exr"', 'L".hdr"',
+              'L".pic"', 'L".tga"', 'L".dds"', 'L".fbx"', 'L".obj"',
+              'L".stl"', 'L".glb"', 'L".gltf"']:
+    check(token in catalogue, f'Format catalogue missing {token}')
+check('L".pdf"' not in catalogue, 'PDF must remain under the document route authority')
+svg_entry=catalogue[catalogue.index('L".svg"'):catalogue.index('L".psd"')]
+check('FormatRoute::HostRaster' in svg_entry and
+      'FormatFeature::SequenceCandidate' not in svg_entry and
+      'FormatFeature::ViewportPrefetch' not in svg_entry and
+      'FormatFeature::VectorShell' not in svg_entry,
+      'SVG catalogue entry must keep vector/Shell semantics out of sequence/viewport policy')
+for ext in ['L".exr"', 'L".hdr"', 'L".pic"', 'L".tga"', 'L".dds"']:
+    check(re.search(rf'\{{{re.escape(ext)},\s*FormatRoute::DeferredPreview2D', catalogue) is not None,
+          f'{ext} must remain DeferredPreview2D')
+for ext in ['L".fbx"', 'L".obj"', 'L".stl"', 'L".glb"', 'L".gltf"']:
+    check(re.search(rf'\{{{re.escape(ext)},\s*FormatRoute::Model3D', catalogue) is not None,
+          f'{ext} must remain Model3D')
+check('FormatFeature::FastPathPredecode' in catalogue and
+      'L".rle",  FormatRoute::HostRaster, kCommonHostRaster' in catalogue and
+      'L".jxr",  FormatRoute::HostRaster, kCommonHostRaster' in catalogue,
+      'Catalogue changed the existing fast-path boundary for RLE/JXR')
+check('kPbrHostRaster' in catalogue, 'Catalogue lost the shared PBR host-raster feature set')
+loaders=text('preview/src/asset_loaders.cpp')
+pbr_extension_filter=loaders[loaders.index('static bool IsImageExt('):loaders.index('bool LoadTexturePreview(')]
+check('DescribeFormat' in pbr_extension_filter and 'FormatFeature::PbrCandidate' in pbr_extension_filter,
+      'PBR material loader must consume the probe catalogue instead of a second extension list')
+for ext in ['L".bmp"', 'L".jpg"', 'L".jpeg"', 'L".png"', 'L".tif"',
+            'L".tiff"', 'L".webp"', 'L".tga"', 'L".dds"']:
+    check(ext in catalogue and
+          re.search(rf'\{{{re.escape(ext)},\s*FormatRoute::(?:HostRaster|DeferredPreview2D)', catalogue),
+          f'PBR catalogue entry missing {ext}')
 check('envmap' in probe and 'suggestedEnvironment' in probe,'EXR environment header probe missing')
 probe_exr=probe[probe.index('bool ProbeExr'):probe.index('bool ProbeRadiance')]
 probe_radiance=probe[probe.index('bool ProbeRadiance'):probe.index('void ProbeSimpleTextureHeader')]

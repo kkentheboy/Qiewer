@@ -3,6 +3,7 @@
 #include "animation_runtime.h"
 
 #include <functional>
+#include <string>
 
 #include <windows.h>
 
@@ -60,5 +61,14 @@ HRESULT RunAnimatedImageDecode(
     const AnimatedImageDecodeRequest& request,
     const AnimatedImageDecodeCallbacks& callbacks,
     AnimatedImageDecodePlan* completedPlan = nullptr);
+
+// Reads raw WebP ANMF frame durations without applying the viewer's delay
+// normalization policy. The output is replaced only after the entire RIFF
+// container has passed its bounds, padding, and expected-frame-count checks.
+HRESULT ReadWebpAnimationDelays(
+    const std::wstring& path,
+    std::uint32_t expectedFrameCount,
+    std::vector<std::uint32_t>& delaysMs,
+    const std::function<bool()>& shouldCancel = {});
 
 }  // namespace fasticc

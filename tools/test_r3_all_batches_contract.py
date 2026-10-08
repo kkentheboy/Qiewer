@@ -37,7 +37,20 @@ need("allowAutomaticHdr360" not in main and "Normal browsing is always flat 2D" 
 need("CopyOriginalFileToClipboard" in clipboard and "CF_HDROP" in clipboard, "original-file clipboard semantics missing")
 
 # Product 5-8 / Architecture
-need("AUTO_OPT_PROFILE" in main and "interactive-compose" in main and "restore-ready" in main, "Auto Optimize ownership profiling missing")
+need(
+    "AUTO_OPT_PROFILE" in main and
+    "stage=interactive-compose" in main and
+    "mode=async-dispatch" in main and
+    "renderMs=" in main and
+    "presentMs=" in main and
+    "status=" in main and
+    "degraded=" in main and
+    "stage=restore-ready" in main and
+    "restoreMs=" in main and
+    "readyMs=" in main and
+    "artifactEligible=" in main,
+    "Auto Optimize ownership profiling missing",
+)
 need("Local\\\\QiewerThumbnailPreviewHostSlots.v1" in thumb and "JOB_OBJECT_LIMIT_PROCESS_MEMORY" in thumb, "Explorer helper admission/memory boundary missing")
 need("CleanupAgedThumbnailTempFiles" in thumb and "queueWaitMs" in thumb, "thumbnail TEMP cleanup/measurement missing")
 need("ServiceResourceBudgetObservation" in main_effective and "RequestSoftReclaim" in main_effective, "ResourceBudget runtime observation/reclaim missing")

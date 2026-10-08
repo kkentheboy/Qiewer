@@ -48,8 +48,8 @@ public:
     std::shared_ptr<const RestoreArtifact> Find(const RestoreArtifactRef& ref) const;
     RestoreArtifactRef Store(
         const RestoreArtifactKey& key,
-        std::shared_ptr<DecodedImage> luminance,
-        std::shared_ptr<DecodedImage> color,
+        std::shared_ptr<const DecodedImage> luminance,
+        std::shared_ptr<const DecodedImage> color,
         bool* determinismMismatch = nullptr);
     void Clear() noexcept;
     void Trim(std::size_t maximumEntries = 8u) noexcept;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fasticc {
@@ -174,6 +175,18 @@ cv::Mat MakeLuminanceOnlyTarget(const cv::Mat& sourceBgr8, const cv::Mat& target
 
 struct RestoreRun { cv::Mat sourceBgr; cv::Mat targetBgr; RestoreSdkDiagnostics diagnostics; };
 
+void CopyRestoreDiagnostics(
+    const RestoreSdkDiagnostics& source,
+    RestoreDiagnostics& target) {
+    target.mode = source.mode;
+    target.repairRoute = source.repairRoute;
+    target.backendUsed = source.backendUsed;
+    target.deviceName = source.deviceName;
+    target.error = source.error;
+    target.backend = source.backendUsed;
+    target.totalMs = source.totalMs;
+}
+
 RestoreSdkRunStatus RunRestore(
     const DecodedImage& source,
     RestoreExecutionService& service,
@@ -278,49 +291,149 @@ bool BuildAutoOptimizePlan(const DecodedImage& source, AutoOptimizePlan& plan, c
     plan.restoreEngineActive = true; plan.mode = "restore_sdk_1_1"; return true;
 }
 
-bool BuildAutoOptimizeComponents(const DecodedImage& source, const AutoOptimizePlan& plan, std::shared_ptr<DecodedImage>& luminanceOptimized, std::shared_ptr<DecodedImage>& colorOptimized, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, RestoreDiagnostics* restoreDiagnostics) {
-    luminanceOptimized.reset(); colorOptimized.reset(); if (!plan.restoreEngineActive) return false;
+AutoOptimizeComponentsResult BuildAutoOptimizeComponentsResult(
+    const DecodedImage& source,
+    const AutoOptimizePlan& plan,
+    const std::function<bool()>& shouldCancel,
+    bool produceDisplayPixels,
+    RestoreExecutionService* restoreService) {
+    AutoOptimizeComponentsResult result;
+    result.requested = plan.restoreEngineActive;
+    if (!plan.restoreEngineActive) return result;
+
     // Restore SDK execution must come from the composition owner. A missing
-    // service is a caller contract error, never a reason to create a scoped
-    // or process-local fallback context.
-    if (!restoreService) return false;
-    RestoreExecutionService& service = *restoreService;
-    RestoreRun run; const RestoreSdkRunStatus status = RunRestore(source, service, shouldCancel, run);
-    if (status == RestoreSdkRunStatus::Cancelled) return false;
-    if (status != RestoreSdkRunStatus::Success) {
-        // SDK/runtime failure is fail-open to the exact current source. It must not expose a partial SDK result or turn a recoverable runtime issue into a destructive edit failure.
-        colorOptimized = CloneExactSource(source, produceDisplayPixels);
-        luminanceOptimized = CloneExactSource(source, produceDisplayPixels);
-        return static_cast<bool>(colorOptimized && luminanceOptimized);
+    // service is a caller contract failure, distinct from an unavailable SDK.
+    if (!restoreService) {
+        result.status = RestoreSdkRunStatus::Failed;
+        result.diagnostics.error = "Restore execution service is not available";
+        return result;
     }
-    if (restoreDiagnostics) {
-        restoreDiagnostics->backend = run.diagnostics.backendUsed;
-        restoreDiagnostics->totalMs = run.diagnostics.totalMs;
+
+    RestoreRun run;
+    result.status = RunRestore(source, *restoreService, shouldCancel, run);
+    CopyRestoreDiagnostics(run.diagnostics, result.diagnostics);
+    if (result.status == RestoreSdkRunStatus::Cancelled) return result;
+
+    if (result.status != RestoreSdkRunStatus::Success) {
+        // Preview may fail open to the exact source, but the typed status is
+        // retained and the result can never become cache/artifact eligible.
+        auto color = CloneExactSource(source, produceDisplayPixels);
+        auto luminance = CloneExactSource(source, produceDisplayPixels);
+        if (color && luminance) {
+            result.color = std::move(color);
+            result.luminance = std::move(luminance);
+            result.degraded = true;
+        }
+        return result;
     }
-    colorOptimized = FromStraightBgr8(source, run.targetBgr, produceDisplayPixels); if (!colorOptimized) return false;
+
+    auto color = FromStraightBgr8(source, run.targetBgr, produceDisplayPixels);
+    if (!color) {
+        result.status = RestoreSdkRunStatus::Failed;
+        result.diagnostics.error = "Restore SDK returned an invalid color component";
+        return result;
+    }
     const cv::Mat luminanceTarget = MakeLuminanceOnlyTarget(run.sourceBgr, run.targetBgr);
-    luminanceOptimized = FromStraightBgr8(source, luminanceTarget, produceDisplayPixels);
-    return static_cast<bool>(luminanceOptimized);
+    auto luminance = FromStraightBgr8(source, luminanceTarget, produceDisplayPixels);
+    if (!luminance) {
+        result.status = RestoreSdkRunStatus::Failed;
+        result.diagnostics.error = "Restore SDK returned an invalid luminance component";
+        return result;
+    }
+    result.color = std::move(color);
+    result.luminance = std::move(luminance);
+    return result;
 }
 
 std::shared_ptr<DecodedImage> ComposeAutoOptimizeComponents(const DecodedImage& original, const DecodedImage& luminanceOptimized, const DecodedImage& colorOptimized, float luminanceStrength, float colorStrength, bool produceDisplayPixels) {
     return ComposeLab(original, luminanceOptimized, colorOptimized, luminanceStrength, colorStrength, produceDisplayPixels);
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(const DecodedImage& source, const AutoOptimizePlan& plan, float luminanceStrength, float colorStrength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
-    if (!plan.restoreEngineActive) return nullptr;
+std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
+    const DecodedImage& source,
+    const AutoOptimizePlan& plan,
+    float luminanceStrength,
+    float colorStrength,
+    const std::function<bool()>& shouldCancel,
+    bool produceDisplayPixels,
+    RestoreExecutionService* restoreService,
+    std::wstring* errorMessage,
+    AutoOptimizeComponentsResult* executionResult) {
+    if (executionResult) *executionResult = {};
+    if (!plan.restoreEngineActive) {
+        if (executionResult) executionResult->status = RestoreSdkRunStatus::Failed;
+        return nullptr;
+    }
     if (!restoreService) {
         if (errorMessage) {
             *errorMessage = L"Restore 自动优化需要由 ViewerApp 持有的 RestoreExecutionService。";
         }
+        if (executionResult) {
+            executionResult->requested = true;
+            executionResult->status = RestoreSdkRunStatus::Failed;
+            executionResult->diagnostics.error = "Restore execution service is not available";
+        }
         return nullptr;
     }
-    std::shared_ptr<DecodedImage> luminance, color;
-    if (!BuildAutoOptimizeComponents(source, plan, luminance, color, shouldCancel, produceDisplayPixels, restoreService)) return nullptr;
-    if (shouldCancel && shouldCancel()) return nullptr;
-    return ComposeLab(source, *luminance, *color, luminanceStrength, colorStrength, produceDisplayPixels);
+    AutoOptimizeComponentsResult result = BuildAutoOptimizeComponentsResult(
+        source, plan, shouldCancel, produceDisplayPixels, restoreService);
+    if (executionResult) *executionResult = result;
+    if (!result.HasComponents()) {
+        if (errorMessage && errorMessage->empty()) {
+            *errorMessage = result.status == RestoreSdkRunStatus::Cancelled
+                ? L"操作已取消。"
+                : L"无法生成自动优化组件。";
+        }
+        return nullptr;
+    }
+    if (shouldCancel && shouldCancel()) {
+        if (executionResult) {
+            executionResult->status = RestoreSdkRunStatus::Cancelled;
+            executionResult->luminance.reset();
+            executionResult->color.reset();
+            executionResult->degraded = false;
+        }
+        if (errorMessage) *errorMessage = L"操作已取消。";
+        return nullptr;
+    }
+    // A caller must opt in to seeing an exact-source degraded preview. This
+    // prevents old save/preview callers from silently treating SDK failure as
+    // a successful optimization.
+    if (result.degraded && !executionResult) {
+        if (errorMessage) *errorMessage = L"Restore SDK 不可用，无法确认自动优化结果。";
+        return nullptr;
+    }
+    if (result.degraded) {
+        // The degraded component pair is an exact-source preview fallback.
+        // Do not send it through the Lab round-trip: that would introduce
+        // conversion error while presenting a source image as a fallback.
+        return CloneExactSource(source, produceDisplayPixels);
+    }
+    auto composed = ComposeLab(
+        source, *result.luminance, *result.color,
+        luminanceStrength, colorStrength, produceDisplayPixels);
+    if (!composed && errorMessage && errorMessage->empty()) {
+        *errorMessage = L"无法合成自动优化结果。";
+    }
+    if (!composed && executionResult) {
+        executionResult->status = RestoreSdkRunStatus::Failed;
+        executionResult->luminance.reset();
+        executionResult->color.reset();
+        executionResult->degraded = false;
+    }
+    return composed;
 }
-std::shared_ptr<DecodedImage> ApplyAutoOptimize(const DecodedImage& source, const AutoOptimizePlan& plan, float strength, const std::function<bool()>& shouldCancel, bool produceDisplayPixels, RestoreExecutionService* restoreService, std::wstring* errorMessage) {
-    return ApplyAutoOptimizeSplit(source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService, errorMessage);
+std::shared_ptr<DecodedImage> ApplyAutoOptimize(
+    const DecodedImage& source,
+    const AutoOptimizePlan& plan,
+    float strength,
+    const std::function<bool()>& shouldCancel,
+    bool produceDisplayPixels,
+    RestoreExecutionService* restoreService,
+    std::wstring* errorMessage,
+    AutoOptimizeComponentsResult* executionResult) {
+    return ApplyAutoOptimizeSplit(
+        source, plan, strength, strength, shouldCancel, produceDisplayPixels,
+        restoreService, errorMessage, executionResult);
 }
 std::shared_ptr<DecodedImage> BlendImages(const DecodedImage& original, const DecodedImage& optimized, float strength, bool produceDisplayPixels) {
     if (original.width != optimized.width || original.height != optimized.height) return nullptr;

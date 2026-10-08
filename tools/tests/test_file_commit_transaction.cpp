@@ -52,6 +52,8 @@ int main() {
     auto replace = fasticc::FileCommitTransaction::ReplaceSource(
         source.wstring(), staged.wstring(), &backup.sourceIdentity, false);
     assert(replace.committed);
+    assert(fasticc::SameFileIdentity(replace.committedIdentity,
+        fasticc::QueryFileIdentity(source.wstring())));
     assert(ReadBytes(source) == "after");
     assert(ReadBytes(backup.backupPath) == "before");
 
@@ -69,6 +71,8 @@ int main() {
     auto published = fasticc::FileCommitTransaction::PublishNew(
         newStage.wstring(), destination.wstring());
     assert(published.committed);
+    assert(fasticc::SameFileIdentity(published.committedIdentity,
+        fasticc::QueryFileIdentity(destination.wstring())));
     assert(ReadBytes(destination) == "published");
 
     const std::filesystem::path collisionStage = root / L"collision-stage.bin";
@@ -78,6 +82,13 @@ int main() {
     assert(!collision.committed);
     assert(ReadBytes(destination) == "published");
     assert(!std::filesystem::exists(collisionStage));
+
+    const auto thirdPartyStage = root / L"third-party.bin";
+    WriteBytes(thirdPartyStage, "third-party");
+    assert(MoveFileExW(thirdPartyStage.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING));
+    assert(!fasticc::SameFileIdentity(published.committedIdentity,
+        fasticc::QueryFileIdentity(destination.wstring())));
+    assert(ReadBytes(destination) == "third-party");
 
     fasticc::FileCommitTransaction::DeleteUndoCheckpoint(backup.backupPath);
     std::error_code error;
