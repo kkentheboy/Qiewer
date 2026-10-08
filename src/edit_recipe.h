@@ -155,6 +155,7 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const EditRecipe& recipe,
     const std::function<bool()>& shouldCancel = {},
     std::wstring* errorMessage = nullptr,
-    RestoreExecutionService* restoreService = nullptr);
+    RestoreExecutionService* restoreService = nullptr,
+    AutoOptimizeComponentsResult* executionResult = nullptr);
 
 }  // namespace fasticc

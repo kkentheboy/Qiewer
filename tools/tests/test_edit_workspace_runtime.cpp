@@ -22,24 +22,49 @@ int main() {
     Check(runtime.SourcePath() == L"source.png", "workspace should own source path");
     Check(!runtime.SaveBusy(), "new workspace should not be saving");
 
-    const auto restoreRequest = runtime.BeginRestoreRequest(0u);
+    const auto sourceEpoch = runtime.ContextEpoch();
+    const auto restoreRequest = runtime.BeginRestoreRequest(sourceEpoch);
+    Check(restoreRequest.sourceRevision == sourceEpoch,
+          "Restore request must use the current original-preview context epoch");
+    Check(runtime.RestoreRequestActive(),
+          "begin Restore request should publish atomic active state");
     Check(runtime.IsRestoreRequestCurrent(restoreRequest),
           "workspace should own the active Restore request");
     Check(runtime.CanCommitRestore(restoreRequest, L"source.png"),
           "current Restore request should match its source");
-    const auto sourceRevisionRequest = runtime.BeginRestoreRequest(41u);
+    const auto sourceRevisionRequest = runtime.BeginRestoreRequest(sourceEpoch);
+    Check(sourceRevisionRequest.sourceRevision == sourceEpoch,
+          "Restore source identity must be the original-preview context epoch");
     Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"other.png"),
           "Restore request must reject a different source path");
-    Check(!runtime.CanCommitRestore(sourceRevisionRequest, L"source.png"),
-          "Restore request should reject a stale source revision");
-    const auto newerRestoreRequest = runtime.BeginRestoreRequest(0u);
+    Check(runtime.CanCommitRestore(sourceRevisionRequest, L"source.png"),
+          "Restore request should commit against its original preview epoch");
+    const auto staleSourceRequest = runtime.BeginRestoreRequest(sourceEpoch - 1u);
+    Check(!runtime.CanCommitRestore(staleSourceRequest, L"source.png"),
+          "Restore request should reject a stale original-preview epoch");
+    const auto newerRestoreRequest = runtime.BeginRestoreRequest(sourceEpoch);
     Check(!runtime.IsRestoreRequestCurrent(restoreRequest),
           "new Restore request must invalidate the old request");
     Check(runtime.IsRestoreRequestCurrent(newerRestoreRequest),
           "new Restore request should become current");
-    runtime.CancelRestoreRequest();
-    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
-          "explicit Restore cancellation must invalidate the active request");
+    Check(runtime.CompleteRestoreRequest(newerRestoreRequest),
+          "matching Restore completion should retire the active request");
+    Check(!runtime.RestoreRequestActive() && !runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+          "completed Restore request must no longer be current");
+
+    // An old completion must not cancel a newer request (the request-id and
+    // generation pair is the exact retirement identity).
+    const auto oldRestoreRequest = runtime.BeginRestoreRequest();
+    const auto currentRestoreRequest = runtime.BeginRestoreRequest();
+    Check(!runtime.CompleteRestoreRequest(oldRestoreRequest),
+          "late completion of an old Restore request must be rejected");
+    Check(runtime.RestoreRequestActive() &&
+              runtime.IsRestoreRequestCurrent(currentRestoreRequest),
+          "late old completion must preserve the newer Restore request");
+    Check(runtime.CompleteRestoreRequest(currentRestoreRequest),
+          "newer Restore request should complete exactly once");
+    Check(!runtime.CompleteRestoreRequest(currentRestoreRequest),
+          "a Restore request cannot be retired twice");
 
     const auto first = runtime.BeginPrepare(L"A");
     Check(runtime.PrepareBusy(), "begin prepare should own busy state");
@@ -83,9 +108,10 @@ int main() {
     Check(!runtime.Active() && runtime.SourcePath().empty(), "reset should clear workspace lifecycle state");
 
     const auto closing = runtime.BeginPrepare(L"C");
+    const auto closingRestore = runtime.BeginRestoreRequest(sourceEpoch);
     runtime.SetClosing(true);
     Check(!runtime.CanCommitPrepare(closing), "closing must block prepare commit");
-    Check(!runtime.IsRestoreRequestCurrent(newerRestoreRequest),
+    Check(!runtime.IsRestoreRequestCurrent(closingRestore),
           "closing must invalidate Restore request commit");
 
     runtime.SetClosing(false);
@@ -96,7 +122,56 @@ int main() {
     // UNIT D tests
     // 1. Preview LRU Cache & byte budget
     runtime.SetWindowAlive(true);
-    runtime.BeginWorkspace(nullptr, L"doc.png", {});
+
+    auto originalPixels = std::make_shared<fasticc::DecodedImage>();
+    originalPixels->width = 1u;
+    originalPixels->height = 1u;
+    originalPixels->srgbPixels = {10u, 20u, 30u, 255u};
+    runtime.BeginWorkspace(originalPixels, L"doc.png", {});
+    const auto originalEpoch = runtime.ContextEpoch();
+    const auto originalPreviewGeneration = runtime.CurrentPreviewGeneration();
+    const auto originalDocId = runtime.Document().Id();
+    const auto originalStateVersion = runtime.Session().StateVersion();
+
+    const auto restoreBeforeSourceReplacement = runtime.BeginRestoreRequest();
+    const auto sourceReplacementCacheKey = runtime.MakePreviewKey(17u);
+    runtime.StoreRenderedPreview(sourceReplacementCacheKey, originalPixels);
+    auto& restoreState = runtime.Session().MutableState();
+    restoreState.autoOptimize.intentValid = true;
+    restoreState.autoOptimize.intent.enabled = true;
+    restoreState.autoOptimize.planValid = true;
+    restoreState.autoOptimize.plan.restoreEngineActive = true;
+    restoreState.autoOptimize.restoreArtifact.artifactId = 17u;
+    restoreState.autoOptimize.plan.restoreArtifact.artifactId = 18u;
+    restoreState.autoOptimize.restoreDiagnostics.mode = "runtime-only";
+
+    auto replacementPixels = std::make_shared<fasticc::DecodedImage>();
+    replacementPixels->width = 1u;
+    replacementPixels->height = 1u;
+    replacementPixels->srgbPixels = {200u, 150u, 100u, 255u};
+    runtime.SetOriginalPreview(replacementPixels);
+    Check(runtime.OriginalPreview() == replacementPixels,
+          "source replacement should publish the new preview pixels");
+    Check(runtime.ContextEpoch() > originalEpoch,
+          "source replacement must advance the context epoch");
+    Check(runtime.CurrentPreviewGeneration() > originalPreviewGeneration,
+          "source replacement must advance the preview generation");
+    Check(runtime.RenderedPreviewCacheBytes() == 0u,
+          "source replacement must clear rendered preview cache");
+    Check(!runtime.RestoreRequestActive() &&
+              !runtime.IsRestoreRequestCurrent(restoreBeforeSourceReplacement),
+          "source replacement must cancel the old Restore request");
+    const fasticc::DocumentSession& clearedSession = runtime.Session();
+    const auto& clearedRestoreState = clearedSession.State();
+    Check(!clearedRestoreState.autoOptimize.restoreArtifact.Valid() &&
+              !clearedRestoreState.autoOptimize.plan.restoreArtifact.Valid() &&
+              clearedRestoreState.autoOptimize.restoreDiagnostics.mode.empty(),
+          "source replacement must clear runtime Restore metadata");
+    Check(!runtime.IsPreviewCurrent(
+              originalPreviewGeneration, originalEpoch, runtime.SourceIdentity(),
+              originalDocId, originalStateVersion),
+          "source replacement must expire the old preview identity");
+
     runtime.SetRenderedPreviewCacheBudget(1000); // 1000 bytes budget
 
     auto img1 = std::make_shared<fasticc::DecodedImage>();
@@ -145,6 +220,20 @@ int main() {
           "mismatched docId should not be current");
     Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId, currentStateVer + 1),
           "mismatched stateVersion should not be current");
+
+    runtime.Session().MutableState().color.exposureEv = 0.25f;
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId, currentStateVer),
+          "session state mutation must expire the old preview identity");
+    runtime.NextPreviewGeneration();
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId,
+                                    runtime.Session().StateVersion()),
+          "new preview generation must expire the old preview identity");
+    runtime.BeginWorkspace(replacementPixels, L"doc-next.png", {});
+    Check(runtime.Document().Id().value != 0u && runtime.Document().Id() != currentDocId,
+          "new source must create a new document identity");
+    Check(!runtime.IsPreviewCurrent(currentGen, currentEpoch, currentIdentity, currentDocId,
+                                    runtime.Session().StateVersion()),
+          "new document identity must expire the old preview identity");
 
     // 3. GPU key formatting and parsing
     std::wstring gpuKey = runtime.MakeGpuPreviewKey(fasticc::EditSessionRenderOptions{});

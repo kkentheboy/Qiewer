@@ -547,17 +547,30 @@ def main() -> int:
             failures.append(f"association count mismatch: declared {declared}, found {actual_count}")
         association_exts = set(re.findall(r'L"(\.[^"]+)"', block.group(1)))
         format_policy_cpp = (SRC / "image_format_policy.cpp").read_text(encoding="utf-8")
-        image_functions = [
-            re.search(rf"bool {name}\([^)]*\)\s*\{{(.*?)\n\}}", format_policy_cpp, re.S)
-            for name in ("IsRawExtension", "IsPsdExtension", "IsAiExtension", "IsImageExtension")
-        ]
-        if any(function is None for function in image_functions):
-            failures.append("cannot parse image format policy extension lists")
+        catalogue_path = ROOT / "external/QiewerAdvancedPreview/preview/include/qiewer_preview/format_catalogue.h"
+        catalogue = read_text_if_present(catalogue_path)
+        feature_constants = dict(re.findall(
+            r"constexpr FormatFeature (\w+)\s*=\s*(.*?);", catalogue, re.S))
+
+        def catalogue_features(expression: str, visited: frozenset[str] = frozenset()) -> set[str]:
+            features = set(re.findall(r"FormatFeature::(\w+)", expression))
+            for name in re.findall(r"\b(k[A-Za-z_]\w*)\b", expression):
+                if name in visited or name not in feature_constants:
+                    raise ValueError(f"unresolved format feature constant: {name}")
+                features.update(catalogue_features(feature_constants[name], visited | {name}))
+            return features
+
+        entries = re.findall(
+            r'\{L"(\.[^"]+)",\s*FormatRoute::\w+,\s*([^}]+)\}', catalogue)
+        if not entries or "DescribeFormat" not in format_policy_cpp:
+            failures.append("cannot parse shared image format catalogue or missing host adapter")
         else:
-            scan_exts = set().union(*(
-                set(re.findall(r'L"(\.[^"]+)"', function.group(1)))
-                for function in image_functions
-            ))
+            try:
+                scan_exts = {extension for extension, expression in entries
+                             if "ImageExtension" in catalogue_features(expression)}
+            except ValueError as error:
+                failures.append(str(error))
+                scan_exts = set()
             if association_exts != scan_exts:
                 missing = sorted(scan_exts - association_exts)
                 extra = sorted(association_exts - scan_exts)
@@ -830,7 +843,16 @@ def main() -> int:
                   "ApplyMaskState(*current, state.mask"):
         if token not in session_render:
             failures.append(f"Session chroma render regression: missing {token}")
-    if "state.renderBaseState" not in session_render or "RenderEditSession(original, *state.renderBaseState" not in session_render:
+    # The renderer now passes a typed result sink to recursive replay, so the
+    # call is formatted across lines. Match the call locally while retaining
+    # the immutable prior-state requirement instead of depending on one exact
+    # whitespace/layout spelling.
+    prior_state_replay = re.search(
+        r"RenderEditSession\(\s*original,\s*\*state\.renderBaseState",
+        session_render,
+        flags=re.DOTALL,
+    )
+    if "state.renderBaseState" not in session_render or not prior_state_replay:
         failures.append("Session Chroma renderer lacks immutable prior-state replay")
 
     # 4.5.97+ retired the legacy bottom thumbnail strip.  The F-key viewport
@@ -1674,7 +1696,7 @@ def main() -> int:
     for token in ("CoCreateInstance", "SaveRenderedRecipeResult", "diskSaveAttempted", "diskSaved"):
         if token not in save_worker_4513:
             failures.append(f"background disk-save regression: missing {token}")
-    handle_save_4513 = extract_function(main_cpp, "void HandleRecipeSaveReady(")
+    handle_save_4513 = extract_function(main_cpp, "void HandleRecipeSaveReadyResult(")
     if "SaveRenderedRecipeResult(" in handle_save_4513:
         failures.append("UI thread still performs recipe encode/verify/disk commit")
     for token in ("ParentWatchProc", "OpenProcess(SYNCHRONIZE", "GetCurrentProcessId()"):
@@ -1782,7 +1804,7 @@ def main() -> int:
     if 'L"注册到“打开方式”"' not in settings_cpp_4519 or "AssociationMaskFromGroupChecks" not in settings_cpp_4519:
         failures.append("4.5.19 immediate file-association action missing")
     core_tests_4519 = (ROOT / "tools" / "tests" / "test_core.cpp").read_text(encoding="utf-8")
-    for token in ("BuildAutoOptimizeComponents(source, plan", "combinedLum->displayPixels.empty()",
+    for token in ("BuildAutoOptimizeComponentsResult(source, plan", "combined.luminance->displayPixels.empty()",
                   "onlyLum->srgbPixels == lum->srgbPixels"):
         if token not in core_tests_4519:
             failures.append(f"4.5.19 auto-optimize regression test missing: {token}")
@@ -2571,7 +2593,7 @@ def main() -> int:
                   "BuildJpegWithoutIccFile"):
         if token not in main_cpp:
             failures.append(f"4.5.36 stability closure missing: {token}")
-    recipe_ready_4535 = extract_function(main_cpp, "void HandleRecipeSaveReady(")
+    recipe_ready_4535 = extract_function(main_cpp, "void HandleRecipeSaveReadyResult(")
     if "InstallDiskCommitUndoBoundary" not in recipe_ready_4535:
         failures.append("4.5.36 recipe overwrite still does not install a disk undo boundary")
     compression_confirm_4535 = extract_function(main_cpp, "void ConfirmCompression()")

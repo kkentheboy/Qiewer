@@ -4,6 +4,7 @@
 #include <ImfChannelList.h>
 #include <ImfEnvmapAttribute.h>
 #include <ImfNamespace.h>
+#include <qiewer_preview/format_catalogue.h>
 
 #include <algorithm>
 #include <array>
@@ -51,28 +52,21 @@ std::string WideToUtf8(const std::wstring& w) {
 }
 
 bool HostRasterExt(const std::wstring& e) {
-    static const std::array kExts = {
-        L".bmp",L".dib",L".rle",L".jpg",L".jpeg",L".jpe",L".jfif",L".png",L".gif",
-        L".tif",L".tiff",L".webp",L".heic",L".heif",L".avif",L".jxr",L".wdp",L".hdp",
-        L".ico",L".psd",L".psb",L".3fr",L".ari",L".arw",L".bay",L".cr2",L".cr3",L".crw",
-        L".dcr",L".dng",L".erf",L".fff",L".gpr",L".iiq",L".k25",L".kdc",L".mef",L".mos",
-        L".mrw",L".nef",L".nrw",L".orf",L".pef",L".raf",L".raw",L".rw2",L".rwl",L".sr2",
-        L".srf",L".srw",L".x3f"
-    };
-    return std::find_if(kExts.begin(), kExts.end(), [&](const wchar_t* x){ return e == x; }) != kExts.end();
+    return qiewer::preview::DescribeFormat(e).route == qiewer::preview::FormatRoute::HostRaster;
 }
 
 bool Preview2DExt(const std::wstring& e) {
-    return e == L".exr" || e == L".hdr" || e == L".pic" || e == L".tga" || e == L".dds";
+    return qiewer::preview::DescribeFormat(e).route == qiewer::preview::FormatRoute::DeferredPreview2D;
 }
 
 bool ModelExt(const std::wstring& e) {
-    return e == L".fbx" || e == L".obj" || e == L".stl" || e == L".glb" || e == L".gltf";
+    return qiewer::preview::DescribeFormat(e).route == qiewer::preview::FormatRoute::Model3D;
 }
 
 bool PbrImageExt(const std::wstring& e) {
-    return e == L".png" || e == L".jpg" || e == L".jpeg" || e == L".bmp" || e == L".tif" ||
-           e == L".tiff" || e == L".webp" || e == L".tga" || e == L".dds";
+    return qiewer::preview::HasFormatFeature(
+        qiewer::preview::DescribeFormat(e).features,
+        qiewer::preview::FormatFeature::PbrCandidate);
 }
 
 enum class MapKind : std::uint8_t {
@@ -379,7 +373,7 @@ ExtensionProbeResult ProbeExtensionOnly(const std::wstring& path) {
         r.formatLabel = e==L".tga"?L"TGA":L"DDS";
         return r;
     }
-    if (HostRasterExt(e) || e==L".ai") {
+    if (HostRasterExt(e)) {
         r.sourceKind = PreviewSourceKind::HostRaster;
         r.browsePolicy = BrowseLoadPolicy::HostRaster;
         r.browseable = true;

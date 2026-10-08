@@ -30,11 +30,100 @@ std::shared_ptr<fasticc::DecodedImage> MakeRawPreview(UINT width = 16u, UINT hei
     image->displayPixels.assign(bytes, 129u);
     return image;
 }
+
+std::shared_ptr<fasticc::DecodedImage> MakeAnimationPayload(
+    UINT width, UINT height, bool playable) {
+    auto image = std::make_shared<fasticc::DecodedImage>();
+    image->width = width;
+    image->height = height;
+    image->sourceWidth = 1600u;
+    image->sourceHeight = 900u;
+    image->maximumDecodedEdge = (std::max)(width, height);
+    image->displayProxy = true;
+    image->animationSource = true;
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4u;
+    image->srgbPixels.assign(bytes, 1u);
+    image->displayPixels.assign(bytes, 2u);
+    if (playable) {
+        image->animationSrgbFrames = {image->srgbPixels, image->srgbPixels};
+        image->animationDisplayFrames = {image->displayPixels, image->displayPixels};
+        image->animationDelaysMs = {40u, 40u};
+    }
+    return image;
+}
 }
 int main() {
     fasticc::ImageCacheRuntime runtime;
     assert(runtime.CurrentPrefetchEpoch() == 1u);
     assert(runtime.AdvancePrefetchEpoch() == 2u);
+
+    // Animation cache completeness is independent from proxy geometry: a
+    // smaller playable animation must beat a larger FirstFrameOnly payload,
+    // and a late partial payload must never downgrade it.
+    {
+        fasticc::ImageCacheRuntime cache;
+        fasticc::FileIdentityRecord identity{};
+        identity.valid = true;
+        identity.normalizedPath = L"animation-before";
+        const auto key = K(L"animation-before");
+        const auto largePartial = MakeAnimationPayload(1600u, 900u, false);
+        const auto smallPlayable = MakeAnimationPayload(800u, 450u, true);
+        assert(cache.StoreCpuImage(key, largePartial, identity, false));
+        assert(cache.StoreCpuImage(key, smallPlayable, identity, false));
+        const auto playableLookup = cache.LookupAnimationCpuImage(key, identity);
+        assert(playableLookup.image == smallPlayable);
+        assert(playableLookup.identity.valid);
+        assert(cache.LookupInteractiveDisplayProxy(key, identity).image == smallPlayable);
+
+        fasticc::ImageCacheRuntime downgradeCache;
+        assert(downgradeCache.StoreCpuImage(key, smallPlayable, identity, false));
+        const auto latePartial = MakeAnimationPayload(1600u, 900u, false);
+        assert(downgradeCache.StoreCpuImage(key, latePartial, identity, false));
+        assert(downgradeCache.LookupAnimationCpuImage(key, identity).image == smallPlayable);
+        assert(downgradeCache.LookupInteractiveDisplayProxy(key, identity).image == smallPlayable);
+
+        // When the complete animation occupies the Native slot and a partial
+        // source occupies the proxy slot, lookup still chooses the playable
+        // payload before applying any viewer geometry policy.
+        fasticc::ImageCacheRuntime dualSlotCache;
+        auto completeNative = MakeAnimationPayload(800u, 450u, true);
+        completeNative->displayProxy = false;
+        completeNative->sourceWidth = completeNative->width;
+        completeNative->sourceHeight = completeNative->height;
+        completeNative->maximumDecodedEdge = 0u;
+        assert(dualSlotCache.StoreCpuImage(key, completeNative, identity, false));
+        assert(dualSlotCache.StoreCpuImage(key, latePartial, identity, false));
+        assert(dualSlotCache.LookupAnimationCpuImage(key, identity).image == completeNative);
+
+        fasticc::ImageCacheRuntime partialOnlyCache;
+        assert(partialOnlyCache.StoreCpuImage(key, largePartial, identity, false));
+        assert(partialOnlyCache.LookupAnimationCpuImage(key, identity).image == largePartial);
+
+        auto sequencePayload = MakeAnimationPayload(800u, 450u, true);
+        sequencePayload->sequenceProxy = true;
+        fasticc::ImageCacheRuntime excludedAnimationCache;
+        assert(excludedAnimationCache.StoreCpuImage(key, sequencePayload, identity, false));
+        assert(!excludedAnimationCache.LookupAnimationCpuImage(key, identity).image);
+
+        // A static payload in either CPU slot is never returned by the
+        // animation-specific lookup, even when it is the larger raster.
+        fasticc::ImageCacheRuntime staticCache;
+        auto staticImage = std::make_shared<fasticc::DecodedImage>();
+        staticImage->width = 1600u;
+        staticImage->height = 900u;
+        staticImage->sourceWidth = staticImage->width;
+        staticImage->sourceHeight = staticImage->height;
+        staticImage->srgbPixels.resize(16u);
+        assert(staticCache.StoreCpuImage(key, staticImage, identity, false));
+        assert(!staticCache.LookupAnimationCpuImage(key, identity).image);
+
+        // Identity remains the cache boundary. A mismatched snapshot evicts
+        // both CPU slots instead of exposing a stale playable animation.
+        auto changedIdentity = identity;
+        changedIdentity.fileSize = 77u;
+        assert(!cache.LookupAnimationCpuImage(key, changedIdentity).image);
+        assert(!cache.PeekCpuImage(key));
+    }
 
     {
         fasticc::ImageCacheRuntime cache;
@@ -252,6 +341,85 @@ int main() {
     runtime.RecalculateCpuBytes();
     runtime.TrimCpuCache(
         1u, 1024u);
+
+    // N10: one quality policy must hold across CPU demand, queued work and
+    // GPU replacement. A low sequence proxy remains a valid playback fallback
+    // while a larger request is pending; a native source smaller than that
+    // request is terminal and must not loop forever.
+    {
+        auto low = std::make_shared<fasticc::DecodedImage>();
+        low->width = 160u;
+        low->height = 120u;
+        low->sourceWidth = 1600u;
+        low->sourceHeight = 1200u;
+        low->maximumDecodedEdge = 160u;
+        low->displayProxy = true;
+        low->sequenceProxy = true;
+        auto high = std::make_shared<fasticc::DecodedImage>(*low);
+        high->width = 640u;
+        high->height = 480u;
+        high->maximumDecodedEdge = 640u;
+        auto nativeSmall = std::make_shared<fasticc::DecodedImage>();
+        nativeSmall->width = 320u;
+        nativeSmall->height = 240u;
+        nativeSmall->sourceWidth = nativeSmall->width;
+        nativeSmall->sourceHeight = nativeSmall->height;
+        assert(!fasticc::RasterQualitySatisfies(*low, 640u));
+        assert(fasticc::RasterQualitySatisfies(*high, 640u));
+        assert(fasticc::RasterQualitySatisfies(*nativeSmall, 4096u));
+
+        fasticc::ImageCacheRuntime cache;
+        const auto key = K(L"sequence-quality.png");
+        fasticc::FileIdentityRecord qualityIdentity;
+        qualityIdentity.valid = true;
+        qualityIdentity.normalizedPath = key.DisplayPath();
+        cache.StoreCpuImage(key, high, qualityIdentity, false);
+        cache.StoreCpuImage(key, low, qualityIdentity, false);
+        assert(cache.LookupInteractiveDisplayProxy(key, qualityIdentity).image == high);
+        const auto epoch = cache.CurrentPrefetchEpoch();
+        fasticc::PrefetchRequest lowRequest;
+        lowRequest.path = key.DisplayPath();
+        lowRequest.key = key;
+        lowRequest.epoch = epoch;
+        lowRequest.maximumEdge = 160u;
+        lowRequest.sequenceProxy = true;
+        assert(cache.QueuePrefetchCandidate(lowRequest, false, 0u, 8u));
+        auto highRequest = lowRequest;
+        highRequest.maximumEdge = 640u;
+        assert(cache.QueuePrefetchCandidate(highRequest, false, 0u, 8u));
+        fasticc::PrefetchRequest taken;
+        assert(cache.WaitTakePrefetch(
+            taken,
+            [](const fasticc::PrefetchRequest&) { return false; },
+            [](const fasticc::PrefetchRequest&) { return true; }));
+        assert(taken.maximumEdge == 640u && taken.sequenceProxy);
+
+        int released = 0;
+        auto release = [&](ID2D1Bitmap*) { ++released; };
+        fasticc::GpuFrameEntry lowGpu;
+        lowGpu.bitmap = reinterpret_cast<ID2D1Bitmap*>(1u);
+        lowGpu.width = low->width;
+        lowGpu.height = low->height;
+        lowGpu.maximumDecodedEdge = low->maximumDecodedEdge;
+        lowGpu.displayProxy = true;
+        lowGpu.sequence = true;
+        lowGpu.identity = qualityIdentity;
+        cache.StoreGpuFrame(key, lowGpu, release);
+        fasticc::GpuFrameEntry highGpu = lowGpu;
+        highGpu.bitmap = reinterpret_cast<ID2D1Bitmap*>(2u);
+        highGpu.width = high->width;
+        highGpu.height = high->height;
+        highGpu.maximumDecodedEdge = high->maximumDecodedEdge;
+        cache.StoreGpuFrame(key, highGpu, release);
+        fasticc::GpuFrameEntry resident;
+        assert(cache.PeekGpuFrame(key, resident) && resident.width == high->width);
+        fasticc::GpuFrameEntry lateLow = lowGpu;
+        lateLow.bitmap = reinterpret_cast<ID2D1Bitmap*>(3u);
+        cache.StoreGpuFrame(key, lateLow, release);
+        assert(cache.PeekGpuFrame(key, resident) && resident.width == high->width);
+        assert(released == 2); // low replaced by high, late low released on arrival
+        assert(fasticc::RasterQualitySatisfies(resident, 640u));
+    }
 
     runtime.MarkPrefetchUiServiceRetryNeeded();
     assert(runtime.PrefetchUiServiceRetryNeeded());
@@ -736,5 +904,74 @@ int main() {
             assert(cache.CpuCacheBytesSnapshot() == 0u);
             assert(!cache.OwnsCpuPayload(shared.get()));
         }
+    }
+
+    // E5: a RAW request may be physically fulfilled by a same-stem JPG. Once
+    // that source is replaced, the old producer must not reinsert either alias
+    // after the UI owner retires the existing prefetch epoch. A fresh epoch may
+    // populate A again, and ordinary (non-prefetch) production remains valid.
+    {
+        fasticc::ImageCacheRuntime cache;
+        const auto rawKey = K(L"C:\\cache-tests\\capture.cr3");
+        const auto jpgKey = K(L"C:\\cache-tests\\capture.jpg");
+
+        fasticc::FileIdentityRecord rawA{};
+        rawA.valid = true;
+        rawA.normalizedPath = rawKey.DisplayPath();
+        rawA.fileSize = 101u;
+        fasticc::FileIdentityRecord jpgA{};
+        jpgA.valid = true;
+        jpgA.normalizedPath = jpgKey.DisplayPath();
+        jpgA.fileSize = 201u;
+
+        const std::uint64_t oldEpoch = cache.CurrentPrefetchEpoch();
+        const auto oldRaw = MakeRawPreview();
+        assert(cache.StoreCpuImageIfPrefetchCurrent(
+            rawKey, oldRaw, rawA, oldEpoch, false,
+            fasticc::RawPreviewAuthority::ValidatedEmbedded));
+        assert(cache.PeekCpuImage(rawKey) == oldRaw);
+
+        // This is the main-thread invalidation order: retire the existing
+        // epoch, then erase the complete RAW/JPG alias closure.
+        const std::uint64_t newEpoch = cache.AdvancePrefetchEpoch();
+        assert(newEpoch != oldEpoch);
+        cache.InvalidateCpuPaths([&](const fasticc::LogicalPathKey& candidate) {
+            return candidate == rawKey || candidate == jpgKey;
+        });
+
+        // The paused old producer resumes only after invalidation. Its payload
+        // cannot be admitted, even though its file identity is still valid.
+        const auto resumedOldRaw = MakeRawPreview(20u, 10u);
+        assert(!cache.StoreCpuImageIfPrefetchCurrent(
+            rawKey, resumedOldRaw, rawA, oldEpoch, false,
+            fasticc::RawPreviewAuthority::ValidatedEmbedded));
+        assert(cache.PeekCpuImage(rawKey) == nullptr);
+        auto resumedOldJpg = std::make_shared<fasticc::DecodedImage>();
+        resumedOldJpg->width = 20u;
+        resumedOldJpg->height = 10u;
+        resumedOldJpg->srgbPixels.resize(20u * 10u * 4u, 3u);
+        assert(!cache.StoreCpuImageIfPrefetchCurrent(
+            jpgKey, resumedOldJpg, jpgA, oldEpoch, false));
+        assert(cache.PeekCpuImage(jpgKey) == nullptr);
+
+        // A -> B -> A on the same logical path is allowed after the new epoch;
+        // the identity is checked independently from the cancellation fence.
+        auto rawAAgain = MakeRawPreview(24u, 12u);
+        auto rawAAgainIdentity = rawA;
+        rawAAgainIdentity.fileSize = 303u;
+        assert(cache.StoreCpuImageIfPrefetchCurrent(
+            rawKey, rawAAgain, rawAAgainIdentity, newEpoch, false,
+            fasticc::RawPreviewAuthority::ValidatedEmbedded));
+        assert(cache.LookupCpuImage(rawKey, rawAAgainIdentity).image == rawAAgain);
+
+        // A normal producer is not forced through the speculative epoch gate.
+        auto ordinaryJpg = std::make_shared<fasticc::DecodedImage>();
+        ordinaryJpg->width = 24u;
+        ordinaryJpg->height = 12u;
+        ordinaryJpg->srgbPixels.resize(24u * 12u * 4u, 7u);
+        auto jpgB = jpgA;
+        jpgB.fileSize = 404u;
+        assert(cache.StoreCpuImage(jpgKey, ordinaryJpg, jpgB, false));
+        assert(cache.LookupCpuImage(jpgKey, jpgB).image == ordinaryJpg);
     }
 }

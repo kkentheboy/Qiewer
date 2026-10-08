@@ -199,6 +199,15 @@
 
 // PR01_MOVED: QueueClipboardCopy
     void QueueClipboardCopy() {
+        if (auto undelivered = clipboardMailbox_.TakeOldest()) {
+            HandleClipboardReady(undelivered.release());
+            return;
+        }
+        const auto terminal = clipboardTerminalFallbackGeneration_.exchange(0u);
+        if (terminal != 0u && terminal == clipboardGeneration_.load()) {
+            HandleClipboardTerminal(terminal);
+            return;
+        }
         const std::wstring path = CurrentSourcePath();
         if (path.empty() || !currentImage_) return;
         if (clipboardCopyBusy_) return;
@@ -216,6 +225,7 @@
             auxiliaryThreads_.emplace_back(
                 [this, generation, loadGeneration, recipeRevision, recipe, path,
                  result = std::move(pending)]() mutable {
+                    try {
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     result->generation = generation;
                     result->loadGeneration = loadGeneration;
@@ -225,34 +235,77 @@
                         return shuttingDown_.load() || generation != clipboardGeneration_.load() ||
                             loadGeneration != imageLoad_.CurrentGeneration();
                     };
-                    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    HRESULT com = E_FAIL;
+                    try {
+                        com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    } catch (...) {
+                        result->result = E_FAIL;
+                    }
                     IWICImagingFactory* factory = nullptr;
-                    result->result = CoCreateInstance(
-                        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                        IID_PPV_ARGS(&factory));
-                    if (SUCCEEDED(result->result) && factory && !cancelled()) {
-                        std::shared_ptr<DecodedImage> fullSource;
-                        result->result = DecodePath(
-                            factory, path, L"", fullSource, 0u, false, false, cancelled);
-                        if (SUCCEEDED(result->result) && fullSource && !cancelled()) {
-                            if (fullSource->displayProxy) {
-                                result->error = L"当前格式只能提供预览分辨率，无法复制原始尺寸。";
-                                result->result = E_FAIL;
-                            } else if (!recipe.Empty()) {
-                                result->image = fasticc::ApplyEditRecipe(
-                                    *fullSource, recipe, cancelled, &result->error,
-                                    &restoreExecutionService_);
-                            } else {
-                                result->image = std::move(fullSource);
+                    try {
+                        result->result = CoCreateInstance(
+                            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                            IID_PPV_ARGS(&factory));
+                        if (SUCCEEDED(result->result) && factory && !cancelled()) {
+                            std::shared_ptr<DecodedImage> fullSource;
+                            result->result = DecodePath(
+                                factory, path, L"", fullSource, 0u, false, false, cancelled);
+                            if (SUCCEEDED(result->result) && fullSource && !cancelled()) {
+                                if (fullSource->displayProxy) {
+                                    result->error = L"当前格式只能提供预览分辨率，无法复制原始尺寸。";
+                                    result->result = E_FAIL;
+                                } else if (!recipe.Empty()) {
+                                    result->image = fasticc::ApplyEditRecipe(
+                                        *fullSource, recipe, cancelled, &result->error,
+                                        &restoreExecutionService_);
+                                } else {
+                                    result->image = std::move(fullSource);
+                                }
                             }
                         }
+                    } catch (...) {
+                        result->result = E_FAIL;
+                        result->image.reset();
                     }
                     ClearWorkerColorContextCache();
                     SafeRelease(factory);
                     if (SUCCEEDED(com)) CoUninitialize();
-                    if (!cancelled() && PostMessageW(
-                            hwnd_, kMessageClipboardReady, 0,
-                            reinterpret_cast<LPARAM>(result.get()))) result.release();
+                    if (generation == clipboardGeneration_.load()) {
+                        if (cancelled()) {
+                            if (!SignalUiTerminalMessage(
+                                    kMessageClipboardTerminal,
+                                    static_cast<WPARAM>(generation), 0)) {
+                                clipboardTerminalFallbackGeneration_.store(generation);
+                            }
+                            return;
+                        }
+                        const auto publication = clipboardMailbox_.PublishRetained(
+                            std::move(result), [this](std::uintptr_t id) {
+                                return hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                    hwnd_, kMessageClipboardReady, 0,
+                                    static_cast<LPARAM>(id));
+                            });
+                        if (!publication.posted) {
+                            if (publication.id == 0u && result) result.reset();
+                            if (!SignalUiTerminalMessage(
+                                    kMessageClipboardTerminal,
+                                    static_cast<WPARAM>(generation),
+                                    static_cast<LPARAM>(publication.id)) &&
+                                publication.id == 0u) {
+                                clipboardTerminalFallbackGeneration_.store(generation);
+                            }
+                        }
+                    }
+                    } catch (...) {
+                        if (!shuttingDown_.load(std::memory_order_acquire) &&
+                            clipboardGeneration_.load(std::memory_order_acquire) == generation) {
+                            if (!SignalUiTerminalMessage(
+                                    kMessageClipboardTerminal,
+                                    static_cast<WPARAM>(generation), 0)) {
+                                clipboardTerminalFallbackGeneration_.store(generation);
+                            }
+                        }
+                    }
                 });
         } catch (...) {
             ++clipboardGeneration_;
@@ -278,11 +331,19 @@
     void HandleClipboardReady(ClipboardAsyncResult* rawResult) {
         std::unique_ptr<ClipboardAsyncResult> result(rawResult);
         if (!result) return;
-        if (result->generation == clipboardGeneration_.load()) clipboardCopyBusy_ = false;
-        if (result->generation != clipboardGeneration_.load() ||
+        const bool currentGeneration = result->generation == clipboardGeneration_.load();
+        if (currentGeneration) clipboardCopyBusy_ = false;
+        if (!currentGeneration ||
             result->loadGeneration != imageLoad_.CurrentGeneration() ||
             result->recipeRevision != editWorkspaceRuntime_.Recipe().revision ||
-            !SamePath(result->path, CurrentSourcePath())) return;
+            !SamePath(result->path, CurrentSourcePath())) {
+            if (currentGeneration) {
+                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
+                UpdateTitle();
+                InvalidateImageViewport();
+            }
+            return;
+        }
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
         if (!result->image || FAILED(result->result)) {
             const std::wstring message = result->error.empty()
@@ -291,6 +352,15 @@
         } else if (!CopyImagePixelsToClipboard(result->image)) {
             ShowToast(L"图片复制失败");
         }
+        UpdateTitle();
+        InvalidateImageViewport();
+    }
+
+    void HandleClipboardTerminal(std::uint64_t generation) {
+        if (generation != clipboardGeneration_.load()) return;
+        clipboardTerminalFallbackGeneration_.compare_exchange_strong(generation, 0u);
+        clipboardCopyBusy_ = false;
+        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::ClipboardPaste);
         UpdateTitle();
         InvalidateImageViewport();
     }

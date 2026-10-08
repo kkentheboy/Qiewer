@@ -16,7 +16,42 @@ void Check(bool value, const char* message) {
 
 }  // namespace
 
+void TestHeldKeyReleaseAndPrefetchPhaseSeparation() {
+    using fasticc::AdvanceBrowseNavigation;
+    using fasticc::CalculateHardwareAdaptivePrefetchHorizon;
+    using fasticc::BrowseNavigationState;
+    constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+
+    // The first quiet interaction phase remains adjacent-only. The expanded
+    // working set is a separate settled phase; these policies must not be
+    // collapsed into the held-key settle timer.
+    const auto rapid = CalculateHardwareAdaptivePrefetchHorizon(
+        64ull * kGiB, 32ull * kGiB, false);
+    const auto expanded = CalculateHardwareAdaptivePrefetchHorizon(
+        64ull * kGiB, 32ull * kGiB, true);
+    Check(rapid.ahead == 1u && rapid.behind == 1u,
+        "rapid/expanded prefetch handoff starts with an adjacent-only window");
+    Check(expanded.ahead > rapid.ahead && expanded.behind > rapid.behind,
+        "settled prefetch expands only after its independent quiet boundary");
+
+    BrowseNavigationState held{};
+    held = AdvanceBrowseNavigation(held, 1, 1000u, 300u, true);
+    Check(held.fast && held.visualBurst && held.lastDirection == 1,
+        "held navigation enters the persistent feedback state");
+
+    // A real key-up and a focus-loss recovery both use the same explicit
+    // zero-direction retirement transition, so a lost WM_KEYUP cannot leave
+    // FastView or the burst counter latched.
+    const auto released = AdvanceBrowseNavigation(held, 0, 1016u, 300u);
+    Check(!released.fast && !released.visualBurst && released.burstCount == 0,
+        "key release retires held navigation state");
+    const auto lostRelease = AdvanceBrowseNavigation(held, 0, 1600u, 300u);
+    Check(!lostRelease.fast && !lostRelease.visualBurst && lostRelease.burstCount == 0,
+        "lost key release recovery retires held navigation state");
+}
+
 int main() {
+    TestHeldKeyReleaseAndPrefetchPhaseSeparation();
     using fasticc::RasterViewportReady;
     Check(RasterViewportReady(1600, 1200, 8000, 6000, 1280, 960), "Fit headroom is terminal");
     Check(!RasterViewportReady(720, 540, 8000, 6000, 1280, 960), "FastView remains fallback");

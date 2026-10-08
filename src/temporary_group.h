@@ -18,16 +18,50 @@ struct TemporaryGroupState {
     std::vector<std::wstring> paths;
 };
 
+enum class TemporaryGroupLoadStatus : std::uint8_t {
+    Loaded,
+    NotFound,
+    Busy,
+    ReadError,
+    Corrupt,
+    Unsupported,
+};
+
+struct TemporaryGroupLoadResult {
+    TemporaryGroupLoadStatus status = TemporaryGroupLoadStatus::ReadError;
+    TemporaryGroupState state{};
+
+    bool loaded() const noexcept { return status == TemporaryGroupLoadStatus::Loaded; }
+    bool canMutate() const noexcept {
+        return status == TemporaryGroupLoadStatus::Loaded || status == TemporaryGroupLoadStatus::NotFound;
+    }
+};
+
+// Empty paths/names select Qiewer's production LocalAppData store and named
+// mutex. Tests and independent hosts can supply both explicitly so they never
+// inspect or lock a user's real temporary-group state.
+struct TemporaryGroupStoreOptions {
+    std::wstring statePath;
+    std::wstring mutexName;
+    std::uint32_t lockTimeoutMs = 8u;
+};
+
 // Persistent, cross-process state. UpdateTemporaryGroupState holds a named
 // mutex, reloads the newest state, applies the mutation, then atomically replaces
 // the on-disk file so simultaneous Qiewer windows cannot overwrite each other
 // from stale local snapshots.
-TemporaryGroupState LoadTemporaryGroupState();
+TemporaryGroupLoadResult LoadTemporaryGroupStateResult(
+    const TemporaryGroupStoreOptions& options = {});
 bool UpdateTemporaryGroupState(
     const std::function<void(TemporaryGroupState&)>& mutation,
     TemporaryGroupState& updatedState);
+bool UpdateTemporaryGroupState(
+    const std::function<void(TemporaryGroupState&)>& mutation,
+    TemporaryGroupState& updatedState,
+    const TemporaryGroupStoreOptions& options);
 
 std::wstring TemporaryGroupStateFilePath();
+std::wstring TemporaryGroupStateFilePath(const TemporaryGroupStoreOptions& options);
 
 // Persistent first-frame thumbnail cache for the temporary group. The cache is
 // deliberately separate from Qiewer's normal in-memory thumbnail cache so a

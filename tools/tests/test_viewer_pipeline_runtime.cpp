@@ -1,4 +1,5 @@
 #include "../../src/viewer_pipeline_runtime.h"
+#include "../../src/image_cache_runtime.h"
 #include "../../src/thumbnail_input_policy.h"
 
 #include <cstdio>
@@ -40,6 +41,70 @@ void TestWindowLifecycleInvalidatesAllLanes() {
     CHECK(!runtime.CanCommit(fasticc::ViewerPipelineLane::Upgrade, upgrade));
     CHECK(foreground.cancellation.IsCancelled());
     CHECK(upgrade.cancellation.IsCancelled());
+}
+
+void TestPrefetchRetirementAndHandoffFaults() {
+    using Lane = fasticc::ViewerPipelineLane;
+    fasticc::ViewerPipelineRuntime pipeline;
+    fasticc::ImageCacheRuntime cache;
+    const auto pathA = fasticc::LogicalPathKey::PresentationToken(L"handoff:A.jpg");
+    const auto epoch = cache.CurrentPrefetchEpoch();
+
+    const auto ticketA = pipeline.Begin(Lane::Prefetch, L"prefetch:A");
+    fasticc::PrefetchRequest requestA{
+        pathA.DisplayPath(), 720u, false, epoch, false, ticketA, pathA};
+    CHECK(cache.QueuePrefetchCandidate(requestA, false, 1u, 8u));
+
+    fasticc::PrefetchRequest activeA;
+    CHECK(cache.WaitTakePrefetch(
+        activeA,
+        [](const fasticc::PrefetchRequest&) { return false; },
+        [](const fasticc::PrefetchRequest&) { return true; }));
+    CHECK(activeA.key == pathA && cache.TryBeginPrefetch(activeA));
+    CHECK(cache.IsPrefetchPathInFlight(pathA, epoch));
+    CHECK(cache.IsPrefetchPathAnyEpochInFlight(pathA));
+
+    // A -> B -> A must retire both superseded exact tickets. Returning to A
+    // creates a fresh ticket; it must not resurrect the first A completion.
+    const auto ticketB = pipeline.Begin(Lane::Prefetch, L"prefetch:B");
+    CHECK(!pipeline.CanCommit(Lane::Prefetch, ticketA));
+    CHECK(pipeline.CanCommit(Lane::Prefetch, ticketB));
+    const auto ticketAAgain = pipeline.Begin(Lane::Prefetch, L"prefetch:A");
+    CHECK(!pipeline.CanCommit(Lane::Prefetch, ticketB));
+    CHECK(pipeline.CanCommit(Lane::Prefetch, ticketAAgain));
+
+    // Epoch retirement preserves active ownership until the worker unwinds,
+    // then releases the exact logical key. No observer may treat the old A as
+    // current merely because the path is A again.
+    const auto nextEpoch = cache.AdvancePrefetchEpoch();
+    cache.ResetPrefetchForNewEpoch(ticketAAgain);
+    CHECK(cache.InFlightPrefetchCount() == 1u);
+    CHECK(!cache.IsPrefetchPathInFlight(pathA, nextEpoch));
+    CHECK(cache.IsPrefetchPathAnyEpochInFlight(pathA));
+    cache.CompletePrefetchInFlight(pathA, epoch);
+    CHECK(cache.InFlightPrefetchCount() == 0u);
+    CHECK(!cache.IsPrefetchPathAnyEpochInFlight(pathA));
+
+    // A failed post is a transport failure, not an implicit owner terminal:
+    // the exact current request remains current until its owner retires it.
+    bool postAttempted = false;
+    CHECK(!pipeline.DeliverIfCurrent(Lane::Prefetch, ticketAAgain, [&]() {
+        postAttempted = true;
+        return false;
+    }));
+    CHECK(postAttempted && pipeline.CanCommit(Lane::Prefetch, ticketAAgain));
+    pipeline.Cancel(Lane::Prefetch);
+    CHECK(!pipeline.CanCommit(Lane::Prefetch, ticketAAgain));
+
+    // A may be queued again only with the new epoch and a new owner ticket;
+    // the old in-flight key cannot block or satisfy this replacement.
+    const auto replacementEpoch = cache.CurrentPrefetchEpoch();
+    const auto replacementTicket = pipeline.Begin(Lane::Prefetch, L"prefetch:A");
+    fasticc::PrefetchRequest replacementA{
+        pathA.DisplayPath(), 720u, false, replacementEpoch, false,
+        replacementTicket, pathA};
+    CHECK(cache.QueuePrefetchCandidate(replacementA, false, 2u, 8u));
+    CHECK(pipeline.CanCommit(Lane::Prefetch, replacementTicket));
 }
 }
 
@@ -184,5 +249,6 @@ int main() {
     TestIndependentLanes();
     TestLaneCancellationDoesNotPoisonOthers();
     TestWindowLifecycleInvalidatesAllLanes();
+    TestPrefetchRetirementAndHandoffFaults();
     return failures == 0 ? 0 : 1;
 }

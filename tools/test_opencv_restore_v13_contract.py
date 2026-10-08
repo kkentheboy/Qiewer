@@ -67,7 +67,9 @@ for required in [
 
 assert "luminanceStrength >= 0.999999f && colorStrength >= 0.999999f" in adapter
 assert "exact official Restore SDK result" in adapter
-assert "SDK/runtime failure is fail-open to the exact current source" in adapter
+assert "Preview may fail open to the exact source" in adapter
+assert "result can never become cache/artifact eligible" in adapter
+assert "result.degraded = true" in adapter
 assert "RestoreSdkRunStatus::Cancelled" in adapter
 assert "autoOptimizeStrength" not in settings_h
 assert 'DefaultsRevision", L"530"' in settings

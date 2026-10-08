@@ -60,6 +60,11 @@ FileIdentityRecord QueryFileIdentity(
     const LogicalPathKey* knownLogicalKey = nullptr) noexcept;
 
 std::wstring NormalizeFallbackPath(const std::wstring& path) noexcept;
+#ifdef _WIN32
+// Strong identity of an already-owned file object. Never reopens a path or
+// falls back to path attributes after a publication/cleanup race.
+FileIdentityRecord QueryFileHandleIdentity(HANDLE file) noexcept;
+#endif
 // Lightweight production evidence collected only when QIEWER_VERBOSE_DIAGNOSTICS
 // is enabled. Kept inside file_identity so low-level tests do not acquire a
 // dependency on the application performance-metrics module.

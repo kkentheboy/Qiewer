@@ -69,8 +69,13 @@ assert '也可手动进入序列帧模式' in SETTINGS
 assert ('帧时间' in SETTINGS or '原始帧时' in SETTINGS)
 
 initial_view = section('void ApplyConfiguredInitialView()', 'void ResetViewForNewImage')
-assert 'if (currentImage_ && CurrentSourceIsGif())' in initial_view
-assert 'ImageFitViewportRect()' in initial_view
+animation_default = initial_view.split('if (CurrentSourceUsesEmbeddedAnimation())', 1)[1].split(
+    'if (normalViewLockActive_', 1)[0]
+assert 'fitMode_ = false;' in animation_default
+assert 'sourceWidth' in animation_default and 'currentImage_->width' in animation_default
+assert 'RestoreGifViewState' not in initial_view
+# Static auto-fit and large-image behavior remain on their existing path.
+assert 'settings_.autoFit' in initial_view
 assert 'fitMode_ = currentImage_->width > width || currentImage_->height > height;' in initial_view
 
 commit = section('void CommitNormalForegroundImage(', 'void DisplayLoadedImage(')

@@ -51,6 +51,29 @@ id is excluded from semantic equality. `RestoreArtifactCache` canonicalizes
 strength inputs before storing component images, so a history revisit can reuse
 the same artifact without treating a new SDK analysis as the authority.
 
+Production Restore preview misses execute off the UI thread with a captured
+immutable source and Session state. The existing `EditWorkspaceRuntime` owns
+request/generation retirement and validates the document id, source preview
+`ContextEpoch`, file identity, preview generation and state version on UI
+delivery. Replacing the original preview retires work and clears its runtime
+artifact metadata across Session history; recipe edits do not define the
+original source epoch. Render-only reads use the const Session interface.
+
+After a successful canonical-source render, `ViewerApp` stores immutable SDK
+components and attaches the resulting reference through
+`AttachRestoreRuntimeMetadata()`. Matching current/history/saved states are
+updated together without changing state version, revision, history length or
+dirty status. Strength changes compose those components, and the ordinary
+color, mask, annotation and crop pipeline still runs. Baseline/chroma replay
+inputs cannot reuse an artifact for the unmodified source.
+
+SDK `Success`, `Unavailable`, `Failed` and `Cancelled` remain typed through
+rendering and saving. An explicit degraded preview may preserve source pixels,
+but cannot populate successful artifacts or rendered-preview caches. Both
+Session and legacy recipe saves reject non-successful Restore execution before
+any optimized output is written. Recovery and eviction cause a new owner-qualified
+miss on the next edit/retry, rather than a background retry authority.
+
 Do not reintroduce a parallel Session with its own Undo/Dirty/Revision.
 
 ## 3. EditWorkspaceRuntime
@@ -92,6 +115,19 @@ ViewerApp           UI composition/presentation
 ## 4. Raster adapter
 
 Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Session-backed quick edits render from the immutable `OriginalPreview` through `RenderEditSession`; a save submits one immutable Session snapshot to the existing full-quality save worker. Do not force ordinary browsing through Document just because edit mode can adapt it.
+
+Recipe cancellation is decided by the existing save runtime before acquiring
+file-commit ownership. A superseded snapshot that already acquired ownership
+must finish its transaction and retain any committed undo checkpoint; it may
+not discard the disk effect or delete the published file as cancellation
+cleanup. A matching live Session may accept the checkpoint through its existing
+disk boundary. Otherwise the checkpoint stays on disk with an explicit
+diagnostic path for recovery, while stale navigation/editor post actions retire.
+Split export and current-animation-frame export use the same verified sibling
+staging and file transaction helpers: new outputs publish without replacement;
+explicit overwrite captures and revalidates the selected target identity.
+Partial split success retains published outputs and reports the failing slice;
+source deletion/navigation actions require the complete successful batch.
 
 ## 5. PSD backend boundary
 
@@ -197,6 +233,12 @@ mark S1 saved without resetting S2. Quality results and stale source/native
 requests cannot establish dirty state or replace the Session projection.
 
 ## 9. Unsupported/fallback rule
+
+Auto Optimize exposes immutable typed component results. The mutable bool
+component API is retired. OpenCV builds use the Restore adapter for rendering;
+the compatibility analyzer remains for intent/provenance. Non-OpenCV builds
+retain their compatibility pixel renderer but report SDK unavailability and
+cannot create successful Restore artifacts.
 
 Importers must prefer:
 

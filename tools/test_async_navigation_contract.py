@@ -294,14 +294,22 @@ enqueue_end = main.find('void QueueProactiveFolderPrefetch()', enqueue_start)
 enqueue = main[enqueue_start:enqueue_end] if enqueue_start >= 0 and enqueue_end > enqueue_start else ''
 need(enqueue and
      '} else if (viewportRequest) {' in enqueue and
-     'cachedSatisfies = GetCachedViewportImage(candidate) != nullptr;' in enqueue,
+     'cachedSatisfies = GetCachedViewportImage(candidate) != nullptr ||' in enqueue and
+     'GetCachedAnimationBrowseImage(candidate) != nullptr;' in enqueue,
      'viewport prefetch scheduling can still treat an oversized Native payload as ViewportReady')
 
-worker_cache_probe = main.find('const std::shared_ptr<DecodedImage> cachedRequest = viewportRequest')
+worker_cache_probe = main.find('std::shared_ptr<DecodedImage> cachedRequest = viewportRequest')
 need(worker_cache_probe >= 0 and
      'GetCachedViewportImage(' in main[worker_cache_probe:worker_cache_probe + 500] and
      'request.fitViewportWidth, request.fitViewportHeight' in main[worker_cache_probe:worker_cache_probe + 500],
      'prefetch worker can still let an oversized Native payload short-circuit a queued ViewportReady decode')
+animation_cache_start = main.find('bool AnimationBrowseFrameReady(')
+animation_cache_end = main.find('bool CurrentBrowseProxyNeedsSettledPromotion(', animation_cache_start)
+animation_cache = main[animation_cache_start:animation_cache_end]
+need(animation_cache_start >= 0 and animation_cache_end > animation_cache_start and
+     'image->animationSource' in animation_cache and 'RasterViewportReady' in animation_cache and
+     'LookupAnimationCpuImage' in animation_cache,
+     'animation viewport reuse must validate animation provenance and raster coverage through its cache owner')
 
 # Visible foreground loads own their own generation. An in-flight speculative
 # prefetch must never be promoted into the foreground owner.
@@ -1002,7 +1010,7 @@ else:
     need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
          'if (queued && authority.generation != 0u)' in rotate,
          'failed queued rotation does not roll back its direct-disk transaction')
-save_ready_start = main.find('void HandleRecipeSaveReady(RecipeSaveAsyncResult* rawResult)')
+save_ready_start = main.find('void HandleRecipeSaveReadyResult(RecipeSaveAsyncResult* rawResult, bool delivered)')
 save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
 if save_ready_start < 0 or save_ready_end < 0:
     failures.append('HandleRecipeSaveReady missing for rotation failure contract')

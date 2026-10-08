@@ -55,9 +55,21 @@ for token in (
     "imageCache_.RecordPrefetchSuccess(request.key, request.sequenceProxy);",
     "imageCache_.TryMarkPrefetchNotificationPending(false)",
     "imageCache_.TryMarkPrefetchNotificationPending(true)",
-    "imageCache_.StoreCpuImage(decodedIdentity.logicalPathKey, image, decodedIdentity, false",
+    "imageCache_.StoreCpuImageIfPrefetchCurrent(",
 ):
     assert token in worker, token
+
+# Speculative admission carries the existing epoch into the cache owner.
+# The owner checks it under the same lock as storage; ordinary foreground
+# StoreCpuImage is intentionally a separate entry. Production case 13 also
+# pauses a real producer across RAW/JPG alias invalidation to test this race.
+prefetch_store = worker.split("imageCache_.StoreCpuImageIfPrefetchCurrent(", 1)[1].split(");", 1)[0]
+assert "request.epoch" in prefetch_store
+assert "false" in prefetch_store  # speculative work cannot select the current image
+admission = CACHE.split("bool StoreCpuImageIfPrefetchCurrent(", 1)[1].split("private:", 1)[0]
+assert "lock(cacheMutex_)" in admission
+assert "epoch != prefetchEpoch_.load" in admission
+assert "StoreCpuImageLocked" in admission
 
 # Scheduler cancellation must preserve old in-flight ownership until the worker
 # unwinds, while clearing queued/retry state for the new epoch.

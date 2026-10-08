@@ -319,6 +319,127 @@ int main(){
         restoreSource, legacyNullService.State(), {}, {}, &restoreError, nullptr) != nullptr;
     ok &= restoreError.empty();
 
+    // Typed Restore execution keeps SDK degradation visible to an opted-in
+    // preview caller. Exact-source fallback is composeable, but it cannot be
+    // mistaken for a successful artifact and legacy callers without a result
+    // sink fail closed.
+    DecodedImage degradedSource = restoreSource;
+    for (std::size_t offset = 3u; offset < degradedSource.srgbPixels.size(); offset += 4u) {
+        degradedSource.srgbPixels[offset] = 0u;
+    }
+    RestoreExecutionService typedRestoreService;
+    AutoOptimizeComponentsResult typedComponents;
+    restoreError.clear();
+    const auto degradedPreview = ApplyAutoOptimizeSplit(
+        degradedSource, restoreActivePlan, 0.35f, 0.65f, {}, false,
+        &typedRestoreService, &restoreError, &typedComponents);
+    ok &= degradedPreview != nullptr && typedComponents.requested &&
+        typedComponents.status == RestoreSdkRunStatus::Failed &&
+        typedComponents.degraded && typedComponents.HasComponents() &&
+        !typedComponents.ArtifactEligible() && restoreError.empty();
+    restoreError.clear();
+    ok &= !ApplyAutoOptimizeSplit(
+        degradedSource, restoreActivePlan, 0.35f, 0.65f, {}, false,
+        &typedRestoreService, &restoreError, nullptr) && !restoreError.empty();
+
+    EditSessionRenderResult degradedRenderResult;
+    EditSession degradedRenderSession;
+    degradedRenderSession.Begin(4u, 4u);
+    degradedRenderSession.State().autoOptimize.enabled = true;
+    degradedRenderSession.State().autoOptimize.planValid = true;
+    degradedRenderSession.State().autoOptimize.plan = restoreActivePlan;
+    restoreError.clear();
+    const auto degradedRendered = RenderEditSession(
+        degradedSource, degradedRenderSession.State(), {}, {}, &restoreError,
+        &typedRestoreService, &degradedRenderResult);
+    ok &= degradedRendered != nullptr && degradedRenderResult.restoreRequested &&
+        degradedRenderResult.restoreStatus == RestoreSdkRunStatus::Failed &&
+        degradedRenderResult.restoreDegraded &&
+        !degradedRenderResult.restoreArtifactEligible && restoreError.empty();
+    restoreError.clear();
+    ok &= !RenderEditSession(
+        degradedSource, degradedRenderSession.State(), {}, {}, &restoreError,
+        &typedRestoreService, nullptr) && !restoreError.empty();
+    EditSessionState degradedNestedState = degradedRenderSession.State();
+    EditSessionState degradedOuterState;
+    degradedOuterState.renderBaseState =
+        std::make_shared<const EditSessionState>(degradedNestedState);
+    restoreError.clear();
+    ok &= !RenderEditSession(
+        degradedSource, degradedOuterState, {}, {}, &restoreError,
+        &typedRestoreService, nullptr) && !restoreError.empty();
+
+    EditRecipe degradedRecipe;
+    EditOperation degradedOperation;
+    degradedOperation.kind = EditOperationKind::AutoOptimize;
+    degradedOperation.autoPlan = restoreActivePlan;
+    degradedOperation.luminanceStrength = 0.35f;
+    degradedOperation.colorStrength = 0.65f;
+    degradedRecipe.Append(degradedOperation);
+    AutoOptimizeComponentsResult recipeExecution;
+    restoreError.clear();
+    const auto degradedRecipePreview = ApplyEditRecipe(
+        degradedSource, degradedRecipe, {}, &restoreError,
+        &typedRestoreService, &recipeExecution);
+    ok &= degradedRecipePreview != nullptr && recipeExecution.requested &&
+        recipeExecution.status == RestoreSdkRunStatus::Failed &&
+        recipeExecution.degraded && restoreError.empty();
+    restoreError.clear();
+    ok &= !ApplyEditRecipe(
+        degradedSource, degradedRecipe, {}, &restoreError,
+        &typedRestoreService, nullptr) && !restoreError.empty();
+
+    // Runtime artifact metadata is attached to the existing semantic state
+    // without creating a history entry, changing revision/stateVersion, or
+    // making a saved state dirty. The matching undo entry and saved snapshot
+    // receive the same immutable semantic reference; a different color state
+    // in the redo branch remains untouched.
+    DocumentSession metadataSession;
+    metadataSession.Begin(64u, 64u);
+    metadataSession.State().autoOptimize.enabled = true;
+    metadataSession.State().autoOptimize.planValid = true;
+    metadataSession.State().autoOptimize.plan.restoreEngineActive = true;
+    ok &= metadataSession.Checkpoint(L"Restore metadata state");
+    metadataSession.MarkSaved();
+    metadataSession.State().color.exposureEv = 0.2f;
+    ok &= metadataSession.Checkpoint(L"Later color state");
+    ok &= metadataSession.Undo();
+    const auto metadataHistorySize = metadataSession.History().size();
+    const auto metadataRevision = metadataSession.Revision();
+    const auto metadataStateVersion = metadataSession.StateVersion();
+    const RestoreArtifactRef metadataRef{71u, 11u, 17u,
+        kRestoreArtifactEngineVersion, 1u, 101u};
+    RestoreDiagnostics metadataDiagnostics;
+    metadataDiagnostics.backend = "cpu";
+    metadataDiagnostics.totalMs = 12.5;
+    ok &= metadataSession.AttachRestoreRuntimeMetadata(metadataRef, metadataDiagnostics);
+    ok &= metadataSession.History().size() == metadataHistorySize &&
+        metadataSession.Revision() == metadataRevision &&
+        metadataSession.StateVersion() == metadataStateVersion &&
+        !metadataSession.HasUnsavedChanges();
+    const auto& metadataCurrent = static_cast<const DocumentSession&>(metadataSession).State();
+    ok &= metadataCurrent.autoOptimize.restoreArtifact == metadataRef &&
+        metadataCurrent.autoOptimize.plan.restoreArtifact == metadataRef;
+    ok &= metadataSession.Redo() && metadataSession.HasUnsavedChanges();
+    ok &= metadataSession.Undo() && !metadataSession.HasUnsavedChanges();
+    const auto clearRevision = metadataSession.Revision();
+    const auto clearStateVersion = metadataSession.StateVersion();
+    ok &= metadataSession.ClearRestoreRuntimeMetadata() &&
+        metadataSession.Revision() == clearRevision &&
+        metadataSession.StateVersion() == clearStateVersion &&
+        !metadataSession.HasUnsavedChanges();
+    const auto& clearedMetadata = static_cast<const DocumentSession&>(metadataSession).State();
+    ok &= !clearedMetadata.autoOptimize.restoreArtifact.Valid() &&
+        !clearedMetadata.autoOptimize.plan.restoreArtifact.Valid();
+    DocumentSession nonCanonicalMetadata;
+    nonCanonicalMetadata.Begin(64u, 64u);
+    nonCanonicalMetadata.State().autoOptimize.enabled = true;
+    nonCanonicalMetadata.State().autoOptimize.planValid = true;
+    nonCanonicalMetadata.State().autoOptimize.plan.restoreEngineActive = true;
+    nonCanonicalMetadata.State().renderBaseState =
+        std::make_shared<const EditSessionState>();
+    ok &= !nonCanonicalMetadata.AttachRestoreRuntimeMetadata(metadataRef, metadataDiagnostics);
+
     // Explicit intent remains authoritative even when every value equals its
     // neutral default; it must not fall back to the legacy scalar view.
     EditSessionState explicitIntent{};

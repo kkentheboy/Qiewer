@@ -79,8 +79,7 @@ void AddAutoOptimizeRenderInputs(
     if (plan.restoreEngineActive) {
         // Restore currently renders from source + SDK engine version. The
         // legacy analyzer fields below are provenance only and are excluded.
-        constexpr std::uint32_t kRestoreEngineVersion = 1u;
-        signature.Add(kRestoreEngineVersion);
+        signature.Add(kRestoreArtifactEngineVersion);
         signature.AddText(plan.mode);
         return;
     }
@@ -138,6 +137,26 @@ bool AutoStateIntentEqual(const AutoOptimizeState& a, const AutoOptimizeState& b
     return AutoPlanEqual(a.plan, b.plan);
 }
 
+bool AutoStateIntentEqualIgnoringRestoreRuntime(
+    const AutoOptimizeState& a,
+    const AutoOptimizeState& b) noexcept {
+    const AutoOptimizeIntent ai = EffectiveIntent(a);
+    const AutoOptimizeIntent bi = EffectiveIntent(b);
+    if (ai.enabled != bi.enabled || a.planValid != b.planValid ||
+        !NearlyEqual(ai.correctionStrength, bi.correctionStrength) ||
+        !NearlyEqual(ai.denoiseStrength, bi.denoiseStrength) ||
+        !NearlyEqual(ai.saturationStrength, bi.saturationStrength)) {
+        return false;
+    }
+    if (!a.planValid) return true;
+    if (a.plan.restoreEngineActive != b.plan.restoreEngineActive) return false;
+    // Restore artifacts and diagnostics are runtime metadata. The caller
+    // needs to match the editable intent while deliberately ignoring those
+    // fields, without copying the plan's strings/vectors in a noexcept path.
+    if (a.plan.restoreEngineActive) return true;
+    return AutoPlanEqual(a.plan, b.plan);
+}
+
 bool ColorStateEqual(const ColorAdjustmentState& a, const ColorAdjustmentState& b) noexcept {
     return NearlyEqual(a.exposureEv, b.exposureEv) && NearlyEqual(a.contrast, b.contrast) &&
         NearlyEqual(a.highlights, b.highlights) && NearlyEqual(a.shadows, b.shadows) &&
@@ -164,6 +183,94 @@ bool AnnotationStateEqual(const AnnotationState& a, const AnnotationState& b) no
         if (!AnnotationObjectEqual(a.objects[i], b.objects[i])) return false;
     }
     return true;
+}
+
+bool RestoreRuntimeStateEquivalent(
+    const EditSessionState& a,
+    const EditSessionState& b) noexcept {
+    const bool sameBase = a.renderBaseState == b.renderBaseState ||
+        (a.renderBaseState && b.renderBaseState &&
+            RestoreRuntimeStateEquivalent(*a.renderBaseState, *b.renderBaseState));
+    return sameBase &&
+        AutoStateIntentEqualIgnoringRestoreRuntime(a.autoOptimize, b.autoOptimize) &&
+        ColorStateEqual(a.color, b.color) && MaskStateEqual(a.mask, b.mask) &&
+        CropStateEqual(a.crop, b.crop) && AnnotationStateEqual(a.annotation, b.annotation);
+}
+
+bool CanonicalRestoreState(const EditSessionState& state) noexcept {
+    const AutoOptimizeIntent intent = EffectiveIntent(state.autoOptimize);
+    return intent.enabled && state.autoOptimize.planValid &&
+        state.autoOptimize.plan.restoreEngineActive &&
+        !state.renderBaseState && state.mask.chromaOperations.empty();
+}
+
+bool RestoreRuntimeRefConflicts(
+    const EditSessionState& state,
+    const RestoreArtifactRef& ref) noexcept {
+    if (state.autoOptimize.restoreArtifact.Valid() &&
+        !RestoreArtifactSemanticEqual(state.autoOptimize.restoreArtifact, ref)) {
+        return true;
+    }
+    return state.autoOptimize.plan.restoreArtifact.Valid() &&
+        !RestoreArtifactSemanticEqual(state.autoOptimize.plan.restoreArtifact, ref);
+}
+
+void SetRestoreRuntimeMetadata(
+    EditSessionState& state,
+    const RestoreArtifactRef& ref,
+    const RestoreDiagnostics& diagnostics) {
+    state.autoOptimize.restoreArtifact = ref;
+    state.autoOptimize.plan.restoreArtifact = ref;
+    state.autoOptimize.restoreDiagnostics = diagnostics;
+    state.autoOptimize.plan.restoreDiagnostics = diagnostics;
+}
+
+int RestoreStatusRank(RestoreSdkRunStatus status) noexcept {
+    switch (status) {
+        case RestoreSdkRunStatus::Cancelled: return 4;
+        case RestoreSdkRunStatus::Failed: return 3;
+        case RestoreSdkRunStatus::Unavailable: return 2;
+        case RestoreSdkRunStatus::Success: return 1;
+    }
+    return 3;
+}
+
+void MergeRestoreRenderResult(
+    EditSessionRenderResult& destination,
+    const EditSessionRenderResult& source) {
+    if (!source.restoreRequested) return;
+    if (!destination.restoreRequested) {
+        destination = source;
+        return;
+    }
+    const int destinationRank = RestoreStatusRank(destination.restoreStatus);
+    const int sourceRank = RestoreStatusRank(source.restoreStatus);
+    destination.restoreDegraded = destination.restoreDegraded || source.restoreDegraded;
+    destination.restoreArtifactEligible =
+        destination.restoreArtifactEligible && source.restoreArtifactEligible;
+    if (sourceRank >= destinationRank) {
+        destination.restoreStatus = source.restoreStatus;
+        destination.restoreDiagnostics = source.restoreDiagnostics;
+        destination.restoreLuminance = source.restoreLuminance;
+        destination.restoreColor = source.restoreColor;
+    }
+    if (destination.restoreDegraded) destination.restoreArtifactEligible = false;
+}
+
+void MergeAutoOptimizeResult(
+    EditSessionRenderResult& destination,
+    const AutoOptimizeComponentsResult& source,
+    bool artifactEligible) {
+    if (!source.requested) return;
+    EditSessionRenderResult converted;
+    converted.restoreRequested = true;
+    converted.restoreStatus = source.status;
+    converted.restoreDiagnostics = source.diagnostics;
+    converted.restoreDegraded = source.degraded;
+    converted.restoreArtifactEligible = artifactEligible && source.ArtifactEligible();
+    converted.restoreLuminance = source.luminance;
+    converted.restoreColor = source.color;
+    MergeRestoreRenderResult(destination, converted);
 }
 
 void CopyMetadata(const DecodedImage& source, DecodedImage& target) {
@@ -767,6 +874,36 @@ void EditSession::MarkSavedState(const EditSessionState& state, std::uint64_t re
     savedRevision_ = revision;
 }
 
+bool EditSession::AttachRestoreRuntimeMetadata(
+    const RestoreArtifactRef& ref,
+    const RestoreDiagnostics& diagnostics) {
+    if (!active_ || !ref.Valid() || !CanonicalRestoreState(state_)) return false;
+
+    bool hasMatch = false;
+    bool conflict = false;
+    const auto inspect = [&](const EditSessionState& candidate) {
+        if (!RestoreRuntimeStateEquivalent(candidate, state_)) return;
+        hasMatch = true;
+        conflict = conflict || RestoreRuntimeRefConflicts(candidate, ref);
+    };
+    inspect(state_);
+    inspect(savedState_);
+    for (const HistoryEntry& entry : undo_) inspect(entry.state);
+    for (const HistoryEntry& entry : redo_) inspect(entry.state);
+    if (!hasMatch || conflict) return false;
+
+    const auto attach = [&](EditSessionState& candidate) {
+        if (RestoreRuntimeStateEquivalent(candidate, state_)) {
+            SetRestoreRuntimeMetadata(candidate, ref, diagnostics);
+        }
+    };
+    attach(state_);
+    attach(savedState_);
+    for (HistoryEntry& entry : undo_) attach(entry.state);
+    for (HistoryEntry& entry : redo_) attach(entry.state);
+    return true;
+}
+
 bool EditSession::HasUnsavedChanges() const {
     return active_ && !PersistentEquivalent(state_, savedState_);
 }
@@ -777,13 +914,25 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const EditSessionRenderOptions& options,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
-    RestoreExecutionService* restoreService) {
+    RestoreExecutionService* restoreService,
+    EditSessionRenderResult* renderResult) {
     if (errorMessage) errorMessage->clear();
+    if (renderResult) *renderResult = {};
     const EditSessionRenderOptions baseOptions{};
+    EditSessionRenderResult baseResult;
     std::shared_ptr<DecodedImage> current = state.renderBaseState
-        ? RenderEditSession(original, *state.renderBaseState, baseOptions, shouldCancel, errorMessage, restoreService)
+        ? RenderEditSession(
+            original, *state.renderBaseState, baseOptions, shouldCancel,
+            errorMessage, restoreService, renderResult ? &baseResult : nullptr)
         : CloneImage(original);
+    if (renderResult) MergeRestoreRenderResult(*renderResult, baseResult);
     if (!current) return {};
+    if (!renderResult && baseResult.restoreDegraded) {
+        if (errorMessage && errorMessage->empty()) {
+            *errorMessage = L"Restore SDK 不可用，无法确认自动优化结果。";
+        }
+        return {};
+    }
 
     // The group's input is immutable. Subsequent edits act on its output;
     // replaying Chroma before the live controls preserves chronological color,
@@ -799,11 +948,49 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const AutoOptimizeIntent autoIntent = EffectiveIntent(state.autoOptimize);
     if (autoIntent.enabled && state.autoOptimize.planValid) {
         const float master = std::clamp(autoIntent.correctionStrength, 0.0f, 1.0f);
-        current = ApplyAutoOptimizeSplit(
-            *current, state.autoOptimize.plan,
-            std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
-            std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
-            shouldCancel, false, restoreService, errorMessage);
+        const bool canonicalInput = !state.renderBaseState &&
+            state.mask.chromaOperations.empty();
+        const bool hasCachedComponents = canonicalInput &&
+            state.autoOptimize.plan.restoreEngineActive &&
+            options.restoreLuminance && options.restoreColor;
+        AutoOptimizeComponentsResult restoreResult;
+        if (hasCachedComponents) {
+            restoreResult.requested = true;
+            restoreResult.status = RestoreSdkRunStatus::Success;
+            restoreResult.luminance = options.restoreLuminance;
+            restoreResult.color = options.restoreColor;
+        } else {
+            current = ApplyAutoOptimizeSplit(
+                *current, state.autoOptimize.plan,
+                std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
+                std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
+                shouldCancel, false, restoreService, errorMessage,
+                renderResult ? &restoreResult : nullptr);
+        }
+        if (renderResult) {
+            MergeAutoOptimizeResult(
+                *renderResult, restoreResult,
+                canonicalInput && !state.renderBaseState &&
+                    state.mask.chromaOperations.empty());
+        }
+        // Cache components are only valid for the raw source. If this state
+        // has a baseline/chroma replay, ignore injected components and use the
+        // normal execution path above; never expose them as artifact-eligible.
+        if (hasCachedComponents) {
+            current = ComposeAutoOptimizeComponents(
+                *current, *restoreResult.luminance, *restoreResult.color,
+                std::clamp(autoIntent.denoiseStrength, 0.0f, 1.0f) * master,
+                std::clamp(autoIntent.saturationStrength, 0.0f, 1.0f) * master,
+                false);
+            if (!current && renderResult) {
+                renderResult->restoreStatus = RestoreSdkRunStatus::Failed;
+                renderResult->restoreDiagnostics.error =
+                    "Unable to compose cached Restore components";
+                renderResult->restoreArtifactEligible = false;
+                renderResult->restoreLuminance.reset();
+                renderResult->restoreColor.reset();
+            }
+        }
         if (!current) {
             if (errorMessage && errorMessage->empty()) {
                 *errorMessage = L"无法生成自动优化状态。";
@@ -837,6 +1024,16 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     current->editPreview = true;
     if (options.produceDisplayPixels) current->displayPixels = current->srgbPixels;
     else current->displayPixels.clear();
+    if (renderResult && (state.renderBaseState || !state.mask.chromaOperations.empty())) {
+        renderResult->restoreArtifactEligible = false;
+        renderResult->restoreLuminance.reset();
+        renderResult->restoreColor.reset();
+    }
+    if (renderResult && renderResult->restoreDegraded) {
+        renderResult->restoreArtifactEligible = false;
+        renderResult->restoreLuminance.reset();
+        renderResult->restoreColor.reset();
+    }
     return current;
 }
 

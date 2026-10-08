@@ -42,8 +42,10 @@ struct RecipeSaveAsyncResult {
     bool overwriteRequested = false;
     bool diskSaveAttempted = false;
     bool diskSaved = false;
+    bool completionUndelivered = false;
     std::wstring outputPath;
     FileIdentityRecord sourceFileIdentity{};
+    FileIdentityRecord committedIdentity{};
     SourceRevisionToken sourceToken{};
     std::wstring backupPath;
     bool sourceRecycledAfterConversion = false;
@@ -69,6 +71,12 @@ struct RecipeSaveSubmissionAuthority {
 struct RecipeSaveCompletionAccounting {
     unsigned int remaining = 0u;
     bool latestForSource = false;
+    // If the exact request still owned a post action when it retired, the UI
+    // must retire the corresponding presentation authority as well.
+    std::uint64_t retiredPostActionAuthority = 0u;
+    // False means that this exact request was already accounted (or was never
+    // owned by this runtime).  Callers must not decrement UI state again.
+    bool accounted = false;
 };
 
 struct RecipeSavePostActionRegistration {
@@ -83,10 +91,194 @@ struct RecipeSaveDrainPostActionRegistration {
     EditCommitPostAction action{};
 };
 
+// The save owner is the authority for the request lifecycle.  In particular,
+// the file transaction is deliberately not asked to interpret a generation
+// token: TryBeginCommit() serializes cancellation with the transition into the
+// irreversible file operation.
+enum class RecipeSaveRequestState {
+    Queued,
+    Rendering,
+    ReadyToCommit,
+    Committing,
+    Committed,
+    Failed,
+    Cancelled,
+    Retired,
+    Undelivered
+};
+
+enum class RecipeSaveCommitDecision {
+    Started,
+    Cancelled,
+    Stale,
+    AlreadyCommitting,
+    AlreadyTerminal
+};
+
+enum class RecipeSaveCancellationDecision {
+    Cancelled,
+    CommitInProgress,
+    AlreadyTerminal,
+    NotFound
+};
+
+enum class RecipeSaveTerminalKind {
+    Success,
+    Failed,
+    Cancelled,
+    Retired,
+    Undelivered
+};
+
+struct RecipeSaveTerminalRecord {
+    std::wstring sourcePath;
+    std::uint64_t generation = 0u;
+    std::uint64_t recipeRevision = 0u;
+    RecipeSaveTerminalKind kind = RecipeSaveTerminalKind::Undelivered;
+};
+
+struct RecipeSaveRequestSnapshot {
+    RecipeSaveRequestState state = RecipeSaveRequestState::Retired;
+    bool cancellationRequested = false;
+};
+
 // Owns asynchronous edit-recipe disk-save scheduling/accounting. ViewerApp still
 // performs the actual full-resolution render and Win32/WIC disk commit, but it
 // no longer receives mutable queue/thread/generation/failure containers.
 class RecipeSaveRuntime {
+private:
+    struct RecipeSaveRequestRecord {
+        std::wstring sourcePath;
+        std::uint64_t recipeRevision = 0u;
+        std::shared_ptr<std::atomic<std::uint64_t>> token;
+        RecipeSaveRequestState state = RecipeSaveRequestState::Queued;
+        bool cancellationRequested = false;
+        bool terminalQueued = false;
+        bool accounted = false;
+    };
+
+    std::atomic<std::uint64_t> generation_{0u};
+    mutable std::mutex stateMutex_;
+    std::unordered_map<std::wstring, std::shared_ptr<std::atomic<std::uint64_t>>> generationTokens_;
+    // One record per active/pending request.  AccountCompletion/terminal
+    // consumption and queue-drop retirement erase it, so this is bounded by
+    // the runtime's in-flight save population rather than by total history.
+    std::unordered_map<std::uint64_t, RecipeSaveRequestRecord> requests_;
+    std::deque<RecipeSaveTerminalRecord> terminalRecords_;
+    std::atomic<unsigned int> pendingCount_{0u};
+    std::unordered_map<std::wstring, std::uint64_t> queuedRevisions_;
+    std::unordered_map<std::wstring, std::uint64_t> latestGenerationBySource_;
+    std::unordered_map<std::wstring, RecipeSavePostActionRegistration> pendingPostActions_;
+    std::optional<RecipeSaveDrainPostActionRegistration> drainPostAction_;
+    std::unordered_map<std::wstring, FailedRecipeSaveSnapshot> failedSaves_;
+    // A failed PostMessage still owns the complete save result.  Keep the
+    // original payload in this owner-local queue until the UI consumes it so
+    // backupPath, diskSaved and diagnostic fields cannot be lost with the
+    // transport failure.  Producers and consumers synchronize through
+    // stateMutex_; the queue never exposes UI maps to the worker.
+    std::deque<std::unique_ptr<RecipeSaveAsyncResult>> undeliveredResults_;
+    std::deque<std::unique_ptr<RecipeSaveAsyncResult>> queue_;
+    mutable std::mutex queueMutex_;
+    std::condition_variable queueCondition_;
+    std::thread worker_;
+    bool stopWorker_ = false;
+
+    static bool IsTerminalState(RecipeSaveRequestState state) noexcept {
+        return state == RecipeSaveRequestState::Committed ||
+            state == RecipeSaveRequestState::Failed ||
+            state == RecipeSaveRequestState::Cancelled ||
+            state == RecipeSaveRequestState::Retired ||
+            state == RecipeSaveRequestState::Undelivered;
+    }
+
+    static RecipeSaveRequestState StateForTerminal(RecipeSaveTerminalKind kind) noexcept {
+        switch (kind) {
+            case RecipeSaveTerminalKind::Success:
+                return RecipeSaveRequestState::Committed;
+            case RecipeSaveTerminalKind::Failed:
+                return RecipeSaveRequestState::Failed;
+            case RecipeSaveTerminalKind::Cancelled:
+                return RecipeSaveRequestState::Cancelled;
+            case RecipeSaveTerminalKind::Retired:
+                return RecipeSaveRequestState::Retired;
+            case RecipeSaveTerminalKind::Undelivered:
+                return RecipeSaveRequestState::Undelivered;
+        }
+        return RecipeSaveRequestState::Retired;
+    }
+
+    void DecrementPendingCount() noexcept {
+        unsigned int current = pendingCount_.load(std::memory_order_acquire);
+        while (current != 0u && !pendingCount_.compare_exchange_weak(
+            current, current - 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+    }
+
+    void DecrementPendingCount(std::size_t amount) noexcept {
+        while (amount != 0u) {
+            unsigned int current = pendingCount_.load(std::memory_order_acquire);
+            if (current == 0u) return;
+            const unsigned int step = static_cast<unsigned int>(
+                amount < current ? amount : current);
+            if (pendingCount_.compare_exchange_weak(
+                    current, current - step, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    RecipeSaveCompletionAccounting AccountCompletionLocked(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision,
+        RecipeSaveTerminalKind kind,
+        bool clearPostAction) {
+        RecipeSaveCompletionAccounting accounting;
+        accounting.remaining = pendingCount_.load(std::memory_order_acquire);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision || found->second.accounted) {
+            return accounting;
+        }
+
+        auto& request = found->second;
+        request.accounted = true;
+        if (kind != RecipeSaveTerminalKind::Undelivered ||
+            !IsTerminalState(request.state)) {
+            request.state = StateForTerminal(kind);
+        }
+        const auto latest = latestGenerationBySource_.find(source);
+        accounting.latestForSource = latest != latestGenerationBySource_.end() &&
+            latest->second == generation;
+        if (clearPostAction) {
+            const auto action = pendingPostActions_.find(source);
+            if (action != pendingPostActions_.end() &&
+                action->second.generation == generation &&
+                action->second.revision == recipeRevision) {
+                accounting.retiredPostActionAuthority = action->second.authority;
+                pendingPostActions_.erase(action);
+            }
+        }
+        if (accounting.latestForSource) {
+            latestGenerationBySource_.erase(latest);
+            generationTokens_.erase(source);
+            const auto queued = queuedRevisions_.find(source);
+            if (queued != queuedRevisions_.end() && queued->second == recipeRevision) {
+                queuedRevisions_.erase(queued);
+            }
+        }
+        unsigned int current = pendingCount_.load(std::memory_order_acquire);
+        while (current != 0u && !pendingCount_.compare_exchange_weak(
+            current, current - 1u, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        }
+        if (current != 0u) accounting.remaining = current - 1u;
+        accounting.accounted = true;
+        requests_.erase(found);
+        return accounting;
+    }
+
 public:
     unsigned int PendingCount() const noexcept {
         return pendingCount_.load(std::memory_order_acquire);
@@ -94,11 +286,22 @@ public:
     bool HasPending() const noexcept { return PendingCount() != 0u; }
 
     bool IsRevisionQueued(const std::wstring& source, std::uint64_t revision) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = queuedRevisions_.find(source);
         return found != queuedRevisions_.end() && found->second == revision;
     }
     bool HasQueuedSource(const std::wstring& source) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         return queuedRevisions_.find(source) != queuedRevisions_.end();
+    }
+
+    std::optional<RecipeSaveRequestSnapshot> RequestSnapshot(
+        std::uint64_t generation) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end()) return std::nullopt;
+        return RecipeSaveRequestSnapshot{found->second.state,
+            found->second.cancellationRequested};
     }
 
     bool AttachPostActionToLatest(
@@ -107,6 +310,7 @@ public:
         const EditCommitPostAction& action,
         std::uint64_t authority) {
         if (action.kind == EditCommitPostActionKind::None || authority == 0u) return false;
+        std::lock_guard<std::mutex> lock(stateMutex_);
         const auto queued = queuedRevisions_.find(source);
         const auto generation = latestGenerationBySource_.find(source);
         if (queued == queuedRevisions_.end() || queued->second != revision ||
@@ -120,6 +324,7 @@ public:
 
     std::optional<std::uint64_t> PendingPostActionAuthority(
         const std::wstring& source) const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = pendingPostActions_.find(source);
         if (found == pendingPostActions_.end() || found->second.authority == 0u) {
             return std::nullopt;
@@ -131,6 +336,7 @@ public:
         const std::wstring& source,
         std::uint64_t generation,
         std::uint64_t revision) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         const auto found = pendingPostActions_.find(source);
         if (found == pendingPostActions_.end() || found->second.generation != generation ||
             found->second.revision != revision) {
@@ -145,21 +351,27 @@ public:
         const EditCommitPostAction& action,
         std::uint64_t authority) {
         if (action.kind == EditCommitPostActionKind::None || authority == 0u || !HasPending()) return false;
+        std::lock_guard<std::mutex> lock(stateMutex_);
         drainPostAction_ = RecipeSaveDrainPostActionRegistration{authority, action};
         return true;
     }
 
     std::optional<RecipeSaveDrainPostActionRegistration> TakeDrainPostActionIfDrained(
         unsigned int remaining) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         if (remaining != 0u || !drainPostAction_) return std::nullopt;
         RecipeSaveDrainPostActionRegistration action = std::move(*drainPostAction_);
         drainPostAction_.reset();
         return action;
     }
 
-    bool HasDrainPostAction() const noexcept { return drainPostAction_.has_value(); }
+    bool HasDrainPostAction() const noexcept {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return drainPostAction_.has_value();
+    }
 
     void CancelPostActions() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         pendingPostActions_.clear();
         drainPostAction_.reset();
     }
@@ -168,11 +380,29 @@ public:
         const std::wstring& source, std::uint64_t revision, bool clearFailed = true) {
         RecipeSaveSubmissionAuthority authority;
         authority.generation = generation_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto previous = latestGenerationBySource_.find(source);
+        if (previous != latestGenerationBySource_.end() && previous->second != authority.generation) {
+            const auto oldRequest = requests_.find(previous->second);
+            if (oldRequest != requests_.end()) {
+                if (oldRequest->second.state == RecipeSaveRequestState::Committing) {
+                    // A commit that already won remains responsible for its
+                    // completion.  The newer request only supersedes its UI
+                    // projection and cannot revoke the file operation.
+                    oldRequest->second.cancellationRequested = true;
+                } else if (!IsTerminalState(oldRequest->second.state)) {
+                    oldRequest->second.state = RecipeSaveRequestState::Cancelled;
+                    oldRequest->second.cancellationRequested = true;
+                }
+            }
+        }
         latestGenerationBySource_[source] = authority.generation;
         auto& token = generationTokens_[source];
         if (!token) token = std::make_shared<std::atomic<std::uint64_t>>(0u);
         token->store(authority.generation, std::memory_order_release);
         authority.token = token;
+        requests_[authority.generation] = RecipeSaveRequestRecord{
+            source, revision, token, RecipeSaveRequestState::Queued, false, false, false};
         queuedRevisions_[source] = revision;
         pendingPostActions_.erase(source);
         if (clearFailed) failedSaves_.erase(source);
@@ -183,18 +413,30 @@ public:
     void EnqueueLatest(std::unique_ptr<RecipeSaveAsyncResult> result, SamePath&& samePath) {
         if (!result) return;
         const std::wstring source = result->sourcePath;
+        std::vector<std::uint64_t> droppedGenerations;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
             for (auto iterator = queue_.begin(); iterator != queue_.end();) {
                 if (*iterator && samePath((*iterator)->sourcePath, source)) {
+                    droppedGenerations.push_back((*iterator)->generation);
                     iterator = queue_.erase(iterator);
-                    pendingCount_.fetch_sub(1u, std::memory_order_acq_rel);
+                    DecrementPendingCount();
                 } else {
                     ++iterator;
                 }
             }
             queue_.push_back(std::move(result));
             pendingCount_.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        if (!droppedGenerations.empty()) {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            for (const auto generation : droppedGenerations) {
+                const auto found = requests_.find(generation);
+                if (found == requests_.end()) continue;
+                found->second.state = RecipeSaveRequestState::Retired;
+                found->second.accounted = true;
+                requests_.erase(found);
+            }
         }
         queueCondition_.notify_one();
     }
@@ -205,7 +447,118 @@ public:
         if (queue_.empty()) return {};
         std::unique_ptr<RecipeSaveAsyncResult> result = std::move(queue_.front());
         queue_.pop_front();
+        lock.unlock();
+        if (result) {
+            std::lock_guard<std::mutex> stateLock(stateMutex_);
+            const auto found = requests_.find(result->generation);
+            if (found != requests_.end() && found->second.state == RecipeSaveRequestState::Queued) {
+                found->second.state = RecipeSaveRequestState::Rendering;
+            }
+        }
         return result;
+    }
+
+    // Atomically arbitrates cancellation against the irreversible publication
+    // boundary.  A Started result transfers completion responsibility to the
+    // caller even if a later cancellation or superseding submission arrives.
+    RecipeSaveCommitDecision TryBeginCommit(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision) {
+            return RecipeSaveCommitDecision::Stale;
+        }
+        auto& request = found->second;
+        if (request.state == RecipeSaveRequestState::Committing) {
+            return RecipeSaveCommitDecision::AlreadyCommitting;
+        }
+        if (request.state == RecipeSaveRequestState::Cancelled || request.cancellationRequested ||
+            (request.token && request.token->load(std::memory_order_acquire) != generation)) {
+            request.state = RecipeSaveRequestState::Cancelled;
+            request.cancellationRequested = true;
+            return RecipeSaveCommitDecision::Cancelled;
+        }
+        if (IsTerminalState(request.state)) {
+            return RecipeSaveCommitDecision::AlreadyTerminal;
+        }
+        request.state = RecipeSaveRequestState::Committing;
+        return RecipeSaveCommitDecision::Started;
+    }
+
+    bool MarkReadyToCommit(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision) {
+            return false;
+        }
+        auto& request = found->second;
+        if (request.cancellationRequested || IsTerminalState(request.state) ||
+            (request.token && request.token->load(std::memory_order_acquire) != generation)) {
+            request.state = RecipeSaveRequestState::Cancelled;
+            request.cancellationRequested = true;
+            return false;
+        }
+        if (request.state != RecipeSaveRequestState::Queued &&
+            request.state != RecipeSaveRequestState::Rendering &&
+            request.state != RecipeSaveRequestState::ReadyToCommit) {
+            return false;
+        }
+        request.state = RecipeSaveRequestState::ReadyToCommit;
+        return true;
+    }
+
+    // This is the only cancellation operation that may invalidate a request
+    // token.  If Committing already won, the token remains a diagnostic of the
+    // original request and the caller must finish the commit before retiring it.
+    RecipeSaveCancellationDecision RequestCancellation(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision) {
+            return RecipeSaveCancellationDecision::NotFound;
+        }
+        auto& request = found->second;
+        if (request.state == RecipeSaveRequestState::Committing) {
+            request.cancellationRequested = true;
+            return RecipeSaveCancellationDecision::CommitInProgress;
+        }
+        if (IsTerminalState(request.state)) {
+            return RecipeSaveCancellationDecision::AlreadyTerminal;
+        }
+        request.state = RecipeSaveRequestState::Cancelled;
+        request.cancellationRequested = true;
+        if (request.token) request.token->fetch_add(1u, std::memory_order_acq_rel);
+        return RecipeSaveCancellationDecision::Cancelled;
+    }
+
+    // Called by the worker after the physical transaction has returned and
+    // before it posts/delivers the result.  It does not perform accounting;
+    // AccountCompletion/ConsumeTerminalRecord still owns that exact-once step.
+    bool CompleteCommit(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision,
+        bool committed) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision ||
+            found->second.state != RecipeSaveRequestState::Committing) {
+            return false;
+        }
+        found->second.state = committed
+            ? RecipeSaveRequestState::Committed : RecipeSaveRequestState::Failed;
+        return true;
     }
 
     template <typename Worker>
@@ -232,71 +585,198 @@ public:
     // Invalidate running work and drop work that has not started. PendingCount is
     // reduced for the dropped queue entries so close UI/accounting remains exact.
     std::size_t CancelGenerationsAndDropQueued() {
-        for (auto& item : generationTokens_) {
-            if (item.second) item.second->fetch_add(1u, std::memory_order_acq_rel);
-        }
-        std::size_t dropped = 0u;
+        std::vector<std::uint64_t> droppedGenerations;
         {
             std::lock_guard<std::mutex> lock(queueMutex_);
-            dropped = queue_.size();
+            droppedGenerations.reserve(queue_.size());
+            for (const auto& item : queue_) {
+                if (item) droppedGenerations.push_back(item->generation);
+            }
             queue_.clear();
+            DecrementPendingCount(droppedGenerations.size());
+        }
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            for (auto& item : generationTokens_) {
+                if (item.second) item.second->fetch_add(1u, std::memory_order_acq_rel);
+            }
+            for (auto& item : requests_) {
+                if (item.second.state == RecipeSaveRequestState::Committing) {
+                    item.second.cancellationRequested = true;
+                } else if (!IsTerminalState(item.second.state)) {
+                    item.second.state = RecipeSaveRequestState::Cancelled;
+                    item.second.cancellationRequested = true;
+                }
+            }
+            for (const auto generation : droppedGenerations) {
+                const auto found = requests_.find(generation);
+                if (found != requests_.end()) {
+                    found->second.state = RecipeSaveRequestState::Retired;
+                    found->second.accounted = true;
+                    requests_.erase(found);
+                }
+            }
             queuedRevisions_.clear();
             pendingPostActions_.clear();
             drainPostAction_.reset();
         }
-        if (dropped != 0u) pendingCount_.fetch_sub(static_cast<unsigned int>(dropped), std::memory_order_acq_rel);
+        const std::size_t dropped = droppedGenerations.size();
         queueCondition_.notify_all();
         return dropped;
     }
 
-    void AccountUndeliveredCompletion() {
-        pendingCount_.fetch_sub(1u, std::memory_order_acq_rel);
+    // Worker-safe failed-post path.  It only appends an owner record under the
+    // runtime lock; it never touches UI-owned presentation or action maps.
+    bool RecordUndeliveredCompletion(
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision,
+        RecipeSaveTerminalKind kind = RecipeSaveTerminalKind::Undelivered) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision || found->second.accounted ||
+            found->second.terminalQueued) {
+            return false;
+        }
+        found->second.terminalQueued = true;
+        if (kind != RecipeSaveTerminalKind::Undelivered ||
+            !IsTerminalState(found->second.state)) {
+            found->second.state = StateForTerminal(kind);
+        }
+        try {
+            terminalRecords_.push_back(RecipeSaveTerminalRecord{
+                source, generation, recipeRevision, kind});
+        } catch (...) {
+            found->second.terminalQueued = false;
+            return false;
+        }
+        return true;
+    }
+
+    // Worker-safe failed-post path for the real completion payload.  The
+    // runtime takes ownership only after the exact request identity has been
+    // checked and the payload has been appended to its owner-local queue.  An
+    // rvalue-reference parameter is intentional: when this returns false the
+    // caller still owns the original unique_ptr and can perform the documented
+    // exact-accounting fallback without losing backup/diagnostic fields.
+    bool RecordUndeliveredResult(
+        std::unique_ptr<RecipeSaveAsyncResult>&& result) {
+        if (!result) return false;
+        const std::wstring& source = result->sourcePath;
+        const std::uint64_t generation = result->generation;
+        const std::uint64_t recipeRevision = result->recipeRevision;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        const auto found = requests_.find(generation);
+        if (found == requests_.end() || found->second.sourcePath != source ||
+            found->second.recipeRevision != recipeRevision || found->second.accounted ||
+            found->second.terminalQueued) {
+            return false;
+        }
+        const RecipeSaveRequestState previousState = found->second.state;
+        found->second.terminalQueued = true;
+        if (!IsTerminalState(found->second.state)) {
+            found->second.state = RecipeSaveRequestState::Undelivered;
+        }
+        try {
+            undeliveredResults_.push_back(std::move(result));
+        } catch (...) {
+            // Restore the request state and let the caller perform the exact
+            // accounting fallback while it still owns result.  This keeps the
+            // backup and diagnostics available if queue allocation fails.
+            found->second.terminalQueued = false;
+            found->second.state = previousState;
+            return false;
+        }
+        return true;
+    }
+
+    // Convenience overload for callers that keep an lvalue unique_ptr while
+    // handling a failed PostMessage.  It preserves ownership on false just as
+    // the rvalue-reference overload does.
+    bool RecordUndeliveredResult(
+        std::unique_ptr<RecipeSaveAsyncResult>& result) {
+        return RecordUndeliveredResult(std::move(result));
+    }
+
+    // Moves every failed-post payload out of the owner in one UI-side drain.
+    // No payload is copied, and taking the queue does not account the request;
+    // the consumer must call AccountCompletion(..., Undelivered) after it has
+    // performed the same backup/output handling as a delivered completion.
+    std::deque<std::unique_ptr<RecipeSaveAsyncResult>> TakeUndeliveredResults() {
+        std::deque<std::unique_ptr<RecipeSaveAsyncResult>> results;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        results.swap(undeliveredResults_);
+        return results;
+    }
+
+    bool HasUndeliveredResults() const noexcept {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return !undeliveredResults_.empty();
+    }
+
+    std::vector<RecipeSaveTerminalRecord> TakeTerminalRecords() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        std::vector<RecipeSaveTerminalRecord> records;
+        records.reserve(terminalRecords_.size());
+        while (!terminalRecords_.empty()) {
+            records.push_back(std::move(terminalRecords_.front()));
+            terminalRecords_.pop_front();
+        }
+        return records;
+    }
+
+    bool HasTerminalRecords() const noexcept {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return !terminalRecords_.empty();
+    }
+
+    RecipeSaveCompletionAccounting AccountTerminalRecord(
+        const RecipeSaveTerminalRecord& record) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return AccountCompletionLocked(
+            record.sourcePath, record.generation, record.recipeRevision, record.kind, true);
     }
 
     RecipeSaveCompletionAccounting AccountCompletion(
-        const std::wstring& source, std::uint64_t generation, std::uint64_t recipeRevision) {
-        RecipeSaveCompletionAccounting accounting;
-        accounting.remaining = pendingCount_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
-        const auto latest = latestGenerationBySource_.find(source);
-        accounting.latestForSource = latest != latestGenerationBySource_.end() && latest->second == generation;
-        if (!accounting.latestForSource) return accounting;
-        latestGenerationBySource_.erase(latest);
-        generationTokens_.erase(source);
-        const auto queued = queuedRevisions_.find(source);
-        if (queued != queuedRevisions_.end() && queued->second == recipeRevision) {
-            queuedRevisions_.erase(queued);
-        }
-        return accounting;
+        const std::wstring& source,
+        std::uint64_t generation,
+        std::uint64_t recipeRevision,
+        RecipeSaveTerminalKind kind = RecipeSaveTerminalKind::Retired) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return AccountCompletionLocked(
+            source, generation, recipeRevision, kind,
+            kind == RecipeSaveTerminalKind::Undelivered);
     }
 
-    bool HasFailedSaves() const noexcept { return !failedSaves_.empty(); }
-    std::size_t FailedSaveCount() const noexcept { return failedSaves_.size(); }
-    void ClearFailedSaves() { failedSaves_.clear(); }
-    void EraseFailedSave(const std::wstring& source) { failedSaves_.erase(source); }
+    bool HasFailedSaves() const noexcept {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return !failedSaves_.empty();
+    }
+    std::size_t FailedSaveCount() const noexcept {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        return failedSaves_.size();
+    }
+    void ClearFailedSaves() {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        failedSaves_.clear();
+    }
+    void EraseFailedSave(const std::wstring& source) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        failedSaves_.erase(source);
+    }
     void StoreFailedSave(FailedRecipeSaveSnapshot snapshot) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         failedSaves_[snapshot.sourcePath] = std::move(snapshot);
     }
     std::vector<FailedRecipeSaveSnapshot> FailedSaveSnapshots() const {
+        std::lock_guard<std::mutex> lock(stateMutex_);
         std::vector<FailedRecipeSaveSnapshot> snapshots;
         snapshots.reserve(failedSaves_.size());
         for (const auto& item : failedSaves_) snapshots.push_back(item.second);
         return snapshots;
     }
 
-private:
-    std::atomic<std::uint64_t> generation_{0u};
-    std::unordered_map<std::wstring, std::shared_ptr<std::atomic<std::uint64_t>>> generationTokens_;
-    std::atomic<unsigned int> pendingCount_{0u};
-    std::unordered_map<std::wstring, std::uint64_t> queuedRevisions_;
-    std::unordered_map<std::wstring, std::uint64_t> latestGenerationBySource_;
-    std::unordered_map<std::wstring, RecipeSavePostActionRegistration> pendingPostActions_;
-    std::optional<RecipeSaveDrainPostActionRegistration> drainPostAction_;
-    std::unordered_map<std::wstring, FailedRecipeSaveSnapshot> failedSaves_;
-    std::deque<std::unique_ptr<RecipeSaveAsyncResult>> queue_;
-    mutable std::mutex queueMutex_;
-    std::condition_variable queueCondition_;
-    std::thread worker_;
-    bool stopWorker_ = false;
 };
 
 } // namespace fasticc

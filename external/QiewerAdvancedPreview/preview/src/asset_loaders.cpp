@@ -1,4 +1,5 @@
 #include <qiewer_preview/asset_loaders.h>
+#include <qiewer_preview/format_catalogue.h>
 #include <qiewer_preview/pbr/pbr_generator.h>
 #include <windows.h>
 #include <wincodec.h>
@@ -336,7 +337,7 @@ void ResetLoaderMetrics() {
 }
 
 static bool IsImageExt(const std::wstring& ext) {
-    return ext==L".png"||ext==L".jpg"||ext==L".jpeg"||ext==L".bmp"||ext==L".tif"||ext==L".tiff"||ext==L".tga"||ext==L".dds";
+    return HasFormatFeature(DescribeFormat(ext).features, FormatFeature::PbrCandidate);
 }
 
 bool LoadTexturePreview(const std::wstring& path,TextureImagePtr& out,std::wstring& error){

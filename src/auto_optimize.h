@@ -1,6 +1,7 @@
 #pragma once
 
 #include "image_types.h"
+#include "restore_engine.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +15,10 @@
 namespace fasticc {
 
 struct AutoOptimizeState;
-class RestoreExecutionService;
+
+// Semantic engine identity for Restore artifact keys and refs. This is a
+// cache/render contract version, not a new baseline or validation gate.
+inline constexpr std::uint32_t kRestoreArtifactEngineVersion = 1u;
 
 // User-controlled inputs are kept separate from the analyzer output.  The
 // legacy scalar fields on AutoOptimizeState remain as a compatibility view
@@ -71,8 +75,38 @@ struct RestoreDiagnostics {
     float chromaNoiseP90 = 0.0f;
     float guideLumaNoiseP90 = 0.0f;
     float guideDarkFraction = 0.0f;
+    // Restore SDK execution diagnostics are runtime provenance only. Keep the
+    // existing backend alias for compatibility with the UI path while
+    // preserving the complete typed SDK response for save/diagnostics.
+    std::string mode;
+    std::string repairRoute;
+    std::string backendUsed;
+    std::string deviceName;
+    std::string error;
     std::string backend;
     double totalMs = 0.0;
+};
+
+// The component pair is immutable after it leaves the adapter. A non-success
+// SDK status may still carry exact-source components for a fail-open preview,
+// but only Success is eligible for cache Store or Session artifact metadata.
+struct AutoOptimizeComponentsResult {
+    bool requested = false;
+    RestoreSdkRunStatus status = RestoreSdkRunStatus::Success;
+    RestoreDiagnostics diagnostics{};
+    std::shared_ptr<const DecodedImage> luminance;
+    std::shared_ptr<const DecodedImage> color;
+    bool degraded = false;
+
+    bool HasComponents() const noexcept {
+        return luminance != nullptr && color != nullptr;
+    }
+    bool Succeeded() const noexcept {
+        return status == RestoreSdkRunStatus::Success && HasComponents();
+    }
+    bool ArtifactEligible() const noexcept {
+        return requested && Succeeded() && !degraded;
+    }
 };
 
 // Compatibility boundary for the pre-existing analyzer payload.  The old
@@ -164,6 +198,12 @@ bool BuildAutoOptimizePlan(
     const DecodedImage& source,
     AutoOptimizePlan& plan,
     const std::function<bool()>& shouldCancel = {});
+AutoOptimizeComponentsResult BuildAutoOptimizeComponentsResult(
+    const DecodedImage& source,
+    const AutoOptimizePlan& plan,
+    const std::function<bool()>& shouldCancel = {},
+    bool produceDisplayPixels = false,
+    RestoreExecutionService* restoreService = nullptr);
 std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     const DecodedImage& source,
     const AutoOptimizePlan& plan,
@@ -172,16 +212,8 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     const std::function<bool()>& shouldCancel = {},
     bool produceDisplayPixels = true,
     RestoreExecutionService* restoreService = nullptr,
-    std::wstring* errorMessage = nullptr);
-bool BuildAutoOptimizeComponents(
-    const DecodedImage& source,
-    const AutoOptimizePlan& plan,
-    std::shared_ptr<DecodedImage>& luminanceOptimized,
-    std::shared_ptr<DecodedImage>& colorOptimized,
-    const std::function<bool()>& shouldCancel = {},
-    bool produceDisplayPixels = true,
-    RestoreExecutionService* restoreService = nullptr,
-    RestoreDiagnostics* restoreDiagnostics = nullptr);
+    std::wstring* errorMessage = nullptr,
+    AutoOptimizeComponentsResult* executionResult = nullptr);
 std::shared_ptr<DecodedImage> ComposeAutoOptimizeComponents(
     const DecodedImage& original,
     const DecodedImage& luminanceOptimized,
@@ -196,7 +228,8 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimize(
     const std::function<bool()>& shouldCancel = {},
     bool produceDisplayPixels = true,
     RestoreExecutionService* restoreService = nullptr,
-    std::wstring* errorMessage = nullptr);
+    std::wstring* errorMessage = nullptr,
+    AutoOptimizeComponentsResult* executionResult = nullptr);
 std::shared_ptr<DecodedImage> BlendImages(
     const DecodedImage& original,
     const DecodedImage& optimized,

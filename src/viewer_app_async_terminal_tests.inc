@@ -1,0 +1,649 @@
+// Controlled production transport checks. This file is included inside
+// ViewerApp and exercises the same scalar terminal WndProc handlers used when
+// a worker cannot enqueue its pointer-result message.
+    int RunControlledPrefetchAliasTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"PREFETCH_ALIAS_TEST",
+                std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto waitFor = [&](const std::function<bool()>& predicate) {
+            const ULONGLONG deadline = GetTickCount64() + 10000u;
+            while (!predicate()) {
+                if (GetTickCount64() >= deadline) return false;
+                Sleep(5u);
+            }
+            return true;
+        };
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        const std::filesystem::path root(rootText);
+        const auto rawPath = (root / L"alias.ARW").wstring();
+        const auto jpgPath = (root / L"alias.jpg").wstring();
+        const auto rawKey = LogicalCacheKey(rawPath);
+        const auto jpgKey = LogicalCacheKey(jpgPath);
+        const auto rawIdentity = QueryFileIdentity(rawPath);
+        const auto jpgIdentity = QueryFileIdentity(jpgPath);
+        const auto companion = RawViewportJpegCompanionPath(rawPath);
+        check(rawIdentity.valid && jpgIdentity.valid && SamePath(companion, jpgPath),
+            L"real Sony RAW and photographic sibling use the production companion index");
+        CancelSpeculativePrefetch();
+        check(waitFor([&]() { return imageCache_.InFlightPrefetchCount() == 0u; }),
+            L"previous producers retire before controlled injection");
+        InvalidateCachedPath(jpgPath);
+        const auto epoch = imageCache_.CurrentPrefetchEpoch();
+        const auto ticket = EnsurePrefetchTicket(epoch);
+        PrefetchRequest request{rawPath, 512u, false, epoch, false, ticket, rawKey};
+        request.fitViewportWidth = 128u;
+        request.fitViewportHeight = 128u;
+        request.viewportSourcePath = companion;
+        request.viewportSourceKey = jpgKey;
+        controlledPrefetchAliasPause_.store(true);
+        struct ReleasePause {
+            std::atomic_bool& pause;
+            ~ReleasePause() { pause.store(false, std::memory_order_release); }
+        } releasePause{controlledPrefetchAliasPause_};
+        const ULONGLONG started = GetTickCount64();
+        const auto retiredBefore = prefetchRetiredCount_.load();
+        check(EnsurePrefetchWorkersStarted() &&
+            imageCache_.QueuePrefetchCandidate(request, false, GetTickCount64(), 8u) &&
+            waitFor([&]() { return controlledPrefetchAliasPaused_.load(); }),
+            L"real worker pauses after sibling identity-after and before RAW alias Store");
+        const auto oldPixels = imageCache_.PeekCpuImage(jpgKey);
+        check(oldPixels && oldPixels->displayProxy && !oldPixels->fromRawPreview,
+            L"physical JPG proxy is decoded and retained before the logical RAW commit");
+        const bool replaced = CopyFileW((root / L"replacement.jpg").c_str(), jpgPath.c_str(), FALSE) != FALSE;
+        const auto jpgAfter = QueryFileIdentity(jpgPath);
+        check(replaced && jpgAfter.valid && !SameFileIdentity(jpgIdentity, jpgAfter),
+            L"project-local sibling replacement changes its actual file identity");
+        InvalidateCachedPath(jpgPath);
+        const auto nextEpoch = imageCache_.CurrentPrefetchEpoch();
+        check(nextEpoch > epoch && !imageCache_.PeekCpuImage(rawKey) && !imageCache_.PeekCpuImage(jpgKey),
+            L"production invalidation retires the existing epoch and evicts both aliases");
+        if (oldPixels && rawIdentity.valid) {
+            // Reproduce the former unguarded call with the paused producer's
+            // actual pixels; then erase the injected entry before releasing it.
+            check(imageCache_.StoreCpuImage(rawKey, oldPixels, rawIdentity, false) &&
+                imageCache_.PeekCpuImage(rawKey) == oldPixels,
+                L"former unguarded speculative Store can reinsert stale alias pixels");
+            imageCache_.InvalidateCpuPaths([&](const LogicalPathKey& path) {
+                return path == rawKey || path == jpgKey;
+            });
+        }
+        controlledPrefetchAliasPause_.store(false);
+        check(waitFor([&]() { return !controlledPrefetchAliasPaused_.load() &&
+                prefetchRetiredCount_.load() > retiredBefore; }) &&
+            !imageCache_.PeekCpuImage(rawKey) && !imageCache_.PeekCpuImage(jpgKey) &&
+            SameFileIdentity(rawIdentity, QueryFileIdentity(rawPath)),
+            L"resumed production Store rejects the retired epoch while RAW identity is unchanged");
+        request.epoch = nextEpoch;
+        request.ticket = EnsurePrefetchTicket(nextEpoch);
+        check(imageCache_.QueuePrefetchCandidate(request, false, GetTickCount64(), 8u) &&
+            waitFor([&]() { return imageCache_.PeekCpuImage(rawKey) != nullptr; }),
+            L"new epoch can decode and commit the replacement on the same RAW logical path");
+        const auto fresh = imageCache_.PeekCpuImage(rawKey);
+        const auto physical = imageCache_.PeekCpuImage(jpgKey);
+        check(fresh && physical == fresh && fresh != oldPixels && fresh->displayProxy &&
+            !fresh->fromRawPreview && oldPixels && fresh->srgbPixels != oldPixels->srgbPixels,
+            L"replacement aliases share new JPG pixels without manufacturing RAW native authority");
+        fasticc::AppendDiagnosticLog(L"PREFETCH_ALIAS_TEST",
+            L"MEASURE elapsedMs=" + std::to_wstring(GetTickCount64() - started) +
+            L" retired=" + std::to_wstring(prefetchRetiredCount_.load() - retiredBefore));
+        fasticc::AppendDiagnosticLog(L"PREFETCH_ALIAS_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledAsyncTerminalTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        if (clipboardCopyBusy_ || clipboardPasteBusy_ || compression_.busy ||
+            externalEditPrepareBusy_ || externalEditWatchProbeBusy_) return -1;
+
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(
+                L"ASYNC_TERMINAL_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+
+        struct MarkerPayload {
+            explicit MarkerPayload(int value) : value(value) {}
+            int value = 0;
+        };
+        using MarkerMailbox = fasticc::UiPayloadMailbox<MarkerPayload>;
+        MarkerMailbox mailbox;
+        auto failedPayload = std::make_unique<MarkerPayload>(17);
+        const auto failed = mailbox.PublishRetained(
+            std::move(failedPayload), [](MarkerMailbox::Id) { return false; });
+        check(failed.id != 0 && !failed.posted && mailbox.PendingCount() == 1u,
+            L"failed post retains payload for owner consumption");
+        auto retained = mailbox.TakeOldest();
+        check(retained && retained->value == 17 && mailbox.PendingCount() == 0u,
+            L"next owner action consumes undelivered payload once");
+
+        auto closePayload = std::make_unique<MarkerPayload>(23);
+        const auto posted = mailbox.PublishRetained(
+            std::move(closePayload), [](MarkerMailbox::Id) { return true; });
+        check(posted.id != 0 && posted.posted && mailbox.PendingCount() == 1u,
+            L"successful post retains ownership until dispatch");
+        auto closed = mailbox.CloseAndTake();
+        check(closed.size() == 1u && closed.begin()->second &&
+                closed.begin()->second->value == 23 && mailbox.PendingCount() == 0u,
+            L"close atomically stops and returns pending payloads");
+        closed.clear();
+
+        const auto createTempFile = []() -> std::wstring {
+            wchar_t directory[MAX_PATH]{};
+            const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(directory)), directory);
+            if (length == 0u || length >= std::size(directory)) return {};
+            wchar_t file[MAX_PATH]{};
+            if (GetTempFileNameW(directory, L"qwa", 0u, file) == 0u) return {};
+            return file;
+        };
+        const std::wstring webpStaging = createTempFile();
+        if (!webpStaging.empty()) {
+            auto webpResult = std::make_unique<ExternalEditPrepareAsyncResult>();
+            webpResult->outputPath = webpStaging;
+            webpResult->outputIdentity = QueryFileIdentity(
+                webpStaging, fasticc::FileIdentityQuerySite::WriteBoundary);
+            webpResult->outputOwned = webpResult->outputIdentity.valid;
+            using WebpMailbox = fasticc::UiPayloadMailbox<ExternalEditPrepareAsyncResult>;
+            WebpMailbox webpMailbox;
+            const auto publication = webpMailbox.PublishRetained(
+                std::move(webpResult), [](WebpMailbox::Id) { return true; });
+            auto pending = webpMailbox.CloseAndTake();
+            if (publication.id != 0u && pending.size() == 1u && pending.begin()->second) {
+                DeleteOwnedExternalEditOutput(*pending.begin()->second);
+            }
+            check(GetFileAttributesW(webpStaging.c_str()) == INVALID_FILE_ATTRIBUTES,
+                L"WebP close drains and identity-checks owned staging file");
+            DeleteFileW(webpStaging.c_str());
+        } else {
+            check(false, L"WebP close staging fixture allocation");
+        }
+
+        const std::wstring compressionStaging = createTempFile();
+        if (!compressionStaging.empty()) {
+            auto compressionResult = std::make_unique<CompressionAsyncResult>();
+            compressionResult->temporaryPath = compressionStaging;
+            using CompressionMailbox = fasticc::UiPayloadMailbox<CompressionAsyncResult>;
+            CompressionMailbox compressionMailbox;
+            const auto publication = compressionMailbox.PublishRetained(
+                std::move(compressionResult), [](CompressionMailbox::Id) { return true; });
+            auto pending = compressionMailbox.CloseAndTake();
+            if (publication.id != 0u) {
+                for (auto& entry : pending) {
+                    if (entry.second && !entry.second->temporaryPath.empty()) {
+                        DeleteFileW(entry.second->temporaryPath.c_str());
+                    }
+                }
+            }
+            check(GetFileAttributesW(compressionStaging.c_str()) == INVALID_FILE_ATTRIBUTES,
+                L"compression close drains owned temporary file");
+            DeleteFileW(compressionStaging.c_str());
+        } else {
+            check(false, L"compression close staging fixture allocation");
+        }
+
+        const std::uint64_t oldClipboardGeneration = clipboardGeneration_.load();
+        const std::uint64_t clipboardGeneration = oldClipboardGeneration + 1001u;
+        clipboardGeneration_.store(clipboardGeneration);
+        clipboardCopyBusy_ = true;
+        WndProc(kMessageClipboardTerminal, static_cast<WPARAM>(clipboardGeneration - 1u), 0);
+        check(clipboardCopyBusy_, L"stale clipboard terminal cannot retire replacement request");
+        WndProc(kMessageClipboardTerminal, static_cast<WPARAM>(clipboardGeneration), 0);
+        check(!clipboardCopyBusy_, L"clipboard terminal retires exact request");
+        clipboardGeneration_.store(oldClipboardGeneration);
+
+        const std::uint64_t oldPasteGeneration = clipboardPasteGeneration_.load();
+        const std::uint64_t pasteGeneration = oldPasteGeneration + 1001u;
+        clipboardPasteGeneration_.store(pasteGeneration);
+        clipboardPasteBusy_ = true;
+        normalClipboardPendingSource_.reset();
+        WndProc(kMessageClipboardPasteTerminal, static_cast<WPARAM>(pasteGeneration), 0);
+        check(!clipboardPasteBusy_ && !normalClipboardPendingSource_,
+            L"clipboard paste terminal retires request and source ownership");
+        clipboardPasteGeneration_.store(oldPasteGeneration);
+
+        const std::uint64_t oldCompressionGeneration = compressionGeneration_.load();
+        const std::uint64_t compressionGeneration = oldCompressionGeneration + 1001u;
+        compressionGeneration_.store(compressionGeneration);
+        compression_.busy = true;
+        WndProc(kMessageCompressionTerminal, static_cast<WPARAM>(compressionGeneration - 1u), 0);
+        check(compression_.busy, L"stale compression terminal preserves replacement request");
+        WndProc(kMessageCompressionTerminal, static_cast<WPARAM>(compressionGeneration), 0);
+        check(!compression_.busy, L"compression terminal retires exact request");
+        compressionGeneration_.store(oldCompressionGeneration);
+
+        const std::uint64_t oldPrepareGeneration = externalEditPrepareGeneration_.load();
+        const std::uint64_t prepareGeneration = oldPrepareGeneration + 1001u;
+        externalEditPrepareGeneration_.store(prepareGeneration);
+        externalEditPrepareBusy_ = true;
+        WndProc(kMessageExternalEditPrepareTerminal,
+            static_cast<WPARAM>(prepareGeneration), 0);
+        check(!externalEditPrepareBusy_,
+            L"WebP prepare terminal retires request owner");
+        externalEditPrepareGeneration_.store(oldPrepareGeneration);
+
+        const std::uint64_t oldWatchGeneration = externalEditWatchGeneration_.load();
+        const std::uint64_t watchGeneration = oldWatchGeneration + 1001u;
+        externalEditWatchGeneration_.store(watchGeneration);
+        externalEditWatchProbeBusy_ = true;
+        WndProc(kMessageExternalEditWatchTerminal, static_cast<WPARAM>(watchGeneration), 0);
+        check(!externalEditWatchProbeBusy_, L"external edit return terminal retires exact probe");
+        externalEditWatchGeneration_.store(oldWatchGeneration);
+
+        const auto recipeOutput = createTempFile();
+        const auto checkpoint = createTempFile();
+        check(!recipeOutput.empty() && !checkpoint.empty(), L"recipe owning completion disk fixtures");
+        const auto recipeAuthority = recipeSave_.BeginSubmission(recipeOutput, 901u);
+        auto recipeResult = std::make_unique<RecipeSaveAsyncResult>();
+        recipeResult->sourcePath = recipeOutput;
+        recipeResult->outputPath = recipeOutput;
+        recipeResult->backupPath = checkpoint;
+        recipeResult->generation = recipeAuthority.generation;
+        recipeResult->recipeRevision = 901u;
+        recipeResult->diskSaveAttempted = true;
+        recipeResult->diskSaved = true;
+        recipeResult->committedIdentity = QueryFileIdentity(recipeOutput);
+        recipeResult->completionUndelivered = true;
+        recipeResult->notifyUser = false;
+        recipeSave_.EnqueueLatest(std::move(recipeResult),
+            [](const auto& a, const auto& b) { return SamePath(a, b); });
+        auto completedRecipe = recipeSave_.WaitTakeNext();
+        const auto recipePost = recipeSaveMailbox_.PublishRetained(std::move(completedRecipe),
+            [](std::uintptr_t) { return false; });
+        check(ArmCloseAfterPendingRecipeSaves(L"controlled undelivered close"),
+            L"arm production close drain for undelivered result");
+        DrainUndeliveredRecipeSaves(false);
+        check(recipePost.id && !recipePost.posted && recipeSave_.PendingCount() == 0u &&
+            !recipeSave_.HasQueuedSource(recipeOutput) && recipeSaveMailbox_.PendingCount() == 0u &&
+            GetFileAttributesW(checkpoint.c_str()) != INVALID_FILE_ATTRIBUTES,
+            L"production failed-post recipe retires count queue payload and preserves committed checkpoint");
+        check(!recipeSave_.HasDrainPostAction() && !closeDrainOverlayLease_.Valid(),
+            L"undelivered completion retires close drain overlay lease");
+
+        const auto fallbackAuthority = recipeSave_.BeginSubmission(recipeOutput, 902u);
+        auto fallback = std::make_unique<RecipeSaveAsyncResult>();
+        fallback->sourcePath = recipeOutput;
+        fallback->generation = fallbackAuthority.generation;
+        fallback->recipeRevision = 902u;
+        recipeSave_.EnqueueLatest(std::move(fallback),
+            [](const auto& a, const auto& b) { return SamePath(a, b); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        check(ArmCloseAfterPendingRecipeSaves(L"controlled fallback close"),
+            L"arm production close drain before fallback");
+        const auto closeAuthority = closeDrainOverlayLease_.requestId;
+        recipeSave_.AccountCompletion(recipeOutput, fallbackAuthority.generation, 902u,
+            fasticc::RecipeSaveTerminalKind::Undelivered);
+        recipeFallbackTerminalPending_.store(true);
+        DrainUndeliveredRecipeSaves(false);
+        check(!recipeSave_.HasDrainPostAction() && !closeDrainOverlayLease_.Valid() &&
+            !postCommitActionAuthority_.Matches(closeAuthority) &&
+            recipeSave_.PendingCount() == 0u, L"production fallback retires last close drain without closing window");
+        const auto newerCloseAuthority = postCommitActionAuthority_.Begin();
+        closeDrainOverlayLease_ = BeginOverlayLease(
+            fasticc::OverlayLeaseKind::CloseDrain, newerCloseAuthority, L"controlled newer close");
+        RetirePostCommitActionAuthority(closeAuthority);
+        check(closeDrainOverlayLease_.Valid() && closeDrainOverlayLease_.requestId == newerCloseAuthority &&
+            postCommitActionAuthority_.Matches(newerCloseAuthority),
+            L"old terminal cannot retire newer close overlay");
+        CancelPendingPostCommitActions();
+        check(!closeDrainOverlayLease_.Valid(), L"cancel pending close retires its overlay lease");
+
+        const auto aggregateAuthority = recipeSave_.BeginSubmission(recipeOutput, 904u);
+        auto aggregateResult = std::make_unique<RecipeSaveAsyncResult>();
+        aggregateResult->sourcePath = aggregateResult->outputPath = recipeOutput;
+        aggregateResult->generation = aggregateAuthority.generation;
+        aggregateResult->recipeRevision = 904u;
+        aggregateResult->diskSaveAttempted = aggregateResult->diskSaved = true;
+        aggregateResult->committedIdentity = QueryFileIdentity(recipeOutput);
+        aggregateResult->completionUndelivered = true;
+        aggregateResult->notifyUser = false;
+        recipeSave_.EnqueueLatest(std::move(aggregateResult),
+            [](const auto& a, const auto& b) { return SamePath(a, b); });
+        auto aggregateCompletion = recipeSave_.WaitTakeNext();
+        recipeSaveMailbox_.PublishRetained(std::move(aggregateCompletion),
+            [](std::uintptr_t) { return false; });
+        UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount());
+        DrainUndeliveredRecipeSaves(false);
+        check(recipeSave_.PendingCount() == 0u && !aggregateRecipeSaveLease_.Valid(),
+            L"reentrant terminal during overlay creation cannot resurrect aggregate save lease");
+
+        const auto retiringAuthority = recipeSave_.BeginSubmission(recipeOutput, 905u);
+        auto retiringResult = std::make_unique<RecipeSaveAsyncResult>();
+        retiringResult->sourcePath = retiringResult->outputPath = recipeOutput;
+        retiringResult->generation = retiringAuthority.generation;
+        retiringResult->recipeRevision = 905u;
+        retiringResult->diskSaveAttempted = retiringResult->diskSaved = true;
+        retiringResult->committedIdentity = QueryFileIdentity(recipeOutput);
+        retiringResult->notifyUser = false;
+        recipeSave_.EnqueueLatest(std::move(retiringResult),
+            [](const auto& a, const auto& b) { return SamePath(a, b); });
+        auto retiringCompletion = recipeSave_.WaitTakeNext();
+        check(ArmCloseAfterPendingRecipeSaves(L"controlled retiring close"),
+            L"arm close before completed result enters mailbox");
+        const auto retiringCloseAuthority = closeDrainOverlayLease_.requestId;
+        recipeSaveMailbox_.PublishRetained(std::move(retiringCompletion),
+            [](std::uintptr_t) { return true; });
+        RetirePostCommitActionAuthority(retiringCloseAuthority);
+        DrainUndeliveredRecipeSaves(false);
+        MSG closeMessage{};
+        const bool closePosted = PeekMessageW(&closeMessage, hwnd_, WM_CLOSE, WM_CLOSE, PM_REMOVE) != FALSE;
+        check(!closePosted && recipeSave_.PendingCount() == 0u &&
+            !recipeSave_.HasDrainPostAction() && !closeDrainOverlayLease_.Valid(),
+            L"retiring close authority precedes reentrant presentation completion");
+
+        const auto protectedIdentity = QueryFileIdentity(recipeOutput);
+        const auto replacement = createTempFile();
+        check(MoveFileExW(replacement.c_str(), recipeOutput.c_str(), MOVEFILE_REPLACE_EXISTING),
+            L"third-party replacement fixture");
+        ExternalEditPrepareAsyncResult ownedWebp{};
+        ownedWebp.outputOwned = true;
+        ownedWebp.outputPath = recipeOutput;
+        ownedWebp.outputIdentity = protectedIdentity;
+        DeleteOwnedExternalEditOutput(ownedWebp);
+        check(GetFileAttributesW(recipeOutput.c_str()) != INVALID_FILE_ATTRIBUTES,
+            L"identity-bound WebP cleanup preserves third-party replacement");
+        fasticc::EditCommitPostAction deleteAction{};
+        deleteAction.kind = fasticc::EditCommitPostActionKind::DeleteSource;
+        const auto deleteAuthority = postCommitActionAuthority_.Begin();
+        controlledInputCapture_ = true;
+        controlledInputActions_.clear();
+        ExecutePostCommitActionIfCurrent(deleteAction, deleteAuthority,
+            {recipeOutput, protectedIdentity, 903u, 903u}, 903u, 903u, recipeOutput, {});
+        check(controlledInputActions_.empty() && !postCommitActionAuthority_.Matches(deleteAuthority) &&
+            GetFileAttributesW(recipeOutput.c_str()) != INVALID_FILE_ATTRIBUTES,
+            L"save continuation refuses deletion of third-party replacement");
+        controlledInputCapture_ = false;
+        DeleteFileW(recipeOutput.c_str());
+        DeleteFileW(checkpoint.c_str());
+
+        const auto pendingCompressionPath = createTempFile();
+        const auto pendingWebpPath = createTempFile();
+        auto pendingCompression = std::make_unique<CompressionAsyncResult>();
+        pendingCompression->temporaryPath = pendingCompressionPath;
+        compressionMailbox_.PublishRetained(std::move(pendingCompression), [](std::uintptr_t) { return true; });
+        auto pendingWebp = std::make_unique<ExternalEditPrepareAsyncResult>();
+        pendingWebp->outputPath = pendingWebpPath;
+        pendingWebp->outputIdentity = QueryFileIdentity(pendingWebpPath);
+        pendingWebp->outputOwned = true;
+        externalEditPrepareMailbox_.PublishRetained(std::move(pendingWebp), [](std::uintptr_t) { return true; });
+        clipboardCopyBusy_ = clipboardPasteBusy_ = compression_.busy =
+            externalEditPrepareBusy_ = externalEditWatchProbeBusy_ = true;
+        CloseN09AsyncMailboxes();
+        check(!clipboardCopyBusy_ && !clipboardPasteBusy_ && !compression_.busy &&
+            !externalEditPrepareBusy_ && !externalEditWatchProbeBusy_ &&
+            compressionMailbox_.PendingCount() == 0u && externalEditPrepareMailbox_.PendingCount() == 0u &&
+            GetFileAttributesW(pendingCompressionPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(pendingWebpPath.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"production close drains posted results staging and all matching busy states");
+
+        fasticc::AppendDiagnosticLog(
+            L"ASYNC_TERMINAL_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledPrefetchHandoffTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(
+                L"PREFETCH_HANDOFF_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto pumpOwnScalarMessages = [&]() {
+            MSG message{};
+            // Do not drain the whole WM_APP range: pointer-result messages are
+            // owned by the normal loop and putting them back would spin this
+            // bounded wait. Pull only the scalar messages this case owns.
+            constexpr UINT scalarMessages[] = {
+                kMessagePrefetchReady,
+                kMessagePrefetchFailed,
+                kMessageNavigationFirstFrameUnavailable,
+                kMessagePostPaintBrowseHousekeeping};
+            for (const UINT scalarMessage : scalarMessages) {
+                while (hwnd_ && PeekMessageW(
+                    &message, hwnd_, scalarMessage, scalarMessage, PM_REMOVE) != FALSE) {
+                    DispatchMessageW(&message);
+                }
+            }
+        };
+        const auto waitFor = [&](const std::function<bool()>& predicate,
+                                 ULONGLONG timeoutMs = 10000u) {
+            const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+            while (!predicate()) {
+                pumpOwnScalarMessages();
+                if (GetTickCount64() >= deadline) return false;
+                Sleep(5u);
+            }
+            return true;
+        };
+
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        const std::filesystem::path root(rootText);
+        const std::wstring samplePath = (root / L"fruits.jpg").wstring();
+        const std::wstring currentPath = CurrentSourcePath();
+        const LogicalPathKey sampleKey = LogicalCacheKey(currentPath);
+        const FileIdentityRecord sampleIdentity = QueryFileIdentity(currentPath);
+        check(!root.empty() && GetFileAttributesW(samplePath.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            !currentPath.empty() && SamePath(currentPath, samplePath) && sampleIdentity.valid &&
+            !files_.empty() && currentIndex_ < files_.size(),
+            L"controlled handoff starts on the real OpenCV fruits sample");
+        if (failures != 0) return failures;
+
+        // The case owns the state it injects. Keep the existing image payload so
+        // the cache-ready branch can prove a presentation handoff without a
+        // second decode, and restore the ordinary viewer flags before returning.
+        const std::shared_ptr<DecodedImage> originalCachedPayload =
+            imageCache_.PeekCpuImage(sampleKey);
+        const bool originalCurrentMatches = currentImageMatchesSource_;
+        const std::wstring originalDisplayedPath = displayedSourceIdentityPath_;
+        const FileIdentityRecord originalDisplayedIdentity = displayedSourceIdentity_;
+        const bool originalForegroundActive = imageLoad_.IsForegroundActive();
+        const auto originalNavigationState = navigationState_;
+        const WPARAM originalHeldKey = navigationHeldKey_;
+        const ULONGLONG originalKeyDownTick = navigationKeyDownTick_;
+        const bool originalTapSettlePending = navigationTapSettlePending_;
+        const bool originalAwaitingNewFrame = navigationAwaitingNewFrame_;
+        const bool originalHandoffFence = postPaintReleaseHandoffFencePending_;
+        const bool originalFirstDraw = firstDrawPending_;
+        const bool originalPostPaintPrefetch = postPaintBrowsePrefetchPending_;
+        const auto originalPostPaintToken = postPaintBrowseHousekeepingToken_;
+        const auto originalHandoff = navigationPrefetchHandoff_;
+        const std::uint64_t retiredBefore = prefetchRetiredCount_.load();
+        const auto restore = [&]() {
+            controlledPrefetchAliasPause_.store(false, std::memory_order_release);
+            if (hwnd_) {
+                KillTimer(hwnd_, kNavigationFeedbackMissTimerId);
+                KillTimer(hwnd_, kBrowseSettleTimerId);
+            }
+            (void)waitFor([&]() { return !controlledPrefetchAliasPaused_.load(); }, 2000u);
+            CancelSpeculativePrefetch();
+            imageLoad_.SetForegroundActive(originalForegroundActive);
+            imageCache_.InvalidateCpuPaths([&](const LogicalPathKey& key) {
+                return key == sampleKey;
+            });
+            if (originalCachedPayload && originalCachedPayload->width != 0u &&
+                originalCachedPayload->height != 0u) {
+                imageCache_.StoreCpuImage(sampleKey, originalCachedPayload, sampleIdentity, false);
+            }
+            navigationState_ = originalNavigationState;
+            navigationHeldKey_ = originalHeldKey;
+            navigationKeyDownTick_ = originalKeyDownTick;
+            navigationTapSettlePending_ = originalTapSettlePending;
+            navigationAwaitingNewFrame_ = originalAwaitingNewFrame;
+            postPaintReleaseHandoffFencePending_ = originalHandoffFence;
+            firstDrawPending_ = originalFirstDraw;
+            postPaintBrowsePrefetchPending_ = originalPostPaintPrefetch;
+            postPaintBrowseHousekeepingToken_ = originalPostPaintToken;
+            navigationPrefetchHandoff_ = originalHandoff;
+            currentImageMatchesSource_ = originalCurrentMatches;
+            displayedSourceIdentityPath_ = originalDisplayedPath;
+            displayedSourceIdentity_ = originalDisplayedIdentity;
+        };
+        struct RestoreGuard {
+            const std::function<void()>& restore;
+            ~RestoreGuard() { restore(); }
+        } restoreGuard{restore};
+
+        // Retire an exact ViewportReady prefetch through the real worker. The
+        // controlled pause is reached after DecodePath and before the guarded
+        // cache Store; advancing the production epoch while paused makes the
+        // worker finish as retired, with no ready/failed notification.
+        CancelSpeculativePrefetch();
+        check(waitFor([&]() { return imageCache_.InFlightPrefetchCount() == 0u; }),
+            L"obsolete prefetch producers retire before handoff injection");
+        imageCache_.InvalidateCpuPaths([&](const LogicalPathKey& key) {
+            return key == sampleKey;
+        });
+        imageCache_.SetCurrentCachePath(sampleKey);
+        imageLoad_.SetForegroundActive(false);
+        const std::uint64_t handoffEpoch = imageCache_.CurrentPrefetchEpoch();
+        const auto handoffTicket = EnsurePrefetchTicket(handoffEpoch);
+        const RECT fitViewport = ImageFitViewportRect();
+        PrefetchRequest handoffRequest{
+            currentPath, 0u, false, handoffEpoch, false, handoffTicket, sampleKey};
+        handoffRequest.fitViewportWidth = static_cast<std::uint32_t>(
+            std::max<LONG>(1, fitViewport.right - fitViewport.left));
+        handoffRequest.fitViewportHeight = static_cast<std::uint32_t>(
+            std::max<LONG>(1, fitViewport.bottom - fitViewport.top));
+        controlledPrefetchAliasPause_.store(true, std::memory_order_release);
+        const bool queued = EnsurePrefetchWorkersStarted() &&
+            imageCache_.QueuePrefetchCandidate(
+                handoffRequest, false, GetTickCount64(), 8u);
+        check(queued && waitFor([&]() {
+                return controlledPrefetchAliasPaused_.load(std::memory_order_acquire);
+            }),
+            L"real worker reaches exact ViewportReady handoff pause");
+        const std::uint64_t handoffGeneration = imageLoad_.CurrentGeneration();
+        ArmNavigationPrefetchHandoff(currentPath, handoffGeneration, handoffEpoch);
+        navigationActiveSerial_ = std::max<std::uint64_t>(navigationActiveSerial_ + 1u, 1u);
+        navigationTapSettlePending_ = false;
+        currentImageMatchesSource_ = false;
+        displayedSourceIdentityPath_.clear();
+        ArmNavigationFeedbackMissWatch();
+        check(NavigationPrefetchHandoffCurrent() &&
+                imageCache_.IsViewportPrefetchPathInFlight(sampleKey, handoffEpoch),
+            L"handoff owns the exact current generation and prefetch epoch");
+
+        CancelSpeculativePrefetch();
+        controlledPrefetchAliasPause_.store(false, std::memory_order_release);
+        check(waitFor([&]() {
+                return !controlledPrefetchAliasPaused_.load(std::memory_order_acquire) &&
+                    prefetchRetiredCount_.load() > retiredBefore &&
+                    !imageCache_.IsViewportPrefetchPathInFlight(sampleKey, handoffEpoch);
+            }),
+            L"exact worker completion retires without posting a stale terminal");
+        const std::uint64_t beforeFallbackGeneration = imageLoad_.CurrentGeneration();
+        WndProc(WM_TIMER, kNavigationFeedbackMissTimerId, 0);
+        check(!NavigationPrefetchHandoffCurrent() &&
+                imageLoad_.CurrentGeneration() > beforeFallbackGeneration &&
+                imageLoad_.IsForegroundActive(),
+            L"WM_TIMER 129 clears retired handoff and restarts foreground load owner");
+
+        // Put the same real decoded payload back in the CPU cache and run the
+        // timer's re-probe path. Generation must remain unchanged and the exact
+        // shared_ptr must become the presented image, proving no second decode.
+        const bool cachePayloadReady = originalCachedPayload &&
+            RasterReadyForViewport(originalCachedPayload);
+        check(cachePayloadReady, L"real fruits payload is ViewportReady for cache reprobe");
+        if (cachePayloadReady) {
+            CancelSpeculativePrefetch();
+            imageLoad_.SetForegroundActive(false);
+            imageCache_.SetCurrentCachePath(sampleKey);
+            imageCache_.InvalidateCpuPaths([&](const LogicalPathKey& key) {
+                return key == sampleKey;
+            });
+            check(imageCache_.StoreCpuImage(
+                    sampleKey, originalCachedPayload, sampleIdentity, false),
+                L"real fruits payload can be restored as a cache-ready handoff");
+            const std::uint64_t cachedGeneration = imageLoad_.CurrentGeneration();
+            currentImageMatchesSource_ = false;
+            displayedSourceIdentityPath_.clear();
+            const std::uint64_t cachedEpoch = imageCache_.CurrentPrefetchEpoch();
+            ArmNavigationPrefetchHandoff(currentPath, cachedGeneration, cachedEpoch);
+            navigationActiveSerial_ = std::max<std::uint64_t>(navigationActiveSerial_ + 1u, 1u);
+            navigationTapSettlePending_ = false;
+            ArmNavigationFeedbackMissWatch();
+            WndProc(WM_TIMER, kNavigationFeedbackMissTimerId, 0);
+            check(!NavigationPrefetchHandoffCurrent() &&
+                    imageLoad_.CurrentGeneration() == cachedGeneration &&
+                    currentImageMatchesSource_ &&
+                    SamePath(displayedSourceIdentityPath_, currentPath) &&
+                    currentImage_ == originalCachedPayload,
+                L"WM_TIMER 129 commits cached payload without a second decode");
+        }
+
+        // Exercise production WM_KEYUP, settle-timer, and focus-loss recovery.
+        navigationState_.fast = true;
+        navigationState_.visualBurst = true;
+        navigationState_.burstCount = 3;
+        navigationHeldKey_ = VK_RIGHT;
+        navigationKeyDownTick_ = GetTickCount64() - 500u;
+        navigationTapSettlePending_ = false;
+        currentImageMatchesSource_ = true;
+        displayedSourceIdentityPath_ = currentPath;
+        WndProc(WM_KEYUP, VK_RIGHT, 0);
+        check(navigationHeldKey_ == 0 && navigationKeyDownTick_ == 0u &&
+                !navigationState_.fast && !navigationState_.visualBurst &&
+                navigationState_.burstCount == 0,
+            L"normal WM_KEYUP releases held navigation state");
+
+        navigationHeldKey_ = VK_RIGHT;
+        navigationKeyDownTick_ = GetTickCount64() - 500u;
+        navigationState_.fast = true;
+        navigationState_.visualBurst = true;
+        navigationState_.burstCount = 2;
+        navigationTapSettlePending_ = false;
+        check(ArmBrowseSettleTimer(120u), L"lost-release recovery arms the production settle timer");
+        check((GetAsyncKeyState(VK_RIGHT) & 0x8000) == 0,
+            L"controlled lost-release case observes a physically released key");
+        WndProc(WM_TIMER, kBrowseSettleTimerId, 0);
+        check(navigationHeldKey_ == 0 && !navigationState_.fast &&
+                !navigationState_.visualBurst && navigationState_.burstCount == 0,
+            L"settle WM_TIMER clears a lost WM_KEYUP burst");
+
+        navigationHeldKey_ = VK_RIGHT;
+        navigationKeyDownTick_ = GetTickCount64() - 500u;
+        navigationState_.fast = true;
+        navigationState_.visualBurst = true;
+        navigationState_.burstCount = 2;
+        check(ArmBrowseSettleTimer(120u), L"focus-loss recovery owns the existing settle timer");
+        WndProc(WM_ACTIVATE, WA_INACTIVE, 0);
+        check(navigationHeldKey_ == 0 && navigationKeyDownTick_ == 0u &&
+                !navigationState_.fast && !navigationState_.visualBurst &&
+                navigationState_.burstCount == 0,
+            L"focus loss clears held navigation state when WM_KEYUP is swallowed");
+
+        // A stale first-frame message carries the old generation. It must not
+        // clear the replacement handoff, which is the A→B→A latest-wins case.
+        const std::uint64_t staleGeneration = imageLoad_.CurrentGeneration();
+        const std::uint64_t replacementGeneration = imageLoad_.AdvanceGeneration();
+        const std::uint64_t replacementEpoch = imageCache_.CurrentPrefetchEpoch();
+        navigationAwaitingNewFrame_ = true;
+        currentImageMatchesSource_ = false;
+        displayedSourceIdentityPath_.clear();
+        ArmNavigationPrefetchHandoff(currentPath, replacementGeneration, replacementEpoch);
+        WndProc(kMessageNavigationFirstFrameUnavailable,
+            static_cast<WPARAM>(staleGeneration), 0);
+        check(NavigationPrefetchHandoffCurrent() &&
+                navigationPrefetchHandoff_.generation == replacementGeneration,
+            L"stale A generation cannot clear the replacement A handoff");
+        ClearNavigationPrefetchHandoff();
+
+        fasticc::AppendDiagnosticLog(
+            L"PREFETCH_HANDOFF_TEST",
+            L"MEASURE retired=" + std::to_wstring(
+                prefetchRetiredCount_.load() - retiredBefore));
+        fasticc::AppendDiagnosticLog(
+            L"PREFETCH_HANDOFF_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }

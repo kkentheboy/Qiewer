@@ -30,6 +30,7 @@ namespace {
 constexpr auto kRequiredSoakDuration = std::chrono::minutes(15);
 constexpr auto kWindowDuration = std::chrono::minutes(5);
 constexpr std::uint32_t kWarmupRounds = 256u;
+constexpr auto kStatisticsSampleInterval = std::chrono::milliseconds(100);
 
 bool Check(bool condition, const char* message) {
     if (condition) return true;
@@ -314,6 +315,49 @@ T Median(const std::vector<T>& values) {
     return Percentile(values, 0.5);
 }
 
+bool AdmitStatisticsSample(
+    std::chrono::steady_clock::duration elapsed,
+    std::chrono::steady_clock::duration& nextSample) {
+    if (elapsed < nextSample) return false;
+    // Do not collect catch-up bursts after a slow cycle. Each observation
+    // represents elapsed time, rather than the number of cycles the GPU ran.
+    nextSample = kStatisticsSampleInterval * (elapsed / kStatisticsSampleInterval + 1);
+    return true;
+}
+
+bool CheckStatisticsSampling() {
+    std::vector<DWORD> perCycle;
+    std::vector<DWORD> timed;
+    std::chrono::steady_clock::duration next{};
+    // The lower plateau runs ten times faster, but lasts only one third of
+    // the window. Cycle-weighting incorrectly makes it the window median.
+    for (int ms = 0; ms < 300000; ms += ms < 100000 ? 1 : 10) {
+        const DWORD handles = ms < 100000 ? 391u : 395u;
+        perCycle.push_back(handles);
+        if (AdmitStatisticsSample(std::chrono::milliseconds(ms), next)) {
+            timed.push_back(handles);
+        }
+    }
+    if (!Check(Median(perCycle) == 391u && Median(timed) == 395u && timed.size() == 3000u,
+               "resource statistics must represent time despite changing cycle throughput")) return false;
+    std::vector<DWORD> reversedRates;
+    next = {};
+    for (int ms = 0; ms < 300000; ms += ms < 100000 ? 10 : 1) {
+        if (AdmitStatisticsSample(std::chrono::milliseconds(ms), next)) {
+            reversedRates.push_back(ms < 100000 ? 391u : 395u);
+        }
+    }
+    if (!Check(Median(reversedRates) == Median(timed) && reversedRates.size() == timed.size(),
+               "changing cycle rates must not change the time-weighted resource distribution")) return false;
+    std::vector<DWORD> retained;
+    next = {};
+    for (int ms = 0; ms < 300000; ms += 7) {
+        if (AdmitStatisticsSample(std::chrono::milliseconds(ms), next)) retained.push_back(395u);
+    }
+    return Check(Median(retained) > 391u + 2u,
+                 "time sampling must still expose a persistent four-handle increase");
+}
+
 bool ReadProcessMetrics(HANDLE process, DedicatedGpuCounter& gpu, Metrics& metrics, std::wstring& error) {
     metrics = {};
     if (!process || !GetProcessHandleCount(process, &metrics.handles)) {
@@ -371,6 +415,7 @@ bool RunCycle(
 } // namespace
 
 int wmain() {
+    if (!CheckStatisticsSampling()) return 1;
     TempTree temp;
     if (!Check(!temp.root.empty(), "failed to create soak temp tree")) return 1;
     const fs::path model = temp.root / L"triangle.obj";
@@ -433,6 +478,8 @@ int wmain() {
 
     const auto started = std::chrono::steady_clock::now();
     std::uint64_t windowSamples[3]{0u, 0u, 0u};
+    std::uint64_t windowCycles[3]{0u, 0u, 0u};
+    std::chrono::steady_clock::duration nextStatisticsSample{};
     DWORD firstHandleLow = std::numeric_limits<DWORD>::max();
     DWORD firstHandleHigh = 0u;
     DWORD laterHandleMin[2]{
@@ -468,10 +515,13 @@ int wmain() {
         const auto elapsed = std::chrono::steady_clock::now() - started;
         std::size_t window = static_cast<std::size_t>(elapsed / kWindowDuration);
         if (window > 2u) window = 2u;
-        ++windowSamples[window];
-        handlesByWindow[window].push_back(sample.handles);
-        privateByWindow[window].push_back(sample.privateCommitBytes);
-        videoByWindow[window].push_back(sample.dedicatedVideoBytes);
+        ++windowCycles[window];
+        if (AdmitStatisticsSample(elapsed, nextStatisticsSample)) {
+            ++windowSamples[window];
+            handlesByWindow[window].push_back(sample.handles);
+            privateByWindow[window].push_back(sample.privateCommitBytes);
+            videoByWindow[window].push_back(sample.dedicatedVideoBytes);
+        }
         if (window == 0u) {
             firstHandleLow = std::min(firstHandleLow, sample.handles);
             firstHandleHigh = std::max(firstHandleHigh, sample.handles);
@@ -502,13 +552,13 @@ int wmain() {
     }
 
     std::cerr << "3D worker resource windows:\n"
-              << "  window-1 samples=" << windowSamples[0]
+              << "  window-1 cycles=" << windowCycles[0] << " statistics-samples=" << windowSamples[0]
               << " handles[min,max]=[" << firstHandleLow << ',' << firstHandleHigh << ']'
               << " private[min,max]=[" << firstPrivateLow << ',' << firstPrivateHigh << ']'
               << " vram[min,max]=[" << firstVideoLow << ',' << firstVideoHigh << "]\n";
     for (std::size_t index = 0u; index < 2u; ++index) {
         std::cerr << "  window-" << (index + 2u)
-                  << " samples=" << windowSamples[index + 1u]
+                  << " cycles=" << windowCycles[index + 1u] << " statistics-samples=" << windowSamples[index + 1u]
                   << " handles[min,max]=[" << laterHandleMin[index] << ',' << laterHandleMax[index] << ']'
                   << " private[min,max]=[" << laterPrivateMin[index] << ',' << laterPrivateMax[index] << ']'
                   << " vram[min,max]=[" << laterVideoMin[index] << ',' << laterVideoMax[index] << "]\n";

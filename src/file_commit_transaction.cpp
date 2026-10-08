@@ -13,6 +13,15 @@
 namespace fasticc {
 namespace {
 
+struct PublishedFileHandle {
+    HANDLE value = INVALID_HANDLE_VALUE;
+    explicit PublishedFileHandle(const std::wstring& staged)
+        : value(CreateFileW(staged.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+              FILE_SHARE_READ | FILE_SHARE_DELETE,
+              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~PublishedFileHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+
 bool QueryQuickFingerprint(const std::wstring& path, std::uint64_t& fingerprint) {
     fingerprint = 0u;
     HANDLE file = CreateFileW(
@@ -260,6 +269,7 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     FILETIME write{};
     const bool haveTimes = preserveTimes && CaptureTimes(source, creation, access, write);
 
+    PublishedFileHandle publishedFile(stagedPath);
     BOOL replaced = ReplaceFileW(
         source.c_str(), stagedPath.c_str(), nullptr,
         REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
@@ -298,10 +308,14 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
         result.error = Win32ErrorText(L"无法覆盖源文件，Windows 错误代码：", error);
         return result;
     }
-    if (haveTimes) RestoreTimesBestEffort(source, creation, access, write);
+    if (haveTimes) {
+        if (publishedFile.value != INVALID_HANDLE_VALUE)
+            SetFileTime(publishedFile.value, &creation, &access, &write);
+        else RestoreTimesBestEffort(source, creation, access, write);
+    }
     result.committed = true;
     result.committedPath = source;
-    result.committedIdentity = QueryFileIdentity(source);
+    result.committedIdentity = QueryFileHandleIdentity(publishedFile.value);
     return result;
 }
 
@@ -319,6 +333,7 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
         result.error = L"目标文件已经存在，未覆盖任何文件。";
         return result;
     }
+    PublishedFileHandle publishedFile(stagedPath);
     if (!MoveFileExW(stagedPath.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
         const DWORD error = GetLastError();
         DeleteFileW(stagedPath.c_str());
@@ -332,7 +347,7 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     }
     result.committed = true;
     result.committedPath = destination;
-    result.committedIdentity = QueryFileIdentity(destination);
+    result.committedIdentity = QueryFileHandleIdentity(publishedFile.value);
     return result;
 }
 

@@ -206,6 +206,32 @@ public:
 
     void MarkSaved();
     void MarkSavedState(const EditSessionState& state, std::uint64_t revision);
+    // Runtime Restore metadata is attached after a successful immutable
+    // artifact Store. It must not create a user history entry, advance the
+    // state version/revision, or change dirty state. Only canonical states
+    // (raw source input: no renderBase/chroma replay) are eligible.
+    bool AttachRestoreRuntimeMetadata(
+        const RestoreArtifactRef& ref,
+        const RestoreDiagnostics& diagnostics);
+    bool ClearRestoreRuntimeMetadata() {
+        if (!active_) return false;
+        const auto clear = [](EditSessionState& state) {
+            state.autoOptimize.restoreArtifact = {};
+            state.autoOptimize.plan.restoreArtifact = {};
+            state.autoOptimize.restoreDiagnostics = {};
+            state.autoOptimize.plan.restoreDiagnostics = {};
+        };
+        // This is runtime cleanup for source replacement. It deliberately
+        // clears only provenance fields across the existing current/saved and
+        // history snapshots, without touching history, revision, or state
+        // version counters. Keeping it inline avoids making the lightweight
+        // workspace runtime test target link the render implementation.
+        clear(state_);
+        clear(savedState_);
+        for (HistoryEntry& entry : undo_) clear(entry.state);
+        for (HistoryEntry& entry : redo_) clear(entry.state);
+        return true;
+    }
     bool HasUnsavedChanges() const;
     std::uint64_t Revision() const noexcept { return revision_; }
     std::uint64_t SavedRevision() const noexcept { return savedRevision_; }
@@ -250,6 +276,22 @@ struct EditSessionRenderOptions {
     bool produceDisplayPixels = false;
     bool applyCropTransform = true;
     bool applyAnnotations = true;
+
+    // Immutable canonical components supplied by RestoreArtifactCache. The
+    // renderer composes these before the remaining color/mask/annotation/crop
+    // pipeline; it never owns or mutates cache storage.
+    std::shared_ptr<const DecodedImage> restoreLuminance;
+    std::shared_ptr<const DecodedImage> restoreColor;
+};
+
+struct EditSessionRenderResult {
+    bool restoreRequested = false;
+    RestoreSdkRunStatus restoreStatus = RestoreSdkRunStatus::Success;
+    RestoreDiagnostics restoreDiagnostics{};
+    bool restoreDegraded = false;
+    bool restoreArtifactEligible = false;
+    std::shared_ptr<const DecodedImage> restoreLuminance;
+    std::shared_ptr<const DecodedImage> restoreColor;
 };
 
 std::shared_ptr<DecodedImage> RenderEditSession(
@@ -258,7 +300,8 @@ std::shared_ptr<DecodedImage> RenderEditSession(
     const EditSessionRenderOptions& options = {},
     const std::function<bool()>& shouldCancel = {},
     std::wstring* errorMessage = nullptr,
-    RestoreExecutionService* restoreService = nullptr);
+    RestoreExecutionService* restoreService = nullptr,
+    EditSessionRenderResult* renderResult = nullptr);
 
 // Geometry-only seam used by presentation/inspection code.  Keeping the
 // crop transform in EditSession avoids a second crop/rotation implementation in

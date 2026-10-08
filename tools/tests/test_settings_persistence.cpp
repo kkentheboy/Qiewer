@@ -183,6 +183,15 @@ int main() {
     persisted.lastSequenceFps = 72;
     persisted.cropJpegQuality = 86;
     persisted.fileDetailsHidden = true;
+    persisted.thumbnailSidebarExpanded = false;
+    persisted.thumbnailSidebarWidth = 333;
+    persisted.thumbnailSortMode = 5;
+    persisted.thumbnailRecentFolders = L"C:\\recent";
+    persisted.thumbnailFrequentFolders = L"C:\\frequent";
+    persisted.thumbnailFavoriteFolders = L"C:\\favorite";
+    persisted.browseSortMode = 4;
+    persisted.wheelBehavior = 2;
+    persisted.ocrEngine = 1;
     persisted.ocrSecretKey = L"unit-secret-not-plaintext";
     if (!store.Save(persisted)) {
         std::fwprintf(stderr, L"Save initial failed; GetLastError=%lu storeError=%lu cwd=%ls\\n",
@@ -199,9 +208,48 @@ int main() {
     const AppSettings loaded = reader.Load();
     CHECK(loaded.lastSequenceFps == 72 && loaded.cropJpegQuality == 86);
     CHECK(loaded.fileDetailsHidden);
+    CHECK(!loaded.thumbnailSidebarExpanded && loaded.thumbnailSidebarWidth == 333);
+    CHECK(loaded.thumbnailSortMode == 5);
+    CHECK(loaded.thumbnailRecentFolders == L"C:\\recent");
+    CHECK(loaded.thumbnailFrequentFolders == L"C:\\frequent");
+    CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
+    CHECK(loaded.browseSortMode == 4 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
 
-    AppSettings validShortcutEdit = loaded;
+    const auto readDiskValue = [&](const wchar_t* section, const wchar_t* key) {
+        wchar_t value[512]{};
+        if (GetPrivateProfileStringW(section, key, L"", value,
+                static_cast<DWORD>(std::size(value)), options.settingsPath.c_str()) == 0u) return std::wstring{};
+        return std::wstring(value);
+    };
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarExpanded") == L"0");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarWidth") == L"333");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailSortMode") == L"5");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailRecentFolders") == L"C:\\recent");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailFrequentFolders") == L"C:\\frequent");
+    CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
+    CHECK(readDiskValue(L"Viewing", L"BrowseSortMode") == L"4");
+    CHECK(readDiskValue(L"Interaction", L"WheelBehavior") == L"2");
+    CHECK(readDiskValue(L"OCR", L"Engine") == L"1");
+
+    // A new store must retain the nine fields after an unrelated second save;
+    // this exercises the disk merge and the published INI rather than only the
+    // EncodeSettingsIni/DecodeSettingsIni memory round-trip.
+    AppSettings unrelatedPersistenceEdit = loaded;
+    unrelatedPersistenceEdit.quickPngQuality = 66;
+    CHECK(reader.Save(unrelatedPersistenceEdit));
+    SettingsPersistenceStore secondReader(options);
+    const AppSettings afterUnrelatedSave = secondReader.Load();
+    CHECK(afterUnrelatedSave.quickPngQuality == 66);
+    CHECK(!afterUnrelatedSave.thumbnailSidebarExpanded && afterUnrelatedSave.thumbnailSidebarWidth == 333);
+    CHECK(afterUnrelatedSave.thumbnailSortMode == 5);
+    CHECK(afterUnrelatedSave.thumbnailRecentFolders == L"C:\\recent");
+    CHECK(afterUnrelatedSave.thumbnailFrequentFolders == L"C:\\frequent");
+    CHECK(afterUnrelatedSave.thumbnailFavoriteFolders == L"C:\\favorite");
+    CHECK(afterUnrelatedSave.browseSortMode == 4 && afterUnrelatedSave.wheelBehavior == 2 &&
+        afterUnrelatedSave.ocrEngine == 1);
+
+    AppSettings validShortcutEdit = afterUnrelatedSave;
     validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
     validShortcutEdit.shortcutSave = MakeShortcutBinding('F');
     validShortcutEdit.shortcutCopy = MakeShortcutBinding('C');
@@ -293,7 +341,9 @@ int main() {
     AppSettings firstSettings = first.Load();
     AppSettings secondSettings = second.Load();
     firstSettings.lastSequenceFps = 111;
+    firstSettings.browseSortMode = 5;
     secondSettings.quickJpegQuality = 77;
+    secondSettings.wheelBehavior = 1;
     bool firstSaved = false;
     std::thread firstWrite([&] { firstSaved = first.Save(firstSettings); });
     firstWrite.join();
@@ -301,6 +351,27 @@ int main() {
     CHECK(second.Save(secondSettings));
     const AppSettings concurrentSaved = SettingsPersistenceStore(options).Load();
     CHECK(concurrentSaved.lastSequenceFps == 111 && concurrentSaved.quickJpegQuality == 77);
+    CHECK(concurrentSaved.browseSortMode == 5 && concurrentSaved.wheelBehavior == 1);
+    CHECK(!concurrentSaved.thumbnailSidebarExpanded && concurrentSaved.thumbnailSidebarWidth == 333);
+    CHECK(concurrentSaved.thumbnailSortMode == 5);
+    CHECK(concurrentSaved.thumbnailRecentFolders == L"C:\\recent");
+    CHECK(concurrentSaved.thumbnailFrequentFolders == L"C:\\frequent");
+    CHECK(concurrentSaved.thumbnailFavoriteFolders == L"C:\\favorite");
+    CHECK(concurrentSaved.ocrEngine == 1);
+
+    // Both stores read the same baseline, so the later save wins a same-field
+    // conflict while the unrelated fields from the first save remain merged.
+    SettingsPersistenceStore conflictFirst(options);
+    SettingsPersistenceStore conflictSecond(options);
+    AppSettings conflictFirstSettings = conflictFirst.Load();
+    AppSettings conflictSecondSettings = conflictSecond.Load();
+    conflictFirstSettings.thumbnailSidebarWidth = 331;
+    conflictSecondSettings.thumbnailSidebarWidth = 334;
+    CHECK(conflictFirst.Save(conflictFirstSettings));
+    CHECK(conflictSecond.Save(conflictSecondSettings));
+    const AppSettings conflictLoaded = SettingsPersistenceStore(options).Load();
+    CHECK(conflictLoaded.thumbnailSidebarWidth == 334);
+    CHECK(conflictLoaded.browseSortMode == 5 && conflictLoaded.wheelBehavior == 1);
 
     const fs::path blocked = root / L"blocked";
     { std::ofstream marker(blocked, std::ios::binary); marker << "x"; }

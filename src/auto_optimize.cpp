@@ -17,14 +17,10 @@
 namespace fasticc {
 
 #ifdef FASTICC_HAVE_OPENCV
-// When Restore V13 is enabled this translation unit remains the compatibility analyzer.
-// Rename only its public entry points at compile time; non-OpenCV builds retain the original API.
+// With Restore V13 enabled this translation unit remains the compatibility
+// analyzer. The adapter owns every production render/component entry point;
+// only the analyzer is retained here because the adapter calls it explicitly.
 #define BuildAutoOptimizePlan BuildLegacyAutoOptimizePlan
-#define ApplyAutoOptimizeSplit ApplyLegacyAutoOptimizeSplit
-#define BuildAutoOptimizeComponents BuildLegacyAutoOptimizeComponents
-#define ComposeAutoOptimizeComponents ComposeLegacyAutoOptimizeComponents
-#define ApplyAutoOptimize ApplyLegacyAutoOptimize
-#define BlendImages BlendLegacyImages
 #endif
 
 namespace {
@@ -1401,6 +1397,8 @@ bool BuildAutoOptimizePlan(
     return true;
 }
 
+#ifndef FASTICC_HAVE_OPENCV
+
 std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     const DecodedImage& source,
     const AutoOptimizePlan& plan,
@@ -1409,11 +1407,33 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     const std::function<bool()>& shouldCancel,
     bool produceDisplayPixels,
     RestoreExecutionService*,
-    std::wstring*) {
-    if (shouldCancel && shouldCancel()) return nullptr;
+    std::wstring*,
+    AutoOptimizeComponentsResult* executionResult) {
+    if (executionResult) {
+        *executionResult = {};
+        executionResult->requested = plan.restoreEngineActive;
+        if (executionResult->requested) {
+            executionResult->status = RestoreSdkRunStatus::Unavailable;
+            executionResult->diagnostics.error =
+                "Restore SDK Auto Optimize is unavailable; portable compatibility output used";
+        }
+    }
+    if (shouldCancel && shouldCancel()) {
+        if (executionResult) {
+            executionResult->status = RestoreSdkRunStatus::Cancelled;
+            executionResult->diagnostics.error.clear();
+        }
+        return nullptr;
+    }
     const auto& input = source.srgbPixels.empty() ? source.displayPixels : source.srgbPixels;
     const std::size_t expected = static_cast<std::size_t>(source.width) * source.height * 4u;
-    if (source.width == 0 || source.height == 0 || input.size() < expected) return nullptr;
+    if (source.width == 0 || source.height == 0 || input.size() < expected) {
+        if (executionResult && executionResult->requested) {
+            executionResult->status = RestoreSdkRunStatus::Failed;
+            executionResult->diagnostics.error = "Portable Auto Optimize received an invalid source";
+        }
+        return nullptr;
+    }
 
     const ToneCurveContext toneCurve = BuildToneCurveContext(plan);
 
@@ -1600,14 +1620,25 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimizeSplit(
     };
 
     fasticc::ParallelFor(0u, pixelCount, 350000u, processRange, shouldCancel);
-    if (cancelled.load() || (shouldCancel && shouldCancel())) return nullptr;
+    if (cancelled.load() || (shouldCancel && shouldCancel())) {
+        if (executionResult && executionResult->requested) {
+            executionResult->status = RestoreSdkRunStatus::Cancelled;
+            executionResult->diagnostics.error.clear();
+        }
+        return nullptr;
+    }
     if (produceDisplayPixels) full->displayPixels = full->srgbPixels;
     full->usedEmbeddedIcc = false;
     full->ignoredBrokenIcc = false;
     return full;
 }
 
-bool BuildAutoOptimizeComponents(
+namespace {
+
+// Portable compatibility rendering remains available when OpenCV/Restore is
+// not present, but it is deliberately private. It is not an SDK result and
+// must never become artifact eligible through the public typed API.
+bool BuildPortableAutoOptimizeComponents(
     const DecodedImage& source,
     const AutoOptimizePlan& plan,
     std::shared_ptr<DecodedImage>& luminanceOptimized,
@@ -1738,6 +1769,45 @@ bool BuildAutoOptimizeComponents(
     return true;
 }
 
+} // namespace
+
+AutoOptimizeComponentsResult BuildAutoOptimizeComponentsResult(
+    const DecodedImage& source,
+    const AutoOptimizePlan& plan,
+    const std::function<bool()>& shouldCancel,
+    bool produceDisplayPixels,
+    RestoreExecutionService*) {
+    AutoOptimizeComponentsResult result;
+    result.requested = plan.restoreEngineActive;
+    if (!result.requested) return result;
+    if (shouldCancel && shouldCancel()) {
+        result.status = RestoreSdkRunStatus::Cancelled;
+        return result;
+    }
+
+    std::shared_ptr<DecodedImage> luminance;
+    std::shared_ptr<DecodedImage> color;
+    if (!BuildPortableAutoOptimizeComponents(
+            source, plan, luminance, color, shouldCancel, produceDisplayPixels, nullptr)) {
+        result.status = (shouldCancel && shouldCancel())
+            ? RestoreSdkRunStatus::Cancelled
+            : RestoreSdkRunStatus::Failed;
+        result.diagnostics.error = result.status == RestoreSdkRunStatus::Cancelled
+            ? "Portable Auto Optimize was cancelled"
+            : "Portable Auto Optimize could not produce components";
+        return result;
+    }
+
+    // This is a compatibility renderer, not the official Restore SDK. Keep
+    // its components observable for preview callers while making the typed
+    // result permanently ineligible for Restore artifact storage.
+    result.status = RestoreSdkRunStatus::Unavailable;
+    result.diagnostics.error = "Restore SDK Auto Optimize is unavailable; portable compatibility output used";
+    result.luminance = std::move(luminance);
+    result.color = std::move(color);
+    return result;
+}
+
 std::shared_ptr<DecodedImage> ComposeAutoOptimizeComponents(
     const DecodedImage& original,
     const DecodedImage& luminanceOptimized,
@@ -1786,11 +1856,12 @@ std::shared_ptr<DecodedImage> ApplyAutoOptimize(
     const std::function<bool()>& shouldCancel,
     bool produceDisplayPixels,
     RestoreExecutionService* restoreService,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    AutoOptimizeComponentsResult* executionResult) {
     return ApplyAutoOptimizeSplit(
-        source, plan, strength, strength, shouldCancel, produceDisplayPixels, restoreService, errorMessage);
+        source, plan, strength, strength, shouldCancel, produceDisplayPixels,
+        restoreService, errorMessage, executionResult);
 }
-
 std::shared_ptr<DecodedImage> BlendImages(
     const DecodedImage& original,
     const DecodedImage& optimized,
@@ -1819,5 +1890,7 @@ std::shared_ptr<DecodedImage> BlendImages(
     }
     return result;
 }
+
+#endif  // !FASTICC_HAVE_OPENCV
 
 } // namespace fasticc

@@ -952,7 +952,9 @@ add_executable(QiewerPathUtilsTests
     src/image_format_policy.cpp
 )
 target_compile_features(QiewerPathUtilsTests PRIVATE cxx_std_17)
-target_include_directories(QiewerPathUtilsTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(QiewerPathUtilsTests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/external/QiewerAdvancedPreview/preview/include")
 target_compile_definitions(QiewerPathUtilsTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 if(MSVC)
     set_property(TARGET QiewerPathUtilsTests PROPERTY
@@ -1215,9 +1217,16 @@ add_test(NAME QiewerFolderBrowseRuntimeTests COMMAND QiewerFolderBrowseRuntimeTe
 add_executable(QiewerTemporaryGroupRuntimeTests
     tools/tests/test_temporary_group_runtime.cpp
     src/ui_async_gate.cpp
+    src/temporary_group.cpp
+    src/path_utils.cpp
+    src/file_identity.cpp
+    src/atomic_file_writer.cpp
 )
 target_compile_features(QiewerTemporaryGroupRuntimeTests PRIVATE cxx_std_17)
 target_include_directories(QiewerTemporaryGroupRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(WIN32)
+    target_link_libraries(QiewerTemporaryGroupRuntimeTests PRIVATE ole32 shell32)
+endif()
 if(MSVC)
     set_property(TARGET QiewerTemporaryGroupRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(QiewerTemporaryGroupRuntimeTests PRIVATE /W4 /WX /permissive- /utf-8)
@@ -1229,8 +1238,13 @@ add_test(NAME QiewerTemporaryGroupRuntimeTests COMMAND QiewerTemporaryGroupRunti
 if(WIN32)
     add_executable(QiewerRecipeSaveRuntimeTests
         tools/tests/test_recipe_save_runtime.cpp
+        src/file_commit_transaction.cpp
+        src/file_identity.cpp
+        src/path_utils.cpp
+        src/atomic_file_writer.cpp
     )
     target_compile_features(QiewerRecipeSaveRuntimeTests PRIVATE cxx_std_17)
+    target_compile_definitions(QiewerRecipeSaveRuntimeTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_include_directories(QiewerRecipeSaveRuntimeTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     if(MSVC)
         set_property(TARGET QiewerRecipeSaveRuntimeTests PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

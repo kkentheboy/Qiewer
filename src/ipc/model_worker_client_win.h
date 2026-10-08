@@ -52,31 +52,37 @@ public:
             error = L"3D worker: invalid model path.";
             return false;
         }
-        if (!SendPathMessageLocked(MessageType::LoadModel, generation, payload, path, error)) {
-            if (PipeWasBroken(error)) AppendWorkerExitDiagnosticLocked(error);
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendPathMessageLocked(MessageType::LoadModel, generation, payload, path, requestId, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
             return false;
         }
-        const bool ok = stageOnly ? ReadResultLocked(generation, error) : ReadSurfaceLocked(generation, surface, error);
-        if (!ok && PipeWasBroken(error)) {
-            AppendWorkerExitDiagnosticLocked(error);
+        const ResponseOutcome outcome = stageOnly
+            ? ReadResultLocked(generation, requestId, error)
+            : ReadSurfaceLocked(generation, requestId, surface, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
             ResetWorkerLocked();
         }
-        return ok;
+        return outcome == ResponseOutcome::Success;
     }
 
     bool ActivateStagedModel(std::uint64_t generation, SurfaceReply& surface, std::wstring& error) {
         std::lock_guard<std::mutex> lock(ioMutex_);
         if (!EnsureWorkerLocked(error)) return false;
-        if (!SendHeaderLocked(MessageType::ActivateStagedModel, generation, 0u, NextRequestIdLocked(), error) ||
-            !ReadSurfaceLocked(generation, &surface, error)) {
-            if (PipeWasBroken(error)) {
-                AppendWorkerExitDiagnosticLocked(error);
-                ResetWorkerLocked();
-            }
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendHeaderLocked(MessageType::ActivateStagedModel, generation, 0u, requestId, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
             return false;
         }
-        return true;
+        const ResponseOutcome outcome = ReadSurfaceLocked(generation, requestId, &surface, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
     }
 
     bool SetEnvironment(
@@ -93,15 +99,18 @@ public:
             error = L"3D worker: invalid environment path.";
             return false;
         }
-        if (!SendPathMessageLocked(MessageType::Environment, generation, payload, path, error) ||
-            !ReadResultLocked(generation, error)) {
-            if (PipeWasBroken(error)) {
-                AppendWorkerExitDiagnosticLocked(error);
-                ResetWorkerLocked();
-            }
+        const RequestId requestId = NextRequestIdLocked();
+        if (!SendPathMessageLocked(MessageType::Environment, generation, payload, path, requestId, error)) {
+            AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
             return false;
         }
-        return true;
+        const ResponseOutcome outcome = ReadResultLocked(generation, requestId, error);
+        if (outcome != ResponseOutcome::Success && NeedsWorkerReset(outcome)) {
+            if (NeedsWorkerExitDiagnostic(outcome)) AppendWorkerExitDiagnosticLocked(error);
+            ResetWorkerLocked();
+        }
+        return outcome == ResponseOutcome::Success;
     }
 
     bool TryControl(ControlCommand command, std::uint64_t generation, float x = 0.0f, float y = 0.0f) noexcept {
@@ -153,12 +162,29 @@ public:
     }
 
 private:
+    enum class ResponseOutcome : std::uint8_t {
+        Success,
+        DomainError,
+        TransportFailure,
+        ProtocolFailure,
+    };
+
+    static bool NeedsWorkerReset(ResponseOutcome outcome) noexcept {
+        return outcome == ResponseOutcome::TransportFailure ||
+               outcome == ResponseOutcome::ProtocolFailure;
+    }
+
+    static bool NeedsWorkerExitDiagnostic(ResponseOutcome outcome) noexcept {
+        return outcome == ResponseOutcome::TransportFailure;
+    }
+
     template <typename FixedPayload>
     bool SendPathMessageLocked(
         MessageType type,
         std::uint64_t generation,
         const FixedPayload& payload,
         const std::wstring& path,
+        RequestId requestId,
         std::wstring& error) {
         const std::uint64_t pathBytes64 = static_cast<std::uint64_t>(path.size()) * sizeof(wchar_t);
         const std::uint64_t payloadBytes64 = sizeof(FixedPayload) + pathBytes64;
@@ -167,7 +193,7 @@ private:
             return false;
         }
         const auto payloadBytes = static_cast<std::uint32_t>(payloadBytes64);
-        if (!SendHeaderLocked(type, generation, payloadBytes, NextRequestIdLocked(), error)) return false;
+        if (!SendHeaderLocked(type, generation, payloadBytes, requestId, error)) return false;
         if (!WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error)) return false;
         return path.empty() || WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(pathBytes64), error);
     }
@@ -333,91 +359,144 @@ private:
         return WriteExact(commandWrite_.Get(), &header, sizeof(header), error);
     }
 
-    bool ReadResultLocked(std::uint64_t generation, std::wstring& error) {
-        fasticc::ipc::MessageHeader header{};
-        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) return false;
-        const auto headerError = model3d::ValidateHeader(header);
-        if (headerError != ErrorCode::None || header.generation.Value() != generation) {
-            error = L"3D worker: invalid or stale result envelope.";
+    static bool IsKnownStatus(Status status) noexcept {
+        switch (status) {
+        case Status::Ok:
+        case Status::InvalidMessage:
+        case Status::InvalidPayload:
+        case Status::InvalidPath:
+        case Status::LoadFailed:
+        case Status::NoStagedModel:
+        case Status::RenderFailed:
+        case Status::SharedSurfaceFailed:
+        case Status::HandleTransferFailed:
+        case Status::Cancelled:
+        case Status::InternalError:
+            return true;
+        default:
             return false;
         }
-        if (ModelType(header) != MessageType::Result && ModelType(header) != MessageType::Error) {
+    }
+
+    ResponseOutcome ReadResultLocked(
+        std::uint64_t generation,
+        RequestId requestId,
+        std::wstring& error) {
+        fasticc::ipc::MessageHeader header{};
+        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) {
+            return ResponseOutcome::TransportFailure;
+        }
+        const auto headerError = model3d::ValidateHeader(header);
+        if (headerError != ErrorCode::None || header.requestId != requestId ||
+            header.generation.Value() != generation) {
+            error = L"3D worker: invalid or stale result envelope.";
+            return ResponseOutcome::ProtocolFailure;
+        }
+        const MessageType type = ModelType(header);
+        if (type != MessageType::Result && type != MessageType::Error) {
             error = L"3D worker: unexpected result type.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         if (header.payloadSize < sizeof(ResultPayload) || header.payloadSize > kMaxControlPayloadBytes) {
             error = L"3D worker: invalid result payload.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         ResultPayload result{};
-        if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) return false;
+        if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) {
+            return ResponseOutcome::TransportFailure;
+        }
         const std::uint64_t messageBytes64 = static_cast<std::uint64_t>(result.messageChars) * sizeof(wchar_t);
-        if (result.messageChars > kMaxErrorChars ||
+        if (!IsKnownStatus(result.status) || result.messageChars > kMaxErrorChars ||
             sizeof(result) + messageBytes64 != header.payloadSize) {
             error = L"3D worker: invalid error text payload.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         std::wstring message(result.messageChars, L'\0');
         if (!message.empty() &&
             !ReadExact(responseRead_.Get(), message.data(), static_cast<DWORD>(messageBytes64), error)) {
-            return false;
+            return ResponseOutcome::TransportFailure;
+        }
+        if ((type == MessageType::Error && result.status == Status::Ok) ||
+            (type == MessageType::Result && result.status != Status::Ok)) {
+            error = L"3D worker: inconsistent result status.";
+            return ResponseOutcome::ProtocolFailure;
         }
         if (result.status != Status::Ok) {
             error = message.empty() ? L"3D worker request failed." : std::move(message);
-            return false;
+            return ResponseOutcome::DomainError;
         }
-        return true;
+        return ResponseOutcome::Success;
     }
 
-    bool ReadSurfaceLocked(std::uint64_t generation, SurfaceReply* surface, std::wstring& error) {
+    ResponseOutcome ReadSurfaceLocked(
+        std::uint64_t generation,
+        RequestId requestId,
+        SurfaceReply* surface,
+        std::wstring& error) {
         if (!surface) {
             error = L"3D worker: missing surface receiver.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         fasticc::ipc::MessageHeader header{};
-        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) return false;
+        if (!ReadExact(responseRead_.Get(), &header, sizeof(header), error)) {
+            return ResponseOutcome::TransportFailure;
+        }
         const auto headerError = model3d::ValidateHeader(header);
-        if (headerError != ErrorCode::None || header.generation.Value() != generation) {
+        if (headerError != ErrorCode::None || header.requestId != requestId ||
+            header.generation.Value() != generation) {
             error = L"3D worker: invalid or stale surface envelope.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         if (ModelType(header) == MessageType::Error) {
             if (header.payloadSize < sizeof(ResultPayload)) {
                 error = L"3D worker: malformed error response.";
-                return false;
+                return ResponseOutcome::ProtocolFailure;
             }
             ResultPayload result{};
-            if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) return false;
+            if (!ReadExact(responseRead_.Get(), &result, sizeof(result), error)) {
+                return ResponseOutcome::TransportFailure;
+            }
             const std::uint32_t textBytes = header.payloadSize - static_cast<std::uint32_t>(sizeof(result));
-            if (textBytes % sizeof(wchar_t) != 0u || textBytes / sizeof(wchar_t) > kMaxErrorChars) {
+            if (!IsKnownStatus(result.status) || result.status == Status::Ok ||
+                textBytes % sizeof(wchar_t) != 0u || textBytes / sizeof(wchar_t) > kMaxErrorChars ||
+                result.messageChars != textBytes / sizeof(wchar_t)) {
                 error = L"3D worker: malformed error text.";
-                return false;
+                return ResponseOutcome::ProtocolFailure;
             }
             std::wstring message(textBytes / sizeof(wchar_t), L'\0');
-            if (textBytes && !ReadExact(responseRead_.Get(), message.data(), textBytes, error)) return false;
+            if (textBytes && !ReadExact(responseRead_.Get(), message.data(), textBytes, error)) {
+                return ResponseOutcome::TransportFailure;
+            }
             error = message.empty() ? L"3D worker surface request failed." : std::move(message);
-            return false;
+            return ResponseOutcome::DomainError;
         }
         if (ModelType(header) != MessageType::SurfaceReady || header.payloadSize != sizeof(SurfaceReadyPayload)) {
             error = L"3D worker: unexpected surface response.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         SurfaceReadyPayload payload{};
-        if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), error)) return false;
+        if (!ReadExact(responseRead_.Get(), &payload, sizeof(payload), error)) {
+            return ResponseOutcome::TransportFailure;
+        }
         const auto validation = ValidateSurfacePayload(payload, header.payloadSize);
         if (validation != ErrorCode::None) {
             error = L"3D worker: invalid shared-surface descriptor.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
         }
         HANDLE transferred = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(payload.lease.handleValue));
         if (transferred == nullptr || transferred == INVALID_HANDLE_VALUE) {
             error = L"3D worker: invalid transferred surface handle.";
-            return false;
+            return ResponseOutcome::ProtocolFailure;
+        }
+        DWORD handleFlags = 0u;
+        if (!GetHandleInformation(transferred, &handleFlags)) {
+            error = L"3D worker: transferred surface handle is not valid in this client process.";
+            return ResponseOutcome::ProtocolFailure;
         }
         surface->surface = payload.surface;
         surface->lease = payload.lease;
         surface->transferredHandle.Reset(transferred);
-        return true;
+        return ResponseOutcome::Success;
     }
 
     static bool WriteExact(HANDLE handle, const void* data, DWORD bytes, std::wstring& error) noexcept {
@@ -450,11 +529,6 @@ private:
             remaining -= read;
         }
         return true;
-    }
-
-    static bool PipeWasBroken(const std::wstring& error) noexcept {
-        return error.find(L"pipe read failed") != std::wstring::npos ||
-               error.find(L"pipe write failed") != std::wstring::npos;
     }
 
     void ResetWorkerLocked() noexcept {

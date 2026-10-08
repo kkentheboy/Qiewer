@@ -14,6 +14,7 @@
 #include "path_utils.h"
 #include <qiewer_preview/asset_loaders.h>
 #include <qiewer_preview/preview_session.h>
+#include "qiewer_preview_route.h"
 
 using namespace fasticc;
 using namespace qiewer::preview;
@@ -262,6 +263,14 @@ static void TestRetainedCacheBudgetAndEviction() {
 }
 
 int main() {
+    // SVG was admitted by folder image policy but rejected by the production
+    // browse route. Restoring its Shell route must not create a sequence owner.
+    assert(qiewer::integration::ShouldIncludeInBrowse(L"logo.SVG"));
+    assert(qiewer::integration::DecideBrowseRoute(L"logo.SVG", false).route ==
+        qiewer::integration::BrowseRoute::QiewerRaster);
+    assert(!qiewer::integration::ShouldRunSequenceDetection(L"logo.SVG"));
+    assert(qiewer::integration::ShouldRunSequenceDetection(L"layout.PSD"));
+    assert(qiewer::integration::ShouldRunSequenceDetection(L"illustration.AI"));
     TestBrowse2DCpuPayloadBasics();
     TestLoaderMetricsAndDecodeBrowse2D();
     TestRetainedCacheBudgetAndEviction();

@@ -78,6 +78,79 @@ struct GpuFrameEntry {
     bool displayPrepared = false;
 };
 
+// A cache entry is usable for a quality request only when its decoded edge
+// reaches that request, unless it is a complete/native result.  The latter is
+// terminal even when the source itself is smaller than the requested viewport;
+// repeatedly asking a small native frame for a larger proxy would otherwise
+// create an endless prefetch loop.  Keep this policy next to the two cache
+// entry shapes so CPU, GPU and scheduler callers cannot drift apart.
+inline bool RasterQualityIsFull(
+    std::uint32_t maximumDecodedEdge,
+    bool displayProxy,
+    bool sequenceProxy = false) noexcept {
+    // `sequenceProxy` records the request route. A fallback decoder may carry
+    // that bit even when it returned the complete/native source dimensions;
+    // the decoded-quality fields, rather than the route bit, decide whether a
+    // small native image is terminal.
+    (void)sequenceProxy;
+    return maximumDecodedEdge == 0u && !displayProxy;
+}
+
+inline std::uint32_t RasterQualityDecodedEdge(
+    std::uint32_t width,
+    std::uint32_t height,
+    std::uint32_t maximumDecodedEdge) noexcept {
+    (void)maximumDecodedEdge;
+    // The pixels actually present are the evidence. Some bounded adapters
+    // retain the requested cap in maximumDecodedEdge even when aspect-ratio
+    // rounding produces a smaller longest dimension, so that field must not
+    // manufacture quality that the bitmap does not contain.
+    return (std::max)(width, height);
+}
+
+inline bool RasterQualitySatisfies(
+    std::uint32_t width,
+    std::uint32_t height,
+    std::uint32_t maximumDecodedEdge,
+    bool displayProxy,
+    bool sequenceProxy,
+    std::uint32_t requestedEdge) noexcept {
+    if (RasterQualityIsFull(maximumDecodedEdge, displayProxy, sequenceProxy)) return true;
+    if (requestedEdge == 0u) return false;
+    return RasterQualityDecodedEdge(width, height, maximumDecodedEdge) >= requestedEdge;
+}
+
+inline bool RasterQualitySatisfies(
+    const DecodedImage& image,
+    std::uint32_t requestedEdge) noexcept {
+    return RasterQualitySatisfies(
+        image.width, image.height, image.maximumDecodedEdge,
+        image.displayProxy, image.sequenceProxy, requestedEdge);
+}
+
+inline bool RasterQualitySatisfies(
+    const GpuFrameEntry& entry,
+    std::uint32_t requestedEdge) noexcept {
+    return RasterQualitySatisfies(
+        entry.width, entry.height, entry.maximumDecodedEdge,
+        entry.displayProxy, false, requestedEdge);
+}
+
+inline bool RasterQualityStrictlyDominates(
+    const GpuFrameEntry& existing,
+    const GpuFrameEntry& incoming) noexcept {
+    const bool existingFull = RasterQualityIsFull(
+        existing.maximumDecodedEdge, existing.displayProxy);
+    const bool incomingFull = RasterQualityIsFull(
+        incoming.maximumDecodedEdge, incoming.displayProxy);
+    if (existingFull != incomingFull) return existingFull;
+    if (existingFull) return false;
+    return RasterQualityDecodedEdge(
+               existing.width, existing.height, existing.maximumDecodedEdge) >
+        RasterQualityDecodedEdge(
+            incoming.width, incoming.height, incoming.maximumDecodedEdge);
+}
+
 inline bool MatchesGpuFrameVariant(
     const GpuFrameEntry& entry,
     const DecodedImage& image) noexcept {
@@ -230,6 +303,49 @@ public:
         return {found->second, false};
     }
 
+    // Animation callers need a lookup that understands the two CPU quality
+    // slots.  A FirstFrameOnly decode is intentionally stored as an animation
+    // source proxy, while a complete playable decode may be retained in the
+    // other slot when it is smaller than that proxy.  Do not let the generic
+    // slot order turn the partial source back into the foreground choice.
+    // Geometry/readiness remains the viewer's policy; this method only picks an
+    // animation payload and prefers a playable payload over a partial one.
+    CpuProxyLookupResult LookupAnimationCpuImage(
+        const LogicalPathKey& path,
+        const FileIdentityRecord& currentIdentity) {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (!currentIdentity.valid) return {};
+        const auto identityFound = cacheIdentity_.find(path);
+        if (identityFound == cacheIdentity_.end() ||
+            !SameFileIdentity(currentIdentity, identityFound->second)) {
+            EraseCpuPathLocked(path);
+            return {};
+        }
+
+        std::shared_ptr<DecodedImage> playable;
+        std::shared_ptr<DecodedImage> partial;
+        const auto consider = [&](const auto& entries) {
+            const auto found = entries.find(path);
+            if (found == entries.end() || !found->second) return;
+            const auto& image = found->second;
+            if (image->sequenceProxy || image->editPreview || image->progressiveDraft) return;
+            if (!image->animationSource && !image->IsAnimated()) return;
+            if (image->IsAnimated()) {
+                if (!playable) playable = image;
+            } else if (!partial) {
+                partial = image;
+            }
+        };
+        // Search both slots before choosing.  The proxy slot is not a quality
+        // authority for animated sources: a smaller complete animation wins.
+        consider(cpuProxyCache_);
+        consider(cpuCache_);
+        const auto selected = playable ? playable : partial;
+        if (!selected) return {};
+        cacheLastUse_[path] = ++cacheUseCounter_;
+        return {selected, identityFound->second};
+    }
+
     bool StoreCpuImage(
         const LogicalPathKey& path,
         const std::shared_ptr<DecodedImage>& image,
@@ -238,7 +354,33 @@ public:
         RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown) {
         if (!image || path.empty() || !identity.valid) return false;
         std::lock_guard<std::mutex> lock(cacheMutex_);
+        return StoreCpuImageLocked(path, image, identity, makeCurrent, rawAuthority);
+    }
 
+    // Prefetch workers do not own cache invalidation. The UI owner advances the
+    // existing prefetch epoch while holding the same cache mutex used here;
+    // checking the epoch and admitting the payload under one lock prevents an
+    // invalidated RAW/JPG producer from re-inserting its old logical alias.
+    bool StoreCpuImageIfPrefetchCurrent(
+        const LogicalPathKey& path,
+        const std::shared_ptr<DecodedImage>& image,
+        const FileIdentityRecord& identity,
+        std::uint64_t epoch,
+        bool makeCurrent = false,
+        RawPreviewAuthority rawAuthority = RawPreviewAuthority::Unknown) {
+        if (!image || path.empty() || !identity.valid) return false;
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        if (stopPrefetch_ || epoch != prefetchEpoch_.load(std::memory_order_acquire)) return false;
+        return StoreCpuImageLocked(path, image, identity, makeCurrent, rawAuthority);
+    }
+
+private:
+    bool StoreCpuImageLocked(
+        const LogicalPathKey& path,
+        const std::shared_ptr<DecodedImage>& image,
+        const FileIdentityRecord& identity,
+        bool makeCurrent,
+        RawPreviewAuthority rawAuthority) {
         const bool proxyQuality = image->displayProxy || image->sequenceProxy;
         const bool isCurrentTarget = makeCurrent || path == currentCachePath_ ||
             (!activePresentationPath_.empty() && path == activePresentationPath_);
@@ -269,11 +411,46 @@ public:
         auto existing = cpuCache_.find(path);
         if (proxyQuality) {
             const auto resident = cpuProxyCache_.find(path);
+            const bool residentAnimation = resident != cpuProxyCache_.end() && resident->second &&
+                (resident->second->animationSource || resident->second->IsAnimated());
+            const bool incomingAnimation = image->animationSource || image->IsAnimated();
+            const bool residentPlayableAnimation = residentAnimation && resident->second->IsAnimated();
+            const bool incomingPlayableAnimation = incomingAnimation && image->IsAnimated();
+            const bool incomingPlayableReplacesPartial = incomingPlayableAnimation &&
+                residentAnimation && !residentPlayableAnimation;
+            if (residentPlayableAnimation && incomingAnimation && !incomingPlayableAnimation) {
+                // A late FirstFrameOnly result may be larger, but it is still
+                // incomplete and must not downgrade a playable animation.
+                cacheLastUse_[path] = ++cacheUseCounter_;
+                if (makeCurrent) currentCachePath_ = path;
+                return true;
+            }
+            if (resident != cpuProxyCache_.end() && resident->second &&
+                resident->second->sequenceProxy && image->sequenceProxy &&
+                !resident->second->editPreview && !resident->second->fromRawPreview &&
+                !resident->second->progressiveDraft && !image->editPreview &&
+                !image->fromRawPreview && !image->progressiveDraft &&
+                !incomingPlayableReplacesPartial &&
+                resident->second->sourceWidth == image->sourceWidth &&
+                resident->second->sourceHeight == image->sourceHeight &&
+                resident->second->displayProxy == image->displayProxy &&
+                RasterQualityDecodedEdge(
+                    resident->second->width, resident->second->height,
+                    resident->second->maximumDecodedEdge) >=
+                    RasterQualityDecodedEdge(
+                        image->width, image->height, image->maximumDecodedEdge)) {
+                // A late lower/equal proxy from an older queue demand must not
+                // overwrite the upgrade retained in the proxy slot.
+                cacheLastUse_[path] = ++cacheUseCounter_;
+                if (makeCurrent) currentCachePath_ = path;
+                return true;
+            }
             if (resident != cpuProxyCache_.end() && resident->second &&
                 !image->editPreview && !image->fromRawPreview && !image->sequenceProxy &&
                 !resident->second->editPreview &&
                 !resident->second->fromRawPreview && !resident->second->sequenceProxy &&
                 !resident->second->progressiveDraft &&
+                !incomingPlayableReplacesPartial &&
                 resident->second->sourceWidth == image->sourceWidth &&
                 resident->second->sourceHeight == image->sourceHeight &&
                 resident->second->width >= image->width && resident->second->height >= image->height &&
@@ -288,6 +465,8 @@ public:
             // fast-browse/pressure fallback and must not be overwritten by Full.
             cpuProxyCache_[path] = image;
             if (existing == cpuCache_.end() || !existing->second ||
+                (incomingPlayableReplacesPartial && existing->second->animationSource &&
+                 !existing->second->IsAnimated()) ||
                 ((existing->second->displayProxy || existing->second->sequenceProxy) &&
                  (existing->second->width <= image->width && existing->second->height <= image->height))) {
                 cpuCache_[path] = image;
@@ -326,6 +505,8 @@ public:
         if (makeCurrent) currentCachePath_ = path;
         return true;
     }
+
+public:
 
     TrimOutcome TrimCpuCache(
         std::size_t itemLimit,
@@ -691,6 +872,10 @@ public:
         return prefetchEpoch_.load(std::memory_order_acquire);
     }
     std::uint64_t AdvancePrefetchEpoch() noexcept {
+        // Epoch retirement is serialized with StoreCpuImageIfPrefetchCurrent.
+        // A worker can still unwind after this point, but it cannot commit an
+        // old payload after the owner has retired the epoch.
+        std::lock_guard<std::mutex> lock(cacheMutex_);
         return prefetchEpoch_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     }
     void NotifyPrefetchWorkers() noexcept { prefetchCondition_.notify_all(); }
@@ -712,7 +897,10 @@ public:
         std::uint32_t requestedEdge, bool requestedSequenceProxy) noexcept {
         if (!requestedSequenceProxy && availableSequenceProxy) return false;
         if (requestedEdge == 0u) return !availableSequenceProxy && availableEdge == 0u;
-        if (availableEdge == 0u) return !availableSequenceProxy || requestedSequenceProxy;
+        // An unknown proxy edge is not evidence that it can satisfy a larger
+        // request. A full/native result (edge 0, non-proxy) remains terminal,
+        // including for small sources whose native size is below the demand.
+        if (availableEdge == 0u) return !availableSequenceProxy;
         return availableEdge >= requestedEdge;
     }
 
@@ -904,6 +1092,21 @@ public:
         GpuStoreResult result;
         const auto existing = target.find(path);
         if (existing != target.end()) {
+            // A late lower-quality decode may finish after the requested
+            // upgrade. Keep the better resident bitmap as the fallback and
+            // release only the newly-created upload; replacing it would make
+            // the next display tick regress and enqueue the same upgrade again.
+            if (existing->second.sequence && entry.sequence &&
+                existing->second.bitmap && entry.bitmap &&
+                existing->second.identity.valid && entry.identity.valid &&
+                SameFileIdentity(existing->second.identity, entry.identity) &&
+                RasterQualityStrictlyDominates(existing->second, entry)) {
+                result.previousReady = true;
+                result.storedReady = true;
+                releaseBitmap(entry.bitmap);
+                entry.bitmap = nullptr;
+                return result;
+            }
             result.replaced = true;
             result.previousReady = existing->second.bitmap != nullptr;
             gpuCacheBytes_ = gpuCacheBytes_ > existing->second.bytes

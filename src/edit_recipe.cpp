@@ -13,6 +13,44 @@ bool Cancelled(const std::function<bool()>& shouldCancel) {
     return shouldCancel && shouldCancel();
 }
 
+int RestoreStatusRank(RestoreSdkRunStatus status) noexcept {
+    switch (status) {
+        case RestoreSdkRunStatus::Cancelled: return 4;
+        case RestoreSdkRunStatus::Failed: return 3;
+        case RestoreSdkRunStatus::Unavailable: return 2;
+        case RestoreSdkRunStatus::Success: return 1;
+    }
+    return 3;
+}
+
+void MergeRestoreExecution(
+    AutoOptimizeComponentsResult& destination,
+    const AutoOptimizeComponentsResult& source) {
+    if (!source.requested) return;
+    if (!destination.requested) {
+        destination = source;
+        return;
+    }
+    const int destinationRank = RestoreStatusRank(destination.status);
+    const int sourceRank = RestoreStatusRank(source.status);
+    destination.degraded = destination.degraded || source.degraded;
+    if (sourceRank >= destinationRank) {
+        destination.status = source.status;
+        destination.diagnostics = source.diagnostics;
+        destination.luminance = source.luminance;
+        destination.color = source.color;
+    }
+}
+
+void MarkRestoreExecutionCancelled(AutoOptimizeComponentsResult& result) {
+    if (!result.requested) return;
+    result.status = RestoreSdkRunStatus::Cancelled;
+    result.luminance.reset();
+    result.color.reset();
+    result.degraded = false;
+    result.diagnostics.error = "Restore execution was cancelled";
+}
+
 bool CheckedPixelBufferSize(
     std::uint32_t width,
     std::uint32_t height,
@@ -594,8 +632,10 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     const EditRecipe& recipe,
     const std::function<bool()>& shouldCancel,
     std::wstring* errorMessage,
-    RestoreExecutionService* restoreService) {
+    RestoreExecutionService* restoreService,
+    AutoOptimizeComponentsResult* executionResult) {
     if (errorMessage) errorMessage->clear();
+    if (executionResult) *executionResult = {};
     if (recipe.operations.empty()) return std::make_shared<DecodedImage>(source);
     const DecodedImage* current = &source;
     std::shared_ptr<DecodedImage> currentOwned;
@@ -605,8 +645,11 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
     // an already-owned state avoids copying a full-resolution image.
     const DecodedImage* chromaBaseline = nullptr;
     std::shared_ptr<DecodedImage> chromaBaselineOwned;
+    AutoOptimizeComponentsResult aggregateRestore;
     for (const EditOperation& operation : recipe.operations) {
         if (Cancelled(shouldCancel)) {
+            MarkRestoreExecutionCancelled(aggregateRestore);
+            if (executionResult) *executionResult = aggregateRestore;
             if (errorMessage) *errorMessage = L"操作已取消。";
             return nullptr;
         }
@@ -626,12 +669,23 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
 
         std::shared_ptr<DecodedImage> next;
         switch (operation.kind) {
-            case EditOperationKind::AutoOptimize:
+            case EditOperationKind::AutoOptimize: {
+                AutoOptimizeComponentsResult operationResult;
                 next = ApplyAutoOptimizeSplit(*current, operation.autoPlan,
                     std::clamp(operation.luminanceStrength, 0.0f, 1.0f),
                     std::clamp(operation.colorStrength, 0.0f, 1.0f), shouldCancel, false,
-                    restoreService, errorMessage);
+                    restoreService, errorMessage, &operationResult);
+                MergeRestoreExecution(aggregateRestore, operationResult);
+                if (operationResult.requested &&
+                    (operationResult.status != RestoreSdkRunStatus::Success ||
+                     operationResult.degraded) && !executionResult) {
+                    if (errorMessage) {
+                        *errorMessage = L"Restore SDK 未成功，无法确认自动优化结果。";
+                    }
+                    return nullptr;
+                }
                 break;
+            }
             case EditOperationKind::Crop:
                 next = CropImage(*current, operation, shouldCancel);
                 break;
@@ -702,6 +756,8 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
             }
         }
         if (!next) {
+            if (Cancelled(shouldCancel)) MarkRestoreExecutionCancelled(aggregateRestore);
+            if (executionResult) *executionResult = aggregateRestore;
             if (errorMessage && errorMessage->empty()) *errorMessage = L"无法应用编辑配方。";
             return nullptr;
         }
@@ -712,6 +768,7 @@ std::shared_ptr<DecodedImage> ApplyEditRecipe(
         currentOwned = std::move(next);
         current = currentOwned.get();
     }
+    if (executionResult) *executionResult = aggregateRestore;
     if (currentOwned) {
         const std::uint32_t sourceWidth = source.sourceWidth ? source.sourceWidth : source.width;
         const std::uint32_t sourceHeight = source.sourceHeight ? source.sourceHeight : source.height;

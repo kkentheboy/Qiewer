@@ -1,6 +1,7 @@
 #include "image_format_policy.h"
 
 #include "path_utils.h"
+#include <qiewer_preview/format_catalogue.h>
 
 namespace qiewer::integration {
 bool ShouldIncludeInBrowse(const std::wstring& path);
@@ -8,22 +9,29 @@ bool ShouldIncludeInBrowse(const std::wstring& path);
 
 namespace fasticc {
 
+namespace {
+
+const qiewer::preview::FormatDescriptor& DescribeImageFormat(std::wstring_view path) {
+    return qiewer::preview::DescribeFormat(path);
+}
+
+bool HasImageFeature(std::wstring_view path, qiewer::preview::FormatFeature feature) {
+    const auto& format = DescribeImageFormat(path);
+    return qiewer::preview::HasFormatFeature(format.features, feature);
+}
+
+}  // namespace
+
 bool IsRawExtension(std::wstring_view path) {
-    return HasExtension(path, {
-        L".3fr", L".ari", L".arw", L".bay", L".cr2", L".cr3", L".crw",
-        L".dcr", L".dng", L".erf", L".fff", L".gpr", L".iiq", L".k25",
-        L".kdc", L".mef", L".mos", L".mrw", L".nef", L".nrw", L".orf",
-        L".pef", L".raf", L".raw", L".rw2", L".rwl", L".sr2", L".srf",
-        L".srw", L".x3f"
-    });
+    return HasImageFeature(path, qiewer::preview::FormatFeature::Raw);
 }
 
 bool IsPsdExtension(std::wstring_view path) {
-    return HasExtension(path, {L".psd", L".psb"});
+    return HasImageFeature(path, qiewer::preview::FormatFeature::Psd);
 }
 
 bool IsAiExtension(std::wstring_view path) {
-    return HasExtension(path, {L".ai"});
+    return HasImageFeature(path, qiewer::preview::FormatFeature::Ai);
 }
 
 bool IsEditableExtension(std::wstring_view path) {
@@ -38,27 +46,11 @@ bool IsAlphaCapableEditableExtension(std::wstring_view path) {
 }
 
 bool IsImageExtension(std::wstring_view path) {
-    if (IsRawExtension(path) || IsPsdExtension(path) || IsAiExtension(path)) {
-        return true;
-    }
-    return HasExtension(path, {
-        L".bmp", L".dib", L".rle",
-        L".jpg", L".jpeg", L".jpe", L".jfif",
-        L".png", L".gif",
-        L".tif", L".tiff",
-        L".wdp", L".jxr", L".hdp",
-        L".ico", L".webp", L".heic", L".heif", L".avif", L".svg", L".dds", L".tga"
-    });
+    return HasImageFeature(path, qiewer::preview::FormatFeature::ImageExtension);
 }
 
 bool IsFastPathPredecodeFormat(std::wstring_view path) {
-    return HasExtension(path, {
-        L".bmp", L".dib",
-        L".jpg", L".jpeg", L".jpe", L".jfif",
-        L".png", L".gif",
-        L".webp",
-        L".tif", L".tiff"
-    });
+    return HasImageFeature(path, qiewer::preview::FormatFeature::FastPathPredecode);
 }
 
 bool IsBrowseableFileExtension(const std::wstring& path) {

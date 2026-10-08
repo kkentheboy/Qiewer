@@ -44,6 +44,16 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | shared IPC surface and handle lease | creating worker + receiving client lease wrapper | worker creates resource; client owns transferred handle lifetime | host presentation bridge | carried generation only | request owner | resource lease is not a business cache | client releases/reset; worker releases resource | Both |
 | resource pressure coordination | `ResourceBudgetCoordinator` instance bound by composition owner | coordinator updates quota/usage and invokes callback | registered resource owners | none | none | **not a cache owner** | composition owner | Host |
 
+`RecipeSaveRuntime` also owns the request transition that arbitrates cancel
+versus file commit, exact terminal accounting and undelivered fallback results.
+ViewerApp performs rendering/transactions and owns transport mailboxes; neither
+the mailbox nor `FileCommitTransaction` becomes a generation or save authority.
+Settings disk writes derive owned keys from the existing encoded settings
+document; persistence merge and DPAPI protection retain their existing owners.
+Temporary-group store load status controls admission to mutation, while its
+runtime remains the sole owner of the UI projection. Editor detection and its
+pending launch intent remain in the existing ViewerApp integration.
+
 Explorer order clarification:
 
 - `FolderBrowseRuntime` retains the transient bounded path/key/index window,

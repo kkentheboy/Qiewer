@@ -1,6 +1,185 @@
 // Controlled production edit-session checks.  This file is included inside
 // ViewerApp so the checks call the same quick-edit/render/workspace handlers as
 // normal input, without creating a second test owner or fake edit pipeline.
+    int RunControlledEditorDetectionTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !displayedSourceIdentity_.valid) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"EDITOR_DETECTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto savedSettings = settings_;
+        controlledEditorDetection_ = true;
+        controlledInputCapture_ = true;
+        wchar_t executable[32768]{};
+        GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
+        const auto detected = fasticc::DetectedEditors{executable, executable, executable};
+        const auto begin = [&] {
+            settings_.staticImageEditorExecutable.clear();
+            settings_.psdEditorExecutable.clear();
+            settings_.rawEditorExecutable.clear();
+            settings_.aiEditorExecutable.clear();
+            settings_.editorAutoDetectionCompleted = false;
+            editorAutoDetectionStarted_ = false;
+            controlledInputActions_.clear();
+            controlledEditorLaunchedExecutable_.clear();
+            RequestExternalEditorLaunch(CurrentSourcePath());
+        };
+        begin();
+        settingsDialogOpen_ = true;
+        auto* result = new EditorDetectionAsyncResult();
+        result->detected = detected;
+        HandleEditorsDetected(result);
+        check(!pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"modal defers original launch");
+        settingsDialogOpen_ = false;
+        ApplyDeferredEditorDetection();
+        check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.size() == 1u &&
+            controlledEditorLaunchedExecutable_ == executable, L"settings close consumes exact intent once");
+        ApplyDeferredEditorDetection();
+        check(controlledInputActions_.size() == 1u, L"deferred replay cannot launch twice");
+        begin();
+        imageLoad_.AdvanceGeneration();
+        imageLoad_.AdvanceGeneration();
+        CompleteEditorDetection(detected);
+        check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"ABA load generation retires old intent");
+        begin();
+        InvalidateSourceReplacementCommitAuthority(L"controlled-editor-content-change");
+        CompleteEditorDetection(detected);
+        check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"same-path content edit retires intent");
+        begin();
+        settings_.staticImageEditorExecutable = executable;
+        CompleteEditorDetection({});
+        check(controlledInputActions_.size() == 1u && settings_.staticImageEditorExecutable == executable,
+            L"user-selected executable survives failed detection");
+        settings_ = savedSettings;
+        controlledEditorDetection_ = false;
+        controlledInputCapture_ = false;
+        controlledInputActions_.clear();
+        fasticc::AppendDiagnosticLog(L"EDITOR_DETECTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledPublicationTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText) / L"publication";
+        std::filesystem::create_directories(root);
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* name) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + name);
+        };
+        const auto writeSentinel = [&](const std::wstring& path) {
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            const char sentinel[] = "third-party-sentinel";
+            DWORD written = 0;
+            const bool ok = WriteFile(file, sentinel, sizeof(sentinel), &written, nullptr) && written == sizeof(sentinel);
+            CloseHandle(file);
+            return ok;
+        };
+        const auto sentinelIntact = [&](const std::wstring& path) {
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            char bytes[64]{};
+            DWORD read = 0;
+            const bool ok = ReadFile(file, bytes, sizeof(bytes), &read, nullptr) &&
+                read == sizeof("third-party-sentinel") && std::memcmp(bytes, "third-party-sentinel", read) == 0;
+            CloseHandle(file);
+            return ok;
+        };
+        std::wstring error;
+        const auto source = currentImage_;
+        const auto collision = (root / L"collision.png").wstring();
+        check(writeSentinel(collision), L"external claimant fixture");
+        check(!SaveImageToChosenPath(*source, collision, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, nullptr, 100, true) && sentinelIntact(collision), L"new publication preserves collision sentinel");
+        auto expected = QueryFileIdentity(collision);
+        check(expected.valid, L"capture explicit overwrite identity");
+        check(!SaveImageToChosenPath(*source, collision, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, [] { return true; }, &expected, 100, true) && sentinelIntact(collision),
+            L"cancel after encoding preserves old target");
+        check(!SaveImageToChosenPath(*source, collision, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, &expected, 100, true, 0u, [] { return false; }) && sentinelIntact(collision),
+            L"commit ownership rejection preserves old target");
+        HANDLE locked = CreateFileW(collision.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(locked != INVALID_HANDLE_VALUE, L"lock target fixture");
+        check(!SaveImageToChosenPath(*source, collision, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, &expected, 100, true), L"locked replacement fails");
+        if (locked != INVALID_HANDLE_VALUE) CloseHandle(locked);
+        check(sentinelIntact(collision), L"failed commit preserves locked sentinel");
+        check(SaveImageToChosenPath(*source, collision, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, &expected, 100, true), L"explicit overwrite publishes complete PNG");
+        std::shared_ptr<DecodedImage> decoded;
+        check(SUCCEEDED(DecodePath(wicFactory_, collision, L"", decoded, 0u, false, false)) && decoded &&
+            decoded->width == source->width && decoded->height == source->height &&
+            decoded->srgbPixels == source->srgbPixels, L"PNG dimensions color alpha exact roundtrip");
+        const auto staleTarget = (root / L"stale.png").wstring();
+        check(writeSentinel(staleTarget), L"stale identity fixture");
+        const auto stale = QueryFileIdentity(staleTarget);
+        check(SaveImageToChosenPath(*source, staleTarget, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, &stale, 100, true), L"first overwrite complete");
+        const auto changed = QueryFileIdentity(staleTarget);
+        check(!SaveImageToChosenPath(*source, staleTarget, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, {}, &stale, 100, true) && SameFileIdentity(changed, QueryFileIdentity(staleTarget)),
+            L"replaced target rejects stale dialog identity");
+        const auto jpeg = (root / L"new.jpg").wstring();
+        check(SaveImageToChosenPath(*source, jpeg, GUID_ContainerFormatJpeg, {}, &error, wicFactory_,
+            nullptr, {}, nullptr, 100, false, 0u) && VerifySavedImageFile(jpeg, source->width, source->height,
+                false, &GUID_ContainerFormatJpeg, wicFactory_), L"JPEG quality100 verified new publication");
+        const auto cancelled = (root / L"cancelled.png").wstring();
+        check(!SaveImageToChosenPath(*source, cancelled, GUID_ContainerFormatPng, {}, &error, wicFactory_,
+            nullptr, [] { return true; }, nullptr, 100) && GetFileAttributesW(cancelled.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"cancelled new export leaves no final file");
+        const auto recipeTarget = (root / L"recipe-cancel.png").wstring();
+        check(SaveImageToChosenPath(*source, recipeTarget, GUID_ContainerFormatPng, {}, &error,
+            wicFactory_, nullptr, {}, nullptr, 100, true), L"recipe cancellation real fixture");
+        const auto recipeIdentity = QueryFileIdentity(recipeTarget);
+        const auto authority = recipeSave_.BeginSubmission(recipeTarget, 1u);
+        auto recipeResult = std::make_unique<RecipeSaveAsyncResult>();
+        recipeResult->sourcePath = recipeTarget;
+        recipeResult->sourceFileIdentity = recipeIdentity;
+        recipeResult->sourceToken = {recipeTarget, recipeIdentity, 1u, authority.generation};
+        recipeResult->generation = authority.generation;
+        recipeResult->recipeRevision = 1u;
+        recipeResult->recipeSource = source;
+        recipeResult->rendered = source;
+        recipeResult->overwriteRequested = true;
+        recipeResult->saveSettings = settings_;
+        recipeSave_.EnqueueLatest(std::move(recipeResult),
+            [](const auto& left, const auto& right) { return SamePath(left, right); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        int cancelChecks = 0;
+        std::wstring recipeOutput;
+        const bool recipeSaved = SaveRenderedRecipeResult(*rendering, recipeOutput, wicFactory_,
+            &rendering->saveSettings, [&] {
+                if (++cancelChecks == 2) recipeSave_.RequestCancellation(recipeTarget, authority.generation, 1u);
+                return false;
+            });
+        fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"recipe cancel checks=" +
+            std::to_wstring(cancelChecks) + L" saved=" + std::to_wstring(recipeSaved) +
+            L" backup=" + rendering->backupPath + L" error=" + rendering->error);
+        check(cancelChecks == 2 && !recipeSaved && rendering->backupPath.empty() &&
+            // The existing undo backup may create/remove a hard link, which
+            // changes NTFS ChangeTime while preserving this file's bytes/id.
+            SameFileIdentityIgnoringChangeTime(recipeIdentity, QueryFileIdentity(recipeTarget)),
+            L"production recipe cancellation between verified staging and commit preserves source and retires backup");
+        const auto accounted = recipeSave_.AccountCompletion(recipeTarget, authority.generation, 1u);
+        check(accounted.accounted && accounted.remaining == 0u &&
+            !recipeSave_.HasQueuedSource(recipeTarget), L"production cancelled recipe terminal clears count and queued source");
+        for (const auto& entry : std::filesystem::directory_iterator(root)) {
+            check(entry.path().filename().wstring().find(L".qiewer_") != 0u, L"no owned staging leak");
+        }
+        fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledEditSessionTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || files_.empty() ||
             currentIndex_ >= files_.size() || workspaceMode_ != WorkspaceMode::Normal) return -1;
@@ -526,5 +705,213 @@
         fasticc::AppendDiagnosticLog(
             L"EDIT_SESSION_TEST", L"COMPLETE checks=" + std::to_wstring(checks) +
                 L" failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    int RunControlledRestoreProductionTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST",
+                std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const ULONGLONG deadline = GetTickCount64() + 45000u;
+        const auto waitFor = [&](const std::function<bool()>& predicate) {
+            const ULONGLONG started = GetTickCount64();
+            while (!predicate()) {
+                if (GetTickCount64() > deadline || GetTickCount64() - started > 10000u) return false;
+                Sleep(5u);
+            }
+            return true;
+        };
+        const auto waitRestore = [&]() {
+            return waitFor([&]() {
+                DrainRestorePreviewCompletions();
+                return !editWorkspaceRuntime_.RestoreRequestActive();
+            });
+        };
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        const std::filesystem::path root(rootText);
+        wchar_t sdkText[32768]{};
+        const DWORD sdkLength = GetEnvironmentVariableW(L"QIEWER_RESTORE_SDK_DLL", sdkText,
+            static_cast<DWORD>(std::size(sdkText)));
+        const std::wstring sdkPath = sdkLength ? sdkText : L"";
+        const auto restoreSdkEnvironment = [&]() {
+            SetEnvironmentVariableW(L"QIEWER_RESTORE_SDK_DLL", sdkPath.empty() ? nullptr : sdkPath.c_str());
+        };
+        const auto dropPreview = [&]() {
+            editWorkspaceRuntime_.ClearRenderedPreviewCache();
+            imageCache_.EraseGpuFrame(LogicalCacheKey(editWorkspaceRuntime_.MakeGpuPreviewKey({})),
+                [](ID2D1Bitmap* bitmap) { SafeRelease(bitmap); });
+        };
+        const auto saveCopy = [&](bool expectSuccess) {
+            fasticc::EditCommitRequest request{};
+            request.writeMode = fasticc::EditCommitWriteMode::SaveCopy;
+            request.notifyUser = false;
+            // Window updates may synchronously re-enter WndProc and consume
+            // the save mailbox before QueueEditCommit returns. Retain that
+            // exact completion at the controlled entry, then run the normal
+            // accounting/UI handler after inspecting the worker's result.
+            controlledRestoreCaptureSave_ = true;
+            check(QueueEditCommit(request), L"production save queues the immutable DocumentSession snapshot");
+            std::unique_ptr<RecipeSaveAsyncResult> completion;
+            const bool done = waitFor([&]() {
+                completion = controlledRestoreSaveResult_
+                    ? std::move(controlledRestoreSaveResult_) : recipeSaveMailbox_.TakeOldest();
+                return static_cast<bool>(completion);
+            });
+            controlledRestoreCaptureSave_ = false;
+            check(done && completion, L"production save worker delivers its terminal result");
+            if (!completion) return;
+            if (expectSuccess) {
+                check(completion->diskSaved && completion->diskSaveAttempted && completion->rendered &&
+                    !completion->outputPath.empty() && VerifySavedImageFile(completion->outputPath,
+                        completion->rendered->width, completion->rendered->height,
+                        HasMeaningfulAlpha(*completion->rendered), nullptr, wicFactory_),
+                    L"recovered SDK renders and publishes a verified full-quality real sample copy");
+                check(completion->rendered &&
+                    completion->rendered->width == editWorkspaceRuntime_.OriginalPreview()->sourceWidth &&
+                    completion->rendered->height == editWorkspaceRuntime_.OriginalPreview()->sourceHeight,
+                    L"save worker reopens native source dimensions");
+            } else {
+                check(!completion->diskSaved && !completion->diskSaveAttempted &&
+                    !completion->rendered && !completion->error.empty(),
+                    L"unavailable SDK cannot publish degraded pixels as optimized output");
+            }
+            HandleRecipeSaveReady(completion.release());
+        };
+
+        check(EnterEditWorkspace(), L"real raster enters production edit workspace");
+        if (!editWorkspaceRuntime_.Active() || !editWorkspaceRuntime_.OriginalPreview()) {
+            fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST", L"COMPLETE failures=1");
+            return 1;
+        }
+        check(EnsureEditorAutoOptimizePlan(), L"production UI creates Restore intent");
+        const auto original = editWorkspaceRuntime_.OriginalPreview();
+        const auto version = editWorkspaceRuntime_.Session().StateVersion();
+        const auto revision = editWorkspaceRuntime_.Session().Revision();
+        const auto historySize = editWorkspaceRuntime_.Session().History().size();
+        const bool dirtyBefore = editWorkspaceRuntime_.Session().HasUnsavedChanges();
+        restoreArtifactCache_.Clear();
+        dropPreview();
+        restoreExecutionService_.Shutdown();
+        const auto missingSdk = (root / L"intentionally-missing-restore-sdk.dll").wstring();
+        SetEnvironmentVariableW(L"QIEWER_RESTORE_SDK_DLL", missingSdk.c_str());
+        controlledRestoreDelayMs_.store(200u);
+        const ULONGLONG missStarted = GetTickCount64();
+        check(RefreshEditSessionPreview(), L"cold Restore miss starts through production Refresh");
+        const ULONGLONG missUiMs = GetTickCount64() - missStarted;
+        check(missUiMs < 150u && editWorkspaceRuntime_.RestoreRequestActive(),
+            L"SDK miss returns to UI before the controlled worker delay");
+        controlledRestoreDelayMs_.store(0u);
+        check(waitRestore(), L"unavailable SDK produces a bounded terminal preview");
+        check(GetTickCount64() - missStarted >= 200u,
+            L"controlled delay is captured by the worker before UI returns");
+        check(lastRestorePreviewStatus_ == fasticc::RestoreSdkRunStatus::Unavailable &&
+            currentImage_ && currentImage_->srgbPixels == original->srgbPixels &&
+            restoreArtifactCache_.Size() == 0u && editWorkspaceRuntime_.RenderedPreviewCacheBytes() == 0u,
+            L"Unavailable remains typed and exact-source fallback is absent from success caches");
+        saveCopy(false);
+
+        restoreSdkEnvironment();
+        const ULONGLONG recoveryStarted = GetTickCount64();
+        check(RefreshEditSessionPreview() && waitRestore(),
+            L"same execution service recovers after the real SDK becomes available");
+        const ULONGLONG recoveryMs = GetTickCount64() - recoveryStarted;
+        const auto artifact = restoreArtifactCache_.Find(CurrentRestoreArtifactKey());
+        check(lastRestorePreviewStatus_ == fasticc::RestoreSdkRunStatus::Success && artifact &&
+            CurrentEditSessionState().autoOptimize.restoreArtifact.Valid(),
+            L"successful production result stores an immutable artifact and attaches its ref");
+        check(editWorkspaceRuntime_.Session().StateVersion() == version &&
+            editWorkspaceRuntime_.Session().Revision() == revision &&
+            editWorkspaceRuntime_.Session().History().size() == historySize &&
+            editWorkspaceRuntime_.Session().HasUnsavedChanges() == dirtyBefore,
+            L"render and artifact attachment preserve history revision stateVersion and dirty");
+        const auto successPixels = currentImage_ ? currentImage_->srgbPixels : std::vector<BYTE>{};
+        const auto missesBeforeSlider = restorePreviewMisses_;
+        SetEditorParameterValue(EditorParameterKind::AutoStrength, 40.0f);
+        check(editWorkspaceRuntime_.Session().Checkpoint(L"Restore strength 40"),
+            L"slider change creates one semantic history entry");
+        check(restorePreviewMisses_ == missesBeforeSlider && !editWorkspaceRuntime_.RestoreRequestActive() &&
+            currentImage_ && currentImage_->srgbPixels != successPixels,
+            L"slider revisit composes canonical artifact without another SDK miss");
+        check(editWorkspaceRuntime_.Session().Undo(), L"production session Undo restores previous intent");
+        // Keep the old GPU resident under the same semantic key while a new
+        // CPU payload is composed, exercising the exact payload binding.
+        editWorkspaceRuntime_.ClearRenderedPreviewCache();
+        check(RefreshEditSessionPreview() && restorePreviewMisses_ == missesBeforeSlider &&
+            currentImage_ && currentImage_->srgbPixels == successPixels,
+            L"Undo artifact revisit is pixel-stable without SDK analysis");
+        fasticc::GpuFrameEntry rebound{};
+        check(imageCache_.TouchGpuFrame(LogicalCacheKey(editWorkspaceRuntime_.MakeGpuPreviewKey({})), rebound) &&
+            rebound.payloadBinding.lock().get() == currentImage_.get() &&
+            fasticc::MatchesGpuFramePayload(rebound, currentImage_),
+            L"same-key GPU revisit replaces the stale resident with the new exact CPU payload");
+        check(editWorkspaceRuntime_.Session().Redo(), L"production session Redo restores slider intent");
+        dropPreview();
+        check(RefreshEditSessionPreview() && restorePreviewMisses_ == missesBeforeSlider,
+            L"Redo artifact revisit stays on the production compose path");
+
+        // Byte-pressure trimming intentionally retains the most recent entry.
+        // Exercise the actual entry-eviction API to force this artifact out.
+        restoreArtifactCache_.Trim(0u);
+        check(restoreArtifactCache_.Size() == 0u, L"artifact entry eviction removes the canonical cache record");
+        dropPreview();
+        check(RefreshEditSessionPreview() && waitRestore() && restoreArtifactCache_.Size() == 1u &&
+            restorePreviewMisses_ == missesBeforeSlider + 1u,
+            L"artifact eviction triggers one bounded asynchronous recomputation");
+
+        restoreArtifactCache_.Clear();
+        dropPreview();
+        controlledRestoreDelayMs_.store(300u);
+        RefreshEditSessionPreview();
+        const auto oldToken = pendingRestorePreviewToken_;
+        const auto oldState = CurrentEditSessionState();
+        SetEditorParameterValue(EditorParameterKind::AutoStrength, 20.0f);
+        SetEditorParameterValue(EditorParameterKind::AutoStrength, 40.0f);
+        const auto newestToken = pendingRestorePreviewToken_;
+        check(!editWorkspaceRuntime_.IsRestoreRequestCurrent(oldToken) &&
+            editWorkspaceRuntime_.IsRestoreRequestCurrent(newestToken) &&
+            newestToken.generation > oldToken.generation,
+            L"A-B-A intent transition retires the original request identity");
+        controlledRestoreDelayMs_.store(0u);
+        check(waitRestore() && fasticc::HistoryEquivalent(oldState, CurrentEditSessionState()),
+            L"late cancelled results cannot overwrite the current A intent");
+        editWorkspaceRuntime_.JoinRecipePreviewWorkers();
+        DrainRestorePreviewCompletions();
+
+        restoreArtifactCache_.Clear();
+        dropPreview();
+        controlledRestorePostFailure_.store(true);
+        check(RefreshEditSessionPreview(), L"failed-post injection starts a real Restore request");
+        const bool retained = waitFor([&]() { return restorePreviewMailbox_.PendingCount() != 0u; });
+        controlledRestorePostFailure_.store(false);
+        check(retained && waitRestore() && restoreArtifactCache_.Size() == 1u,
+            L"next owner action consumes retained completion after failed UI publication");
+        saveCopy(true);
+        restoreArtifactCache_.Clear();
+        dropPreview();
+        const auto beforeFailure = currentImage_;
+        controlledRestoreExecutionFailure_.store(true);
+        const bool failureStarted = RefreshEditSessionPreview();
+        controlledRestoreExecutionFailure_.store(false);
+        check(failureStarted && waitRestore() &&
+            lastRestorePreviewStatus_ == fasticc::RestoreSdkRunStatus::Failed &&
+            currentImage_.get() == beforeFailure.get() && restoreArtifactCache_.Size() == 0u,
+            L"worker exception reports typed Failed without replacing pixels or storing an artifact");
+        restoreSdkEnvironment();
+        controlledRestoreDelayMs_.store(0u);
+        controlledRestorePostFailure_.store(false);
+        editWorkspaceRuntime_.Session().MarkSaved();
+        dirty_ = false;
+        fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST",
+            L"MEASURE coldUiMs=" + std::to_wstring(missUiMs) +
+            L" recoveredMs=" + std::to_wstring(recoveryMs) +
+            L" asyncMisses=" + std::to_wstring(restorePreviewMisses_));
+        fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST",
+            L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
     }
