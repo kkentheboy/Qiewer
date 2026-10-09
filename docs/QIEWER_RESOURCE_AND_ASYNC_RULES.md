@@ -1,5 +1,12 @@
 # Qiewer Resource and Async Rules
 
+Toolbar glyph painting runs synchronously on the ViewerApp UI thread. It uses
+native GDI with a short-lived supersampled surface for antialiasing, so image
+workers using the existing GDI+ decoder fallback cannot serialize toolbar
+painting through GDI+. The temporary DC, bitmap, pen and brush remain local to
+the paint call and are released before it returns; this does not introduce a
+cache or change decoder, budget or shutdown ownership.
+
 Status: **Current**.
 
 ## 1. ResourceBudgetCoordinator is a coordinator, not a cache
@@ -41,6 +48,57 @@ The Host retains its path/generation and last complete presentation; transport
 recovery cannot give an older result or lease commit authority.
 
 ## 2.1 Exact-ticket retirement for ordinary foreground work
+
+An identified bounded raster first frame may complete the foreground ticket
+before Fit quality exists. `DecodedImage::firstFrameOnly` records that quality
+boundary, independently of the intermediate JPEG progressive callback.
+ViewerApp presents it through the ordinary identity-checked terminal path;
+ImageCacheRuntime retains it in the existing bounded proxy slot and protects
+larger resident Fit proxies against downgrade. It is not ViewportReady or Native.
+The tap-settle callback retains this completed target instead of creating a new
+generation or restarting foreground decode. After its first paint and idle input,
+the existing upgrade timer/worker requests exact Fit dimensions; subsequent input
+cancels that work through the existing generation, upgrade epoch and ticket.
+Proxy edit/export operations retain their existing authoritative-source upgrade
+requirements. Exact-path first-frame cache hits may show the retained proxy before
+its Fit upgrade; source identity must still match the folder snapshot.
+
+The existing folder hot ring may prepare a bounded TIFF/WebP first frame before
+Fit work. `PrefetchRequest::firstFrameRequest` carries that quality intent under
+the same ticket, epoch, path and in-flight map. It is browse-handoff eligible,
+but cannot satisfy a Fit in-flight query. A Fit request can queue behind it;
+the path cannot run two prefetch decodes concurrently. Only the existing nearest
+N±1/N±2 candidates receive this intent, and a recent discrete navigation retains
+the existing N±1 horizon. While input remains unsettled, an existing first frame
+suppresses speculative Fit work; settled completion schedules ordinary Fit work
+through the same queue. Exact-target handoff accepts the retained first frame and
+then uses the existing post-paint upgrade continuation. Worker decoder quality
+intent is separate from foreground/PSD-preview semantics.
+An unstarted queued Fit yields its slot to an urgent first-frame request; queued
+first-frame work cannot be displaced by repeated Fit scheduling. Its ready
+continuation retries Fit. A smaller first-frame handoff cannot downgrade an
+already presented, identity-matched target fallback; Fit continues on the
+existing upgrade lane without resetting its view.
+Small-first-frame intent also applies when the source itself fits the desktop
+viewport; native Fit geometry is not a reason to skip that decoder path.
+An already Fit-ready Native whose dimensions fit the actual viewport uses one
+bounded upload, as a Fit proxy does. Oversized Native/detail keeps cooperative
+staging; the controlled direct-Native upload test still exercises that path.
+
+Optional codec adapters check cancellation between WebP input chunks or TIFF
+strips and before publishing any complete pixels. A codec call within one chunk
+or strip may remain noninterruptible. Adapter input/output/strip and libtiff
+allocation ceilings are bounded, and normal failures decline to existing WIC/GDI
+routes. These ceilings are safety bounds, not proof of a 150ms deadline or a
+replacement for existing cache/resource pressure and shutdown responsibilities.
+
+Controlled GUI timing diagnostics retain critical navigation lines in a bounded
+per-thread queue when another thread briefly owns the existing log lock. They
+flush on that thread's next successful append, preserving its event order without
+blocking lock acquisition or changing crash-handler re-entry safety. Normal
+diagnostics remain best-effort; missing/overflowed evidence is never a successful
+measurement. A stale presentation's first repaint cannot consume a newer target's
+navigation clock or target EndDraw acknowledgement.
 
 For the ordinary image pipeline, image generation and request ticket are separate identities. Multiple foreground tickets may occur inside one image generation (for example proxy/decode followed by a later foreground presentation handoff). Therefore:
 
@@ -512,6 +570,16 @@ complete frame remains until atomic handoff. The native-cache feedback detour re
 available for specialized formats and non-Fit detail cases, not for already-ready Fit.
 Browse settle recognizes a still-current foreground presentation owner and lets its
 staging complete without replacing the generation or restarting the same upload.
+
+The short discrete-tap settle timer also recognizes the exact current foreground
+decode owner from `ImageLoadRuntime` and its active matching path/ticket in
+`ViewerPipelineRuntime`, including a result already posted for UI consumption.
+It preserves the current prefetch path/epoch and current first-frame feedback.
+Ordinary tap cache misses do not defer foreground dispatch until this timer.
+An unavailable cheap thumbnail is not failure of the in-flight source decode;
+only its actual retirement/failure can trigger foreground fallback. These are
+reuse/scheduling decisions, never a substitute for the result's final commit
+checks, resource admission or shutdown cleanup.
 
 A verified Explorer source initially reads about 512 paths around the opened
 item, filling unused head/tail quota on the other side. Approaching an edge queues

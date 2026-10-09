@@ -137,21 +137,33 @@ int RunControlledFormatLoadingTests() {
         return static_cast<std::uint64_t>(parsed);
     }();
 
+    std::shared_ptr<DecodedImage> firstFrame;
     std::shared_ptr<DecodedImage> bounded;
     std::shared_ptr<DecodedImage> native;
+    fasticc::RawPreviewAuthority firstFrameAuthority = fasticc::RawPreviewAuthority::Unknown;
     fasticc::RawPreviewAuthority boundedAuthority = fasticc::RawPreviewAuthority::Unknown;
     fasticc::RawPreviewAuthority nativeAuthority = fasticc::RawPreviewAuthority::Unknown;
+    HRESULT firstFrameHr = E_FAIL;
     HRESULT boundedHr = E_FAIL;
     HRESULT nativeHr = E_FAIL;
+    ULONGLONG firstFrameElapsed = 0u;
     ULONGLONG boundedElapsed = 0u;
     ULONGLONG nativeElapsed = 0u;
+    bool firstFrameException = false;
     bool boundedException = false;
     bool nativeException = false;
     const bool routeSupported =
         route.route == qiewer::integration::BrowseRoute::QiewerRaster;
 
+    std::wstring sampleExtension = samplePath.extension().wstring();
+    std::transform(sampleExtension.begin(), sampleExtension.end(), sampleExtension.begin(),
+        [](wchar_t character) { return static_cast<wchar_t>(std::towlower(character)); });
+    const bool firstFrameFormatFamily = sampleExtension == L".webp" ||
+        sampleExtension == L".tif" || sampleExtension == L".tiff";
+
     const auto decode = [&](UINT maximumEdge,
                             bool backgroundPrefetch,
+                            bool foregroundPreview,
                             std::shared_ptr<DecodedImage>& image,
                             fasticc::RawPreviewAuthority& authority,
                             HRESULT& result,
@@ -168,7 +180,7 @@ int RunControlledFormatLoadingTests() {
         try {
             result = DecodePath(
                 wicFactory_, samplePath.wstring(), monitorProfilePath_, image,
-                maximumEdge, false, backgroundPrefetch, cancelled, {}, false,
+                maximumEdge, false, backgroundPrefetch, cancelled, {}, foregroundPreview,
                 &authority, 1024u, 768u);
         } catch (...) {
             hadException = true;
@@ -180,7 +192,102 @@ int RunControlledFormatLoadingTests() {
 
     const bool identityBefore = sourceIdentity.valid;
     if (routeSupported) {
-        decode(1024u, true, bounded, boundedAuthority, boundedHr, boundedElapsed,
+        // This is the production foreground feedback request. It is a complete
+        // source-identified first frame, but its codec-selected sample may be
+        // smaller than the later bounded Fit request. Do not relabel bounded
+        // or Native output as this observation.
+        decode(1024u, false, true, firstFrame, firstFrameAuthority,
+            firstFrameHr, firstFrameElapsed, firstFrameException);
+    }
+    const FileIdentityRecord firstFrameAfterIdentity = QueryFileIdentity(samplePath.wstring());
+    const bool firstFrameIdentityStable = identityBefore && firstFrameAfterIdentity.valid &&
+        SameFileIdentity(sourceIdentity, firstFrameAfterIdentity);
+    const bool firstFramePixels = firstFrame && firstFrame->width > 0u &&
+        firstFrame->height > 0u &&
+        (!firstFrame->srgbPixels.empty() || !firstFrame->displayPixels.empty());
+    const bool firstFrameSourceIsLarger = firstFramePixels && firstFrame->sourceWidth > 0u &&
+        firstFrame->sourceHeight > 0u &&
+        (firstFrame->sourceWidth > firstFrame->width ||
+            firstFrame->sourceHeight > firstFrame->height);
+    // Extension family is only a scope hint. The actual terminal capability is
+    // established by the decoder metadata and output flags, so unsupported
+    // WebP/TIFF variants remain a normal fallback observation.
+    const bool firstFrameSupported = routeSupported && firstFrameFormatFamily &&
+        firstFrameIdentityStable && firstFramePixels && firstFrame->firstFrameOnly &&
+        firstFrame->displayProxy && firstFrameSourceIsLarger;
+    bool firstFrameWhenSourceFitsViewport = true;
+    if (firstFrameSupported) {
+        // Reproduce a large desktop where Fit would otherwise return Native:
+        // first-frame intent must still select the small codec output.
+        std::shared_ptr<DecodedImage> desktopFirst;
+        const ULONGLONG deadline = GetTickCount64() + deadlineOverride;
+        const auto cancelled = [deadline]() { return GetTickCount64() >= deadline; };
+        const HRESULT desktopHr = DecodePath(wicFactory_, samplePath.wstring(), monitorProfilePath_,
+            desktopFirst, std::max(firstFrame->sourceWidth, firstFrame->sourceHeight),
+            false, false, cancelled, {}, true, nullptr,
+            firstFrame->sourceWidth, firstFrame->sourceHeight);
+        firstFrameWhenSourceFitsViewport = SUCCEEDED(desktopHr) && desktopFirst &&
+            desktopFirst->firstFrameOnly && desktopFirst->displayProxy &&
+            std::max(desktopFirst->width, desktopFirst->height) <= 512u &&
+            desktopFirst->sourceWidth == firstFrame->sourceWidth &&
+            desktopFirst->sourceHeight == firstFrame->sourceHeight;
+    }
+    const std::wstring firstFrameStatus = !routeSupported
+        ? L"UNAVAILABLE"
+        : !firstFrameFormatFamily
+            ? L"NOT_APPLICABLE"
+            : firstFrameSupported
+                ? L"SUPPORTED"
+                : (firstFramePixels ? L"FALLBACK" : L"UNAVAILABLE");
+
+    FileIdentityRecord firstFrameStoredIdentity{};
+    fasticc::CpuProxyLookupResult firstFrameCacheLookup{};
+    fasticc::CpuProxyLookupResult firstFrameCacheAfterFitLookup{};
+    fasticc::CpuProxyLookupResult firstFrameCacheAfterNativeLookup{};
+    const auto cacheSourceGeometryMatches = [](const std::shared_ptr<DecodedImage>& resident,
+                                               const std::shared_ptr<DecodedImage>& requested) {
+        if (!resident || !requested) return false;
+        if (resident->sourceWidth != 0u && requested->sourceWidth != 0u &&
+            resident->sourceWidth != requested->sourceWidth) return false;
+        if (resident->sourceHeight != 0u && requested->sourceHeight != 0u &&
+            resident->sourceHeight != requested->sourceHeight) return false;
+        return true;
+    };
+    const auto cacheQualityAtLeast = [&](const std::shared_ptr<DecodedImage>& resident,
+                                         const std::shared_ptr<DecodedImage>& requested) {
+        return resident && requested && cacheSourceGeometryMatches(resident, requested) &&
+            resident->width >= requested->width && resident->height >= requested->height;
+    };
+    const auto cacheProxyMatches = [&](const fasticc::CpuProxyLookupResult& lookup,
+                                       const std::shared_ptr<DecodedImage>& requested) {
+        return lookup.image && lookup.identity.valid &&
+            SameFileIdentity(sourceIdentity, lookup.identity) &&
+            lookup.image->displayProxy && cacheQualityAtLeast(lookup.image, requested);
+    };
+    bool firstFrameCacheStore = false;
+    bool firstFrameCacheLookupOk = false;
+    bool firstFrameCacheAfterFitLookupOk = false;
+    bool firstFrameCacheAfterNativeLookupOk = false;
+    bool firstFrameCacheNotDowngraded = true;
+    if (identityBefore && firstFramePixels && firstFrameIdentityStable &&
+        firstFrameFormatFamily && firstFrame->firstFrameOnly) {
+        firstFrameStoredIdentity = StoreCachedImage(
+            samplePath.wstring(), firstFrame, &sourceIdentity, firstFrameAuthority);
+        firstFrameCacheLookup = imageCache_.LookupInteractiveDisplayProxy(
+            LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+        firstFrameCacheStore = firstFrameStoredIdentity.valid;
+        // The cache may already hold a larger first-frame payload from startup.
+        // StoreCpuImageLocked deliberately keeps that resident instead of
+        // downgrading it to this decode's smaller sample. Validate the logical
+        // source, proxy quality, and first-frame state; never require object
+        // identity with the transient DecodePath result.
+        firstFrameCacheLookupOk = cacheProxyMatches(firstFrameCacheLookup, firstFrame) &&
+            (firstFrameCacheLookup.image->firstFrameOnly == firstFrame->firstFrameOnly ||
+             !firstFrameCacheLookup.image->firstFrameOnly);
+    }
+
+    if (routeSupported) {
+        decode(1024u, true, false, bounded, boundedAuthority, boundedHr, boundedElapsed,
             boundedException);
     }
     const FileIdentityRecord boundedAfterIdentity = QueryFileIdentity(samplePath.wstring());
@@ -192,6 +299,7 @@ int RunControlledFormatLoadingTests() {
     FileIdentityRecord boundedStoredIdentity{};
     FileIdentityRecord boundedCacheIdentity{};
     FileIdentityRecord boundedViewportIdentity{};
+    fasticc::CpuProxyLookupResult boundedInteractiveCache{};
     std::shared_ptr<DecodedImage> boundedCache;
     std::shared_ptr<DecodedImage> boundedViewport;
     bool cpuStore = false;
@@ -204,11 +312,25 @@ int RunControlledFormatLoadingTests() {
         boundedStoredIdentity = StoreCachedImage(
             samplePath.wstring(), bounded, &sourceIdentity, boundedAuthority);
         boundedCache = GetCachedImage(samplePath.wstring(), true, &boundedCacheIdentity);
+        // GetCachedImage applies the live window's viewport-ready policy. The
+        // case15 seam requests a fixed 1024x768 Fit and must also observe an
+        // already-resident larger proxy when the live window is larger than
+        // that request. Use the cache owner's source/quality lookup as the
+        // fallback; it does not weaken the identity or quality assertion.
+        if (!boundedCache) {
+            boundedInteractiveCache = imageCache_.LookupInteractiveDisplayProxy(
+                LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+            if (boundedInteractiveCache.image) {
+                boundedCache = boundedInteractiveCache.image;
+                boundedCacheIdentity = boundedInteractiveCache.identity;
+            }
+        }
         boundedViewport = GetCachedViewportImage(
             samplePath.wstring(), sourceIdentity, 1024u, 768u, &boundedViewportIdentity);
         cpuStore = boundedStoredIdentity.valid;
         cpuLookup = boundedCache && boundedCacheIdentity.valid &&
-            SameFileIdentity(sourceIdentity, boundedCacheIdentity);
+            SameFileIdentity(sourceIdentity, boundedCacheIdentity) &&
+            cacheQualityAtLeast(boundedCache, bounded);
         viewportLookup = boundedViewport && boundedViewportIdentity.valid &&
             SameFileIdentity(sourceIdentity, boundedViewportIdentity);
 
@@ -223,10 +345,26 @@ int RunControlledFormatLoadingTests() {
         }
     }
 
+    // The bounded Fit request must supersede a smaller terminal first frame in
+    // the existing interactive proxy slot. Keep the lookup separate from
+    // GetCachedImage so this observation cannot accidentally accept Native.
+    if (firstFrameSupported && boundedPixels && boundedIdentityStable) {
+        firstFrameCacheAfterFitLookup = imageCache_.LookupInteractiveDisplayProxy(
+            LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+        firstFrameCacheAfterFitLookupOk = cacheProxyMatches(
+            firstFrameCacheAfterFitLookup, bounded);
+        firstFrameCacheNotDowngraded = firstFrameCacheStore && firstFrameCacheLookupOk &&
+            firstFrameCacheAfterFitLookupOk &&
+            cacheQualityAtLeast(firstFrameCacheAfterFitLookup.image, bounded) &&
+            (!firstFrameCacheAfterFitLookup.image->firstFrameOnly ||
+                (firstFrameCacheAfterFitLookup.image->width > firstFrame->width ||
+                 firstFrameCacheAfterFitLookup.image->height > firstFrame->height));
+    }
+
     // A separate foreground/native request proves the quality replacement path.
     // It intentionally does not reuse the bounded result or relabel it as Native.
     if (routeSupported && boundedPixels) {
-        decode(0u, false, native, nativeAuthority, nativeHr, nativeElapsed,
+        decode(0u, false, false, native, nativeAuthority, nativeHr, nativeElapsed,
             nativeException);
     }
     const FileIdentityRecord nativeAfterIdentity = QueryFileIdentity(samplePath.wstring());
@@ -320,6 +458,16 @@ int RunControlledFormatLoadingTests() {
         qualityReplacement = !boundedWasProxy ||
             (nativeStatic && nativeIsFull && nativeLookup && !native->displayProxy) ||
             (nativeAnimatedComplete && nativeIsFull && nativeAnimationLookup);
+        if (firstFrameSupported && bounded && bounded->displayProxy) {
+            firstFrameCacheAfterNativeLookup = imageCache_.LookupInteractiveDisplayProxy(
+                LogicalCacheKey(samplePath.wstring()), sourceIdentity);
+            firstFrameCacheAfterNativeLookupOk = cacheProxyMatches(
+                firstFrameCacheAfterNativeLookup, bounded) &&
+                !firstFrameCacheAfterNativeLookup.image->firstFrameOnly;
+            firstFrameCacheNotDowngraded = firstFrameCacheNotDowngraded &&
+                firstFrameCacheAfterNativeLookupOk &&
+                cacheQualityAtLeast(firstFrameCacheAfterNativeLookup.image, bounded);
+        }
         if (renderTargetAvailable) {
             nativeGpuStore = CacheNormalGpuBitmap(
                 samplePath.wstring(), native, &sourceIdentity, nativeAuthority);
@@ -425,6 +573,13 @@ int RunControlledFormatLoadingTests() {
         ((nativeGpuStore && nativeGpuLookup) && nativeAnimationGpuSuccess);
     const bool nativeCacheContractFailure = nativeCacheApplicable &&
         (!nativeCacheSuccess || !nativeGpuSuccess);
+    // Unsupported WebP/TIFF metadata remains a fallback and is reported in
+    // the firstFrame block without failing the ordinary format result. Once
+    // the decoder actually advertises a terminal first frame, the existing
+    // cache contract must retain that identity through Fit and Native.
+    const bool firstFrameCacheContractFailure = firstFrameSupported && boundedSuccess &&
+        (!firstFrameWhenSourceFitsViewport || !firstFrameCacheStore || !firstFrameCacheLookupOk ||
+            !firstFrameCacheNotDowngraded);
 
     // Export only the production sRGB/BGRA payload used by the decode/cache
     // path.  The monitor-prepared displayPixels payload is intentionally not
@@ -485,15 +640,22 @@ int RunControlledFormatLoadingTests() {
                << ",\"nonOpaquePixels\":" << (count - opaquePixels) << "}";
         return output.str();
     };
+    const std::wstring firstFrameRawName = L"first-frame-srgb-bgra.bin";
     const std::wstring boundedRawName = L"bounded-srgb-bgra.bin";
     const std::wstring nativeRawName = L"native-srgb-bgra.bin";
+    const bool firstFrameRawExport = writeSrgbFrameZero(root / firstFrameRawName, firstFrame);
     const bool boundedRawExport = writeSrgbFrameZero(root / boundedRawName, bounded);
     const bool nativeRawExport = writeSrgbFrameZero(root / nativeRawName, native);
+    const std::size_t firstFrameCount = frameCount(firstFrame);
     const std::size_t boundedFrameCount = frameCount(bounded);
     const std::size_t nativeFrameCount = frameCount(native);
     const std::vector<BYTE> emptyPixelBuffer;
+    const auto& firstFrameSrgbForStats = firstFrame ? firstFrame->srgbPixels : emptyPixelBuffer;
     const auto& boundedSrgbForStats = bounded ? bounded->srgbPixels : emptyPixelBuffer;
     const auto& nativeSrgbForStats = native ? native->srgbPixels : emptyPixelBuffer;
+    const std::string firstFrameAlpha = alphaStats(
+        firstFrameSrgbForStats,
+        firstFrame ? firstFrame->width : 0u, firstFrame ? firstFrame->height : 0u);
     const std::string boundedAlpha = alphaStats(
         boundedSrgbForStats,
         bounded ? bounded->width : 0u, bounded ? bounded->height : 0u);
@@ -554,7 +716,8 @@ int RunControlledFormatLoadingTests() {
                     : L"native_proxy_fallback");
         }
     } else if (!cpuSuccess || !viewportSuccess || !gpuSuccess ||
-               !nativeCacheSuccess || !nativeGpuSuccess) {
+               !nativeCacheSuccess || !nativeGpuSuccess ||
+               firstFrameCacheContractFailure) {
         overall = L"FAIL";
         unavailableReason = L"cache_or_gpu_contract";
     } else if (!renderTargetAvailable) {
@@ -579,14 +742,79 @@ int RunControlledFormatLoadingTests() {
          << "  \"extension\": \"" << jsonEscape(samplePath.extension().wstring()) << "\",\n"
          << "  \"identityValid\": " << (identityBefore ? "true" : "false") << ",\n"
          << "  \"identityBytes\": " << (sourceIdentity.valid ? sourceIdentity.fileSize : 0u) << ",\n"
+         << "  \"firstFrameIdentityBytesAfter\": " <<
+            (firstFrameAfterIdentity.valid ? firstFrameAfterIdentity.fileSize : 0u) << ",\n"
          << "  \"boundedIdentityBytesAfter\": " <<
             (boundedAfterIdentity.valid ? boundedAfterIdentity.fileSize : 0u) << ",\n"
          << "  \"nativeIdentityBytesAfter\": " <<
             (nativeAfterIdentity.valid ? nativeAfterIdentity.fileSize : 0u) << ",\n"
+         << "  \"firstFrameIdentityStable\": " <<
+            (firstFrameIdentityStable ? "true" : "false") << ",\n"
          << "  \"boundedIdentityStable\": " << (boundedIdentityStable ? "true" : "false") << ",\n"
          << "  \"nativeIdentityStable\": " << (nativeIdentityStable ? "true" : "false") << ",\n"
          << "  \"boundedException\": " << (boundedException ? "true" : "false") << ",\n"
          << "  \"nativeException\": " << (nativeException ? "true" : "false") << ",\n"
+         << "  \"firstFrameException\": " << (firstFrameException ? "true" : "false") << ",\n"
+         << "  \"firstFrame\": {\n"
+         << "    \"hr\": " << hresultValue(firstFrameHr) << ",\n"
+         << "    \"elapsedMs\": " << firstFrameElapsed << ",\n"
+         << "    \"available\": " << (firstFramePixels ? "true" : "false") << ",\n"
+         << "    \"status\": \"" << jsonEscape(firstFrameStatus) << "\",\n"
+         << "    \"formatFamily\": " << (firstFrameFormatFamily ? "true" : "false") << ",\n"
+         << "    \"foregroundPreview\": true,\n"
+         << "    \"firstFrameOnly\": " <<
+            (firstFrame && firstFrame->firstFrameOnly ? "true" : "false") << ",\n"
+         << "    \"contractApplicable\": " <<
+            (firstFrameSupported ? "true" : "false") << ",\n"
+         << "    \"width\": " << dimension(firstFrame, true) << ",\n"
+         << "    \"height\": " << dimension(firstFrame, false) << ",\n"
+         << "    \"sourceWidth\": " << sourceDimension(firstFrame, true) << ",\n"
+         << "    \"sourceHeight\": " << sourceDimension(firstFrame, false) << ",\n"
+         << "    \"displayProxy\": " <<
+            (firstFrame && firstFrame->displayProxy ? "true" : "false") << ",\n"
+         << "    \"sourceCmyk\": " <<
+            (firstFrame && firstFrame->sourceCmyk ? "true" : "false") << ",\n"
+         << "    \"usedEmbeddedIcc\": " <<
+            (firstFrame && firstFrame->usedEmbeddedIcc ? "true" : "false") << ",\n"
+         << "    \"ignoredBrokenIcc\": " <<
+            (firstFrame && firstFrame->ignoredBrokenIcc ? "true" : "false") << ",\n"
+         << "    \"pixelFormat\": \"BGRA8\",\n"
+         << "    \"alphaMode\": \"Premultiplied\",\n"
+         << "    \"srgbRawFile\": \"" <<
+            jsonEscape(firstFrameRawExport ? firstFrameRawName : std::wstring{}) << "\",\n"
+         << "    \"srgbRawBytes\": " <<
+            (firstFrameRawExport && firstFrame
+                ? static_cast<std::uint64_t>(firstFrame->width) * firstFrame->height * 4ull
+                : 0ull) << ",\n"
+         << "    \"rowStrideBytes\": " <<
+            (firstFrame ? static_cast<std::uint64_t>(firstFrame->width) * 4ull : 0ull) << ",\n"
+         << "    \"frameCount\": " << firstFrameCount << ",\n"
+         << "    \"frameDelaysMs\": [";
+    for (std::size_t index = 0u; firstFrame && index < firstFrame->animationDelaysMs.size(); ++index) {
+        if (index != 0u) json << ",";
+        json << firstFrame->animationDelaysMs[index];
+    }
+    json << "],\n"
+         << "    \"alpha\": " << firstFrameAlpha << "\n"
+         << "  },\n"
+         << "  \"firstFrameCache\": {\n"
+         << "    \"store\": " << (firstFrameCacheStore ? "true" : "false") << ",\n"
+         << "    \"lookup\": " << (firstFrameCacheLookupOk ? "true" : "false") << ",\n"
+         << "    \"afterFitLookup\": " <<
+            (firstFrameCacheAfterFitLookupOk ? "true" : "false") << ",\n"
+         << "    \"afterNativeLookup\": " <<
+            (firstFrameCacheAfterNativeLookupOk ? "true" : "false") << ",\n"
+         << "    \"notDowngraded\": " <<
+            (firstFrameCacheNotDowngraded ? "true" : "false") << ",\n"
+         << "    \"contractFailure\": " <<
+            (firstFrameCacheContractFailure ? "true" : "false") << ",\n"
+         << "    \"initialWidth\": " << dimension(firstFrameCacheLookup.image, true) << ",\n"
+         << "    \"initialHeight\": " << dimension(firstFrameCacheLookup.image, false) << ",\n"
+         << "    \"afterFitWidth\": " << dimension(firstFrameCacheAfterFitLookup.image, true) << ",\n"
+         << "    \"afterFitHeight\": " << dimension(firstFrameCacheAfterFitLookup.image, false) << ",\n"
+         << "    \"afterNativeWidth\": " << dimension(firstFrameCacheAfterNativeLookup.image, true) << ",\n"
+         << "    \"afterNativeHeight\": " << dimension(firstFrameCacheAfterNativeLookup.image, false) << "\n"
+         << "  },\n"
          << "  \"bounded\": {\n"
          << "    \"hr\": " << hresultValue(boundedHr) << ",\n"
          << "    \"elapsedMs\": " << boundedElapsed << ",\n"
@@ -700,6 +928,10 @@ int RunControlledFormatLoadingTests() {
          << "    \"copyHr\": " << hresultValue(animationGpuCopyHr) << "\n"
          << "  },\n"
          << "  \"checks\": {\n"
+         << "    \"firstFrame\": \"" << jsonEscape(
+            firstFrameStatus == L"SUPPORTED"
+                ? (firstFrameCacheContractFailure ? L"FAIL" : L"PASS")
+                : firstFrameStatus) << "\",\n"
          << "    \"cpu\": \"" << (cpuSuccess ? "PASS" : (boundedSuccess ? "FAIL" : "UNAVAILABLE")) << "\",\n"
          << "    \"viewport\": \"" << (!boundedSuccess ? "UNAVAILABLE" :
              (animated ? "EXPECTED_ANIMATED" : (viewportSuccess ? "PASS" : "FAIL"))) << "\",\n"

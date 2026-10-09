@@ -3,7 +3,8 @@
 The script is intentionally independent from the existing case13 RAW/JPEG
 probe.  It creates only project-local fixtures, launches the already-built
 development executable, and asks the real ViewerApp WM_APP+77 case 15 seam to
-run bounded decode -> CPU/GPU cache -> Native/animation upgrade observations.
+run terminal first-frame feedback -> bounded Fit -> CPU/GPU cache ->
+Native/animation upgrade observations.
 Unsupported or timed-out codecs remain ``SKIP``/``UNAVAILABLE`` in the JSON;
 the script never turns those states into a passing result.
 """
@@ -16,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import sys
 import time
@@ -114,6 +116,13 @@ def write_pillow_animation(path: Path, image: np.ndarray, kind: str) -> None:
         raise ValueError(kind)
 
 
+def write_pillow_static_webp(path: Path, image: np.ndarray) -> None:
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    Image.fromarray(rgb, mode="RGB").save(
+        path, format="WEBP", save_all=False, lossless=False, quality=90,
+    )
+
+
 def write_ico(path: Path, image: np.ndarray) -> None:
     rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     source = Image.fromarray(rgb, mode="RGB")
@@ -205,6 +214,8 @@ def build_cases(root: Path) -> list[tuple[str, Path, str]]:
          f"project-local photographic {source_label} -> Pillow GIF animation encoder")
     case("png-animation", ".png", lambda p: write_pillow_animation(p, image, "apng"),
          f"project-local photographic {source_label} -> Pillow APNG encoder, valid .png with acTL")
+    case("webp-static", ".webp", lambda p: write_pillow_static_webp(p, image),
+         f"project-local Pillow photographic {source_label} -> static WebP encoder")
     case("webp", ".webp", lambda p: write_pillow_animation(p, image, "webp"),
          f"project-local photographic {source_label} -> Pillow WebP animation encoder")
     case("ico", ".ico", lambda p: write_ico(p, image),
@@ -229,7 +240,12 @@ def build_cases(root: Path) -> list[tuple[str, Path, str]]:
         directory.mkdir()
         write_settings(directory)
         (directory / "provenance.txt").write_text(provenance + "\n", encoding="utf-8")
-        cases.append((name, source, provenance))
+        # The controlled production seam requires an owned fixture beneath the
+        # candidate root. Preserve original RAW bytes in this case as for the
+        # other formats, including when the BuildDir is nested under out/.
+        sample = directory / ("sample" + source.suffix)
+        shutil.copyfile(source, sample)
+        cases.append((name, sample, provenance))
     return cases
 
 
@@ -304,6 +320,7 @@ def wait_startup_settle(process, log_path: Path, sample: Path, timeout: float = 
 
 
 ANIMATION_CASES = {"gif", "png-animation", "webp"}
+WEBP_CASES = {"webp", "webp-static"}
 LOSSLESS_STATIC_CASES = {
     "bmp", "bmp-dib", "png", "tiff", "tiff-tif", "ico", "psd",
 }
@@ -543,6 +560,88 @@ def _compare_export(
     return result
 
 
+def _measure_first_frame_block(
+    name: str,
+    sample: Path,
+    case: Path,
+    block: dict,
+    animation: bool,
+    cache: object,
+) -> tuple[dict, bool, bool]:
+    """Measure the optional terminal first-frame observation.
+
+    ``firstFrameOnly`` is a decoder capability result, not an extension-wide
+    expectation.  WebP/TIFF payloads whose metadata or codec path cannot
+    provide the terminal sample are reported as FALLBACK/UNAVAILABLE, while a
+    decoder-advertised first frame gets the normal export and cache evidence.
+    The two booleans returned are (structural failure, independent reference
+    unavailable) so legacy bounded/native result handling remains unchanged.
+    """
+    status = str(block.get("status", "UNAVAILABLE"))
+    contract_applicable = bool(block.get("contractApplicable", False))
+    first_frame_only = bool(block.get("firstFrameOnly", False))
+    display_proxy = bool(block.get("displayProxy", False))
+    width = int(block.get("width", 0) or 0)
+    height = int(block.get("height", 0) or 0)
+    source_width = int(block.get("sourceWidth", 0) or 0)
+    source_height = int(block.get("sourceHeight", 0) or 0)
+    elapsed_ms = int(block.get("elapsedMs", 0) or 0)
+    family = sample.suffix.lower() in {".webp", ".tif", ".tiff"}
+    source_is_larger = source_width > width or source_height > height
+    metadata_pass = (
+        elapsed_ms >= 0 and width > 0 and height > 0 and
+        source_width >= width and source_height >= height
+    )
+    if contract_applicable:
+        metadata_pass = metadata_pass and family and first_frame_only and display_proxy and source_is_larger
+    required = status == "SUPPORTED" or contract_applicable
+    result: dict = {
+        "status": "UNAVAILABLE",
+        "observationStatus": status,
+        "contractApplicable": contract_applicable,
+        "formatFamily": family,
+        "firstFrameOnly": first_frame_only,
+        "displayProxy": display_proxy,
+        "elapsedMs": elapsed_ms,
+        "width": width,
+        "height": height,
+        "sourceWidth": source_width,
+        "sourceHeight": source_height,
+        "metadataPass": metadata_pass,
+        "sourceCmyk": bool(block.get("sourceCmyk", False)),
+        "usedEmbeddedIcc": bool(block.get("usedEmbeddedIcc", False)),
+        "ignoredBrokenIcc": bool(block.get("ignoredBrokenIcc", False)),
+    }
+    if isinstance(cache, dict):
+        result["cache"] = {
+            "store": bool(cache.get("store", False)),
+            "lookup": bool(cache.get("lookup", False)),
+            "afterFitLookup": bool(cache.get("afterFitLookup", False)),
+            "afterNativeLookup": bool(cache.get("afterNativeLookup", False)),
+            "notDowngraded": bool(cache.get("notDowngraded", False)),
+            "contractFailure": bool(cache.get("contractFailure", False)),
+        }
+    if status in {"NOT_APPLICABLE", "UNAVAILABLE"} and not block.get("srgbRawFile"):
+        result["reason"] = "decoder_first_frame_unavailable"
+        return result, required and not metadata_pass, False
+    try:
+        exported, export_info = _read_exported_bgra(case, block, "firstFrame")
+    except Exception as exc:
+        result["reason"] = f"export:{type(exc).__name__}:{exc}"
+        return result, required, False
+    try:
+        reference, _, _, decoder = _reference_frame(
+            name, sample, (exported.shape[1], exported.shape[0]), animation)
+        result.update(_compare_export(exported, export_info, reference, "firstFrame"))
+        result["reference"] = decoder
+        result["status"] = "MEASURED"
+        return result, required and not metadata_pass, False
+    except Exception as exc:
+        result["status"] = "NO_REFERENCE"
+        result["reason"] = f"reference_or_export:{type(exc).__name__}:{exc}"
+        return result, required and not metadata_pass, True
+
+
 def measure_decode_quality(name: str, sample: Path, case: Path, payload: dict) -> dict:
     """Measure exported sRGB/BGRA payloads against the independently decoded fixture.
 
@@ -686,6 +785,20 @@ def measure_decode_quality(name: str, sample: Path, case: Path, payload: dict) -
             if isinstance(block, dict) and int(block.get("frameCount", 0) or 0) != 1:
                 structural_ok = False
 
+    # Newer case15 payloads add a separate terminal first-frame export. Keep
+    # it optional for existing result.json fixtures and never require the flag
+    # on formats/codecs that report an ordinary fallback.
+    first_frame_block = payload.get("firstFrame")
+    if isinstance(first_frame_block, dict):
+        first_frame_result, first_frame_structural_failure, first_frame_reference_missing = (
+            _measure_first_frame_block(
+                name, sample, case, first_frame_block, animation,
+                payload.get("firstFrameCache"))
+        )
+        block_results["firstFrame"] = first_frame_result
+        structural_ok = structural_ok and not first_frame_structural_failure
+        reference_available = reference_available and not first_frame_reference_missing
+
     if not structural_ok:
         quality["status"] = "FAIL"
         quality["reason"] = "export_or_animation_structure"
@@ -701,7 +814,7 @@ def measure_decode_quality(name: str, sample: Path, case: Path, payload: dict) -
         quality["status"] = "PASS" if exact else "FAIL"
         if not exact:
             quality["reason"] = "lossless_native_pixel_mismatch"
-    elif name in JPEG_CASES or name == "webp":
+    elif name in JPEG_CASES or name in WEBP_CASES:
         quality["status"] = "MEASURED"
         quality["reason"] = (
             "lossy_animation_delay_observation"

@@ -50,8 +50,28 @@ void TestHeldKeyReleaseAndPrefetchPhaseSeparation() {
         "lost key release recovery retires held navigation state");
 }
 
+void TestUniformDiscreteNavigation() {
+    fasticc::BrowseNavigationState state{};
+    std::uint64_t now = 1000u;
+    // Independent down/up navigation across forward, reverse and immediate
+    // turnarounds cannot manufacture held-key autorepeat, even at 150 ms.
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int index = 0; index < 63; ++index) {
+            const int direction = pass == 1 || (pass == 2 && (index % 2)) ? -1 : 1;
+            state = fasticc::AdvanceBrowseNavigation(state, direction, now, 300u, false);
+            Check(!state.fast && !state.visualBurst,
+                "150 ms independent taps retain normal first-frame semantics");
+            Check(state.lastDirection == direction, "turnaround follows the latest intent");
+            now += 150u;
+        }
+    }
+    state = fasticc::AdvanceBrowseNavigation(state, 1, now, 300u, true);
+    Check(state.fast && state.visualBurst, "real autorepeat remains distinct from uniform taps");
+}
+
 int main() {
     TestHeldKeyReleaseAndPrefetchPhaseSeparation();
+    TestUniformDiscreteNavigation();
     using fasticc::RasterViewportReady;
     Check(RasterViewportReady(1600, 1200, 8000, 6000, 1280, 960), "Fit headroom is terminal");
     Check(!RasterViewportReady(720, 540, 8000, 6000, 1280, 960), "FastView remains fallback");

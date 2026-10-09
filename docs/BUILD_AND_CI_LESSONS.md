@@ -156,3 +156,14 @@
 - 3D Soak 的每个五分钟窗口曾将每轮观测都放入 median/P95 向量；实际窗口循环数相差最高约八倍。快时段被过度加权，窗口间吞吐变化会改变统计总体。已用确定性回归复现：低句柄状态仅占前三分之一时间、循环却快十倍时，循环中位数为 391，时间中位数为 395；交换循环速度后时间统计应保持一致。
 - 保留每轮真实加载、消费、释放 barrier、指标读取与 extrema；仅将 median/P95 统计按同一 `steady_clock` 时间网格采样。慢循环错过时间点时不复制样本补齐，不让补采突发再次改变权重；日志分别输出 cycles 与 statistics-samples，三个窗口的统计向量仍须非空。
 - 不因重分布放宽句柄 median `+2` / P95 `+4`、内存/显存阈值或增长判定，不延长 warmup 吸收晚到资源，不缩短十五分钟及三个窗口。采样回归同时检查持续多出四个句柄仍在原有失败范围；短诊断不能代替完整 Soak。
+
+## 已踩坑 14：Full 验证 targets 不保证主 EXE 已重编
+
+- `run_validation.ps1 -Mode Full` 构建 `QiewerReleaseValidationTargets` 后执行非 soak CTest；该 target 的依赖列表不包含主 `Qiewer` target。修改 `main.cpp` 或其 `.inc` 后，Full PASS 可与旧的主 EXE 同时存在。
+- GUI 行为测量与人工包交付前，必须显式构建本轮 `Qiewer` target，确认构建完成，再用同一 BuildDir 运行真实行为验证与 Deploy/Verify。验证 targets 的 PASS 不能替代主程序重编。
+
+
+## 已踩坑 15：测试样本查找依赖 build 目录深度
+
+- `QiewerDeferredPreview2DTests` 曾只在工作目录与上两层查找真实 HDR fixture。把候选放在 `out/<task>/final-build` 后，样本存在却触发 `!samplePath.empty()` 断言。
+- CTest 用 `WORKING_DIRECTORY` 明确设为仓库源目录，使真实样本查找独立于构建目录深度；不能复制假样本、跳过断言或把没有执行的解码算成 PASS。

@@ -92,8 +92,8 @@ def expected_restore_save_dialog(process, owner):
 
 
 def main() -> int:
-    if len(sys.argv) not in (3, 4):
-        print("usage: test_other_path_production.py <Qiewer.exe> <artifact-dir> [case-number]")
+    if len(sys.argv) not in (3, 4, 5):
+        print("usage: test_other_path_production.py <Qiewer.exe> <artifact-dir> [case-number] [real-handoff-sample]")
         return 2
     exe = Path(sys.argv[1]).resolve()
     root = Path(sys.argv[2]).resolve()
@@ -101,7 +101,12 @@ def main() -> int:
     if not root.is_relative_to(project):
         raise ValueError("artifacts must stay inside the project")
     root.mkdir(parents=True, exist_ok=False)
-    case = int(sys.argv[3]) if len(sys.argv) == 4 else 8
+    case = int(sys.argv[3]) if len(sys.argv) >= 4 else 8
+    if len(sys.argv) == 5:
+        case = int(sys.argv[3])
+        if case != 14:
+            raise ValueError("an alternate real sample is supported only for handoff case 14")
+    handoff_sample = Path(sys.argv[4]).resolve() if len(sys.argv) == 5 else None
     tags = {
         8: "PUBLICATION_TEST",
         9: "EDITOR_DETECTION_TEST",
@@ -143,6 +148,13 @@ def main() -> int:
         run.mkdir()
         for output_name, sample_name in fixture_sources.items():
             shutil.copyfile(samples / sample_name, run / output_name)
+        if handoff_sample:
+            # Both paths refer to the same real photographic bytes. The second
+            # path makes a real A→B→A interruption available to the UI test.
+            if not handoff_sample.is_file():
+                raise FileNotFoundError(handoff_sample)
+            shutil.copyfile(handoff_sample, run / "fruits.jpg")
+            shutil.copyfile(handoff_sample, run / "foldback.jpg")
         raw_source = Path(r"H:\照片\20260327皖南\_DSC0001.ARW") if case == 13 else None
         if raw_source:
             if not raw_source.is_file():
@@ -154,12 +166,19 @@ def main() -> int:
                       for output_name, sample_name in fixture_sources.items()) +
             (f"\nalias.ARW <- {raw_source}" if raw_source else ""),
             encoding="utf-8")
+        if handoff_sample:
+            with (run / "provenance.txt").open("a", encoding="utf-8") as evidence:
+                evidence.write(f"\nfruits.jpg, foldback.jpg <- {handoff_sample}\n")
         (run / "settings.ini").write_text(
             "[Window]\nStartMaximized=0\n[Viewing]\nUiAnimations=0\n"
             "[Session]\nOpenLastOnStartup=0\n", encoding="utf-8")
         os.environ["QIEWER_CONTROLLED_GUI_TEST"] = "1"
         os.environ["QIEWER_VERBOSE_DIAGNOSTICS"] = "1"
         os.environ["QIEWER_CONTROLLED_GUI_TEST_ROOT"] = str(run)
+        if handoff_sample:
+            # Fit proxies intentionally use a single upload. This existing
+            # benchmark mode requests Native so the real multi-chunk path runs.
+            os.environ["QIEWER_BENCHMARK_DIRECT_NATIVE"] = "1"
         if case in (12, 13):
             os.environ["QIEWER_TEST_SKIP_STARTUP_PREDECODE"] = "1"
         os.environ["TEMP"] = str(run)
@@ -194,6 +213,15 @@ def main() -> int:
             if result.value or failures or not any(
                     f"[{tag}]" in line and "COMPLETE failures=0" in line for line in text.splitlines()):
                 raise AssertionError(f"case {case}: result={result.value}\n" + "\n".join(failures))
+            if handoff_sample:
+                for assertion in (
+                    "tap settle retains real cooperative upload without a new ticket",
+                    "immediate foldback retires obsolete upload and owns the returned target",
+                    "real cooperative upload completes within bounded test",
+                ):
+                    if not any(f"[{tag}]" in line and "PASS " in line and
+                               assertion in line for line in text.splitlines()):
+                        raise AssertionError(f"real Native fixture did not exercise: {assertion}")
             tested_sample = "alias.ARW+alias.jpg" if case == 13 else name
             print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
         print(f"PASS test-created Viewer exited; artifacts={run}")

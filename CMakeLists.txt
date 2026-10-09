@@ -308,6 +308,8 @@ if(WIN32)
         src/file_associations.cpp
         src/image_decode.cpp
         src/wic_image_decode.cpp
+        src/raster_decode/webp_scaled_decode.cpp
+        src/raster_decode/tiff_sampled_decode.cpp
         src/icc_color.cpp
         src/animated_image_decode.cpp
         src/embedded_preview_decode.cpp
@@ -403,6 +405,8 @@ if(WIN32)
     endif()
 
     if(QIEWER_OPENCV_ENABLED)
+        include(cmake/raster_codecs.cmake)
+        target_link_libraries(Qiewer PRIVATE QiewerRasterWebp QiewerRasterTiff)
         target_compile_definitions(Qiewer PRIVATE FASTICC_HAVE_OPENCV=1)
         target_include_directories(Qiewer PRIVATE ${OpenCV_INCLUDE_DIRS})
         target_link_libraries(Qiewer PRIVATE ${OpenCV_LIBS})
@@ -1176,6 +1180,8 @@ else()
     target_compile_options(QiewerDeferredPreview2DTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerDeferredPreview2DTests COMMAND QiewerDeferredPreview2DTests)
+set_tests_properties(QiewerDeferredPreview2DTests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(QiewerTiledPresentationLayoutTests
     tools/tests/test_tiled_presentation_layout.cpp

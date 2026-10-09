@@ -44,6 +44,9 @@ struct PrefetchRequest {
     // navigating to. RAW may point here at its indexed same-stem camera JPEG.
     std::wstring viewportSourcePath;
     LogicalPathKey viewportSourceKey;
+    // Requested quality, not commit authority. Fit dimensions also bound the
+    // smaller first frame; this request must never count as ViewportReady work.
+    bool firstFrameRequest = false;
 };
 
 struct PrefetchInFlightState {
@@ -52,6 +55,7 @@ struct PrefetchInFlightState {
     bool sequenceProxy = false;
     bool parallelThumbnail = false;
     bool viewportReadyRequest = false;
+    bool firstFrameRequest = false;
 };
 
 struct GpuFrameEntry {
@@ -915,6 +919,7 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
         return found != prefetchInFlight_.end() && found->second.epoch == epoch &&
+            !found->second.firstFrameRequest &&
             PrefetchQualitySatisfies(found->second.maximumEdge, found->second.sequenceProxy,
                 maximumEdge, sequenceProxy);
     }
@@ -938,6 +943,13 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         const auto found = prefetchInFlight_.find(path);
         return found != prefetchInFlight_.end() && found->second.viewportReadyRequest;
+    }
+    bool IsBrowsePrefetchPathInFlight(
+        const LogicalPathKey& path, std::uint64_t epoch) const {
+        std::lock_guard<std::mutex> lock(cacheMutex_);
+        const auto found = prefetchInFlight_.find(path);
+        return found != prefetchInFlight_.end() && found->second.epoch == epoch &&
+            (found->second.viewportReadyRequest || found->second.firstFrameRequest);
     }
     bool IsSequencePrefetchFailed(const LogicalPathKey& path) const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
@@ -1342,13 +1354,19 @@ public:
         if (retry != prefetchRetryAfterTick_.end() && nowTick < retry->second) return false;
         const auto inFlight = prefetchInFlight_.find(request.key);
         if (inFlight != prefetchInFlight_.end() && inFlight->second.epoch == request.epoch &&
+            (!inFlight->second.firstFrameRequest || request.firstFrameRequest) &&
             PrefetchQualitySatisfies(inFlight->second.maximumEdge, inFlight->second.sequenceProxy,
                 request.maximumEdge, request.sequenceProxy)) return false;
         const auto queuedSatisfies = std::find_if(prefetchQueue_.begin(), prefetchQueue_.end(),
             [&](const PrefetchRequest& queued) {
                 return queued.key == request.key && queued.epoch == request.epoch &&
-                    PrefetchQualitySatisfies(queued.maximumEdge, queued.sequenceProxy,
-                        request.maximumEdge, request.sequenceProxy);
+                    // A queued Fit has not started and must yield to a newly
+                    // urgent first frame. A queued first frame stays first;
+                    // its ready continuation retries the deferred Fit demand.
+                    ((queued.firstFrameRequest && !request.firstFrameRequest) ||
+                     (queued.firstFrameRequest == request.firstFrameRequest &&
+                      PrefetchQualitySatisfies(queued.maximumEdge, queued.sequenceProxy,
+                          request.maximumEdge, request.sequenceProxy)));
             });
         if (queuedSatisfies != prefetchQueue_.end()) return false;
         prefetchQueue_.erase(std::remove_if(prefetchQueue_.begin(), prefetchQueue_.end(),
@@ -1448,7 +1466,8 @@ public:
             request.sequenceProxy,
             request.parallelThumbnail,
             request.fitViewportWidth != 0u && request.fitViewportHeight != 0u &&
-                !request.sequenceProxy};
+                !request.sequenceProxy && !request.firstFrameRequest,
+            request.firstFrameRequest && !request.sequenceProxy && !request.parallelThumbnail};
         return true;
     }
     void CompletePrefetchInFlight(const LogicalPathKey& path, std::uint64_t epoch) {
