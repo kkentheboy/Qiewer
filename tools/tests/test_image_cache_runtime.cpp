@@ -451,6 +451,47 @@ int main() {
     runtime.CompletePrefetchInFlight(taken.key, taken.epoch);
     assert(runtime.InFlightPrefetchCount() == 0u);
 
+    // A neighbour first-frame task can be adopted for browse presentation,
+    // but neither its requested Fit edge nor its viewport dimensions prove Fit.
+    taken.firstFrameRequest = true;
+    assert(runtime.TryBeginPrefetch(taken));
+    assert(runtime.IsBrowsePrefetchPathInFlight(taken.key, taken.epoch));
+    assert(!runtime.IsViewportPrefetchPathInFlight(taken.key, taken.epoch));
+    assert(!runtime.PrefetchInFlightSatisfies(taken.key, taken.epoch, 720u, false));
+    assert(!runtime.IsBrowsePrefetchPathInFlight(taken.key, taken.epoch + 1u));
+    assert(!runtime.TryBeginPrefetch(taken));
+    auto fitAfterFirst = taken;
+    fitAfterFirst.firstFrameRequest = false;
+    assert(runtime.QueuePrefetchCandidate(fitAfterFirst, false, 1u, 8u));
+    assert(runtime.PendingPrefetchCount() == 1u);
+    runtime.CompletePrefetchInFlight(taken.key, taken.epoch + 1u);
+    assert(runtime.IsBrowsePrefetchPathInFlight(taken.key, taken.epoch));
+    runtime.CompletePrefetchInFlight(taken.key, taken.epoch);
+    assert(!runtime.IsBrowsePrefetchPathInFlight(taken.key, taken.epoch));
+    fasticc::PrefetchRequest fitTaken;
+    assert(runtime.WaitTakePrefetch(fitTaken,
+        [](const fasticc::PrefetchRequest&) { return false; },
+        [](const fasticc::PrefetchRequest&) { return true; }));
+    assert(!fitTaken.firstFrameRequest && runtime.TryBeginPrefetch(fitTaken));
+    assert(runtime.IsViewportPrefetchPathInFlight(fitTaken.key, fitTaken.epoch));
+    assert(!runtime.QueuePrefetchCandidate(taken, false, 2u, 8u));
+    runtime.CompletePrefetchInFlight(fitTaken.key, fitTaken.epoch);
+
+    // A Fit that has not started yields its queue slot to an urgent first
+    // frame. Repeated Fit scheduling cannot replace that queued first frame.
+    assert(runtime.QueuePrefetchCandidate(fitAfterFirst, false, 3u, 8u));
+    assert(runtime.QueuePrefetchCandidate(taken, false, 4u, 8u));
+    assert(runtime.PendingPrefetchCount() == 1u);
+    assert(!runtime.QueuePrefetchCandidate(fitAfterFirst, false, 5u, 8u));
+    auto largerFitAfterFirst = fitAfterFirst;
+    largerFitAfterFirst.maximumEdge = 1440u;
+    assert(!runtime.QueuePrefetchCandidate(largerFitAfterFirst, false, 6u, 8u));
+    fasticc::PrefetchRequest urgentFirst;
+    assert(runtime.WaitTakePrefetch(urgentFirst,
+        [](const fasticc::PrefetchRequest&) { return false; },
+        [](const fasticc::PrefetchRequest&) { return true; }));
+    assert(urgentFirst.firstFrameRequest);
+
     // Visible thumbnail failures get five retries and become terminal on six.
     for (unsigned attempt = 0; attempt < 5u; ++attempt) {
         assert(runtime.RecordPrefetchFailure(K(L"retry"), taken.epoch, false, true, attempt * 3000u));

@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import subprocess
 
 root = Path(__file__).resolve().parents[1]
 main = (root / 'src' / 'main.cpp').read_text(encoding='utf-8')
@@ -78,8 +79,9 @@ need('UINT* containerOrientation = nullptr' in raw_worker_header and
      'RAW first-frame orientation still reopens the container through WIC instead of the embedded-preview TIFF scan')
 
 # A selected target already decoding in prefetch still needs an immediate visual
-# fallback. If cheap sources are exhausted, foreground ownership replaces the
-# background handoff rather than waiting for an arbitrary miss timeout.
+# fallback. If cheap sources are exhausted, retain the exact in-flight target
+# handoff while it is still making progress; only a terminal/retired handoff
+# may transfer ownership to the unique foreground fallback.
 need('kMessageNavigationFirstFrameUnavailable = WM_APP + 81' in main and
      'request.firstFrameFallback &&' in main and
      'kMessageNavigationFirstFrameUnavailable' in main and
@@ -96,22 +98,25 @@ first_frame_unavailable_end = main.find('case kMessagePrefetchFailed:', first_fr
 first_frame_unavailable = main[first_frame_unavailable_start:first_frame_unavailable_end] if (
     first_frame_unavailable_start >= 0 and first_frame_unavailable_end > first_frame_unavailable_start) else ''
 need(first_frame_unavailable and
-     'if (navigationTapSettlePending_) {' in first_frame_unavailable and
-     'cheap-first-frame-unavailable deferred-to-tap-settle' in first_frame_unavailable and
-     first_frame_unavailable.find('if (navigationTapSettlePending_) {') <
+     'IsBrowsePrefetchPathInFlight(' in first_frame_unavailable and
+     'cheap-first-frame-unavailable retain-in-flight' in first_frame_unavailable and
+     'ClearNavigationPrefetchHandoff();' in first_frame_unavailable and
+     'LoadCurrent(false, false);' in first_frame_unavailable and
+     first_frame_unavailable.find('cheap-first-frame-unavailable retain-in-flight') <
          first_frame_unavailable.find('ClearNavigationPrefetchHandoff();'),
-     'cheap first-frame miss can bypass rapid-tap settle and steal foreground ownership')
+     'cheap first-frame miss must retain a still-current prefetch handoff and otherwise use the unique foreground fallback')
 
 prefetch_failed_start = main.find('void HandlePrefetchFailed()')
 prefetch_failed_end = main.find('void ToggleSequencePlayback()', prefetch_failed_start)
 prefetch_failed = main[prefetch_failed_start:prefetch_failed_end] if (
     prefetch_failed_start >= 0 and prefetch_failed_end > prefetch_failed_start) else ''
 need(prefetch_failed and
-     'if (navigationTapSettlePending_) {' in prefetch_failed and
-     'prefetch-failed deferred-to-tap-settle' in prefetch_failed and
-     prefetch_failed.find('if (navigationTapSettlePending_) {') <
-         prefetch_failed.find('ClearNavigationPrefetchHandoff();'),
-     'prefetch failure can bypass rapid-tap settle and steal foreground ownership')
+     'IsBrowsePrefetchPathInFlight(' in prefetch_failed and
+     'LoadCurrent(false, false);' in prefetch_failed and
+     'ClearNavigationPrefetchHandoff();' in prefetch_failed and
+     'if (navigationTapSettlePending_) {' not in prefetch_failed and
+     'prefetch-failed deferred-to-tap-settle' not in prefetch_failed,
+     'prefetch failure must fall back immediately after the exact handoff retires')
 need(main.count('TryCommitNavigationPrefetchHandoff()') >= 4 and
      'Failure/retirement notification can race a successful cache publish.' in main and
      'The worker may have completed and published the' in main,
@@ -414,7 +419,7 @@ if settle_timer_start < 0 or settle_timer_end < 0:
 else:
     settle_timer = main[settle_timer_start:settle_timer_end]
     settle_safe_prefetch = settle_timer.find(
-        'if (!finalTargetNeedsForeground && !currentPresentationRunning) {')
+        'if (!finalTargetNeedsForeground && !currentTargetWorkRunning) {')
     need(settle_safe_prefetch >= 0 and
          'QueueAdjacentPrefetch();' not in settle_timer[:settle_safe_prefetch] and
          'QueueAdjacentPrefetch();' in settle_timer[settle_safe_prefetch:],
@@ -813,7 +818,7 @@ commit_present = main[commit_present_start:commit_present_end] if (
     commit_present_start >= 0 and commit_present_end > commit_present_start) else ''
 need(commit_present and
      'L"NAV_PRESENT"' in commit_present and
-     'L"elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in commit_present and
+     'L" elapsedMs=" + std::to_wstring(NavigationInputElapsedMs())' in commit_present and
      'L" gpuCache=" + std::to_wstring(usedNormalGpuCache ? 1 : 0)' in commit_present,
      'NAV_PRESENT is not emitted from the authoritative bitmap-commit point')
 need('imageCache_.SetCurrentCachePath(LogicalCacheKey(displayedPath));' in commit_present,
@@ -884,26 +889,37 @@ need(navigate_block and
      'kDiscreteTapBurstSettleMs' in navigate_block and
      'navigationTapSettlePending_ = rapidDiscreteTap;' in navigate_block and
      'PathologicalProgressiveCmykJpeg(files_[currentIndex_])' not in navigate_block and
-     'LoadCurrent(false, true, navigationTapSettlePending_, true);' in navigate_block,
-     'rapid manual taps are not coalesced or normal JPEG taps still pay an eager header probe')
+     'LoadCurrent(false, true, false, true);' in navigate_block,
+     'rapid manual taps must keep only the short settle policy and start the target foreground path immediately')
 
 settle = main.find('if (wParam == kBrowseSettleTimerId)')
-settle_block = main[settle:settle + 4800] if settle >= 0 else ''
+settle_end = main.find('if (wParam == kInitialPathFeedbackTimerId)', settle)
+settle_block = main[settle:settle_end] if settle >= 0 and settle_end > settle else ''
+settle_compact = ' '.join(settle_block.split())
 if settle < 0 or 'LoadCurrent(true);' not in settle_block:
     failures.append('settle boundary does not request the exact latest target')
 else:
-    need('fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire) ==' in settle_block and
+    need('const bool currentForegroundDecodeRunning = IsCurrentForegroundDecode();' in settle_block and
+         'const bool currentTargetWorkRunning = currentPresentationRunning || currentForegroundDecodeRunning || NavigationPrefetchHandoffCurrent();' in settle_compact and
+         'fastBrowseFeedbackActiveGeneration_.load(std::memory_order_acquire) ==' in settle_block and
          'imageLoad_.CurrentGeneration()' in settle_block and
          'settleNow - navigationFeedbackMissStartedAt_ < 600u' in settle_block and
          'ArmBrowseSettleTimer(80u);' in settle_block and
-         'InvalidateFastBrowseFeedbackSession();' in settle_block and
          'LoadCurrent(true);' in settle_block,
-         'settle boundary must briefly preserve only the current bounded decode before foreground fallback')
+         'settle boundary must preserve current foreground/decode/prefetch work before foreground fallback')
     need('const bool tapSettlePending = navigationTapSettlePending_;' in settle_block and
-         'const bool tapFinalNeedsForeground =' in settle_block and
+         'const bool tapFinalNeedsForeground = tapSettlePending && !currentTargetWorkRunning' in settle_block and
+         'const bool heldFinalNeedsForeground = settledHeldFast && !currentTargetWorkRunning' in settle_block and
          'if (settledHeldFast) LoadCurrent(true);' in settle_block and
          'else LoadCurrent(false);' in settle_block,
-         'discrete-tap settle does not resolve only the final target through normal ViewportReady')
+         'discrete-tap settle does not restart a still-current target task')
+    invalidate_feedback = settle_block.find('InvalidateFastBrowseFeedbackSession();')
+    invalidate_guard = settle_block[max(0, invalidate_feedback - 700):invalidate_feedback] if invalidate_feedback >= 0 else ''
+    need(invalidate_feedback >= 0 and
+         'fastBrowseFeedbackActiveGeneration_' in invalidate_guard and
+         'navigationAwaitingNewFrame_' in invalidate_guard and
+         'if (!' in invalidate_guard,
+         'settle invalidates the current first-frame feedback before its generation/path can commit')
     need('bool finalTargetFastFallback = false' in load and
          'bool allowPrefetchHandoff = true' in load and
          '(navigationState_.fast || finalTargetFastFallback) && !allowSequenceProxy' in load,
@@ -914,7 +930,7 @@ else:
          'PathologicalProgressiveCmykJpeg(path)' in load and
          'ArmBrowseSettleTimer(kPathologicalJpegTapSettleMs);' in load and
          'L"NAV_TAP_SETTLE_DEFER"' in load,
-         'rapid taps or slow progressive-CMYK cache misses can still launch heavy decode before quiet settle')
+         'pathological progressive-CMYK JPEG retains its explicit measured deferral')
 
 # A decoded native/detail result remains data until the view has stayed unchanged
 # for the complete 200 ms settle window. The retained result must still pass the
@@ -1117,6 +1133,12 @@ need('std::shared_ptr<DecodedImage> GetCachedRawFirstFrame(' in main and
      'LookupInteractiveDisplayProxy(cacheKey, currentIdentity)' in main and
      'CanReuseRawPreview(' in main,
      'RAW first-frame cache helper must reuse only trusted retained preview authority')
+
+benchmark_check = subprocess.run(
+    [sys.executable, str(root / 'tools' / 'benchmark_navigation_sla.py'), '--self-test'],
+    capture_output=True, text=True)
+need(benchmark_check.returncode == 0,
+     'navigation benchmark correlation self-test failed: ' + benchmark_check.stdout + benchmark_check.stderr)
 
 if failures:
     print('ASYNC NAVIGATION CONTRACT FAILED')

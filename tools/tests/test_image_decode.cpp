@@ -16,6 +16,20 @@
 namespace {
 
 int failures = 0;
+std::vector<std::wstring> phaseEvents;
+bool phaseObserverFailed = false;
+
+void ObserveStructuredPhase(const wchar_t* category, const std::wstring& message) noexcept {
+    try {
+        if (std::wstring(category) != L"STRUCTURED_EDIT_PHASE") phaseObserverFailed = true;
+        // Diagnostic consumers may query the aggregate; emission must not hold
+        // that aggregate's mutex or turn observation into a deadlock.
+        (void)fasticc::PerformanceMetrics::Global().FormatSummary();
+        phaseEvents.push_back(message);
+    } catch (...) {
+        phaseObserverFailed = true;
+    }
+}
 #define CHECK(condition) do { if (!(condition)) { \
     std::cerr << "CHECK failed at line " << __LINE__ << ": " #condition "\n"; ++failures; } } while (false)
 
@@ -247,8 +261,7 @@ int main() {
         CHECK(multiCoordinator.Snapshot().empty());
     }
 
-    // Metrics vocabulary is frozen here for later RAW/PSD/AI/Region/IPC and
-    // LargeRaster instrumentation. Recording remains opt-in at the actual owner.
+    // Recording remains opt-in at the actual owner.
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::RawPreviewDecode, 1.0);
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::PsdPreviewDecode, 2.0);
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::AiPreviewDecode, 3.0);
@@ -257,6 +270,25 @@ int main() {
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterFirstVisible, 6.0);
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterViewportReady, 7.0);
     PerformanceMetrics::Global().RecordMilliseconds(PerformanceStage::LargeRasterFullUpgrade, 8.0);
+    PerformanceMetrics::Global().SetEventSink(ObserveStructuredPhase);
+    {
+        ScopedPerformanceStage phase(PerformanceStage::PsdTextInput,
+            L"session=3 request=7 layer=2 revision=11");
+    }
+    CHECK(!phaseObserverFailed && phaseEvents.size() == 2u);
+    if (phaseEvents.size() == 2u) {
+        CHECK(phaseEvents.front().find(L"event=begin") != std::wstring::npos);
+        CHECK(phaseEvents.back().find(L"event=end") != std::wstring::npos);
+        for (const auto& event : phaseEvents) {
+            CHECK(event.find(L"session=3 request=7 layer=2 revision=11") != std::wstring::npos);
+            CHECK(event.find(L"pid=") != std::wstring::npos && event.find(L"tid=") != std::wstring::npos);
+        }
+    }
+    PerformanceMetrics::Global().SetEventSink(nullptr);
+    {
+        ScopedPerformanceStage phase(PerformanceStage::AiOpen, L"session=4");
+    }
+    CHECK(phaseEvents.size() == 2u);
     const std::wstring metricsSummary = PerformanceMetrics::Global().FormatSummary();
     CHECK(metricsSummary.find(L"raw_preview_decode{") != std::wstring::npos);
     CHECK(metricsSummary.find(L"psd_preview_decode{") != std::wstring::npos);

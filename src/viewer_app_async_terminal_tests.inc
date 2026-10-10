@@ -533,6 +533,20 @@
                 imageCache_.IsViewportPrefetchPathInFlight(sampleKey, handoffEpoch),
             L"handoff owns the exact current generation and prefetch epoch");
 
+        navigationTapSettlePending_ = true;
+        navigationHeldKey_ = 0;
+        WndProc(WM_TIMER, kBrowseSettleTimerId, 0);
+        check(imageLoad_.CurrentGeneration() == handoffGeneration &&
+                NavigationPrefetchHandoffCurrent() &&
+                imageCache_.IsViewportPrefetchPathInFlight(sampleKey, handoffEpoch),
+            L"tap settle retains the exact real in-flight prefetch handoff");
+        WndProc(kMessageNavigationFirstFrameUnavailable,
+            static_cast<WPARAM>(handoffGeneration), 0);
+        check(imageLoad_.CurrentGeneration() == handoffGeneration &&
+                NavigationPrefetchHandoffCurrent() &&
+                imageCache_.IsViewportPrefetchPathInFlight(sampleKey, handoffEpoch),
+            L"cheap first-frame miss does not restart the real exact-target producer");
+
         CancelSpeculativePrefetch();
         controlledPrefetchAliasPause_.store(false, std::memory_order_release);
         check(waitFor([&]() {
@@ -547,6 +561,18 @@
                 imageLoad_.CurrentGeneration() > beforeFallbackGeneration &&
                 imageLoad_.IsForegroundActive(),
             L"WM_TIMER 129 clears retired handoff and restarts foreground load owner");
+
+        const std::uint64_t fallbackGeneration = imageLoad_.CurrentGeneration();
+        const auto fallbackTicket = viewerPipeline_.Snapshot(
+            fasticc::ViewerPipelineLane::Foreground);
+        navigationTapSettlePending_ = true;
+        navigationHeldKey_ = 0;
+        WndProc(WM_TIMER, kBrowseSettleTimerId, 0);
+        check(IsCurrentForegroundDecode() &&
+                imageLoad_.CurrentGeneration() == fallbackGeneration &&
+                viewerPipeline_.Snapshot(fasticc::ViewerPipelineLane::Foreground).generation ==
+                    fallbackTicket.generation,
+            L"tap settle retains foreground decode or its posted result without a new ticket");
 
         // Put the same real decoded payload back in the CPU cache and run the
         // timer's re-probe path. Generation must remain unchanged and the exact
@@ -572,13 +598,68 @@
             navigationActiveSerial_ = std::max<std::uint64_t>(navigationActiveSerial_ + 1u, 1u);
             navigationTapSettlePending_ = false;
             ArmNavigationFeedbackMissWatch();
-            WndProc(WM_TIMER, kNavigationFeedbackMissTimerId, 0);
+            // The real small fixture commits in one upload. An optional larger
+            // Native fixture exercises the same handoff with a cold GPU entry.
+            RemoveGpuFrameCacheEntry(currentPath);
+            const bool nativeUploadFixture = ShouldUseCooperativePresentation(originalCachedPayload);
+            if (nativeUploadFixture) {
+                // Oversized Native is intentionally ineligible for the bounded
+                // prefetch lookup. Exercise its production presentation entry
+                // directly; the small fixture above/below retains timer reprobe.
+                ClearNavigationPrefetchHandoff();
+                DisplayLoadedImage(originalCachedPayload, &sampleIdentity);
+                check(IsCurrentPendingForeground(), L"real Native payload starts cooperative presentation");
+            } else {
+                WndProc(WM_TIMER, kNavigationFeedbackMissTimerId, 0);
+            }
+            std::uint64_t expectedCommitGeneration = cachedGeneration;
+            if (IsCurrentPendingForeground()) {
+                const auto uploadTicket = pendingForeground_.ticket.generation;
+                navigationTapSettlePending_ = true;
+                navigationHeldKey_ = 0;
+                WndProc(WM_TIMER, kBrowseSettleTimerId, 0);
+                check(IsCurrentPendingForeground() &&
+                        pendingForeground_.ticket.generation == uploadTicket &&
+                        imageLoad_.CurrentGeneration() == cachedGeneration,
+                    L"tap settle retains real cooperative upload without a new ticket");
+                if (files_.size() > 1u) {
+                    Navigate(1);
+                    const auto nextInputStarted = navigationInputStartedAt_;
+                    const auto nextInputQpc = navigationInputQpc_;
+                    // A previous target can still have its first draw pending
+                    // when the next navigation arrives. Its repaint must not
+                    // consume the new target's timing/EndDraw acknowledgement.
+                    check(!currentImageMatchesSource_ && nextInputStarted != 0u,
+                        L"next target awaits its own pixels while old presentation is retained");
+                    firstDrawPending_ = true;
+                    firstDrawPresentationSerial_ = presentationSerial_;
+                    InvalidateImagePresentation();
+                    UpdateWindow(hwnd_);
+                    check(navigationInputStartedAt_ == nextInputStarted &&
+                            navigationInputQpc_ == nextInputQpc && navigationTargetVisualAckPending_,
+                        L"old first redraw preserves new target timing and pending visual ACK");
+                    Navigate(-1);
+                    check(SamePath(CurrentSourcePath(), currentPath) &&
+                            imageLoad_.CurrentGeneration() > cachedGeneration &&
+                            (!pendingForeground_.active ||
+                                pendingForeground_.ticket.generation != uploadTicket),
+                        L"immediate foldback retires obsolete upload and owns the returned target");
+                    expectedCommitGeneration = imageLoad_.CurrentGeneration();
+                }
+                const ULONGLONG uploadDeadline = GetTickCount64() + 5000u;
+                while (IsCurrentPendingForeground() && GetTickCount64() < uploadDeadline) {
+                    WndProc(WM_TIMER, kCooperativePresentationTimerId, 0);
+                }
+                check(!IsCurrentPendingForeground(), L"real cooperative upload completes within bounded test");
+            }
             check(!NavigationPrefetchHandoffCurrent() &&
-                    imageLoad_.CurrentGeneration() == cachedGeneration &&
+                    imageLoad_.CurrentGeneration() == expectedCommitGeneration &&
                     currentImageMatchesSource_ &&
                     SamePath(displayedSourceIdentityPath_, currentPath) &&
                     currentImage_ == originalCachedPayload,
-                L"WM_TIMER 129 commits cached payload without a second decode");
+                nativeUploadFixture
+                    ? L"Native upload and foldback commit the cached payload without a second decode"
+                    : L"WM_TIMER 129 commits cached payload without a second decode");
         }
 
         // Exercise production WM_KEYUP, settle-timer, and focus-loss recovery.

@@ -2110,7 +2110,13 @@ def main() -> int:
     if "operationMenu ? 238 : 225" not in popup_4528:
         failures.append("4.5.28 context popup was not reduced by about 25 percent")
     glyph_4528 = extract_function(main_cpp, "void DrawToolbarGlyph(")
-    if "Gdiplus::SmoothingModeAntiAlias" not in glyph_4528 or "High-DPI anti-aliased vector folder" not in glyph_4528:
+    # Native vector supersampling preserves the antialiasing requirement while
+    # avoiding the measured process-wide GDI+ decoder/toolbar contention.
+    if any(token not in glyph_4528 for token in (
+        "constexpr int kSupersample = 4", "HALFTONE", "ExtCreatePen",
+        "id == kButtonOpen", "SetMapMode(supersampledDc, MM_TEXT)",
+        "DeleteObject(supersampledBitmap)", "DeleteDC(supersampledDc)",
+    )):
         failures.append("4.5.28 open-folder glyph is not using anti-aliased vector drawing")
 
     # 4.5.29 PNG/AI/editor-routing/startup transaction regressions.

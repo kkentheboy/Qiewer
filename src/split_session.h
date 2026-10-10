@@ -14,6 +14,9 @@ std::vector<SplitRect> BuildSplitRects(
     const std::vector<SplitBoundary>& boundaries,
     int safetyInset = 0);
 
+// True only for a valid, fully opaque, exactly black or white export rectangle.
+bool IsSolidBlackOrWhiteSplitRect(const SplitImageView& image, const SplitRect& rect) noexcept;
+
 class SplitSession {
 public:
     void Reset(const SplitDetectionResult& result);
@@ -21,6 +24,14 @@ public:
 
     const SplitDetectionResult& Detection() const noexcept { return detection_; }
     const std::vector<SplitBoundary>& Boundaries() const noexcept { return detection_.boundaries; }
+
+    // Explicit selection is owned here. Hover-based actions resolve a current
+    // index in the UI and mutate geometry through this same session owner.
+    std::optional<std::size_t> SelectedBoundary() const noexcept;
+    bool HasSelectedBoundary() const noexcept { return SelectedBoundary().has_value(); }
+    bool SelectBoundary(std::size_t index);
+    void ClearSelection() noexcept { selectedBoundary_.reset(); }
+    bool DeleteSelectedBoundary();
 
     bool ManualEdited() const noexcept { return manualEdited_; }
 
@@ -42,10 +53,12 @@ private:
     };
 
     void PushUndo();
-    void Normalize();
+    std::optional<SplitBoundary> SelectedBoundaryValue() const noexcept;
+    void Normalize(std::optional<SplitBoundary> selectionHint, bool allowMergedSelection);
 
     SplitDetectionResult detection_{};
     bool manualEdited_ = false;
+    std::optional<std::size_t> selectedBoundary_;
     std::vector<Snapshot> undo_;
 };
 

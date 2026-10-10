@@ -172,9 +172,11 @@ DeleteActionTarget ResolveDeleteTarget(const DeleteContext& ctx) noexcept {
         return DeleteActionTarget::None;
     }
     if (ctx.splitActive) {
-        // Split has no explicit persistent delete selection today. Hover is a
-        // presentation state, not an authoritative Delete target.
-        return DeleteActionTarget::None;
+        // Split resolves its hovered or selected line before entering this policy.
+        // With no valid line target, Delete never falls through to the source.
+        return ctx.splitHasBoundaryTarget
+            ? DeleteActionTarget::SplitBoundary
+            : DeleteActionTarget::None;
     }
     if (ctx.thumbnailBrowserVisible) {
         if (ctx.thumbnailHasSelection) {

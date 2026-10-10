@@ -5,6 +5,8 @@
 #include <shlobj.h>
 
 #include <atomic>
+#include <deque>
+#include <cwchar>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
@@ -31,6 +33,31 @@ std::atomic<bool> gInstalled{false};
 std::wstring gLogFolder;
 HANDLE gLogFile = INVALID_HANDLE_VALUE;
 std::wstring gLogFilePath;
+
+// Controlled timing evidence must survive short cross-thread log contention.
+// Keep a bounded per-thread queue; no wait, worker, global scheduler or crash-
+// time blocking acquisition is introduced. Normal diagnostics remain best-effort.
+thread_local std::deque<std::string> gPendingTimingLines;
+thread_local std::size_t gPendingTimingBytes = 0u;
+
+bool IsControlledTimingCategory(const wchar_t* category) noexcept {
+    static const bool controlled = []() noexcept {
+        wchar_t value[8]{};
+        return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", value, 8u) > 0u && value[0] == L'1';
+    }();
+    if (!controlled || !category) return false;
+    return std::wcsncmp(category, L"NAV_", 4u) == 0 ||
+        std::wcscmp(category, L"VIEWPORT_READY") == 0 ||
+        std::wcscmp(category, L"NATIVE_COMMIT") == 0;
+}
+
+void RetainTimingLine(std::string line) {
+    constexpr std::size_t maximumBytes = 1024u * 1024u;
+    if (gPendingTimingLines.size() >= 256u ||
+        line.size() > maximumBytes - gPendingTimingBytes) return;
+    gPendingTimingLines.emplace_back(std::move(line));
+    gPendingTimingBytes += gPendingTimingLines.back().size();
+}
 
 std::wstring ResolveLogFolder() {
     // Startup no longer primes the diagnostics path, so first-use can happen on
@@ -201,7 +228,13 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
         // Never block in diagnostics. If a fault occurs while this thread already
         // owns the SRW lock, a blocking reacquire from CrashFilter would deadlock.
         // Dropping one diagnostic line is safer than hanging the process forever.
-        if (!TryAcquireSRWLockExclusive(&gLogLock)) return;
+        if (!TryAcquireSRWLockExclusive(&gLogLock)) {
+            if (IsControlledTimingCategory(category)) RetainTimingLine(std::move(utf8));
+            return;
+        }
+        struct LockRelease {
+            ~LockRelease() { ReleaseSRWLockExclusive(&gLogLock); }
+        } lockRelease;
         // Keep one append handle for the process lifetime. Verbose navigation
         // diagnostics are emitted several times per frame; opening and closing the
         // log for every line made the diagnostics path itself part of input latency.
@@ -215,6 +248,20 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
             gLogFilePath = gLogFile != INVALID_HANDLE_VALUE ? path : std::wstring{};
         }
         if (gLogFile != INVALID_HANDLE_VALUE) {
+            while (!gPendingTimingLines.empty()) {
+                const auto& pending = gPendingTimingLines.front();
+                DWORD pendingWritten = 0u;
+                if (!WriteFile(gLogFile, pending.data(), static_cast<DWORD>(pending.size()), &pendingWritten, nullptr) ||
+                    pendingWritten != pending.size()) {
+                    CloseHandle(gLogFile);
+                    gLogFile = INVALID_HANDLE_VALUE;
+                    break;
+                }
+                gPendingTimingBytes -= pending.size();
+                gPendingTimingLines.pop_front();
+            }
+        }
+        if (gLogFile != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
             if (!WriteFile(gLogFile, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr)) {
                 CloseHandle(gLogFile);
@@ -222,7 +269,6 @@ void AppendDiagnosticLog(const wchar_t* category, const std::wstring& message) n
                 gLogFilePath.clear();
             }
         }
-        ReleaseSRWLockExclusive(&gLogLock);
     } catch (...) {
         // Diagnostics must never be able to crash the viewer.
     }

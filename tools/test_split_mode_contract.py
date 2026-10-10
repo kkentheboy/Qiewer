@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +47,7 @@ need("DetectLongImageSplit(view)" in ui, "long-image re-detection is not wired")
 need("DetectWideImageSplit(view)" in ui, "wide-image re-detection is not wired")
 confirm_export = section(ui, "void ConfirmSplitExport()", "void HandleSplitExportReady(")
 preview_rects = section(split_session, "std::vector<SplitRect> SplitSession::PreviewRects() const", "std::vector<SplitRect> SplitSession::ExportRects(")
-export_rects = section(split_session, "std::vector<SplitRect> SplitSession::ExportRects(", "void SplitSession::Normalize()")
+export_rects = section(split_session, "std::vector<SplitRect> SplitSession::ExportRects(", "void SplitSession::Normalize(")
 build_rects = section(split_session, "std::vector<SplitRect> BuildSplitRects(", "void SplitSession::Reset(")
 need("splitSession_.PreviewRects()" in confirm_export and "splitSession_.ExportRects(1)" in confirm_export and
      "ResolveLongExportBoundaries(" not in confirm_export,
@@ -58,7 +59,7 @@ need("detection_.boundaries, 0" in preview_rects and
      "preview/export no longer share session boundaries with the required 1px safety inset")
 need("const float hit = UiF(20.0f);" in ui,
      "manual-boundary wide hit target regressed")
-need("CommitDraggedBoundary(\n                *splitDragBoundaryIndex_, splitDragBefore_, splitDragPreview_)" in ui,
+need(re.search(r"CommitDraggedBoundary\(\s*\*splitDragBoundaryIndex_,\s*splitDragBefore_,\s*splitDragPreview_\)", ui) is not None,
      "manual guide dragging still snaps away from the pointer")
 need('CreateOwnerButton(L"长图"' in ui and 'CreateOwnerButton(L"横图"' in ui and
      'CreateOwnerButton(L"宫格"' in ui and

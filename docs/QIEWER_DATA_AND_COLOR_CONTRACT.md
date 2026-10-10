@@ -85,6 +85,27 @@ For IPC, `CanCommit(received,current)` is true only for a nonzero equal tag. Pas
 
 ## 6. Canonical color direction
 
+Bounded WebP decoder scaling produces premultiplied source PBGRA, before the
+existing WIC metadata-based embedded-profile/orientation and monitor transforms.
+Static lossy/lossless decoding still parses the required compressed stream;
+output scaling is not source-region decoding. Animation, mismatched metadata or
+unsupported inputs retain the existing decoder route.
+TIFF browse sampling accepts only validated contiguous 8-bit RGB or CMYK strips
+with supported compression and no extra samples. It preserves raw RGB/CMYK for
+the existing input transform; it never interprets CMYK as RGB or bypasses ICC.
+Selected source rows span the entire image. One-strip TIFF necessarily inflates
+the entire strip. These approximate first frames retain original dimensions and
+`firstFrameOnly` provenance and cannot satisfy Fit quality, even on a small window;
+settled Fit and explicit Native use the normal quality paths.
+
+When WIC scaling changes an oriented 32bpp CMYK source to PBGRA, the viewer
+uses the validated embedded CMYK profile to transform the lazy source to sRGB
+PBGRA before scaling. Only target-size pixels are copied; this route does not
+advertise partial source decode. Native CMYK, CMYK alpha and the existing
+default-profile/manual fallback retain their current paths. An absent, broken
+or unsupported embedded profile cannot authorize the scaler's implicit color
+conversion and still uses the existing decoder fallback.
+
 ```text
 Source metadata / camera data
   -> Input Transform

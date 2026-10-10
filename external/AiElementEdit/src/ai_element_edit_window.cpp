@@ -11,6 +11,7 @@
 #include <objbase.h>
 
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/performance_metrics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -86,6 +87,82 @@ int RectWidthInt(const RECT& rect) noexcept {
 }
 int RectHeightInt(const RECT& rect) noexcept {
     return static_cast<int>(rect.bottom - rect.top);
+}
+
+std::size_t AiSnapshotElementCount(const AiDocumentSnapshot& snapshot) noexcept {
+    std::size_t count = 0;
+    for (const auto& page : snapshot.pages) count += page.elements.size();
+    return count;
+}
+
+std::wstring AiMetricContext(std::uint64_t sessionGeneration, const wchar_t* phase,
+    std::uint64_t renderGeneration = 0, std::uint32_t pageIndex = 0,
+    std::size_t pages = 0, std::uint32_t width = 0, std::uint32_t height = 0,
+    std::size_t elements = 0, std::uint32_t dpi = 0,
+    std::uint32_t viewX = 0, std::uint32_t viewY = 0,
+    std::uint32_t viewWidth = 0, std::uint32_t viewHeight = 0) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    try {
+        std::wstring context = L"session=";
+        context += std::to_wstring(sessionGeneration);
+        context += L" phase=";
+        context += phase;
+        context += L" render=";
+        context += std::to_wstring(renderGeneration);
+        context += L" page=";
+        context += std::to_wstring(pageIndex);
+        context += L" pages=";
+        context += std::to_wstring(pages);
+        context += L" width=";
+        context += std::to_wstring(width);
+        context += L" height=";
+        context += std::to_wstring(height);
+        context += L" elements=";
+        context += std::to_wstring(elements);
+        context += L" dpi=";
+        context += std::to_wstring(dpi);
+        context += L" view_x=";
+        context += std::to_wstring(viewX);
+        context += L" view_y=";
+        context += std::to_wstring(viewY);
+        context += L" view_width=";
+        context += std::to_wstring(viewWidth);
+        context += L" view_height=";
+        context += std::to_wstring(viewHeight);
+        return context;
+    } catch (...) {
+        return {};
+    }
+}
+
+std::wstring AiMetricContextAppend(std::wstring_view input, std::uint64_t currentSession,
+    std::uint32_t currentPage = 0, bool includePage = false,
+    std::uint64_t currentRender = 0, bool includeRender = false,
+    std::uint64_t resultTransaction = 0, std::uint64_t pendingTransaction = 0,
+    bool includeTransform = false) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    try {
+        std::wstring context(input);
+        context += L" current_session=";
+        context += std::to_wstring(currentSession);
+        if (includePage) {
+            context += L" current_page=";
+            context += std::to_wstring(currentPage);
+        }
+        if (includeRender) {
+            context += L" current_render=";
+            context += std::to_wstring(currentRender);
+        }
+        if (includeTransform) {
+            context += L" result_transaction=";
+            context += std::to_wstring(resultTransaction);
+            context += L" pending_transaction=";
+            context += std::to_wstring(pendingTransaction);
+        }
+        return context;
+    } catch (...) {
+        return {};
+    }
 }
 
 enum class ToolMode {
@@ -582,9 +659,14 @@ AiRectF UnionRect(AiRectF a, const AiRectF& b) {
 
 void RebuildHitGridForPage(WorkspaceState& s, std::size_t pageIndex) {
     if (pageIndex >= s.snapshot.pages.size()) return;
+    const auto& page=s.snapshot.pages[pageIndex];
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiHitGrid,
+        AiMetricContext(s.generation, L"hit_grid", 0,
+            static_cast<std::uint32_t>(pageIndex), s.snapshot.pages.size(), 0, 0,
+            page.elements.size()));
     if (s.hitGridByPage.size() != s.snapshot.pages.size()) s.hitGridByPage.resize(s.snapshot.pages.size());
     HitGrid grid;
-    const auto& page=s.snapshot.pages[pageIndex];
     grid.coordinateBounds = SnapshotArtboardBounds(page);
     for (const auto& element : page.elements) grid.coordinateBounds = UnionRect(grid.coordinateBounds, element.bounds);
     const double coordinateWidth = grid.coordinateBounds.right - grid.coordinateBounds.left;
@@ -619,6 +701,10 @@ void RebuildHitGridForPage(WorkspaceState& s, std::size_t pageIndex) {
 }
 
 void RebuildElementIndex(WorkspaceState& s) {
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiElementIndex,
+        AiMetricContext(s.generation, L"index_rebuild", 0, s.pageIndex,
+            s.snapshot.pages.size(), 0, 0, AiSnapshotElementCount(s.snapshot)));
     s.elementIndexByPage.clear();
     s.elementIndexByPage.resize(s.snapshot.pages.size());
     s.childrenByPage.clear();
@@ -961,6 +1047,11 @@ void InsertTreeOverflowHint(WorkspaceState& s, HTREEITEM parent, std::size_t rem
 
 void MaterializeTreeChildren(WorkspaceState& s, std::uint64_t parentId, HTREEITEM parentItem) {
     if (s.treeFilterActive || s.pageIndex>=s.childrenByPage.size()) return;
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiTree,
+        AiMetricContext(s.generation, L"tree_expand", 0, s.pageIndex,
+            s.snapshot.pages.size(), 0, 0,
+            CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
     if (!s.treeLoadedChildren.insert(parentId).second) return;
     const auto groupIt=s.childrenByPage[s.pageIndex].find(parentId);
     if (groupIt==s.childrenByPage[s.pageIndex].end()) return;
@@ -1018,6 +1109,10 @@ void SelectIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
 
 void BuildTree(WorkspaceState& s) {
     const auto* page=CurrentPage(s);
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiTree,
+        AiMetricContext(s.generation, L"tree", 0, s.pageIndex,
+            s.snapshot.pages.size(), 0, 0, page ? page->elements.size() : 0));
     SendMessageW(s.tree,WM_SETREDRAW,FALSE,0);
     TreeView_DeleteAllItems(s.tree);
     s.itemById.clear();
@@ -2170,34 +2265,41 @@ bool EnsurePaintBackbuffer(WorkspaceState& s, HDC target, int width, int height)
 
 void PaintToSurface(WorkspaceState& s, HDC dc) {
     RECT rc{}; GetClientRect(s.hwnd, &rc);
-    // Keep the editor on Qiewer's normal light canvas instead of switching to
-    // a separate dark application surface when edit mode starts.
-    HBRUSH bg = CreateSolidBrush(editorshell::kCanvasColor);
-    FillRect(dc, &rc, bg); DeleteObject(bg);
+    RECT imageRect{};
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiPaintBase,
+            AiMetricContext(s.generation, L"paint_base", s.previewGeneration, s.pageIndex,
+                s.snapshot.pages.size(), s.preview.width, s.preview.height,
+                CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
+        // Keep the editor on Qiewer's normal light canvas instead of switching to
+        // a separate dark application surface when edit mode starts.
+        HBRUSH bg = CreateSolidBrush(editorshell::kCanvasColor);
+        FillRect(dc, &rc, bg); DeleteObject(bg);
 
-    if (s.preview.Empty()) {
-        // Never paint a captured browser/XMP bitmap in AI edit mode.  Until the
-        // first PDFium vector-source render is ready, show an explicit loading
-        // state so a raster preview can never masquerade as editable artwork.
-        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(82, 82, 82));
-        SelectObject(dc, UiFont(s));
-        RECT messageRect = rc;
-        const bool openTimedOut = s.openWatchdogExpired &&
-            s.openWatchdogExpired->load(std::memory_order_acquire);
-        if (!s.canvasError.empty() || openTimedOut) {
-            const std::wstring reason = !s.canvasError.empty() ? s.canvasError :
-                L"解析超过 8 秒，文件的 PDF 对象结构过于复杂或 PDFium 未能返回";
-            const std::wstring text = L"无法显示 AI / PDF 编辑内容\n" + reason +
-                L"\n\n请退出编辑后重试";
-            const int inset = std::max(24, UiPx(s.hwnd, 80));
-            InflateRect(&messageRect, -inset, -inset);
-            DrawTextW(dc, text.c_str(), -1, &messageRect,
-                DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+        if (s.preview.Empty()) {
+            // Never paint a captured browser/XMP bitmap in AI edit mode.  Until the
+            // first PDFium vector-source render is ready, show an explicit loading
+            // state so a raster preview can never masquerade as editable artwork.
+            SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(82, 82, 82));
+            SelectObject(dc, UiFont(s));
+            RECT messageRect = rc;
+            const bool openTimedOut = s.openWatchdogExpired &&
+                s.openWatchdogExpired->load(std::memory_order_acquire);
+            if (!s.canvasError.empty() || openTimedOut) {
+                const std::wstring reason = !s.canvasError.empty() ? s.canvasError :
+                    L"解析超过 8 秒，文件的 PDF 对象结构过于复杂或 PDFium 未能返回";
+                const std::wstring text = L"无法显示 AI / PDF 编辑内容\n" + reason +
+                    L"\n\n请退出编辑后重试";
+                const int inset = std::max(24, UiPx(s.hwnd, 80));
+                InflateRect(&messageRect, -inset, -inset);
+                DrawTextW(dc, text.c_str(), -1, &messageRect,
+                    DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
+            } else {
+                DrawLoadingLogoMark(s, dc, rc);
+            }
         } else {
-            DrawLoadingLogoMark(s, dc, rc);
-        }
-    } else {
-        const RECT imageRect = FitBitmapRect(s);
+            imageRect = FitBitmapRect(s);
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth = static_cast<LONG>(s.preview.width);
@@ -2209,9 +2311,17 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
         StretchDIBits(dc, imageRect.left, imageRect.top, imageRect.right - imageRect.left, imageRect.bottom - imageRect.top,
             0, 0, static_cast<int>(s.preview.width), static_cast<int>(s.preview.height), s.preview.bgra.data(), &bmi,
             DIB_RGB_COLORS, SRCCOPY);
+        }
+    }
 
+    if (!s.preview.Empty()) {
         if (!s.detailPreview.Empty() && s.detailPagePixelWidth && s.detailPagePixelHeight &&
             s.detailViewWidth && s.detailViewHeight) {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::AiPaintDetail,
+                AiMetricContext(s.generation, L"paint_detail", s.previewGeneration, s.pageIndex,
+                    s.snapshot.pages.size(), s.detailPreview.width, s.detailPreview.height,
+                    CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
             const double sx = static_cast<double>(imageRect.right - imageRect.left) / s.detailPagePixelWidth;
             const double sy = static_cast<double>(imageRect.bottom - imageRect.top) / s.detailPagePixelHeight;
             RECT detailRect{
@@ -2234,8 +2344,14 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
                 DIB_RGB_COLORS, SRCCOPY);
         }
 
-        const auto* page = CurrentPage(s);
-        if (page) {
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::AiPaintOverlay,
+                AiMetricContext(s.generation, L"paint_overlay", s.previewGeneration, s.pageIndex,
+                    s.snapshot.pages.size(), 0, 0,
+                    CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
+            const auto* page = CurrentPage(s);
+            if (page) {
             HPEN pen = CreatePen(PS_SOLID, std::max(1, UiPx(s.hwnd, 2)), RGB(255, 145, 42));
             const HGDIOBJ oldPen = SelectObject(dc, pen);
             const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
@@ -2267,6 +2383,7 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
                 }
             }
             SelectObject(dc, oldBrush); SelectObject(dc, oldPen); DeleteObject(pen);
+            }
         }
     }
 
@@ -2281,6 +2398,12 @@ void Paint(WorkspaceState& s, HDC dc) {
     RECT rc{}; GetClientRect(s.hwnd, &rc);
     const int width = rc.right - rc.left;
     const int height = rc.bottom - rc.top;
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiPaint,
+        AiMetricContext(s.generation, L"paint", s.previewGeneration, s.pageIndex,
+            s.snapshot.pages.size(), static_cast<std::uint32_t>(std::max(width, 0)),
+            static_cast<std::uint32_t>(std::max(height, 0)),
+            CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
     if (!EnsurePaintBackbuffer(s, dc, width, height)) {
         PaintToSurface(s, dc);
         return;
@@ -2289,12 +2412,25 @@ void Paint(WorkspaceState& s, HDC dc) {
     // publish one BitBlt.  This removes the visible background->bitmap flash
     // that previously happened on every click/drag/slider interaction.
     PaintToSurface(s, s.backbufferDc);
-    BitBlt(dc, 0, 0, width, height, s.backbufferDc, 0, 0, SRCCOPY);
+    {
+        fasticc::ScopedPerformanceStage bitBltTiming(
+            fasticc::PerformanceStage::AiBitBlt,
+            AiMetricContext(s.generation, L"bitblt", s.previewGeneration, s.pageIndex,
+                s.snapshot.pages.size(), static_cast<std::uint32_t>(std::max(width, 0)),
+                static_cast<std::uint32_t>(std::max(height, 0)),
+                CurrentPage(s) ? CurrentPage(s)->elements.size() : 0));
+        BitBlt(dc, 0, 0, width, height, s.backbufferDc, 0, 0, SRCCOPY);
+    }
 }
 
 std::uint64_t HitTest(const WorkspaceState& s, POINT p) {
     const auto* page = CurrentPage(s);
     if (!page || s.preview.Empty()) return 0;
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::AiHitGrid,
+        AiMetricContext(s.generation, L"hit_test", s.previewGeneration, s.pageIndex,
+            s.snapshot.pages.size(), s.preview.width, s.preview.height,
+            page->elements.size()));
     const RECT image = FitBitmapRect(s);
     if (!PtInRect(&image, p)) return 0;
     float x=0.0f,y=0.0f;
@@ -3088,10 +3224,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case detail::kMessageAiOpenReady: {
             std::unique_ptr<detail::AiOpenResult> result(reinterpret_cast<detail::AiOpenResult*>(lParam));
-            if (!result || result->sessionGeneration != s->generation) return 0;
+            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
+            const std::wstring receiveContext = AiMetricContextAppend(
+                AiMetricContext(resultSession, L"receive_open", 0, 0,
+                    result ? result->snapshot.pages.size() : 0,
+                    result ? result->preview.width : 0, result ? result->preview.height : 0,
+                    result ? AiSnapshotElementCount(result->snapshot) : 0),
+                s->generation);
+            fasticc::ScopedPerformanceStage receiveTiming(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            if (!result) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                return 0;
+            }
+            if (result->sessionGeneration != s->generation) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+                return 0;
+            }
             if (s->openWatchdogExpired)
                 s->openWatchdogExpired->store(false, std::memory_order_release);
             if (!result->error.empty() || result->snapshot.pages.empty()) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"failure");
                 s->opened = false;
                 s->indexingElements = false;
                 KillTimer(hwnd, kTimerLogoLoading);
@@ -3099,6 +3255,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 SetStatus(*s, s->canvasError); UpdateButtons(*s);
                 InvalidateRect(hwnd, nullptr, FALSE); return 0;
             }
+            fasticc::PerformanceMetrics::Global().EmitEvent(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext, L"success");
             s->canvasError.clear();
             if (!result->preview.Empty()) CompositePreviewOntoEditorBackground(result->preview);
             s->snapshot = std::move(result->snapshot); s->preview = std::move(result->preview);
@@ -3137,8 +3295,31 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case detail::kMessageAiPreviewReady: {
             std::unique_ptr<detail::AiPreviewResult> result(reinterpret_cast<detail::AiPreviewResult*>(lParam));
-            if (!result || result->sessionGeneration != s->generation || result->pageIndex != s->pageIndex ||
-                result->renderGeneration != s->previewGeneration) return 0;
+            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
+            const std::uint64_t resultRender = result ? result->renderGeneration : s->previewGeneration;
+            const std::uint32_t resultPage = result ? result->pageIndex : s->pageIndex;
+            const std::wstring receiveContext = AiMetricContextAppend(
+                AiMetricContext(resultSession, L"receive_preview", resultRender, resultPage, 0,
+                    result ? result->pagePixelWidth : 0, result ? result->pagePixelHeight : 0, 0, 0,
+                    result ? result->viewX : 0, result ? result->viewY : 0,
+                    result ? result->viewWidth : 0, result ? result->viewHeight : 0),
+                s->generation, s->pageIndex, true, s->previewGeneration, true);
+            fasticc::ScopedPerformanceStage receiveTiming(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            if (!result) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                return 0;
+            }
+            if (result->sessionGeneration != s->generation || result->pageIndex != s->pageIndex ||
+                result->renderGeneration != s->previewGeneration) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+                return 0;
+            }
+            fasticc::PerformanceMetrics::Global().EmitEvent(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext,
+                !result->preview.Empty() && result->error.empty() ? L"success" : L"failure");
             if (!result->preview.Empty()) {
                 KillTimer(hwnd, kTimerLogoLoading);
                 s->canvasError.clear();
@@ -3176,14 +3357,35 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case detail::kMessageAiIndexReady: {
             std::unique_ptr<detail::AiIndexResult> result(reinterpret_cast<detail::AiIndexResult*>(lParam));
-            if (!result || result->sessionGeneration != s->generation) return 0;
+            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
+            const std::wstring receiveContext = AiMetricContextAppend(
+                AiMetricContext(resultSession, L"receive_index", 0, s->pageIndex,
+                    result ? result->snapshot.pages.size() : 0, 0, 0,
+                    result ? AiSnapshotElementCount(result->snapshot) : 0),
+                s->generation, s->pageIndex, true);
+            fasticc::ScopedPerformanceStage receiveTiming(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            if (!result) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                return 0;
+            }
+            if (result->sessionGeneration != s->generation) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+                return 0;
+            }
             s->indexingElements = false;
             if (!result->document || !result->error.empty()) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"failure");
                 const std::wstring reason = result->error.empty() ? L"未知错误" : result->error;
                 SetStatus(*s, L"矢量画面可继续缩放 · 元素索引失败：" + reason);
                 UpdateButtons(*s);
                 return 0;
             }
+            fasticc::PerformanceMetrics::Global().EmitEvent(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext, L"success");
             if (s->worker) s->worker->AdoptIndexedDocument(std::move(result->document));
             s->snapshot = std::move(result->snapshot);
             RebuildElementIndex(*s);
@@ -3206,7 +3408,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case detail::kMessageAiExportReady: {
             std::unique_ptr<detail::AiExportResult> result(reinterpret_cast<detail::AiExportResult*>(lParam));
-            if (!result || result->sessionGeneration != s->generation) return 0;
+            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
+            const std::wstring receiveContext = AiMetricContextAppend(
+                AiMetricContext(resultSession, L"receive_export"), s->generation);
+            fasticc::ScopedPerformanceStage receiveTiming(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            if (!result) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                return 0;
+            }
+            if (result->sessionGeneration != s->generation) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+                return 0;
+            }
+            fasticc::PerformanceMetrics::Global().EmitEvent(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext,
+                result->error.empty() ? L"success" : L"failure");
             s->busy = false; UpdateButtons(*s);
             if (!result->error.empty()) { SetStatus(*s, result->error); return 0; }
             if (result->photoshop) {
@@ -3224,7 +3443,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case detail::kMessageAiTransformReady: {
             std::unique_ptr<detail::AiTransformResult> result(reinterpret_cast<detail::AiTransformResult*>(lParam));
-            if (!result || result->sessionGeneration != s->generation) return 0;
+            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
+            const std::uint32_t resultPage = result ? result->pageIndex : s->pageIndex;
+            const std::uint64_t pendingTransaction = s->pendingTransformTransaction
+                ? s->pendingTransformTransaction->transactionGeneration : 0;
+            const std::wstring receiveContext = AiMetricContextAppend(
+                AiMetricContext(resultSession, L"receive_transform", 0, resultPage,
+                    0, 0, 0, result ? result->roots.size() : 0),
+                s->generation, s->pageIndex, true, 0, false,
+                result ? result->transactionGeneration : 0, pendingTransaction, true);
+            fasticc::ScopedPerformanceStage receiveTiming(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            if (!result) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                return 0;
+            }
+            if (result->sessionGeneration != s->generation) {
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+                return 0;
+            }
+            fasticc::PerformanceMetrics::Global().EmitEvent(
+                fasticc::PerformanceStage::AiResultReceive, receiveContext,
+                result->success ? L"success" : L"failure");
             HandleTransformResult(*s, *result);
             return 0;
         }

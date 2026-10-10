@@ -1,4 +1,5 @@
 #include "ai_element_worker.h"
+#include "../../../src/performance_metrics.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -20,6 +21,52 @@ std::filesystem::path UniquePngPath(const std::filesystem::path& directory, cons
         candidate = directory / (stem + L" (" + std::to_wstring(suffix) + L").png");
     }
     return candidate;
+}
+
+std::size_t AiSnapshotElementCount(const AiDocumentSnapshot& snapshot) noexcept {
+    std::size_t count = 0;
+    for (const auto& page : snapshot.pages) count += page.elements.size();
+    return count;
+}
+
+std::wstring AiMetricContext(std::uint64_t sessionGeneration, const wchar_t* phase,
+    std::uint64_t renderGeneration = 0, std::uint32_t pageIndex = 0,
+    std::size_t pages = 0, std::uint32_t width = 0, std::uint32_t height = 0,
+    std::size_t elements = 0, std::uint32_t dpi = 0,
+    std::uint32_t viewX = 0, std::uint32_t viewY = 0,
+    std::uint32_t viewWidth = 0, std::uint32_t viewHeight = 0) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    try {
+        std::wstring context = L"session=";
+        context += std::to_wstring(sessionGeneration);
+        context += L" phase=";
+        context += phase;
+        context += L" render=";
+        context += std::to_wstring(renderGeneration);
+        context += L" page=";
+        context += std::to_wstring(pageIndex);
+        context += L" pages=";
+        context += std::to_wstring(pages);
+        context += L" width=";
+        context += std::to_wstring(width);
+        context += L" height=";
+        context += std::to_wstring(height);
+        context += L" elements=";
+        context += std::to_wstring(elements);
+        context += L" dpi=";
+        context += std::to_wstring(dpi);
+        context += L" view_x=";
+        context += std::to_wstring(viewX);
+        context += L" view_y=";
+        context += std::to_wstring(viewY);
+        context += L" view_width=";
+        context += std::to_wstring(viewWidth);
+        context += L" view_height=";
+        context += std::to_wstring(viewHeight);
+        return context;
+    } catch (...) {
+        return {};
+    }
 }
 }
 
@@ -96,22 +143,26 @@ void AiElementWorker::Open(const std::wstring& path, std::uint32_t previewEdge) 
     Enqueue([this, path] {
         auto result = std::make_unique<AiOpenResult>();
         result->sessionGeneration = sessionGeneration_;
-        try {
-            std::wstring error;
-            auto doc = AiElementDocument::Open(path, error);
-            if (!doc) {
-                result->error = std::move(error);
-                PostOpen(std::move(result));
-                return;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::AiOpen,
+                AiMetricContext(sessionGeneration_, L"open"));
+            try {
+                std::wstring error;
+                auto doc = AiElementDocument::Open(path, error);
+                if (!doc) {
+                    result->error = std::move(error);
+                } else {
+                    result->snapshot = doc->Snapshot();
+                    // The render document contains only page metadata at this point.
+                    // This is intentional: PDFium can paint the authoritative vector
+                    // page immediately without waiting for a potentially pathological
+                    // Illustrator Form tree to be indexed.
+                    document_ = std::move(doc);
+                }
+            } catch (...) {
+                result->error = L"AI 元素解析发生异常，未能完成文档读取";
             }
-            result->snapshot = doc->Snapshot();
-            // The render document contains only page metadata at this point.
-            // This is intentional: PDFium can paint the authoritative vector
-            // page immediately without waiting for a potentially pathological
-            // Illustrator Form tree to be indexed.
-            document_ = std::move(doc);
-        } catch (...) {
-            result->error = L"AI 元素解析发生异常，未能完成文档读取";
         }
         const bool opened = result->error.empty() && !result->snapshot.pages.empty();
         PostOpen(std::move(result));
@@ -135,13 +186,26 @@ void AiElementWorker::StartElementIndex(const std::wstring& path) {
         if (!stopIndex_.load(std::memory_order_acquire)) {
             auto result = std::make_unique<AiIndexResult>();
             result->sessionGeneration = generation;
-            try {
-                result->document = AiElementDocument::Open(path, result->error, true);
-                if (result->document) result->snapshot = result->document->Snapshot();
-            } catch (...) {
-                result->error = L"AI 元素索引发生异常";
+            {
+                fasticc::ScopedPerformanceStage timing(
+                    fasticc::PerformanceStage::AiElementIndex,
+                    AiMetricContext(generation, L"index"));
+                try {
+                    result->document = AiElementDocument::Open(path, result->error, true);
+                    if (result->document) result->snapshot = result->document->Snapshot();
+                } catch (...) {
+                    result->error = L"AI 元素索引发生异常";
+                }
             }
-            if (!stopIndex_.load(std::memory_order_acquire)) PostIndex(std::move(result));
+            if (!stopIndex_.load(std::memory_order_acquire)) {
+                PostIndex(std::move(result));
+            } else {
+                const auto context = AiMetricContext(
+                    generation, L"index", 0, 0, result->snapshot.pages.size(), 0, 0,
+                    AiSnapshotElementCount(result->snapshot));
+                fasticc::PerformanceMetrics::Global().EmitEvent(
+                    fasticc::PerformanceStage::AiElementIndex, context, L"discard");
+            }
         }
         if (SUCCEEDED(com)) CoUninitialize();
     });
@@ -218,21 +282,36 @@ std::uint64_t AiElementWorker::RequestPreview(std::uint32_t pageIndex, const AiR
     std::uint32_t viewWidth, std::uint32_t viewHeight) {
     const std::uint64_t generation = renderGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
     Enqueue([this, pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight, viewX, viewY, viewWidth, viewHeight, generation] {
-        if (!document_ || generation != renderGeneration_.load(std::memory_order_acquire)) return;
-        auto result = std::make_unique<AiPreviewResult>();
-        result->sessionGeneration = sessionGeneration_;
-        result->renderGeneration = generation;
-        result->pageIndex = pageIndex;
-        result->pagePixelWidth = pagePixelWidth;
-        result->pagePixelHeight = pagePixelHeight;
-        result->viewX = viewX;
-        result->viewY = viewY;
-        result->viewWidth = viewWidth;
-        result->viewHeight = viewHeight;
-        document_->RenderViewport(pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight, viewX, viewY,
-            viewWidth, viewHeight, result->preview, result->error, &renderGeneration_, generation);
-        if (generation != renderGeneration_.load(std::memory_order_acquire)) return;
-        PostPreview(std::move(result));
+        const auto context = AiMetricContext(sessionGeneration_, L"preview", generation, pageIndex,
+            0, pagePixelWidth, pagePixelHeight, 0, 0, viewX, viewY, viewWidth, viewHeight);
+        const wchar_t* outcome = L"discard";
+        std::unique_ptr<AiPreviewResult> result;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::AiRender, context);
+            if (document_ && generation == renderGeneration_.load(std::memory_order_acquire)) {
+                result = std::make_unique<AiPreviewResult>();
+                result->sessionGeneration = sessionGeneration_;
+                result->renderGeneration = generation;
+                result->pageIndex = pageIndex;
+                result->pagePixelWidth = pagePixelWidth;
+                result->pagePixelHeight = pagePixelHeight;
+                result->viewX = viewX;
+                result->viewY = viewY;
+                result->viewWidth = viewWidth;
+                result->viewHeight = viewHeight;
+                document_->RenderViewport(pageIndex, workspaceBounds, pagePixelWidth, pagePixelHeight, viewX, viewY,
+                    viewWidth, viewHeight, result->preview, result->error, &renderGeneration_, generation);
+                outcome = result->error.empty() && !result->preview.Empty() ? L"success" : L"failure";
+                if (generation != renderGeneration_.load(std::memory_order_acquire)) {
+                    result.reset();
+                    outcome = L"discard";
+                }
+            }
+        }
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::AiRender, context, outcome);
+        if (result) PostPreview(std::move(result));
     }, JobKind::Preview);
     return generation;
 }
@@ -322,45 +401,129 @@ void AiElementWorker::PreparePhotoshop(std::uint32_t pageIndex, std::vector<std:
 }
 
 void AiElementWorker::PostOpen(std::unique_ptr<AiOpenResult> result) {
-    std::lock_guard<std::mutex> lock(postMutex_);
-    const HWND target = target_.load(std::memory_order_acquire);
-    if (!result || !target || !IsWindow(target) || !PostMessageW(target, kMessageAiOpenReady, 0,
-        reinterpret_cast<LPARAM>(result.get()))) return;
-    result.release();
+    const auto context = result
+        ? AiMetricContext(result->sessionGeneration, L"post_open", 0, 0,
+            result->snapshot.pages.size(), result->preview.width, result->preview.height,
+            AiSnapshotElementCount(result->snapshot))
+        : AiMetricContext(sessionGeneration_, L"post_open");
+    const wchar_t* outcome = L"failed_null";
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiResultPost, context);
+        if (result) {
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiOpenReady, 0,
+                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
+                if (posted) result.release();
+            }
+            outcome = posted ? L"success" : L"failed";
+        }
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultPost, context, outcome);
 }
 
 void AiElementWorker::PostPreview(std::unique_ptr<AiPreviewResult> result) {
-    std::lock_guard<std::mutex> lock(postMutex_);
-    const HWND target = target_.load(std::memory_order_acquire);
-    if (!result || !target || !IsWindow(target) || !PostMessageW(target, kMessageAiPreviewReady, 0,
-        reinterpret_cast<LPARAM>(result.get()))) return;
-    result.release();
+    const auto context = result
+        ? AiMetricContext(result->sessionGeneration, L"post_preview", result->renderGeneration,
+            result->pageIndex, 0, result->pagePixelWidth, result->pagePixelHeight, 0, 0,
+            result->viewX, result->viewY, result->viewWidth, result->viewHeight)
+        : AiMetricContext(sessionGeneration_, L"post_preview");
+    const wchar_t* outcome = L"failed_null";
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiResultPost, context);
+        if (result) {
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiPreviewReady, 0,
+                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
+                if (posted) result.release();
+            }
+            outcome = posted ? L"success" : L"failed";
+        }
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultPost, context, outcome);
 }
 
 void AiElementWorker::PostExport(std::unique_ptr<AiExportResult> result) {
-    std::lock_guard<std::mutex> lock(postMutex_);
-    const HWND target = target_.load(std::memory_order_acquire);
-    if (!result || !target || !IsWindow(target) || !PostMessageW(target, kMessageAiExportReady, 0,
-        reinterpret_cast<LPARAM>(result.get()))) return;
-    result.release();
+    const auto context = result
+        ? AiMetricContext(result->sessionGeneration, L"post_export")
+        : AiMetricContext(sessionGeneration_, L"post_export");
+    const wchar_t* outcome = L"failed_null";
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiResultPost, context);
+        if (result) {
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiExportReady, 0,
+                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
+                if (posted) result.release();
+            }
+            outcome = posted ? L"success" : L"failed";
+        }
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultPost, context, outcome);
 }
 
 void AiElementWorker::PostIndex(std::unique_ptr<AiIndexResult> result) {
-    if (!result) return;
-    std::lock_guard<std::mutex> lock(postMutex_);
-    const HWND target = target_.load(std::memory_order_acquire);
-    if (!target || !IsWindow(target) || !PostMessageW(target, kMessageAiIndexReady, 0,
-        reinterpret_cast<LPARAM>(result.get()))) return;
-    result.release();
+    const auto context = result
+        ? AiMetricContext(result->sessionGeneration, L"post_index", 0, 0,
+            result->snapshot.pages.size(), 0, 0, AiSnapshotElementCount(result->snapshot))
+        : AiMetricContext(sessionGeneration_, L"post_index");
+    const wchar_t* outcome = L"failed_null";
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiResultPost, context);
+        if (result) {
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiIndexReady, 0,
+                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
+                if (posted) result.release();
+            }
+            outcome = posted ? L"success" : L"failed";
+        }
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultPost, context, outcome);
 }
 
 void AiElementWorker::PostTransform(std::unique_ptr<AiTransformResult> result) {
-    if (!result) return;
-    std::lock_guard<std::mutex> lock(postMutex_);
-    const HWND target = target_.load(std::memory_order_acquire);
-    if (!target || !IsWindow(target) || !PostMessageW(target, kMessageAiTransformReady, 0,
-        reinterpret_cast<LPARAM>(result.get()))) return;
-    result.release();
+    const auto context = result
+        ? AiMetricContext(result->sessionGeneration, L"post_transform", 0, result->pageIndex,
+            0, 0, 0, result->roots.size())
+        : AiMetricContext(sessionGeneration_, L"post_transform");
+    const wchar_t* outcome = L"failed_null";
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::AiResultPost, context);
+        if (result) {
+            bool posted = false;
+            {
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiTransformReady, 0,
+                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
+                if (posted) result.release();
+            }
+            outcome = posted ? L"success" : L"failed";
+        }
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultPost, context, outcome);
 }
 
 std::wstring AiElementWorker::SanitizeFileStem(std::wstring value) {

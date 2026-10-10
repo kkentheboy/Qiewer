@@ -49,6 +49,10 @@ struct DecodedImage {
     bool sequenceProxy = false;
     bool displayProxy = false;
     bool progressiveDraft = false;
+    // A complete, source-identified browse first frame whose sampling/output
+    // budget is below the requested quality. Foreground work is terminal here;
+    // the existing upgrade lane supplies settled Fit/Native quality.
+    bool firstFrameOnly = false;
     // True when the source container has multiple embedded frames even if a
     // speculative/thumbnail decode intentionally retained only frame 0.
     bool animationSource = false;

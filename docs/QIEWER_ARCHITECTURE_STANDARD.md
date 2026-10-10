@@ -31,6 +31,18 @@ The full writer/reader/cancel/cache/shutdown table is in `docs/QIEWER_OWNERSHIP_
 
 ## 2. Allowed dependency direction
 
+`src/raster_decode/` contains execution-only bounded raster codec adapters.
+They reuse the pinned offline OpenCV dependency's libwebp/libtiff sources;
+they do not become a load, generation, cache or scheduling owner. WIC frame
+metadata, existing orientation and RGB/CMYK input transforms, and the shared
+sRGB-to-monitor path still prepare their source samples for presentation.
+An optional small first-frame result terminates the existing foreground request;
+settled Fit work runs on the existing ImageLoadRuntime upgrade worker. It must
+not continue a slow full decode on the sole raster foreground worker.
+The existing ordinary hot-ring prefetch may request this bounded first-frame
+quality before Fit; it shares ImageCacheRuntime's queue, in-flight path and epoch.
+Its result is eligible for exact-target browse handoff without becoming Fit-ready.
+
 Normal direction is:
 
 ```text
@@ -121,6 +133,14 @@ Process isolation is an execution boundary, not a business-state boundary.
 - AI: AiElementEdit's PDFium/native recovery remains its object import/edit backend. It is not the ordinary PDF backend.
 
 IPC uses versioned headers, RequestId, carried generation, resource ids and `ResourceLease`. Worker crash/reset invalidates transport state; a worker result still requires host-authority currentness before presentation.
+
+Rapid discrete raster taps dispatch a missing target's foreground first-frame
+work immediately. The short tap-settle callback retains an exact current
+foreground ticket, prefetch handoff or cooperative upload rather than advancing
+the image generation and starting that target again. A cheap-thumbnail miss
+cannot retire an in-flight source decode; explicit failure/retirement uses the
+existing foreground fallback. Held-key autorepeat and the existing measured
+pathological progressive-CMYK JPEG deferral remain separate policies.
 
 See `docs/QIEWER_PROCESS_BOUNDARY.md`.
 

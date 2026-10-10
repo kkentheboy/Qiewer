@@ -295,9 +295,23 @@ void TestResolveDeleteTarget() {
     CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
     ctx.sequenceActive = false;
 
-    // Split hover is presentation-only and never an explicit Delete target.
+    // Repro: Split has a hovered or selected boundary while a valid normal
+    // source remains available. Delete must target the boundary, not the file.
     ctx.splitActive = true;
+    ctx.splitHasBoundaryTarget = true;
+    CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::SplitBoundary);
+
+    // No hovered or selected boundary means Delete must not delete anything.
+    ctx.splitHasBoundaryTarget = false;
     CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
+
+    // Native text editing keeps Delete with the control even if Split has a
+    // hovered/selected boundary; it must not delete the line or the source file.
+    ctx.splitHasBoundaryTarget = true;
+    ctx.isTextEntryFocused = true;
+    CHECK(fasticc::ResolveDeleteTarget(ctx) == fasticc::DeleteActionTarget::None);
+    ctx.isTextEntryFocused = false;
+    ctx.splitHasBoundaryTarget = false;
     ctx.splitActive = false;
 
     // Thumbnail selection

@@ -1,6 +1,29 @@
 # Qiewer Resource and Async Rules
 
+Toolbar glyph painting runs synchronously on the ViewerApp UI thread. It uses
+native GDI with a short-lived supersampled surface for antialiasing, so image
+workers using the existing GDI+ decoder fallback cannot serialize toolbar
+painting through GDI+. The temporary DC, bitmap, pen and brush remain local to
+the paint call and are released before it returns; this does not introduce a
+cache or change decoder, budget or shutdown ownership.
+
 Status: **Current**.
+
+Structured PSD/AI phase diagnostics extend the existing `PerformanceMetrics`
+and `ScopedPerformanceStage`. Their optional event sink is installed by the
+application entry and uses the existing verbose diagnostic log; standalone
+subsystem tests need no application logger. Events carry the caller's existing
+session/request/page/layer/revision fields where available, QPC, PID and thread
+id. These values observe execution, never participate in eligibility or retirement.
+An `end` event measures return from a phase, including error/cancel paths; it
+does not establish successful commit or physical screen visibility. AI base,
+detail, overlay and BitBlt timings describe the existing GDI path separately.
+Test entry cases 18/19 use the real Viewer PSD/AI entry points with project-local
+sample copies; case 20 closes only the controlled process's structured workspace.
+Case 21 uses the PSD owner's existing selection, text-input, confirm, cancel and
+Undo/Redo handlers on a project-local sample copy and checks restoration of the
+original text. It neither saves the source nor asserts screen-visible frames.
+Missing real assets remain unexecuted acceptance items.
 
 ## 1. ResourceBudgetCoordinator is a coordinator, not a cache
 
@@ -41,6 +64,57 @@ The Host retains its path/generation and last complete presentation; transport
 recovery cannot give an older result or lease commit authority.
 
 ## 2.1 Exact-ticket retirement for ordinary foreground work
+
+An identified bounded raster first frame may complete the foreground ticket
+before Fit quality exists. `DecodedImage::firstFrameOnly` records that quality
+boundary, independently of the intermediate JPEG progressive callback.
+ViewerApp presents it through the ordinary identity-checked terminal path;
+ImageCacheRuntime retains it in the existing bounded proxy slot and protects
+larger resident Fit proxies against downgrade. It is not ViewportReady or Native.
+The tap-settle callback retains this completed target instead of creating a new
+generation or restarting foreground decode. After its first paint and idle input,
+the existing upgrade timer/worker requests exact Fit dimensions; subsequent input
+cancels that work through the existing generation, upgrade epoch and ticket.
+Proxy edit/export operations retain their existing authoritative-source upgrade
+requirements. Exact-path first-frame cache hits may show the retained proxy before
+its Fit upgrade; source identity must still match the folder snapshot.
+
+The existing folder hot ring may prepare a bounded TIFF/WebP first frame before
+Fit work. `PrefetchRequest::firstFrameRequest` carries that quality intent under
+the same ticket, epoch, path and in-flight map. It is browse-handoff eligible,
+but cannot satisfy a Fit in-flight query. A Fit request can queue behind it;
+the path cannot run two prefetch decodes concurrently. Only the existing nearest
+N±1/N±2 candidates receive this intent, and a recent discrete navigation retains
+the existing N±1 horizon. While input remains unsettled, an existing first frame
+suppresses speculative Fit work; settled completion schedules ordinary Fit work
+through the same queue. Exact-target handoff accepts the retained first frame and
+then uses the existing post-paint upgrade continuation. Worker decoder quality
+intent is separate from foreground/PSD-preview semantics.
+An unstarted queued Fit yields its slot to an urgent first-frame request; queued
+first-frame work cannot be displaced by repeated Fit scheduling. Its ready
+continuation retries Fit. A smaller first-frame handoff cannot downgrade an
+already presented, identity-matched target fallback; Fit continues on the
+existing upgrade lane without resetting its view.
+Small-first-frame intent also applies when the source itself fits the desktop
+viewport; native Fit geometry is not a reason to skip that decoder path.
+An already Fit-ready Native whose dimensions fit the actual viewport uses one
+bounded upload, as a Fit proxy does. Oversized Native/detail keeps cooperative
+staging; the controlled direct-Native upload test still exercises that path.
+
+Optional codec adapters check cancellation between WebP input chunks or TIFF
+strips and before publishing any complete pixels. A codec call within one chunk
+or strip may remain noninterruptible. Adapter input/output/strip and libtiff
+allocation ceilings are bounded, and normal failures decline to existing WIC/GDI
+routes. These ceilings are safety bounds, not proof of a 150ms deadline or a
+replacement for existing cache/resource pressure and shutdown responsibilities.
+
+Controlled GUI timing diagnostics retain critical navigation lines in a bounded
+per-thread queue when another thread briefly owns the existing log lock. They
+flush on that thread's next successful append, preserving its event order without
+blocking lock acquisition or changing crash-handler re-entry safety. Normal
+diagnostics remain best-effort; missing/overflowed evidence is never a successful
+measurement. A stale presentation's first repaint cannot consume a newer target's
+navigation clock or target EndDraw acknowledgement.
 
 For the ordinary image pipeline, image generation and request ticket are separate identities. Multiple foreground tickets may occur inside one image generation (for example proxy/decode followed by a later foreground presentation handoff). Therefore:
 
@@ -88,6 +162,24 @@ transfers or retains its undo checkpoint, without executing a stale post action.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.
+Split detection/export and editor detection use this same transport. Their
+ViewerApp-owned operation ids are distinct from transport ids and must match
+before retiring busy/overlay/launch intent; an old result with a matching
+generation alone cannot retire a new operation. The next owner window message
+drains retained results even when the original post failed. Shutdown invalidates
+the owners and reclaims editor results; Split additionally drains after worker
+join. Committed Split slices remain published files on failure,
+stale completion or close. Export reserves output accounting before publication
+and carries its source identity, load generation and content revision. The
+post-dialog continuation rechecks the original operation context.
+While either owner has an active Split detection/export or editor-detection
+request, `ViewerApp` may arm its single local `kOwnerCompletionTimerId` at
+100 ms. Each tick only invokes the existing Split/editor mailbox drains; it is
+transport maintenance, not scheduling, currentness, or a second owner. The
+timer stops when no active request or retained terminal remains and is stopped
+on shutdown. If arming fails, the owner does not launch the corresponding
+worker and performs the same busy/overlay cleanup and toolbar refresh as its
+existing launch-failure path.
 Transport ids do not grant currentness. A failed post retains its payload for
 the next owner action; shutdown transfers pending payloads to owner cleanup
 after stopping workers. Cleanup retires only the matching request generation,
@@ -111,6 +203,17 @@ that denies shared deletion, compares its identity and marks that same file
 object for deletion; a failed publication never owns the candidate filename.
 Save-triggered deletion carries expected identity into backup creation and
 revalidates the captured post-backup identities before recycling files.
+Split's delete-and-jump additionally uses `FileCommitTransaction::RecycleSource`:
+after creating the existing deletion undo checkpoint, a DELETE handle denies
+shared writes/deletes and validates the expected stable file identity. It
+renames that object without replacement to a unique sibling path before the
+recoverable Shell adapter receives the staging path. A concurrent new file
+at the original path is never the Shell target. Adapter failure restores the
+staged object by identity-checked, non-replacing handle rename, or reports its
+recovery path and retains the undo backup when the original cannot be located.
+Unknown identity, cancellation and failed recovery never authorize permanent
+deletion or a jump. Project-local callback simulations verify this boundary;
+they do not establish real Shell/Explorer acceptance.
 
 Local OCR registers its owning worker record before launching a thread. Any
 registration/launch failure cancels and joins a launched worker, retires the
@@ -191,6 +294,11 @@ Navigation/first-draw telemetry must not mark a new image as displayed until the
 When the thumbnail browser close animation finalizes from the UI ticker, the same state handoff must refresh native toolbar enablement. Invalidating the image viewport is optional for a caller that already schedules a paint; restoring the controls is not.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
+
+Structured PSD/AI phase events install their optional sink only when verbose
+diagnostics are enabled. Numeric-context helpers skip formatting without a sink;
+the timing scope takes a non-owning string view and catches its context-copy
+failure internally, so diagnostic allocation cannot fail an editor operation.
 
 Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
 
@@ -512,6 +620,16 @@ complete frame remains until atomic handoff. The native-cache feedback detour re
 available for specialized formats and non-Fit detail cases, not for already-ready Fit.
 Browse settle recognizes a still-current foreground presentation owner and lets its
 staging complete without replacing the generation or restarting the same upload.
+
+The short discrete-tap settle timer also recognizes the exact current foreground
+decode owner from `ImageLoadRuntime` and its active matching path/ticket in
+`ViewerPipelineRuntime`, including a result already posted for UI consumption.
+It preserves the current prefetch path/epoch and current first-frame feedback.
+Ordinary tap cache misses do not defer foreground dispatch until this timer.
+An unavailable cheap thumbnail is not failure of the in-flight source decode;
+only its actual retirement/failure can trigger foreground fallback. These are
+reuse/scheduling decisions, never a substitute for the result's final commit
+checks, resource admission or shutdown cleanup.
 
 A verified Explorer source initially reads about 512 paths around the opened
 item, filling unused head/tail quota on the other side. Approaching an edge queues

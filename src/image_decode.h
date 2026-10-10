@@ -25,6 +25,7 @@ struct ImageDecodeRequest {
     std::function<void(std::shared_ptr<DecodedImage>)> onProgressiveDraft;
     UINT fitViewportWidth = 0u;
     UINT fitViewportHeight = 0u;
+    bool boundedFirstFrame = false;
 };
 
 struct ImageDecodeResult {
