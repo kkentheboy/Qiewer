@@ -3,6 +3,9 @@
 
 #include <windows.h>
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -89,6 +92,161 @@ int main() {
     assert(!fasticc::SameFileIdentity(published.committedIdentity,
         fasticc::QueryFileIdentity(destination.wstring())));
     assert(ReadBytes(destination) == "third-party");
+
+    const auto makeSource = [&](const wchar_t* name, const char* contents) {
+        const auto path = root / name;
+        WriteBytes(path, contents);
+        return path;
+    };
+
+    // A same-name replacement must be rejected before the source object is
+    // renamed to staging, and the callback must never receive a path.
+    const auto replacedSource = makeSource(L"replaced-source.bin", "original");
+    const auto replacedIdentity = fasticc::QueryFileIdentity(replacedSource.wstring());
+    const auto replacement = root / L"replacement-source.bin";
+    WriteBytes(replacement, "third-party");
+    assert(MoveFileExW(
+        replacement.c_str(), replacedSource.c_str(), MOVEFILE_REPLACE_EXISTING));
+    bool replacementCallback = false;
+    const auto replacedResult = fasticc::FileCommitTransaction::RecycleSource(
+        replacedSource.wstring(), &replacedIdentity,
+        [&](const std::wstring&) {
+            replacementCallback = true;
+            return true;
+        });
+    assert(!replacedResult.recycled && !replacementCallback);
+    assert(ReadBytes(replacedSource) == "third-party");
+
+    // A successful project-local adapter moves only the private staging path.
+    // A new file at the original path during that callback is left untouched.
+    const auto callbackSource = makeSource(L"callback-source.bin", "callback-original");
+    const auto callbackIdentity = fasticc::QueryFileIdentity(callbackSource.wstring());
+    const auto callbackRecycle = root / L"mock-recycle";
+    std::filesystem::create_directories(callbackRecycle);
+    const auto callbackDestination = callbackRecycle / L"callback-source.bin";
+    bool callbackCalled = false;
+    const auto callbackResult = fasticc::FileCommitTransaction::RecycleSource(
+        callbackSource.wstring(), &callbackIdentity,
+        [&](const std::wstring& stagingPath) {
+            callbackCalled = true;
+            assert(!std::filesystem::exists(callbackSource));
+            WriteBytes(callbackSource, "third-party-during-callback");
+            return MoveFileExW(
+                stagingPath.c_str(), callbackDestination.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        });
+    assert(callbackCalled && callbackResult.recycled);
+    assert(ReadBytes(callbackSource) == "third-party-during-callback");
+    assert(ReadBytes(callbackDestination) == "callback-original");
+
+    // A cancelled adapter restores the same object through a non-overwriting
+    // handle rename and leaves no staging path behind.
+    const auto cancelledSource = makeSource(L"cancelled-source.bin", "cancelled-original");
+    const auto cancelledIdentity = fasticc::QueryFileIdentity(cancelledSource.wstring());
+    bool cancelledCallback = false;
+    const auto cancelledResult = fasticc::FileCommitTransaction::RecycleSource(
+        cancelledSource.wstring(), &cancelledIdentity,
+        [&](const std::wstring& stagingPath) {
+            cancelledCallback = true;
+            assert(std::filesystem::exists(stagingPath));
+            assert(!std::filesystem::exists(cancelledSource));
+            return false;
+        });
+    assert(cancelledCallback && !cancelledResult.recycled && cancelledResult.recoveryPath.empty());
+    assert(ReadBytes(cancelledSource) == "cancelled-original");
+
+    // If a third party claims the original name while the adapter is running,
+    // recovery must refuse to overwrite it and return the retained staging path.
+    const auto occupiedSource = makeSource(L"occupied-source.bin", "owned-original");
+    const auto occupiedIdentity = fasticc::QueryFileIdentity(occupiedSource.wstring());
+    const auto occupiedResult = fasticc::FileCommitTransaction::RecycleSource(
+        occupiedSource.wstring(), &occupiedIdentity,
+        [&](const std::wstring& stagingPath) {
+            assert(std::filesystem::exists(stagingPath));
+            WriteBytes(occupiedSource, "third-party-claim");
+            return false;
+        });
+    assert(!occupiedResult.recycled && !occupiedResult.recoveryPath.empty());
+    assert(std::filesystem::exists(occupiedResult.recoveryPath));
+    assert(ReadBytes(occupiedSource) == "third-party-claim");
+    assert(ReadBytes(occupiedResult.recoveryPath) == "owned-original");
+    std::filesystem::remove(occupiedResult.recoveryPath);
+
+    // A locked source cannot be opened with DELETE while the other handle does
+    // not share delete/write; no callback or destructive fallback is allowed.
+    const auto lockedSource = makeSource(L"locked-source.bin", "locked");
+    const auto lockedIdentity = fasticc::QueryFileIdentity(lockedSource.wstring());
+    HANDLE lock = CreateFileW(
+        lockedSource.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(lock != INVALID_HANDLE_VALUE);
+    bool lockedCallback = false;
+    const auto lockedResult = fasticc::FileCommitTransaction::RecycleSource(
+        lockedSource.wstring(), &lockedIdentity,
+        [&](const std::wstring&) {
+            lockedCallback = true;
+            return true;
+        });
+    CloseHandle(lock);
+    assert(!lockedResult.recycled && !lockedCallback);
+    assert(ReadBytes(lockedSource) == "locked");
+
+    // Destructive recovery is fail-closed when the caller cannot supply a
+    // stable identity, even if the path currently exists.
+    const auto invalidIdentitySource = makeSource(L"invalid-identity.bin", "invalid");
+    fasticc::FileIdentityRecord invalidIdentity{};
+    bool invalidIdentityCallback = false;
+    const auto invalidIdentityResult = fasticc::FileCommitTransaction::RecycleSource(
+        invalidIdentitySource.wstring(), &invalidIdentity,
+        [&](const std::wstring&) {
+            invalidIdentityCallback = true;
+            return true;
+        });
+    assert(!invalidIdentityResult.recycled && !invalidIdentityCallback);
+    assert(ReadBytes(invalidIdentitySource) == "invalid");
+
+    // Exceptions from the adapter leave the exact staged object available for
+    // the same non-overwriting recovery path.
+    const auto throwingSource = makeSource(L"throwing-source.bin", "throwing-original");
+    const auto throwingIdentity = fasticc::QueryFileIdentity(throwingSource.wstring());
+    bool throwingCallback = false;
+    const auto throwingResult = fasticc::FileCommitTransaction::RecycleSource(
+        throwingSource.wstring(), &throwingIdentity,
+        [&](const std::wstring&) -> bool {
+            throwingCallback = true;
+            throw 17;
+        });
+    assert(throwingCallback && !throwingResult.recycled && throwingResult.recoveryPath.empty());
+    assert(ReadBytes(throwingSource) == "throwing-original");
+
+    // A callback that claims success without moving the staged object must not
+    // be reported as recycled; the original object is restored.
+    const auto unmovedSource = makeSource(L"unmoved-source.bin", "unmoved-original");
+    const auto unmovedIdentity = fasticc::QueryFileIdentity(unmovedSource.wstring());
+    std::wstring unmovedStaging;
+    const auto unmovedResult = fasticc::FileCommitTransaction::RecycleSource(
+        unmovedSource.wstring(), &unmovedIdentity,
+        [&](const std::wstring& stagingPath) {
+            unmovedStaging = stagingPath;
+            return true;
+        });
+    assert(!unmovedResult.recycled && unmovedResult.recoveryPath.empty());
+    assert(ReadBytes(unmovedSource) == "unmoved-original");
+    assert(!unmovedStaging.empty() && !std::filesystem::exists(unmovedStaging));
+
+    // A missing source is rejected before the callback and cannot trigger a
+    // path-based or destructive fallback.
+    const auto missingSource = makeSource(L"missing-source.bin", "missing-original");
+    const auto missingIdentity = fasticc::QueryFileIdentity(missingSource.wstring());
+    assert(DeleteFileW(missingSource.c_str()) != FALSE);
+    bool missingCallback = false;
+    const auto missingResult = fasticc::FileCommitTransaction::RecycleSource(
+        missingSource.wstring(), &missingIdentity,
+        [&](const std::wstring&) {
+            missingCallback = true;
+            return true;
+        });
+    assert(!missingResult.recycled && !missingCallback);
+    assert(!std::filesystem::exists(missingSource));
 
     fasticc::FileCommitTransaction::DeleteUndoCheckpoint(backup.backupPath);
     std::error_code error;

@@ -264,6 +264,11 @@ constexpr UINT_PTR kTrackedTooltipHoverTimerId = 133;
 constexpr UINT_PTR kOperationTooltipHoverTimerId = 134;
 constexpr UINT_PTR kBrowseGpuHotRingWarmTimerId = 135;
 constexpr UINT_PTR kBrowseExpandedPrefetchTimerId = 136;
+// Local ViewerApp transport maintenance only. This timer drains the existing
+// Split/editor mailboxes while their result owners are active; it is not a
+// scheduler or a second request owner.
+constexpr UINT_PTR kOwnerCompletionTimerId = 137;
+constexpr UINT kOwnerCompletionTimerMs = 100u;
 constexpr UINT kThumbnailSearchDebounceMs = 1000u;
 constexpr UINT kTooltipHoverDelayMs = 500u;
 constexpr std::size_t kThumbnailRecursiveSearchCacheMaxRoots = 3u;
@@ -720,6 +725,7 @@ constexpr UINT kMessageCompressionTerminal = WM_APP + 84;
 constexpr UINT kMessageExternalEditPrepareTerminal = WM_APP + 85;
 constexpr UINT kMessageExternalEditWatchTerminal = WM_APP + 86;
 constexpr UINT kMessageRestorePreviewReady = WM_APP + 87;
+constexpr UINT kMessageEditorsDetectedTerminal = WM_APP + 88;
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCopySucceeded);
 static_assert(kMessageStartDeferredFolderScan != fasticc::ocr::OcrOverlay::kMessageCloseRequested);
 constexpr int kSavePromptCopy = 2201;
@@ -1313,8 +1319,10 @@ struct InitialPathAsyncResult {
 
 
 struct EditorDetectionAsyncResult {
+    std::uint64_t requestId = 0u;
     fasticc::DetectedEditors detected;
     bool forced = false;
+    bool failed = false;
 };
 
 struct ExternalEditPrepareAsyncResult {
@@ -1446,6 +1454,7 @@ struct ChromaAsyncResult {
 
 
 struct SplitAsyncResult {
+    std::uint64_t requestId = 0u;
     std::uint64_t generation = 0u;
     std::uint64_t loadGeneration = 0u;
     std::wstring path;
@@ -1457,6 +1466,11 @@ struct SplitAsyncResult {
 };
 
 struct SplitExportAsyncResult {
+    std::size_t skippedBlank = 0u;
+    std::uint64_t requestId = 0u;
+    std::uint64_t loadGeneration = 0u;
+    std::uint64_t contentRevision = 0u;
+    FileIdentityRecord sourceIdentity{};
     std::uint64_t generation = 0u;
     std::wstring sourcePath;
     std::vector<std::wstring> outputs;
@@ -7108,6 +7122,7 @@ public:
         progressiveDraftMailbox_.Close();
         explorerOrderMailbox_.Close();
         shuttingDown_.store(true, std::memory_order_release);
+        StopOwnerCompletionTimer();
         CloseN09AsyncMailboxes();
         if (aiElementEditWindow_ && IsWindow(aiElementEditWindow_)) {
             qiewer::aiedit::ForceClose(aiElementEditWindow_);
@@ -7186,6 +7201,10 @@ public:
             if (worker.joinable()) worker.join();
         }
         auxiliaryThreads_.clear();
+        DrainSplitCompletions(true);
+        DrainEditorDetectionCompletions(true);
+        splitDetectionMailbox_.Close();
+        splitExportMailbox_.Close();
         if (!compressionPendingTemporaryPath_.empty()) {
             DeleteFileW(compressionPendingTemporaryPath_.c_str());
             compressionPendingTemporaryPath_.clear();
@@ -8280,6 +8299,10 @@ private:
         NavigationUiTrace uiTrace(L"WndProc", navigationActiveSerial_,
             imageLoad_.CurrentGeneration(), message, wParam);
         DrainUndeliveredRecipeSaves(shuttingDown_.load(std::memory_order_acquire));
+        if (message != WM_CLOSE) {
+            DrainSplitCompletions(message == WM_DESTROY || shuttingDown_.load());
+            DrainEditorDetectionCompletions(message == WM_DESTROY || shuttingDown_.load());
+        }
         if (message == TemporaryGroupChangedMessage()) {
             ReloadTemporaryGroupState(false);
             return 0;
@@ -8517,6 +8540,7 @@ private:
                     if (wParam == 8u) return RunControlledPublicationTests();
                     if (wParam == 9u) return RunControlledEditorDetectionTests();
                     if (wParam == 10u) return RunControlledAsyncTerminalTests();
+                    if (wParam == 22u) return RunControlledSplitTests();
                     if (wParam == 11u) return RunControlledRestoreProductionTests();
                     if (wParam == 12u) return RunControlledSequenceQualityTests();
                     if (wParam == 13u) return RunControlledPrefetchAliasTests();
@@ -8526,6 +8550,11 @@ private:
                     // Read-only startup observation for fixed-rate input
                     // correlation when the best-effort log loses a trace line.
                     if (wParam == 17u) return static_cast<LRESULT>(navigationActiveSerial_);
+                    if (wParam == 18u || wParam == 19u)
+                        return RunControlledStructuredEditEntry(wParam == 19u);
+                    if (wParam == 20u) return RunControlledStructuredEditClose();
+                    if (wParam == 21u) return PsdQuickEditActive()
+                        ? qiewer::psdedit::RunControlledTextEditSequence(psdQuickEditWindow_) : 1;
                     if (wParam == 2u) return RunControlledStage3Tests();
                     if (wParam == 1u) return (!ThumbnailSearchApplied() && !thumbnailSearchDebounceArmed_ &&
                         thumbnailSearchDraftQuery_.empty() && ThumbnailInputActive()) ? 0 : 1;
@@ -8637,10 +8666,10 @@ private:
                 }
                 return 0;
             case kMessageSplitReady:
-                HandleSplitReady(reinterpret_cast<SplitAsyncResult*>(lParam));
+                if (auto result = splitDetectionMailbox_.Take(static_cast<std::uintptr_t>(lParam))) HandleSplitReady(result.release());
                 return 0;
             case kMessageSplitExportReady:
-                HandleSplitExportReady(reinterpret_cast<SplitExportAsyncResult*>(lParam));
+                if (auto result = splitExportMailbox_.Take(static_cast<std::uintptr_t>(lParam))) HandleSplitExportReady(result.release());
                 return 0;
             case kMessageTemporaryGroupExportReady:
                 HandleTemporaryGroupExportReady(
@@ -9235,7 +9264,17 @@ private:
             }
 
             case kMessageEditorsDetected:
-                HandleEditorsDetected(reinterpret_cast<EditorDetectionAsyncResult*>(lParam));
+                DrainEditorDetectionCompletions(false);
+                return 0;
+            case kMessageEditorsDetectedTerminal:
+                DrainEditorDetectionCompletions(false);
+                // A non-zero LPARAM means PublishRetained kept the payload;
+                // Drain consumes that exact oldest completion. Zero means the
+                // worker could not retain a payload and this scalar is the
+                // request's terminal notification.
+                if (lParam == 0) {
+                    HandleEditorDetectionTerminal(static_cast<std::uint64_t>(wParam));
+                }
                 return 0;
 
             case kMessageExternalEditPrepared:
@@ -9363,6 +9402,13 @@ private:
 
             case WM_KILLFOCUS:
                 fileDetailsToggleKeyDown_ = false;
+                if (IsSplitMode()) {
+                    splitHoverBoundary_.reset();
+                    if (!wParam || !IsChild(hwnd_, reinterpret_cast<HWND>(wParam))) {
+                        splitSession_.ClearSelection();
+                    }
+                    InvalidateImageViewport();
+                }
                 // Keyboard focus loss is also a hard boundary for a captured
                 // canvas gesture. Do not leave a drag/pan owner armed while the
                 // user switches windows or focus moves outside the viewer.
@@ -9558,6 +9604,10 @@ private:
 
             case WM_TIMER:
                 ServiceResourceBudgetObservation(GetTickCount64());
+                if (wParam == kOwnerCompletionTimerId) {
+                    MaintainOwnerCompletions();
+                    return 0;
+                }
                 if (wParam == kStartupPresentationFallbackTimerId) {
                     KillTimer(hwnd_, kStartupPresentationFallbackTimerId);
                     EnsureStartupWindowPresented();
@@ -19937,6 +19987,7 @@ void RefreshUiFeedbackTicker() {
 
         if (id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
             id != kEditChromaConnectivity &&
+            id != kEditSplitRows && id != kEditSplitCols &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo &&
             id != kThumbnailSearchEdit && id != kThumbnailCustomFilterEdit) {
             SetFocus(hwnd_);
@@ -31712,6 +31763,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isTextEntryFocused = IsTextEntryFocused();
 
         ctx.splitActive = IsSplitMode();
+        ctx.splitHasBoundaryTarget = SplitDeleteBoundaryTarget().has_value();
 
         ctx.thumbnailBrowserVisible = normalThumbnailBrowserState_.visible;
         ctx.thumbnailHasSelection = ThumbnailInputDeleteTarget().has_value();
@@ -31745,6 +31797,10 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EscapeActionTarget::ThumbnailSearch:
                 HandleThumbnailSearchEscape(); return true;
             case fasticc::EscapeActionTarget::TextEntryBlur:
+                if (SplitDimensionFocused()) {
+                    splitControlEditPending_ = false;
+                    SyncSplitControlsAfterSessionChange(true);
+                }
                 SetFocus(hwnd_); return true;
             case fasticc::EscapeActionTarget::ColorSampler:
                 ExitColorSampler(); return true;
@@ -31809,7 +31865,12 @@ void RefreshUiFeedbackTicker() {
     bool DispatchResolvedEnterAction(fasticc::EnterActionTarget target) {
         switch (target) {
             case fasticc::EnterActionTarget::None:
+                return true;
             case fasticc::EnterActionTarget::TextEntry:
+                if (SplitDimensionFocused()) {
+                    if (ReadSplitDimension(splitRowsEdit_) && ReadSplitDimension(splitColsEdit_)) RequestSplitRedetect();
+                    else ShowToast(L"行和列需要同时填写 1～8 的数字");
+                }
                 return true;
             case fasticc::EnterActionTarget::PdfDocumentOpen: {
                 const std::wstring path = CurrentSourcePath();
@@ -31841,6 +31902,9 @@ void RefreshUiFeedbackTicker() {
     void DispatchResolvedDeleteAction(fasticc::DeleteActionTarget target) {
         switch (target) {
             case fasticc::DeleteActionTarget::None:
+                return;
+            case fasticc::DeleteActionTarget::SplitBoundary:
+                DeleteSplitBoundary();
                 return;
             case fasticc::DeleteActionTarget::ThumbnailSelection: {
                 const auto thumbTarget = ThumbnailInputDeleteTarget();
@@ -32319,8 +32383,12 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         if (key == VK_DELETE) {
-            if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+            if (routeOwner == fasticc::KeyRouteOwner::SplitMode) {
                 DispatchResolvedDeleteAction(fasticc::ResolveDeleteTarget(BuildCurrentDeleteContext()));
+                return;
+            }
+            if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+                HandleThumbnailKey(key);
                 return;
             }
             if (routeOwner != fasticc::KeyRouteOwner::NormalMode || CurrentBrowseContentIsModel()) return;
@@ -55076,68 +55144,279 @@ void StartCustomCompression() {
         QueueSettingsSave();
     }
 
-    void ApplyDeferredEditorDetection() {
-        if (!deferredEditorDetection_) return;
-        const fasticc::DetectedEditors detected = *deferredEditorDetection_;
-        deferredEditorDetection_.reset();
-        CompleteEditorDetection(detected);
+    void RetirePendingExternalEditDetection(std::uint64_t requestId = 0u) {
+        if (requestId != 0u && pendingExternalEditDetectionRequestId_ != requestId) return;
+        pendingExternalEditRequestPath_.clear();
+        pendingExternalEditLoadGeneration_ = 0u;
+        pendingExternalEditContentRevision_ = 0u;
+        pendingExternalEditIdentity_ = {};
+        pendingExternalEditDetectionRequestId_ = 0u;
     }
 
-    void CompleteEditorDetection(const fasticc::DetectedEditors& detected) {
+    void HandleEditorDetectionTerminal(std::uint64_t requestId) {
+        if (requestId == 0u) return;
+        auto expected = requestId;
+        if (!editorDetectionActiveRequestId_.compare_exchange_strong(
+                expected, 0u, std::memory_order_acq_rel)) return;
+        expected = requestId;
+        editorDetectionTerminalFallbackRequest_.compare_exchange_strong(
+            expected, 0u, std::memory_order_acq_rel);
+        editorAutoDetectionStarted_ = false;
+        const bool feedbackActive = editorDetectionFeedbackActive_;
+        editorDetectionFeedbackActive_ = false;
+        CancelOverlayLeasesOfKindWithRequestId(
+            fasticc::OverlayLeaseKind::EditorDetection, requestId);
+        if (feedbackActive) UpdateToolbarState();
+        if (deferredEditorDetection_ && deferredEditorDetection_->requestId == requestId) {
+            deferredEditorDetection_.reset();
+        }
+        // Detection failure/undelivered completion retires the launch intent;
+        // it must not open a picker or start an external process.
+        RetirePendingExternalEditDetection(requestId);
+    }
+
+    void ApplyDeferredEditorDetection() {
+        if (!deferredEditorDetection_) return;
+        EditorDetectionAsyncResult result = std::move(*deferredEditorDetection_);
+        deferredEditorDetection_.reset();
+        const std::uint64_t activeRequestId =
+            editorDetectionActiveRequestId_.load(std::memory_order_acquire);
+        if (result.requestId == 0u ||
+            result.requestId != activeRequestId) {
+            RetirePendingExternalEditDetection(result.requestId);
+            return;
+        }
+        if (result.failed) {
+            HandleEditorDetectionTerminal(result.requestId);
+            return;
+        }
+        CompleteEditorDetection(result.detected, result.requestId);
+    }
+
+    void CompleteEditorDetection(
+        const fasticc::DetectedEditors& detected,
+        std::uint64_t requestId = 0u) {
+        const std::uint64_t effectiveRequestId = requestId != 0u
+            ? requestId : editorDetectionActiveRequestId_.load(std::memory_order_acquire);
+        if (effectiveRequestId == 0u) return;
+        auto expected = effectiveRequestId;
+        if (!editorDetectionActiveRequestId_.compare_exchange_strong(
+                expected, 0u, std::memory_order_acq_rel)) return;
+        expected = effectiveRequestId;
+        editorDetectionTerminalFallbackRequest_.compare_exchange_strong(
+            expected, 0u, std::memory_order_acq_rel);
+        editorAutoDetectionStarted_ = false;
+        const bool feedbackActive = editorDetectionFeedbackActive_;
+        editorDetectionFeedbackActive_ = false;
+        CancelOverlayLeasesOfKindWithRequestId(
+            fasticc::OverlayLeaseKind::EditorDetection, effectiveRequestId);
+        if (feedbackActive) UpdateToolbarState();
+        if (editorDetectionRequestId_.load(std::memory_order_acquire) != effectiveRequestId) {
+            RetirePendingExternalEditDetection(effectiveRequestId);
+            return;
+        }
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            RetirePendingExternalEditDetection(effectiveRequestId);
+            return;
+        }
         ApplyDetectedEditors(detected);
-        const std::wstring path = std::move(pendingExternalEditRequestPath_);
-        pendingExternalEditRequestPath_.clear();
-        const bool current = !path.empty() && !shuttingDown_.load() &&
+        const bool ownsPendingIntent =
+            pendingExternalEditDetectionRequestId_ == effectiveRequestId;
+        const std::wstring path = pendingExternalEditRequestPath_;
+        const std::uint64_t loadGeneration = pendingExternalEditLoadGeneration_;
+        const std::uint64_t contentRevision = pendingExternalEditContentRevision_;
+        const FileIdentityRecord pendingIdentity = pendingExternalEditIdentity_;
+        RetirePendingExternalEditDetection(effectiveRequestId);
+        const bool current = ownsPendingIntent && !path.empty() && !shuttingDown_.load() &&
             SamePath(path, CurrentSourcePath()) &&
-            pendingExternalEditLoadGeneration_ == imageLoad_.CurrentGeneration() &&
-            pendingExternalEditContentRevision_ == contentMutationRevision_ &&
-            pendingExternalEditIdentity_.valid && displayedSourceIdentity_.valid &&
+            loadGeneration == imageLoad_.CurrentGeneration() &&
+            contentRevision == contentMutationRevision_ &&
+            pendingIdentity.valid && displayedSourceIdentity_.valid &&
             SamePath(displayedSourceIdentityPath_, path) &&
-            SameFileIdentity(pendingExternalEditIdentity_, displayedSourceIdentity_);
-        pendingExternalEditIdentity_ = {};
+            SameFileIdentity(pendingIdentity, displayedSourceIdentity_);
         if (current) LaunchExternalEditorAfterDetection(path);
     }
 
+    bool OwnerCompletionTransportActive() const noexcept {
+        return splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
+            splitPreparing_ || splitExporting_ ||
+            splitDetectionTerminal_.load(std::memory_order_acquire) != 0u ||
+            splitExportTerminal_.load(std::memory_order_acquire) != 0u ||
+            splitDetectionMailbox_.PendingCount() != 0u ||
+            splitExportMailbox_.PendingCount() != 0u ||
+            editorDetectionActiveRequestId_.load(std::memory_order_acquire) != 0u ||
+            editorDetectionTerminalFallbackRequest_.load(std::memory_order_acquire) != 0u ||
+            editorDetectionMailbox_.PendingCount() != 0u;
+    }
+
+    void StopOwnerCompletionTimer() noexcept {
+        if (!ownerCompletionTimerArmed_) return;
+        if (hwnd_) KillTimer(hwnd_, kOwnerCompletionTimerId);
+        ownerCompletionTimerArmed_ = false;
+    }
+
+    bool ArmOwnerCompletionTimer() noexcept {
+        if (shuttingDown_.load(std::memory_order_acquire) ||
+            !hwnd_ || !IsWindow(hwnd_)) {
+            ownerCompletionTimerArmed_ = false;
+            return false;
+        }
+        if (ownerCompletionTimerArmed_) return true;
+        if (SetTimer(hwnd_, kOwnerCompletionTimerId,
+                kOwnerCompletionTimerMs, nullptr) == 0u) {
+            ownerCompletionTimerArmed_ = false;
+            return false;
+        }
+        ownerCompletionTimerArmed_ = true;
+        return true;
+    }
+
+    void MaintainOwnerCompletions() {
+        if (shuttingDown_.load(std::memory_order_acquire)) {
+            StopOwnerCompletionTimer();
+            return;
+        }
+        DrainSplitCompletions(false);
+        DrainEditorDetectionCompletions(false);
+        if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
+    }
+
+    void DrainEditorDetectionCompletions(bool closing) {
+        if (closing) StopOwnerCompletionTimer();
+        if (editorDetectionDrainInProgress_ || editorDetectionMailboxClosed_) return;
+        editorDetectionDrainInProgress_ = true;
+        struct DrainGuard {
+            bool& active;
+            ~DrainGuard() { active = false; }
+        } drainGuard{editorDetectionDrainInProgress_};
+        if (closing) {
+            const std::uint64_t activeRequestId = editorDetectionActiveRequestId_.exchange(
+                0u, std::memory_order_acq_rel);
+            editorDetectionMailboxClosed_ = true;
+            editorDetectionMailbox_.Close();
+            editorDetectionTerminalFallbackRequest_.store(0u, std::memory_order_release);
+            deferredEditorDetection_.reset();
+            editorAutoDetectionStarted_ = false;
+            const bool feedbackActive = editorDetectionFeedbackActive_;
+            editorDetectionFeedbackActive_ = false;
+            if (activeRequestId != 0u) {
+                CancelOverlayLeasesOfKindWithRequestId(
+                    fasticc::OverlayLeaseKind::EditorDetection, activeRequestId);
+            }
+            if (feedbackActive) UpdateToolbarState();
+            RetirePendingExternalEditDetection();
+            return;
+        }
+        while (auto result = editorDetectionMailbox_.TakeOldest()) {
+            HandleEditorsDetected(result.release());
+        }
+        const std::uint64_t terminal = editorDetectionTerminalFallbackRequest_.exchange(
+            0u, std::memory_order_acq_rel);
+        if (terminal != 0u) HandleEditorDetectionTerminal(terminal);
+    }
+
+    bool PostEditorDetectionTerminal(
+        std::uint64_t requestId, std::uintptr_t payloadId) noexcept {
+        const HWND owner = hwnd_;
+        if ((ControlledGuiValidationMode() &&
+             controlledEditorDetectionPostFailure_.load(std::memory_order_acquire)) ||
+            !owner || shuttingDown_.load(std::memory_order_acquire) || !IsWindow(owner)) return false;
+        return PostMessageW(
+            owner, kMessageEditorsDetectedTerminal, static_cast<WPARAM>(requestId),
+            static_cast<LPARAM>(payloadId)) != FALSE;
+    }
+
     void StartEditorAutoDetection(bool force = false) {
-        if ((!force && settings_.editorAutoDetectionCompleted) || editorAutoDetectionStarted_ || shuttingDown_.load()) return;
+        if ((!force && settings_.editorAutoDetectionCompleted) || editorAutoDetectionStarted_ ||
+            editorDetectionMailboxClosed_ || shuttingDown_.load()) return;
         editorAutoDetectionStarted_ = true;
-        if (ControlledGuiValidationMode() && controlledEditorDetection_) return;
+        const std::uint64_t requestId = editorDetectionRequestId_.fetch_add(
+            1u, std::memory_order_acq_rel) + 1u;
+        editorDetectionActiveRequestId_.store(requestId, std::memory_order_release);
+        if (!ArmOwnerCompletionTimer()) {
+            HandleEditorDetectionTerminal(requestId);
+            ShowToast(L"无法启动编辑器检测任务：界面结果通道不可用。");
+            UpdateToolbarState();
+            return;
+        }
+        const bool controlledEditorDetectionFailure =
+            controlledEditorDetectionPostFailure_.load(std::memory_order_acquire) ||
+            controlledEditorDetectionWorkerFailure_.load(std::memory_order_acquire);
+        if (ControlledGuiValidationMode() && controlledEditorDetection_ &&
+            !controlledEditorDetectionFailure) return;
         ReapAuxiliaryThreads();
         try {
-            auxiliaryThreads_.emplace_back([this, force]() {
-                fasticc::PrepareCurrentThreadCrashDiagnostics();
-                auto result = std::make_unique<EditorDetectionAsyncResult>();
-                result->forced = force;
-                result->detected = fasticc::DetectInstalledEditors();
-                if (shuttingDown_.load()) return;
-                if (PostMessageW(hwnd_, kMessageEditorsDetected, 0,
-                        reinterpret_cast<LPARAM>(result.get()))) {
-                    result.release();
+            auxiliaryThreads_.emplace_back([this, force, requestId]() {
+                std::unique_ptr<EditorDetectionAsyncResult> result;
+                try {
+                    fasticc::PrepareCurrentThreadCrashDiagnostics();
+                    result = std::make_unique<EditorDetectionAsyncResult>();
+                    result->requestId = requestId;
+                    result->forced = force;
+                    try {
+                        if (ControlledGuiValidationMode() &&
+                            controlledEditorDetectionWorkerFailure_.load(std::memory_order_acquire)) {
+                            throw std::bad_alloc{};
+                        }
+                        result->detected = fasticc::DetectInstalledEditors([this, requestId]() {
+                            return shuttingDown_.load(std::memory_order_acquire) ||
+                                editorDetectionActiveRequestId_.load(std::memory_order_acquire) != requestId;
+                        });
+                    } catch (...) {
+                        result->failed = true;
+                    }
+                    if (shuttingDown_.load(std::memory_order_acquire)) return;
+                    const auto publication = editorDetectionMailbox_.PublishRetained(
+                        std::move(result), [this](std::uintptr_t id) {
+                            if (ControlledGuiValidationMode() &&
+                                controlledEditorDetectionPostFailure_.load(std::memory_order_acquire)) {
+                                return false;
+                            }
+                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
+                                hwnd_, kMessageEditorsDetected, 0, static_cast<LPARAM>(id));
+                        });
+                    if (!publication.posted) {
+                        if (publication.id == 0u && result) result.reset();
+                        if (!PostEditorDetectionTerminal(requestId, publication.id) &&
+                            publication.id == 0u &&
+                            editorDetectionActiveRequestId_.load(std::memory_order_acquire) == requestId) {
+                            editorDetectionTerminalFallbackRequest_.store(
+                                requestId, std::memory_order_release);
+                        }
+                    }
+                } catch (...) {
+                    if (!shuttingDown_.load(std::memory_order_acquire) &&
+                        editorDetectionActiveRequestId_.load(std::memory_order_acquire) == requestId) {
+                        if (!PostEditorDetectionTerminal(requestId, 0u)) {
+                            editorDetectionTerminalFallbackRequest_.store(
+                                requestId, std::memory_order_release);
+                        }
+                    }
                 }
             });
         } catch (...) {
-            editorAutoDetectionStarted_ = false;
-            if (editorDetectionFeedbackActive_) {
-                editorDetectionFeedbackActive_ = false;
-                CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::EditorDetection);
-            }
+            HandleEditorDetectionTerminal(requestId);
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
+            UpdateToolbarState();
         }
     }
 
     void HandleEditorsDetected(EditorDetectionAsyncResult* rawResult) {
         std::unique_ptr<EditorDetectionAsyncResult> result(rawResult);
-        editorAutoDetectionStarted_ = false;
-        if (editorDetectionFeedbackActive_) {
-            editorDetectionFeedbackActive_ = false;
-            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::EditorDetection);
-            UpdateToolbarState();
-        }
-        if (!result) return;
-        if (settingsDialogOpen_) {
-            deferredEditorDetection_ = result->detected;
+        if (!result || result->requestId == 0u ||
+            result->requestId != editorDetectionActiveRequestId_.load(std::memory_order_acquire)) return;
+        auto expected = result->requestId;
+        editorDetectionTerminalFallbackRequest_.compare_exchange_strong(
+            expected, 0u, std::memory_order_acq_rel);
+        if (shuttingDown_.load(std::memory_order_acquire) || result->failed) {
+            HandleEditorDetectionTerminal(result->requestId);
             return;
         }
-        CompleteEditorDetection(result->detected);
+        if (settingsDialogOpen_) {
+            deferredEditorDetection_ = std::move(*result);
+            return;
+        }
+        CompleteEditorDetection(result->detected, result->requestId);
     }
 
     std::wstring PreferredEditorForPath(const std::wstring& path) const {
@@ -55456,18 +55735,23 @@ void StartCustomCompression() {
         pendingExternalEditContentRevision_ = contentMutationRevision_;
         pendingExternalEditIdentity_ = SamePath(displayedSourceIdentityPath_, path)
             ? displayedSourceIdentity_ : FileIdentityRecord{};
+        pendingExternalEditDetectionRequestId_ = 0u;
         const bool force = settings_.editorAutoDetectionCompleted;
         StartEditorAutoDetection(force);
         if (editorAutoDetectionStarted_) {
+            pendingExternalEditDetectionRequestId_ =
+                editorDetectionActiveRequestId_.load(std::memory_order_acquire);
             editorDetectionFeedbackActive_ = true;
-            BeginOverlayLease(fasticc::OverlayLeaseKind::EditorDetection, 1u, L"正在检测可用编辑器…");
+            BeginOverlayLease(
+                fasticc::OverlayLeaseKind::EditorDetection,
+                pendingExternalEditDetectionRequestId_, L"正在检测可用编辑器…");
             UpdateToolbarState();
             return;
         }
         // Detection could not start (for example, thread allocation failed).
-        // Fall back to the explicit picker rather than blocking on a synchronous scan.
-        pendingExternalEditRequestPath_.clear();
-        LaunchExternalEditorAfterDetection(path);
+        // Retire the accepted launch intent rather than scanning synchronously,
+        // opening a picker, or starting an external process after failure.
+        RetirePendingExternalEditDetection();
     }
 
     void EditCurrentImage(bool) {
@@ -61055,11 +61339,13 @@ private:
     fasticc::UiPayloadMailbox<ClipboardAsyncResult> clipboardMailbox_;
     fasticc::UiPayloadMailbox<ClipboardPasteAsyncResult> clipboardPasteMailbox_;
     fasticc::UiPayloadMailbox<CompressionAsyncResult> compressionMailbox_;
+    fasticc::UiPayloadMailbox<EditorDetectionAsyncResult> editorDetectionMailbox_;
     fasticc::UiPayloadMailbox<ExternalEditPrepareAsyncResult> externalEditPrepareMailbox_;
     fasticc::UiPayloadMailbox<ExternalEditWatchAsyncResult> externalEditWatchMailbox_;
     std::atomic<std::uint64_t> clipboardTerminalFallbackGeneration_{0u};
     std::atomic<std::uint64_t> clipboardPasteTerminalFallbackGeneration_{0u};
     std::atomic<std::uint64_t> compressionTerminalFallbackGeneration_{0u};
+    std::atomic<std::uint64_t> editorDetectionTerminalFallbackRequest_{0u};
     std::atomic<std::uint64_t> externalEditPrepareTerminalFallbackGeneration_{0u};
     std::atomic<std::uint64_t> externalEditWatchTerminalFallbackGeneration_{0u};
     bool explorerOrderPending_ = false;
@@ -61285,13 +61571,21 @@ private:
     bool externalEditWatchProbeBusy_ = false;
     bool editorAutoDetectionStarted_ = false;
     bool editorDetectionFeedbackActive_ = false;
+    bool editorDetectionMailboxClosed_ = false;
+    bool editorDetectionDrainInProgress_ = false;
     bool settingsDialogOpen_ = false;
-    std::optional<fasticc::DetectedEditors> deferredEditorDetection_;
+    std::atomic<std::uint64_t> editorDetectionRequestId_{0u};
+    std::atomic<std::uint64_t> editorDetectionActiveRequestId_{0u};
+    bool ownerCompletionTimerArmed_ = false;
+    std::optional<EditorDetectionAsyncResult> deferredEditorDetection_;
     std::wstring pendingExternalEditRequestPath_;
     std::uint64_t pendingExternalEditLoadGeneration_ = 0u;
     std::uint64_t pendingExternalEditContentRevision_ = 0u;
     FileIdentityRecord pendingExternalEditIdentity_{};
+    std::uint64_t pendingExternalEditDetectionRequestId_ = 0u;
     bool controlledEditorDetection_ = false;
+    std::atomic_bool controlledEditorDetectionPostFailure_{false};
+    std::atomic_bool controlledEditorDetectionWorkerFailure_{false};
     std::wstring controlledEditorLaunchedExecutable_;
     fasticc::CommitPostActionAuthority postCommitActionAuthority_{};
     std::atomic<std::uint64_t> externalEditPrepareGeneration_{0u};
@@ -61737,6 +62031,20 @@ private:
     WorkspaceMode workspaceMode_ = WorkspaceMode::Normal;
     bool suppressNextContextMenu_ = false;
     std::atomic<std::uint64_t> splitGeneration_{0u};
+    std::uint64_t splitRequestSequence_ = 0u;
+    std::uint64_t splitDetectionRequest_ = 0u;
+    std::uint64_t splitExportRequest_ = 0u;
+    fasticc::UiPayloadMailbox<SplitAsyncResult> splitDetectionMailbox_;
+    fasticc::UiPayloadMailbox<SplitExportAsyncResult> splitExportMailbox_;
+    std::atomic<std::uint64_t> splitDetectionTerminal_{0u};
+    std::atomic<std::uint64_t> splitExportTerminal_{0u};
+    std::atomic<bool> controlledSplitPostFailure_{false};
+    bool controlledSplitCaptureResult_ = false;
+    std::atomic<int> controlledSplitExportFailAfter_{-1};
+    std::vector<std::wstring> controlledSplitOutputs_;
+    std::size_t controlledSplitSkippedBlank_ = 0u;
+    HRESULT controlledSplitExportResult_ = E_PENDING;
+    bool splitDrainingCompletions_ = false;
     bool splitPreparing_ = false;
     bool splitExporting_ = false;
     bool splitUpdatingControls_ = false;
@@ -61749,6 +62057,7 @@ private:
     fasticc::SplitBoundary splitDragBefore_{};
     fasticc::SplitBoundary splitDragPreview_{};
     int splitDragPointerOffset_ = 0;
+    bool splitBoundaryDragStarted_ = false;
     POINT splitPendingDown_{};
     POINT splitLastMouse_{};
     bool splitCandidateVisible_ = false;
@@ -62380,6 +62689,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     // This is now memory-only on the normal path, so keep crash handling for
     // helper/worker invocations too without reintroducing startup disk I/O.
     fasticc::InstallCrashDiagnostics();
+    if (fasticc::VerboseDiagnosticsEnabled()) {
+        fasticc::PerformanceMetrics::Global().SetEventSink(fasticc::AppendDiagnosticLogVerbose);
+    }
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && _wcsicmp(argv[1], L"--qiewer-loader-smoke") == 0) {

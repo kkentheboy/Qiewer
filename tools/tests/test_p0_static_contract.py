@@ -69,7 +69,7 @@ check('void ExitCompareWorkspace()' in main and main.count('ExitCompareWorkspace
 # user's cuts during ConfirmSplitExport.
 confirm_split_export = split_ui[split_ui.index('void ConfirmSplitExport()'):split_ui.index('void HandleSplitExportReady(')]
 preview_rects = split_session[split_session.index('std::vector<SplitRect> SplitSession::PreviewRects() const'):split_session.index('std::vector<SplitRect> SplitSession::ExportRects(')]
-export_rects = split_session[split_session.index('std::vector<SplitRect> SplitSession::ExportRects('):split_session.index('void SplitSession::Normalize()')]
+export_rects = split_session[split_session.index('std::vector<SplitRect> SplitSession::ExportRects('):split_session.index('void SplitSession::Normalize(')]
 build_split_rects = split_session[split_session.index('std::vector<SplitRect> BuildSplitRects('):split_session.index('void SplitSession::Reset(')]
 check('splitSession_.PreviewRects()' in confirm_split_export and
       'splitSession_.ExportRects(1)' in confirm_split_export and

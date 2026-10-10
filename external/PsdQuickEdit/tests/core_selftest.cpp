@@ -277,9 +277,41 @@ void write(const std::filesystem::path&p,const std::vector<uint8_t>&d){std::ofst
 std::vector<uint8_t> read(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
 bool contains(const std::vector<uint8_t>&d,const std::string&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
 bool containsBytes(const std::vector<uint8_t>&d,const std::vector<uint8_t>&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
+
+int InspectRealPsd(const std::filesystem::path& path) {
+    if (path.empty()) return 2;
+    const auto document = psdtext::Document::load(path);
+    const auto flag = [](bool value) { return value ? 1 : 0; };
+    std::wcout << L"PSD_INSPECT status=ok"
+               << L" dimensions=" << document.width() << L"x" << document.height()
+               << L" version=" << document.version()
+               << L" depth=" << document.depth()
+               << L" color_mode=" << document.colorMode()
+               << L" layer_records=" << document.layerRecordCount()
+               << L" text_layers=" << document.textLayerCount()
+               << L" image_layers=" << document.imageLayerCount() << L"\n";
+    for (std::size_t index = 0; index < document.textLayerCount(); ++index) {
+        const auto& layer = document.textLayer(index);
+        std::wcout << L"PSD_TEXT index=" << index
+                   << L" utf8_bytes=" << layer.text_utf8.size()
+                   << L" font_count=" << layer.font_postscript_names.size()
+                   << L" multiple_fonts=" << flag(layer.multiple_fonts)
+                   << L" paragraph=" << flag(layer.paragraph_text)
+                   << L" path=" << flag(layer.path_text)
+                   << L" vertical=" << flag(layer.vertical_text)
+                   << L" warped=" << flag(layer.warped_text)
+                   << L" nontrivial_transform=" << flag(layer.nontrivial_transform)
+                   << L" rotated_or_skewed=" << flag(layer.rotated_or_skewed)
+                   << L" multiple_style_runs=" << flag(layer.multiple_style_runs)
+                   << L" multiple_paragraph_runs=" << flag(layer.multiple_paragraph_runs)
+                   << L" advanced_text_style=" << flag(layer.advanced_text_style)
+                   << L" layer_effects=" << flag(layer.has_layer_effects) << L"\n";
+    }
+    return 0;
+}
 }
 
-int main(){
+int RunFullSelfTest(){
     auto in=std::filesystem::temp_directory_path()/"psd_text_core_in.psd";
     auto out=std::filesystem::temp_directory_path()/"psd_text_core_out.psd";
     write(in,makePsd());
@@ -524,4 +556,18 @@ int main(){
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
     std::cout << "psd_text_core v37 text + image-preview-module regression self-test OK\n";
     return 0;
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 1) return RunFullSelfTest();
+    if (argc == 3 && std::wstring(argv[1]) == L"--inspect-real") {
+        try {
+            return InspectRealPsd(std::filesystem::path(argv[2]));
+        } catch (...) {
+            std::wcerr << L"PSD_INSPECT status=failed\n";
+            return 1;
+        }
+    }
+    std::wcerr << L"usage: QiewerPsdQuickEditTests [--inspect-real <psd-path>]\n";
+    return 2;
 }

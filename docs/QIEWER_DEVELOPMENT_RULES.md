@@ -61,7 +61,10 @@ distinct from human visual acceptance.
   With no search, owned preset filters use their existing reset before closing.
   Custom/global filter expressions are not reset by this search operation.
 - Normal wall Delete resolves one explicit selection still present in its filtered
-  candidate order. Hover, transition paths, multiple selections and stale paths
+  candidate order only after the existing configured-shortcut policy has had the
+  key. A configured action unavailable in Thumbnail consumes its binding without
+  falling through to the destructive default.
+  Hover, transition paths, multiple selections and stale paths
   are ineligible. The existing `OperationGate` and reversible `DeletePhotoAsset`
   path remain authoritative. Successful deletion chooses the next candidate, or
   the previous one at the end, only while the originating directory/candidate

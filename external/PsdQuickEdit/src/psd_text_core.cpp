@@ -1,5 +1,7 @@
 #include "psd_text_core.h"
 
+#include "../../../src/performance_metrics.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2888,10 +2890,39 @@ std::vector<uint8_t> readAll(const std::filesystem::path& p) {
 }
 
 void writeAll(const std::filesystem::path& p, const std::vector<uint8_t>& d) {
-    std::ofstream f(p, std::ios::binary | std::ios::trunc);
-    if (!f) fail("Cannot create output PSD/PSB file.");
-    if (!d.empty()) f.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
-    if (!f) fail("Failed while writing PSD/PSB file.");
+    std::wstring context;
+    try {
+        context = L"bytes=" + std::to_wstring(static_cast<std::uint64_t>(d.size()));
+    } catch (...) {
+        context.clear();
+    }
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdSaveWrite, context);
+    try {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) fail("Cannot create output PSD/PSB file.");
+        if (!d.empty()) f.write(reinterpret_cast<const char*>(d.data()), static_cast<std::streamsize>(d.size()));
+        if (!f) fail("Failed while writing PSD/PSB file.");
+    } catch (...) {
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::PsdSaveWrite, context, L"failed");
+        throw;
+    }
+}
+
+std::wstring PsdCoreMetricsContext(
+    std::uint32_t width,
+    std::uint32_t height,
+    std::size_t layers,
+    std::uint64_t bytes) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    try {
+        return L"dims=" + std::to_wstring(width) + L"x" + std::to_wstring(height) +
+            L" layers=" + std::to_wstring(layers) +
+            L" bytes=" + std::to_wstring(bytes);
+    } catch (...) {
+        return {};
+    }
 }
 
 bool replaceEmbeddedThumbnail(
@@ -5089,7 +5120,24 @@ std::vector<uint8_t> Document::buildFile() {
 SaveReport Document::saveAs(
     const std::filesystem::path& path,
     const JpegEncoder& jpegEncoder) {
-    auto out = buildFile();
+    const auto serializeContext = PsdCoreMetricsContext(
+        width_, height_, layers_.size(), 0);
+    std::vector<uint8_t> out;
+    try {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::PsdSaveSerialize, serializeContext);
+        out = buildFile();
+    } catch (...) {
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::PsdSaveSerialize,
+            serializeContext,
+            L"failed");
+        throw;
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::PsdSaveSerialize,
+        PsdCoreMetricsContext(width_, height_, layers_.size(), out.size()),
+        L"serialized");
 
     SaveReport report;
     bool hasImageReplacement = false;

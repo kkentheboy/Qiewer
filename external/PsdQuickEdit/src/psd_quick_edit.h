@@ -57,4 +57,9 @@ bool IsWorkspace(HWND hwnd) noexcept;
 bool IsDirty(HWND workspace) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 
+// Controlled GUI validation seam. Production callers must not invoke this
+// sequence; the implementation rechecks the controlled-test environment and
+// the workspace's project-local source path before touching editor state.
+LRESULT RunControlledTextEditSequence(HWND workspace);
+
 } // namespace qiewer::psdedit

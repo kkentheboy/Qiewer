@@ -14,6 +14,23 @@ bool BoundaryLess(const SplitBoundary& a, const SplitBoundary& b) noexcept {
     return a.end < b.end;
 }
 
+bool SameBoundaryLine(const SplitBoundary& a, const SplitBoundary& b) noexcept {
+    if (a.orientation != b.orientation) return false;
+    const long long difference = static_cast<long long>(a.Center()) -
+        static_cast<long long>(b.Center());
+    return difference >= -1 && difference <= 1;
+}
+
+void NormalizeBoundary(SplitBoundary& boundary, int width, int height) noexcept {
+    const int extent = boundary.orientation == SplitOrientation::Horizontal ? height : width;
+    const bool isOuterStart = boundary.start <= 0 && boundary.type == SplitBoundaryType::SeparatorBand;
+    const bool isOuterEnd = boundary.end >= extent && boundary.type == SplitBoundaryType::SeparatorBand;
+    if (!isOuterStart) boundary.start = std::clamp(boundary.start, 0, extent);
+    if (!isOuterEnd) boundary.end = std::clamp(boundary.end, 0, extent);
+    if (boundary.start > boundary.end) std::swap(boundary.start, boundary.end);
+    if (boundary.type == SplitBoundaryType::DirectCut) boundary.end = boundary.start;
+}
+
 std::vector<std::pair<int, int>> AxisSegments(
     int extent,
     SplitOrientation orientation,
@@ -75,18 +92,64 @@ std::vector<SplitRect> BuildSplitRects(
     return rects;
 }
 
+bool IsSolidBlackOrWhiteSplitRect(const SplitImageView& image, const SplitRect& rect) noexcept {
+    if (!image.bgra || image.width == 0u || image.height == 0u ||
+        static_cast<std::uint64_t>(image.width) * 4u > image.stride ||
+        rect.left < 0 || rect.top < 0 || rect.right <= rect.left || rect.bottom <= rect.top ||
+        static_cast<std::uint64_t>(rect.right) > image.width ||
+        static_cast<std::uint64_t>(rect.bottom) > image.height ||
+        static_cast<std::uint64_t>(image.stride) * image.height > SIZE_MAX) return false;
+    const auto* first = image.bgra + static_cast<std::size_t>(rect.top) * image.stride +
+        static_cast<std::size_t>(rect.left) * 4u;
+    const std::uint8_t value = first[0];
+    if ((value != 0u && value != 255u) || first[1] != value || first[2] != value || first[3] != 255u) return false;
+    for (int y = rect.top; y < rect.bottom; ++y) {
+        const auto* pixel = image.bgra + static_cast<std::size_t>(y) * image.stride +
+            static_cast<std::size_t>(rect.left) * 4u;
+        for (int x = rect.left; x < rect.right; ++x, pixel += 4u) {
+            if (pixel[0] != value || pixel[1] != value || pixel[2] != value || pixel[3] != 255u) return false;
+        }
+    }
+    return true;
+}
+
 void SplitSession::Reset(const SplitDetectionResult& result) {
     detection_ = result;
     manualEdited_ = false;
+    selectedBoundary_.reset();
     undo_.clear();
-    Normalize();
+    Normalize(std::nullopt, false);
 }
 
 void SplitSession::ReplaceDetection(const SplitDetectionResult& result, bool pushUndo) {
     if (pushUndo) PushUndo();
     detection_ = result;
     manualEdited_ = false;
-    Normalize();
+    // A redetection is a new set of boundary identities.  Even if one line
+    // happens to have the same coordinates, the previous explicit selection
+    // must not silently transfer to it.
+    selectedBoundary_.reset();
+    Normalize(std::nullopt, false);
+}
+
+std::optional<std::size_t> SplitSession::SelectedBoundary() const noexcept {
+    if (!selectedBoundary_ || *selectedBoundary_ >= detection_.boundaries.size()) return std::nullopt;
+    return selectedBoundary_;
+}
+
+bool SplitSession::SelectBoundary(std::size_t index) {
+    if (index >= detection_.boundaries.size()) {
+        selectedBoundary_.reset();
+        return false;
+    }
+    selectedBoundary_ = index;
+    return true;
+}
+
+bool SplitSession::DeleteSelectedBoundary() {
+    const auto selected = SelectedBoundary();
+    if (!selected) return false;
+    return DeleteBoundary(*selected);
 }
 
 void SplitSession::PushUndo() {
@@ -96,28 +159,35 @@ void SplitSession::PushUndo() {
 
 bool SplitSession::Undo() {
     if (undo_.empty()) return false;
+    const auto selectionHint = SelectedBoundaryValue();
     Snapshot snapshot = std::move(undo_.back());
     undo_.pop_back();
     detection_ = std::move(snapshot.detection);
     manualEdited_ = snapshot.manualEdited;
-    Normalize();
+    // A historical snapshot must not fuzzy-match a neighboring line that was
+    // never part of that snapshot.
+    Normalize(selectionHint, false);
     return true;
 }
 
 bool SplitSession::AddBoundary(const SplitBoundary& boundary) {
+    const auto selectionHint = SelectedBoundaryValue();
     PushUndo();
     detection_.boundaries.push_back(boundary);
     manualEdited_ = true;
-    Normalize();
+    Normalize(selectionHint, true);
     return true;
 }
 
 bool SplitSession::DeleteBoundary(std::size_t index) {
     if (index >= detection_.boundaries.size()) return false;
+    const auto selected = SelectedBoundary();
+    const auto selectionHint = selected && *selected != index
+        ? SelectedBoundaryValue() : std::nullopt;
     PushUndo();
     detection_.boundaries.erase(detection_.boundaries.begin() + static_cast<std::ptrdiff_t>(index));
     manualEdited_ = true;
-    Normalize();
+    Normalize(selectionHint, true);
     return true;
 }
 
@@ -128,10 +198,14 @@ bool SplitSession::ReplaceBoundary(
     bool markManual) {
     if (index >= detection_.boundaries.size()) return false;
     if (SameSplitBoundary(detection_.boundaries[index], boundary)) return false;
+    const auto selected = SelectedBoundary();
+    const bool replacingSelection = selected && *selected == index;
+    const auto selectionHint = replacingSelection
+        ? std::optional<SplitBoundary>(boundary) : SelectedBoundaryValue();
     if (pushUndo) PushUndo();
     detection_.boundaries[index] = boundary;
     if (markManual) manualEdited_ = true;
-    Normalize();
+    Normalize(selectionHint, true);
     return true;
 }
 
@@ -140,12 +214,16 @@ bool SplitSession::CommitDraggedBoundary(
     const SplitBoundary& before,
     const SplitBoundary& after) {
     if (index >= detection_.boundaries.size()) return false;
+    const auto selected = SelectedBoundary();
+    const bool replacingSelection = selected && *selected == index;
+    const auto selectionHint = replacingSelection
+        ? std::optional<SplitBoundary>(after) : SelectedBoundaryValue();
     detection_.boundaries[index] = before;
     if (SameSplitBoundary(before, after)) return false;
     PushUndo();
     detection_.boundaries[index] = after;
     manualEdited_ = true;
-    Normalize();
+    Normalize(selectionHint, true);
     return true;
 }
 
@@ -159,25 +237,47 @@ std::vector<SplitRect> SplitSession::ExportRects(int safetyInset) const {
         detection_.boundaries, safetyInset);
 }
 
-void SplitSession::Normalize() {
+std::optional<SplitBoundary> SplitSession::SelectedBoundaryValue() const noexcept {
+    const auto selected = SelectedBoundary();
+    if (!selected) return std::nullopt;
+    return detection_.boundaries[*selected];
+}
+
+void SplitSession::Normalize(std::optional<SplitBoundary> selectionHint, bool allowMergedSelection) {
     const int width = static_cast<int>(std::min<std::uint32_t>(
         detection_.sourceWidth, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
     const int height = static_cast<int>(std::min<std::uint32_t>(
         detection_.sourceHeight, static_cast<std::uint32_t>(std::numeric_limits<int>::max())));
+    if (selectionHint) NormalizeBoundary(*selectionHint, width, height);
     for (auto& boundary : detection_.boundaries) {
-        const int extent = boundary.orientation == SplitOrientation::Horizontal ? height : width;
-        const bool isOuterStart = boundary.start <= 0 && boundary.type == SplitBoundaryType::SeparatorBand;
-        const bool isOuterEnd = boundary.end >= extent && boundary.type == SplitBoundaryType::SeparatorBand;
-        if (!isOuterStart) boundary.start = std::clamp(boundary.start, 0, extent);
-        if (!isOuterEnd) boundary.end = std::clamp(boundary.end, 0, extent);
-        if (boundary.start > boundary.end) std::swap(boundary.start, boundary.end);
-        if (boundary.type == SplitBoundaryType::DirectCut) boundary.end = boundary.start;
+        NormalizeBoundary(boundary, width, height);
     }
     std::sort(detection_.boundaries.begin(), detection_.boundaries.end(), BoundaryLess);
     detection_.boundaries.erase(std::unique(
         detection_.boundaries.begin(), detection_.boundaries.end(), [](const SplitBoundary& a, const SplitBoundary& b) {
             return a.orientation == b.orientation && std::abs(a.Center() - b.Center()) <= 1;
         }), detection_.boundaries.end());
+
+    selectedBoundary_.reset();
+    if (selectionHint) {
+        // Prefer the exact normalized boundary.  If normalization merged a
+        // one-pixel-near duplicate, retain the same visual line instead of
+        // leaving a stale index or selecting an unrelated boundary.
+        for (std::size_t index = 0; index < detection_.boundaries.size(); ++index) {
+            if (SameSplitBoundary(detection_.boundaries[index], *selectionHint)) {
+                selectedBoundary_ = index;
+                break;
+            }
+        }
+        if (allowMergedSelection && !selectedBoundary_) {
+            for (std::size_t index = 0; index < detection_.boundaries.size(); ++index) {
+                if (SameBoundaryLine(detection_.boundaries[index], *selectionHint)) {
+                    selectedBoundary_ = index;
+                    break;
+                }
+            }
+        }
+    }
 
     const auto xs = AxisSegments(width, SplitOrientation::Vertical, detection_.boundaries);
     const auto ys = AxisSegments(height, SplitOrientation::Horizontal, detection_.boundaries);

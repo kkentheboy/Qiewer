@@ -151,12 +151,15 @@
         normal();
         settings_ = fasticc::AppSettings{};
         settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_DELETE);
+        settings_.uiAnimations = false;
         normalThumbnailSelection_ = {b};
         key(hwnd_, VK_DELETE);
         check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
             L"configured Delete-key binding is consumed before destructive wall fallback");
 
         settings_ = fasticc::AppSettings{};
+        // Keep this suite's synchronous transition policy after resetting bindings.
+        settings_.uiAnimations = false;
         normal(); normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
         key(hwnd_, VK_DELETE);
         check(controlledInputDeleteTarget_ == b && controlledInputActions_.size() == 1u, L"Delete uses explicit B while source A and hover C");
@@ -356,6 +359,12 @@
         check(controlledInputActions_.empty(), L"PDF rebound Fit retires old 0");
         key(hwnd_, 'Q');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
+        // These direct owner calls have no synthetic key packet. Isolate their
+        // no-modifier bindings from ambient keyboard state, as key() does above.
+        BYTE directRouteSavedKeys[256]{};
+        GetKeyboardState(directRouteSavedKeys);
+        BYTE directRouteKeys[256]{};
+        SetKeyboardState(directRouteKeys);
         settings_ = fasticc::AppSettings{};
         settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
         settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
@@ -387,6 +396,7 @@
         HandleColorSamplerKeyRoute('W');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
             L"ColorSampler uses configured Fit/Actual bindings");
+        SetKeyboardState(directRouteSavedKeys);
 
         settings_ = fasticc::AppSettings{};
         normal();

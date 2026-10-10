@@ -9,6 +9,22 @@ cache or change decoder, budget or shutdown ownership.
 
 Status: **Current**.
 
+Structured PSD/AI phase diagnostics extend the existing `PerformanceMetrics`
+and `ScopedPerformanceStage`. Their optional event sink is installed by the
+application entry and uses the existing verbose diagnostic log; standalone
+subsystem tests need no application logger. Events carry the caller's existing
+session/request/page/layer/revision fields where available, QPC, PID and thread
+id. These values observe execution, never participate in eligibility or retirement.
+An `end` event measures return from a phase, including error/cancel paths; it
+does not establish successful commit or physical screen visibility. AI base,
+detail, overlay and BitBlt timings describe the existing GDI path separately.
+Test entry cases 18/19 use the real Viewer PSD/AI entry points with project-local
+sample copies; case 20 closes only the controlled process's structured workspace.
+Case 21 uses the PSD owner's existing selection, text-input, confirm, cancel and
+Undo/Redo handlers on a project-local sample copy and checks restoration of the
+original text. It neither saves the source nor asserts screen-visible frames.
+Missing real assets remain unexecuted acceptance items.
+
 ## 1. ResourceBudgetCoordinator is a coordinator, not a cache
 
 `ResourceBudgetCoordinator` may:
@@ -146,6 +162,24 @@ transfers or retains its undo checkpoint, without executing a stale post action.
 
 Recipe, clipboard copy/paste, compression and external-editor preparation/probe
 results use the existing `UiPayloadMailbox` for ownership until consumption.
+Split detection/export and editor detection use this same transport. Their
+ViewerApp-owned operation ids are distinct from transport ids and must match
+before retiring busy/overlay/launch intent; an old result with a matching
+generation alone cannot retire a new operation. The next owner window message
+drains retained results even when the original post failed. Shutdown invalidates
+the owners and reclaims editor results; Split additionally drains after worker
+join. Committed Split slices remain published files on failure,
+stale completion or close. Export reserves output accounting before publication
+and carries its source identity, load generation and content revision. The
+post-dialog continuation rechecks the original operation context.
+While either owner has an active Split detection/export or editor-detection
+request, `ViewerApp` may arm its single local `kOwnerCompletionTimerId` at
+100 ms. Each tick only invokes the existing Split/editor mailbox drains; it is
+transport maintenance, not scheduling, currentness, or a second owner. The
+timer stops when no active request or retained terminal remains and is stopped
+on shutdown. If arming fails, the owner does not launch the corresponding
+worker and performs the same busy/overlay cleanup and toolbar refresh as its
+existing launch-failure path.
 Transport ids do not grant currentness. A failed post retains its payload for
 the next owner action; shutdown transfers pending payloads to owner cleanup
 after stopping workers. Cleanup retires only the matching request generation,
@@ -169,6 +203,17 @@ that denies shared deletion, compares its identity and marks that same file
 object for deletion; a failed publication never owns the candidate filename.
 Save-triggered deletion carries expected identity into backup creation and
 revalidates the captured post-backup identities before recycling files.
+Split's delete-and-jump additionally uses `FileCommitTransaction::RecycleSource`:
+after creating the existing deletion undo checkpoint, a DELETE handle denies
+shared writes/deletes and validates the expected stable file identity. It
+renames that object without replacement to a unique sibling path before the
+recoverable Shell adapter receives the staging path. A concurrent new file
+at the original path is never the Shell target. Adapter failure restores the
+staged object by identity-checked, non-replacing handle rename, or reports its
+recovery path and retains the undo backup when the original cannot be located.
+Unknown identity, cancellation and failed recovery never authorize permanent
+deletion or a jump. Project-local callback simulations verify this boundary;
+they do not establish real Shell/Explorer acceptance.
 
 Local OCR registers its owning worker record before launching a thread. Any
 registration/launch failure cancels and joins a launched worker, retires the
@@ -249,6 +294,11 @@ Navigation/first-draw telemetry must not mark a new image as displayed until the
 When the thumbnail browser close animation finalizes from the UI ticker, the same state handoff must refresh native toolbar enablement. Invalidating the image viewport is optional for a caller that already schedules a paint; restoring the controls is not.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
+
+Structured PSD/AI phase events install their optional sink only when verbose
+diagnostics are enabled. Numeric-context helpers skip formatting without a sink;
+the timing scope takes a non-owning string view and catches its context-copy
+failure internally, so diagnostic allocation cannot fail an editor operation.
 
 Verbose diagnostics may sample request start/finish/discard latency, foreground/upgrade/prefetch and thumbnail queue/in-flight counts, logical live decoder-context count, UI/terminal/prefetch retirement counters, CPU/GPU/thumbnail cache bytes, current decoded bytes, process working set/private bytes, threads/handles, navigation serials, paint rectangles and presentation epochs. These counters are observational only: they must not create a new scheduler, change request priority, evict owner resources, or become a commit gate. RAW diagnostics may record decode provenance and gross pixel/metadata statistics for corpus triage; visual/color correctness still requires an external/reference oracle before changing the RAW color pipeline. If a real-machine visual failure invalidates one format family, a bounded fallback to the already-retained LibRaw production route is allowed while that family is revalidated; it must not silently redefine RawCore math for all RAW formats.
 
