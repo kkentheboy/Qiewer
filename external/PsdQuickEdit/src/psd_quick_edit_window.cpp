@@ -287,7 +287,46 @@ bool g_historyRestoreInProgress = false;
 size_t g_pendingTextLayerIndex = 0;
 
 
+// Capture a stable on-disk PSD revision at open and before each original save.
+struct PsdSourceRevision {
+    bool valid = false;
+    DWORD volume = 0;
+    std::uint64_t fileId = 0;
+    std::uint64_t bytes = 0;
+    FILETIME lastWrite{};
+    LONGLONG changeTime = 0;
+};
+
+PsdSourceRevision QueryPsdSourceRevision(const std::wstring& path) {
+    PsdSourceRevision result;
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return result;
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    const bool ok = GetFileInformationByHandle(file, &info) != FALSE &&
+        GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    CloseHandle(file);
+    if (!ok) return result;
+    result.valid = true;
+    result.volume = info.dwVolumeSerialNumber;
+    result.fileId = (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    result.bytes = (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    result.lastWrite = info.ftLastWriteTime;
+    result.changeTime = basic.ChangeTime.QuadPart;
+    return result;
+}
+
+bool SamePsdSourceRevision(const PsdSourceRevision& a, const PsdSourceRevision& b) noexcept {
+    return a.valid && b.valid &&
+        a.volume == b.volume && a.fileId == b.fileId &&
+        a.bytes == b.bytes && a.changeTime == b.changeTime &&
+        CompareFileTime(&a.lastWrite, &b.lastWrite) == 0;
+}
+
 std::wstring g_openPath;
+PsdSourceRevision g_openSourceRevision;
 int g_selectedLayer = -1;
 int g_selectedImageLayer = -1;
 int g_editorMode = 0; // 0 text editor, 1 image editor, 2 read-only PSD layer
@@ -1743,6 +1782,7 @@ struct PsdOpenAsyncResult {
     std::uint64_t revision = 0;
     int layer = -1;
     std::wstring path;
+    PsdSourceRevision sourceRevision;
     std::shared_ptr<ITextDocument> document;
     std::vector<UnifiedLayerRef> unifiedLayers;
     psdtext::RgbRaster preview;
@@ -6315,6 +6355,9 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     result->layer = job.layer;
     result->path = job.path;
     try {
+        const auto revisionBefore = QueryPsdSourceRevision(job.path);
+        if (!revisionBefore.valid)
+            throw std::runtime_error("Cannot identify PSD source before opening.");
         const auto h = [&]() {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdOpen, headerContext);
@@ -6357,6 +6400,10 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
             return;
         }
 
+        const auto revisionAfter = QueryPsdSourceRevision(job.path);
+        if (!SamePsdSourceRevision(revisionBefore, revisionAfter))
+            throw std::runtime_error("PSD source changed during open; reopen it.");
+        result->sourceRevision = revisionAfter;
         const std::shared_ptr<ITextDocument> document = result->document;
         auto openResult = std::move(result);
         PostPsdOpenAsyncResult(job.notify, std::move(openResult));
@@ -6495,6 +6542,7 @@ void OpenPsd(const std::wstring& path) {
     ++g_documentGeneration;
     if (g_documentGeneration == 0) ++g_documentGeneration;
     g_doc.reset();
+    g_openSourceRevision = {};
     ClearDocumentUi();
     g_openPath = path;
     g_psdOpenBusy = true;
@@ -6793,6 +6841,10 @@ void SaveOriginalDocument() {
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     try {
+        if (!SamePsdSourceRevision(
+                g_openSourceRevision, QueryPsdSourceRevision(g_openPath)))
+            throw std::runtime_error(
+                "PSD source was changed externally; save a separate copy.");
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
@@ -6822,6 +6874,21 @@ void SaveOriginalDocument() {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
+            // Reject open writers and hold the read guard through publication.
+            // This reduces the window for an external in-place modification.
+            HANDLE lock = CreateFileW(target.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (lock == INVALID_HANDLE_VALUE)
+                throw std::runtime_error("Cannot obtain PSD write-denying source guard.");
+            struct SourceGuard {
+                HANDLE file;
+                ~SourceGuard() { CloseHandle(file); }
+            } sourceGuard{lock};
+            if (!SamePsdSourceRevision(
+                    g_openSourceRevision, QueryPsdSourceRevision(g_openPath)))
+                throw std::runtime_error(
+                    "PSD changed while saving; original file left untouched.");
             bool replaced = false;
             if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
@@ -6839,6 +6906,8 @@ void SaveOriginalDocument() {
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
         NotifyQuickEditSaved(true);
+        // Subsequent saves compare against the newly published file object.
+        g_openSourceRevision = QueryPsdSourceRevision(g_openPath);
         // Save is a checkpoint, not the end of the edit session. History and
         // the immutable source baseline remain alive so Undo/Redo can cross the
         // save point without re-applying edits to already-flattened pixels.
@@ -7718,6 +7787,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             g_doc = std::move(result->document);
             g_openPath = result->path;
+            g_openSourceRevision = result->sourceRevision;
             g_undoHistory.clear();
             g_redoHistory.clear();
             g_currentRevision = 0;
@@ -8432,6 +8502,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_previewD2dFactory.Reset();
             g_doc.reset();
             g_openPath.clear();
+            g_openSourceRevision = {};
             g_deferShowUntilReady = false;
             g_readyNotified = false;
             g_hostEntryPreviewBgra.clear();
