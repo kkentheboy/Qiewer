@@ -48444,9 +48444,19 @@ void RefreshUiFeedbackTicker() {
         std::vector<std::wstring> paths;
         if (displayPath.empty()) return paths;
         paths.push_back(displayPath);
+        // File scan respects per-directory case sensitivity. The deletion
+        // companion lookup must not revert to ordinal case-insensitive search.
+        // Unknown case policy fails closed to avoid selecting another RAW.
+        const auto policy = fasticc::QueryFolderPathCasePolicy(
+            std::filesystem::path(displayPath).parent_path().wstring());
+        const auto matches = [policy](const std::wstring& left, const std::wstring& right) {
+            return policy == fasticc::PathCasePolicy::Insensitive
+                ? SamePath(left, right) : left == right;
+        };
         for (const auto& asset : photoAssets_) {
-            if (!SamePath(asset.displayPath, displayPath)) continue;
-            if (!asset.rawPath.empty() && !SamePath(asset.rawPath, displayPath)) paths.push_back(asset.rawPath);
+            if (!matches(asset.displayPath, displayPath)) continue;
+            if (!asset.rawPath.empty() && !matches(asset.rawPath, displayPath))
+                paths.push_back(asset.rawPath);
             break;
         }
         return paths;
@@ -58857,12 +58867,19 @@ void StartCustomCompression() {
                     }
                 }
                 if (!gViewerShutdownCompleted.load(std::memory_order_acquire)) {
+                    // Timeouts never authorize interruption of an active commit.
+                    // A stuck I/O call needs a separate recovery protocol.
+                    if (activeFileCommitCount_.load(std::memory_order_acquire) != 0u) {
+                        fasticc::AppendDiagnosticLog(
+                            L"SHUTDOWN",
+                            L"watchdog refusing to terminate while a file commit is active; phase=" +
+                                std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)));
+                        return;
+                    }
                     fasticc::AppendDiagnosticLog(
                         L"SHUTDOWN",
-                        L"watchdog terminating process after safe-boundary timeout; phase=" +
-                            std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)) +
-                            L"; activeFileCommits=" +
-                            std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)));
+                        L"watchdog terminating process after zero-commit timeout; phase=" +
+                            std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)));
                     TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
                 }
             });
