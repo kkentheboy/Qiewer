@@ -49,6 +49,17 @@ int main() {
     assert(backup.Succeeded());
     assert(std::filesystem::exists(backup.backupPath));
     assert(ReadBytes(backup.backupPath) == "before");
+    // The checkpoint must be a distinct file object, not a hard link.
+    assert(!fasticc::SameFileIdentityIgnoringChangeTime(
+        initial, fasticc::QueryFileIdentity(backup.backupPath)));
+
+    // A writer opened after the checkpoint may continue writing through its
+    // old handle even after ReplaceSource replaces the source pathname.
+    HANDLE oldWriter = CreateFileW(
+        source.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(oldWriter != INVALID_HANDLE_VALUE);
 
     const std::filesystem::path staged = root / L"staged.bin";
     WriteBytes(staged, "after");
@@ -59,6 +70,28 @@ int main() {
         fasticc::QueryFileIdentity(source.wstring())));
     assert(ReadBytes(source) == "after");
     assert(ReadBytes(backup.backupPath) == "before");
+    DWORD written = 0u;
+    assert(SetFilePointer(oldWriter, 0, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER);
+    assert(WriteFile(oldWriter, "poison", 6u, &written, nullptr) && written == 6u);
+    CloseHandle(oldWriter);
+    assert(ReadBytes(source) == "after");
+    assert(ReadBytes(backup.backupPath) == "before");
+
+    // If another process already owns a writable handle, fail safely rather
+    // than claiming that a mutable view of the bytes is a usable checkpoint.
+    const auto heldPath = root / L"held-writer.bin";
+    WriteBytes(heldPath, "before");
+    const auto heldIdentity = fasticc::QueryFileIdentity(heldPath.wstring());
+    HANDLE heldWriter = CreateFileW(
+        heldPath.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(heldWriter != INVALID_HANDLE_VALUE);
+    const auto heldBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        heldPath.wstring(), fallbackUndo.wstring(), &heldIdentity);
+    assert(!heldBackup.Succeeded());
+    CloseHandle(heldWriter);
+    assert(ReadBytes(heldPath) == "before");
 
     const std::filesystem::path staleStage = root / L"stale.bin";
     WriteBytes(staleStage, "must-not-win");

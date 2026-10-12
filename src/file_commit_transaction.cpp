@@ -296,7 +296,18 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
         result.error = L"源文件不存在，无法建立撤销备份。";
         return result;
     }
-    const FileIdentityRecord identity = QueryFileIdentity(source);
+    // Deny FILE_SHARE_WRITE for the entire copy. Existing writable handles
+    // make checkpoint creation fail safely; otherwise no new writer may open
+    // the source while its bytes are being copied to an independent file.
+    ScopedFileHandle sourceSnapshot(CreateFileW(
+        source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (sourceSnapshot.value == INVALID_HANDLE_VALUE) {
+        result.error = Win32ErrorText(
+            L"无法独占源文件的写入访问，未建立撤销备份。Windows 错误代码：", GetLastError());
+        return result;
+    }
+    const FileIdentityRecord identity = QueryFileHandleIdentity(sourceSnapshot.value);
     if (!identity.valid) {
         result.error = L"无法确认源文件身份，未建立撤销备份。";
         return result;
@@ -342,11 +353,15 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             }
         }
         const std::filesystem::path sibling = siblingRoot / UniqueBackupLeaf();
-        if (CreateHardLinkW(sibling.c_str(), source.c_str(), nullptr)) {
+        // A hard link shares the source file object and is not an immutable
+        // checkpoint. Always make an independent copy while writes are denied.
+        if (CopyFileW(source.c_str(), sibling.c_str(), TRUE)) {
             if (verifyTransition(sibling.wstring())) return result;
             result.error = L"建立撤销备份后检测到源文件变化。";
             return result;
         }
+        // CopyFileW may leave a partial destination after an I/O failure.
+        DeleteFileW(sibling.c_str());
         if (createdSiblingRoot) {
             std::error_code cleanupError;
             std::filesystem::remove(siblingRoot, cleanupError);
@@ -366,8 +381,10 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     }
     const std::filesystem::path output = root /
         (std::filesystem::path(source).filename().wstring() + L"." + UniqueBackupLeaf());
-    if (!CopyFileW(source.c_str(), output.c_str(), FALSE)) {
-        result.error = Win32ErrorText(L"无法复制撤销备份，Windows 错误代码：", GetLastError());
+    if (!CopyFileW(source.c_str(), output.c_str(), TRUE)) {
+        const DWORD copyError = GetLastError();
+        DeleteFileW(output.c_str());
+        result.error = Win32ErrorText(L"无法复制撤销备份，Windows 错误代码：", copyError);
         return result;
     }
     if (!verifyTransition(output.wstring())) {
