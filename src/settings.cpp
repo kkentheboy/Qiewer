@@ -87,13 +87,15 @@ constexpr UINT kIdSettingsTabFiles = 2038;
 constexpr UINT kIdSettingsTabHelp = 2039;
 constexpr UINT kIdSettingsTabShortcuts = 2085;
 constexpr UINT kIdShowModeHelpButton = 2086;
+constexpr UINT kIdSettingsTabBrowse = 2087;
 constexpr UINT kIdShortcutBase = 2200;
 constexpr UINT kIdShortcutReset = 2215;
-constexpr int kSettingsShortcutTab = 3;
-constexpr int kSettingsHelpTab = 4;
-constexpr std::array<UINT, 5> kSettingsTabIds = {
-    kIdSettingsTabGeneral, kIdSettingsTabEditing, kIdSettingsTabFiles,
-    kIdSettingsTabShortcuts, kIdSettingsTabHelp
+enum class SettingsSection : int { Common, Browse, EditingOcr, FilesSystem, Shortcuts, Help };
+constexpr int kSettingsShortcutTab = static_cast<int>(SettingsSection::Shortcuts);
+constexpr int kSettingsHelpTab = static_cast<int>(SettingsSection::Help);
+constexpr std::array<UINT, 6> kSettingsTabIds = {
+    kIdSettingsTabGeneral, kIdSettingsTabBrowse, kIdSettingsTabEditing,
+    kIdSettingsTabFiles, kIdSettingsTabShortcuts, kIdSettingsTabHelp
 };
 
 constexpr auto kShortcutMembers = []() constexpr {
@@ -666,6 +668,9 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const int logicalClientHeight = MulDiv(clientHeightPx, 96, std::max<UINT>(96u, state.dpi));
     const int extraX = std::max(0, logicalClientWidth - 744);
     const int extraY = std::max(0, logicalClientHeight - 650);
+    const int contentLeft = 176;
+    const float contentScale = std::min(1.0f,
+        static_cast<float>(std::max(280, logicalClientWidth - contentLeft - 16)) / 728.0f);
     const int headerHeightPx = ScaleForSettings(state, 72);
     const int footerHeightPx = ScaleForSettings(state, 58);
     const int footerTopPx = std::max(headerHeightPx + ScaleForSettings(state, 80),
@@ -692,19 +697,19 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         }
 
         if (tab == -2) {
-            logicalY = placement.hwnd == state.tabSeparator ? 62 : 16;
             if (placement.hwnd == state.tabSeparator) {
-                logicalWidth += extraX;
+                logicalX = 166;
+                logicalY = 74;
+                logicalWidth = 1;
+                logicalHeight = std::max(1, logicalClientHeight - 74 - 64);
             } else {
                 const auto iterator = std::find(state.tabs.begin(), state.tabs.end(), placement.hwnd);
                 if (iterator != state.tabs.end()) {
                     const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
-                    const int gap = 12;
-                    const int tabCount = static_cast<int>(state.tabs.size());
-                    const int usable = std::max(tabCount * 104,
-                        logicalClientWidth - 32 - gap * (tabCount - 1));
-                    logicalWidth = usable / tabCount;
-                    logicalX = 16 + index * (logicalWidth + gap);
+                    logicalX = 16;
+                    logicalY = 80 + index * 52;
+                    logicalWidth = 136;
+                    logicalHeight = 42;
                 }
             }
         } else if (tab == -1) {
@@ -719,8 +724,11 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             }
         } else if (tab >= 0) {
             logicalY = 72 + placement.y;
+            logicalX = contentLeft + static_cast<int>(std::lround((placement.x - 16) * contentScale));
+            logicalWidth = std::max(22, static_cast<int>(std::lround(placement.width * contentScale)));
             if (placement.hwnd == state.helpText) {
-                logicalWidth += extraX;
+                logicalWidth = std::max(22,
+                    static_cast<int>(std::lround((placement.width + extraX) * contentScale)));
                 logicalHeight += extraY;
             }
         }
@@ -825,9 +833,57 @@ void JumpHelpSection(SettingsWindowState& state, int section) {
 }
 
 
+void MigrateSettingsControlsToSections(SettingsWindowState& state) {
+    // Reuse each existing HWND and its original command; only move presentation.
+    auto move = [&](HWND hwnd, int x, int y) {
+        for (ControlPlacement& placement : state.controls) {
+            if (hwnd && placement.hwnd == hwnd) {
+                placement.tab = static_cast<int>(SettingsSection::Common);
+                placement.x = x; placement.y = y;
+                return;
+            }
+        }
+    };
+    move(state.startMaximized, 32, 40);
+    move(state.openLastSessionOnStartup, 386, 40);
+    move(state.autoFit, 32, 78);
+    move(state.rememberZoomMode, 386, 78);
+    move(state.overwriteOriginal, 32, 188);
+    move(state.autoSaveEdits, 386, 188);
+    move(state.confirmDelete, 32, 226);
+    move(state.replaceSourceAfterFormatChange, 386, 226);
+
+    for (ControlPlacement& placement : state.controls) {
+        if (placement.tab == static_cast<int>(SettingsSection::Browse)) {
+            if (placement.y >= 194) placement.y -= 54;
+            else if (placement.y >= 108) placement.y -= 68;
+        } else if (placement.tab == static_cast<int>(SettingsSection::EditingOcr) &&
+                   placement.y >= 154) {
+            placement.y -= 142;
+        }
+    }
+    for (SectionCard& card : state.sectionCards) {
+        if (card.tab == static_cast<int>(SettingsSection::Browse)) {
+            if (card.y == 12) card.height = 114;
+            else card.y -= 54;
+        } else if (card.tab == static_cast<int>(SettingsSection::EditingOcr)) {
+            if (card.y == 12) card.tab = -3; // migrated Save controls
+            else card.y -= 142;
+        }
+    }
+}
+
 void SetSettingsTab(SettingsWindowState& state, int tab) {
     const int nextTab = std::clamp(tab, 0, static_cast<int>(kSettingsTabIds.size()) - 1);
     if (nextTab == state.activeTab && state.tabVisibilityInitialized) return;
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.tab != state.activeTab || !placement.hwnd) continue;
+        wchar_t className[32]{};
+        if (GetClassNameW(placement.hwnd, className, static_cast<int>(std::size(className))) &&
+            _wcsicmp(className, L"ComboBox") == 0) {
+            SendMessageW(placement.hwnd, CB_SHOWDROPDOWN, FALSE, 0);
+        }
+    }
 
     // Keep the fixed shell stable. The old RDW_ERASE | RDW_UPDATENOW path
     // synchronously erased the entire dialog on every tab click, which caused
@@ -849,6 +905,10 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);
     SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
+    const HWND focus = GetFocus();
+    if (focus && IsChild(state.hwnd, focus) && !IsWindowVisible(focus)) {
+        SetFocus(state.tabs[static_cast<std::size_t>(nextTab)]);
+    }
 
     RECT client{};
     GetClientRect(state.hwnd, &client);
@@ -1020,10 +1080,17 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
         const int extraY = std::max(0, logicalClientHeight - 650);
         const int cardExtraX = section.width >= 700 ? extraX : 0;
         const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
+        const int logicalContentWidth = MulDiv(std::max<LONG>(1, windowClient.right - windowClient.left),
+            96, std::max<UINT>(96u, state.dpi));
+        const float contentScale = std::min(1.0f,
+            static_cast<float>(std::max(280, logicalContentWidth - 176 - 16)) / 728.0f);
+        const int cardX = 176 + static_cast<int>(std::lround((section.x - 16) * contentScale));
+        const int cardWidth = std::max(22,
+            static_cast<int>(std::lround((section.width + cardExtraX) * contentScale)));
         RECT card{
-            ScaleForSettings(state, section.x),
+            ScaleForSettings(state, cardX),
             ScaleForSettings(state, SettingsCardY(section)) - state.scrollY,
-            ScaleForSettings(state, section.x + section.width + cardExtraX),
+            ScaleForSettings(state, cardX + cardWidth),
             ScaleForSettings(state, SettingsCardY(section) + section.height + cardExtraY) - state.scrollY};
         HPEN border = CreatePen(PS_SOLID, 1, RGB(226, 220, 214));
         HGDIOBJ oldBrush = SelectObject(dc, state.cardBackground);
@@ -1529,7 +1596,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->cardBackground = CreateSolidBrush(RGB(255, 255, 255));
 
             state->creationTab = -2;
-            const wchar_t* tabLabels[] = {L"常规", L"编辑与 OCR", L"文件与缩略图", L"快捷键", L"帮助"};
+            const wchar_t* tabLabels[] = {L"常用", L"浏览", L"编辑与 OCR", L"文件与系统", L"快捷键", L"帮助"};
             for (std::size_t index = 0; index < state->tabs.size(); ++index) {
                 state->tabs[index] = AddControl(*state, L"BUTTON", tabLabels[index],
                     WS_TABSTOP | BS_OWNERDRAW, 0, 16 + static_cast<int>(index) * 140, 16, 128, 42,
@@ -1551,8 +1618,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // General: behavior first, then interaction.  Keep technical/performance
             // switches out of save policy so the page reads like the actual workflow.
-            state->creationTab = 0;
-            AddSectionCard(*state, L"启动与浏览", 16, 12, 728, 170, 0);
+            state->creationTab = static_cast<int>(SettingsSection::Common);
+            AddSectionCard(*state, L"启动与窗口", 16, 12, 728, 126, 0);
+            AddSectionCard(*state, L"保存与删除习惯", 16, 160, 728, 120, 0);
+            state->creationTab = static_cast<int>(SettingsSection::Browse);
+            AddSectionCard(*state, L"工具栏与显示", 16, 12, 728, 170, 1);
             state->autoFit = AddSwitchControl(*state, L"自动适应画布", 32, 40, 300, kIdAutoFit);
             state->startMaximized = AddSwitchControl(*state, L"启动时最大化", 386, 40, 300, kIdStartMaximized);
             state->openLastSessionOnStartup = AddSwitchControl(
@@ -1572,7 +1642,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->showModeHelpButton = AddSwitchControl(
                 *state, L"显示操作帮助按钮", 386, 142, 300, kIdShowModeHelpButton);
 
-            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 142, 0);
+            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 142, 1);
             state->rightMouseGestures = AddSwitchControl(
                 *state, L"启用右键手势", 32, 222, 300, kIdRightMouseGestures);
             state->showGestureResultHint = AddSwitchControl(
@@ -1590,7 +1660,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"上一张 / 下一张"));
             SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"长图滚动"));
 
-            AddSectionCard(*state, L"收藏夹", 16, 350, 728, 64, 0);
+            AddSectionCard(*state, L"收藏夹", 16, 350, 728, 64, 1);
             state->preserveTemporaryGroup = AddSwitchControl(
                 *state, L"退出后保留收藏夹", 32, 376, 300, kIdPreserveTemporaryGroup);
             state->clearTemporaryGroup = AddControl(*state, L"BUTTON", L"清空收藏夹",
@@ -1598,8 +1668,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Editing/OCR: write policy, quality and external-editor integration are
             // kept together instead of mixing unrelated browsing controls into save policy.
-            state->creationTab = 1;
-            AddSectionCard(*state, L"编辑与保存", 16, 12, 728, 128, 1);
+            state->creationTab = static_cast<int>(SettingsSection::EditingOcr);
+            AddSectionCard(*state, L"编辑与保存", 16, 12, 728, 128, 2);
             state->overwriteOriginal = AddSwitchControl(
                 *state, L"保存时默认覆盖，不再询问", 32, 40, 300, kIdOverwriteOriginal);
             state->autoSaveEdits = AddSwitchControl(
@@ -1609,7 +1679,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->replaceSourceAfterFormatChange = AddSwitchControl(
                 *state, L"格式转换后回收原文件", 32, 108, 300, kIdReplaceSourceAfterFormatChange);
 
-            AddSectionCard(*state, L"保存与压缩质量", 16, 154, 728, 78, 1);
+            AddSectionCard(*state, L"保存与压缩质量", 16, 154, 728, 78, 2);
             AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
                 0, 32, 182, 100, 28, 0);
             state->jpegQuality = AddControl(*state, L"EDIT", L"",
@@ -1626,7 +1696,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 WS_TABSTOP | ES_NUMBER | ES_CENTER, WS_EX_STATICEDGE,
                 532, 185, 54, 22, kIdQuickPngQuality);
 
-            AddSectionCard(*state, L"外部编辑", 16, 246, 728, 218, 1);
+            AddSectionCard(*state, L"外部编辑", 16, 246, 728, 218, 2);
             state->autoRefreshExternalChanges = AddSwitchControl(
                 *state, L"外部修改后自动刷新", 32, 274, 300, kIdAutoRefreshExternalChanges);
             AddLabel(*state, L"静态图片", 32, 310, 86);
@@ -1656,7 +1726,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             HWND detectEditors = AddControl(*state, L"BUTTON", L"重新检测 Adobe 编辑器",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 500, 436, 216, 25, kIdDetectEditors);
 
-            AddSectionCard(*state, L"OCR", 16, 478, 728, 170, 1);
+            AddSectionCard(*state, L"OCR", 16, 478, 728, 170, 2);
             AddControl(*state, L"STATIC", L"识别引擎", SS_LEFT | SS_CENTERIMAGE,
                 0, 36, 506, 90, 28, 0);
             state->ocrEngine = AddControl(*state, WC_COMBOBOXW, L"",
@@ -1679,12 +1749,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Files: opening/RAW behavior belongs beside file association and Explorer
             // integration rather than in the general interaction card.
-            state->creationTab = 2;
-            AddSectionCard(*state, L"打开与 RAW", 16, 12, 728, 64, 2);
+            state->creationTab = static_cast<int>(SettingsSection::FilesSystem);
+            AddSectionCard(*state, L"打开与 RAW", 16, 12, 728, 64, 3);
             state->preferRaster = AddSwitchControl(
                 *state, L"RAW 有同名成片时优先显示成片", 32, 38, 330, kIdPreferRaster);
 
-            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 16, 90, 728, 96, 2);
+            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 16, 90, 728, 96, 3);
             constexpr int kAssociationGroupY = 118;
             constexpr int kAssociationGroupGap = 6;
             // Keep enough room after every label for its switch. The previous AI
@@ -1702,7 +1772,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 570, 150, 146, 26, kIdRegister);
 
-            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 16, 200, 728, 150, 2);
+            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 16, 200, 728, 150, 3);
             AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
                 32, 224, 680);
             state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
@@ -1714,7 +1784,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 228, 307, 126, 28, kIdThumbnailRefresh);
 
-            AddSectionCard(*state, L"系统", 16, 364, 728, 84, 2);
+            AddSectionCard(*state, L"系统", 16, 364, 728, 84, 3);
             AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 392, 126, 28, kIdUnregister);
             AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
@@ -1818,8 +1888,11 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             SetSettingsTooltip(*state, state->toolbarAutoHideEnabled,
                 L"普通浏览和对比模式下自动收回工具栏；编辑类工作区的操作栏始终常驻。");
 
+            MigrateSettingsControlsToSections(*state);
             PopulateSettingsControls(*state);
-            SetSettingsTab(*state, state->ocrFocus != OcrConfigFocus::None ? 1 : 0);
+            SetSettingsTab(*state, state->ocrFocus != OcrConfigFocus::None
+                ? static_cast<int>(SettingsSection::EditingOcr)
+                : static_cast<int>(SettingsSection::Common));
             if (state->ocrFocus != OcrConfigFocus::None) {
                 FocusOcrControl(*state);
             }
