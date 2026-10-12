@@ -501,11 +501,17 @@ require('#include <cstring>' in ocr,
 require('kIdAdvancedToggle' not in settings and 'advancedToggle' not in settings and
         'SetAdvancedControlsVisible' not in settings,
         'dead advanced-settings disclosure logic remains even though the UI has no advanced toggle')
-require('L"重新接管全部缩略图"' in settings and
+require('L"修复缩略图"' in settings and
         'RetakeAllThumbnailFormats(hwnd)' in block(settings, 'if (id == kIdThumbnailRepair)', 'if (id == kIdThumbnailRefresh)'),
         'settings thumbnail retakeover action is not consolidated')
 
 
+
+# Simplified settings tabs keep all groups and the OCR deep link reachable.
+require('std::array<UINT, 6> kSettingsTabIds' in settings and
+        'OrganizeSettingsPages(*state);' in settings and
+        'state->ocrFocus != OcrConfigFocus::None ? kSettingsEditingTab : 0' in settings,
+        'settings tab regrouping or OCR configuration navigation is missing')
 
 # Bottom-toolbar / image canvas contract.
 # Default Fit is centered in the whole canvas with a small edge margin and may sit
