@@ -53,6 +53,11 @@ int main() {
 
     const AppSettings defaultShortcuts;
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
+    // v1.3 input baseline: bare O must not silently trigger auto-optimize.
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Normal) ==
+          ShortcutAction::None);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Normal) ==
+          ShortcutAction::QuickCrop);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_ESCAPE)) == ShortcutBindingStatus::Reserved);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_RETURN)) == ShortcutBindingStatus::Reserved);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_F4, kShortcutModifierAlt)) == ShortcutBindingStatus::Reserved);
