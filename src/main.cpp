@@ -30415,6 +30415,15 @@ void RefreshUiFeedbackTicker() {
             hint = L"单击加线 — 拖动调整 — 右键/Delete 删线\nCtrl+Z 撤销 — 0 适应 — 1 实际 — +/- 缩放\nEnter 导出 — Esc 退出";
         } else if (IsChromaMode()) {
             hint = L"单击取色 — 移除/恢复可叠加 — Ctrl+Z 撤销\n0 适应 — 1 实际 — +/- 缩放\nEnter 应用 — Esc 撤销/退出";
+        } else if (editWorkspaceRuntime_.Active() && editWorkspacePresentationReady_ &&
+                   BuildToolbarPresentationSpec().mode == fasticc::ToolbarLayoutMode::Edit) {
+            // Only the existing FullEditor rail owns this entry. QuickOverlay
+            // deliberately remains light-weight and does not inherit this rail.
+            hint = L"完整编辑\n鼠标：左侧工具栏切换自动优化/颜色/裁剪/抠像/批注"
+                L"\n历史栏提供撤销与重做；保存/保存副本通过编辑专用按钮";
+            const auto fit = CurrentModeHelpBinding(
+                fasticc::ShortcutAction::Fit, fasticc::ShortcutContext::Edit);
+            if (!fit.empty()) hint += L"\n键盘：" + fit + L" 适应窗口";
         } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
             // Compression review is deliberately a two-image, non-navigable
             // comparison. Its only inspection shortcut is the D hold preview.
@@ -30479,21 +30488,34 @@ void RefreshUiFeedbackTicker() {
             std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
             availableWidth);
         const float diameter = UiF(22.0f);
-        const D2D1_RECT_F panel = ToolbarPanelRect();
-        // Place the entry next to the actual toolbar rather than in a fixed
-        // image corner. Keep it above the native HWND row so it is not occluded.
-        const float triggerLeft = std::clamp(panel.left + UiF(4.0f),
+        const bool fullEditorRail = editWorkspaceRuntime_.Active() &&
+            editWorkspacePresentationReady_ && !editWorkspaceExitVisualActive_ &&
+            BuildToolbarPresentationSpec().mode == fasticc::ToolbarLayoutMode::Edit;
+        const D2D1_RECT_F panel = fullEditorRail
+            ? EditorToolRailAnimatedRect() : ToolbarPanelRect();
+        // Native buttons occupy the inside of their panel. Anchor next to its
+        // real leading edge (or just outside the editor rail), not over a HWND.
+        const float preferredLeft = fullEditorRail
+            ? panel.right + UiF(6.0f) : panel.left + UiF(4.0f);
+        const float triggerLeft = std::clamp(preferredLeft,
             static_cast<float>(viewport.left) + horizontalMargin,
             std::max(static_cast<float>(viewport.left) + horizontalMargin,
                 static_cast<float>(viewport.right) - horizontalMargin - diameter));
-        const float triggerBottom = std::clamp(panel.top - UiF(5.0f),
+        const float preferredBottom = fullEditorRail
+            ? panel.top + UiF(27.0f) : panel.top - UiF(5.0f);
+        const float triggerBottom = std::clamp(preferredBottom,
             static_cast<float>(viewport.top) + diameter + UiF(6.0f),
             std::max(static_cast<float>(viewport.top) + diameter + UiF(6.0f),
                 static_cast<float>(viewport.bottom) - UiF(6.0f)));
         modeGuidanceTriggerRect_ = D2D1::RectF(
             triggerLeft, triggerBottom - diameter, triggerLeft + diameter, triggerBottom);
+        const float freeAbove = modeGuidanceTriggerRect_.top -
+            static_cast<float>(viewport.top);
+        const float freeBelow = static_cast<float>(viewport.bottom) -
+            modeGuidanceTriggerRect_.bottom;
+        const bool popupBelow = fullEditorRail || (freeAbove < UiF(130.0f) && freeBelow > freeAbove);
         const float popupHeightLimit = std::max(UiF(32.0f),
-            modeGuidanceTriggerRect_.top - static_cast<float>(viewport.top) - UiF(6.0f));
+            (popupBelow ? freeBelow : freeAbove) - UiF(8.0f));
         const float height = std::min(
             std::max(UiF(28.0f), metrics.height + padV * 2.0f), popupHeightLimit);
         modeGuidanceScrollMax_ = std::max(0.0f, metrics.height -
@@ -30507,19 +30529,22 @@ void RefreshUiFeedbackTicker() {
             static_cast<float>(viewport.left) + horizontalMargin,
             std::max(static_cast<float>(viewport.left) + horizontalMargin,
                 static_cast<float>(viewport.right) - horizontalMargin - width));
-        const D2D1_POINT_2F anchor = D2D1::Point2F(
-            popupLeft, modeGuidanceTriggerRect_.top - UiF(4.0f));
+        const float popupTop = popupBelow
+            ? modeGuidanceTriggerRect_.bottom + UiF(4.0f)
+            : modeGuidanceTriggerRect_.top - UiF(4.0f) - height;
         const D2D1_RECT_F finalPopupRect = D2D1::RectF(
-            anchor.x, anchor.y - height, anchor.x + width, anchor.y);
-        const D2D1_RECT_F rect = D2D1::RectF(
-            anchor.x, anchor.y - height * progress,
-            anchor.x + width * progress, anchor.y);
+            popupLeft, popupTop, popupLeft + width, popupTop + height);
+        const D2D1_RECT_F rect = popupBelow
+            ? D2D1::RectF(popupLeft, popupTop, popupLeft + width * progress,
+                popupTop + height * progress)
+            : D2D1::RectF(popupLeft, popupTop + height * (1.0f - progress),
+                popupLeft + width * progress, popupTop + height);
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         modeGuidanceRect_ = D2D1::RectF(
-            modeGuidanceTriggerRect_.left,
+            std::min(modeGuidanceTriggerRect_.left, finalPopupRect.left),
             std::min(modeGuidanceTriggerRect_.top, finalPopupRect.top),
             std::max(modeGuidanceTriggerRect_.right, finalPopupRect.right),
-            modeGuidanceTriggerRect_.bottom);
+            std::max(modeGuidanceTriggerRect_.bottom, finalPopupRect.bottom));
 
         ID2D1SolidColorBrush* triggerBackground = GetCachedSolidColorBrush(
             D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));

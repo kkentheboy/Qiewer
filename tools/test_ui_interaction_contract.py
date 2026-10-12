@@ -153,6 +153,10 @@ require('ctx.modeHelpOpen = settings_.showModeHelpButton && modeGuidancePopupOpe
 require('if (modeGuidancePopupOpen_ && IsPointInsideRect(modeGuidancePopupRect_' in main and
         'if (modeGuidancePopupOpen_ && notification == BN_CLICKED)' in main,
         'mode help popup does not isolate pointer input from active commands')
+require('BuildToolbarPresentationSpec().mode == fasticc::ToolbarLayoutMode::Edit' in main and
+        'EditorToolRailAnimatedRect() : ToolbarPanelRect()' in main and
+        'L"完整编辑' in main and 'const bool popupBelow = fullEditorRail' in main,
+        'FullEditor rail help is not isolated from QuickOverlay')
 for token in ('L"普通浏览', 'L"序列帧', 'L"PDF 阅读', 'L"PDF 选页'):
     require(token in main, 'shared help misses a required existing toolbar context: ' + token)
 
