@@ -32729,6 +32729,7 @@ void RefreshUiFeedbackTicker() {
         // while the modal dialog is open, the result is merged after it closes.
         const bool previousAutoFit = settings_.autoFit;
         const bool previousUiAnimations = settings_.uiAnimations;
+        const bool previousShowModeHelpButton = settings_.showModeHelpButton;
         const bool restoreToolbarHidden = toolbarAutoHideProgress_ >= 0.5f ||
             toolbarAutoHideTarget_ >= 0.5f;
         settingsDialogOpen_ = true;
@@ -32763,6 +32764,16 @@ void RefreshUiFeedbackTicker() {
         }
         if (result.accepted && previousUiAnimations && !settings_.uiAnimations) {
             SnapAllUiMotionToFinal();
+        }
+        if (result.accepted && previousShowModeHelpButton != settings_.showModeHelpButton) {
+            // Save applies the preference immediately. Cancel has not changed
+            // live settings, and popup-open/scroll remain presentation-only.
+            CloseModeGuidance();
+            modeGuidanceStartedAt_ = 0u;
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            InvalidateImageViewport();
         }
         UpdateToolbarState();
         if (result.accepted) ScheduleToolbarAutoHideAfterIdle(true);

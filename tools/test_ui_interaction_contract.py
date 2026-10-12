@@ -137,6 +137,10 @@ require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 
 require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
         'chroma controls are not split into stable primary/parameter layers')
 
+require('previousShowModeHelpButton != settings_.showModeHelpButton' in main and
+        'CloseModeGuidance();\n            modeGuidanceStartedAt_ = 0u;' in main,
+        'saved help preference is not applied to the live overlay in the same UI turn')
+
 # Context help uses the actual toolbar panel, clips within the safe viewport, and
 # owns popup wheel input rather than forwarding it to canvas zoom.
 require('const D2D1_RECT_F panel = ToolbarPanelRect();' in main and
