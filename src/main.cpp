@@ -30355,6 +30355,35 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
+    // Read-only formatter: the existing shortcut definitions, configured bindings
+    // and context policy remain the single sources of command meaning.
+    std::wstring CurrentModeHelpBinding(fasticc::ShortcutAction action,
+                                        fasticc::ShortcutContext context) const {
+        if (!fasticc::ShortcutActionAllowed(action, context)) return {};
+        for (const auto& definition : fasticc::kShortcutDefinitions) {
+            if (definition.action != action) continue;
+            const std::uint16_t binding = settings_.*definition.member;
+            if (fasticc::ResolveConfiguredShortcut(settings_, binding) != action) return {};
+            const std::uint8_t key = fasticc::ShortcutVirtualKey(binding);
+            const std::uint8_t modifiers = fasticc::ShortcutModifiers(binding);
+            std::wstring result;
+            if (modifiers & fasticc::kShortcutModifierCtrl) result += L"Ctrl+";
+            if (modifiers & fasticc::kShortcutModifierShift) result += L"Shift+";
+            if (modifiers & fasticc::kShortcutModifierAlt) result += L"Alt+";
+            if (key >= 'A' && key <= 'Z') result += static_cast<wchar_t>(key);
+            else if (key >= '0' && key <= '9') result += static_cast<wchar_t>(key);
+            else if (key >= VK_F1 && key <= VK_F24) result += L"F" + std::to_wstring(key - VK_F1 + 1);
+            else if (key == VK_LEFT) result += L"←";
+            else if (key == VK_RIGHT) result += L"→";
+            else if (key == VK_UP) result += L"↑";
+            else if (key == VK_DOWN) result += L"↓";
+            else if (key == VK_SPACE) result += L"Space";
+            else return {}; // do not invent a label for an unknown OEM virtual key
+            return result;
+        }
+        return {};
+    }
+
     void DrawModeGuidanceOverlay() {
         if (!settings_.showModeHelpButton) {
             modeGuidancePopupOpen_ = false;
@@ -30392,8 +30421,16 @@ void RefreshUiFeedbackTicker() {
                    !AiElementEditActive() && !PsdQuickEditActive()) {
             const wchar_t* wheel = settings_.wheelBehavior == 1 ? L"切换图片"
                 : settings_.wheelBehavior == 2 ? L"长图滚动" : L"缩放";
-            hint = std::wstring(L"普通浏览\n鼠标：拖动画面，滚轮：") + wheel +
-                L"\n键盘：有效打开/保存绑定请查看设置→快捷键";
+            hint = std::wstring(L"普通浏览\n鼠标：拖动画面，滚轮：") + wheel;
+            const auto open = CurrentModeHelpBinding(
+                fasticc::ShortcutAction::Open, fasticc::ShortcutContext::Normal);
+            const auto save = CurrentOperationGate().CanCommit().allowed
+                ? CurrentModeHelpBinding(
+                    fasticc::ShortcutAction::Save, fasticc::ShortcutContext::Normal)
+                : std::wstring{};
+            if (!open.empty()) hint += L"\n键盘：" + open + L" 打开";
+            if (!save.empty()) hint += L"；" + save + L" 保存";
+            if (save.empty()) hint += L"\n保存不可用时按钮保持禁用";
         }
         if (hint.empty()) {
             modeGuidanceRect_ = D2D1::RectF();
@@ -39419,6 +39456,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!CurrentOperationGate().CanNavigate().allowed) return;
         if (files_.empty() || direction == 0) return;
+        CloseModeGuidance();
         // PDF and 3D are standalone single-file viewers. Folder navigation belongs
         // to the 2D image chain only; standalone viewers are entered explicitly in
         // their own Qiewer windows and never participate in Next/Previous.
@@ -42850,7 +42888,14 @@ void RefreshUiFeedbackTicker() {
             if (IsPointInsideRect(modeGuidancePopupRect_,
                     static_cast<float>(x), static_cast<float>(y))) return;
             if (!IsPointInsideRect(modeGuidanceTriggerRect_,
-                    static_cast<float>(x), static_cast<float>(y))) CloseModeGuidance();
+                    static_cast<float>(x), static_cast<float>(y))) {
+                CloseModeGuidance();
+                // A dismissal click must never also confirm/cancel a destructive
+                // edit beneath the overlay; a second deliberate click is required.
+                if (IsCropMode() || IsRedactMode() || IsChromaMode() ||
+                    IsSplitMode() || workspaceMode_ == WorkspaceMode::CompressionCompare ||
+                    editWorkspaceRuntime_.Active()) return;
+            }
         }
         if (HandleModeGuidanceClick(x, y)) return;
         if (HandleCurrentImageInfoClick(x, y)) return;
