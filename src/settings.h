@@ -166,6 +166,7 @@ struct AppSettings {
     std::wstring thumbnailFrequentFolders;
     std::wstring thumbnailFavoriteFolders;
     bool toolbarShowOnStartup = false;
+    bool showModeHelpButton = true;
     bool toolbarAutoHideEnabled = true;
     double toolbarAutoHideSeconds = 0.25;
     bool startMaximized = true;

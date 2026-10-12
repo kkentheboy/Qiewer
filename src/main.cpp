@@ -17878,20 +17878,23 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (normal) {
-            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
+            const bool showNormalOpen = toolbarMode != fasticc::ToolbarLayoutMode::Normal;
+            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, thumbnailListButton_, saveButton_,
                     buttons_[0], buttons_[1], buttons_[2], buttons_[3], operationsButton_, autoOptimizeButton_}) {
                 show(control, true);
             }
+            show(openButton_, showNormalOpen);
             const int optimizeWidth = Ui(52);
             const int operationWidth = Ui(52);
             const int optimizeStrengthGap = Ui(2);
             // Preserve the retired strength-control slot as inert spacing so cleanup cannot shift accepted toolbar geometry.
-            const int rowWidth = buttonSize * 10 + gap * 7 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize;
+            const int rowWidth = buttonSize * 10 + gap * 7 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize
+                - (showNormalOpen ? 0 : buttonSize + gap);
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
-            place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+            if (showNormalOpen) { place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap; }
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
             for (std::size_t index = 0; index < 4; ++index) {
@@ -18321,7 +18324,7 @@ void RefreshUiFeedbackTicker() {
                     !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ &&
                     sequenceSourceReady && !dirty_);
                 add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);
-                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
+                // Normal browsing keeps the Open shortcut/dialog but not its toolbar button.
                 add(kButtonPrevious, normalInteractionReady && canNavigate);
                 add(kButtonNext, normalInteractionReady && canNavigate);
                 add(kButtonRotateLeft, normalInteractionReady && canMutate);
@@ -30339,7 +30342,7 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool HandleModeGuidanceClick(int x, int y) {
-        if (modeGuidanceStartedAt_ == 0u ||
+        if (!settings_.showModeHelpButton || modeGuidanceStartedAt_ == 0u ||
             GetTickCount64() - modeGuidanceStartedAt_ >= kModeGuidanceLifetimeMs ||
             modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left ||
             !IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
@@ -30356,6 +30359,14 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawModeGuidanceOverlay() {
+        if (!settings_.showModeHelpButton) {
+            modeGuidancePopupOpen_ = false;
+            modeGuidancePopupAnimating_ = false;
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            return;
+        }
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
         std::wstring hint;
         if (IsCropMode()) {

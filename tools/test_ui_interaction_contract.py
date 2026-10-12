@@ -137,6 +137,17 @@ require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 
 require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
         'chroma controls are not split into stable primary/parameter layers')
 
+# Normal hides Open in presentation and HWND layout; Sequence retains it.
+normal_projection = block(main, 'case fasticc::ToolbarLayoutMode::Normal: {',
+                          'void UpdateToolbarState()')
+require('add(kButtonOpen' not in normal_projection,
+        'normal toolbar still projects Open')
+normal_layout = block(main, '        if (normal) {\n            const bool showNormalOpen', 'finishLayout();')
+require('show(openButton_, showNormalOpen)' in normal_layout and
+        'if (showNormalOpen) { place(openButton_' in normal_layout and
+        '- (showNormalOpen ? 0 : buttonSize + gap)' in normal_layout,
+        'normal toolbar keeps an Open control slot')
+
 # Sequence: keep the normal left utility order, then the player controls.
 sequence_layout = block(main, 'if (sequenceActive) {', 'if (redact) {')
 for token in ('place(settingsButton_', 'place(sequenceButton_', 'place(openButton_',

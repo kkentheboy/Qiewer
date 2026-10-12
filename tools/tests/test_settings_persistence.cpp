@@ -47,6 +47,8 @@ int main() {
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
     CHECK(parsed.toolbarAutoHideSeconds == 0.25);
+    CHECK(parsed.showModeHelpButton); // missing key in previous INI defaults on
+    CHECK(!DecodeSettingsIni(ParseSettingsIni(L"[Viewing]\r\nShowModeHelpButton=0\r\n")).showModeHelpButton);
     CHECK(!parsed.fileDetailsHidden);
 
     const AppSettings defaultShortcuts;
@@ -87,6 +89,7 @@ int main() {
     AppSettings roundTrip;
     roundTrip.lastSequenceFps = 144;
     roundTrip.fileDetailsHidden = true;
+    roundTrip.showModeHelpButton = false;
     roundTrip.ocrSecretId = L"id";
     roundTrip.ocrSecretKey = L"plain-pure-test";
     roundTrip.normalWindowPlacementValid = true;
@@ -96,6 +99,8 @@ int main() {
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
+    CHECK(serialized.find(L"ShowModeHelpButton=0") != std::wstring::npos);
+    CHECK(!DecodeSettingsIni(ParseSettingsIni(serialized)).showModeHelpButton);
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeColorStrength") == std::wstring::npos);
@@ -184,6 +189,7 @@ int main() {
     persisted.cropJpegQuality = 86;
     persisted.fileDetailsHidden = true;
     persisted.thumbnailSidebarExpanded = false;
+    persisted.showModeHelpButton = false;
     persisted.thumbnailSidebarWidth = 333;
     persisted.thumbnailSortMode = 5;
     persisted.thumbnailRecentFolders = L"C:\\recent";
@@ -208,6 +214,7 @@ int main() {
     const AppSettings loaded = reader.Load();
     CHECK(loaded.lastSequenceFps == 72 && loaded.cropJpegQuality == 86);
     CHECK(loaded.fileDetailsHidden);
+    CHECK(!loaded.showModeHelpButton);
     CHECK(!loaded.thumbnailSidebarExpanded && loaded.thumbnailSidebarWidth == 333);
     CHECK(loaded.thumbnailSortMode == 5);
     CHECK(loaded.thumbnailRecentFolders == L"C:\\recent");
@@ -223,6 +230,7 @@ int main() {
         return std::wstring(value);
     };
     CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarExpanded") == L"0");
+    CHECK(readDiskValue(L"Viewing", L"ShowModeHelpButton") == L"0");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailSidebarWidth") == L"333");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailSortMode") == L"5");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailRecentFolders") == L"C:\\recent");
@@ -241,6 +249,7 @@ int main() {
     SettingsPersistenceStore secondReader(options);
     const AppSettings afterUnrelatedSave = secondReader.Load();
     CHECK(afterUnrelatedSave.quickPngQuality == 66);
+    CHECK(!afterUnrelatedSave.showModeHelpButton);
     CHECK(!afterUnrelatedSave.thumbnailSidebarExpanded && afterUnrelatedSave.thumbnailSidebarWidth == 333);
     CHECK(afterUnrelatedSave.thumbnailSortMode == 5);
     CHECK(afterUnrelatedSave.thumbnailRecentFolders == L"C:\\recent");

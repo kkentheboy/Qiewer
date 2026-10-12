@@ -355,6 +355,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.toolbarShowOnStartup = defaultsRevision >= 510 &&
         document.GetInt(L"Viewing", L"ToolbarShowOnStartup", 0) != 0;
     settings.toolbarAutoHideEnabled = document.GetInt(L"Viewing", L"ToolbarAutoHideEnabled", 1) != 0;
+    settings.showModeHelpButton = document.GetInt(L"Viewing", L"ShowModeHelpButton", 1) != 0;
     const std::wstring autoHide = document.Get(L"Viewing", L"ToolbarAutoHideSeconds", L"0.25");
     wchar_t* end = nullptr;
     const double parsedAutoHide = std::wcstod(autoHide.c_str(), &end);
@@ -435,6 +436,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Viewing", L"ThumbnailFavoriteFolders", settings.thumbnailFavoriteFolders);
     document.Set(L"Viewing", L"ToolbarShowOnStartup", settings.toolbarShowOnStartup ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideEnabled", settings.toolbarAutoHideEnabled ? L"1" : L"0");
+    document.Set(L"Viewing", L"ShowModeHelpButton", settings.showModeHelpButton ? L"1" : L"0");
     document.Set(L"Viewing", L"ToolbarAutoHideSeconds", FormatAutoHideSeconds(settings.toolbarAutoHideSeconds));
     QIEWER_STORE(L"Viewing", L"BrowseSortMode", browseSortMode);
     QIEWER_STORE(L"Interaction", L"WheelBehavior", wheelBehavior);
@@ -483,7 +485,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     QIEWER_MERGE_FIELD(preferRasterCompanion); QIEWER_MERGE_FIELD(overwriteOriginal); QIEWER_MERGE_FIELD(rotateAutoSave);
     QIEWER_MERGE_FIELD(autoFit); QIEWER_MERGE_FIELD(fileDetailsHidden); QIEWER_MERGE_FIELD(thumbnailSidebarExpanded); QIEWER_MERGE_FIELD(thumbnailSidebarWidth); QIEWER_MERGE_FIELD(thumbnailSortMode);
     QIEWER_MERGE_FIELD(thumbnailRecentFolders); QIEWER_MERGE_FIELD(thumbnailFrequentFolders); QIEWER_MERGE_FIELD(thumbnailFavoriteFolders); QIEWER_MERGE_FIELD(toolbarShowOnStartup); QIEWER_MERGE_FIELD(toolbarAutoHideEnabled);
-    QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
+    QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(showModeHelpButton); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
     QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
     // Shortcuts are one validated group: fieldwise concurrent merges could

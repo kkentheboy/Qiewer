@@ -85,7 +85,8 @@ constexpr UINT kIdSettingsTabGeneral = 2036;
 constexpr UINT kIdSettingsTabEditing = 2037;
 constexpr UINT kIdSettingsTabFiles = 2038;
 constexpr UINT kIdSettingsTabHelp = 2039;
-constexpr UINT kIdSettingsTabShortcuts = 2083;
+constexpr UINT kIdSettingsTabShortcuts = 2085;
+constexpr UINT kIdShowModeHelpButton = 2086;
 constexpr UINT kIdShortcutBase = 2200;
 constexpr UINT kIdShortcutReset = 2215;
 constexpr int kSettingsShortcutTab = 3;
@@ -372,6 +373,7 @@ struct SettingsWindowState {
     HWND autoFit = nullptr;
     HWND toolbarShowOnStartup = nullptr;
     HWND toolbarAutoHideEnabled = nullptr;
+    HWND showModeHelpButton = nullptr;
     HWND startMaximized = nullptr;
     HWND openLastSessionOnStartup = nullptr;
     HWND toolbarAutoHideSeconds = nullptr;
@@ -1079,9 +1081,8 @@ void FocusOcrControl(SettingsWindowState& state) {
     if (!target) return;
     for (const ControlPlacement& placement : state.controls) {
         if (placement.hwnd != target) continue;
-        if (!state.tabs[0]) {
-            ScrollSettingsTo(state, ScaleForSettings(state, std::max(0, placement.y - 48)));
-        }
+        // The semantic OCR direct-entry target can start below the visible viewport.
+        ScrollSettingsTo(state, ScaleForSettings(state, std::max(0, placement.y - 48)));
         SetFocus(target);
         SendMessageW(target, EM_SETSEL, 0, -1);
         return;
@@ -1417,6 +1418,7 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     setCheck(state.openLastSessionOnStartup, state.edited.openLastSessionOnStartup);
     setCheck(state.toolbarShowOnStartup, state.edited.toolbarShowOnStartup);
     setCheck(state.toolbarAutoHideEnabled, state.edited.toolbarAutoHideEnabled);
+    setCheck(state.showModeHelpButton, state.edited.showModeHelpButton);
     SetControlText(state.toolbarAutoHideSeconds, FormatAutoHideSeconds(state.edited.toolbarAutoHideSeconds));
     setCheck(state.rightMouseGestures, state.edited.rightMouseGestures);
     setCheck(state.showGestureResultHint, state.edited.showGestureResultHint);
@@ -1478,6 +1480,7 @@ void ReadSettingsControls(SettingsWindowState& state) {
     state.edited.openLastSessionOnStartup = isChecked(state.openLastSessionOnStartup, false);
     state.edited.toolbarShowOnStartup = isChecked(state.toolbarShowOnStartup, false);
     state.edited.toolbarAutoHideEnabled = isChecked(state.toolbarAutoHideEnabled, true);
+    state.edited.showModeHelpButton = isChecked(state.showModeHelpButton, true);
     state.edited.toolbarAutoHideSeconds = ParseAutoHideSeconds(state.toolbarAutoHideSeconds, 0.25, 0.1, 10.0);
     // Persist/display hundredths so the 250 ms default remains exact and editable.
     state.edited.toolbarAutoHideSeconds = std::round(state.edited.toolbarAutoHideSeconds * 100.0) / 100.0;
@@ -1566,6 +1569,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             AddControl(*state, L"STATIC", L"秒", SS_LEFT | SS_CENTERIMAGE, 0, 652, 108, 28, 30, 0);
             state->autoLoop = AddSwitchControl(
                 *state, L"序列结束后自动循环", 32, 142, 300, kIdAutoLoop);
+            state->showModeHelpButton = AddSwitchControl(
+                *state, L"显示操作帮助按钮", 386, 142, 300, kIdShowModeHelpButton);
 
             AddSectionCard(*state, L"交互与对比", 16, 194, 728, 142, 0);
             state->rightMouseGestures = AddSwitchControl(
