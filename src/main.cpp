@@ -48253,21 +48253,65 @@ void RefreshUiFeedbackTicker() {
             const bool restoreBackup = hasBackup &&
                 (!hasReplacement || snapshot.originalRemovedByCommit);
             if (restoreBackup) {
-                // Consume the backup by atomic replacement when possible. If format
-                // conversion removed the old source, MoveFileEx restores the hard-link
-                // checkpoint into the original pathname instead.
-                restored = ReplaceFileW(
-                    snapshot.originalPath.c_str(), snapshot.backupPath.c_str(), nullptr,
-                    REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
-                if (!restored) {
-                    restored = MoveFileExW(
-                        snapshot.backupPath.c_str(), snapshot.originalPath.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+                // Never copy directly over the original pathname: copying can
+                // truncate it before the I/O operation fails. Stage an isolated
+                // copy on the target volume and publish through the existing
+                // file-identity checked transaction authority.
+                const std::filesystem::path original(snapshot.originalPath);
+                const std::filesystem::path parent = original.parent_path();
+                static std::atomic<std::uint64_t> restoreSequence{0u};
+                std::wstring stage;
+                restored = false;
+                DWORD restoreError = ERROR_ALREADY_EXISTS;
+                for (unsigned int attempt = 0u; attempt < 32u; ++attempt) {
+                    const std::wstring leaf = L".qiewer_undo_restore_" +
+                        std::to_wstring(GetCurrentProcessId()) + L"_" +
+                        std::to_wstring(GetTickCount64()) + L"_" +
+                        std::to_wstring(restoreSequence.fetch_add(
+                            1u, std::memory_order_relaxed)) + L".staging";
+                    const std::filesystem::path candidate = parent / leaf;
+                    if (CopyFileW(snapshot.backupPath.c_str(), candidate.c_str(), TRUE)) {
+                        stage = candidate.wstring();
+                        break;
+                    }
+                    restoreError = GetLastError();
+                    if (restoreError == ERROR_FILE_EXISTS ||
+                        restoreError == ERROR_ALREADY_EXISTS) continue;
+                    // Clean up only a copy created by this failed attempt.
+                    DeleteFileW(candidate.c_str());
+                    break;
                 }
-                if (!restored) {
-                    // Cross-volume backup fallback.
-                    restored = CopyFileW(
-                        snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE) != FALSE;
+                if (stage.empty()) {
+                    SetLastError(restoreError);
+                } else {
+                    // CopyFileW returning success is not enough if a source was
+                    // changed during copying or the target size differs.
+                    std::error_code backupSizeError;
+                    std::error_code stageSizeError;
+                    const auto backupSize = std::filesystem::file_size(
+                        snapshot.backupPath, backupSizeError);
+                    const auto stageSize = std::filesystem::file_size(
+                        stage, stageSizeError);
+                    if (backupSizeError || stageSizeError || backupSize != stageSize) {
+                        DeleteFileW(stage.c_str());
+                        SetLastError(ERROR_INVALID_DATA);
+                    } else if (!snapshot.originalRemovedByCommit &&
+                               !snapshot.committedIdentity.valid) {
+                        DeleteFileW(stage.c_str());
+                        SetLastError(ERROR_INVALID_DATA);
+                    } else {
+                        const auto publish = snapshot.originalRemovedByCommit
+                            ? fasticc::FileCommitTransaction::PublishNew(
+                                stage, snapshot.originalPath)
+                            : fasticc::FileCommitTransaction::ReplaceSource(
+                                snapshot.originalPath, stage,
+                                &snapshot.committedIdentity, false);
+                        restored = publish.committed;
+                        if (!restored) {
+                            SetLastError(publish.errorCode == ERROR_SUCCESS
+                                ? ERROR_INVALID_DATA : publish.errorCode);
+                        }
+                    }
                 }
             } else if (!hasReplacement &&
                 GetFileAttributesW(snapshot.originalPath.c_str()) == INVALID_FILE_ATTRIBUTES) {

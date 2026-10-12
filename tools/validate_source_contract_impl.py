@@ -1221,11 +1221,16 @@ def main() -> int:
 
     undo_body = extract_function(main_cpp, "void UndoLastEdit()")
     for token in (
-        "ReplaceFileW(", "MoveFileExW(", "CopyFileW(",
+        "FileCommitTransaction::ReplaceSource(",
+        "FileCommitTransaction::PublishNew(",
+        "CopyFileW(", "snapshot.backupPath.c_str(), candidate.c_str(), TRUE",
         "undoStack_.push_back(std::move(snapshot))",
         "redo.imageMatchesSource = false"):
         if token not in undo_body:
             failures.append(f"disk-undo safety regression: missing {token}")
+    if "ReplaceFileW(" in undo_body or "MoveFileExW(" in undo_body or (
+        "snapshot.backupPath.c_str(), snapshot.originalPath.c_str()" in undo_body):
+        failures.append("disk Undo bypasses atomic staging or transaction publication")
 
     gif_start_body = extract_function(main_cpp, "void StartGifAnimation(")
     if "if (!animationTicker_.Start" not in gif_start_body or "SetTimer(hwnd_, kGifTimerId" not in gif_start_body:
