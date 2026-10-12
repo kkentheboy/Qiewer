@@ -248,7 +248,6 @@ constexpr UINT_PTR kUiFeedbackTimerId = 111;
 constexpr UINT_PTR kSettingsDebounceTimerId = 112;
 constexpr UINT_PTR kInitialPathFeedbackTimerId = 114;
 constexpr UINT_PTR kToolbarAutoHideIdleTimerId = 116;
-constexpr UINT_PTR kModeGuidanceExpiryTimerId = 117;
 constexpr UINT_PTR kStartupFolderScanDelayTimerId = 119;
 constexpr UINT_PTR kStartupDeferredInitDelayTimerId = 121;
 constexpr UINT_PTR kViewportInteractionSettleTimerId = 122;
@@ -315,7 +314,6 @@ constexpr std::uint64_t kAiPdfMarkerScanBytes = 8ull * 1024ull * 1024ull;
 constexpr UINT kThumbnailInfoFadeDurationMs = 150;
 constexpr UINT kTemporaryGroupGapAnimationDurationMs = 210;
 constexpr UINT kTemporaryGroupGapMinimumFrameMs = 16;
-constexpr UINT kModeGuidanceLifetimeMs = 60000;
 constexpr UINT kModeGuidancePopupDurationMs = 200;
 constexpr UINT kImageInfoExpansionDurationMs = 200;
 constexpr UINT kActionToastDurationMs = 1200;
@@ -7252,7 +7250,6 @@ public:
         KillTimer(hwnd_, kIdleFullUpgradeTimerId);
         KillTimer(hwnd_, kBrowseSettleTimerId);
         KillTimer(hwnd_, kToastTimerId);
-        KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
         KillTimer(hwnd_, kStartupFolderScanDelayTimerId);
         KillTimer(hwnd_, kStartupDeferredInitDelayTimerId);
         KillTimer(hwnd_, kViewportInteractionSettleTimerId);
@@ -9401,6 +9398,7 @@ private:
                 return 0;
 
             case WM_KILLFOCUS:
+                if (!wParam || !IsChild(hwnd_, reinterpret_cast<HWND>(wParam))) CloseModeGuidance();
                 fileDetailsToggleKeyDown_ = false;
                 if (IsSplitMode()) {
                     splitHoverBoundary_.reset();
@@ -9420,6 +9418,7 @@ private:
 
             case WM_ACTIVATE:
                 if (LOWORD(wParam) == WA_INACTIVE) {
+                    CloseModeGuidance();
                     fileDetailsToggleKeyDown_ = false;
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
                     DWORD activatedProcessId = 0u;
@@ -9711,27 +9710,6 @@ private:
                     AdvanceUiFeedbackFrame(GetTickCount64());
                     return 0;
                 }
-                if (wParam == kModeGuidanceExpiryTimerId) {
-                    KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-                    const D2D1_RECT_F expiredRect = modeGuidanceRect_;
-                    modeGuidanceStartedAt_ = 0u;
-                    modeGuidancePopupOpen_ = false;
-                    modeGuidancePopupAnimating_ = false;
-                    modeGuidancePopupAnimationStartedAt_ = 0u;
-                    modeGuidanceRect_ = D2D1::RectF();
-                    modeGuidanceTriggerRect_ = D2D1::RectF();
-                    modeGuidancePopupRect_ = D2D1::RectF();
-                    RefreshUiFeedbackTicker();
-                    if (expiredRect.right > expiredRect.left) {
-                        RECT dirty{
-                            static_cast<LONG>(std::floor(expiredRect.left - 2.0f)),
-                            static_cast<LONG>(std::floor(expiredRect.top - 2.0f)),
-                            static_cast<LONG>(std::ceil(expiredRect.right + 2.0f)),
-                            static_cast<LONG>(std::ceil(expiredRect.bottom + 2.0f))};
-                        InvalidateRect(hwnd_, &dirty, FALSE);
-                    }
-                    return 0;
-                }
                 if (wParam == kRunningImagePanelRefreshTimerId) {
                     ScheduleRunningImagePanelRefresh();
                     return 0;
@@ -9988,6 +9966,8 @@ private:
                 if (SequenceBufferingInteractionLocked()) return 0;
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
+                if (modeGuidancePopupOpen_ && IsPointInsideRect(modeGuidancePopupRect_,
+                        static_cast<float>(point.x), static_cast<float>(point.y))) return 0;
                 if (pdfRuntime_.DocumentActive()) {
                     const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if (pdfRuntime_.PageSelectionActive()) {
@@ -11694,6 +11674,11 @@ private:
 
     void UpdateToolbarAutoHideFromCursor() {
         if (toolbarSuppressedForLiveWindowResize_) return;
+        if (modeGuidancePopupOpen_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideTarget(false);
+            return;
+        }
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None) {
             CancelToolbarAutoHideIdleTimer();
             return;
@@ -12879,10 +12864,7 @@ private:
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
         const ULONGLONG now = GetTickCount64();
-        const ULONGLONG guidanceElapsed = modeGuidanceStartedAt_ == 0u
-            ? kModeGuidanceLifetimeMs
-            : now - modeGuidanceStartedAt_;
-        const bool guidanceVisible = modeGuidanceStartedAt_ != 0u && guidanceElapsed < kModeGuidanceLifetimeMs;
+        const bool guidanceVisible = settings_.showModeHelpButton && modeGuidanceStartedAt_ != 0u;
         const bool guidanceAnimating = settings_.uiAnimations &&
             guidanceVisible && modeGuidancePopupAnimating_;
         const bool imageInfoAnimating = settings_.uiAnimations && currentImageInfoExpansionAnimating_;
@@ -13610,7 +13592,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (modeGuidanceRect_.right > modeGuidanceRect_.left &&
-            modeGuidanceStartedAt_ != 0u && GetTickCount64() - modeGuidanceStartedAt_ < kModeGuidanceLifetimeMs) {
+            settings_.showModeHelpButton && modeGuidanceStartedAt_ != 0u) {
             RECT dirty{
                 static_cast<LONG>(std::floor(modeGuidanceRect_.left - 2.0f)),
                 static_cast<LONG>(std::floor(modeGuidanceRect_.top - 2.0f)),
@@ -17171,7 +17153,6 @@ void RefreshUiFeedbackTicker() {
         if (GetCapture() == hwnd_) ReleaseCapture();
         ResetOverscrollRuntime(false);
         ClearCrossWorkspaceHoverState();
-        KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
         modeGuidanceStartedAt_ = 0u;
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
@@ -19952,6 +19933,14 @@ void RefreshUiFeedbackTicker() {
 
     void HandleCommand(UINT id, UINT notification, HWND) {
         if (compareTransferLeaseActive_) return;
+        if (modeGuidancePopupOpen_ && notification == BN_CLICKED) {
+            CloseModeGuidance();
+            // Commit/cancel buttons require a distinct second click; passive
+            // navigation and playback may continue through a dismissal.
+            if (id != kButtonPrevious && id != kButtonNext &&
+                id != kPdfPreviousPage && id != kPdfNextPage &&
+                id != kButtonSequencePlay) return;
+        }
         const bool transientPdfOcrSplit = pdfRuntime_.DocumentActive() &&
             ocrOverlay_.UsesSplitWorkspace() && !ocrOverlay_.IsDocumentMode();
         if (transientPdfOcrSplit) {
@@ -30324,19 +30313,9 @@ void RefreshUiFeedbackTicker() {
         UpdateToolbarAutoHideFromCursor();
     }
 
-    void ArmModeGuidanceExpiryTimer() {
-        KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-        SetTimer(hwnd_, kModeGuidanceExpiryTimerId, kModeGuidanceLifetimeMs, nullptr);
-    }
-
     void ActivateModeGuidance() {
-        modeGuidanceStartedAt_ = GetTickCount64();
-        modeGuidancePopupOpen_ = false;
-        modeGuidancePopupAnimating_ = false;
-        modeGuidancePopupAnimationFrom_ = 0.0f;
-        modeGuidancePopupAnimationStartedAt_ = 0u;
-        ArmModeGuidanceExpiryTimer();
-        RefreshUiFeedbackTicker();
+        modeGuidanceStartedAt_ = 1u; // active context; no auto-expiration
+        CloseModeGuidance();
         InvalidateImageViewport();
     }
 
@@ -30354,17 +30333,24 @@ void RefreshUiFeedbackTicker() {
 
     bool HandleModeGuidanceClick(int x, int y) {
         if (!settings_.showModeHelpButton || modeGuidanceStartedAt_ == 0u ||
-            GetTickCount64() - modeGuidanceStartedAt_ >= kModeGuidanceLifetimeMs ||
             modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left ||
             !IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
             return false;
         }
+        const HWND capture = GetCapture();
+        if (capture && (capture == hwnd_ || IsChild(hwnd_, capture))) return false;
         const float current = ModeGuidancePopupProgress();
         modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
         modeGuidancePopupAnimationFrom_ = current;
         modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
         RefreshUiFeedbackTicker();
+        if (modeGuidancePopupOpen_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideTarget(false);
+        } else {
+            UpdateToolbarAutoHideFromCursor();
+        }
         InvalidateImageViewport();
         return true;
     }
@@ -30404,24 +30390,11 @@ void RefreshUiFeedbackTicker() {
                 modeGuidancePopupOpen_ = false;
                 modeGuidancePopupAnimating_ = false;
                 modeGuidancePopupAnimationStartedAt_ = 0u;
-                KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-            }
+                    }
             return;
         }
 
-        if (modeGuidanceStartedAt_ == 0u) {
-            modeGuidanceStartedAt_ = GetTickCount64();
-            ArmModeGuidanceExpiryTimer();
-        }
-        const ULONGLONG elapsed = GetTickCount64() - modeGuidanceStartedAt_;
-        if (elapsed >= kModeGuidanceLifetimeMs) {
-            modeGuidanceRect_ = D2D1::RectF();
-            modeGuidanceTriggerRect_ = D2D1::RectF();
-            modeGuidancePopupRect_ = D2D1::RectF();
-            modeGuidancePopupOpen_ = false;
-            modeGuidancePopupAnimating_ = false;
-            return;
-        }
+        if (modeGuidanceStartedAt_ == 0u) modeGuidanceStartedAt_ = 1u;
 
         const RECT viewport = OverlaySafeViewportRect();
         const float padH = UiF(11.0f);
@@ -42859,6 +42832,12 @@ void RefreshUiFeedbackTicker() {
 
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
+        if (modeGuidancePopupOpen_) {
+            if (IsPointInsideRect(modeGuidancePopupRect_,
+                    static_cast<float>(x), static_cast<float>(y))) return;
+            if (!IsPointInsideRect(modeGuidanceTriggerRect_,
+                    static_cast<float>(x), static_cast<float>(y))) CloseModeGuidance();
+        }
         if (HandleModeGuidanceClick(x, y)) return;
         if (HandleCurrentImageInfoClick(x, y)) return;
         if (HandleRunningImagePanelLeftButtonDown(x, y)) return;
