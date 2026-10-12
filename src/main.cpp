@@ -12863,7 +12863,6 @@ private:
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
-        const ULONGLONG now = GetTickCount64();
         const bool guidanceVisible = settings_.showModeHelpButton && modeGuidanceStartedAt_ != 0u;
         const bool guidanceAnimating = settings_.uiAnimations &&
             guidanceVisible && modeGuidancePopupAnimating_;
