@@ -148,6 +148,16 @@ require('show(openButton_, showNormalOpen)' in normal_layout and
         '- (showNormalOpen ? 0 : buttonSize + gap)' in normal_layout,
         'normal toolbar keeps an Open control slot')
 
+# Settings retain six semantic sections and one set of native controls.
+require('std::array<UINT, 6> kSettingsTabIds' in settings and
+        'MigrateSettingsControlsToSections(*state);' in settings and
+        'SettingsSection::EditingOcr' in settings,
+        'settings did not install six semantic sections with OCR targeting')
+require('ScrollSettingsTo(state, ScaleForSettings(state, std::max(0, placement.y - 48)))' in settings,
+        'OCR direct entry cannot reveal off-screen credentials field')
+require('kIdSettingsTabShortcuts = 2085' in settings and 'kIdWheelBehavior = 2083' in settings,
+        'settings navigation command ID still conflicts with wheel control')
+
 # Sequence: keep the normal left utility order, then the player controls.
 sequence_layout = block(main, 'if (sequenceActive) {', 'if (redact) {')
 for token in ('place(settingsButton_', 'place(sequenceButton_', 'place(openButton_',

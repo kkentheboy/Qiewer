@@ -666,11 +666,11 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const int clientHeightPx = std::max<int>(1, static_cast<int>(client.bottom - client.top));
     const int logicalClientWidth = MulDiv(clientWidthPx, 96, std::max<UINT>(96u, state.dpi));
     const int logicalClientHeight = MulDiv(clientHeightPx, 96, std::max<UINT>(96u, state.dpi));
-    const int extraX = std::max(0, logicalClientWidth - 744);
+    const int extraX = std::max(0, logicalClientWidth - 904);
     const int extraY = std::max(0, logicalClientHeight - 650);
     const int contentLeft = 176;
     const float contentScale = std::min(1.0f,
-        static_cast<float>(std::max(280, logicalClientWidth - contentLeft - 16)) / 728.0f);
+        static_cast<float>(std::max(80, logicalClientWidth - contentLeft - 16)) / 728.0f);
     const int headerHeightPx = ScaleForSettings(state, 72);
     const int footerHeightPx = ScaleForSettings(state, 58);
     const int footerTopPx = std::max(headerHeightPx + ScaleForSettings(state, 80),
@@ -1076,14 +1076,14 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
             std::max<UINT>(96u, state.dpi));
         const int logicalClientHeight = MulDiv(std::max<LONG>(1L, client.bottom - client.top), 96,
             std::max<UINT>(96u, state.dpi));
-        const int extraX = std::max(0, logicalClientWidth - 744);
+        const int extraX = std::max(0, logicalClientWidth - 904);
         const int extraY = std::max(0, logicalClientHeight - 650);
         const int cardExtraX = section.width >= 700 ? extraX : 0;
         const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
         const int logicalContentWidth = MulDiv(std::max<LONG>(1, windowClient.right - windowClient.left),
             96, std::max<UINT>(96u, state.dpi));
         const float contentScale = std::min(1.0f,
-            static_cast<float>(std::max(280, logicalContentWidth - 176 - 16)) / 728.0f);
+            static_cast<float>(std::max(80, logicalContentWidth - 176 - 16)) / 728.0f);
         const int cardX = 176 + static_cast<int>(std::lround((section.x - 16) * contentScale));
         const int cardWidth = std::max(22,
             static_cast<int>(std::lround((section.width + cardExtraX) * contentScale)));

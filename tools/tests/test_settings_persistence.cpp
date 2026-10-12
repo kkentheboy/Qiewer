@@ -99,7 +99,7 @@ int main() {
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
-    CHECK(serialized.find(L"ShowModeHelpButton=0") != std::wstring::npos);
+    CHECK(ParseSettingsIni(serialized).Get(L"Viewing", L"ShowModeHelpButton") == L"0");
     CHECK(!DecodeSettingsIni(ParseSettingsIni(serialized)).showModeHelpButton);
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
