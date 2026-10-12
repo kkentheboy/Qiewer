@@ -137,6 +137,13 @@ require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 
 require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
         'chroma controls are not split into stable primary/parameter layers')
 
+# Context help uses the actual toolbar panel, clips within the safe viewport, and
+# owns popup wheel input rather than forwarding it to canvas zoom.
+require('const D2D1_RECT_F panel = ToolbarPanelRect();' in main and
+        'modeGuidanceScrollMax_ = std::max(0.0f' in main and
+        'modeGuidanceScrollOffset_ - step' in main,
+        'mode help popup has lost its responsive anchor or internal wheel scrolling')
+
 # ModeGuidance is one shared, explicitly dismissed overlay, not a 60s toast.
 require('kModeGuidanceExpiryTimerId' not in main and 'kModeGuidanceLifetimeMs' not in main,
         'mode guidance still expires after a hidden timer')

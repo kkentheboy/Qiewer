@@ -9967,7 +9967,15 @@ private:
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
                 if (modeGuidancePopupOpen_ && IsPointInsideRect(modeGuidancePopupRect_,
-                        static_cast<float>(point.x), static_cast<float>(point.y))) return 0;
+                        static_cast<float>(point.x), static_cast<float>(point.y))) {
+                    const float step = UiF(48.0f) *
+                        static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) /
+                        static_cast<float>(WHEEL_DELTA);
+                    modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_ - step,
+                        0.0f, modeGuidanceScrollMax_);
+                    InvalidateImageViewport();
+                    return 0; // do not zoom/pan the underlying image
+                }
                 if (pdfRuntime_.DocumentActive()) {
                     const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if (pdfRuntime_.PageSelectionActive()) {
@@ -30307,6 +30315,8 @@ void RefreshUiFeedbackTicker() {
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupAnimationStartedAt_ = 0u;
         modeGuidancePopupRect_ = D2D1::RectF();
+        modeGuidanceScrollOffset_ = 0.0f;
+        modeGuidanceScrollMax_ = 0.0f;
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
         UpdateToolbarAutoHideFromCursor();
@@ -30340,6 +30350,7 @@ void RefreshUiFeedbackTicker() {
         if (capture && (capture == hwnd_ || IsChild(hwnd_, capture))) return false;
         const float current = ModeGuidancePopupProgress();
         modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
+        if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
         modeGuidancePopupAnimationFrom_ = current;
         modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
@@ -30387,6 +30398,8 @@ void RefreshUiFeedbackTicker() {
         if (!settings_.showModeHelpButton) {
             modeGuidancePopupOpen_ = false;
             modeGuidancePopupAnimating_ = false;
+            modeGuidanceScrollOffset_ = 0.0f;
+            modeGuidanceScrollMax_ = 0.0f;
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30450,12 +30463,13 @@ void RefreshUiFeedbackTicker() {
         const float padH = UiF(11.0f);
         const float padV = UiF(6.0f);
         const float horizontalMargin = UiF(10.0f);
-        const float availableWidth = std::max(UiF(1.0f),
-            static_cast<float>(viewport.right - viewport.left) - horizontalMargin * 2.0f - UiF(26.0f));
+        const float availableWidth = std::max(UiF(80.0f),
+            static_cast<float>(viewport.right - viewport.left) - horizontalMargin * 2.0f);
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_,
-                std::min(UiF(520.0f), availableWidth), UiF(140.0f), &layout)) || !layout) return;
+                std::max(UiF(1.0f), std::min(UiF(320.0f), availableWidth) - padH * 2.0f),
+                UiF(2048.0f), &layout)) || !layout) return;
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         DWRITE_TEXT_METRICS metrics{};
@@ -30464,19 +30478,37 @@ void RefreshUiFeedbackTicker() {
         const float width = std::min(
             std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
             availableWidth);
-        const float height = std::max(UiF(28.0f), metrics.height + padV * 2.0f);
-        layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
-        layout->SetMaxHeight(std::max(UiF(1.0f), height - padV * 2.0f));
-
         const float diameter = UiF(22.0f);
-        const float triggerLeft = static_cast<float>(viewport.left) + horizontalMargin;
-        const float triggerBottom = static_cast<float>(viewport.bottom) - UiF(10.0f);
+        const D2D1_RECT_F panel = ToolbarPanelRect();
+        // Place the entry next to the actual toolbar rather than in a fixed
+        // image corner. Keep it above the native HWND row so it is not occluded.
+        const float triggerLeft = std::clamp(panel.left + UiF(4.0f),
+            static_cast<float>(viewport.left) + horizontalMargin,
+            std::max(static_cast<float>(viewport.left) + horizontalMargin,
+                static_cast<float>(viewport.right) - horizontalMargin - diameter));
+        const float triggerBottom = std::clamp(panel.top - UiF(5.0f),
+            static_cast<float>(viewport.top) + diameter + UiF(6.0f),
+            std::max(static_cast<float>(viewport.top) + diameter + UiF(6.0f),
+                static_cast<float>(viewport.bottom) - UiF(6.0f)));
         modeGuidanceTriggerRect_ = D2D1::RectF(
             triggerLeft, triggerBottom - diameter, triggerLeft + diameter, triggerBottom);
+        const float popupHeightLimit = std::max(UiF(32.0f),
+            modeGuidanceTriggerRect_.top - static_cast<float>(viewport.top) - UiF(6.0f));
+        const float height = std::min(
+            std::max(UiF(28.0f), metrics.height + padV * 2.0f), popupHeightLimit);
+        modeGuidanceScrollMax_ = std::max(0.0f, metrics.height -
+            std::max(UiF(1.0f), height - padV * 2.0f));
+        modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_, 0.0f,
+            modeGuidanceScrollMax_);
+        layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
 
         const float progress = ModeGuidancePopupProgress();
+        const float popupLeft = std::clamp(modeGuidanceTriggerRect_.left,
+            static_cast<float>(viewport.left) + horizontalMargin,
+            std::max(static_cast<float>(viewport.left) + horizontalMargin,
+                static_cast<float>(viewport.right) - horizontalMargin - width));
         const D2D1_POINT_2F anchor = D2D1::Point2F(
-            modeGuidanceTriggerRect_.right + UiF(4.0f), modeGuidanceTriggerRect_.top - UiF(4.0f));
+            popupLeft, modeGuidanceTriggerRect_.top - UiF(4.0f));
         const D2D1_RECT_F finalPopupRect = D2D1::RectF(
             anchor.x, anchor.y - height, anchor.x + width, anchor.y);
         const D2D1_RECT_F rect = D2D1::RectF(
@@ -30531,7 +30563,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (text) {
             renderTarget_->DrawTextLayout(
-                D2D1::Point2F(finalPopupRect.left + padH, finalPopupRect.top + padV),
+                D2D1::Point2F(finalPopupRect.left + padH,
+                    finalPopupRect.top + padV - modeGuidanceScrollOffset_),
                 layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         renderTarget_->PopAxisAlignedClip();
@@ -61969,6 +62002,8 @@ private:
     ULONGLONG modeGuidanceStartedAt_ = 0u;
     bool modeGuidancePopupOpen_ = false;
     bool modeGuidancePopupAnimating_ = false;
+    float modeGuidanceScrollOffset_ = 0.0f;
+    float modeGuidanceScrollMax_ = 0.0f;
     float modeGuidancePopupAnimationFrom_ = 0.0f;
     ULONGLONG modeGuidancePopupAnimationStartedAt_ = 0u;
     D2D1_RECT_F modeGuidanceRect_{};
