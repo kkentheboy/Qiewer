@@ -1983,9 +1983,11 @@ def main() -> int:
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
-    for token in ("CreateHardLinkW", "CopyFileW"):
+    for token in ("sourceSnapshot", "FILE_SHARE_READ | FILE_SHARE_DELETE", "CopyFileW"):
         if token not in file_commit_4522:
-            failures.append(f"reversible delete backup missing from FileCommitTransaction: {token}")
+            failures.append(f"independent Undo checkpoint safety missing: {token}")
+    if "CreateHardLinkW(" in file_commit_4522:
+        failures.append("Undo checkpoints must not share the source file object")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
         failures.append("reversible delete backup bypasses FileCommitTransaction")
     if "kSynchronousBackupCopyLimit" in file_commit_4522:
@@ -2753,8 +2755,11 @@ def main() -> int:
     file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
         failures.append("Undo backup bridge bypasses FileCommitTransaction")
-    if "CreateHardLinkW" not in file_commit_4535 or "siblingRoot / UniqueBackupLeaf()" not in file_commit_4535:
-        failures.append("large-file Undo no longer uses a same-volume hard-link checkpoint")
+    if "CopyFileW(source.c_str(), sibling.c_str(), TRUE)" not in file_commit_4535 or (
+        "siblingRoot / UniqueBackupLeaf()" not in file_commit_4535):
+        failures.append("Undo checkpoint must use an independent same-folder copy")
+    if "CreateHardLinkW(" in file_commit_4535:
+        failures.append("Undo checkpoint reverted to a mutable hard link")
     for token in ("SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"):
         if token not in file_commit_4535:
             failures.append(f"Undo backup transition guard missing from FileCommitTransaction: {token}")
