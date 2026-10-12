@@ -10350,6 +10350,24 @@ private:
             case WM_LBUTTONDOWN: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+                // Mode help owns its D2D hit rect before editor chrome, OCR,
+                // PDF selection and canvas tools process pointer input.
+                if (settings_.showModeHelpButton) {
+                    if (modeGuidancePopupOpen_ &&
+                        IsPointInsideRect(modeGuidancePopupRect_,
+                            static_cast<float>(x), static_cast<float>(y))) return 0;
+                    if (HandleModeGuidanceClick(x, y)) {
+                        SetFocus(hwnd_);
+                        return 0;
+                    }
+                    if (modeGuidancePopupOpen_) {
+                        CloseModeGuidance();
+                        if (IsCropMode() || IsRedactMode() || IsChromaMode() ||
+                            IsSplitMode() || workspaceMode_ == WorkspaceMode::CompressionCompare ||
+                            editWorkspaceRuntime_.Active() || ocrBoxSelectionActive_ ||
+                            (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())) return 0;
+                    }
+                }
                 if (HandleEditHistoryClick(x, y)) return 0;
                 if (EditorChromeContainsPoint(x, y)) return 0;
                 if (ocrBoxSelectionActive_) {
@@ -42952,20 +42970,7 @@ void RefreshUiFeedbackTicker() {
 
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
-        if (modeGuidancePopupOpen_) {
-            if (IsPointInsideRect(modeGuidancePopupRect_,
-                    static_cast<float>(x), static_cast<float>(y))) return;
-            if (!IsPointInsideRect(modeGuidanceTriggerRect_,
-                    static_cast<float>(x), static_cast<float>(y))) {
-                CloseModeGuidance();
-                // A dismissal click must never also confirm/cancel a destructive
-                // edit beneath the overlay; a second deliberate click is required.
-                if (IsCropMode() || IsRedactMode() || IsChromaMode() ||
-                    IsSplitMode() || workspaceMode_ == WorkspaceMode::CompressionCompare ||
-                    editWorkspaceRuntime_.Active()) return;
-            }
-        }
-        if (HandleModeGuidanceClick(x, y)) return;
+        // Mode help is dispatched at the WM_LBUTTONDOWN entry boundary.
         if (HandleCurrentImageInfoClick(x, y)) return;
         if (HandleRunningImagePanelLeftButtonDown(x, y)) return;
         if (HandleTemporaryGroupLeftButtonDown(x, y)) return;

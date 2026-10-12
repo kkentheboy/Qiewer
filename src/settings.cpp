@@ -158,7 +158,7 @@ constexpr wchar_t kHelpText[] =
     L"• 拖当前分栏图片到另一分栏——交换；同步按钮——联动缩放与漫游。\r\n\r\n"
 
     L"OCR\r\n"
-    L"• 在“编辑与 OCR”中填写腾讯云 SecretId / SecretKey 后使用；OCR 只读取图片，不修改原文件。\r\n"
+    L"• 默认本地识别；腾讯云需填写 SecretId / SecretKey。OCR 不修改原文件。\r\n"
     L"• 右键围出区域后选择“文字识别”可只识别圈内区域；首尾需接近或轨迹自交形成闭合区域，识别遮罩始终跟随当前图片的实际显示范围。\r\n\r\n"
 
     L"压缩\r\n"
@@ -175,7 +175,7 @@ constexpr wchar_t kHelpText[] =
     L"快捷键\r\n"
     L"• 普通浏览的打开 / 保存 / 复制 / 反相 / 撤销 / 重做 / 适应 / 实际大小 / 全屏 / 取色 / 上一张 / 下一张可在“快捷键”页直接录入修改。\r\n"
     L"• 默认仍为 Ctrl+O、Ctrl+S、Ctrl+C、Ctrl+I、Ctrl+Z、Ctrl+Shift+Z、0、1、F11、I、←、→。\r\n"
-    L"• 普通浏览先使用自定义组合，未命中才执行当前上下文允许的固定操作；Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
+    L"• 普通浏览优先使用自定义组合；H/F/C/I/R 只在当前上下文允许时生效。Esc、Enter、Alt+F4 保留，F11 可重设。\r\n"
     L"• 浏览时按 C 直接进入编辑的裁剪缩放；确认保存或退出后返回浏览。\r\n"
     L"• 对比：按住 D——黑白差异热力图，松开恢复；H——统一隐藏/显示浏览与对比画面的文件信息；缩略图页侧栏与该状态同步展开/收起；Ctrl+← / Ctrl+→——显式成组导航；裁剪旋转时 Shift——15° 吸附。模式内确认 / 退出类安全键保持固定。\r\n";
 
@@ -1429,7 +1429,7 @@ void StartSettingsEditorDetection(SettingsWindowState& state, bool showResult) {
         async->editorDetectionCancel.store(true, std::memory_order_release);
         if (button) {
             EnableWindow(button, TRUE);
-            SetWindowTextW(button, L"重新检测 Adobe 编辑器");
+            SetWindowTextW(button, L"检测编辑器");
         }
     }
 }
@@ -1693,36 +1693,36 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             // General: behavior first, then interaction.  Keep technical/performance
             // switches out of save policy so the page reads like the actual workflow.
             state->creationTab = static_cast<int>(SettingsSection::Common);
-            AddSectionCard(*state, L"启动与窗口", 16, 12, 728, 126, 0);
+            AddSectionCard(*state, L"打开与窗口", 16, 12, 728, 126, 0);
             AddSectionCard(*state, L"保存与删除习惯", 16, 160, 728, 120, 0);
             state->creationTab = static_cast<int>(SettingsSection::Browse);
             AddSectionCard(*state, L"工具栏与显示", 16, 12, 728, 170, 1);
-            state->autoFit = AddSwitchControl(*state, L"自动适应画布", 32, 40, 300, kIdAutoFit);
+            state->autoFit = AddSwitchControl(*state, L"图片适应窗口", 32, 40, 300, kIdAutoFit);
             state->startMaximized = AddSwitchControl(*state, L"启动时最大化", 386, 40, 300, kIdStartMaximized);
             state->openLastSessionOnStartup = AddSwitchControl(
-                *state, L"空启动时打开上次图片", 32, 74, 300, kIdOpenLastSessionOnStartup);
+                *state, L"启动时打开上次图片", 32, 74, 300, kIdOpenLastSessionOnStartup);
             state->rememberZoomMode = AddSwitchControl(
-                *state, L"切图时记住缩放模式", 386, 74, 300, kIdRememberZoomMode);
+                *state, L"切图时保留缩放", 386, 74, 300, kIdRememberZoomMode);
             state->toolbarShowOnStartup = AddSwitchControl(
                 *state, L"启动时显示工具栏", 32, 108, 300, kIdToolbarShowOnStartup);
             state->toolbarAutoHideEnabled = AddSwitchControl(
-                *state, L"自动收回工具栏", 386, 108, 198, kIdToolbarAutoHideEnabled);
+                *state, L"自动隐藏工具栏", 386, 108, 198, kIdToolbarAutoHideEnabled);
             state->toolbarAutoHideSeconds = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL, WS_EX_STATICEDGE,
                 590, 112, 54, 22, kIdToolbarAutoHideSeconds);
             AddControl(*state, L"STATIC", L"秒", SS_LEFT | SS_CENTERIMAGE, 0, 652, 108, 28, 30, 0);
             state->autoLoop = AddSwitchControl(
-                *state, L"序列结束后自动循环", 32, 142, 300, kIdAutoLoop);
+                *state, L"循环播放", 32, 142, 300, kIdAutoLoop);
             state->showModeHelpButton = AddSwitchControl(
                 *state, L"显示操作帮助按钮", 386, 142, 300, kIdShowModeHelpButton);
 
-            AddSectionCard(*state, L"交互与对比", 16, 194, 728, 142, 1);
+            AddSectionCard(*state, L"鼠标与对比", 16, 194, 728, 142, 1);
             state->rightMouseGestures = AddSwitchControl(
-                *state, L"启用右键手势", 32, 222, 300, kIdRightMouseGestures);
+                *state, L"右键手势", 32, 222, 300, kIdRightMouseGestures);
             state->showGestureResultHint = AddSwitchControl(
-                *state, L"显示手势结果提示", 386, 222, 300, kIdShowGestureResultHint);
+                *state, L"手势提示", 386, 222, 300, kIdShowGestureResultHint);
             state->compareDefaultSync = AddSwitchControl(
-                *state, L"对比默认同步缩放与移动", 32, 256, 300, kIdCompareDefaultSync);
+                *state, L"对比时同步缩放和移动", 32, 256, 300, kIdCompareDefaultSync);
             state->uiAnimations = AddSwitchControl(
                 *state, L"界面动画", 386, 256, 300, kIdUiAnimations);
             AddControl(*state, L"STATIC", L"鼠标滚轮", SS_LEFT | SS_CENTERIMAGE,
@@ -1730,8 +1730,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->wheelBehavior = AddControl(*state, WC_COMBOBOXW, L"",
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
                 132, 292, 258, 160, kIdWheelBehavior);
-            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"缩放（默认）"));
-            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"上一张 / 下一张"));
+            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"缩放"));
+            SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"切换图片"));
             SendMessageW(state->wheelBehavior, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"长图滚动"));
 
             AddSectionCard(*state, L"收藏夹", 16, 350, 728, 64, 1);
@@ -1745,13 +1745,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->creationTab = static_cast<int>(SettingsSection::EditingOcr);
             AddSectionCard(*state, L"编辑与保存", 16, 12, 728, 128, 2);
             state->overwriteOriginal = AddSwitchControl(
-                *state, L"保存时默认覆盖，不再询问", 32, 40, 300, kIdOverwriteOriginal);
+                *state, L"保存时直接覆盖原图", 32, 40, 300, kIdOverwriteOriginal);
             state->autoSaveEdits = AddSwitchControl(
-                *state, L"切换图片时自动保存未保存编辑", 386, 40, 300, kIdAutoSaveEdits);
+                *state, L"切图时自动保存", 386, 40, 300, kIdAutoSaveEdits);
             state->confirmDelete = AddSwitchControl(
                 *state, L"删除前确认", 32, 74, 300, kIdConfirmDelete);
             state->replaceSourceAfterFormatChange = AddSwitchControl(
-                *state, L"格式转换后回收原文件", 32, 108, 300, kIdReplaceSourceAfterFormatChange);
+                *state, L"格式转换后回收原图", 32, 108, 300, kIdReplaceSourceAfterFormatChange);
 
             AddSectionCard(*state, L"保存与压缩质量", 16, 154, 728, 78, 2);
             AddControl(*state, L"STATIC", L"JPEG 保存质量", SS_LEFT | SS_CENTERIMAGE,
@@ -1797,16 +1797,16 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 122, 404, 486, 27, kIdAiEditorPath);
             AddControl(*state, L"BUTTON", L"更换…", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 618, 404, 98, 27, kIdBrowseAiEditor);
-            HWND detectEditors = AddControl(*state, L"BUTTON", L"重新检测 Adobe 编辑器",
+            HWND detectEditors = AddControl(*state, L"BUTTON", L"检测编辑器",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 500, 436, 216, 25, kIdDetectEditors);
 
             AddSectionCard(*state, L"OCR", 16, 478, 728, 170, 2);
-            AddControl(*state, L"STATIC", L"识别引擎", SS_LEFT | SS_CENTERIMAGE,
+            AddControl(*state, L"STATIC", L"识别方式", SS_LEFT | SS_CENTERIMAGE,
                 0, 36, 506, 90, 28, 0);
             state->ocrEngine = AddControl(*state, WC_COMBOBOXW, L"",
                 WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_STATICEDGE,
                 136, 506, 260, 100, kIdOcrEngine);
-            SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Windows 本地（默认）"));
+            SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"本地（默认）"));
             SendMessageW(state->ocrEngine, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"腾讯云"));
             AddControl(*state, L"STATIC", L"SecretId", SS_LEFT | SS_CENTERIMAGE,
                 0, 36, 548, 90, 28, 0);
@@ -1818,17 +1818,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->ocrSecretKey = AddControl(*state, L"EDIT", L"",
                 WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD, WS_EX_STATICEDGE,
                 136, 588, 580, 29, kIdOcrSecretKey);
-            AddControl(*state, L"STATIC", L"Windows 本地模式的识别计算在本机完成，不需要把图像发送到腾讯云。",
+            AddControl(*state, L"STATIC", L"本地识别无需配置。",
                 SS_LEFT, 0, 36, 622, 650, 20, 0);
 
             // Files: opening/RAW behavior belongs beside file association and Explorer
             // integration rather than in the general interaction card.
             state->creationTab = static_cast<int>(SettingsSection::FilesSystem);
-            AddSectionCard(*state, L"打开与 RAW", 16, 12, 728, 64, 3);
+            AddSectionCard(*state, L"RAW", 16, 12, 728, 64, 3);
             state->preferRaster = AddSwitchControl(
-                *state, L"RAW 有同名成片时优先显示成片", 32, 38, 330, kIdPreferRaster);
+                *state, L"优先打开同名成片", 32, 38, 330, kIdPreferRaster);
 
-            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 16, 90, 728, 96, 3);
+            AddSectionCard(*state, L"文件关联", 16, 90, 728, 96, 3);
             constexpr int kAssociationGroupY = 118;
             constexpr int kAssociationGroupGap = 6;
             // Keep enough room after every label for its switch. The previous AI
@@ -1843,22 +1843,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     kIdAssociationGroupBase + static_cast<UINT>(index));
                 associationX += groupWidth + kAssociationGroupGap;
             }
-            HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
+            HWND registerButton = AddControl(*state, L"BUTTON", L"添加到打开方式",
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 570, 150, 146, 26, kIdRegister);
 
-            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 16, 200, 728, 150, 3);
-            AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
-                32, 224, 680);
+            AddSectionCard(*state, L"资源管理器缩略图", 16, 200, 728, 150, 3);
             state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
                 SS_LEFT | SS_CENTERIMAGE, 0, 32, 249, 680, 24, kIdThumbnailStatus);
             state->thumbnailDetail = AddControl(*state, L"STATIC", L"",
                 SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 32, 274, 680, 24, 0);
-            AddControl(*state, L"BUTTON", L"重新接管全部缩略图", WS_TABSTOP | BS_PUSHBUTTON,
+            AddControl(*state, L"BUTTON", L"修复缩略图", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 307, 184, 28, kIdThumbnailRepair);
             AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 228, 307, 126, 28, kIdThumbnailRefresh);
 
-            AddSectionCard(*state, L"系统", 16, 364, 728, 84, 3);
+            AddSectionCard(*state, L"系统操作 · 立即生效", 16, 364, 728, 84, 3);
             AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 392, 126, 28, kIdUnregister);
             AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
@@ -1867,7 +1865,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 WS_TABSTOP | BS_PUSHBUTTON, 0, 328, 392, 138, 28, kIdClearCache);
 
             state->creationTab = kSettingsShortcutTab;
-            AddSectionCard(*state, L"普通浏览快捷键 — 点击输入新的组合", 16, 12, 728, 274, kSettingsShortcutTab);
+            AddSectionCard(*state, L"快捷键", 16, 12, 728, 274, kSettingsShortcutTab);
             constexpr std::array<int, 3> shortcutColumns{32, 266, 500};
             constexpr std::array<int, 4> shortcutRows{42, 98, 154, 210};
             for (std::size_t index = 0; index < kShortcutMembers.size(); ++index) {
@@ -1880,10 +1878,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                     kIdShortcutBase + static_cast<UINT>(index));
             }
 
-            AddSectionCard(*state, L"模式内安全键", 16, 300, 728, 148, kSettingsShortcutTab);
-            AddLabel(*state, L"浏览：自定义组合优先，未命中才用 H/F/C 等固定操作。Esc、Enter、Alt+F4 保留；F11 可重设。编辑 / 裁剪 / 打码：Enter 确认，Esc 退出。",
+            AddSectionCard(*state, L"固定快捷键", 16, 300, 728, 148, kSettingsShortcutTab);
+            AddLabel(*state, L"Esc、Enter 等模式快捷键保留。浏览快捷键可在上方修改。",
                 32, 326, 676);
-            AddLabel(*state, L"对比：D 按住差异热力图；H 统一切换浏览/对比信息并同步展开/收起缩略图侧栏；Ctrl+← / → 切原图组。序列：Space 播放 / 暂停，Home / End 首 / 末。",
+            AddLabel(*state, L"对比：D / H / Ctrl+方向键；序列：Space / Home / End。",
                 32, 358, 676);
             AddControl(*state, L"BUTTON", L"恢复默认快捷键", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 32, 398, 146, 30, kIdShortcutReset);
@@ -1944,7 +1942,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             SetSettingsTooltip(*state, detectEditors,
                 TooltipText(TooltipId::SettingsDetectEditors));
             SetSettingsTooltip(*state, registerButton,
-                TooltipText(TooltipId::SettingsAssociations));
+                L"立即修改 Windows 打开方式，取消不会撤销。");
             SetSettingsTooltip(*state,
                 state->associationGroupChecks[static_cast<std::size_t>(AssociationGroup::Photoshop)],
                 TooltipText(TooltipId::SettingsPsdAssociation));
@@ -1953,6 +1951,10 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 TooltipText(TooltipId::SettingsAiAssociation));
             SetSettingsTooltip(*state, clearCache,
                 TooltipText(TooltipId::SettingsClearCache));
+            SetSettingsTooltip(*state, state->thumbnailStatus,
+                L"支持 PSD、PSB、AI、PDF、GIF、EXR、HDR/PIC、TGA、PXR、IFF、EPS、SVG、JPG、TIFF。");
+            SetSettingsTooltip(*state, state->ocrEngine,
+                L"本地无需配置；腾讯云需填写 SecretId / SecretKey。");
             SetSettingsTooltip(*state, state->startMaximized,
                 L"开启时以最大化窗口启动；关闭后使用上次保存的普通窗口位置和大小。");
             SetSettingsTooltip(*state, state->openLastSessionOnStartup,
@@ -1984,7 +1986,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             HWND button = GetDlgItem(hwnd, kIdDetectEditors);
             if (button) {
                 EnableWindow(button, TRUE);
-                SetWindowTextW(button, L"重新检测 Adobe 编辑器");
+                SetWindowTextW(button, L"检测编辑器");
             }
             const bool showResult = state->editorDetectionShowResult;
             state->editorDetectionShowResult = false;
@@ -2259,7 +2261,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (id == kIdThumbnailRepair) {
                 if (!RetakeAllThumbnailFormats(hwnd)) {
                     ShowCenteredMessageBox(hwnd,
-                        L"无法重新接管全部缩略图。请确认两个 Qiewer 缩略图组件均存在。",
+                        L"无法修复缩略图。请确认两个 Qiewer 缩略图组件均存在。",
                         L"资源管理器缩略图", MB_ICONERROR | MB_OK);
                 }
                 PopulateSettingsControls(*state);

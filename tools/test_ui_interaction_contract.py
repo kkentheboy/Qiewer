@@ -10,6 +10,7 @@ ocr = (ROOT / 'src/ocr/ocr_overlay.cpp').read_text(encoding='utf-8')
 compression = (ROOT / 'src/custom_compression_ui.cpp').read_text(encoding='utf-8')
 edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf-8')
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
+settings_header = (ROOT / 'src/settings.h').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 operation_gate = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.cpp').exists() else ''
 
@@ -147,6 +148,23 @@ require('const D2D1_RECT_F panel = ToolbarPanelRect();' in main and
         'modeGuidanceScrollMax_ = std::max(0.0f' in main and
         'modeGuidanceScrollOffset_ - step' in main,
         'mode help popup has lost its responsive anchor or internal wheel scrolling')
+
+# PR62 settings presentation is retained; PR64 changes the layout mechanism only.
+for token in ('L"修复缩略图"', 'L"检测编辑器"', 'L"本地识别无需配置。"',
+              'L"立即修改 Windows 打开方式，取消不会撤销。"',
+              'SetSettingsTooltip(*state, state->thumbnailStatus',
+              'SetSettingsTooltip(*state, state->ocrEngine'):
+    require(token in settings, 'PR62 settings UX was lost while updating PR64: ' + token)
+require("binding == MakeShortcutBinding('O')" not in settings_header,
+        'retired unmodified O auto-optimize fallback returned')
+
+help_pointer_entry = block(main, 'case WM_LBUTTONDOWN: {', 'case WM_MOUSEMOVE: {')
+require('HandleModeGuidanceClick(x, y)' in help_pointer_entry and
+        help_pointer_entry.index('HandleModeGuidanceClick(x, y)') <
+        help_pointer_entry.index('HandleEditHistoryClick(x, y)') and
+        'ocrBoxSelectionActive_' in help_pointer_entry and
+        'pdfRuntime_.PageSelectionActive()' in help_pointer_entry,
+        'mode help pointer owner is behind edit/OCR/PDF input')
 
 # ModeGuidance is one shared, explicitly dismissed overlay, not a 60s toast.
 require('kModeGuidanceExpiryTimerId' not in main and 'kModeGuidanceLifetimeMs' not in main,
@@ -549,7 +567,7 @@ require('#include <cstring>' in ocr,
 require('kIdAdvancedToggle' not in settings and 'advancedToggle' not in settings and
         'SetAdvancedControlsVisible' not in settings,
         'dead advanced-settings disclosure logic remains even though the UI has no advanced toggle')
-require('L"重新接管全部缩略图"' in settings and
+require('L"修复缩略图"' in settings and
         'RetakeAllThumbnailFormats(hwnd)' in block(settings, 'if (id == kIdThumbnailRepair)', 'if (id == kIdThumbnailRefresh)'),
         'settings thumbnail retakeover action is not consolidated')
 
