@@ -68,6 +68,7 @@ enum class EscapeActionTarget : unsigned char {
     None,                  // 忽略
     ImeCancel,             // 输入法消费
     ContextPopup,          // 关闭右键弹窗
+    CloseModeHelp,         // 收起模式帮助，不取消当前操作
     OcrBoxSelection,       // 取消 OCR 框选
     ThumbnailSearch,       // 取消缩略图搜索 / 清除 query / 关闭面板
     TextEntryBlur,          // 普通文本框 Esc 仅退焦点，不退出底层模式
@@ -103,6 +104,7 @@ struct EscapeContext {
     bool isThumbnailSearchEditFocused = false;
     bool isPdfTextEntryFocused = false;
     bool contextPopupVisible = false;
+    bool modeHelpOpen = false;
 
     bool ocrBoxSelectionActive = false;
     bool colorSamplerActive = false;

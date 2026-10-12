@@ -30313,6 +30313,17 @@ void RefreshUiFeedbackTicker() {
 
 
 
+    void CloseModeGuidance() {
+        if (!modeGuidancePopupOpen_ && !modeGuidancePopupAnimating_) return;
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidancePopupAnimationStartedAt_ = 0u;
+        modeGuidancePopupRect_ = D2D1::RectF();
+        RefreshUiFeedbackTicker();
+        InvalidateImageViewport();
+        UpdateToolbarAutoHideFromCursor();
+    }
+
     void ArmModeGuidanceExpiryTimer() {
         KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
         SetTimer(hwnd_, kModeGuidanceExpiryTimerId, kModeGuidanceLifetimeMs, nullptr);
@@ -31707,6 +31718,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+        ctx.modeHelpOpen = settings_.showModeHelpButton && modeGuidancePopupOpen_;
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
         ctx.colorSamplerActive = colorSamplerActive_;
@@ -31798,6 +31810,8 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EscapeActionTarget::ImeCancel: return true;
             case fasticc::EscapeActionTarget::ContextPopup:
                 CloseContextPopup(); return true;
+            case fasticc::EscapeActionTarget::CloseModeHelp:
+                CloseModeGuidance(); return true;
             case fasticc::EscapeActionTarget::OcrBoxSelection:
                 if (ocrBoxDragging_) EndPointerInteraction();
                 ocrBoxSelectionActive_ = false;

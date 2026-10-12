@@ -140,6 +140,18 @@ void TestResolveEscapeAction() {
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ContextPopup);
     ctx.contextPopupVisible = false;
 
+    ctx.modeHelpOpen = true;
+    ctx.redactActive = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CloseModeHelp);
+    ctx.isTextEntryFocused = true;
+    ctx.editImeComposing = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ImeCancel);
+    ctx.editImeComposing = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::TextEntryBlur);
+    ctx.isTextEntryFocused = false;
+    ctx.modeHelpOpen = false;
+    ctx.redactActive = false;
+
     ctx.ocrBoxSelectionActive = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::OcrBoxSelection);
     ctx.ocrBoxSelectionActive = false;
@@ -155,7 +167,9 @@ void TestResolveEscapeAction() {
     ctx.isPdfTextEntryFocused = true;
     ctx.pdfActive = true;
     ctx.pdfSearchPanelActive = true;
+    ctx.modeHelpOpen = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfSearch);
+    ctx.modeHelpOpen = false;
     ctx.pdfSearchPanelActive = false;
     ctx.pdfActive = false;
     ctx.isPdfTextEntryFocused = false;

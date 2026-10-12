@@ -101,6 +101,13 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     if (ctx.isTextEntryFocused && !ctx.isPdfTextEntryFocused) {
         return EscapeActionTarget::TextEntryBlur;
     }
+    if (ctx.isTextEntryFocused && ctx.isPdfTextEntryFocused && ctx.pdfActive) {
+        if (ctx.pdfPageSelectionActive) return EscapeActionTarget::PdfPageSelection;
+        if (ctx.pdfSearchPanelActive) return EscapeActionTarget::PdfSearch;
+        return EscapeActionTarget::PdfWorkspace;
+    }
+    // Existing transfer, IME, context popup and native text owners take priority.
+    if (ctx.modeHelpOpen) return EscapeActionTarget::CloseModeHelp;
     if (ctx.colorSamplerActive) return EscapeActionTarget::ColorSampler;
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
 
