@@ -345,9 +345,9 @@ set "QIEWER_RELEASE_EXE=%CD%\%REMOVE_TARGET%\Qiewer.exe"
 echo [INFO] Removing generated directory: %QIEWER_REMOVE_PATH%
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference='Stop'; $dir=$env:QIEWER_REMOVE_PATH; $target=$env:QIEWER_RELEASE_EXE; " ^
-  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop } } catch {} }; " ^
+  "$running=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target)) } catch { $false } }); if($running.Count -gt 0){ throw 'Release Qiewer.exe is running; close it normally before cleaning.' }; " ^
   "Start-Sleep -Milliseconds 150; " ^
-  "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
+  "foreach($attempt in 1..5) { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($attempt -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
 if errorlevel 1 (
   echo [ERROR] Failed to remove generated directory: %REMOVE_TARGET%
   exit /b 1

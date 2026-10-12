@@ -169,7 +169,8 @@ if not exist "dist" mkdir "dist" >nul 2>&1
 rem 如果 dist\Qiewer.exe 正在运行，先关掉它再覆盖
 set "QIEWER_DIST_EXE=%CD%\dist\Qiewer.exe"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$target=$env:QIEWER_DIST_EXE; Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host '[INFO] Closed running dist\Qiewer.exe' } } catch {} }; Start-Sleep -Milliseconds 200"
+  "$target=$env:QIEWER_DIST_EXE; $running=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target)) } catch { $false } }); if($running.Count -gt 0){ Write-Host '[ERROR] Close running dist\Qiewer.exe normally before replacing it'; exit 23 }"
+if errorlevel 1 exit /b 1
 for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (
   copy /y "%BUILD_DIR%\%%F" "dist\%%F" >nul
   if errorlevel 1 (
@@ -385,7 +386,8 @@ copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\haarcasc
 
 rem 如果 dist\Qiewer_Setup_*.exe 正在运行，先关掉它再清理
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' } | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host ('[INFO] Closed running installer: ' + $_.ProcessName) } catch {} }; Start-Sleep -Milliseconds 200"
+  "$running=@(Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' }); if($running.Count -gt 0){ Write-Host '[ERROR] Qiewer installer is running; close it normally before packaging'; exit 23 }"
+if errorlevel 1 exit /b 1
 del /q "dist\Qiewer_Setup_*.exe" >nul 2>&1
 if exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Existing installer is still in use. Close Qiewer_Setup_*.exe and retry.
@@ -405,7 +407,8 @@ if not exist "dist\Qiewer_Setup_*.exe" (
 rem 如果 dist\Qiewer.exe 正在运行，先关掉它再覆盖
 set "QIEWER_DIST_EXE=%CD%\dist\Qiewer.exe"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$target=$env:QIEWER_DIST_EXE; Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host '[INFO] Closed running dist\Qiewer.exe' } } catch {} }; Start-Sleep -Milliseconds 200"
+  "$target=$env:QIEWER_DIST_EXE; $running=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target)) } catch { $false } }); if($running.Count -gt 0){ Write-Host '[ERROR] Close running dist\Qiewer.exe normally before replacing it'; exit 23 }"
+if errorlevel 1 exit /b 1
 rem Keep the traditional raw dist artifacts when possible, but do not let a
 rem running dist\Qiewer.exe or a mapped DLL invalidate an otherwise valid
 rem installer build. The installer has already consumed the private stage.
@@ -442,9 +445,9 @@ echo [OK] Full Release validation completed.
 exit /b 0
 
 :force_close_all_qiewer
-echo [INFO] Closing any running Qiewer.exe before build/package...
+echo [INFO] Checking for running Qiewer sessions; unowned processes are never terminated.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop'; $procs=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue); if($procs.Count -eq 0){ Write-Host '[OK] No running Qiewer.exe'; exit 0 }; foreach($proc in $procs){ try { $path=$proc.Path } catch { $path='<unavailable>' }; try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop; Write-Host ('[OK] Force-closed Qiewer.exe PID=' + $proc.Id + ' PATH=' + $path) } catch { Write-Host ('[ERROR] Failed to close Qiewer.exe PID=' + $proc.Id + ': ' + $_.Exception.Message); exit 23 } }; Start-Sleep -Milliseconds 150; if(Get-Process -Name Qiewer -ErrorAction SilentlyContinue){ Write-Host '[ERROR] Qiewer.exe is still running after forced close.'; exit 23 }"
+  "$procs=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue); if($procs.Count -eq 0){ Write-Host '[OK] No running Qiewer.exe'; exit 0 }; foreach($proc in $procs){ try { $path=$proc.Path } catch { $path='<unavailable>' }; Write-Host ('[ERROR] Qiewer.exe is running PID=' + $proc.Id + ' PATH=' + $path) }; exit 23"
 if errorlevel 1 exit /b 1
 exit /b 0
 
@@ -460,9 +463,9 @@ echo [INFO] Clean build: removing %QIEWER_CLEAN_DIR%
 echo [INFO] If the previous build Qiewer.exe is running, only that build copy will be closed.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference='Stop'; $dir=$env:QIEWER_CLEAN_DIR; $target=$env:QIEWER_CLEAN_EXE; " ^
-  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop } } catch {} }; " ^
+  "$running=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target)) } catch { $false } }); if($running.Count -gt 0){ throw 'Build Qiewer.exe is running; close it normally before cleaning.' }; " ^
   "Start-Sleep -Milliseconds 150; " ^
-  "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
+  "foreach($attempt in 1..5) { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($attempt -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
 if errorlevel 1 (
   echo [ERROR] Failed to remove %BUILD_DIR%.
   echo [INFO] Close any terminal/debugger/process using files under %BUILD_DIR%, then retry.

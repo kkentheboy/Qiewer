@@ -2913,11 +2913,12 @@ def main() -> int:
         "check_qiewer_instance_preflight.py",
         "TEST ENVIRONMENT CONTAMINATED",
         "QueryFullProcessImageNameW",
-        "PROCESS_TERMINATE",
-        "TerminateProcess",
-        "force-closing running Qiewer.exe",
+        "Stop the relevant instances normally",
+        "existing Qiewer instances",
         "return 23",
     ), failures)
+    if "TerminateProcess" in preflight_4537 or "terminate_qiewer(" in preflight_4537:
+        failures.append("release preflight must not terminate unowned user processes")
     require_tokens("release Python-gate exit propagation", build_release_4537, (
         "GUI_STRESS_ERROR=%ERRORLEVEL%",
         "ZOOM_STRESS_ERROR=%ERRORLEVEL%",
