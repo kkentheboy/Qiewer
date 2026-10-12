@@ -137,6 +137,18 @@ require('L"移除"' in main and 'L"恢复"' in main and 'L"整图"' in main and 
 require('Stable primary row' in main and 'if (chromaParametersVisible_)' in main,
         'chroma controls are not split into stable primary/parameter layers')
 
+# ModeGuidance is one shared, explicitly dismissed overlay, not a 60s toast.
+require('kModeGuidanceExpiryTimerId' not in main and 'kModeGuidanceLifetimeMs' not in main,
+        'mode guidance still expires after a hidden timer')
+require('ctx.modeHelpOpen = settings_.showModeHelpButton && modeGuidancePopupOpen_' in main and
+        'EscapeActionTarget::CloseModeHelp' in main and 'CloseModeGuidance()' in main,
+        'mode help lacks shared Escape routing')
+require('if (modeGuidancePopupOpen_ && IsPointInsideRect(modeGuidancePopupRect_' in main and
+        'if (modeGuidancePopupOpen_ && notification == BN_CLICKED)' in main,
+        'mode help popup does not isolate pointer input from active commands')
+for token in ('L"普通浏览', 'L"序列帧', 'L"PDF 阅读', 'L"PDF 选页'):
+    require(token in main, 'shared help misses a required existing toolbar context: ' + token)
+
 # Normal hides Open in presentation and HWND layout; Sequence retains it.
 normal_projection = block(main, 'case fasticc::ToolbarLayoutMode::Normal: {',
                           'void UpdateToolbarState()')

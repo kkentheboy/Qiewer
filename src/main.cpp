@@ -30379,7 +30379,21 @@ void RefreshUiFeedbackTicker() {
             // comparison. Its only inspection shortcut is the D hold preview.
             hint = L"按住 D — 差异热力图";
         } else if (IsCompareVisualMode()) {
-            hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
+            hint = L"对比\n鼠标：选择窗格、拖动画面；按住 D 检查差异\n键盘：Ctrl+方向键切换原图组；Esc 退出";
+        } else if (pdfRuntime_.DocumentActive() && !ocrOverlay_.UsesSplitWorkspace()) {
+            hint = pdfRuntime_.PageSelectionActive()
+                ? L"PDF 选页\n鼠标：点击勾选页面，滚轮浏览页网格\n键盘：Esc 取消选页；顶部按钮执行导出"
+                : L"PDF 阅读\n鼠标：滚轮翻页，Ctrl+滚轮缩放\n键盘：Ctrl+F 搜索，Home/End 首末页";
+        } else if (IsSequenceWorkspace()) {
+            hint = L"序列帧\n鼠标：下方上一帧、播放、下一帧按钮\n键盘：Space 播放/暂停，Home/End 首末帧";
+        } else if (workspaceMode_ == WorkspaceMode::Normal && currentImage_ &&
+                   !ThumbnailInputActive() && !advancedPreviewHost_.AdvancedActive() &&
+                   !advancedPreviewHost_.Browse2DActive() &&
+                   !AiElementEditActive() && !PsdQuickEditActive()) {
+            const wchar_t* wheel = settings_.wheelBehavior == 1 ? L"切换图片"
+                : settings_.wheelBehavior == 2 ? L"长图滚动" : L"缩放";
+            hint = std::wstring(L"普通浏览\n鼠标：拖动画面，滚轮：") + wheel +
+                L"\n键盘：有效打开/保存绑定请查看设置→快捷键";
         }
         if (hint.empty()) {
             modeGuidanceRect_ = D2D1::RectF();
