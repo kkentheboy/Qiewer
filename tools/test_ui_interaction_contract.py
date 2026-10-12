@@ -166,6 +166,14 @@ require('HandleModeGuidanceClick(x, y)' in help_pointer_entry and
         'pdfRuntime_.PageSelectionActive()' in help_pointer_entry,
         'mode help pointer owner is behind edit/OCR/PDF input')
 
+double_click_help = block(main, 'case WM_LBUTTONDBLCLK: {', 'case WM_LBUTTONDOWN: {')
+right_click_help = block(main, 'case WM_RBUTTONDOWN:', 'case WM_RBUTTONUP:')
+require('HandleModeGuidanceClick(helpX, helpY)' in double_click_help and
+        'CloseModeGuidance();' in double_click_help and
+        'CloseModeGuidance();' in right_click_help and
+        'IsPointInsideRect(modeGuidancePopupRect_' in right_click_help,
+        'mode help dismissal is missing from double/right mouse owners')
+
 # ModeGuidance is one shared, explicitly dismissed overlay, not a 60s toast.
 require('kModeGuidanceExpiryTimerId' not in main and 'kModeGuidanceLifetimeMs' not in main,
         'mode guidance still expires after a hidden timer')

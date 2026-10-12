@@ -10107,6 +10107,16 @@ private:
             }
 
             case WM_RBUTTONDOWN:
+                if (settings_.showModeHelpButton && modeGuidancePopupOpen_) {
+                    const float x = static_cast<float>(GET_X_LPARAM(lParam));
+                    const float y = static_cast<float>(GET_Y_LPARAM(lParam));
+                    // A right-click inside help cannot become a canvas gesture.
+                    if (IsPointInsideRect(modeGuidancePopupRect_, x, y)) return 0;
+                    CloseModeGuidance();
+                    if (IsCropMode() || IsRedactMode() || IsChromaMode() || IsSplitMode() ||
+                        editWorkspaceRuntime_.Active() || ocrBoxSelectionActive_ ||
+                        workspaceMode_ == WorkspaceMode::CompressionCompare) return 0;
+                }
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (ocrBoxSelectionActive_) {
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
@@ -10166,6 +10176,23 @@ private:
                 break;
 
             case WM_LBUTTONDBLCLK: {
+                const int helpX = GET_X_LPARAM(lParam);
+                const int helpY = GET_Y_LPARAM(lParam);
+                if (settings_.showModeHelpButton) {
+                    // WM_LBUTTONDBLCLK does not dispatch WM_LBUTTONDOWN first.
+                    // Protect crop confirmation and the D2D popup hit target.
+                    if (modeGuidancePopupOpen_ &&
+                        IsPointInsideRect(modeGuidancePopupRect_,
+                            static_cast<float>(helpX), static_cast<float>(helpY))) return 0;
+                    if (HandleModeGuidanceClick(helpX, helpY)) return 0;
+                    if (modeGuidancePopupOpen_) {
+                        CloseModeGuidance();
+                        if (IsCropMode() || IsRedactMode() || IsChromaMode() ||
+                            IsSplitMode() || editWorkspaceRuntime_.Active() ||
+                            ocrBoxSelectionActive_ ||
+                            workspaceMode_ == WorkspaceMode::CompressionCompare) return 0;
+                    }
+                }
                 if (GetTickCount64() <= suppressViewportDoubleClickUntil_) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     const int x = GET_X_LPARAM(lParam);
