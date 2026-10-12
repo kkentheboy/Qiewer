@@ -346,6 +346,11 @@ struct SettingsWindowState {
     OcrConfigFocus ocrFocus = OcrConfigFocus::None;
     std::vector<ControlPlacement> controls;
     std::vector<SectionCard> sectionCards;
+    // Fixed source geometry is captured once; responsive reflow never rewrites it.
+    std::vector<ControlPlacement> sourceControls;
+    std::vector<SectionCard> sourceCards;
+    int laidOutClientWidth = -1;
+    bool compactLayout = false;
 
     HWND jpegQuality = nullptr;
     HWND quickJpegQuality = nullptr;
@@ -646,13 +651,73 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     InvalidateRect(state.helpText, nullptr, TRUE);
 }
 
+// Preserve every native HWND/event owner, rearranging only its presentation.
+// A narrow content lane stacks controls inside their original semantic cards;
+// resizing back restores the immutable source placements.
+void ReflowSettingsCards(SettingsWindowState& state, int clientWidthDip) {
+    if (state.sourceControls.empty() || clientWidthDip == state.laidOutClientWidth) return;
+    state.laidOutClientWidth = clientWidthDip;
+    state.controls = state.sourceControls;
+    state.sectionCards = state.sourceCards;
+    state.compactLayout = clientWidthDip < 860;
+    if (!state.compactLayout) return;
+
+    const int contentLeft = clientWidthDip < 700 ? 136 : 176;
+    const int laneWidth = std::max(80, clientWidthDip - contentLeft - 16);
+    for (int section = 0; section < static_cast<int>(kSettingsTabIds.size()); ++section) {
+        int nextCardY = 12;
+        for (std::size_t cardIndex = 0; cardIndex < state.sectionCards.size(); ++cardIndex) {
+            SectionCard& card = state.sectionCards[cardIndex];
+            if (card.tab != section) continue;
+            const SectionCard& sourceCard = state.sourceCards[cardIndex];
+            std::vector<std::size_t> indices;
+            for (std::size_t index = 0; index < state.sourceControls.size(); ++index) {
+                const ControlPlacement& item = state.sourceControls[index];
+                if (item.tab == section && item.y >= sourceCard.y &&
+                    item.y < sourceCard.y + sourceCard.height) indices.push_back(index);
+            }
+            std::stable_sort(indices.begin(), indices.end(),
+                [&](std::size_t lhs, std::size_t rhs) {
+                    const auto& a = state.sourceControls[lhs];
+                    const auto& b = state.sourceControls[rhs];
+                    return a.y == b.y ? a.x < b.x : a.y < b.y;
+                });
+            card.x = 16;
+            card.y = nextCardY;
+            card.width = laneWidth;
+            int nextControlY = card.y + 32;
+            for (std::size_t index : indices) {
+                const ControlPlacement& original = state.sourceControls[index];
+                ControlPlacement& item = state.controls[index];
+                item.x = 32;
+                item.y = nextControlY;
+                item.width = std::max(40, std::min(original.width, laneWidth - 48));
+                if (item.hwnd == state.helpText) {
+                    item.width = std::max(40, laneWidth - 48);
+                    item.height = 360;
+                    nextControlY += 369;
+                } else {
+                    // Win32 COMBOBOX height includes the collapsed list; only
+                    // its visible input occupies this much vertical card space.
+                    nextControlY += std::min(original.height, 40) + 9;
+                }
+            }
+            card.height = std::max(60, nextControlY - card.y + 8);
+            nextCardY = card.y + card.height + 14;
+        }
+    }
+}
+
 int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
     int bottom = 80;
     for (const SectionCard& card : state.sectionCards) {
         if (card.tab == state.activeTab) bottom = std::max(bottom, card.y + card.height);
     }
     for (const ControlPlacement& placement : state.controls) {
-        if (placement.tab == state.activeTab) bottom = std::max(bottom, placement.y + placement.height);
+        if (placement.tab != state.activeTab) continue;
+        const bool tallCombo = state.compactLayout &&
+            (placement.hwnd == state.wheelBehavior || placement.hwnd == state.ocrEngine);
+        bottom = std::max(bottom, placement.y + (tallCombo ? 32 : placement.height));
     }
     return bottom + 16;
 }
@@ -668,8 +733,8 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const int logicalClientHeight = MulDiv(clientHeightPx, 96, std::max<UINT>(96u, state.dpi));
     const int extraX = std::max(0, logicalClientWidth - 904);
     const int extraY = std::max(0, logicalClientHeight - 650);
-    const int contentLeft = 176;
-    const float contentScale = std::min(1.0f,
+    const int contentLeft = logicalClientWidth < 700 ? 136 : 176;
+    const float contentScale = state.compactLayout ? 1.0f : std::min(1.0f,
         static_cast<float>(std::max(80, logicalClientWidth - contentLeft - 16)) / 728.0f);
     const int headerHeightPx = ScaleForSettings(state, 72);
     const int footerHeightPx = ScaleForSettings(state, 58);
@@ -698,7 +763,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
         if (tab == -2) {
             if (placement.hwnd == state.tabSeparator) {
-                logicalX = 166;
+                logicalX = contentLeft - 10;
                 logicalY = 74;
                 logicalWidth = 1;
                 logicalHeight = std::max(1, logicalClientHeight - 74 - 64);
@@ -706,10 +771,12 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
                 const auto iterator = std::find(state.tabs.begin(), state.tabs.end(), placement.hwnd);
                 if (iterator != state.tabs.end()) {
                     const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
+                    const int availableNav = std::max(174, logicalClientHeight - 72 - 58 - 24);
+                    const int navStep = std::min(52, availableNav / static_cast<int>(state.tabs.size()));
                     logicalX = 16;
-                    logicalY = 80 + index * 52;
-                    logicalWidth = 136;
-                    logicalHeight = 42;
+                    logicalY = 80 + index * navStep;
+                    logicalWidth = contentLeft == 136 ? 104 : 136;
+                    logicalHeight = std::min(42, navStep - 4);
                 }
             }
         } else if (tab == -1) {
@@ -726,7 +793,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             logicalY = 72 + placement.y;
             logicalX = contentLeft + static_cast<int>(std::lround((placement.x - 16) * contentScale));
             logicalWidth = std::max(22, static_cast<int>(std::lround(placement.width * contentScale)));
-            if (placement.hwnd == state.helpText) {
+            if (placement.hwnd == state.helpText && !state.compactLayout) {
                 logicalWidth = std::max(22,
                     static_cast<int>(std::lround((placement.width + extraX) * contentScale)));
                 logicalHeight += extraY;
@@ -871,6 +938,9 @@ void MigrateSettingsControlsToSections(SettingsWindowState& state) {
             else card.y -= 142;
         }
     }
+    state.sourceControls = state.controls;
+    state.sourceCards = state.sectionCards;
+    state.laidOutClientWidth = -1;
 }
 
 void SetSettingsTab(SettingsWindowState& state, int tab) {
@@ -926,6 +996,9 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
 void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) {
     RECT client{};
     GetClientRect(state.hwnd, &client);
+    const int clientWidthDip = MulDiv(std::max<LONG>(1, client.right - client.left),
+        96, std::max<UINT>(96u, state.dpi));
+    ReflowSettingsCards(state, clientWidthDip);
     const int clientHeight = std::max<int>(1, static_cast<int>(client.bottom - client.top));
     const int headerHeight = ScaleForSettings(state, 72);
     const int footerHeight = ScaleForSettings(state, 58);
@@ -1078,13 +1151,14 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
             std::max<UINT>(96u, state.dpi));
         const int extraX = std::max(0, logicalClientWidth - 904);
         const int extraY = std::max(0, logicalClientHeight - 650);
-        const int cardExtraX = section.width >= 700 ? extraX : 0;
-        const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
+        const int cardExtraX = !state.compactLayout && section.width >= 700 ? extraX : 0;
+        const int cardExtraY = !state.compactLayout && section.tab == kSettingsHelpTab ? extraY : 0;
         const int logicalContentWidth = MulDiv(std::max<LONG>(1, windowClient.right - windowClient.left),
             96, std::max<UINT>(96u, state.dpi));
-        const float contentScale = std::min(1.0f,
-            static_cast<float>(std::max(80, logicalContentWidth - 176 - 16)) / 728.0f);
-        const int cardX = 176 + static_cast<int>(std::lround((section.x - 16) * contentScale));
+        const int contentLeft = logicalContentWidth < 700 ? 136 : 176;
+        const float contentScale = state.compactLayout ? 1.0f : std::min(1.0f,
+            static_cast<float>(std::max(80, logicalContentWidth - contentLeft - 16)) / 728.0f);
+        const int cardX = contentLeft + static_cast<int>(std::lround((section.x - 16) * contentScale));
         const int cardWidth = std::max(22,
             static_cast<int>(std::lround((section.width + cardExtraX) * contentScale)));
         RECT card{
