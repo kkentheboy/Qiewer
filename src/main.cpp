@@ -10392,7 +10392,14 @@ private:
                         if (IsCropMode() || IsRedactMode() || IsChromaMode() ||
                             IsSplitMode() || workspaceMode_ == WorkspaceMode::CompressionCompare ||
                             editWorkspaceRuntime_.Active() || ocrBoxSelectionActive_ ||
-                            (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())) return 0;
+                            (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive())) {
+                            // A consumed dismissal click may still be followed by
+                            // WM_LBUTTONDBLCLK; do not confirm crop/edit on that
+                            // second message from the same physical double click.
+                            suppressViewportDoubleClickUntil_ =
+                                GetTickCount64() + GetDoubleClickTime();
+                            return 0;
+                        }
                     }
                 }
                 if (HandleEditHistoryClick(x, y)) return 0;

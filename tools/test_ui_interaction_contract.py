@@ -163,7 +163,8 @@ require('HandleModeGuidanceClick(x, y)' in help_pointer_entry and
         help_pointer_entry.index('HandleModeGuidanceClick(x, y)') <
         help_pointer_entry.index('HandleEditHistoryClick(x, y)') and
         'ocrBoxSelectionActive_' in help_pointer_entry and
-        'pdfRuntime_.PageSelectionActive()' in help_pointer_entry,
+        'pdfRuntime_.PageSelectionActive()' in help_pointer_entry and
+        'GetTickCount64() + GetDoubleClickTime()' in help_pointer_entry,
         'mode help pointer owner is behind edit/OCR/PDF input')
 
 double_click_help = block(main, 'case WM_LBUTTONDBLCLK: {', 'case WM_LBUTTONDOWN: {')
