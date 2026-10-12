@@ -306,7 +306,7 @@ PsdSourceRevision QueryPsdSourceRevision(const std::wstring& path) {
     BY_HANDLE_FILE_INFORMATION info{};
     FILE_BASIC_INFO basic{};
     const bool ok = GetFileInformationByHandle(file, &info) != FALSE &&
-        GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+        GetFileInformationByHandleEx(file, FileBasicInfo, &basic, static_cast<DWORD>(sizeof(basic))) != FALSE;
     CloseHandle(file);
     if (!ok) return result;
     result.valid = true;
