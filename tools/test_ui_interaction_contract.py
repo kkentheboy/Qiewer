@@ -607,6 +607,10 @@ require('kButtonModeGuidanceHelp' in wm_command and
         button_subclass.find('app->CloseModeGuidancePopup();') <
         button_subclass.find('const EditorParameterKind editorParameter'),
         'native toolbar mouse press must dismiss and consume before dangerous native commands')
+require('Owned child keyboard activation is allowed to continue.' in wm_command and
+        'GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr' in wm_command and
+        wm_command.find('HandleCommand(') > wm_command.find('CloseModeGuidancePopup();'),
+        'native keyboard BN_CLICKED is incorrectly classified as a mouse click')
 require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
         'GetNextDlgTabItem(' in button_subclass and
         'CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp' in main and
