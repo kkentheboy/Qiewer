@@ -49,7 +49,8 @@ public:
         const std::wstring& source,
         const std::wstring& stagedPath,
         const FileIdentityRecord* expectedIdentity,
-        bool preserveTimes);
+        bool preserveTimes,
+        const FileIdentityRecord* expectedStaged = nullptr);
 
     static FileCommitPublishResult PublishNew(
         const std::wstring& stagedPath,

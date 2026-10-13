@@ -435,7 +435,8 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     const std::wstring& source,
     const std::wstring& stagedPath,
     const FileIdentityRecord* expectedIdentity,
-    bool preserveTimes) {
+    bool preserveTimes,
+    const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
     if (source.empty() || stagedPath.empty() || !expectedIdentity ||
         !expectedIdentity->valid || !expectedIdentity->hasStableFileId) {
@@ -470,7 +471,9 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     }
     const FileIdentityRecord prepared = QueryFileHandleIdentity(stage.value);
     if (!prepared.valid || !prepared.hasStableFileId ||
-        SameStableFileObject(before, prepared)) {
+        SameStableFileObject(before, prepared) ||
+        (expectedStaged && (!expectedStaged->valid || !expectedStaged->hasStableFileId ||
+            !SameFileIdentity(*expectedStaged, prepared)))) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"暂存对象身份不可用或与原文件共享对象，拒绝覆盖。";
         return result;

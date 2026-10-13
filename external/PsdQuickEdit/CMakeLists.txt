@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerPsdQuickEdit STATIC
     ../../src/performance_metrics.cpp
+    ../../src/file_commit_transaction.cpp
+    ../../src/file_identity.cpp
+    ../../src/path_utils.cpp
     src/psd_quick_edit_window.cpp
     src/psd_text_core.cpp
     src/psd_backend.cpp

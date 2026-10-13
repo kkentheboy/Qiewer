@@ -12,6 +12,7 @@
 
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/performance_metrics.h"
+#include "../../../src/file_commit_transaction.h"
 
 #include <algorithm>
 #include <atomic>
@@ -320,6 +321,30 @@ struct PsdFileVersion {
     FILETIME lastWrite{};
     LONGLONG changeTime = 0;
 };
+fasticc::FileIdentityRecord PsdVersionAsFileIdentity(const PsdFileVersion& version) {
+    fasticc::FileIdentityRecord identity{};
+    identity.valid = version.valid;
+    identity.hasStableFileId = version.valid;
+    identity.hasChangeTime = version.valid;
+    identity.volumeSerialNumber = version.volumeSerial;
+    identity.fileIndex = version.fileId;
+    identity.fileSize = version.bytes;
+    identity.lastWrite = version.lastWrite;
+    identity.changeTime = version.changeTime;
+    return identity;
+}
+
+PsdFileVersion PsdVersionFromCommittedIdentity(const fasticc::FileIdentityRecord& identity) {
+    PsdFileVersion version{};
+    version.valid = identity.valid && identity.hasStableFileId && identity.hasChangeTime;
+    version.volumeSerial = identity.volumeSerialNumber;
+    version.fileId = identity.fileIndex;
+    version.bytes = identity.fileSize;
+    version.lastWrite = identity.lastWrite;
+    version.changeTime = identity.changeTime;
+    return version;
+}
+
 bool ReadPsdFileVersion(const std::wstring& path, PsdFileVersion& out) {
     out = {};
     HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
@@ -7033,7 +7058,7 @@ void SaveDocument() {
             if (verify.width() != g_doc->documentWidth() ||
                 verify.height() != g_doc->documentHeight() ||
                 verify.layerRecordCount() != g_doc->rawLayerCount()) {
-                DeleteFileW(temp.c_str());
+                // Preserve uncertain staging objects; never delete a path that may have been reclaimed.
                 throw std::runtime_error("Saved PSD copy structure verification failed.");
             }
         }
@@ -7043,12 +7068,11 @@ void SaveDocument() {
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
             // A non-replacing rename is the publication. The filename can be
             // claimed while serialization runs, but can never be overwritten.
-            const bool replaced = MoveFileExW(
-                temp.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
-            if (!replaced) {
-                const DWORD error = GetLastError();
-                DeleteFileW(temp.c_str());
-                throw std::runtime_error("Atomic PSD copy save failed, Win32 error " + std::to_string(error));
+            const auto published = fasticc::FileCommitTransaction::PublishNew(
+                temp.wstring(), target.wstring());
+            if (!published.committed || !published.committedIdentity.hasStableFileId) {
+                throw std::runtime_error("PSD copy publish was rejected, Win32 error " +
+                    std::to_string(published.errorCode));
             }
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
@@ -7108,43 +7132,38 @@ void SaveOriginalDocument() {
         if (!ReadPsdFileVersion(temp.wstring(), preparedVersion))
             throw std::runtime_error("Saved PSD lacks a stable staged File ID.");
         savePhase = fasticc::PerformanceStage::PsdSavePublish;
+        const auto sourceExpected = PsdVersionAsFileIdentity(g_openVersion);
+        const auto stageExpected = PsdVersionAsFileIdentity(preparedVersion);
+        fasticc::FileCommitPublishResult published{};
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
-            // This detects external changes across PSD serialization, but
-            // ReplaceFileW still has no FileID compare-and-swap guarantee.
-            if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
-                throw std::runtime_error("PSD source changed during save; use Save Copy.");
+            // Source and staged identities stay bound to held DELETE handles
+            // across two no-overwrite renames. A new filename occupant can
+            // never be overwritten by a late ReplaceFileW / MoveFileExW retry.
+            published = fasticc::FileCommitTransaction::ReplaceSource(
+                g_openPath, temp.wstring(), &sourceExpected, false, &stageExpected);
+            if (!published.committed) {
+                throw std::runtime_error("PSD original publish rejected, Win32 error " +
+                    std::to_string(published.errorCode));
             }
-            bool replaced = ReplaceFileW(
-                target.c_str(), temp.c_str(), nullptr,
-                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
-            if (!replaced) {
-                if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
-                    throw std::runtime_error("PSD source changed before fallback; use Save Copy.");
-                }
-                replaced = MoveFileExW(
-                    temp.c_str(), target.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-            }
-            if (!replaced) {
-                const DWORD error = GetLastError();
-                DeleteFileW(temp.c_str());
-                throw std::runtime_error("Atomic PSD replacement failed, Win32 error " + std::to_string(error));
-            }
+        }
+        PsdFileVersion committedVersion =
+            PsdVersionFromCommittedIdentity(published.committedIdentity);
+        if (!committedVersion.valid ||
+            committedVersion.fileId != preparedVersion.fileId ||
+            committedVersion.volumeSerial != preparedVersion.volumeSerial) {
+            // Do not adopt a fresh pathname identity as the next Ctrl+S
+            // authorization. Keep the active edit session dirty.
+            throw std::runtime_error("PSD committed object identity unconfirmed; keep edits.");
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
-        PsdFileVersion publishedVersion{};
-        if (!ReadPsdFileVersion(g_openPath, publishedVersion) ||
-            publishedVersion.volumeSerial != preparedVersion.volumeSerial ||
-            publishedVersion.fileId != preparedVersion.fileId ||
-            publishedVersion.bytes != preparedVersion.bytes) {
-            // The pathname may now belong to a third party. Never adopt that
-            // object's version as the next permitted Ctrl+S target.
-            throw std::runtime_error(
-                "Published PSD identity cannot be confirmed; preserve edits and inspect the source.");
+        g_openVersion = committedVersion;
+        if (!published.error.empty()) {
+            fasticc::AppendDiagnosticLog(L"PSD_RECOVERY", published.error);
+            MessageBoxW(g_hwnd, published.error.c_str(),
+                L"PSD 恢复件需要检查", MB_OK | MB_ICONWARNING);
         }
-        g_openVersion = publishedVersion;
         NotifyQuickEditSaved(true);
         // Save is a checkpoint, not the end of the edit session. History and
         // the immutable source baseline remain alive so Undo/Redo can cross the

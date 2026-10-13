@@ -85,7 +85,10 @@ psd_copy = psd[psd.index('void SaveDocument()'):psd.index('void SaveOriginalDocu
 assert 'ReplaceFileW(' not in psd_copy
 assert 'MOVEFILE_REPLACE_EXISTING' not in psd_copy
 assert 'targetAttributes != INVALID_FILE_ATTRIBUTES' in psd_copy
-assert 'publishedVersion.fileId != preparedVersion.fileId' in psd_save
+assert 'FileCommitTransaction::ReplaceSource(' in psd_save
+assert 'PsdVersionFromCommittedIdentity(published.committedIdentity)' in psd_save
+assert 'ReplaceFileW(' not in psd_save
+assert 'MOVEFILE_REPLACE_EXISTING' not in psd_save
 
 # Compression and RecipeSave now use the canonical FileIdentityRecord/SourceRevisionToken.
 for retired in ('CompressionSourceIdentity', 'QueryCompressionSourceIdentity', 'SameCompressionSourceIdentity'):
