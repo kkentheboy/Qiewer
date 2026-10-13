@@ -30820,7 +30820,7 @@ void RefreshUiFeedbackTicker() {
             // comparison. Its only inspection shortcut is the D hold preview.
             hint = L"按住 D — 差异热力图";
         } else if (IsCompareVisualMode()) {
-            hint = L"按住 D 查看差异 — 拖拽调整当前窗格\n左/右切换图片，Ctrl+方向键切换原图组";
+            hint = L"按住 D 查看差异 — 拖拽调整当前窗格\n使用对比工具栏导航和切换原图组";
             const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
                 fasticc::ShortcutContext::Compare);
             const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
@@ -30829,7 +30829,7 @@ void RefreshUiFeedbackTicker() {
             if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
             hint += L"\nEsc 退出对比";
         } else if (SequenceActive() || IsSequenceWorkspace()) {
-            hint = L"Space 播放/暂停 — Home/End 跳转首/末帧\n方向键逐帧浏览 — 工具栏调整 FPS";
+            hint = L"Space 播放/暂停 — Home/End 跳转首/末帧\n工具栏调整 FPS；逐帧快捷键见下方";
             const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
                 fasticc::ShortcutContext::Sequence);
             const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
@@ -30854,13 +30854,15 @@ void RefreshUiFeedbackTicker() {
         } else if (workspaceMode_ == WorkspaceMode::Normal) {
             const wchar_t* wheel = settings_.wheelBehavior == 1
                 ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
-            hint = std::wstring(L"方向键浏览 / 拖拽漫游 / ") + wheel;
+            hint = std::wstring(L"拖拽漫游 / ") + wheel;
             const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
                 if (!binding.empty()) {
                     hint += L"\n" + binding + L" " + action;
                 }
             };
             const auto context = fasticc::ShortcutContext::Normal;
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous, context), L"上一张");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Next, context), L"下一张");
             append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
             append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
             append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
