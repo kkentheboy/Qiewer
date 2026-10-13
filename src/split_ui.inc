@@ -192,6 +192,9 @@
         if (splitPreparing_ || splitExporting_ || !splitSourceImage_) return true;
         const auto hit = HitTestSplitBoundary(x, y);
         if (hit) {
+            splitSession_.SelectBoundary(*hit);
+            splitPendingDown_ = POINT{x, y};
+            splitBoundaryDragStarted_ = false;
             splitHoverBoundary_ = hit;
             splitDragBoundaryIndex_ = hit;
             splitDragBefore_ = splitSession_.Boundaries()[*hit];
@@ -205,6 +208,8 @@
             BeginPointerInteraction(fasticc::PointerInteractionOwner::SplitDrag);
             return true;
         }
+        splitSession_.ClearSelection();
+        InvalidateImageViewport();
         if (!SplitPointInsideImage(x, y)) return true;
         splitPendingDown_ = POINT{x, y};
         splitLastMouse_ = splitPendingDown_;
@@ -222,6 +227,11 @@
         if (splitPreparing_ || splitExporting_ || !splitSourceImage_) return true;
         if (splitInteractionState_ == SplitInteractionState::DraggingBoundary && splitDragBoundaryIndex_) {
             splitLastMouse_ = POINT{x, y};
+            if (!splitBoundaryDragStarted_) {
+                if (std::abs(x - splitPendingDown_.x) < GetSystemMetrics(SM_CXDRAG) &&
+                    std::abs(y - splitPendingDown_.y) < GetSystemMetrics(SM_CYDRAG)) return true;
+                splitBoundaryDragStarted_ = true;
+            }
             const auto point = SplitScreenToSource(static_cast<float>(x), static_cast<float>(y));
             const int pointerCoordinate = splitDragBefore_.orientation == fasticc::SplitOrientation::Horizontal
                 ? static_cast<int>(std::lround(point.y)) : static_cast<int>(std::lround(point.x));
@@ -280,8 +290,11 @@
             // Keep the guide exactly where the user released it. Nearby pixel
             // structure is resolved only for the exported cut, so the UI never
             // appears to pull the line away from the pointer.
-            splitSession_.CommitDraggedBoundary(
-                *splitDragBoundaryIndex_, splitDragBefore_, splitDragPreview_);
+            HandleSplitMouseMove(x, y);
+            if (splitBoundaryDragStarted_) {
+                splitSession_.CommitDraggedBoundary(
+                    *splitDragBoundaryIndex_, splitDragBefore_, splitDragPreview_);
+            }
             splitDragBoundaryIndex_.reset();
             splitInteractionState_ = SplitInteractionState::Idle;
             EndPointerInteraction();
@@ -320,7 +333,7 @@
     bool HandleSplitDoubleClick(int x, int y) {
         if (!IsSplitMode() || splitPreparing_ || splitExporting_) return IsSplitMode();
         const auto hit = HitTestSplitBoundary(x, y);
-        if (hit && splitSession_.DeleteBoundary(*hit)) {
+        if (hit && splitSession_.SelectBoundary(*hit) && splitSession_.DeleteSelectedBoundary()) {
             splitHoverBoundary_.reset();
             SyncSplitControlsAfterSessionChange();
         }
@@ -335,8 +348,11 @@
         }
         POINT clientPoint = screenPoint;
         if (!ScreenToClient(hwnd_, &clientPoint)) return;
-        const auto hit = HitTestSplitBoundary(clientPoint.x, clientPoint.y);
+        const auto hit = screenX == -1 && screenY == -1
+            ? splitSession_.SelectedBoundary() : HitTestSplitBoundary(clientPoint.x, clientPoint.y);
         if (!hit) return;
+        splitSession_.SelectBoundary(*hit);
+        InvalidateImageViewport();
 
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
@@ -347,7 +363,7 @@
             menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
             screenPoint.x, screenPoint.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
-        if (command == kDeleteSplitBoundary && splitSession_.DeleteBoundary(*hit)) {
+        if (command == kDeleteSplitBoundary && splitSession_.DeleteSelectedBoundary()) {
             splitHoverBoundary_.reset();
             splitControlEditPending_ = false;
             SyncSplitControlsAfterSessionChange(true);
@@ -406,9 +422,10 @@
         for (std::size_t index = 0; index < boundaries.size(); ++index) {
             if (splitInteractionState_ == SplitInteractionState::DraggingBoundary &&
                 splitDragBoundaryIndex_ && *splitDragBoundaryIndex_ == index) continue;
-            const bool highlighted = splitHoverBoundary_ && *splitHoverBoundary_ == index;
+            const bool selected = splitSession_.SelectedBoundary() == index;
+            const bool highlighted = selected || (splitHoverBoundary_ && *splitHoverBoundary_ == index);
             DrawSplitBoundary(boundaries[index], destination, highlighted && hover ? hover : line, band,
-                highlighted ? UiF(2.2f) : UiF(1.5f));
+                selected ? UiF(3.2f) : (highlighted ? UiF(2.2f) : UiF(1.5f)));
         }
         if (splitInteractionState_ == SplitInteractionState::DraggingBoundary && splitDragBoundaryIndex_) {
             DrawSplitBoundary(splitDragPreview_, destination, hover ? hover : line, band, UiF(2.2f));
@@ -545,11 +562,8 @@
         if (!edit) return std::nullopt;
         wchar_t buffer[16]{};
         GetWindowTextW(edit, buffer, static_cast<int>(std::size(buffer)));
-        if (!*buffer) return std::nullopt;
-        wchar_t* end = nullptr;
-        const long value = wcstol(buffer, &end, 10);
-        if (!end || *end != L'\0' || value < 1 || value > 8) return std::nullopt;
-        return static_cast<int>(value);
+        if (buffer[0] < L'1' || buffer[0] > L'8' || buffer[1] != L'\0') return std::nullopt;
+        return static_cast<int>(buffer[0] - L'0');
     }
 
     bool SplitRedetectNeeded() const {
@@ -595,6 +609,34 @@
         InvalidateImageViewport();
     }
 
+    static LRESULT CALLBACK SplitDimensionEditSubclassProc(HWND edit, UINT message,
+        WPARAM wParam, LPARAM lParam, UINT_PTR subclass, DWORD_PTR owner) {
+        auto* app = reinterpret_cast<ViewerApp*>(owner);
+        TrackEditImeComposition(edit, message);
+        if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE) &&
+            !EditImeComposing(edit)) {
+            app->HandleKey(wParam);
+            return 0;
+        }
+        if (message == WM_GETDLGCODE && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+            return DefSubclassProc(edit, message, wParam, lParam) | DLGC_WANTALLKEYS;
+        }
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(edit, SplitDimensionEditSubclassProc, subclass);
+        const LRESULT result = DefSubclassProc(edit, message, wParam, lParam);
+        if (message == WM_SETFOCUS || message == WM_LBUTTONDOWN) {
+            app->splitSession_.ClearSelection();
+            app->splitHoverBoundary_.reset();
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+            app->InvalidateImageViewport();
+        }
+        return result;
+    }
+
+    bool SplitDimensionFocused() const noexcept {
+        const HWND focused = GetFocus();
+        return IsSplitMode() && focused && (focused == splitRowsEdit_ || focused == splitColsEdit_);
+    }
+
     void EnsureSplitControls() {
         if (splitConfirmButton_) return;
         splitLongButton_ = CreateOwnerButton(L"长图", kButtonSplitLong, 48);
@@ -615,12 +657,14 @@
         splitModeLabel_ = CreateWindowExW(0, L"STATIC", L"长图", WS_CHILD | SS_LEFT | SS_CENTERIMAGE,
             0, 0, Ui(42), Ui(24), hwnd_, nullptr, instance_, nullptr);
         if (splitRowsEdit_) {
-            SendMessageW(splitRowsEdit_, EM_SETLIMITTEXT, 1, 0);
+            SendMessageW(splitRowsEdit_, EM_SETLIMITTEXT, 16, 0);
+            SetWindowSubclass(splitRowsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitRowsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"行"));
             fasticc::MakeEditControlVerticallyCentered(splitRowsEdit_);
         }
         if (splitColsEdit_) {
-            SendMessageW(splitColsEdit_, EM_SETLIMITTEXT, 1, 0);
+            SendMessageW(splitColsEdit_, EM_SETLIMITTEXT, 16, 0);
+            SetWindowSubclass(splitColsEdit_, SplitDimensionEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
             SendMessageW(splitColsEdit_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"列"));
             fasticc::MakeEditControlVerticallyCentered(splitColsEdit_);
         }
@@ -663,9 +707,54 @@
         }
     }
 
+    static void RecordSplitTerminal(std::atomic<std::uint64_t>& slot, std::uint64_t requestId) noexcept {
+        auto previous = slot.load();
+        while (previous < requestId && !slot.compare_exchange_weak(previous, requestId)) {}
+    }
+
+    void DrainSplitCompletions(bool closing) {
+        if (closing) StopOwnerCompletionTimer();
+        if (splitDrainingCompletions_) return;
+        splitDrainingCompletions_ = true;
+        struct DrainGuard { bool& active; ~DrainGuard() { active = false; } } drainGuard{splitDrainingCompletions_};
+        if (closing) {
+            splitDetectionRequest_ = splitExportRequest_ = 0u;
+            splitPreparing_ = splitExporting_ = false;
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::SliceExport, splitGeneration_.load());
+        }
+        while (auto result = splitDetectionMailbox_.TakeOldest()) {
+            if (!closing) HandleSplitReady(result.release());
+        }
+        while (auto result = splitExportMailbox_.TakeOldest()) {
+            if (!closing) HandleSplitExportReady(result.release());
+            else fasticc::AppendDiagnosticLog(L"SPLIT_TERMINAL", L"closing-output-preserved count=" + std::to_wstring(result->outputs.size()));
+        }
+        const auto detection = splitDetectionTerminal_.exchange(0u);
+        const auto exporting = splitExportTerminal_.exchange(0u);
+        const bool retireDetection = detection != 0u && detection == splitDetectionRequest_;
+        const bool retireExport = exporting != 0u && exporting == splitExportRequest_;
+        if (retireDetection) { splitDetectionRequest_ = 0u; splitPreparing_ = false; }
+        if (retireExport) { splitExportRequest_ = 0u; splitExporting_ = false; }
+        if (retireDetection || retireExport) {
+            CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::SliceExport, splitGeneration_.load());
+            if (!closing) {
+                ShowToast(L"切割任务的结果无法接收，已保留原图和已发布的切片");
+                UpdateToolbarState();
+            }
+        }
+    }
+
     void QueueSplitDetection(int forcedRows = 0, int forcedCols = 0,
         bool forceLong = false, bool forceWide = false, bool redetect = false) {
-        if (!IsSplitMode()) return;
+        if (!IsSplitMode() || splitExporting_) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动切割识别任务：界面结果通道不可用。");
+            UpdateToolbarState();
+            return;
+        }
+        splitSession_.ClearSelection();
+        splitHoverBoundary_.reset();
+        const std::uint64_t requestId = splitDetectionRequest_ = ++splitRequestSequence_;
         const std::uint64_t generation = ++splitGeneration_;
         const std::uint64_t loadGeneration = imageLoad_.CurrentGeneration();
         const std::wstring path = CurrentSourcePath();
@@ -680,13 +769,14 @@
         ReapAuxiliaryThreads();
         try {
             auto pending = std::make_unique<SplitAsyncResult>();
-            auxiliaryThreads_.emplace_back([this, generation, loadGeneration, path, current,
+            pending->path = path;
+            auxiliaryThreads_.emplace_back([this, requestId, generation, loadGeneration, path, current,
                     needFullDecode, forcedRows, forcedCols, forceLong, forceWide, redetect,
                     result = std::move(pending)]() mutable {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 result->generation = generation;
+                result->requestId = requestId;
                 result->loadGeneration = loadGeneration;
-                result->path = path;
                 result->redetect = redetect;
                 const auto cancelled = [this, generation, loadGeneration]() {
                     return shuttingDown_.load() || generation != splitGeneration_.load() ||
@@ -734,13 +824,21 @@
                 ClearWorkerColorContextCache();
                 SafeRelease(factory);
                 if (SUCCEEDED(com)) CoUninitialize();
-                if (!cancelled() && PostMessageW(hwnd_, kMessageSplitReady, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+                if (cancelled()) result->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                const auto publication = splitDetectionMailbox_.PublishRetained(std::move(result), [this](std::uintptr_t id) {
+                    return !(ControlledGuiValidationMode() && controlledSplitPostFailure_.load()) &&
+                        PostMessageW(hwnd_, kMessageSplitReady, 0, static_cast<LPARAM>(id)) != FALSE;
+                });
+                if (publication.id == 0u) RecordSplitTerminal(splitDetectionTerminal_, requestId);
             });
         } catch (...) {
             ++splitGeneration_;
             splitPreparing_ = false;
+            splitDetectionRequest_ = 0u;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
             ShowToast(L"无法启动切割识别任务");
+            UpdateToolbarState();
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
     }
 
@@ -769,10 +867,12 @@
 
     void HandleSplitReady(SplitAsyncResult* rawResult) {
         std::unique_ptr<SplitAsyncResult> result(rawResult);
-        if (!result || !IsSplitMode() || result->generation != splitGeneration_.load() ||
-            result->loadGeneration != imageLoad_.CurrentGeneration() || !SamePath(result->path, CurrentSourcePath())) return;
+        if (!result || result->requestId == 0u || result->requestId != splitDetectionRequest_) return;
+        splitDetectionRequest_ = 0u;
         splitPreparing_ = false;
-        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::SliceExport, result->generation);
+        if (shuttingDown_.load() || !IsSplitMode() || result->generation != splitGeneration_.load() ||
+            result->loadGeneration != imageLoad_.CurrentGeneration() || !SamePath(result->path, CurrentSourcePath())) return;
         if (FAILED(result->result) || !result->image) {
             const std::wstring message = result->error.empty() ? L"无法识别当前图片的切割结构。" : result->error;
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
@@ -782,6 +882,7 @@
         splitSourceImage_ = std::move(result->image);
         if (result->redetect) splitSession_.ReplaceDetection(result->detection, true);
         else splitSession_.Reset(result->detection);
+        splitHoverBoundary_.reset();
         splitControlEditPending_ = false;
         SyncSplitControlsAfterSessionChange(true);
         const auto& detection = splitSession_.Detection();
@@ -797,6 +898,8 @@
     void CancelSplitMode() {
         if (!IsSplitMode()) return;
         ++splitGeneration_;
+        splitDetectionRequest_ = 0u;
+        splitExportRequest_ = 0u;
         splitPreparing_ = false;
         splitExporting_ = false;
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
@@ -871,9 +974,19 @@
         }
     }
 
-    void DeleteHoveredSplitBoundary() {
-        if (!IsSplitMode() || splitPreparing_ || splitExporting_ || !splitHoverBoundary_) return;
-        if (splitSession_.DeleteBoundary(*splitHoverBoundary_)) {
+    std::optional<std::size_t> SplitDeleteBoundaryTarget() const {
+        if (!IsSplitMode() || splitPreparing_ || splitExporting_) return std::nullopt;
+        if (splitHoverBoundary_) {
+            const auto hit = HitTestSplitBoundary(splitLastMouse_.x, splitLastMouse_.y);
+            if (hit == splitHoverBoundary_) return hit;
+        }
+        return splitSession_.SelectedBoundary();
+    }
+
+    void DeleteSplitBoundary() {
+        if (!IsSplitMode() || splitPreparing_ || splitExporting_) return;
+        const auto target = SplitDeleteBoundaryTarget();
+        if (target && splitSession_.DeleteBoundary(*target)) {
             splitHoverBoundary_.reset();
             splitControlEditPending_ = false;
             SyncSplitControlsAfterSessionChange(true);
@@ -957,7 +1070,17 @@
             ShowCenteredMessageBox(hwnd_, message.c_str(), L"切割拼图", MB_OK | MB_ICONWARNING);
             return;
         }
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动切片导出任务：界面结果通道不可用。");
+            UpdateToolbarState();
+            return;
+        }
         const std::shared_ptr<DecodedImage> source = splitSourceImage_;
+        const auto sourceIdentity = displayedSourceIdentity_.valid && SamePath(displayedSourceIdentityPath_, sourcePath)
+            ? displayedSourceIdentity_ : FileIdentityRecord{};
+        const auto loadGeneration = imageLoad_.CurrentGeneration();
+        const auto contentRevision = contentMutationRevision_;
+        const auto requestId = splitExportRequest_ = ++splitRequestSequence_;
         const std::uint64_t generation = ++splitGeneration_;
         splitExporting_ = true;
         BeginOverlayLease(fasticc::OverlayLeaseKind::SliceExport, generation, L"正在导出切片…");
@@ -966,11 +1089,17 @@
         ReapAuxiliaryThreads();
         try {
             auto pending = std::make_unique<SplitExportAsyncResult>();
-            auxiliaryThreads_.emplace_back([this, generation, sourcePath, source, exportRects,
+            pending->sourcePath = sourcePath;
+            pending->sourceIdentity = sourceIdentity;
+            pending->outputs.reserve(exportRects.size());
+            auxiliaryThreads_.emplace_back([this, requestId, generation, loadGeneration, contentRevision,
+                    sourcePath, source, exportRects,
                     result = std::move(pending)]() mutable {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 result->generation = generation;
-                result->sourcePath = sourcePath;
+                result->requestId = requestId;
+                result->loadGeneration = loadGeneration;
+                result->contentRevision = contentRevision;
                 const auto cancelled = [this, generation]() {
                     return shuttingDown_.load() || generation != splitGeneration_.load();
                 };
@@ -985,6 +1114,12 @@
                         result->result = S_OK;
                         for (std::size_t index = 0; index < exportRects.size() && !cancelled(); ++index) {
                             const auto& rect = exportRects[index];
+                            const fasticc::SplitImageView exportView{
+                                source->width, source->height, source->width * 4u, pixels.data()};
+                            if (fasticc::IsSolidBlackOrWhiteSplitRect(exportView, rect)) {
+                                ++result->skippedBlank;
+                                continue;
+                            }
                             auto slice = std::make_shared<DecodedImage>();
                             slice->width = static_cast<UINT>(rect.Width());
                             slice->height = static_cast<UINT>(rect.Height());
@@ -1001,7 +1136,7 @@
                                 BYTE* destinationRow = slice->srgbPixels.data() + static_cast<std::size_t>(row) * slice->width * 4u;
                                 std::memcpy(destinationRow, sourceRow, static_cast<std::size_t>(slice->width) * 4u);
                             }
-                            const std::wstring outputPath = BuildSplitOutputPath(sourcePath, index, extension);
+                            std::wstring outputPath = BuildSplitOutputPath(sourcePath, index, extension);
                             std::wstring publicationError;
                             if (outputPath.empty() || !SaveImageToChosenPath(*slice,
                                     outputPath, container, {}, &publicationError, factory,
@@ -1012,7 +1147,13 @@
                                         ? L"无法取得可用输出名称。" : publicationError);
                                 break;
                             }
-                            result->outputs.push_back(outputPath);
+                            result->outputs.push_back(std::move(outputPath));
+                            if (ControlledGuiValidationMode() && controlledSplitExportFailAfter_.load() >= 0 &&
+                                result->outputs.size() >= static_cast<std::size_t>(controlledSplitExportFailAfter_.load())) {
+                                result->result = E_FAIL;
+                                result->error = L"受控测试：部分发布后失败。";
+                                break;
+                            }
                         }
                     }
                 } catch (...) {
@@ -1022,22 +1163,84 @@
                 if (cancelled()) result->result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 SafeRelease(factory);
                 if (SUCCEEDED(com)) CoUninitialize();
-                if (PostMessageW(hwnd_, kMessageSplitExportReady, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+                const auto publication = splitExportMailbox_.PublishRetained(std::move(result), [this](std::uintptr_t id) {
+                    return !(ControlledGuiValidationMode() && controlledSplitPostFailure_.load()) &&
+                        PostMessageW(hwnd_, kMessageSplitExportReady, 0, static_cast<LPARAM>(id)) != FALSE;
+                });
+                if (publication.id == 0u) {
+                    // Published slices remain user files even if transport allocation fails.
+                    try {
+                        fasticc::AppendDiagnosticLog(L"SPLIT_TERMINAL", L"mailbox-admission-failed published=" +
+                            std::to_wstring(result ? result->outputs.size() : 0u));
+                    } catch (...) {}
+                    RecordSplitTerminal(splitExportTerminal_, requestId);
+                }
             });
         } catch (...) {
             ++splitGeneration_;
             splitExporting_ = false;
+            splitExportRequest_ = 0u;
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
             ShowToast(L"无法启动切片导出任务");
+            UpdateToolbarState();
+            if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
         }
+    }
+
+    fasticc::FileCommitRecycleResult RecycleSplitSource(const std::wstring& sourcePath,
+        const FileIdentityRecord& sourceIdentity,
+        const fasticc::FileCommitTransaction::RecoverableRecycleCallback& adapter) {
+        fasticc::FileCommitRecycleResult failure;
+        if (!sourceIdentity.valid || !sourceIdentity.hasStableFileId ||
+            !SameFileIdentity(sourceIdentity, QueryFileIdentity(sourcePath, false))) {
+            failure.error = L"原图已变化或无法确认身份，已保留原图和切片。";
+            return failure;
+        }
+        DeletedAssetUndoRecord undo;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> afterBackup;
+        if (!PrepareDeletedAssetUndoRecord({sourcePath}, sourcePath, true, undo, &sourceIdentity, &afterBackup) ||
+            afterBackup.size() != 1u) {
+            failure.error = L"无法建立原图撤销点，未执行回收。";
+            return failure;
+        }
+        auto result = fasticc::FileCommitTransaction::RecycleSource(sourcePath, &afterBackup.front().second, adapter);
+        if (result.recycled) {
+            PushDeletedAssetUndoRecord(std::move(undo));
+        } else {
+            // Keep the checkpoint if the adapter's outcome cannot be recovered
+            // to a known source/staging object. Never lose the last original.
+            const auto restored = QueryFileIdentity(sourcePath, false);
+            const auto recovery = result.recoveryPath.empty() ? FileIdentityRecord{} : QueryFileIdentity(result.recoveryPath, false);
+            if (SameFileIdentityIgnoringChangeTime(sourceIdentity, restored) ||
+                SameFileIdentityIgnoringChangeTime(sourceIdentity, recovery)) {
+                DeleteDeletedAssetUndoRecord(undo);
+            } else if (!undo.files.empty()) {
+                result.error += L"\n原图撤销备份：" + undo.files.front().second;
+            }
+        }
+        return result;
     }
 
     void HandleSplitExportReady(SplitExportAsyncResult* rawResult) {
         std::unique_ptr<SplitExportAsyncResult> result(rawResult);
-        if (!result || !IsSplitMode() || result->generation != splitGeneration_.load() ||
-            !SamePath(result->sourcePath, CurrentSourcePath())) return;
+        if (!result || result->requestId == 0u) return;
+        if (result->requestId != splitExportRequest_) {
+            fasticc::AppendDiagnosticLog(L"SPLIT_TERMINAL", L"stale-output-preserved count=" + std::to_wstring(result->outputs.size()));
+            return;
+        }
+        splitExportRequest_ = 0u;
         splitExporting_ = false;
-        CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::SliceExport);
+        CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::SliceExport, result->generation);
+        if (shuttingDown_.load() || !IsSplitMode() || result->generation != splitGeneration_.load() ||
+            result->loadGeneration != imageLoad_.CurrentGeneration() || result->contentRevision != contentMutationRevision_ ||
+            !SamePath(result->sourcePath, CurrentSourcePath())) return;
+        if (ControlledGuiValidationMode() && controlledSplitCaptureResult_) {
+            controlledSplitOutputs_ = result->outputs;
+            controlledSplitSkippedBlank_ = result->skippedBlank;
+            controlledSplitExportResult_ = result->result;
+            UpdateToolbarState();
+            return;
+        }
         if (FAILED(result->result)) {
             const std::wstring message = (result->error.empty() ? L"切片导出未完成。" : result->error) +
                 L"\n已完整发布 " + std::to_wstring(result->outputs.size()) +
@@ -1049,8 +1252,15 @@
             InvalidateImageViewport();
             return;
         }
+        if (result->outputs.empty() && result->skippedBlank != 0u) {
+            ShowToast(L"全部切片均为纯白或纯黑，已自动跳过；原图已保留。", 6000u);
+            UpdateToolbarState();
+            InvalidateImageViewport();
+            return;
+        }
         const std::size_t count = result->outputs.size();
         const std::wstring sourcePath = result->sourcePath;
+        const FileIdentityRecord sourceIdentity = result->sourceIdentity;
         const std::wstring outputFolder = std::filesystem::path(sourcePath).parent_path().wstring();
         const std::wstring firstOutput = result->outputs.empty() ? std::wstring{} : result->outputs.front();
         constexpr int kSplitDeleteAndJump = 2281;
@@ -1062,7 +1272,8 @@
                 {kSplitKeepSource, L"保留"}
             };
             const std::wstring content = L"已生成 " + std::to_wstring(count) +
-                L" 张切片。删除原图后将打开第一张切片；选择“保留”则停留在当前图片。";
+                L" 张切片，自动跳过 " + std::to_wstring(result->skippedBlank) +
+                L" 张纯白/纯黑切片。删除原图后将打开第一张切片；选择“保留”则停留在当前图片。";
             TASKDIALOGCONFIG config{};
             config.cbSize = sizeof(config);
             config.hwndParent = hwnd_;
@@ -1077,12 +1288,18 @@
                 action = kSplitKeepSource;
             }
         }
+        if (shuttingDown_.load() || !IsSplitMode() || result->generation != splitGeneration_.load() ||
+            result->loadGeneration != imageLoad_.CurrentGeneration() || result->contentRevision != contentMutationRevision_ ||
+            !SamePath(sourcePath, CurrentSourcePath())) return;
         CancelSplitMode();
         if (action == kSplitDeleteAndJump && !firstOutput.empty()) {
-            const bool recycled = MovePathToRecycleBin(sourcePath);
-            if (!recycled) {
-                ShowCenteredMessageBox(hwnd_,
-                    L"切割结果已保存，但源文件未能移入回收站。已保留当前图片，不自动跳转。",
+            const auto recycle = RecycleSplitSource(sourcePath, sourceIdentity, [this](const std::wstring& staged) {
+                return MovePathToRecycleBin(staged);
+            });
+            if (!recycle.recycled) {
+                const std::wstring message = L"切割结果已保存，原图回收未完成，不自动跳转。\n" + recycle.error +
+                    (recycle.recoveryPath.empty() ? std::wstring{} : L"\n原图恢复路径：" + recycle.recoveryPath);
+                ShowCenteredMessageBox(hwnd_, message.c_str(),
                     L"切割拼图", MB_OK | MB_ICONWARNING);
                 ShowToast(L"切割结果已保存到原文件夹：" + outputFolder +
                     L"（共 " + std::to_wstring(count) + L" 张）", 6000u);

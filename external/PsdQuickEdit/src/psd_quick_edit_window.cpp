@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/performance_metrics.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1573,6 +1574,14 @@ public:
     }
 
     psdtext::SaveReport saveAs(const std::wstring& path) const override {
+        std::wstring context;
+        try {
+            context = L"width=" + std::to_wstring(doc_->width()) +
+                L" height=" + std::to_wstring(doc_->height()) +
+                L" layers=" + std::to_wstring(entries_.size() + image_entries_.size());
+        } catch (...) {}
+        std::optional<fasticc::ScopedPerformanceStage> copyApplyTiming;
+        copyApplyTiming.emplace(fasticc::PerformanceStage::PsdSaveCopyApply, std::move(context));
         psdtext::Document working = *doc_;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
@@ -1690,6 +1699,7 @@ public:
             }
         }
 
+        copyApplyTiming.reset();
         return working.saveAs(std::filesystem::path(path), EncodeJpegRgbWic);
     }
 
@@ -1755,7 +1765,10 @@ std::shared_ptr<ITextDocument> g_doc;
 
 struct PsdOpenAsyncResult {
     std::uint64_t sessionGeneration = 0;
+    std::uint64_t documentGeneration = 0;
     std::uint64_t requestGeneration = 0;
+    std::uint64_t revision = 0;
+    int layer = -1;
     std::wstring path;
     std::shared_ptr<ITextDocument> document;
     std::vector<UnifiedLayerRef> unifiedLayers;
@@ -1769,7 +1782,10 @@ struct PsdOpenAsyncResult {
 
 struct PsdInitialPreviewAsyncResult {
     std::uint64_t sessionGeneration = 0;
+    std::uint64_t documentGeneration = 0;
     std::uint64_t requestGeneration = 0;
+    std::uint64_t revision = 0;
+    int layer = -1;
     std::wstring path;
     psdtext::RgbRaster preview;
     std::wstring previewNote;
@@ -1783,7 +1799,10 @@ struct PsdOpenAsyncJob {
     std::wstring path;
     HWND notify = nullptr;
     std::uint64_t sessionGeneration = 0;
+    std::uint64_t documentGeneration = 0;
     std::uint64_t requestGeneration = 0;
+    std::uint64_t revision = 0;
+    int layer = -1;
     std::uint32_t previewEdge = IMAGE_PREVIEW_MAX_EDGE;
     qiewer::psdedit::CompositePreviewDecoder compositeDecoder;
 };
@@ -1795,6 +1814,11 @@ std::thread g_psdOpenWorker;
 
 struct PreviewAsyncJob {
     uint64_t generation = 0;
+    std::uint64_t sessionGeneration = 0;
+    std::uint64_t documentGeneration = 0;
+    std::uint64_t requestGeneration = 0;
+    std::uint64_t revision = 0;
+    int layer = -1;
     HWND notifyWindow = nullptr;
     std::shared_ptr<ITextDocument> document;
     std::shared_ptr<const psdtext::RgbRaster> nativeBase;
@@ -1805,6 +1829,11 @@ struct PreviewAsyncJob {
 
 struct PreviewAsyncResult {
     uint64_t generation = 0;
+    std::uint64_t sessionGeneration = 0;
+    std::uint64_t documentGeneration = 0;
+    std::uint64_t requestGeneration = 0;
+    std::uint64_t revision = 0;
+    int layer = -1;
     bool exactReady = false;
     psdtext::RgbRaster exactPreview;
     std::vector<uint8_t> exactBgra;
@@ -1821,6 +1850,84 @@ std::condition_variable g_previewWorkerCv;
 std::optional<PreviewAsyncJob> g_previewPendingJob;
 bool g_previewWorkerStop = false;
 std::thread g_previewWorker;
+
+std::wstring PsdMetricsContext(
+    std::uint64_t sessionGeneration,
+    std::uint64_t documentGeneration,
+    std::uint64_t requestGeneration,
+    int layer,
+    std::uint64_t revision,
+    const wchar_t* phase = nullptr) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    try {
+        std::wstring context = L"session=" + std::to_wstring(sessionGeneration) +
+            L" document=" + std::to_wstring(documentGeneration) +
+            L" request=" + std::to_wstring(requestGeneration) +
+            L" layer=" + std::to_wstring(layer) +
+            L" revision=" + std::to_wstring(revision);
+        if (phase && *phase) {
+            context += L" phase=";
+            context += phase;
+        }
+        return context;
+    } catch (...) {
+        // Diagnostic context must never change an editor operation's behavior.
+        return {};
+    }
+}
+
+std::wstring CurrentPsdMetricsContext(
+    std::uint64_t requestGeneration, int layer = g_selectedLayer) noexcept {
+    return PsdMetricsContext(
+        g_sessionGeneration,
+        g_documentGeneration,
+        requestGeneration,
+        layer,
+        g_currentRevision);
+}
+
+std::wstring CurrentPsdMetricsContextWithBytes(
+    std::uint64_t requestGeneration,
+    int layer,
+    std::uint64_t bytes) noexcept {
+    if (!fasticc::PerformanceMetrics::Global().EventSinkEnabled()) return {};
+    auto context = CurrentPsdMetricsContext(requestGeneration, layer);
+    try {
+        if (!context.empty()) context += L" ";
+        if (g_doc) {
+            context += L"dims=" + std::to_wstring(g_doc->documentWidth()) +
+                L"x" + std::to_wstring(g_doc->documentHeight()) +
+                L" layers=" + std::to_wstring(g_doc->rawLayerCount()) + L" ";
+        }
+        context += L"bytes=" + std::to_wstring(bytes);
+        return context;
+    } catch (...) {
+        return {};
+    }
+}
+
+void EmitPsdMetricsOutcome(
+    fasticc::PerformanceStage stage,
+    const std::wstring& context,
+    const wchar_t* event) noexcept {
+    fasticc::PerformanceMetrics::Global().EmitEvent(stage, context, event);
+}
+
+std::shared_ptr<ITextDocument> SnapshotPsdDocument(int layer = g_selectedLayer) {
+    const auto context = CurrentPsdMetricsContext(
+        g_previewGeneration.load(std::memory_order_relaxed), layer);
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdSnapshot, context);
+    return g_doc->snapshot();
+}
+
+bool MeasurePsdTextOverflow(std::size_t layer) {
+    const auto context = CurrentPsdMetricsContext(
+        g_previewGeneration.load(std::memory_order_relaxed), static_cast<int>(layer));
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdTextOverflow, context);
+    return g_doc->textWouldOverflow(layer);
+}
 
 bool DocumentHasPendingImageReplacement(const ITextDocument& doc);
 bool HasPendingImageReplacement();
@@ -2100,6 +2207,10 @@ void RecomputeTextLayerDirty(LayerInfo& li) {
 
 void ApplySelectedFontSize(double value, bool updateControl) {
     if (!g_doc || g_selectedLayer < 0 || !std::isfinite(value)) return;
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdTextInput,
+        CurrentPsdMetricsContext(
+            g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
     value = std::clamp(value, 0.1, 10000.0);
     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
     if (std::fabs(li.editedFontSize - value) <= 1e-6) return;
@@ -2337,7 +2448,7 @@ void RefreshTextOverflowWarningUi() {
     std::replace(originalPreview.begin(), originalPreview.end(), L'\n', L' ');
     if (originalPreview.size() > 28) originalPreview = originalPreview.substr(0, 28) + L"…";
     std::wstring label = L"原文字：" + originalPreview;
-    if (g_doc->textWouldOverflow(static_cast<size_t>(g_selectedLayer))) label += L"  ·  超出原框";
+    if (MeasurePsdTextOverflow(static_cast<size_t>(g_selectedLayer))) label += L"  ·  超出原框";
     if (g_textContentLabel) { SetWindowTextW(g_textContentLabel, label.c_str()); InvalidateRect(g_textContentLabel, nullptr, TRUE); }
     if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
 }
@@ -2740,7 +2851,13 @@ void PopulateLayerList(bool activateFallback = true) {
     SendMessageW(g_layerList, LB_RESETCONTENT, 0, 0);
     if (!g_doc) return;
 
-    g_allUnifiedLayers = BuildUnifiedLayerRefs(*g_doc);
+    {
+        const auto context = CurrentPsdMetricsContext(
+            g_psdOpenGeneration.load(std::memory_order_relaxed));
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::PsdLayerIndex, context);
+        g_allUnifiedLayers = BuildUnifiedLayerRefs(*g_doc);
+    }
     ApplyLayerFilterPreserveSelection(activateFallback);
     UpdateDirtyStatus();
 }
@@ -2792,7 +2909,7 @@ void UndoPsdOperation() {
     const int image = g_selectedImageLayer;
     PsdHistoryNode prev = std::move(g_undoHistory.back());
     g_undoHistory.pop_back();
-    g_redoHistory.push_back(PsdHistoryNode{g_doc->snapshot(), g_currentRevision, L"重做"});
+    g_redoHistory.push_back(PsdHistoryNode{SnapshotPsdDocument(), g_currentRevision, L"重做"});
     g_doc = std::move(prev.document);
     g_currentRevision = prev.revision;
     ReloadWorkspaceAfterSnapshot(mode, text, image);
@@ -2808,7 +2925,7 @@ void RedoPsdOperation() {
     PsdHistoryNode next = std::move(g_redoHistory.back());
     g_redoHistory.pop_back();
     if (g_undoHistory.size() >= 64) g_undoHistory.erase(g_undoHistory.begin());
-    g_undoHistory.push_back(PsdHistoryNode{g_doc->snapshot(), g_currentRevision, L"撤回"});
+    g_undoHistory.push_back(PsdHistoryNode{SnapshotPsdDocument(), g_currentRevision, L"撤回"});
     g_doc = std::move(next.document);
     g_currentRevision = next.revision;
     ReloadWorkspaceAfterSnapshot(mode, text, image);
@@ -2816,7 +2933,7 @@ void RedoPsdOperation() {
 
 void BeginPendingTextEdit() {
     if (!g_doc || g_loadingUi || g_selectedLayer < 0 || g_textEditPending) return;
-    g_pendingTextBaseline = g_doc->snapshot();
+    g_pendingTextBaseline = SnapshotPsdDocument(g_selectedLayer);
     g_pendingTextLayerIndex = static_cast<size_t>(g_selectedLayer);
     g_textEditPending = true;
     UpdateDirtyStatus();
@@ -2985,7 +3102,9 @@ void RequestLayerThumbAsync(const UnifiedLayerRef& ref) {
         if (g_layerThumbCache.count(key) || g_layerThumbPending.count(key)) return;
         g_layerThumbPending.insert(key);
     }
-    auto snapshot = g_doc->snapshot();
+    const int snapshotLayer = ref.kind == UnifiedLayerKind::Text
+        ? static_cast<int>(ref.sourceIndex) : -1;
+    auto snapshot = SnapshotPsdDocument(snapshotLayer);
     if (!snapshot) {
         std::lock_guard lock(g_layerThumbMutex);
         g_layerThumbPending.erase(key);
@@ -3113,8 +3232,8 @@ void ChooseBatchImage() {
 
 void ConfirmBatchEdits() {
     if (!g_doc || g_batchPending.empty()) return;
-    auto baseline = g_doc->snapshot();
-    auto working = g_doc->snapshot();
+    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
+    auto working = SnapshotPsdDocument(g_selectedImageLayer);
 
     // One embedded Smart Object source may have multiple placed instances.
     // Batch staging must not silently pick an arbitrary replacement when two
@@ -4334,9 +4453,22 @@ void CompositeImageEditsInto(
 
 void PostPreviewAsyncResult(HWND hwnd, std::unique_ptr<PreviewAsyncResult> result) {
     if (!hwnd || !result) return;
+    const auto context = PsdMetricsContext(
+        result->sessionGeneration,
+        result->documentGeneration,
+        result->requestGeneration,
+        result->layer,
+        result->revision);
     auto* raw = result.release();
     if (!PostMessageW(hwnd, WM_APP_IMAGE_PREVIEW_READY, 0, reinterpret_cast<LPARAM>(raw))) {
         delete raw;
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdExactPreview, context, L"post_failed");
+    } else {
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdExactPreview, context, L"posted");
     }
 }
 
@@ -4422,7 +4554,24 @@ void PreviewWorkerMain() {
         auto stale = [&]() {
             return g_previewGeneration.load(std::memory_order_relaxed) != job.generation;
         };
+        const auto metricsContext = PsdMetricsContext(
+            job.sessionGeneration,
+            job.documentGeneration,
+            job.requestGeneration,
+            job.layer,
+            job.revision);
+        const bool staleBeforeStart = stale();
+        if (!job.document) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
+        }
+        if (staleBeforeStart) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
+        }
         if (!job.document || stale()) continue;
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::PsdExactPreview, metricsContext);
 
         std::shared_ptr<const psdtext::RgbRaster> hydratedNativeBase = job.nativeBase;
         if (!hydratedNativeBase) {
@@ -4433,7 +4582,13 @@ void PreviewWorkerMain() {
                 if (job.compositeDecoder(job.path, 0u, decoded, baseNote, stale))
                     native = std::move(decoded);
             }
-            if (!native || stale()) continue;
+            if (!native || stale()) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview,
+                    metricsContext,
+                    stale() ? L"stale" : L"failed");
+                continue;
+            }
             hydratedNativeBase = std::make_shared<const psdtext::RgbRaster>(std::move(*native));
         }
 
@@ -4443,7 +4598,13 @@ void PreviewWorkerMain() {
         if (job.document->hasVisualTextEdit()) {
             std::string textNote;
             auto textPreview = job.document->editedTextPreview(0, textNote);
-            if (!textPreview || stale()) continue;
+            if (!textPreview || stale()) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview,
+                    metricsContext,
+                    stale() ? L"stale" : L"failed");
+                continue;
+            }
             textEditedBase = std::make_shared<psdtext::RgbRaster>(std::move(*textPreview));
             effectiveBase = textEditedBase;
             if (!textNote.empty()) exactNote = Utf8ToWide(textNote);
@@ -4476,6 +4637,10 @@ void PreviewWorkerMain() {
                     *job.document, exactScratch, nullptr, &imageNote,
                     &g_previewGeneration, job.generation,
                     effectiveBase.get(), &compositorCache) || stale()) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview,
+                    metricsContext,
+                    stale() ? L"stale" : L"failed");
                 continue;
             }
             if (!imageNote.empty()) {
@@ -4488,12 +4653,22 @@ void PreviewWorkerMain() {
 
         auto exactResult = std::make_unique<PreviewAsyncResult>();
         exactResult->generation = job.generation;
+        exactResult->sessionGeneration = job.sessionGeneration;
+        exactResult->documentGeneration = job.documentGeneration;
+        exactResult->requestGeneration = job.requestGeneration;
+        exactResult->revision = job.revision;
+        exactResult->layer = job.layer;
         exactResult->exactReady = true;
         exactResult->exactPreview = ResizeRasterForPreview(exactScratch, job.previewMaxEdge);
         ConvertRasterToBgra(exactResult->exactPreview, exactResult->exactBgra);
         exactResult->exactNote = std::move(exactNote);
         if (!job.nativeBase) exactResult->nativeBase = std::move(hydratedNativeBase);
-        if (!stale()) PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));
+        if (!stale()) {
+            PostPreviewAsyncResult(job.notifyWindow, std::move(exactResult));
+        } else {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
+        }
 
         // Do not launch a second native-resolution neutral-backdrop pass here.
         // That pass doubled memory bandwidth/CPU after every settle and was the
@@ -4522,8 +4697,13 @@ void QueueExactPreviewAsync() {
 
     PreviewAsyncJob job;
     job.generation = g_previewGeneration.fetch_add(1, std::memory_order_relaxed) + 1;
+    job.sessionGeneration = g_sessionGeneration;
+    job.documentGeneration = g_documentGeneration;
+    job.requestGeneration = job.generation;
+    job.revision = g_currentRevision;
+    job.layer = g_selectedLayer >= 0 ? g_selectedLayer : g_selectedImageLayer;
     job.notifyWindow = g_hwnd;
-    job.document = g_doc->snapshot();
+    job.document = SnapshotPsdDocument(job.layer);
     job.nativeBase = g_imageNativeBasePreview;
     job.path = g_openPath;
     job.compositeDecoder = g_compositePreviewDecoder;
@@ -4558,6 +4738,10 @@ void StopPreviewWorker() {
         std::lock_guard<std::mutex> lock(g_previewWorkerMutex);
         g_previewPendingJob.reset();
     }
+    EmitPsdMetricsOutcome(
+        fasticc::PerformanceStage::PsdExactPreview,
+        CurrentPsdMetricsContext(g_previewGeneration.load(std::memory_order_relaxed)),
+        L"close");
     g_previewWorkerCv.notify_all();
 }
 
@@ -4931,7 +5115,9 @@ bool BuildFastInteractionBackdrop() {
 }
 
 bool BeginFastImageInteraction() {
-    if (!g_imageInteractionBaseline && g_doc) g_imageInteractionBaseline = g_doc->snapshot();
+    if (!g_imageInteractionBaseline && g_doc) {
+        g_imageInteractionBaseline = SnapshotPsdDocument(g_selectedImageLayer);
+    }
     if (g_previewFastInteraction) {
         KillTimer(g_hwnd, IDT_IMAGE_PREVIEW_SETTLE);
         return true;
@@ -5384,7 +5570,7 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
     }
     if (g_doc && g_selectedLayer >= 0 && g_previewD2dOutlineBrush &&
         static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-        g_doc->textWouldOverflow(static_cast<size_t>(g_selectedLayer))) {
+        MeasurePsdTextOverflow(static_cast<size_t>(g_selectedLayer))) {
         const auto original = g_doc->currentTextRaster(static_cast<size_t>(g_selectedLayer));
         if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
             const float sx = static_cast<float>(dr.right - dr.left) / g_doc->documentWidth();
@@ -5452,7 +5638,7 @@ void PaintImagePreviewCanvasGdi(HWND hwnd) {
         }
         if (g_doc && g_selectedLayer >= 0 &&
             static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-            g_doc->textWouldOverflow(static_cast<size_t>(g_selectedLayer))) {
+            MeasurePsdTextOverflow(static_cast<size_t>(g_selectedLayer))) {
             const auto original = g_doc->currentTextRaster(static_cast<size_t>(g_selectedLayer));
             if (original && g_doc->documentWidth() && g_doc->documentHeight()) {
                 const double sx = static_cast<double>(dr.right - dr.left) / g_doc->documentWidth();
@@ -6074,7 +6260,7 @@ bool ApplyContainerControlsAsOperation() {
     if (!ParseDoubleControl(g_containerXEdit, x) || !ParseDoubleControl(g_containerYEdit, y) ||
         !ParseDoubleControl(g_containerWEdit, w) || !ParseDoubleControl(g_containerHEdit, h) ||
         !ParseDoubleControl(g_containerRotationEdit, rotation) || w < 1.0 || h < 1.0) return false;
-    auto baseline = g_doc->snapshot();
+    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
     if (ii.containerAspectLocked && ii.currentContainer.width > 0.0 && ii.currentContainer.height > 0.0) {
         const double aspect = ii.currentContainer.width / ii.currentContainer.height;
         const bool widthChanged = std::fabs(w - ii.currentContainer.width) > 1e-6;
@@ -6100,7 +6286,7 @@ bool ApplyContainerControlsAsOperation() {
 void RemoveCurrentContainer() {
     if (!g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
-    auto baseline = g_doc->snapshot();
+    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
     if (ii.containerMode != ContainerMode::Removed) {
         BakeImageIntoRemovedContainer(ii);
@@ -6115,7 +6301,7 @@ void RemoveCurrentContainer() {
 void RestoreCurrentContainer() {
     if (!g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
-    auto baseline = g_doc->snapshot();
+    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
     ii.currentContainer = ii.originalContainer;
     ii.containerMode = ContainerMode::Original;
@@ -6139,7 +6325,7 @@ void PrepareReplacementForCurrentImage(const std::wstring& path) {
     StoreCurrentImageEdits();
     if (!g_doc->imageSourceReplacementCapability(static_cast<size_t>(g_selectedImageLayer))) return;
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
-    auto operationBaseline = g_doc->snapshot();
+    auto operationBaseline = SnapshotPsdDocument(g_selectedImageLayer);
     try {
         auto decoded = std::make_shared<DecodedReplacementImage>(
             LoadReplacementImageWic(std::filesystem::path(path)));
@@ -6247,18 +6433,44 @@ std::wstring HeaderDescription(const PsdHeader& h) {
 
 void PostPsdOpenAsyncResult(HWND hwnd, std::unique_ptr<PsdOpenAsyncResult> result) {
     if (!hwnd || !result) return;
+    const auto context = PsdMetricsContext(
+        result->sessionGeneration,
+        result->documentGeneration,
+        result->requestGeneration,
+        result->layer,
+        result->revision);
     auto* raw = result.release();
     if (!PostMessageW(hwnd, WM_APP_PSD_OPEN_READY, 0, reinterpret_cast<LPARAM>(raw))) {
         delete raw;
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdOpen, context, L"post_failed");
+    } else {
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdOpen, context, L"posted");
     }
 }
 
 void PostPsdInitialPreviewAsyncResult(
     HWND hwnd, std::unique_ptr<PsdInitialPreviewAsyncResult> result) {
     if (!hwnd || !result) return;
+    const auto context = PsdMetricsContext(
+        result->sessionGeneration,
+        result->documentGeneration,
+        result->requestGeneration,
+        result->layer,
+        result->revision);
     auto* raw = result.release();
     if (!PostMessageW(hwnd, WM_APP_PSD_PREVIEW_READY, 0, reinterpret_cast<LPARAM>(raw))) {
         delete raw;
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdExactPreview, context, L"post_failed");
+    } else {
+        raw = nullptr;
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdExactPreview, context, L"posted");
     }
 }
 
@@ -6278,60 +6490,144 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     const auto stale = [&]() noexcept {
         return g_psdOpenGeneration.load(std::memory_order_relaxed) != job.requestGeneration;
     };
+    const auto metricsContext = PsdMetricsContext(
+        job.sessionGeneration,
+        job.documentGeneration,
+        job.requestGeneration,
+        job.layer,
+        job.revision,
+        L"job");
+    fasticc::ScopedPerformanceStage jobTiming(
+        fasticc::PerformanceStage::PsdOpen, metricsContext);
+    const auto headerContext = PsdMetricsContext(
+        job.sessionGeneration,
+        job.documentGeneration,
+        job.requestGeneration,
+        job.layer,
+        job.revision,
+        L"header");
+    const auto parseContext = PsdMetricsContext(
+        job.sessionGeneration,
+        job.documentGeneration,
+        job.requestGeneration,
+        job.layer,
+        job.revision,
+        L"parse");
+    const auto previewContext = PsdMetricsContext(
+        job.sessionGeneration,
+        job.documentGeneration,
+        job.requestGeneration,
+        job.layer,
+        job.revision,
+        L"preview");
+    const auto markStale = [&]() noexcept {
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdOpen, metricsContext, L"stale");
+    };
     auto result = std::make_unique<PsdOpenAsyncResult>();
     result->sessionGeneration = job.sessionGeneration;
+    result->documentGeneration = job.documentGeneration;
     result->requestGeneration = job.requestGeneration;
+    result->revision = job.revision;
+    result->layer = job.layer;
     result->path = job.path;
     try {
-        const auto h = ReadPsdHeader(job.path);
+        const auto h = [&]() {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdOpen, headerContext);
+            return ReadPsdHeader(job.path);
+        }();
         result->version = h.version;
         result->depth = h.depth;
         result->colorMode = h.colorMode;
         if (h.depth != 8 && h.depth != 16 && h.depth != 32) {
             throw std::runtime_error("Only 8/16/32-bit PSD/PSB is supported by this Demo.");
         }
-        if (stale()) return;
+        if (stale()) {
+            markStale();
+            return;
+        }
 
-        result->document = std::make_shared<TextDocument>(job.path);
-        if (stale()) return;
-        result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);
-        if (stale()) return;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdOpen, parseContext);
+            result->document = std::make_shared<TextDocument>(job.path);
+        }
+        if (stale()) {
+            markStale();
+            return;
+        }
+        {
+            const auto context = PsdMetricsContext(
+                job.sessionGeneration,
+                job.documentGeneration,
+                job.requestGeneration,
+                job.layer,
+                job.revision,
+                L"refs");
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdLayerIndex, context);
+            result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);
+        }
+        if (stale()) {
+            markStale();
+            return;
+        }
 
         const std::shared_ptr<ITextDocument> document = result->document;
         auto openResult = std::move(result);
         PostPsdOpenAsyncResult(job.notify, std::move(openResult));
-        if (stale()) return;
+        if (stale()) {
+            markStale();
+            return;
+        }
 
         auto previewResult = std::make_unique<PsdInitialPreviewAsyncResult>();
         previewResult->sessionGeneration = job.sessionGeneration;
+        previewResult->documentGeneration = job.documentGeneration;
         previewResult->requestGeneration = job.requestGeneration;
+        previewResult->revision = job.revision;
+        previewResult->layer = job.layer;
         previewResult->path = job.path;
-        try {
-            std::string note;
-            auto base = document->mergedPreview(job.previewEdge, note);
-            if (!base && job.compositeDecoder && !stale()) {
-                psdtext::RgbRaster decoded;
-                if (job.compositeDecoder(job.path, job.previewEdge, decoded, note, stale))
-                    base = std::move(decoded);
-            }
-            if (!base) {
-                const std::string mergedFailure = note;
-                std::string fallbackNote;
-                base = LoadPsdEmbeddedThumbnailWic(
-                    std::filesystem::path(job.path), job.previewEdge, fallbackNote);
-                if (base) {
-                    note = fallbackNote;
-                    if (!mergedFailure.empty()) note += " / merged composite: " + mergedFailure;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdExactPreview, previewContext);
+            try {
+                std::string note;
+                auto base = document->mergedPreview(job.previewEdge, note);
+                if (!base && job.compositeDecoder && !stale()) {
+                    psdtext::RgbRaster decoded;
+                    if (job.compositeDecoder(job.path, job.previewEdge, decoded, note, stale))
+                        base = std::move(decoded);
                 }
+                if (!base) {
+                    const std::string mergedFailure = note;
+                    std::string fallbackNote;
+                    base = LoadPsdEmbeddedThumbnailWic(
+                        std::filesystem::path(job.path), job.previewEdge, fallbackNote);
+                    if (base) {
+                        note = fallbackNote;
+                        if (!mergedFailure.empty()) note += " / merged composite: " + mergedFailure;
+                    }
+                }
+                if (base) previewResult->preview = std::move(*base);
+                previewResult->previewNote = Utf8ToWide(note);
+            } catch (const std::exception& e) {
+                previewResult->previewNote = L"PSD 编辑预览生成失败：" + Utf8ToWide(e.what());
+            } catch (...) {
+                previewResult->previewNote = L"PSD 编辑预览生成失败";
             }
-            if (base) previewResult->preview = std::move(*base);
-            previewResult->previewNote = Utf8ToWide(note);
-        } catch (const std::exception& e) {
-            previewResult->previewNote = L"PSD 编辑预览生成失败：" + Utf8ToWide(e.what());
-        } catch (...) {
-            previewResult->previewNote = L"PSD 编辑预览生成失败";
         }
-        if (stale()) return;
+        if (previewResult->preview.rgb.empty()) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"failed");
+        }
+        if (stale()) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
+            markStale();
+            return;
+        }
         PostPsdInitialPreviewAsyncResult(job.notify, std::move(previewResult));
         return;
     } catch (const std::exception& e) {
@@ -6339,7 +6635,12 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     } catch (...) {
         if (result) result->error = L"未知 PSD 解析错误";
     }
-    if (stale()) return;
+    if (stale()) {
+        markStale();
+        return;
+    }
+    EmitPsdMetricsOutcome(
+        fasticc::PerformanceStage::PsdOpen, metricsContext, L"failed");
     if (result) PostPsdOpenAsyncResult(job.notify, std::move(result));
 }
 
@@ -6427,22 +6728,41 @@ void OpenPsd(const std::wstring& path) {
     const std::uint64_t sessionGeneration = g_sessionGeneration;
     const uint32_t previewEdge = CurrentPreviewBudgetEdge();
 
-    PsdOpenAsyncJob job;
-    job.path = path;
-    job.notify = notify;
-    job.sessionGeneration = sessionGeneration;
-    job.requestGeneration = requestGeneration;
-    job.previewEdge = previewEdge;
-    job.compositeDecoder = g_compositePreviewDecoder;
-    if (!QueuePsdOpenJob(std::move(job))) {
-        g_psdOpenBusy = false;
-        SetWindowTextW(g_infoLabel, L"无法启动 PSD 解析线程");
-        NotifyHostPsdReady(false);
+    const auto metricsContext = PsdMetricsContext(
+        sessionGeneration,
+        g_documentGeneration,
+        requestGeneration,
+        g_selectedLayer,
+        g_currentRevision);
+    {
+        fasticc::ScopedPerformanceStage timing(
+            fasticc::PerformanceStage::PsdOpen, metricsContext);
+        PsdOpenAsyncJob job;
+        job.path = path;
+        job.notify = notify;
+        job.sessionGeneration = sessionGeneration;
+        job.documentGeneration = g_documentGeneration;
+        job.requestGeneration = requestGeneration;
+        job.revision = g_currentRevision;
+        job.layer = g_selectedLayer;
+        job.previewEdge = previewEdge;
+        job.compositeDecoder = g_compositePreviewDecoder;
+        if (!QueuePsdOpenJob(std::move(job))) {
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdOpen, metricsContext, L"failed");
+            g_psdOpenBusy = false;
+            SetWindowTextW(g_infoLabel, L"无法启动 PSD 解析线程");
+            NotifyHostPsdReady(false);
+        }
     }
 }
 
 bool ValidateFontsBeforeSave() {
     if (!g_doc) return false;
+    const auto metricsContext = CurrentPsdMetricsContext(
+        g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer);
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdFontCheck, metricsContext);
     StoreCurrentLayerEdits();
 
     std::wstring hardProblems;
@@ -6535,8 +6855,12 @@ bool ValidateFontsBeforeSave() {
             hardProblems +
             L"\n请修正字体/文字，或换成当前支持的普通横排文字层后再保存。";
         MessageBoxW(g_hwnd, msg.c_str(), L"无法安全生成同步文字像素", MB_OK | MB_ICONWARNING);
+        EmitPsdMetricsOutcome(
+            fasticc::PerformanceStage::PsdFontCheck, metricsContext, L"failed");
         return false;
     }
+    EmitPsdMetricsOutcome(
+        fasticc::PerformanceStage::PsdFontCheck, metricsContext, L"validated");
     return true;
 }
 
@@ -6624,34 +6948,58 @@ void SaveDocument() {
 
     const std::filesystem::path target(fileBuf);
     const std::filesystem::path temp = TransactionTempPath(target);
+    const auto metricsContext = CurrentPsdMetricsContextWithBytes(
+        g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
+    fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     try {
-        g_doc->saveAs(temp.wstring());
-        auto verify = psdtext::Document::load(temp);
-        if (verify.width() != g_doc->documentWidth() ||
-            verify.height() != g_doc->documentHeight() ||
-            verify.layerRecordCount() != g_doc->rawLayerCount()) {
-            DeleteFileW(temp.c_str());
-            throw std::runtime_error("Saved PSD copy structure verification failed.");
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
+            g_doc->saveAs(temp.wstring());
         }
-        bool replaced = false;
-        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                    REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+        std::error_code metricsFileSizeError;
+        const auto metricsBytes = std::filesystem::file_size(temp, metricsFileSizeError);
+        const auto verifyContext = CurrentPsdMetricsContextWithBytes(
+            g_psdOpenGeneration.load(std::memory_order_relaxed),
+            g_selectedLayer,
+            metricsFileSizeError ? 0u : static_cast<std::uint64_t>(metricsBytes));
+        savePhase = fasticc::PerformanceStage::PsdSaveVerify;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSaveVerify, verifyContext);
+            auto verify = psdtext::Document::load(temp);
+            if (verify.width() != g_doc->documentWidth() ||
+                verify.height() != g_doc->documentHeight() ||
+                verify.layerRecordCount() != g_doc->rawLayerCount()) {
+                DeleteFileW(temp.c_str());
+                throw std::runtime_error("Saved PSD copy structure verification failed.");
+            }
         }
-        if (!replaced) {
-            replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-        }
-        if (!replaced) {
-            const DWORD error = GetLastError();
-            DeleteFileW(temp.c_str());
-            throw std::runtime_error("Atomic PSD copy save failed, Win32 error " + std::to_string(error));
+        savePhase = fasticc::PerformanceStage::PsdSavePublish;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSavePublish, verifyContext);
+            bool replaced = false;
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
+                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+            }
+            if (!replaced) {
+                replaced = MoveFileExW(temp.c_str(), target.c_str(),
+                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            }
+            if (!replaced) {
+                const DWORD error = GetLastError();
+                DeleteFileW(temp.c_str());
+                throw std::runtime_error("Atomic PSD copy save failed, Win32 error " + std::to_string(error));
+            }
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
         NotifyQuickEditSaved(false);
         MessageBoxW(g_hwnd, L"PSD 副本已保存。原文件未修改。",
                     L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
     } catch (const std::exception& e) {
+        EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
         DeleteFileW(temp.c_str());
         MessageBoxW(g_hwnd, (L"保存副本失败：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
@@ -6664,30 +7012,53 @@ void SaveOriginalDocument() {
     if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave()) return;
     const std::filesystem::path target(g_openPath);
     const std::filesystem::path temp = TransactionTempPath(target);
+    const auto metricsContext = CurrentPsdMetricsContextWithBytes(
+        g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
+    fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     try {
-        g_doc->saveAs(temp.wstring());
-        // Re-open before replacement so a serialization failure never touches
-        // the original Qiewer file.
-        auto verify = psdtext::Document::load(temp);
-        if (verify.width() != g_doc->documentWidth() ||
-            verify.height() != g_doc->documentHeight() ||
-            verify.layerRecordCount() != g_doc->rawLayerCount()) {
-            DeleteFileW(temp.c_str());
-            throw std::runtime_error("Saved PSD structure verification failed.");
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
+            g_doc->saveAs(temp.wstring());
         }
-        bool replaced = false;
-        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                    REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+        std::error_code metricsFileSizeError;
+        const auto metricsBytes = std::filesystem::file_size(temp, metricsFileSizeError);
+        const auto verifyContext = CurrentPsdMetricsContextWithBytes(
+            g_psdOpenGeneration.load(std::memory_order_relaxed),
+            g_selectedLayer,
+            metricsFileSizeError ? 0u : static_cast<std::uint64_t>(metricsBytes));
+        savePhase = fasticc::PerformanceStage::PsdSaveVerify;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSaveVerify, verifyContext);
+            // Re-open before replacement so a serialization failure never touches
+            // the original Qiewer file.
+            auto verify = psdtext::Document::load(temp);
+            if (verify.width() != g_doc->documentWidth() ||
+                verify.height() != g_doc->documentHeight() ||
+                verify.layerRecordCount() != g_doc->rawLayerCount()) {
+                DeleteFileW(temp.c_str());
+                throw std::runtime_error("Saved PSD structure verification failed.");
+            }
         }
-        if (!replaced) {
-            replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-        }
-        if (!replaced) {
-            const DWORD error = GetLastError();
-            DeleteFileW(temp.c_str());
-            throw std::runtime_error("Atomic PSD replacement failed, Win32 error " + std::to_string(error));
+        savePhase = fasticc::PerformanceStage::PsdSavePublish;
+        {
+            fasticc::ScopedPerformanceStage timing(
+                fasticc::PerformanceStage::PsdSavePublish, verifyContext);
+            bool replaced = false;
+            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
+                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+            }
+            if (!replaced) {
+                replaced = MoveFileExW(temp.c_str(), target.c_str(),
+                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+            }
+            if (!replaced) {
+                const DWORD error = GetLastError();
+                DeleteFileW(temp.c_str());
+                throw std::runtime_error("Atomic PSD replacement failed, Win32 error " + std::to_string(error));
+            }
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
         NotifyQuickEditSaved(true);
@@ -6697,6 +7068,7 @@ void SaveOriginalDocument() {
         g_savedRevision = g_currentRevision;
         UpdateDirtyStatus();
     } catch (const std::exception& e) {
+        EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
         DeleteFileW(temp.c_str());
         MessageBoxW(g_hwnd, (L"保存原 PSD 失败，原文件未被替换：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
@@ -6705,6 +7077,10 @@ void SaveOriginalDocument() {
 
 void OnFontSelectionChanged() {
     if (g_loadingUi || !g_doc || g_selectedLayer < 0) return;
+    fasticc::ScopedPerformanceStage timing(
+        fasticc::PerformanceStage::PsdTextInput,
+        CurrentPsdMetricsContext(
+            g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
     BeginPendingTextEdit();
     int sel = static_cast<int>(SendMessageW(g_fontCombo, CB_GETCURSEL, 0, 0));
     if (sel < 0) return;
@@ -7329,7 +7705,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetTextColor(dc, qiewer::editorshell::kTextColor);
             if (child == g_textContentLabel && g_doc && g_selectedLayer >= 0 &&
                 static_cast<size_t>(g_selectedLayer) < g_doc->layerCount() &&
-                g_doc->textWouldOverflow(static_cast<size_t>(g_selectedLayer))) {
+                MeasurePsdTextOverflow(static_cast<size_t>(g_selectedLayer))) {
                 SetTextColor(dc, RGB(220, 42, 38));
             }
             SetBkMode(dc, TRANSPARENT);
@@ -7760,8 +8136,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::unique_ptr<PsdOpenAsyncResult> result(
                 reinterpret_cast<PsdOpenAsyncResult*>(lParam));
             if (!result) return 0;
+            const auto metricsContext = PsdMetricsContext(
+                result->sessionGeneration,
+                result->documentGeneration,
+                result->requestGeneration,
+                result->layer,
+                result->revision);
             if (result->sessionGeneration != g_sessionGeneration ||
                 result->requestGeneration != g_psdOpenGeneration.load(std::memory_order_relaxed)) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdOpen, metricsContext, L"stale");
                 return 0;
             }
 
@@ -7773,6 +8157,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 SetWindowTextW(g_infoLabel, message.c_str());
                 if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
                 NotifyHostPsdReady(false);
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdOpen, metricsContext, L"failed");
                 return 0;
             }
 
@@ -7822,18 +8208,31 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UpdateDirtyStatus();
             Layout(hwnd);
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdOpen, metricsContext, L"received");
             return 0;
         }
 
         case WM_APP_PSD_PREVIEW_READY: {
             std::unique_ptr<PsdInitialPreviewAsyncResult> result(
                 reinterpret_cast<PsdInitialPreviewAsyncResult*>(lParam));
-            if (!result || result->sessionGeneration != g_sessionGeneration ||
+            if (!result) return 0;
+            const auto metricsContext = PsdMetricsContext(
+                result->sessionGeneration,
+                result->documentGeneration,
+                result->requestGeneration,
+                result->layer,
+                result->revision);
+            if (result->sessionGeneration != g_sessionGeneration ||
                 result->requestGeneration != g_psdOpenGeneration.load(std::memory_order_relaxed) ||
                 !g_doc || _wcsicmp(result->path.c_str(), g_openPath.c_str()) != 0) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
                 return 0;
             }
-            if (!result->preview.rgb.empty() && result->preview.width && result->preview.height) {
+            const bool previewReady =
+                !result->preview.rgb.empty() && result->preview.width && result->preview.height;
+            if (previewReady) {
                 g_imageBasePreview = std::move(result->preview);
                 if (g_imageBasePreview.width == g_doc->documentWidth() &&
                     g_imageBasePreview.height == g_doc->documentHeight()) {
@@ -7863,6 +8262,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             // once and let the editor show its explicit preview error instead of
             // leaving the Viewer loading overlay up forever.
             NotifyHostPsdReady(true);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview,
+                metricsContext,
+                previewReady ? L"received" : L"failed");
             return 0;
         }
 
@@ -7889,8 +8292,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_APP_IMAGE_PREVIEW_READY: {
             std::unique_ptr<PreviewAsyncResult> result(
                 reinterpret_cast<PreviewAsyncResult*>(lParam));
-            if (!result ||
-                result->generation != g_previewGeneration.load(std::memory_order_relaxed)) {
+            if (!result) return 0;
+            const auto metricsContext = PsdMetricsContext(
+                result->sessionGeneration,
+                result->documentGeneration,
+                result->requestGeneration,
+                result->layer,
+                result->revision);
+            if (result->generation != g_previewGeneration.load(std::memory_order_relaxed)) {
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdExactPreview, metricsContext, L"stale");
                 return 0;
             }
 
@@ -7908,6 +8319,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 UpdateImagePreviewHint();
             }
             if (g_imagePreview) InvalidateRect(g_imagePreview, nullptr, FALSE);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdExactPreview,
+                metricsContext,
+                result->exactReady ? L"received" : L"failed");
             return 0;
         }
 
@@ -8161,6 +8576,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (id == IDC_LAYER_NAME_EDIT && code == EN_CHANGE && !g_loadingUi) {
                 if (g_doc && g_selectedLayer >= 0) {
+                    fasticc::ScopedPerformanceStage timing(
+                        fasticc::PerformanceStage::PsdTextInput,
+                        CurrentPsdMetricsContext(
+                            g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
                     BeginPendingTextEdit();
                     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
                     li.editedName = GetWindowTextString(g_layerNameEdit);
@@ -8175,6 +8594,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             if (id == IDC_TEXT_EDIT && code == EN_CHANGE && !g_loadingUi) {
                 if (g_doc && g_selectedLayer >= 0) {
+                    fasticc::ScopedPerformanceStage timing(
+                        fasticc::PerformanceStage::PsdTextInput,
+                        CurrentPsdMetricsContext(
+                            g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
                     BeginPendingTextEdit();
                     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
                     li.editedText = GetWindowTextString(g_textEdit);
@@ -8210,6 +8633,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (id == IDC_TEXT_ALIGN && code == CBN_SELCHANGE && !g_loadingUi && g_doc && g_selectedLayer >= 0) {
+                fasticc::ScopedPerformanceStage timing(
+                    fasticc::PerformanceStage::PsdTextInput,
+                    CurrentPsdMetricsContext(
+                        g_previewGeneration.load(std::memory_order_relaxed), g_selectedLayer));
                 BeginPendingTextEdit();
                 const int sel = static_cast<int>(SendMessageW(g_textAlignCombo, CB_GETCURSEL, 0, 0));
                 auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
@@ -8239,7 +8666,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
 
             if (id == IDC_IMAGE_NAME_EDIT && code == EN_SETFOCUS && !g_loadingUi && g_doc) {
-                g_imageNameBaseline = g_doc->snapshot();
+                g_imageNameBaseline = SnapshotPsdDocument(g_selectedImageLayer);
                 return 0;
             }
             if (id == IDC_IMAGE_NAME_EDIT && code == EN_KILLFOCUS && g_imageNameBaseline) {
@@ -8266,7 +8693,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 double x=0.0, y=0.0, rotation=0.0;
                 if (ParseDoubleControl(g_imageOffsetXEdit, x) && ParseDoubleControl(g_imageOffsetYEdit, y) &&
                     ParseDoubleControl(g_imageRotationEdit, rotation)) {
-                    auto baseline = g_doc->snapshot();
+                    auto baseline = SnapshotPsdDocument(g_selectedImageLayer);
                     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
                     const bool imageOwnsContainer = ii.containerMode == ContainerMode::Removed;
                     if (imageOwnsContainer && !g_doc->imageContainerTransformCapability(static_cast<size_t>(g_selectedImageLayer))) return 0;
@@ -8476,7 +8903,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY: {
             const std::uint64_t closingGeneration = g_sessionGeneration;
+            const auto closeContext = CurrentPsdMetricsContext(
+                g_psdOpenGeneration.load(std::memory_order_relaxed));
             g_psdOpenGeneration.fetch_add(1, std::memory_order_relaxed);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdOpen, closeContext, L"close");
             g_psdOpenBusy = false;
             CancelQueuedPsdOpenWork();
             CancelLayerThumbWork();
@@ -8670,6 +9101,266 @@ bool IsDirty(HWND workspace) noexcept {
 
 std::uint64_t Generation(HWND workspace) noexcept {
     return workspace && workspace == g_hwnd && IsWindow(workspace) ? g_sessionGeneration : 0;
+}
+
+LRESULT RunControlledTextEditSequence(HWND workspace) {
+    constexpr std::size_t kLongChars = 1024;
+    int failures = 0;
+    bool originalRestored = false;
+
+    const auto emitComplete = [&](int resultFailures, bool restored) noexcept {
+        try {
+            auto context = CurrentPsdMetricsContext(
+                g_previewGeneration.load(std::memory_order_relaxed), 0);
+            if (!context.empty()) context += L" ";
+            context += L"failures=" + std::to_wstring(resultFailures) +
+                L" original_restored=" + std::to_wstring(restored ? 1 : 0) +
+                L" long_chars=" + std::to_wstring(kLongChars);
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdTextInput,
+                context,
+                L"controlled_sequence_complete");
+        } catch (...) {
+            // Diagnostic context must not change the controlled editor result.
+            EmitPsdMetricsOutcome(
+                fasticc::PerformanceStage::PsdTextInput,
+                {},
+                L"controlled_sequence_complete");
+        }
+    };
+
+    wchar_t controlledValue[8]{};
+    const DWORD controlledLength = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", controlledValue,
+        static_cast<DWORD>(std::size(controlledValue)));
+    if (controlledLength != 1 || controlledValue[0] != L'1') {
+        emitComplete(1, false);
+        return static_cast<LRESULT>(-1);
+    }
+
+    wchar_t rootText[32768]{};
+    const DWORD rootLength = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+        static_cast<DWORD>(std::size(rootText)));
+    if (!rootLength || rootLength >= std::size(rootText) || g_openPath.empty()) {
+        emitComplete(1, false);
+        return static_cast<LRESULT>(-1);
+    }
+
+    try {
+        const auto sourceParent =
+            std::filesystem::path(g_openPath).parent_path().lexically_normal();
+        const auto controlledRoot =
+            std::filesystem::path(rootText).lexically_normal();
+        if (sourceParent.empty() || controlledRoot.empty() ||
+            _wcsicmp(sourceParent.c_str(), controlledRoot.c_str()) != 0) {
+            emitComplete(1, false);
+            return static_cast<LRESULT>(-1);
+        }
+    } catch (...) {
+        emitComplete(1, false);
+        return static_cast<LRESULT>(-1);
+    }
+
+    if (!workspace || workspace != g_hwnd || !IsWindow(workspace) ||
+        !g_doc || !g_readyNotified || g_psdOpenBusy || !g_textEdit ||
+        !IsWindow(g_textEdit) || g_doc->layerCount() == 0 ||
+        g_textEditPending || SessionDirty()) {
+        emitComplete(1, false);
+        return static_cast<LRESULT>(-1);
+    }
+
+    std::shared_ptr<ITextDocument> initialDocument;
+    std::vector<PsdHistoryNode> initialUndoHistory;
+    std::vector<PsdHistoryNode> initialRedoHistory;
+    std::wstring initialTextZero;
+    std::uint64_t initialRevision = g_currentRevision;
+    std::uint64_t initialSavedRevision = g_savedRevision;
+    int initialSelectedLayer = g_selectedLayer;
+    int initialSelectedImageLayer = g_selectedImageLayer;
+    int initialEditorMode = g_editorMode;
+    bool stateCaptured = false;
+
+    const auto sendCommand = [&](int id, HWND control) noexcept {
+        if (!workspace || workspace != g_hwnd || !IsWindow(workspace)) return false;
+        SendMessageW(
+            workspace,
+            WM_COMMAND,
+            MAKEWPARAM(id, BN_CLICKED),
+            reinterpret_cast<LPARAM>(control));
+        return true;
+    };
+
+    const auto restoreState = [&]() noexcept {
+        if (!stateCaptured) return;
+        try {
+            if (g_textEditPending) {
+                sendCommand(IDC_TEXT_CANCEL, g_textCancelButton);
+            }
+        } catch (...) {
+        }
+        try {
+            // These are local snapshots used only to return the controlled copy
+            // to its entry state; the production editor keeps its existing
+            // document/history owners and save path untouched.
+            g_doc = initialDocument;
+            g_undoHistory = initialUndoHistory;
+            g_redoHistory = initialRedoHistory;
+            g_currentRevision = initialRevision;
+            g_savedRevision = initialSavedRevision;
+            g_pendingTextBaseline.reset();
+            g_textEditPending = false;
+            g_selectedLayer = initialSelectedLayer;
+            g_selectedImageLayer = initialSelectedImageLayer;
+            g_editorMode = initialEditorMode;
+            g_historyRestoreInProgress = false;
+            if (g_doc) {
+                ReloadWorkspaceAfterSnapshot(
+                    initialEditorMode,
+                    initialSelectedLayer,
+                    initialSelectedImageLayer);
+                SetEditorMode(initialEditorMode);
+            }
+            UpdateDirtyStatus();
+        } catch (...) {
+        }
+    };
+
+    try {
+        initialDocument = g_doc->snapshot();
+        initialUndoHistory = g_undoHistory;
+        initialRedoHistory = g_redoHistory;
+        initialTextZero = g_doc->info(0).editedText;
+        stateCaptured = static_cast<bool>(initialDocument);
+        if (!stateCaptured) {
+            ++failures;
+        }
+
+        std::optional<UnifiedLayerRef> textZeroRef;
+        for (const auto& ref : g_unifiedLayers) {
+            if (ref.kind == UnifiedLayerKind::Text && ref.sourceIndex == 0) {
+                textZeroRef = ref;
+                break;
+            }
+        }
+        if (!textZeroRef) {
+            for (const auto& ref : g_allUnifiedLayers) {
+                if (ref.kind == UnifiedLayerKind::Text && ref.sourceIndex == 0) {
+                    textZeroRef = ref;
+                    break;
+                }
+            }
+        }
+        if (!textZeroRef || !stateCaptured) {
+            ++failures;
+        } else {
+            SelectUnifiedLayerByRef(*textZeroRef);
+            if (g_selectedLayer != 0 || g_editorMode != 0 ||
+                g_textEditPending || g_doc->info(0).editedText != initialTextZero) {
+                ++failures;
+            } else {
+                const std::wstring original = GetWindowTextString(g_textEdit);
+                if (original != initialTextZero) {
+                    ++failures;
+                }
+
+                std::wstring edited = L"QiewerControlled";
+                if (edited == original) edited += L"X";
+                // WM_SETTEXT does not notify EN_CHANGE for ES_MULTILINE.
+                // Replace a selected range to exercise the real edit handler.
+                SendMessageW(g_textEdit, EM_SETSEL, 0, -1);
+                SendMessageW(g_textEdit, EM_REPLACESEL, TRUE,
+                    reinterpret_cast<LPARAM>(edited.c_str()));
+                const bool setShortText = GetWindowTextString(g_textEdit) == edited;
+                const bool shortChanged =
+                    setShortText && g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == edited &&
+                    GetWindowTextString(g_textEdit) == edited;
+                if (!shortChanged) ++failures;
+
+                sendCommand(IDC_TEXT_CONFIRM, g_textConfirmButton);
+                const bool confirmed =
+                    !g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == edited;
+                if (!confirmed) ++failures;
+
+                sendCommand(IDC_UNDO, g_undoButton);
+                const bool undoRestored =
+                    !g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == original &&
+                    GetWindowTextString(g_textEdit) == original &&
+                    g_currentRevision == initialRevision;
+                if (!undoRestored) ++failures;
+
+                sendCommand(IDC_REDO, g_redoButton);
+                const bool redoRestored =
+                    !g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == edited &&
+                    GetWindowTextString(g_textEdit) == edited;
+                if (!redoRestored) ++failures;
+
+                sendCommand(IDC_UNDO, g_undoButton);
+                const bool undoAgainRestored =
+                    !g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == original &&
+                    GetWindowTextString(g_textEdit) == original &&
+                    g_currentRevision == initialRevision;
+                if (!undoAgainRestored) ++failures;
+
+                std::wstring longText = original;
+                longText.append(kLongChars, L'A');
+                SendMessageW(g_textEdit, EM_SETSEL, 0, -1);
+                SendMessageW(g_textEdit, EM_REPLACESEL, TRUE,
+                    reinterpret_cast<LPARAM>(longText.c_str()));
+                const bool setLongText = GetWindowTextString(g_textEdit) == longText;
+                const bool longChanged =
+                    setLongText && g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == longText &&
+                    GetWindowTextString(g_textEdit).size() == longText.size();
+                if (!longChanged) ++failures;
+
+                sendCommand(IDC_TEXT_CANCEL, g_textCancelButton);
+                const bool cancelRestored =
+                    !g_textEditPending && g_doc &&
+                    g_doc->info(0).editedText == original &&
+                    GetWindowTextString(g_textEdit) == original &&
+                    !SessionDirty() &&
+                    g_currentRevision == initialRevision &&
+                    g_savedRevision == initialSavedRevision;
+                if (!cancelRestored) ++failures;
+                originalRestored = undoAgainRestored && cancelRestored;
+            }
+        }
+    } catch (...) {
+        ++failures;
+        try {
+            if (g_textEditPending) sendCommand(IDC_TEXT_CANCEL, g_textCancelButton);
+        } catch (...) {
+        }
+    }
+
+    const bool sequenceCleanBeforeRestore =
+        stateCaptured && g_doc && !g_textEditPending && !SessionDirty() &&
+        g_currentRevision == initialRevision &&
+        g_savedRevision == initialSavedRevision &&
+        g_doc->info(0).editedText == initialTextZero;
+    if (!sequenceCleanBeforeRestore) {
+        ++failures;
+        originalRestored = false;
+    }
+
+    // Assertions above describe the real Confirm/Undo/Redo/Cancel sequence.
+    // Restore only the controlled run's local history/document snapshots after
+    // those assertions, then leave the normal final preview scheduling intact.
+    restoreState();
+    const bool cleanupSucceeded =
+        stateCaptured && g_doc && !g_textEditPending && !SessionDirty() &&
+        g_currentRevision == initialRevision &&
+        g_savedRevision == initialSavedRevision &&
+        g_doc->info(0).editedText == initialTextZero;
+    if (!cleanupSucceeded) ++failures;
+    emitComplete(failures, originalRestored);
+    return static_cast<LRESULT>(failures);
 }
 
 } // namespace qiewer::psdedit

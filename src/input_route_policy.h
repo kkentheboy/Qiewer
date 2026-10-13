@@ -176,6 +176,7 @@ EnterActionTarget ResolveEnterAction(const EnterContext& ctx) noexcept;
 // E2: Delete 上下文按键策略
 enum class DeleteActionTarget : unsigned char {
     None,
+    SplitBoundary, // 删除当前悬停或选中的分割切线
     ThumbnailSelection,    // 删除缩略图选中的文件
     NormalCurrentFile,     // 删除当前浏览的文件
 };
@@ -185,6 +186,7 @@ struct DeleteContext {
     bool isTextEntryFocused = false;
 
     bool splitActive = false;
+    bool splitHasBoundaryTarget = false;
     bool thumbnailBrowserVisible = false;
     bool thumbnailHasSelection = false;
 

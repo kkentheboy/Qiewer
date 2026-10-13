@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
@@ -20,6 +21,21 @@ struct PublishedFileHandle {
               FILE_SHARE_READ | FILE_SHARE_DELETE,
               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
     ~PublishedFileHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+
+struct ScopedFileHandle {
+    HANDLE value = INVALID_HANDLE_VALUE;
+
+    ScopedFileHandle() = default;
+    explicit ScopedFileHandle(HANDLE handle) noexcept : value(handle) {}
+    ScopedFileHandle(const ScopedFileHandle&) = delete;
+    ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
+    ~ScopedFileHandle() { reset(); }
+
+    void reset(HANDLE replacement = INVALID_HANDLE_VALUE) noexcept {
+        if (value != INVALID_HANDLE_VALUE) CloseHandle(value);
+        value = replacement;
+    }
 };
 
 bool QueryQuickFingerprint(const std::wstring& path, std::uint64_t& fingerprint) {
@@ -137,6 +153,136 @@ void RestoreTimesBestEffort(
 
 std::wstring Win32ErrorText(const wchar_t* prefix, DWORD error) {
     return std::wstring(prefix) + std::to_wstring(error);
+}
+
+bool SameStableFileObject(
+    const FileIdentityRecord& left,
+    const FileIdentityRecord& right) noexcept {
+    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
+        left.volumeSerialNumber == right.volumeSerialNumber &&
+        left.fileIndex == right.fileIndex;
+}
+
+HANDLE OpenExclusiveDeleteHandle(const std::wstring& path) noexcept {
+    return CreateFileW(
+        path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+bool RenameFileHandleWithoutReplacement(
+    HANDLE file,
+    const std::wstring& destination,
+    DWORD& error) {
+    error = ERROR_SUCCESS;
+    if (file == INVALID_HANDLE_VALUE || destination.empty()) {
+        error = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    const std::size_t nameBytes = destination.size() * sizeof(wchar_t);
+    if (nameBytes > static_cast<std::size_t>(std::numeric_limits<DWORD>::max()) -
+            sizeof(FILE_RENAME_INFO)) {
+        error = ERROR_FILENAME_EXCED_RANGE;
+        return false;
+    }
+    std::vector<BYTE> buffer(sizeof(FILE_RENAME_INFO) + nameBytes);
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+    rename->ReplaceIfExists = FALSE;
+    rename->RootDirectory = nullptr;
+    rename->FileNameLength = static_cast<DWORD>(nameBytes);
+    if (nameBytes != 0u) {
+        std::memcpy(rename->FileName, destination.data(), nameBytes);
+    }
+    if (!SetFileInformationByHandle(
+            file, FileRenameInfo, rename, static_cast<DWORD>(buffer.size()))) {
+        error = GetLastError();
+        return false;
+    }
+    return true;
+}
+
+std::wstring RecycleStagingPath(
+    const std::wstring& source,
+    std::uint64_t sequence) {
+    const std::filesystem::path sourcePath(source);
+    const std::filesystem::path parent = sourcePath.parent_path().empty()
+        ? std::filesystem::path(L".") : sourcePath.parent_path();
+    const std::wstring leaf = L".qiewer_recycle_" +
+        std::to_wstring(GetCurrentProcessId()) + L"_" +
+        std::to_wstring(GetTickCount64()) + L"_" +
+        std::to_wstring(sequence) + L".staging";
+    return (parent / leaf).wstring();
+}
+
+enum class StagedObjectState : std::uint8_t {
+    Missing,
+    SameObject,
+    DifferentObject,
+    Unknown,
+};
+
+StagedObjectState InspectStagedObject(
+    const std::wstring& stagingPath,
+    const FileIdentityRecord& stagedIdentity) noexcept {
+    const DWORD attributes = GetFileAttributesW(stagingPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return StagedObjectState::Missing;
+        }
+        return StagedObjectState::Unknown;
+    }
+    const FileIdentityRecord current = QueryFileIdentity(stagingPath, false);
+    if (!current.valid || !current.hasStableFileId) return StagedObjectState::Unknown;
+    return SameStableFileObject(stagedIdentity, current)
+        ? StagedObjectState::SameObject : StagedObjectState::DifferentObject;
+}
+
+bool RecoverStagedObject(
+    const std::wstring& source,
+    const std::wstring& stagingPath,
+    const FileIdentityRecord& stagedIdentity,
+    FileCommitRecycleResult& result) {
+    try {
+        ScopedFileHandle staging(OpenExclusiveDeleteHandle(stagingPath));
+        if (staging.value == INVALID_HANDLE_VALUE) {
+            result.errorCode = GetLastError();
+            result.recoveryPath = stagingPath;
+            result.error = Win32ErrorText(L"无法重新取得回收暂存对象，暂存路径已保留。Windows 错误代码：", result.errorCode);
+            return false;
+        }
+
+        const FileIdentityRecord current = QueryFileHandleIdentity(staging.value);
+        if (!SameStableFileObject(stagedIdentity, current)) {
+            result.errorCode = ERROR_INVALID_DATA;
+            result.recoveryPath = stagingPath;
+            result.error = L"回收暂存路径上的对象身份已变化，未触碰该对象。";
+            return false;
+        }
+
+        DWORD renameError = ERROR_SUCCESS;
+        const bool restored = RenameFileHandleWithoutReplacement(staging.value, source, renameError);
+        if (!restored) {
+            result.errorCode = renameError;
+            result.recoveryPath = stagingPath;
+            result.error = Win32ErrorText(L"原路径无法安全恢复，回收暂存路径已保留。Windows 错误代码：", renameError);
+            return false;
+        }
+
+        const FileIdentityRecord restoredIdentity = QueryFileHandleIdentity(staging.value);
+        if (!SameStableFileObject(stagedIdentity, restoredIdentity)) {
+            result.errorCode = ERROR_INVALID_DATA;
+            result.recoveryPath = source;
+            result.error = L"恢复后的源文件身份无法确认，请保留当前源文件并人工核对。";
+            return false;
+        }
+        result.recoveryPath.clear();
+        return true;
+    } catch (...) {
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        result.recoveryPath = stagingPath;
+        result.error = L"回收恢复发生异常，暂存路径已保留。";
+        return false;
+    }
 }
 
 } // namespace
@@ -348,6 +494,147 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     result.committed = true;
     result.committedPath = destination;
     result.committedIdentity = QueryFileHandleIdentity(publishedFile.value);
+    return result;
+}
+
+FileCommitRecycleResult FileCommitTransaction::RecycleSource(
+    const std::wstring& source,
+    const FileIdentityRecord* expectedIdentity,
+    const RecoverableRecycleCallback& recoverableRecycleCallback) {
+    FileCommitRecycleResult result;
+    if (source.empty() || !expectedIdentity || !expectedIdentity->valid ||
+        !expectedIdentity->hasStableFileId || !recoverableRecycleCallback) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"回收源文件前无法确认稳定的源文件身份。";
+        return result;
+    }
+
+    ScopedFileHandle sourceHandle(OpenExclusiveDeleteHandle(source));
+    if (sourceHandle.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法以独占删除权限打开源文件。Windows 错误代码：", result.errorCode);
+        return result;
+    }
+
+    const FileIdentityRecord openedIdentity = QueryFileHandleIdentity(sourceHandle.value);
+    if (!SameFileIdentity(*expectedIdentity, openedIdentity)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"源文件身份已变化或缺少稳定文件编号，未执行回收。";
+        return result;
+    }
+
+    static std::atomic<std::uint64_t> stagingSequence{0u};
+    std::wstring stagingPath;
+    FileIdentityRecord stagedIdentity{};
+    DWORD renameError = ERROR_SUCCESS;
+    bool renamed = false;
+    try {
+        for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
+            stagingPath = RecycleStagingPath(
+                source, stagingSequence.fetch_add(1u, std::memory_order_relaxed));
+            // Capture the only recovery name before the handle rename. If the
+            // rename or a later diagnostic allocation throws, this path remains
+            // available to the caller without touching another object.
+            result.recoveryPath = stagingPath;
+            if (RenameFileHandleWithoutReplacement(sourceHandle.value, stagingPath, renameError)) {
+                renamed = true;
+                break;
+            }
+            result.recoveryPath.clear();
+            if (renameError != ERROR_ALREADY_EXISTS && renameError != ERROR_FILE_EXISTS) break;
+        }
+        if (!renamed) {
+            sourceHandle.reset();
+            result.recoveryPath.clear();
+            result.errorCode = renameError == ERROR_SUCCESS ? ERROR_FUNCTION_FAILED : renameError;
+            result.error = Win32ErrorText(L"无法将源文件移入私有回收暂存路径。Windows 错误代码：", result.errorCode);
+            return result;
+        }
+
+        stagedIdentity = QueryFileHandleIdentity(sourceHandle.value);
+        if (!SameStableFileObject(openedIdentity, stagedIdentity)) {
+            DWORD restoreError = ERROR_SUCCESS;
+            const bool restored = RenameFileHandleWithoutReplacement(sourceHandle.value, source, restoreError);
+            if (restored) {
+                renamed = false;
+                result.recoveryPath.clear();
+            }
+            sourceHandle.reset();
+            result.errorCode = restored ? ERROR_INVALID_DATA : restoreError;
+            result.error = restored
+                ? L"回收暂存对象身份无法确认，源文件已恢复。"
+                : Win32ErrorText(L"回收暂存对象身份无法确认且源文件无法恢复，暂存路径已保留。Windows 错误代码：", restoreError);
+            return result;
+        }
+        sourceHandle.reset();
+    } catch (...) {
+        sourceHandle.reset();
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        result.error = L"回收暂存过程发生异常。";
+        if (!renamed) {
+            result.recoveryPath.clear();
+            return result;
+        }
+        // The path was captured before the rename. Recovery uses the same
+        // staged object and never overwrites a newly-created source path.
+        try {
+            if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
+                result.recoveryPath.clear();
+            }
+        } catch (...) {
+            result.recoveryPath = stagingPath;
+            result.error = L"回收暂存过程发生异常，暂存路径已保留。";
+        }
+        return result;
+    }
+
+    bool callbackSucceeded = false;
+    try {
+        callbackSucceeded = recoverableRecycleCallback(stagingPath);
+    } catch (...) {
+        result.errorCode = ERROR_FUNCTION_FAILED;
+        result.error = L"回收适配器发生异常。";
+    }
+
+    const StagedObjectState stagedState = InspectStagedObject(stagingPath, stagedIdentity);
+    if (stagedState == StagedObjectState::Missing ||
+        (stagedState == StagedObjectState::DifferentObject && callbackSucceeded)) {
+        result.recoveryPath.clear();
+        if (callbackSucceeded) {
+            result.recycled = true;
+            result.errorCode = ERROR_SUCCESS;
+            result.error.clear();
+            return result;
+        }
+        if (result.errorCode == ERROR_SUCCESS) result.errorCode = ERROR_FUNCTION_FAILED;
+        if (result.error.empty()) result.error = L"回收操作未完成，暂存对象已无法恢复。";
+        return result;
+    }
+
+    if (stagedState == StagedObjectState::DifferentObject) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.recoveryPath.clear();
+        result.error = L"回收暂存路径上的对象身份已变化，未删除或覆盖第三方文件。";
+        return result;
+    }
+    if (stagedState == StagedObjectState::Unknown) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.recoveryPath = stagingPath;
+        result.error = L"无法确认回收暂存对象是否已离开，暂存路径已保留。";
+        return result;
+    }
+
+    if (result.errorCode == ERROR_SUCCESS) {
+        result.errorCode = callbackSucceeded ? ERROR_FUNCTION_FAILED : ERROR_OPERATION_ABORTED;
+    }
+    if (result.error.empty()) {
+        result.error = callbackSucceeded
+            ? L"回收适配器未移走暂存对象，源文件正在恢复。"
+            : L"回收操作已取消，源文件正在恢复。";
+    }
+    if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
+        result.recoveryPath.clear();
+    }
     return result;
 }
 

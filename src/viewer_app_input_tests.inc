@@ -178,12 +178,14 @@
         settings_ = fasticc::AppSettings{};
         settings_.uiAnimations = false;
         settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_DELETE);
+        settings_.uiAnimations = false;
         normalThumbnailSelection_ = {b};
         key(hwnd_, VK_DELETE);
         check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
             L"configured Delete-key binding is consumed before destructive wall fallback");
 
         settings_ = fasticc::AppSettings{};
+        // Keep this suite's synchronous transition policy after resetting bindings.
         settings_.uiAnimations = false;
         normal(); normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
         key(hwnd_, VK_DELETE);
@@ -384,6 +386,12 @@
         check(controlledInputActions_.empty(), L"PDF rebound Fit retires old 0");
         key(hwnd_, 'Q');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit"}, L"PDF safe configured Fit uses PDF owner");
+        // These direct owner calls have no synthetic key packet. Isolate their
+        // no-modifier bindings from ambient keyboard state, as key() does above.
+        BYTE directRouteSavedKeys[256]{};
+        GetKeyboardState(directRouteSavedKeys);
+        BYTE directRouteKeys[256]{};
+        SetKeyboardState(directRouteKeys);
         settings_ = fasticc::AppSettings{};
         settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
         settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
@@ -451,15 +459,24 @@
             fasticc::SplitOrientation::Vertical, fasticc::SplitBoundaryType::DirectCut,
             static_cast<int>(currentImage_->width / 2u), static_cast<int>(currentImage_->width / 2u)});
         splitSession_.Reset(splitInputTestDetection);
-        splitHoverBoundary_ = 0u;
         splitControlEditPending_ = false;
         LayoutToolbarButtons();
         UpdateToolbarState();
         SetFocus(hwnd_);
+        // Hover deletion revalidates the pointer against the current geometry.
+        // Seed it through the production hover path, not a stale index alone.
+        const auto splitBoundaryPoint = SplitSourceToScreen(
+            static_cast<float>(currentImage_->width / 2u),
+            static_cast<float>(currentImage_->height / 2u));
+        UpdateSplitHover(static_cast<int>(std::lround(splitBoundaryPoint.x)),
+                         static_cast<int>(std::lround(splitBoundaryPoint.y)));
+        check(SplitDeleteBoundaryTarget() == std::optional<std::size_t>(0u),
+            L"Split Delete fixture has a current hovered boundary");
         HandleKey(VK_DELETE);
         check(splitSession_.Detection().boundaries.empty() && !splitHoverBoundary_,
             L"Split Delete reaches hovered-boundary action through HandleKey");
 
+        splitInputTestDetection.boundaries.clear();
         splitInputTestDetection.boundaries.push_back(fasticc::SplitBoundary{
             fasticc::SplitOrientation::Vertical, fasticc::SplitBoundaryType::DirectCut,
             static_cast<int>(currentImage_->width / 2u), static_cast<int>(currentImage_->width / 2u)});
@@ -467,7 +484,8 @@
         splitHoverBoundary_ = 0u;
         SetFocus(splitRowsEdit_);
         HandleKey(VK_DELETE);
-        check(splitSession_.Detection().boundaries.size() == 1u && splitHoverBoundary_ == std::optional<std::size_t>(0u),
+        check(splitSession_.Detection().boundaries.size() == 1u && !splitHoverBoundary_ &&
+              GetFocus() == splitRowsEdit_,
             L"Split dimension Edit retains Delete for native text editing");
         SetFocus(hwnd_);
         CancelSplitMode();
@@ -491,6 +509,7 @@
         HandleColorSamplerKeyRoute('W');
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
             L"ColorSampler uses configured Fit/Actual bindings");
+        SetKeyboardState(directRouteSavedKeys);
 
         settings_ = fasticc::AppSettings{};
         normal();

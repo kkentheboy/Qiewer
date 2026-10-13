@@ -9,12 +9,14 @@
             fasticc::AppendDiagnosticLog(L"EDITOR_DETECTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
         };
         const auto savedSettings = settings_;
+        controlledEditorDetectionPostFailure_.store(false, std::memory_order_release);
+        controlledEditorDetectionWorkerFailure_.store(false, std::memory_order_release);
         controlledEditorDetection_ = true;
         controlledInputCapture_ = true;
         wchar_t executable[32768]{};
         GetModuleFileNameW(nullptr, executable, static_cast<DWORD>(std::size(executable)));
         const auto detected = fasticc::DetectedEditors{executable, executable, executable};
-        const auto begin = [&] {
+        const auto begin = [&]() {
             settings_.staticImageEditorExecutable.clear();
             settings_.psdEditorExecutable.clear();
             settings_.rawEditorExecutable.clear();
@@ -24,34 +26,125 @@
             controlledInputActions_.clear();
             controlledEditorLaunchedExecutable_.clear();
             RequestExternalEditorLaunch(CurrentSourcePath());
+            return editorDetectionActiveRequestId_.load(std::memory_order_acquire);
         };
-        begin();
+        const std::uint64_t modalRequest = begin();
         settingsDialogOpen_ = true;
         auto* result = new EditorDetectionAsyncResult();
+        result->requestId = modalRequest;
         result->detected = detected;
         HandleEditorsDetected(result);
         check(!pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"modal defers original launch");
+        const std::uint64_t staleTerminal = modalRequest == 1u ? 2u : modalRequest - 1u;
+        HandleEditorDetectionTerminal(staleTerminal);
+        check(deferredEditorDetection_.has_value() &&
+            editorDetectionActiveRequestId_.load(std::memory_order_acquire) == modalRequest &&
+            editorAutoDetectionStarted_ && editorDetectionFeedbackActive_ &&
+            !pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(),
+            L"old terminal preserves deferred current detection");
         settingsDialogOpen_ = false;
         ApplyDeferredEditorDetection();
         check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.size() == 1u &&
             controlledEditorLaunchedExecutable_ == executable, L"settings close consumes exact intent once");
         ApplyDeferredEditorDetection();
         check(controlledInputActions_.size() == 1u, L"deferred replay cannot launch twice");
-        begin();
+        const std::uint64_t retainedModalRequest = begin();
+        settingsDialogOpen_ = true;
+        auto retainedModalResult = std::make_unique<EditorDetectionAsyncResult>();
+        retainedModalResult->requestId = retainedModalRequest;
+        retainedModalResult->detected = detected;
+        const auto retainedModalPublication = editorDetectionMailbox_.PublishRetained(
+            std::move(retainedModalResult), [](std::uintptr_t) { return false; });
+        check(!retainedModalPublication.posted && retainedModalPublication.id != 0u,
+            L"successful detector payload is retained when its first post fails");
+        SendMessageW(hwnd_, kMessageEditorsDetectedTerminal,
+            static_cast<WPARAM>(retainedModalRequest),
+            static_cast<LPARAM>(retainedModalPublication.id));
+        check(deferredEditorDetection_.has_value() &&
+            editorDetectionActiveRequestId_.load(std::memory_order_acquire) == retainedModalRequest &&
+            editorAutoDetectionStarted_ && editorDetectionFeedbackActive_ &&
+            !pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(),
+            L"nonzero terminal notification cannot retire retained deferred success");
+        settingsDialogOpen_ = false;
+        ApplyDeferredEditorDetection();
+        check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.size() == 1u,
+            L"retained deferred success still launches once");
+        const std::uint64_t staleRequest = begin();
+        auto* staleResult = new EditorDetectionAsyncResult();
+        staleResult->requestId = staleRequest == 1u ? 2u : staleRequest - 1u;
+        staleResult->detected = detected;
+        HandleEditorsDetected(staleResult);
+        check(editorAutoDetectionStarted_ && editorDetectionFeedbackActive_ &&
+            !pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(),
+            L"stale completion preserves newer detection intent");
         imageLoad_.AdvanceGeneration();
         imageLoad_.AdvanceGeneration();
-        CompleteEditorDetection(detected);
+        auto* staleCurrentResult = new EditorDetectionAsyncResult();
+        staleCurrentResult->requestId = staleRequest;
+        staleCurrentResult->detected = detected;
+        HandleEditorsDetected(staleCurrentResult);
         check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"ABA load generation retires old intent");
-        begin();
+        const std::uint64_t contentRequest = begin();
         InvalidateSourceReplacementCommitAuthority(L"controlled-editor-content-change");
-        CompleteEditorDetection(detected);
+        auto* contentResult = new EditorDetectionAsyncResult();
+        contentResult->requestId = contentRequest;
+        contentResult->detected = detected;
+        HandleEditorsDetected(contentResult);
         check(pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty(), L"same-path content edit retires intent");
-        begin();
+        const std::uint64_t failedPostRequest = begin();
+        auto failedPost = std::make_unique<EditorDetectionAsyncResult>();
+        failedPost->requestId = failedPostRequest;
+        failedPost->failed = true;
+        const auto publication = editorDetectionMailbox_.PublishRetained(
+            std::move(failedPost), [](std::uintptr_t) { return false; });
+        check(!publication.posted && publication.id != 0u, L"failed post retains exact detector completion");
+        DrainEditorDetectionCompletions(false);
+        check(!editorAutoDetectionStarted_ && !editorDetectionFeedbackActive_ &&
+            pendingExternalEditRequestPath_.empty() && controlledInputActions_.empty() &&
+            !settings_.editorAutoDetectionCompleted,
+            L"failed post retires launch intent without settings or process");
+        controlledEditorDetectionPostFailure_.store(true, std::memory_order_release);
+        controlledEditorDetectionWorkerFailure_.store(true, std::memory_order_release);
+        const std::uint64_t workerFailureRequest = begin();
+        bool retainedWorkerFailure = false;
+        const ULONGLONG workerFailureDeadline = GetTickCount64() + 5000u;
+        while (!retainedWorkerFailure && GetTickCount64() < workerFailureDeadline) {
+            retainedWorkerFailure = editorDetectionMailbox_.PendingCount() != 0u ||
+                editorDetectionTerminalFallbackRequest_.load(std::memory_order_acquire) == workerFailureRequest;
+            if (!retainedWorkerFailure) Sleep(5u);
+        }
+        check(retainedWorkerFailure, L"real detector worker retains injected failed-post completion");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        ReapAuxiliaryThreads();
+        check(editorDetectionActiveRequestId_.load(std::memory_order_acquire) == 0u &&
+            !editorAutoDetectionStarted_ && !editorDetectionFeedbackActive_ &&
+            editorDetectionMailbox_.PendingCount() == 0u && pendingExternalEditRequestPath_.empty() &&
+            controlledInputActions_.empty() && !settings_.editorAutoDetectionCompleted,
+            L"real worker failed-post retires busy, intent and settings without launch");
+        controlledEditorDetectionPostFailure_.store(false, std::memory_order_release);
+        controlledEditorDetectionWorkerFailure_.store(false, std::memory_order_release);
+        const std::uint64_t selectedEditorRequest = begin();
         settings_.staticImageEditorExecutable = executable;
-        CompleteEditorDetection({});
+        auto* selectedEditorResult = new EditorDetectionAsyncResult();
+        selectedEditorResult->requestId = selectedEditorRequest;
+        HandleEditorsDetected(selectedEditorResult);
         check(controlledInputActions_.size() == 1u && settings_.staticImageEditorExecutable == executable,
             L"user-selected executable survives failed detection");
+        auto* duplicateResult = new EditorDetectionAsyncResult();
+        duplicateResult->requestId = selectedEditorRequest;
+        duplicateResult->detected = detected;
+        HandleEditorsDetected(duplicateResult);
+        check(editorDetectionActiveRequestId_.load(std::memory_order_acquire) == 0u &&
+            settings_.psdEditorExecutable.empty() && settings_.rawEditorExecutable.empty() &&
+            settings_.aiEditorExecutable.empty() && controlledInputActions_.size() == 1u,
+            L"duplicate completion cannot write settings or relaunch");
+        DrainEditorDetectionCompletions(true);
+        check(editorDetectionActiveRequestId_.load(std::memory_order_acquire) == 0u &&
+            editorDetectionMailbox_.PendingCount() == 0u && !editorDetectionFeedbackActive_ &&
+            pendingExternalEditRequestPath_.empty(), L"closing drain retires detector state once");
         settings_ = savedSettings;
+        controlledEditorDetectionPostFailure_.store(false, std::memory_order_release);
+        controlledEditorDetectionWorkerFailure_.store(false, std::memory_order_release);
         controlledEditorDetection_ = false;
         controlledInputCapture_ = false;
         controlledInputActions_.clear();
@@ -1560,4 +1653,309 @@
         fasticc::AppendDiagnosticLog(L"RESTORE_PRODUCTION_TEST",
             L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;
+    }
+    int RunControlledSplitTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || CurrentSourcePath().empty()) return -1;
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText, static_cast<DWORD>(std::size(rootText)));
+        if (std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal() !=
+            std::filesystem::path(rootText).lexically_normal()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto waitFor = [&](const auto& ready) {
+            const auto deadline = GetTickCount64() + 10000u;
+            while (!ready() && GetTickCount64() < deadline) Sleep(10u);
+            return ready();
+        };
+        const auto sourceIdentity = QueryFileIdentity(CurrentSourcePath());
+        const bool originalAnimations = settings_.uiAnimations;
+        settings_.uiAnimations = false;
+        controlledSplitPostFailure_.store(true);
+        EnterSplitMode();
+        check(IsSplitMode() && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"real detection worker retains failed post");
+        bool ownerTimerObserved = false;
+        const auto ownerDeadline = GetTickCount64() + 5000u;
+        while (splitPreparing_ && GetTickCount64() < ownerDeadline) {
+            MSG message{};
+            while (PeekMessageW(&message, hwnd_, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+                ownerTimerObserved = ownerTimerObserved || message.wParam == kOwnerCompletionTimerId;
+                DispatchMessageW(&message);
+            }
+            if (splitPreparing_) Sleep(10u);
+        }
+        check(ownerTimerObserved, L"failed post wakes owner with animations disabled");
+        check(!splitPreparing_ && splitDetectionRequest_ == 0u && splitSourceImage_,
+            L"native timer retires exact detection and busy without injected input");
+        if (!splitSourceImage_) {
+            controlledSplitPostFailure_.store(false);
+            settings_.uiAnimations = originalAnimations;
+            CancelSplitMode();
+            fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+            return failures;
+        }
+        SetFitMode();
+        const auto grid = fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2);
+        splitSession_.Reset(grid);
+        SyncSplitControlsAfterSessionChange(true);
+        SetFocus(hwnd_);
+        const auto line = SplitSourceToScreen(static_cast<float>(grid.sourceWidth) / 2.0f,
+            static_cast<float>(grid.sourceHeight) / 4.0f);
+        const int x = static_cast<int>(std::lround(line.x));
+        const int y = static_cast<int>(std::lround(line.y));
+        const auto mouse = [&](UINT message, int mx, int my, WPARAM buttons = 0u) {
+            SendMessageW(hwnd_, message, buttons, MAKELPARAM(mx, my));
+        };
+        mouse(WM_MOUSEMOVE, x, y);
+        SendMessageW(GetFocus(), WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Boundaries().size() + 1u == grid.boundaries.size() && splitSession_.CanUndo() &&
+            SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+            L"hover Delete through focused WndProc deletes the line and preserves source");
+        UndoSplitEdit();
+        check(splitSession_.Boundaries().size() == grid.boundaries.size() && !splitSession_.CanUndo(),
+            L"one Undo restores hover deletion");
+        mouse(WM_MOUSEMOVE, x, y);
+        SendMessageW(hwnd_, WM_MOUSELEAVE, 0, 0);
+        SendMessageW(GetFocus(), WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Boundaries().size() == grid.boundaries.size() && !splitSession_.CanUndo(),
+            L"mouse leave retires hover and Delete cannot reach source");
+        mouse(WM_LBUTTONDOWN, x, y, MK_LBUTTON);
+        mouse(WM_MOUSEMOVE, x + 1, y + 1, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, x + 1, y + 1);
+        check(splitSession_.HasSelectedBoundary() && !splitSession_.CanUndo(),
+            L"real click with small jitter selects without history");
+        mouse(WM_LBUTTONDBLCLK, x, y, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, x, y);
+        check(splitSession_.Boundaries().size() + 1u == grid.boundaries.size(), L"real double click deletes once");
+        UndoSplitEdit();
+        check(splitSession_.Boundaries().size() == grid.boundaries.size() && !splitSession_.CanUndo(),
+            L"one Undo restores double click deletion");
+        mouse(WM_LBUTTONDOWN, x, y, MK_LBUTTON);
+        mouse(WM_LBUTTONUP, x, y);
+        SendMessageW(GetFocus(), WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Boundaries().size() + 1u == grid.boundaries.size() && !splitSession_.HasSelectedBoundary(),
+            L"keyboard Delete consumes explicit selection");
+        UndoSplitEdit();
+        mouse(WM_MOUSEMOVE, x, y);
+        SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_DELETE, 0);
+        check(!splitHoverBoundary_ && !ReadSplitDimension(splitRowsEdit_) &&
+            splitSession_.Boundaries().size() == grid.boundaries.size(),
+            L"numeric focus retires hover and Delete remains native text editing");
+        SetFocus(hwnd_);
+        SendMessageW(hwnd_, WM_KEYDOWN, VK_DELETE, 0);
+        check(splitSession_.Boundaries().size() == grid.boundaries.size() && !splitSession_.CanUndo(),
+            L"returning focus without pointer movement cannot resurrect old hover Delete");
+        SyncSplitControlsAfterSessionChange(true);
+        SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
+        check(ReadSplitDimension(splitRowsEdit_) == 3 && splitSession_.Detection().rows == 2,
+            L"numeric focus selects existing value and edits a draft");
+        check(GetFocus() == splitRowsEdit_, L"EN_CHANGE preserves native numeric focus");
+        SendMessageW(splitRowsEdit_, EM_SETSEL, 0, -1);
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_DELETE, 0);
+        check(!ReadSplitDimension(splitRowsEdit_) && splitSession_.Boundaries().size() == grid.boundaries.size(),
+            L"native text Delete edits draft and preserves cut lines");
+        SetWindowTextW(splitRowsEdit_, L"0");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(!splitPreparing_ && splitSession_.Detection().rows == 2, L"invalid Enter preserves geometry");
+        SetWindowTextW(splitRowsEdit_, L"");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(!splitPreparing_ && splitSession_.Detection().rows == 2, L"empty Enter preserves geometry");
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(IsSplitMode() && ReadSplitDimension(splitRowsEdit_) == 2 && !splitControlEditPending_,
+            L"field Escape restores draft and stays in Split");
+        SetFocus(splitRowsEdit_);
+        SendMessageW(splitRowsEdit_, WM_CHAR, L'3', 0);
+        SendMessageW(splitRowsEdit_, WM_KEYDOWN, VK_RETURN, 0);
+        check(splitPreparing_ && waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; }),
+            L"valid field Enter invokes production redetection");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ && splitSession_.Detection().rows == 3 && !splitSession_.HasSelectedBoundary(),
+            L"redetection commits draft and clears selection");
+
+        // A request id remains required even if a synthetic late completion
+        // carries the current generation and path.
+        splitDetectionRequest_ = ++splitRequestSequence_;
+        splitPreparing_ = true;
+        auto old = std::make_unique<SplitAsyncResult>();
+        old->requestId = splitDetectionRequest_ - 1u;
+        old->generation = splitGeneration_.load();
+        old->loadGeneration = imageLoad_.CurrentGeneration();
+        old->path = CurrentSourcePath();
+        HandleSplitReady(old.release());
+        check(splitPreparing_ && splitDetectionRequest_ != 0u, L"same generation old request cannot clear new detection");
+        RecordSplitTerminal(splitDetectionTerminal_, splitDetectionRequest_);
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitPreparing_ && splitDetectionRequest_ == 0u, L"scalar terminal retires exact allocation failure");
+
+        SetFocus(hwnd_);
+        controlledSplitCaptureResult_ = true;
+        controlledSplitExportResult_ = E_PENDING;
+        ConfirmSplitExport();
+        check(splitExporting_ && waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }),
+            L"real export worker retains failed post with published slices");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitExporting_ && splitExportRequest_ == 0u && SUCCEEDED(controlledSplitExportResult_) &&
+            controlledSplitOutputs_.size() == splitSession_.ExportRects(1).size(),
+            L"owner receives complete output list and retires export");
+        const auto completeOutputs = controlledSplitOutputs_;
+        controlledSplitOutputs_.clear();
+        controlledSplitExportResult_ = E_PENDING;
+        controlledSplitExportFailAfter_.store(1);
+        ConfirmSplitExport();
+        check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }), L"partial export retains terminal result");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitExporting_ && FAILED(controlledSplitExportResult_) && controlledSplitOutputs_.size() == 1u,
+            L"partial failure preserves exact published output responsibility");
+        const auto partialOutputs = controlledSplitOutputs_;
+        // Exercise blank filtering through the same worker and publisher as real export.
+        // Keep the photographed input unchanged; only the test-owned in-memory source changes.
+        controlledSplitExportFailAfter_.store(-1);
+        const auto originalSplitSource = splitSourceImage_;
+        auto blankSource = std::make_shared<DecodedImage>(*originalSplitSource);
+        const auto blankGrid = fasticc::DetectForcedGridSplit(SplitSourceView(), 2, 2);
+        splitSession_.Reset(blankGrid);
+        const auto blankRects = splitSession_.ExportRects(1);
+        const auto& originalPixels = originalSplitSource->srgbPixels.empty()
+            ? originalSplitSource->displayPixels : originalSplitSource->srgbPixels;
+        blankSource->srgbPixels = originalPixels;
+        for (std::size_t index = 0u; index < 2u; ++index) {
+            const auto& rect = blankRects[index];
+            for (int py = rect.top; py < rect.bottom; ++py) {
+                for (int px = rect.left; px < rect.right; ++px) {
+                    auto* pixel = blankSource->srgbPixels.data() +
+                        (static_cast<std::size_t>(py) * blankSource->width + px) * 4u;
+                    pixel[0] = pixel[1] = pixel[2] = index == 0u ? 255u : 0u;
+                    pixel[3] = 255u;
+                }
+            }
+        }
+        splitSourceImage_ = blankSource;
+        ConfirmSplitExport();
+        check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }), L"mixed blank export reaches owner");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(!splitExporting_ && SUCCEEDED(controlledSplitExportResult_) &&
+            controlledSplitSkippedBlank_ == 2u && controlledSplitOutputs_.size() == 2u,
+            L"real publisher skips white and black slices and publishes content slices");
+        bool keptOutputs = true;
+        for (const auto& path : controlledSplitOutputs_) keptOutputs = keptOutputs &&
+            GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        check(keptOutputs && SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+            L"blank filtering preserves published content and original file");
+        blankSource = std::make_shared<DecodedImage>(*blankSource);
+        std::fill(blankSource->srgbPixels.begin(), blankSource->srgbPixels.end(), 255u);
+        splitSourceImage_ = blankSource;
+        ConfirmSplitExport();
+        check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }), L"all blank export reaches owner");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(IsSplitMode() && !splitExporting_ && SUCCEEDED(controlledSplitExportResult_) &&
+            controlledSplitSkippedBlank_ == 4u && controlledSplitOutputs_.empty() &&
+            SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+            L"all blank export publishes nothing and preserves source and live session");
+        controlledSplitCaptureResult_ = false;
+        ConfirmSplitExport();
+        check(waitFor([&] { return splitExportMailbox_.PendingCount() != 0u; }), L"all blank completion reaches normal UI path");
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(IsSplitMode() && !splitExporting_ && splitExportRequest_ == 0u &&
+            SameFileIdentity(sourceIdentity, QueryFileIdentity(CurrentSourcePath())),
+            L"normal all blank UI retains source and session without recycle prompt");
+        controlledSplitCaptureResult_ = true;
+        splitSourceImage_ = originalSplitSource;
+
+        splitExportRequest_ = ++splitRequestSequence_;
+        splitExporting_ = true;
+        auto staleExport = std::make_unique<SplitExportAsyncResult>();
+        staleExport->requestId = splitExportRequest_ - 1u;
+        staleExport->generation = splitGeneration_.load();
+        staleExport->sourcePath = CurrentSourcePath();
+        staleExport->outputs = completeOutputs;
+        HandleSplitExportReady(staleExport.release());
+        check(splitExporting_, L"old export cannot clear a new request or remove committed outputs");
+        auto closingExport = std::make_unique<SplitExportAsyncResult>();
+        closingExport->requestId = splitExportRequest_;
+        closingExport->outputs = partialOutputs;
+        splitExportMailbox_.PublishRetained(std::move(closingExport), [](std::uintptr_t) { return false; });
+        DrainSplitCompletions(true);
+        check(!splitExporting_ && splitExportMailbox_.PendingCount() == 0u, L"close drain retires owned results");
+        const auto filesExist = [&](const auto& paths) {
+            return !paths.empty() && std::all_of(paths.begin(), paths.end(), [](const auto& path) {
+                return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+            });
+        };
+        check(filesExist(completeOutputs) && filesExist(partialOutputs) && SameFileIdentity(sourceIdentity,
+            QueryFileIdentity(CurrentSourcePath())), L"failed post stale and close preserve original and all published slices");
+        const auto recycleSource = (std::filesystem::path(rootText) / L"split-recycle-source.jpg").wstring();
+        const auto recycledCopy = (std::filesystem::path(rootText) / L"split-mock-recycled.jpg").wstring();
+        check(CopyFileW(CurrentSourcePath().c_str(), recycleSource.c_str(), TRUE) != FALSE,
+            L"recycle simulation creates project-owned source copy");
+        const auto recycleIdentity = QueryFileIdentity(recycleSource);
+        FileIdentityRecord concurrentIdentity{};
+        const auto recycled = RecycleSplitSource(recycleSource, recycleIdentity, [&](const std::wstring& stage) {
+            // The real transaction already owns the old object under stage.
+            // A new file claiming its original name must never be recycled.
+            if (!CopyFileW(CurrentSourcePath().c_str(), recycleSource.c_str(), TRUE)) return false;
+            concurrentIdentity = QueryFileIdentity(recycleSource);
+            return MoveFileExW(stage.c_str(), recycledCopy.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        });
+        check(recycled.recycled && concurrentIdentity.valid && SameFileIdentity(concurrentIdentity,
+            QueryFileIdentity(recycleSource)) && GetFileAttributesW(recycledCopy.c_str()) != INVALID_FILE_ATTRIBUTES,
+            L"production recycle owner preserves concurrent same-name replacement");
+        bool unexpectedAdapter = false;
+        const auto changed = RecycleSplitSource(recycleSource, recycleIdentity, [&](const std::wstring&) {
+            unexpectedAdapter = true;
+            return true;
+        });
+        check(!changed.recycled && !unexpectedAdapter && SameFileIdentity(concurrentIdentity,
+            QueryFileIdentity(recycleSource)), L"changed source version never reaches recycle adapter");
+        controlledSplitPostFailure_.store(false);
+        controlledSplitExportFailAfter_.store(-1);
+        controlledSplitCaptureResult_ = false;
+        controlledSplitOutputs_.clear();
+        CancelSplitMode();
+        settings_.uiAnimations = originalAnimations;
+        fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
+    LRESULT RunControlledStructuredEditEntry(bool ai) {
+        if (!ControlledGuiValidationMode()) return 1;
+        // This seam is reached only through the existing controlled-test message.
+        // Its source is the test host's project-local copy, never the user's file.
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT",
+            rootText, static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText) || CurrentSourcePath().empty()) return 1;
+        const auto sourceParent = std::filesystem::path(CurrentSourcePath()).parent_path().lexically_normal();
+        const auto root = std::filesystem::path(rootText).lexically_normal();
+        if (sourceParent != root) {
+            fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST", L"refused source outside test root");
+            return 1;
+        }
+        const auto stage = ai ? fasticc::PerformanceStage::AiEditEntry : fasticc::PerformanceStage::PsdEditEntry;
+        std::wstring context;
+        try {
+            context = L"load_generation=" + std::to_wstring(imageLoad_.CurrentGeneration());
+        } catch (...) {}
+        fasticc::ScopedPerformanceStage timing(stage, context);
+        if (ai) EnterAiElementEdit();
+        else EnterPsdQuickEdit();
+        const bool entered = ai ? AiElementEditActive() : PsdQuickEditActive();
+        fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST",
+            std::wstring(L"entered=") + (entered ? L"1" : L"0") +
+            L" kind=" + (ai ? L"ai" : L"psd") + L" evidence=child-created");
+        return entered ? 0 : 1;
+    }
+
+    LRESULT RunControlledStructuredEditClose() {
+        if (!ControlledGuiValidationMode()) return 1;
+        if (PsdQuickEditActive()) qiewer::psdedit::ForceClose(psdQuickEditWindow_);
+        if (AiElementEditActive()) qiewer::aiedit::ForceClose(aiElementEditWindow_);
+        const bool closed = !PsdQuickEditActive() && !AiElementEditActive();
+        fasticc::AppendDiagnosticLog(L"STRUCTURED_EDIT_TEST",
+            closed ? L"closed=1" : L"closed=0");
+        return closed ? 0 : 1;
     }

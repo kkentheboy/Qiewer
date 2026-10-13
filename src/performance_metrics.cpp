@@ -8,6 +8,7 @@
 #include <mutex>
 #include <sstream>
 #include <vector>
+#include <utility>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -45,6 +46,33 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::RawFullDecode: return L"raw_full_decode";
         case PerformanceStage::PsdPreviewDecode: return L"psd_preview_decode";
         case PerformanceStage::AiPreviewDecode: return L"ai_preview_decode";
+        case PerformanceStage::PsdEditEntry: return L"psd_edit_entry";
+        case PerformanceStage::AiEditEntry: return L"ai_edit_entry";
+        case PerformanceStage::PsdOpen: return L"psd_open";
+        case PerformanceStage::PsdLayerIndex: return L"psd_layer_index";
+        case PerformanceStage::PsdTextInput: return L"psd_text_input";
+        case PerformanceStage::PsdFontCheck: return L"psd_font_check";
+        case PerformanceStage::PsdTextOverflow: return L"psd_text_overflow";
+        case PerformanceStage::PsdSnapshot: return L"psd_snapshot";
+        case PerformanceStage::PsdExactPreview: return L"psd_exact_preview";
+        case PerformanceStage::PsdSaveCopyApply: return L"psd_save_copy_apply";
+        case PerformanceStage::PsdSaveTotal: return L"psd_save_total";
+        case PerformanceStage::PsdSaveSerialize: return L"psd_save_serialize";
+        case PerformanceStage::PsdSaveWrite: return L"psd_save_write";
+        case PerformanceStage::PsdSaveVerify: return L"psd_save_verify";
+        case PerformanceStage::PsdSavePublish: return L"psd_save_publish";
+        case PerformanceStage::AiOpen: return L"ai_open";
+        case PerformanceStage::AiElementIndex: return L"ai_element_index";
+        case PerformanceStage::AiRender: return L"ai_render";
+        case PerformanceStage::AiResultPost: return L"ai_result_post";
+        case PerformanceStage::AiResultReceive: return L"ai_result_receive";
+        case PerformanceStage::AiHitGrid: return L"ai_hit_grid";
+        case PerformanceStage::AiTree: return L"ai_tree";
+        case PerformanceStage::AiPaintBase: return L"ai_paint_base";
+        case PerformanceStage::AiPaintDetail: return L"ai_paint_detail";
+        case PerformanceStage::AiPaintOverlay: return L"ai_paint_overlay";
+        case PerformanceStage::AiPaint: return L"ai_paint";
+        case PerformanceStage::AiBitBlt: return L"ai_bitblt";
         case PerformanceStage::RegionDecode: return L"region_decode";
         case PerformanceStage::IpcRoundTrip: return L"ipc_round_trip";
         case PerformanceStage::LargeRasterFirstVisible: return L"large_raster_first_visible";
@@ -145,13 +173,53 @@ std::wstring PerformanceMetrics::FormatSummary() const {
     return output.str();
 }
 
+void PerformanceMetrics::SetEventSink(EventSink sink) noexcept {
+    eventSink_.store(sink, std::memory_order_release);
+}
+
+bool PerformanceMetrics::EventSinkEnabled() const noexcept {
+    return eventSink_.load(std::memory_order_acquire) != nullptr;
+}
+
+void PerformanceMetrics::EmitEvent(PerformanceStage stage, const std::wstring& context,
+    const wchar_t* event, double milliseconds) const noexcept {
+    const EventSink sink = eventSink_.load(std::memory_order_acquire);
+    if (!sink || context.empty() || stage >= PerformanceStage::Count) return;
+    try {
+        std::wstringstream message;
+        message << L"stage=" << StageName(stage) << L" event=" << event
+            << L" qpc=" << QueryPerformanceTicks() << L" qpc_hz=" << QpcFrequency();
+#ifdef _WIN32
+        message << L" pid=" << GetCurrentProcessId() << L" tid=" << GetCurrentThreadId();
+#endif
+        message << L" ms=" << std::fixed << std::setprecision(3) << milliseconds
+            << L" " << context;
+        sink(L"STRUCTURED_EDIT_PHASE", message.str());
+    } catch (...) {
+        // Missing diagnostic evidence is not a successful measurement.
+    }
+}
+
 ScopedPerformanceStage::ScopedPerformanceStage(PerformanceStage stage) noexcept
     : stage_(stage), started_(QueryPerformanceTicks()) {}
+
+ScopedPerformanceStage::ScopedPerformanceStage(PerformanceStage stage, std::wstring_view context) noexcept
+    : stage_(stage), started_(QueryPerformanceTicks()) {
+    if (context.empty() || !PerformanceMetrics::Global().EventSinkEnabled()) return;
+    try {
+        context_.assign(context.data(), context.size());
+    } catch (...) {
+        return;
+    }
+    PerformanceMetrics::Global().EmitEvent(stage_, context_, L"begin");
+}
 
 ScopedPerformanceStage::~ScopedPerformanceStage() noexcept {
     const std::int64_t finished = QueryPerformanceTicks();
     if (started_ != 0 && finished >= started_) {
         PerformanceMetrics::Global().RecordTicks(stage_, finished - started_);
+        PerformanceMetrics::Global().EmitEvent(stage_, context_, L"end",
+            static_cast<double>(finished - started_) * 1000.0 / QpcFrequency());
     }
 }
 

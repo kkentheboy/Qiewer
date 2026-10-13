@@ -152,7 +152,6 @@ The transaction-owned Ctrl+Z intent still outranks the mutation gate and may
 install disk Undo after successful publication or fall back once on failure.
 
 ## 4. Raster adapter
-
 Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Session-backed quick edits render from the immutable `OriginalPreview` through `RenderEditSession`; a save submits one immutable Session snapshot to the existing full-quality save worker. Do not force ordinary browsing through Document just because edit mode can adapt it.
 
 Recipe cancellation is decided by the existing save runtime before acquiring
@@ -162,12 +161,30 @@ not discard the disk effect or delete the published file as cancellation
 cleanup. A matching live Session may accept the checkpoint through its existing
 disk boundary. Otherwise the checkpoint stays on disk with an explicit
 diagnostic path for recovery, while stale navigation/editor post actions retire.
+SplitSession exclusively owns the explicit selected boundary as well as its
+geometry/history. Click selects a line; blank clicks,
+numeric-field focus, reset and redetection clear it. Normalization remaps the
+selected visual line after editing; Undo uses exact identity and clears a
+selection absent from the restored snapshot. Delete resolves a current hovered
+line first, then the valid selected line; mouse leave/focus loss retires hover.
+Both actions mutate through SplitSession and never fall through to deleting the
+file. Numeric fields hold
+drafts: focus/click selects the value for replacement, Enter strictly accepts
+one digit 1–8 in both fields and calls existing redetection, while Esc restores
+the committed values without leaving Split. Native text/IME input retains
+priority. Boundary movement begins after the Windows drag threshold, so click
+jitter does not create a history entry before double-click deletion.
+
 Split export and current-animation-frame export use the same verified sibling
 staging and file transaction helpers: new outputs publish without replacement;
 explicit overwrite captures and revalidates the selected target identity.
+Export automatically skips rectangles whose actual inset pixels are uniformly
+opaque exact RGB white (255) or black (0), before creating or publishing a file.
+Near-white/black, mixed pixels and transparency remain content. Skipped blanks
+are counted separately from published outputs; if all are blank the source and
+Split session remain intact, without a recycle/jump prompt.
 Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
-
 ## 5. PSD backend boundary
 
 Current Final HEAD has:
@@ -285,7 +302,6 @@ component API is retired. OpenCV builds use the Restore adapter for rendering;
 the compatibility analyzer remains for intent/provenance. Non-OpenCV builds
 retain their compatibility pixel renderer but report SDK unavailability and
 cannot create successful Restore artifacts.
-
 Importers must prefer:
 
 1. normalized native representation when supported;

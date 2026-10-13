@@ -1473,6 +1473,7 @@ endif()
 add_test(NAME QiewerInputRoutePolicyTests COMMAND QiewerInputRoutePolicyTests)
 
 add_executable(QiewerSplitGeometryTests
+    src/split_session.cpp
     tools/tests/test_split_geometry.cpp
     src/split_geometry.cpp
 )
