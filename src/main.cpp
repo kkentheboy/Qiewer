@@ -30796,13 +30796,15 @@ void RefreshUiFeedbackTicker() {
                 triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
             anchor = D2D1::Point2F(rail.right + UiF(8.0f), triggerTop);
             const auto canvas = CurrentEditorShellLayout().safeCanvas;
-            const float right = std::max(anchor.x + UiF(1.0f),
+            const float canvasRight = std::max(anchor.x + UiF(1.0f),
                 std::min(canvas.right, static_cast<float>(viewport.right)) - UiF(6.0f));
-            const float left = std::min(anchor.x, right - width);
+            const float visibleWidth = std::min(width, std::max(UiF(1.0f), canvasRight - anchor.x));
+            const float left = std::min(anchor.x, canvasRight - visibleWidth);
             const float top = std::clamp(anchor.y, static_cast<float>(viewport.top) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.top) + UiF(6.0f),
                     static_cast<float>(viewport.bottom) - height - UiF(6.0f)));
-            finalPopupRect = D2D1::RectF(left, top, right, top + height);
+            layout->SetMaxWidth(std::max(UiF(1.0f), visibleWidth - padH * 2.0f));
+            finalPopupRect = D2D1::RectF(left, top, left + visibleWidth, top + height);
         } else {
             const D2D1_RECT_F panel = ToolbarPanelRect();
             if (panel.right <= panel.left || panel.bottom <= panel.top) {
