@@ -1221,7 +1221,9 @@ def main() -> int:
 
     undo_body = extract_function(main_cpp, "void UndoLastEdit()")
     for token in (
-        "ReplaceFileW(", "MoveFileExW(", "CopyFileW(",
+        'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")',
+        "FileCommitTransaction::ReplaceSource(",
+        "FileCommitTransaction::PublishNew(",
         "undoStack_.push_back(std::move(snapshot))",
         "redo.imageMatchesSource = false"):
         if token not in undo_body:
@@ -1978,9 +1980,9 @@ def main() -> int:
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
-    for token in ("CreateHardLinkW", "CopyFileW"):
+    for token in ("CopyFileW", "GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ"):
         if token not in file_commit_4522:
-            failures.append(f"reversible delete backup missing from FileCommitTransaction: {token}")
+            failures.append(f"reversible delete independent backup missing from FileCommitTransaction: {token}")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
         failures.append("reversible delete backup bypasses FileCommitTransaction")
     if "kSynchronousBackupCopyLimit" in file_commit_4522:
@@ -2744,15 +2746,24 @@ def main() -> int:
     for token in ("bool ExtractLargestEmbeddedJpeg(", "bool DecodePackBitsRow(", "bool ReadPsdDimensions("):
         if token not in main_cpp:
             failures.append(f"4.5.36 ICC refactor accidentally removed required PSD/RAW helper: {token}")
+    preflight_4535 = (ROOT / "tools" / "check_qiewer_instance_preflight.py").read_text(encoding="utf-8")
+    if "TerminateProcess" in preflight_4535 or "PROCESS_TERMINATE" in preflight_4535:
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
+    if "return 23" not in preflight_4535 or "find_qiewer_processes()" not in preflight_4535:
+        failures.append("build preflight must refuse running instances with a non-zero exit code")
     create_undo_4535 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
         failures.append("Undo backup bridge bypasses FileCommitTransaction")
-    if "CreateHardLinkW" not in file_commit_4535 or "siblingRoot / UniqueBackupLeaf()" not in file_commit_4535:
-        failures.append("large-file Undo no longer uses a same-volume hard-link checkpoint")
-    for token in ("SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"):
-        if token not in file_commit_4535:
-            failures.append(f"Undo backup transition guard missing from FileCommitTransaction: {token}")
+    checkpoint_4535 = extract_function(file_commit_4535, "FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(")
+    if "CreateHardLinkW" in checkpoint_4535 or "CopyFileW(source.c_str(), partial.c_str(), TRUE)" not in checkpoint_4535:
+        failures.append("Undo checkpoint must be an independent physical copy, never a hard link")
+    for token in ("GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ",
+                  "SameStableFileObject(copyIdentity, identity)",
+                  "SameFileIdentity(identity, sourceAfter)",
+                  "MoveFileExW(partial.c_str(), ready.c_str(), MOVEFILE_WRITE_THROUGH)"):
+        if token not in checkpoint_4535:
+            failures.append(f"Undo independent checkpoint invariant missing: {token}")
     if "sourceIdentityAfterBackup" not in create_undo_4535:
         failures.append("Undo backup bridge no longer returns the post-checkpoint source identity")
     if "SetFileAttributesW(sibling.c_str()" in file_commit_4535:
@@ -2911,13 +2922,12 @@ def main() -> int:
     preflight_4537 = read_text_if_present(ROOT / "tools" / "check_qiewer_instance_preflight.py")
     require_tokens("release single-instance preflight", build_release_4537 + preflight_4537, (
         "check_qiewer_instance_preflight.py",
-        "TEST ENVIRONMENT CONTAMINATED",
         "QueryFullProcessImageNameW",
-        "PROCESS_TERMINATE",
-        "TerminateProcess",
-        "force-closing running Qiewer.exe",
+        "find_qiewer_processes()",
         "return 23",
     ), failures)
+    if "TerminateProcess" in preflight_4537 or "PROCESS_TERMINATE" in preflight_4537:
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
     require_tokens("release Python-gate exit propagation", build_release_4537, (
         "GUI_STRESS_ERROR=%ERRORLEVEL%",
         "ZOOM_STRESS_ERROR=%ERRORLEVEL%",
