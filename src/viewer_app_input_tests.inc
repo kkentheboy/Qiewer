@@ -557,6 +557,16 @@
         SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
         check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
             L"main-window popup click releases capture after consuming mouse-up");
+        // The fading interval must not allow a new press through to save/edit
+        // or image-navigation owners, even though popupOpen is already false.
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = true;
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 120));
+        check(modeGuidanceConsumedMainMouseDown_ && GetCapture() == hwnd_,
+            L"closing help animation still consumes and owns outside pointer press");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(120, 120));
+        check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
+            L"closing help animation consumes matching outside mouse release");
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupRect_ = D2D1::RectF();
