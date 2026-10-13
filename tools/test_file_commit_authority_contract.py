@@ -77,6 +77,12 @@ psd_save = psd[psd.index('void SaveOriginalDocument()'):]
 assert 'PsdSourceStillAtVersion(g_openPath, g_openVersion)' in psd_save
 assert 'REPLACEFILE_WRITE_THROUGH' not in psd_save
 
+psd_copy = psd[psd.index('void SaveDocument()'):psd.index('void SaveOriginalDocument()')]
+assert 'ReplaceFileW(' not in psd_copy
+assert 'MOVEFILE_REPLACE_EXISTING' not in psd_copy
+assert 'targetAttributes != INVALID_FILE_ATTRIBUTES' in psd_copy
+assert 'publishedVersion.fileId != preparedVersion.fileId' in psd_save
+
 # Compression and RecipeSave now use the canonical FileIdentityRecord/SourceRevisionToken.
 for retired in ('CompressionSourceIdentity', 'QueryCompressionSourceIdentity', 'SameCompressionSourceIdentity'):
     assert retired not in MAIN + COMP_H + RECIPE_H, retired
@@ -96,3 +102,6 @@ assert 'QiewerFileCommitTransactionTests' in CMAKE
 assert 'test_file_commit_authority_contract.py' in CMAKE
 
 print('PASS: File commit authority contract')
+
+# Shutdown may diagnose a blocked worker but must not kill the user's app.
+assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN

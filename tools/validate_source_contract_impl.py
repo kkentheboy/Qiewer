@@ -1069,9 +1069,10 @@ def main() -> int:
             "bool sequenceProxy = false",
             "PrefetchInFlightSatisfies",
         ), failures)
-    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp or \
-            "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" not in main_cpp:
-        failures.append("bounded Windows decoder shutdown/cancellation guard is missing")
+    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp:
+        failures.append("Windows decoder shutdown/cancellation guard is missing")
+    if "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" in main_cpp:
+        failures.append("shutdown watchdog must not terminate the application with active file recovery duties")
     if "TerminateProcess(GetCurrentProcess(), 0u)" in main_cpp:
         failures.append("shutdown watchdog can still fake a successful normal exit")
     load_current_4510 = extract_function(main_cpp, "void LoadCurrent(")

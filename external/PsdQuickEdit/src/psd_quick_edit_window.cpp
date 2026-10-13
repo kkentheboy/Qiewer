@@ -6997,6 +6997,18 @@ void SaveDocument() {
     if (!GetSaveFileNameW(&ofn)) return;
 
     const std::filesystem::path target(fileBuf);
+    const DWORD targetAttributes = GetFileAttributesW(target.c_str());
+    const DWORD targetError = targetAttributes == INVALID_FILE_ATTRIBUTES
+        ? GetLastError() : ERROR_SUCCESS;
+    // "Save Copy" cannot silently become a second overwrite operation. An
+    // existing path includes the original PSD and its hardlink aliases.
+    if (targetAttributes != INVALID_FILE_ATTRIBUTES ||
+        (targetError != ERROR_FILE_NOT_FOUND && targetError != ERROR_PATH_NOT_FOUND)) {
+        MessageBoxW(g_hwnd,
+            L"保存副本不能安全覆盖已有文件。请选择一个尚未使用的新文件名。",
+            L"PSD 保存目标冲突", MB_OK | MB_ICONWARNING);
+        return;
+    }
     const std::filesystem::path temp = TransactionTempPath(target);
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
@@ -7029,15 +7041,10 @@ void SaveDocument() {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
-            bool replaced = false;
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                        REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
-            }
-            if (!replaced) {
-                replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-            }
+            // A non-replacing rename is the publication. The filename can be
+            // claimed while serialization runs, but can never be overwritten.
+            const bool replaced = MoveFileExW(
+                temp.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
             if (!replaced) {
                 const DWORD error = GetLastError();
                 DeleteFileW(temp.c_str());
@@ -7097,6 +7104,9 @@ void SaveOriginalDocument() {
                 throw std::runtime_error("Saved PSD structure verification failed.");
             }
         }
+        PsdFileVersion preparedVersion{};
+        if (!ReadPsdFileVersion(temp.wstring(), preparedVersion))
+            throw std::runtime_error("Saved PSD lacks a stable staged File ID.");
         savePhase = fasticc::PerformanceStage::PsdSavePublish;
         {
             fasticc::ScopedPerformanceStage timing(
@@ -7124,9 +7134,18 @@ void SaveOriginalDocument() {
             }
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
+        PsdFileVersion publishedVersion{};
+        if (!ReadPsdFileVersion(g_openPath, publishedVersion) ||
+            publishedVersion.volumeSerial != preparedVersion.volumeSerial ||
+            publishedVersion.fileId != preparedVersion.fileId ||
+            publishedVersion.bytes != preparedVersion.bytes) {
+            // The pathname may now belong to a third party. Never adopt that
+            // object's version as the next permitted Ctrl+S target.
+            throw std::runtime_error(
+                "Published PSD identity cannot be confirmed; preserve edits and inspect the source.");
+        }
+        g_openVersion = publishedVersion;
         NotifyQuickEditSaved(true);
-        // Reject further overwrite saves if the new source lacks a stable version.
-        ReadPsdFileVersion(g_openPath, g_openVersion);
         // Save is a checkpoint, not the end of the edit session. History and
         // the immutable source baseline remain alive so Undo/Redo can cross the
         // save point without re-applying edits to already-flattened pixels.
@@ -7135,7 +7154,7 @@ void SaveOriginalDocument() {
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
         DeleteFileW(temp.c_str());
-        MessageBoxW(g_hwnd, (L"保存原 PSD 失败，原文件未被替换：\n" + Utf8ToWide(e.what())).c_str(),
+        MessageBoxW(g_hwnd, (L"保存原 PSD 失败或发布结果未确认；磁盘可能已变化，请核对并保留当前编辑：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
 }

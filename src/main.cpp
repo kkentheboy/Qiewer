@@ -59776,11 +59776,15 @@ void StartCustomCompression() {
                 if (!gViewerShutdownCompleted.load(std::memory_order_acquire)) {
                     fasticc::AppendDiagnosticLog(
                         L"SHUTDOWN",
-                        L"watchdog terminating process after safe-boundary timeout; phase=" +
+                        L"watchdog observed stalled shutdown without forced exit; phase=" +
                             std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)) +
                             L"; activeFileCommits=" +
                             std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)));
-                    TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
+                    // This is the user's application, not an owned worker.
+                    // Never terminate it while a file/recovery operation may
+                    // still be outstanding. A stalled close remains diagnosable
+                    // instead of risking truncation of the only source object.
+                    return;
                 }
             });
         } catch (...) {

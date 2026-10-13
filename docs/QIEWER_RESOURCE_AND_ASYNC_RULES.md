@@ -231,9 +231,16 @@ last-moment path replacement remains possible. The Split object-bound staging
 path protects against that replacement but gives Shell a staging pathname,
 which is not the original Recycle Bin restore location. Neither route may be
 reported as fully race-free and native-Restore-correct until the two properties
-are demonstrated together. Watchdog shutdown still has a bounded forced-exit
-fallback; active transaction journaling and crash recovery require further
-work before it can be considered safe under unresponsive filesystem I/O.
+are demonstrated together. The shutdown watchdog no longer forcibly terminates the host after its
+diagnostic deadline: I/O that remains blocked may delay program exit.
+Atomic new-transaction admission and durable crash journals still require
+separate implementation before shutdown is considered fully safe.
+
+PSD Save Copy publishes only a new name and rejects existing targets (including
+source aliases). PSD Ctrl+S now rejects adopting a post-publication pathname
+whose File ID does not match the staged PSD. The current PSD in-place
+ReplaceFileW/fallback publication still lacks an expected-File-ID CAS and needs
+a separate recoverable publication protocol and production race tests.
 
 Publication captures committed file identity from the owned staging file's
 open handle, rather than adopting a later file at the destination path.
