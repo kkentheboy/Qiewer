@@ -37,6 +37,16 @@ struct PdfDocumentSession::Impl {
         return fallback;
     }
 
+    std::shared_ptr<PdfDocumentSessionInProcess> GetFallback() const {
+        std::lock_guard<std::mutex> lock(fallbackMutex);
+        return fallback;
+    }
+
+    std::uint32_t GetPageCount() const {
+        std::lock_guard<std::mutex> lock(fallbackMutex);
+        return pageCount;
+    }
+
     // Atomic adapter.
     std::shared_ptr<PdfDocumentSessionInProcess> EnsureFallback(
         std::wstring& error, const std::atomic<bool>* cancel) {
@@ -104,7 +114,7 @@ std::shared_ptr<PdfDocumentSession> PdfDocumentSession::Open(
 }
 
 std::uint32_t PdfDocumentSession::PageCount() const noexcept {
-    return impl_ ? impl_->pageCount : 0u;
+    return impl_ ? impl_->GetPageCount() : 0u;
 }
 
 const std::wstring& PdfDocumentSession::Path() const noexcept {
@@ -121,12 +131,12 @@ bool PdfDocumentSession::PageDescriptor(
     (void)highPriority;
     out = {};
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->PageDescriptor(pageIndex, out, error, probe, highPriority);
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->PageDescriptor(pageIndex, out, error, probe, highPriority);
     }
 
     const CallStatus remote = PdfWorkerClient::Shared().PageDescriptor(
@@ -158,12 +168,12 @@ bool PdfDocumentSession::RenderPreview(
     (void)highPriority;
     out.reset();
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPreview(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPreview(
             pageIndex, maximumEdge, out, error, probe, highPriority);
     }
 
@@ -203,19 +213,20 @@ bool PdfDocumentSession::RenderPreviewBatch(
         error = L"PDF 文档会话不可用";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPreviewBatch(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPreviewBatch(
             pageIndices, maximumEdge, out, descriptors, error, probe);
     }
 
     out.reserve(pageIndices.size());
     if (descriptors) descriptors->reserve(pageIndices.size());
+    const std::uint32_t totalPages = impl_->GetPageCount();
     for (const auto pageIndex : pageIndices) {
         if (probe()) {
             error = L"已取消";
             return false;
         }
-        if (pageIndex >= impl_->pageCount) continue;
+        if (pageIndex >= totalPages) continue;
         PdfPageDescriptor descriptor{};
         const CallStatus descStatus = PdfWorkerClient::Shared().PageDescriptor(
             impl_->path, pageIndex, descriptor, error, probe, 0u);
@@ -267,12 +278,12 @@ bool PdfDocumentSession::RenderPng(
     std::uint32_t targetDpi, std::wstring& error,
     const PdfCancellationProbe& probe) {
     error.clear();
-    if (!impl_ || pageIndex >= impl_->pageCount) {
+    if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
     }
     const CallStatus remote = PdfWorkerClient::Shared().RenderPng(
         impl_->path, pageIndex, outputPath, targetDpi, error, probe, 0u);
@@ -305,8 +316,8 @@ bool PdfDocumentSession::RenderPagesPng(
         error = L"PDF 文档会话不可用";
         return false;
     }
-    if (impl_->fallback) {
-        return impl_->fallback->RenderPagesPng(
+    if (auto fallback = impl_->GetFallback()) {
+        return fallback->RenderPagesPng(
             pagesAndOutputs, targetDpi, error, probe, progress);
     }
 
