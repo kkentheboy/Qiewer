@@ -617,6 +617,10 @@ require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
         'DrawFocusRect(item->hDC, &rect)' in main and
         'SetFocus(modeHelpButton_)' in main,
         'mode help needs an accessible tab-stop and Enter/Space button owner')
+require('void HideModeGuidanceHelpControl()' in main and
+        'if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);' in main and
+        main.count('HideModeGuidanceHelpControl();') >= 5,
+        'hidden mode help button must retire child keyboard focus')
 help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void EnsureUiFeedbackTickerRunning()')
 require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
         'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
