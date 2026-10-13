@@ -17944,6 +17944,11 @@ void RefreshUiFeedbackTicker() {
             show(customCropConfirmButton_, true);
             show(customCropCancelButton_, true);
             if (!customCompressionCrop_) {
+                // Crop owns an early-return toolbar path. Reserve the narrow
+                // gap after help for its Open action, outside the crop controls.
+                show(openButton_, true);
+                place(openButton_, static_cast<int>(std::lround(panel.left + UiF(56.0f))),
+                    rowY, buttonSize, buttonSize);
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
                         cropPixelHeightEdit_}) show(control, true);
                 SetControlTextIfChanged(customCropConfirmButton_, L"确认裁剪");
@@ -18505,6 +18510,9 @@ void RefreshUiFeedbackTicker() {
                 break;
 
             case fasticc::ToolbarLayoutMode::Crop:
+                // Dedicated Crop layout returns before the common browse rail.
+                // Keep Open here (not only in that unreachable shared branch).
+                if (!customCompressionCrop_) add(kButtonOpen);
                 add(kButtonCropAspectMenu, !customCompressionCrop_);
                 add(kButtonCropAspectLock, !customCompressionCrop_, cropAspectLock_);
                 add(kButtonCustomCropCancel);
