@@ -18045,19 +18045,28 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (normal) {
+            const bool cropToolbar = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
             for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, thumbnailListButton_, saveButton_,
                     buttons_[0], buttons_[1], buttons_[2], buttons_[3], operationsButton_, autoOptimizeButton_}) {
                 show(control, true);
             }
+            // Crop reused this browse rail before PR66. Only true Normal drops
+            // the shared Open HWND and slot; Crop retains its original entry.
+            if (cropToolbar) show(openButton_, true);
             const int optimizeWidth = Ui(52);
             const int operationWidth = Ui(52);
             const int optimizeStrengthGap = Ui(2);
             // Preserve the retired strength-control slot as inert spacing so cleanup cannot shift accepted toolbar geometry.
-            const int rowWidth = buttonSize * 9 + gap * 6 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize;
+            const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
+                gap * (cropToolbar ? 7 : 6) + groupGap * 3 + operationWidth +
+                gap + optimizeWidth + optimizeStrengthGap + buttonSize;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
+            if (cropToolbar) {
+                place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+            }
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
             for (std::size_t index = 0; index < 4; ++index) {
