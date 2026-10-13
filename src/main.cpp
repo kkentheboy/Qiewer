@@ -10504,6 +10504,7 @@ private:
                 // the FullEditor rail, PDF selection and OCR pointer owners.
                 if (HandleModeGuidanceClick(x, y)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
+                    SetCapture(hwnd_); // retain the matching mouse-up after leaving the popup
                     return 0;
                 }
                 if (HandleEditHistoryClick(x, y)) return 0;
@@ -10644,6 +10645,7 @@ private:
             case WM_LBUTTONUP: {
                 if (modeGuidanceConsumedMainMouseDown_) {
                     modeGuidanceConsumedMainMouseDown_ = false;
+                    if (GetCapture() == hwnd_) ReleaseCapture();
                     return 0; // popup consumed both halves of this pointer click
                 }
                 const int x = GET_X_LPARAM(lParam);
@@ -10661,6 +10663,7 @@ private:
             }
 
             case WM_CAPTURECHANGED: {
+                modeGuidanceConsumedMainMouseDown_ = false;
                 CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
                 normalThumbnailSimilarityRerankPending_ = false;
