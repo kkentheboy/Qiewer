@@ -32772,6 +32772,18 @@ void RefreshUiFeedbackTicker() {
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
+        // F1 opens manual guidance only if the user has not bound F1 to
+        // another action. Text, IME, and context popup routing retain priority.
+        if (key == VK_F1 && settings_.showModeHelpButton &&
+            routeOwner != fasticc::KeyRouteOwner::TextEntry &&
+            routeOwner != fasticc::KeyRouteOwner::ContextPopup &&
+            fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) ==
+                fasticc::ShortcutAction::None &&
+            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
+            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
+            if (HandleModeGuidanceClick(hx, hy)) return;
+        }
         if (routeOwner == fasticc::KeyRouteOwner::CompareMode ||
             routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) {
             POINT pointer{};

@@ -343,6 +343,7 @@ struct SettingsWindowState {
     bool thumbnailCheckBusy = false;
     std::shared_ptr<SettingsAsyncState> async = std::make_shared<SettingsAsyncState>();
     int scrollY = 0;
+    int scrollX = 0; // right-content horizontal fallback for narrow work areas
     int activeTab = 0;
     bool tabVisibilityInitialized = false;
     int creationTab = 0;
@@ -733,7 +734,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             }
         }
 
-        const int xPx = ScaleForSettings(state, logicalX);
+        const int xPx = ScaleForSettings(state, logicalX) - (tab >= 0 ? state.scrollX : 0);
         int yPx = ScaleForSettings(state, logicalY);
         const int widthPx = ScaleForSettings(state, logicalWidth);
         const int heightPx = ScaleForSettings(state, logicalHeight);
@@ -890,7 +891,40 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
     info.nPos = state.scrollY;
     SetScrollInfo(state.hwnd, SB_VERT, &info, TRUE);
     ShowScrollBar(state.hwnd, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
+
+    // Keep the left navigation fixed. If the available content viewport is
+    // narrower than 696 DIP, make offscreen controls reachable rather than
+    // silently clipping their input and Save/Cancel workflow.
+    const int visibleWidth = std::max(1, static_cast<int>(client.right) -
+        ScaleForSettings(state, 184 + 16));
+    const int fullWidth = ScaleForSettings(state, 696);
+    const int maxHorizontal = std::max(0, fullWidth - visibleWidth);
+    state.scrollX = std::clamp(state.scrollX, 0, maxHorizontal);
+    SCROLLINFO horizontal{};
+    horizontal.cbSize = sizeof(horizontal);
+    horizontal.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    horizontal.nMin = 0;
+    horizontal.nMax = std::max(0, fullWidth - 1);
+    horizontal.nPage = static_cast<UINT>(visibleWidth);
+    horizontal.nPos = state.scrollX;
+    SetScrollInfo(state.hwnd, SB_HORZ, &horizontal, TRUE);
+    ShowScrollBar(state.hwnd, SB_HORZ, maxHorizontal > 0 ? TRUE : FALSE);
     if (relayout) LayoutSettingsControls(state);
+}
+
+void ScrollSettingsHorizontalTo(SettingsWindowState& state, int position) {
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int visibleWidth = std::max(1, static_cast<int>(client.right) -
+        ScaleForSettings(state, 184 + 16));
+    const int maxHorizontal = std::max(0, ScaleForSettings(state, 696) - visibleWidth);
+    const int next = std::clamp(position, 0, maxHorizontal);
+    if (next == state.scrollX) return;
+    state.scrollX = next;
+    UpdateSettingsScrollInfo(state, false);
+    LayoutSettingsControls(state, false);
+    RECT dirty{ScaleForSettings(state, 170), 0, client.right, client.bottom};
+    RedrawWindow(state.hwnd, &dirty, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void ScrollSettingsTo(SettingsWindowState& state, int position) {
@@ -1024,9 +1058,9 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
         const int cardExtraX = section.width >= 600 ? extraX : 0;
         const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
         RECT card{
-            ScaleForSettings(state, section.x),
+            ScaleForSettings(state, section.x) - state.scrollX,
             ScaleForSettings(state, SettingsCardY(section)) - state.scrollY,
-            ScaleForSettings(state, section.x + section.width + cardExtraX),
+            ScaleForSettings(state, section.x + section.width + cardExtraX) - state.scrollX,
             ScaleForSettings(state, SettingsCardY(section) + section.height + cardExtraY) - state.scrollY};
         HPEN border = CreatePen(PS_SOLID, 1, RGB(226, 220, 214));
         HGDIOBJ oldBrush = SelectObject(dc, state.cardBackground);
@@ -2244,6 +2278,26 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             UpdateSettingsScrollInfo(*state, true);
             return 0;
 
+        case WM_HSCROLL: {
+            if (lParam != 0) break; // native child owns its own scrolling
+            SCROLLINFO info{};
+            info.cbSize = sizeof(info);
+            info.fMask = SIF_ALL;
+            GetScrollInfo(hwnd, SB_HORZ, &info);
+            int next = state->scrollX;
+            switch (LOWORD(wParam)) {
+                case SB_LINELEFT: next -= ScaleForSettings(*state, 32); break;
+                case SB_LINERIGHT: next += ScaleForSettings(*state, 32); break;
+                case SB_PAGELEFT: next -= static_cast<int>(info.nPage); break;
+                case SB_PAGERIGHT: next += static_cast<int>(info.nPage); break;
+                case SB_THUMBTRACK:
+                case SB_THUMBPOSITION: next = info.nTrackPos; break;
+                default: return 0;
+            }
+            ScrollSettingsHorizontalTo(*state, next);
+            return 0;
+        }
+
         case WM_VSCROLL: {
             SCROLLINFO info{};
             info.cbSize = sizeof(info);
@@ -2491,7 +2545,7 @@ SettingsDialogResult ShowSettingsDialog(
         WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
         kSettingsClassName,
         L"Qiewer 设置",
-        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_CLIPCHILDREN,
+        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
         x,
         y,
         width,
