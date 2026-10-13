@@ -30711,6 +30711,27 @@ void RefreshUiFeedbackTicker() {
         return label + L"按键 " + std::to_wstring(key);
     }
 
+    std::wstring ModeGuidanceBoundAction(
+        fasticc::ShortcutAction action, fasticc::ShortcutContext context) const {
+        if (!fasticc::ShortcutActionAllowed(action, context)) return {};
+        for (const auto& definition : fasticc::kShortcutDefinitions) {
+            if (definition.action != action) continue;
+            const auto binding = settings_.*definition.member;
+            if (fasticc::ResolveConfiguredShortcut(settings_, binding) != action) return {};
+            return ModeGuidanceShortcutLabel(binding);
+        }
+        return {};
+    }
+
+    std::wstring ModeGuidanceFixedAction(
+        std::uint16_t binding, fasticc::ShortcutContext context,
+        fasticc::ShortcutAction action) const {
+        if (fasticc::ResolveConfiguredShortcut(settings_, binding) !=
+            fasticc::ShortcutAction::None) return {};
+        return fasticc::FixedShortcutFallback(binding, context) == action
+            ? ModeGuidanceShortcutLabel(binding) : std::wstring{};
+    }
+
     void DrawModeGuidanceOverlay() {
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
         if (!settings_.showModeHelpButton) {
@@ -30752,29 +30773,57 @@ void RefreshUiFeedbackTicker() {
             // comparison. Its only inspection shortcut is the D hold preview.
             hint = L"按住 D — 差异热力图";
         } else if (IsCompareVisualMode()) {
-            hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
+            hint = L"按住 D 查看差异 — 拖拽调整当前窗格\n左/右切换图片，Ctrl+方向键切换原图组";
+            const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                fasticc::ShortcutContext::Compare);
+            const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                fasticc::ShortcutContext::Compare);
+            if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
+            if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+            hint += L"\nEsc 退出对比";
         } else if (SequenceActive() || IsSequenceWorkspace()) {
-            hint = L"Space 播放 / 暂停 — Home / End 第一帧 / 最后一帧\n← / → 逐帧步进 — 调节下方 FPS 控制播放速率\n" +
-                ModeGuidanceShortcutLabel(settings_.shortcutOpen) + L" 打开序列 — Esc 退出";
+            hint = L"Space 播放/暂停 — Home/End 跳转首/末帧\n方向键逐帧浏览 — 工具栏调整 FPS";
+            const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
+                fasticc::ShortcutContext::Sequence);
+            const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
+                fasticc::ShortcutContext::Sequence);
+            if (!previous.empty()) hint += L"\n" + previous + L" 上一帧";
+            if (!next.empty()) hint += L" — " + next + L" 下一帧";
+            hint += L"\n通过序列工具栏的打开按钮选择文件 — Esc 退出";
         } else if (pdfRuntime_.DocumentActive()) {
             hint = pdfRuntime_.PageSelectionActive()
                 ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
-                : L"上一页 / 下一页 — " + ModeGuidanceShortcutLabel(settings_.shortcutFit) +
-                    L" 适应窗口 — " + ModeGuidanceShortcutLabel(settings_.shortcutActual) +
-                    L" 实际大小\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+                : L"工具栏上一页/下一页 — 查看与搜索 PDF 内容\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+            if (!pdfRuntime_.PageSelectionActive()) {
+                const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                    fasticc::ShortcutContext::Pdf);
+                const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                    fasticc::ShortcutContext::Pdf);
+                if (!fit.empty()) hint += L"\n" + fit + L" 适应窗口";
+                if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+            }
         } else if (FullEditorVisible()) {
-            hint = L"左侧工具栏切换工具 — 右侧属性栏调整参数\nCtrl+Z 撤销 — Ctrl+Shift+Z 重做\nCtrl+S 保存 — Ctrl+Shift+S 保存副本 — Esc 退出";
+            hint = L"左侧工具栏切换工具 — 右侧属性栏调整参数\n通过历史面板撤销/重做；使用原生保存/保存副本按钮提交\nEsc 按编辑器当前状态取消或退出";
         } else if (workspaceMode_ == WorkspaceMode::Normal) {
             const wchar_t* wheel = settings_.wheelBehavior == 1
                 ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
-            hint = std::wstring(L"方向键浏览 / 拖拽漫游 / ") + wheel +
-                L"\n" + ModeGuidanceShortcutLabel(settings_.shortcutFit) + L" 适应窗口 — " +
-                ModeGuidanceShortcutLabel(settings_.shortcutActual) + L" 实际大小 — " +
-                ModeGuidanceShortcutLabel(settings_.shortcutFullscreen) + L" 全屏\n" +
-                ModeGuidanceShortcutLabel(settings_.shortcutOpen) + L" 打开 — " +
-                ModeGuidanceShortcutLabel(settings_.shortcutSave) + L" 保存 — " +
-                ModeGuidanceShortcutLabel(settings_.shortcutCopy) +
-                L" 复制\nC 快速裁剪 — Space 播放序列帧 — 右键手势对比";
+            hint = std::wstring(L"方向键浏览 / 拖拽漫游 / ") + wheel;
+            const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
+                if (!binding.empty()) {
+                    hint += L"\n" + binding + L" " + action;
+                }
+            };
+            const auto context = fasticc::ShortcutContext::Normal;
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Open, context), L"打开");
+            if (CurrentOperationGate().CanCommit().allowed)
+                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Save, context), L"保存");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Copy, context), L"复制");
+            append(ModeGuidanceFixedAction(fasticc::MakeShortcutBinding('C'), context,
+                fasticc::ShortcutAction::QuickCrop), L"快速裁剪");
+            hint += L"\n启用右键手势时可从单图进入对比";
         }
 
         if (hint.empty()) {
