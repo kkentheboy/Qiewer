@@ -22150,6 +22150,12 @@ void RefreshUiFeedbackTicker() {
             HBRUSH frameBrush = CreateSolidBrush(hovered ? RGB(197, 137, 78) : RGB(112, 118, 116));
             FrameRect(item->hDC, &swatch, frameBrush);
             DeleteObject(frameBrush);
+        } else if (id == kButtonModeGuidanceHelp) {
+            // Keep the native BUTTON text as its accessible name while the
+            // owner-drawn icon matches the visible '?' affordance in the plan.
+            RECT textRect = rect;
+            DrawTextW(item->hDC, L"?", 1, &textRect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         } else if (caption[0] == L'\0') {
             DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
         } else {
@@ -30712,12 +30718,13 @@ void RefreshUiFeedbackTicker() {
             IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y))) {
             return true;
         }
-        if (modeGuidancePopupOpen_) {
+        if (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) {
+            // The closing visual still occupies an input surface. Prevent a
+            // pointer press from reaching Save/Confirm/navigation until that
+            // surface has fully faded and released its input lease.
+            const bool fading = modeGuidancePopupAnimating_;
             CloseModeGuidancePopup();
-            if (IsDangerousActionClick(x, y)) {
-                return true;
-            }
-            return false;
+            return fading || IsDangerousActionClick(x, y);
         }
         return false;
     }
