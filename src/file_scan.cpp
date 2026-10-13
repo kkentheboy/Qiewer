@@ -1656,6 +1656,8 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
+        asset.casePolicy = casePolicy;
+        asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);
         const auto raw = rawByStem.find(stemKey(display));
         if (raw != rawByStem.end() && IsPreferredRaster(display)) asset.rawPath = raw->second;
         else if (IsRaw(display)) asset.rawPath = display;
@@ -1918,6 +1920,8 @@ FolderScanSnapshot ScanImageFolder(
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
         asset.displayPath = display;
+        asset.casePolicy = casePolicy;
+        asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);
         const LogicalPathKey stem = stemKey(display);
         const auto raw = rawByStem.find(stem);
         if (raw != rawByStem.end() && IsPreferredRaster(display)) {

@@ -13,6 +13,8 @@ namespace fasticc {
 struct PhotoAsset {
     std::wstring displayPath;
     std::wstring rawPath;
+    LogicalPathKey displayKey;
+    PathCasePolicy casePolicy = PathCasePolicy::Unknown;
 };
 
 struct FolderFileFingerprint {

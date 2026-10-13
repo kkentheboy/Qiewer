@@ -115,8 +115,25 @@ PathCasePolicy QueryFolderPathCasePolicy(const std::wstring& directory) noexcept
                 (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u;
             const bool known = GetFileInformationByHandleEx(handle, FileCaseSensitiveInfo,
                 &info, static_cast<DWORD>(sizeof(info))) != FALSE;
+            // FAT-family volumes do not have NTFS directory case-sensitive
+            // flags. The unsupported information class does not make their
+            // ordinary JPG/RAW companion matching ambiguous.
+            bool knownInsensitiveFat = false;
+            if (!known && regularDirectory) {
+                wchar_t filesystemName[32]{};
+                if (GetVolumeInformationByHandleW(
+                        handle, nullptr, 0u, nullptr, nullptr, nullptr,
+                        filesystemName, static_cast<DWORD>(sizeof(filesystemName) / sizeof(filesystemName[0])))) {
+                    knownInsensitiveFat = _wcsicmp(filesystemName, L"exFAT") == 0 ||
+                        _wcsicmp(filesystemName, L"FAT32") == 0 ||
+                        _wcsicmp(filesystemName, L"FAT") == 0;
+                }
+            }
             CloseHandle(handle);
-            if (!known || !regularDirectory) return PathCasePolicy::Unknown;
+            if (!regularDirectory) return PathCasePolicy::Unknown;
+            if (!known) {
+                return knownInsensitiveFat ? PathCasePolicy::Insensitive : PathCasePolicy::Unknown;
+            }
             if ((info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0u) return PathCasePolicy::Sensitive;
             const auto parent = path.parent_path();
             if (parent.empty() || parent == path) break;
