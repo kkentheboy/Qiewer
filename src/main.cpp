@@ -10499,9 +10499,13 @@ private:
             case WM_LBUTTONDOWN: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+                modeGuidanceConsumedMainMouseDown_ = false;
                 // Main-window guidance is a read-only overlay. Route its hit before
                 // the FullEditor rail, PDF selection and OCR pointer owners.
-                if (HandleModeGuidanceClick(x, y)) return 0;
+                if (HandleModeGuidanceClick(x, y)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    return 0;
+                }
                 if (HandleEditHistoryClick(x, y)) return 0;
                 if (EditorChromeContainsPoint(x, y)) return 0;
                 if (ocrBoxSelectionActive_) {
@@ -10638,6 +10642,10 @@ private:
             }
 
             case WM_LBUTTONUP: {
+                if (modeGuidanceConsumedMainMouseDown_) {
+                    modeGuidanceConsumedMainMouseDown_ = false;
+                    return 0; // popup consumed both halves of this pointer click
+                }
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 if (DispatchPointerInteractionUp(x, y)) return 0;
@@ -62405,6 +62413,7 @@ private:
     HWND sequenceLoopButton_ = nullptr;
     HWND modeHelpButton_ = nullptr;
     HWND modeHelpConsumedMouseButton_ = nullptr;
+    bool modeGuidanceConsumedMainMouseDown_ = false;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
