@@ -749,3 +749,8 @@ Target presentation consumes it through the ordinary entry/eligibility checks.
 ### Object-bound recycle staging recovery intent (PR67)
 
 `FileCommitTransaction::RecycleSource` now flushes a `.qiewer_recycle_*.staging.journal` record naming the original path, staging path and stable identity BEFORE renaming the real source handle. Callback success only discharges this journal when the exact staged pathname is missing; a different object at that name is an unresolved outcome rather than proof of recycling. A successful no-overwrite rollback removes the record, while an occupied/unknown/failed rollback keeps it alongside the staging object for investigation. These files are recovery responsibilities and MUST NOT be removed by PID or age. The journal is not yet automatically replayed when Qiewer restarts, and native Explorer Restore behavior still requires isolated Windows verification.
+
+
+### File-commit shutdown admission (PR67)
+
+ViewerApp file-commit count and close admission now synchronize through `fileCommitAdmissionMutex_`: close sets `shuttingDown_` under this lock; a physical commit activity obtains that lock before registering and refuses new activity after closing begins. Registered activities release their count only after leaving the sensitive scope. The deleted-file Undo worker also registers before potentially publishing restored members. Existing watchdog remains diagnostic and never forcibly kills the host. This does not yet establish every PSD/AI/Split producer's closure boundary, nor replace native >62-second commit/shutdown race and failed-post tests; T06 remains partial pending that evidence.

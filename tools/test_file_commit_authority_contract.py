@@ -114,6 +114,9 @@ print('PASS: File commit authority contract')
 
 # Shutdown may diagnose a blocked worker but must not kill the user's app.
 assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN
+assert 'std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_)' in MAIN
+assert 'if (!commitActivity.Allowed() || cancelled()) result->error = ERROR_CANCELLED;' in MAIN
+assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source))' in MAIN
 
 # PDF fallback opens its local backend outside the session mutex and prevents
 # a recursive open from acquiring the same in-flight gate.

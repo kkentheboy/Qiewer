@@ -1919,17 +1919,24 @@ bool QueryFileQuickFingerprint(const std::wstring& path, std::uint64_t& fingerpr
 
 class FileCommitActivity final {
 public:
-    explicit FileCommitActivity(std::atomic<unsigned int>& counter) noexcept
+    FileCommitActivity(std::atomic<unsigned int>& counter,
+        std::atomic_bool& closing, std::mutex& admission) noexcept
         : counter_(counter) {
+        // New commits and closing admission share one synchronization domain.
+        std::lock_guard<std::mutex> lock(admission);
+        if (closing.load(std::memory_order_acquire)) return;
         counter_.fetch_add(1u, std::memory_order_acq_rel);
+        allowed_ = true;
     }
     ~FileCommitActivity() {
-        counter_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (allowed_) counter_.fetch_sub(1u, std::memory_order_acq_rel);
     }
+    bool Allowed() const noexcept { return allowed_; }
     FileCommitActivity(const FileCommitActivity&) = delete;
     FileCommitActivity& operator=(const FileCommitActivity&) = delete;
 private:
     std::atomic<unsigned int>& counter_;
+    bool allowed_ = false;
 };
 
 
@@ -7133,7 +7140,10 @@ public:
         ShutdownResourceBudgetOwners();
         progressiveDraftMailbox_.Close();
         explorerOrderMailbox_.Close();
-        shuttingDown_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_);
+            shuttingDown_.store(true, std::memory_order_release);
+        }
         StopOwnerCompletionTimer();
         CloseN09AsyncMailboxes();
         if (aiElementEditWindow_ && IsWindow(aiElementEditWindow_)) {
@@ -10776,7 +10786,10 @@ private:
                     RememberCurrentPathForNextSession();
                     ClearTemporaryGroupOnFinalCloseIfNeeded();
                 }
-                shuttingDown_.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_);
+                    shuttingDown_.store(true, std::memory_order_release);
+                }
                 restorePreviewMailbox_.Close();
                 progressiveDraftMailbox_.Close();
                 explorerOrderMailbox_.Close();
@@ -47085,7 +47098,11 @@ void RefreshUiFeedbackTicker() {
         std::wstring* errorMessage = nullptr,
         const FileIdentityRecord* expectedIdentity = nullptr,
         FileIdentityRecord* committedIdentity = nullptr) {
-        FileCommitActivity commitActivity(activeFileCommitCount_);
+        FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+        if (!commitActivity.Allowed()) {
+            if (errorMessage) *errorMessage = L"关闭中，禁止开始新的原件提交。";
+            return false;
+        }
         const fasticc::FileCommitPublishResult result =
             fasticc::FileCommitTransaction::ReplaceSource(
                 original, temporary, expectedIdentity, preserveTimes);
@@ -48565,11 +48582,13 @@ void RefreshUiFeedbackTicker() {
                     result->record = std::move(*pendingRecord);
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
+                    FileCommitActivity commitActivity(
+                        activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
                     auto cancelled = [this, generation]() {
                         return shuttingDown_.load(std::memory_order_acquire) ||
                             deletedAssetUndoGeneration_.load(std::memory_order_acquire) != generation;
                     };
-                    if (cancelled()) result->error = ERROR_CANCELLED;
+                    if (!commitActivity.Allowed() || cancelled()) result->error = ERROR_CANCELLED;
                     for (const auto& entry : result->record.files) {
                         if (result->error != ERROR_SUCCESS) break;
                         const auto done = std::find_if(result->record.restoredIdentities.begin(),
@@ -49039,7 +49058,11 @@ void RefreshUiFeedbackTicker() {
             !snapshot.replacementPath.empty() && !snapshot.originalPath.empty();
         std::wstring restoredDiskPath;
         if (hasBackup || hasReplacement) {
-            FileCommitActivity commitActivity(activeFileCommitCount_);
+            FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+            if (!commitActivity.Allowed()) {
+                undoStack_.push_back(std::move(snapshot));
+                return;
+            }
             const std::wstring guardPath = hasReplacement
                 ? snapshot.replacementPath : snapshot.originalPath;
             if (hasBackup && !snapshot.originalRemovedByCommit &&
@@ -49703,7 +49726,11 @@ void RefreshUiFeedbackTicker() {
             if (errorMessage) *errorMessage = L"保存请求在提交前已取消。";
             return false;
         }
-        FileCommitActivity commitActivity(activeFileCommitCount_);
+        FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+        if (!commitActivity.Allowed()) {
+            if (errorMessage) *errorMessage = L"关闭中，禁止新写盘提交。";
+            return false;
+        }
         const fasticc::FileCommitPublishResult publish = replacementIdentity
             ? fasticc::FileCommitTransaction::ReplaceSource( path, temporary, replacementIdentity, false)
             : fasticc::FileCommitTransaction::PublishNew(temporary, path);
@@ -50309,8 +50336,8 @@ void RefreshUiFeedbackTicker() {
                         source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
                     result.warning = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
-                    FileCommitActivity commitActivity(activeFileCommitCount_);
-                    if (MovePathToRecycleBin(source)) {
+                    FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                    if (commitActivity.Allowed() && MovePathToRecycleBin(source)) {
                         result.sourceRecycledAfterConversion = true;
                         SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
                     } else {
@@ -51147,8 +51174,8 @@ void RefreshUiFeedbackTicker() {
                     sourceChangedAfterSave = true;
                     saveStatusWarning_ = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
-                    FileCommitActivity commitActivity(activeFileCommitCount_);
-                    sourceRecycled = MovePathToRecycleBin(source);
+                    FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                    sourceRecycled = commitActivity.Allowed() && MovePathToRecycleBin(source);
                 }
                 if (sourceRecycled) {
                     SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
@@ -55880,9 +55907,10 @@ void StartCustomCompression() {
             committed = ReplaceOriginalFile(
                 source, temporary, false, &error, &backupIdentity);
         } else {
-            FileCommitActivity commitActivity(activeFileCommitCount_);
-            const fasticc::FileCommitPublishResult publish =
-                fasticc::FileCommitTransaction::PublishNew(temporary, finalPath);
+            FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+            const fasticc::FileCommitPublishResult publish = commitActivity.Allowed()
+                ? fasticc::FileCommitTransaction::PublishNew(temporary, finalPath)
+                : fasticc::FileCommitPublishResult{};
             if (!publish.committed) {
                 error = publish.error;
             } else {
@@ -62903,6 +62931,7 @@ private:
     std::atomic_bool shutdownWatchdogArmed_{false};
     std::atomic<unsigned int> shutdownPhase_{0u};
     std::atomic<unsigned int> activeFileCommitCount_{0u};
+    std::mutex fileCommitAdmissionMutex_;
     std::thread shutdownWatchdogThread_;
     std::mutex shutdownWatchdogMutex_;
     std::condition_variable shutdownWatchdogCondition_;
