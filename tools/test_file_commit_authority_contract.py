@@ -87,6 +87,7 @@ psd_copy = psd[psd.index('void SaveDocument()'):psd.index('void SaveOriginalDocu
 assert 'ReplaceFileW(' not in psd_copy
 assert 'MOVEFILE_REPLACE_EXISTING' not in psd_copy
 assert 'targetAttributes != INVALID_FILE_ATTRIBUTES' in psd_copy
+assert 'PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion)' in psd_copy
 assert 'FileCommitTransaction::ReplaceSource(' in psd_save
 assert 'PsdVersionFromCommittedIdentity(published.committedIdentity)' in psd_save
 assert 'AppendDiagnosticLog(L"PSD_RECOVERY", failure)' in psd_save
