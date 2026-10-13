@@ -7164,7 +7164,7 @@ void SaveOriginalDocument() {
                 // A failed multi-step publication can leave the original in
                 // its durable .recovery path. Show the transaction's precise
                 // recovery instructions, not only a generic Win32 error code.
-                fasticc::EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
+                EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
                 const std::wstring failure = published.error.empty()
                     ? L"PSD 原件提交失败；暂存副本已保留，请核对文件位置。"
                     : published.error;
