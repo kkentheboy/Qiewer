@@ -49084,43 +49084,32 @@ void RefreshUiFeedbackTicker() {
                 // original. The checkpoint is retained until the publish succeeds.
                 const std::wstring restoreStage =
                     BuildSiblingTemporaryPath(snapshot.originalPath, L".undo");
-                const HANDLE backupReadLease = CreateFileW(
-                    snapshot.backupPath.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-                if (backupReadLease == INVALID_HANDLE_VALUE) {
-                    restored = false;
-                } else {
-                    const FileIdentityRecord backupBefore = fasticc::QueryFileHandleIdentity(backupReadLease);
-                    restored = backupBefore.valid &&
-                        CopyFileW(snapshot.backupPath.c_str(), restoreStage.c_str(), TRUE) != FALSE;
-                    DWORD error = restored ? ERROR_SUCCESS : GetLastError();
-                    if (restored) {
-                        const FileIdentityRecord stagedIdentity = QueryFileIdentity(restoreStage);
-                        const FileIdentityRecord backupAfter = fasticc::QueryFileHandleIdentity(backupReadLease);
-                        restored = stagedIdentity.valid &&
-                            stagedIdentity.fileSize == backupBefore.fileSize &&
-                            SameFileIdentity(backupBefore, backupAfter);
-                        if (!restored) error = ERROR_INVALID_DATA;
+                // RestoreCheckpointNew copies the actual checkpoint HANDLE;
+                // reopening backupPath through CopyFileW reintroduced a path
+                // race even while another handle appeared protected.
+                const fasticc::FileCommitPublishResult prepared =
+                    fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                        snapshot.backupPath, restoreStage);
+                restored = prepared.committed &&
+                    prepared.committedIdentity.valid &&
+                    prepared.committedIdentity.hasStableFileId;
+                DWORD error = prepared.errorCode;
+                if (restored) {
+                    const fasticc::FileCommitPublishResult published =
+                        snapshot.originalRemovedByCommit
+                            ? fasticc::FileCommitTransaction::PublishNew(
+                                restoreStage, snapshot.originalPath)
+                            : fasticc::FileCommitTransaction::ReplaceSource(
+                                snapshot.originalPath, restoreStage,
+                                &snapshot.committedIdentity, false);
+                    restored = published.committed;
+                    if (!restored) {
+                        error = published.errorCode != ERROR_SUCCESS
+                            ? published.errorCode : ERROR_GEN_FAILURE;
                     }
-                    CloseHandle(backupReadLease);
-                    if (restored) {
-                        const fasticc::FileCommitPublishResult published =
-                            snapshot.originalRemovedByCommit
-                                ? fasticc::FileCommitTransaction::PublishNew(
-                                    restoreStage, snapshot.originalPath)
-                                : fasticc::FileCommitTransaction::ReplaceSource(
-                                    snapshot.originalPath, restoreStage,
-                                    &snapshot.committedIdentity, false);
-                        restored = published.committed;
-                        if (!restored) {
-                            error = published.errorCode != ERROR_SUCCESS
-                                ? published.errorCode : ERROR_GEN_FAILURE;
-                        }
-                    } else if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) {
-                        DeleteFileW(restoreStage.c_str());
-                    }
-                    if (!restored) SetLastError(error);
                 }
+                if (!restored) SetLastError(error);
+
             } else if (!hasReplacement &&
                 GetFileAttributesW(snapshot.originalPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 restored = false;

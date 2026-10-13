@@ -43,6 +43,8 @@ assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compress
 # replacement. A backup must never CopyFile directly into an existing original.
 undo = block('void UndoLastEdit(', 'std::vector<std::wstring> PhotoAssetPaths(')
 assert 'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")' in undo
+assert 'FileCommitTransaction::RestoreCheckpointNew(' in undo
+assert 'CopyFileW(snapshot.backupPath.c_str(), restoreStage.c_str()' not in undo
 assert 'FileCommitTransaction::ReplaceSource(' in undo
 assert 'FileCommitTransaction::PublishNew(' in undo
 assert 'snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE' not in undo
