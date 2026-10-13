@@ -522,6 +522,32 @@
         SetWindowTextW(thumbnailSearchEdit_, L"late draft");
         key(thumbnailSearchEdit_, VK_ESCAPE);
         check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_, L"final draft retired before actual timer interval");
+        // PR66: exercise the real owner-draw BUTTON WndProc instead of only
+        // checking WM_COMMAND source strings. A down/up pair under guidance
+        // must be consumed before any Save/Confirm action is generated.
+        normalThumbnailBrowserState_.Reset(true);
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeHelpConsumedMouseButton_ = nullptr;
+        const bool nativeHelpReady = modeHelpButton_ && IsWindow(modeHelpButton_) &&
+            (GetWindowLongPtrW(modeHelpButton_, GWL_STYLE) & WS_TABSTOP) != 0 &&
+            GetDlgCtrlID(modeHelpButton_) == static_cast<int>(kButtonModeGuidanceHelp);
+        check(nativeHelpReady, L"manual mode help has a real focusable Win32 BUTTON");
+        if (saveButton_ && IsWindow(saveButton_)) {
+            SendMessageW(saveButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+            check(!modeGuidancePopupOpen_ &&
+                modeHelpConsumedMouseButton_ == saveButton_ &&
+                GetCapture() == saveButton_,
+                L"native Save mouse-down closes help and captures its release");
+            SendMessageW(saveButton_, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+            check(modeHelpConsumedMouseButton_ == nullptr && GetCapture() != saveButton_,
+                L"native Save mouse-up is consumed and releases capture");
+        }
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidancePopupRect_ = D2D1::RectF();
+        modeGuidanceTriggerRect_ = D2D1::RectF();
         settings_ = originalSettings;
         controlledInputCapture_ = false;
         pdfRuntime_.ExitDocumentSession();
