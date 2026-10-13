@@ -6,7 +6,7 @@
 
 - 基线：`4944883b3938ae29202c39474287568707882ea3`。
 - 候选提交事实：`6a17668dda1d804d935bd2f314b31f8750906f3e`。六个导航、字段/动作 ID、`WM_CREATE` 控件创建和 `WM_COMMAND` 分发均按该 Git object 的源码核对；这些事实不包含本轮未提交修复。
-- 当前审查树：上述候选加本轮工作树修复。当前工作树新增的 `SettingsSectionTabIndex`、combo popup 收尾、viewport/focus 收尾，以及本轮持久化断言和 GUI 检查脚本，均明确标为“工作树修复/待主 Agent 复核”，不能倒写成 `6a17668` 已包含的内容。
+- 当前审查树：上述候选加本修复提交。新增的 `SettingsSectionTabIndex`、combo popup 收尾、viewport/focus 收尾、低高度导航压缩，以及持久化断言和 GUI 检查脚本均属于本次修复，不能倒写成 `6a17668` 已包含的内容。主 Agent 已复核源码、构建、测试及运行边界。
 - 旧页签：基线 `src/settings.cpp` 的 `常规`、`编辑与 OCR`、`文件与缩略图`、`快捷键`、`帮助`。
 - 新语义 section：`SettingsSection` 的 `General`、`Viewing`、`EditingOcr`、`FilesSystem`、`Shortcuts`、`Help`。候选已经创建六个左侧导航并按当前顺序分发；语义 section 到显示 ordinal 的显式 `SettingsSectionTabIndex` 映射属于当前工作树修复，候选原实现的 `ShowSettingsDialog` 仍直接处理初始 section ordinal。
 - `ID 0` 表示标签、单位、卡片、帮助正文或遮罩等非命令控件；它们仍按创建时的 `creationTab` 归属 section，没有独立 `WM_COMMAND` 或 INI 字段。
@@ -207,9 +207,10 @@
 ## 事件、焦点与验证状态
 
 - 候选已分离 2083 滚轮 combo 与快捷键导航的 ID，`WM_COMMAND` 的 OCR combo、工具栏开关、收藏夹动作和 Save/Cancel 分支按控件 ID 分发。该句描述的是候选提交事实。
-- 工作树修复在 `LayoutSettingsControls` 关闭 OCR/滚轮原生 popup，并把控件可见性收紧为 active tab 且与 content viewport 相交；焦点控件离开 viewport 或被隐藏时回当前 section 导航按钮。这些修复不是 `6a17668` 的提交内容。
+- 本次修复在 `LayoutSettingsControls` 关闭 OCR/滚轮原生 popup，并把控件可见性收紧为 active tab 且与 content viewport 相交；焦点控件离开 viewport 或被隐藏时回当前 section 导航按钮。六导航间距和按钮高度按底栏上方实际可用高度收缩，保留 Save/Cancel。这些修复不是 `6a17668` 的提交内容。
 - OCR 直达继续使用 `SettingsSection::EditingOcr`、目标控件测量位置、滚动后 `SetFocus`/`EM_SETSEL`；候选源码和静态 contract 已检查，实际已有内容、短窗口、跨 DPI 的焦点可见性仍为 GUI待验收。
 - `showModeHelpButton` 的 Decode/Encode/Merge、真实 store Save/Load、缺键默认、非法文本按现有 `GetInt` 回退规则、以及与无关字段并发保存的断言位于本轮工作树 `tools/tests/test_settings_persistence.cpp`。没有把 popup 展开状态写入 INI，也没有在本清单中声称 Settings GUI 的 Cancel 已人工验收。
-- 工作树 `tools/test_pr66_settings_gui.py` 只通过 `src/main.cpp` 解析并校验 `kButtonSettings=1011`，再向当前 Qiewer 主窗口 `PostMessage(WM_COMMAND, BN_CLICKED)`；它枚举同 PID 且 owner 为主窗口的 `QiewerSettingsWindow`，只做六导航、Save/Cancel 可见、窄窗口、focus 回导航、combo popup 收尾和 viewport 扫描，最后用 `WM_CLOSE`/安全 Cancel 收尾。它不点击系统集成、清缓存、编辑器 picker 或 OCR 请求；OCR 定向入口明确输出 `PENDING`，不能代替真实 OCR 人工验收。该脚本尚未由本 worker 启动。
+- `tools/test_pr66_settings_gui.py` 从源码解析控件 ID，向测试进程主窗口投递设置命令，枚举同 PID 且 owner 为主窗口的设置 HWND。它执行六导航、固定底栏、窄窗口、隐藏焦点、ComboBox、横向 viewport 及帮助开关 Save/Cancel/重开的检查。Save 只发布到隔离的项目内 INI，并等待既有 debounce；最终通过 WM_CLOSE/Cancel 和原受控 harness 关闭自建进程。它不执行系统集成、清缓存、编辑器 picker 或 OCR 请求。
+- 主 Agent 在 2026-10-13 对当前修复程序实际执行上述脚本：原生 DPI 144（150%），六导航、520×420 和 300×360 外窗尺寸、导航/底栏分离、隐藏 OCR 控件焦点退回导航、两类原生 dropdown 收尾、横向滚动范围及开关 Cancel/Save/Load 均 PASS。测试线程使用 per-monitor DPI awareness，避免把虚拟化坐标与原生 DPI 混用；没有模拟跨屏 DPI。日志：`out/editor_ui_plan/pr66-settings-final.log`；截图/隔离 INI：`test_artifacts/pr66-settings-visual-20261013/`。本脚本已登记于既有测试可达性清单，要求交互式 Windows 桌面和 Pillow。
 - 本清单不替代 G0、CTest、生产输入、DPI、跨屏消息和 Windows 人工验收；未执行项保持 `GUI待验收`。脚本若在当前 DPI/尺寸没有水平滚动范围，也只报告 `PENDING`，不把静态或模拟消息当成跨屏 GUI PASS。
 
