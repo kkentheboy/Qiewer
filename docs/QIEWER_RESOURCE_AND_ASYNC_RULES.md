@@ -759,3 +759,8 @@ ViewerApp file-commit count and close admission now synchronize through `fileCom
 ### Ordinary photo recycle close-admission (PR67)
 
 The async deleted-photo worker now registers a `FileCommitActivity` under the same close-admission mutex immediately before `SHFileOperationW`; a shutdown racing with prepared checkpoints cannot admit an uncounted Shell mutation. A denied operation retains the source and does not mark recycling attempted. The existing path-based Shell API remains exposed to third-party path replacement races; this change addresses shutdown admission only and does not establish T05 object-bound/native Explorer restore acceptance.
+
+
+### Fail-closed incomplete Shell input list (PR67)
+
+The ordinary native Shell recycling adapter now rejects empty input and any member already missing when the double-NUL path list is assembled; it no longer skips missing members or reports a zero-item operation as a successful deletion. This narrows false-success reporting but still does not make `SHFileOperationW` object-bound between the check and execution. Third-party path occupancy, per-item Shell outcomes and native Explorer Restore require the separate T05 system acceptance.

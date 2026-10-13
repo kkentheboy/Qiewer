@@ -59,6 +59,12 @@ delete_worker = block('bool DeletePhotoAsset(', 'bool MovePathToRecycleBin(')
 assert 'FileCommitActivity commitActivity(' in delete_worker
 assert 'if (!commitActivity.Allowed() || cancelled())' in delete_worker
 assert 'MovePathsToRecycleBinWithOwner(paths, nullptr)' in delete_worker
+# Shell may never claim success for zero files or silently skip a member.
+recycle_adapter = block('static bool MovePathsToRecycleBinWithOwner(', 'bool MovePathsToRecycleBin(')
+assert 'if (paths.empty()) return false;' in recycle_adapter
+assert 'if (from.empty()) return false;' in recycle_adapter
+assert 'GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)' in recycle_adapter
+assert 'return false;' in recycle_adapter
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
 delete_undo = block('bool UndoLastDeletedAsset() {', 'static void DeleteSnapshotBackup(')

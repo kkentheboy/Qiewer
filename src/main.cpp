@@ -49333,13 +49333,17 @@ void RefreshUiFeedbackTicker() {
     static bool MovePathsToRecycleBinWithOwner(
         const std::vector<std::wstring>& paths,
         HWND owner) {
+        // A missing member is not a completed recycle operation.
+        // Never silently submit only a subset to Shell and report success.
+        if (paths.empty()) return false;
         std::vector<wchar_t> from;
         for (const auto& path : paths) {
-            if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+                return false;
             from.insert(from.end(), path.begin(), path.end());
             from.push_back(L'\0');
         }
-        if (from.empty()) return true;
+        if (from.empty()) return false;
         from.push_back(L'\0');
         SHFILEOPSTRUCTW operation{};
         operation.hwnd = owner;
