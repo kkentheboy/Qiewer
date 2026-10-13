@@ -7161,8 +7161,17 @@ void SaveOriginalDocument() {
             published = fasticc::FileCommitTransaction::ReplaceSource(
                 g_openPath, temp.wstring(), &sourceExpected, false, &stageExpected);
             if (!published.committed) {
-                throw std::runtime_error("PSD original publish rejected, Win32 error " +
-                    std::to_string(published.errorCode));
+                // A failed multi-step publication can leave the original in
+                // its durable .recovery path. Show the transaction's precise
+                // recovery instructions, not only a generic Win32 error code.
+                fasticc::EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
+                const std::wstring failure = published.error.empty()
+                    ? L"PSD 原件提交失败；暂存副本已保留，请核对文件位置。"
+                    : published.error;
+                fasticc::AppendDiagnosticLog(L"PSD_RECOVERY", failure);
+                MessageBoxW(g_hwnd, failure.c_str(),
+                    L"PSD 保存与恢复状态", MB_OK | MB_ICONERROR);
+                return;
             }
         }
         PsdFileVersion committedVersion =
