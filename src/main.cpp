@@ -8232,7 +8232,17 @@ private:
                 hwnd != app->modeHelpButton_ &&
                 (app->modeGuidancePopupOpen_ || app->modeGuidancePopupAnimating_)) {
                 app->CloseModeGuidancePopup();
+                app->modeHelpConsumedMouseButton_ = hwnd;
+                SetCapture(hwnd); // route the matching mouse-up to the same owner
                 return 0;
+            }
+            if (message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd) {
+                app->modeHelpConsumedMouseButton_ = nullptr;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            if (message == WM_CAPTURECHANGED && app->modeHelpConsumedMouseButton_ == hwnd) {
+                app->modeHelpConsumedMouseButton_ = nullptr;
             }
             if (message == WM_KEYDOWN && wParam == VK_TAB &&
                 (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
@@ -11846,6 +11856,11 @@ private:
 
     void UpdateToolbarAutoHideFromCursor() {
         if (toolbarSuppressedForLiveWindowResize_) return;
+        if (modeGuidancePopupOpen_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideTarget(false);
+            return;
+        }
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None) {
             CancelToolbarAutoHideIdleTimer();
             return;
@@ -30624,6 +30639,7 @@ void RefreshUiFeedbackTicker() {
         modeGuidancePopupAnimationFrom_ = ModeGuidancePopupProgress();
         modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
+        UpdateToolbarAutoHideFromCursor();
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
     }
@@ -30666,6 +30682,7 @@ void RefreshUiFeedbackTicker() {
             modeGuidancePopupAnimationFrom_ = current;
             modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
             modeGuidancePopupAnimating_ = settings_.uiAnimations;
+            UpdateToolbarAutoHideFromCursor();
             RefreshUiFeedbackTicker();
             InvalidateImageViewport();
             return true;
@@ -62375,6 +62392,7 @@ private:
     HWND sequencePlayButton_ = nullptr;
     HWND sequenceLoopButton_ = nullptr;
     HWND modeHelpButton_ = nullptr;
+    HWND modeHelpConsumedMouseButton_ = nullptr;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
