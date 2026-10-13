@@ -54,7 +54,8 @@ public:
 
     static FileCommitPublishResult PublishNew(
         const std::wstring& stagedPath,
-        const std::wstring& destination);
+        const std::wstring& destination,
+        const FileIdentityRecord* expectedStaged = nullptr);
 
     // Copy from a protected, stable source handle into a new sibling on the
     // destination volume, then rename the owned staged object without overwrite.

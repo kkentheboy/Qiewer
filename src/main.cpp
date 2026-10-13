@@ -49098,10 +49098,10 @@ void RefreshUiFeedbackTicker() {
                     const fasticc::FileCommitPublishResult published =
                         snapshot.originalRemovedByCommit
                             ? fasticc::FileCommitTransaction::PublishNew(
-                                restoreStage, snapshot.originalPath)
+                                restoreStage, snapshot.originalPath, &prepared.committedIdentity)
                             : fasticc::FileCommitTransaction::ReplaceSource(
                                 snapshot.originalPath, restoreStage,
-                                &snapshot.committedIdentity, false);
+                                &snapshot.committedIdentity, false, &prepared.committedIdentity);
                     restored = published.committed;
                     if (!restored) {
                         error = published.errorCode != ERROR_SUCCESS

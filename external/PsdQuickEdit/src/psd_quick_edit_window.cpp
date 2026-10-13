@@ -7068,8 +7068,12 @@ void SaveDocument() {
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
             // A non-replacing rename is the publication. The filename can be
             // claimed while serialization runs, but can never be overwritten.
+            PsdFileVersion preparedVersion{};
+            if (!ReadPsdFileVersion(temp.wstring(), preparedVersion))
+                throw std::runtime_error("PSD copy staged object cannot be identified.");
+            const auto expectedStaged = PsdVersionAsFileIdentity(preparedVersion);
             const auto published = fasticc::FileCommitTransaction::PublishNew(
-                temp.wstring(), target.wstring());
+                temp.wstring(), target.wstring(), &expectedStaged);
             if (!published.committed || !published.committedIdentity.hasStableFileId) {
                 throw std::runtime_error("PSD copy publish was rejected, Win32 error " +
                     std::to_string(published.errorCode));

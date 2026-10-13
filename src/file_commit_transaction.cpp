@@ -594,7 +594,8 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
 
 FileCommitPublishResult FileCommitTransaction::PublishNew(
     const std::wstring& stagedPath,
-    const std::wstring& destination) {
+    const std::wstring& destination,
+    const FileIdentityRecord* expectedStaged) {
     FileCommitPublishResult result;
     if (stagedPath.empty() || destination.empty()) {
         result.errorCode = ERROR_INVALID_PARAMETER;
@@ -608,7 +609,9 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
         return result;
     }
     const FileIdentityRecord before = QueryFileHandleIdentity(stage.value);
-    if (!before.valid || !before.hasStableFileId) {
+    if (!before.valid || !before.hasStableFileId ||
+        (expectedStaged && (!expectedStaged->valid || !expectedStaged->hasStableFileId ||
+            !SameFileIdentity(*expectedStaged, before)))) {
         result.errorCode = ERROR_INVALID_DATA;
         result.error = L"暂存文件没有稳定对象身份。";
         return result;

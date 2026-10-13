@@ -164,6 +164,22 @@ int main() {
         fasticc::QueryFileIdentity(destination.wstring())));
     assert(ReadBytes(destination) == "published");
 
+    // A prepared-file token must reject a pathname replaced just before
+    // publication, even when its replacement also contains plausible bytes.
+    const auto stageTokenSource = root / L"stage-token.bin";
+    const auto stageTokenIntruder = root / L"stage-token-intruder.bin";
+    const auto stageTokenDestination = root / L"stage-token-destination.bin";
+    WriteBytes(stageTokenSource, "planned-staged-bytes");
+    const auto stageToken = fasticc::QueryFileIdentity(stageTokenSource.wstring());
+    WriteBytes(stageTokenIntruder, "foreign-staged-bytes");
+    assert(MoveFileExW(stageTokenIntruder.c_str(), stageTokenSource.c_str(),
+        MOVEFILE_REPLACE_EXISTING));
+    const auto stageConflict = fasticc::FileCommitTransaction::PublishNew(
+        stageTokenSource.wstring(), stageTokenDestination.wstring(), &stageToken);
+    assert(!stageConflict.committed);
+    assert(!std::filesystem::exists(stageTokenDestination));
+    assert(ReadBytes(stageTokenSource) == "foreign-staged-bytes");
+
     const std::filesystem::path collisionStage = root / L"collision-stage.bin";
     WriteBytes(collisionStage, "collision");
     auto collision = fasticc::FileCommitTransaction::PublishNew(
