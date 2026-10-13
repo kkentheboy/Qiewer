@@ -650,6 +650,20 @@ require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
 require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
         'switching settings sections may retain focus in a hidden page')
+require('const bool cropToolbar = toolbarMode == fasticc::ToolbarLayoutMode::Crop' in main and
+        'if (cropToolbar) show(openButton_, true);' in main and
+        'if (cropToolbar) {' in main and
+        'place(openButton_, x, rowY, buttonSize, buttonSize);' in main,
+        'Normal-only Open removal accidentally removed Crop existing Open entry')
+require('SetCapture(hwnd); // route the matching mouse-up' in button_subclass and
+        'message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd' in button_subclass and
+        'ReleaseCapture();' in button_subclass,
+        'native mouse-down consumption does not own or consume its matching release')
+require('if (modeGuidancePopupOpen_) {' in block(main,
+        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl') and
+        'CancelToolbarAutoHideIdleTimer();' in block(main,
+        '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl'),
+        'mode help popup cannot hold the normal auto-hide chrome visible')
 
 if failures:
     print('UI INTERACTION CONTRACT FAILED')
