@@ -27,7 +27,7 @@ if exist "tools\test_v499_ai_element_workspace_contract.py" (
   "%PYTHON_EXE%" tools\test_v499_ai_element_workspace_contract.py
   if errorlevel 1 goto :failed
 )
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 
 if not exist "_deps\pdfium\bin\pdfium.dll" (
@@ -223,7 +223,7 @@ if errorlevel 1 (
 
 rem Actually start the linked GUI image once.  This catches loader failures such
 rem as STATUS_ORDINAL_NOT_FOUND even when Python is unavailable.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 start /wait "" "%QIEWER_EXE%" --qiewer-loader-smoke
 if errorlevel 1 (
@@ -233,7 +233,7 @@ if errorlevel 1 (
 
 rem Exercise the real Windows WIC PNG worker, including Adam7/interlaced, 16-bit,
 rem indexed+tRNS, metadata preservation, CRC rejection, and unsafe-chunk refusal.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_png_worker.py "%QIEWER_EXE%"
 set "PNG_WORKER_ERROR=%ERRORLEVEL%"
@@ -241,7 +241,7 @@ if not "%PNG_WORKER_ERROR%"=="0" goto :failed
 
 rem A short real-window pass catches failures that loader smoke cannot: image-open,
 rem folder navigation, async cancellation, and WM_CLOSE worker teardown.
-"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py
+"%PYTHON_EXE%" tools\check_qiewer_instance_preflight.py --target "%CD%\build\Qiewer.exe"
 if errorlevel 1 goto :failed
 "%PYTHON_EXE%" tools\test_gui_stress.py "%QIEWER_EXE%" 1200 2
 set "GUI_STRESS_ERROR=%ERRORLEVEL%"

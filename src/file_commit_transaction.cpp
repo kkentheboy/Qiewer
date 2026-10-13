@@ -14,15 +14,6 @@
 namespace fasticc {
 namespace {
 
-struct PublishedFileHandle {
-    HANDLE value = INVALID_HANDLE_VALUE;
-    explicit PublishedFileHandle(const std::wstring& staged)
-        : value(CreateFileW(staged.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-              FILE_SHARE_READ | FILE_SHARE_DELETE,
-              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
-    ~PublishedFileHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
-};
-
 struct ScopedFileHandle {
     HANDLE value = INVALID_HANDLE_VALUE;
 
@@ -44,31 +35,6 @@ std::wstring UniqueBackupLeaf() {
         std::to_wstring(GetCurrentProcessId()) + L"_" +
         std::to_wstring(GetTickCount64()) + L"_" +
         std::to_wstring(sequence.fetch_add(1u, std::memory_order_relaxed)) + L".bak";
-}
-
-bool CaptureTimes(const std::wstring& path, FILETIME& creation, FILETIME& access, FILETIME& write) {
-    HANDLE file = CreateFileW(
-        path.c_str(), FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    const BOOL ok = GetFileTime(file, &creation, &access, &write);
-    CloseHandle(file);
-    return ok != FALSE;
-}
-
-void RestoreTimesBestEffort(
-    const std::wstring& path,
-    const FILETIME& creation,
-    const FILETIME& access,
-    const FILETIME& write) {
-    HANDLE file = CreateFileW(
-        path.c_str(), FILE_WRITE_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return;
-    SetFileTime(file, &creation, &access, &write);
-    CloseHandle(file);
 }
 
 std::wstring Win32ErrorText(const wchar_t* prefix, DWORD error) {

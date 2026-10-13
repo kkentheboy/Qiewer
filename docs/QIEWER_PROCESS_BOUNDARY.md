@@ -236,3 +236,8 @@ A new worker proposal must specify:
 - shutdown ordering.
 
 If the proposal also moves business authority, it is not a worker-only change and requires a separate architecture decision.
+
+
+### Release preflight artifact scope
+
+`check_qiewer_instance_preflight.py --target <Qiewer.exe>` is a read-only artifact conflict check, not process ownership. A Qiewer executable from an unrelated path must not block compiling or exercising the target artifact. An instance with an inaccessible executable path is conservatively considered a possible conflict and is reported, never terminated. Existing release/GUI scripts pass the exact build executable as `--target`; calling preflight without a target is diagnostic only. No PID, name or path permits termination of user instances. Production file locks and deploy/verify checks remain authoritative for actual artifact modification.
