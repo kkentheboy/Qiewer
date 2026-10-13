@@ -92,6 +92,8 @@ assert 'LogicalPathKey displayKey;' in scan_h
 assert 'asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);' in scan_cpp
 assert scan_cpp.count('rawCounts.at(stemKey(candidate)) == 1u') >= 3
 assert 'rawCounts.at(stem) == 1u' in scan_cpp
+import re
+assert len(re.findall(r'^\s*std::unordered_map<LogicalPathKey, std::size_t> rawCounts;', scan_cpp, re.MULTILINE)) == 2
 
 psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
 psd_save = psd[psd.index('void SaveOriginalDocument()'):]

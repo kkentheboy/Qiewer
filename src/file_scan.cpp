@@ -1614,7 +1614,10 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
-    rawStems.reserve(all.size());    // A multi-RAW stem is ambiguous; never pick a companion by enumeration order.    rawStems.reserve(all.size());    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;    rawStems.reserve(all.size());    rawCounts.reserve(all.size());    rawStems.reserve(all.size());    for (const std::wstring& candidate : all) {
+    // A multi-RAW stem is ambiguous; never pick by enumeration order.
+    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;
+    rawCounts.reserve(all.size());
+    for (const std::wstring& candidate : all) {
         if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
         else if (IsRaw(candidate)) {
             const auto stem = stemKey(candidate);
@@ -1808,7 +1811,10 @@ FolderScanSnapshot ScanImageFolder(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
-    rawStems.reserve(all.size());    // A multi-RAW stem is ambiguous; never pick a companion by enumeration order.    rawStems.reserve(all.size());    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;    rawStems.reserve(all.size());    rawCounts.reserve(all.size());    rawStems.reserve(all.size());    for (const std::wstring& candidate : all) {
+    // A multi-RAW stem is ambiguous; never pick by enumeration order.
+    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;
+    rawCounts.reserve(all.size());
+    for (const std::wstring& candidate : all) {
         if (shouldCancel && shouldCancel()) {
             result.cancelled = true;
             result.scanSucceeded = false;
