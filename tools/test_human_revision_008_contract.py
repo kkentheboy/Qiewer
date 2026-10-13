@@ -106,10 +106,10 @@ require('IsPointInsideRect(chrome.popupPanel' in normal_wheel and 'return true;'
         'popup wheel must not scroll the thumbnail grid underneath')
 
 # 8. Edit entry/exit chrome uses one prepared layout + shared transition clock, no delayed rail holes.
-enter = block(MAIN, 'bool EnterEditWorkspace()', 'void ExitEditWorkspace')
+enter = block(MAIN, 'bool EnterEditWorkspace(bool quickOverlay = false)', 'void ExitEditWorkspace')
 require('EnsureEditorWorkspaceControls();' in enter and 'LayoutToolbarButtons();' in enter and 'UpdateToolbarState();' in enter,
         'edit controls must be created and laid out before entry animation')
-entry_clock = enter.find('const ULONGLONG editTransitionStart = GetTickCount64();')
+entry_clock = enter.find('CommitEditWorkspacePresentationBarrier();')
 require(entry_clock >= 0 and enter.find('LayoutToolbarButtons();') < entry_clock and enter.find('UpdateToolbarState();') < entry_clock,
         'entry animation clock must start after final control layout/state preparation')
 exit_anim = block(MAIN, 'void BeginEditWorkspaceExitAnimation()', 'void RequestExitEditWorkspace()')
@@ -126,8 +126,8 @@ require('if (editWorkspaceExitVisualActive_)' in block(MAIN, 'void HandleEditWor
 
 # 9. Direct-C initializes crop UI before first edit frame; visible multiplier removed; clear confirm/cancel + chevron.
 quick_c = block(MAIN, 'void EnterQuickCrop()', 'bool CurrentAutoOptimizeEligible(')
-require('EnsureEditorWorkspaceControls();' in quick_c and 'EnsureCustomCropControls();' in quick_c,
-        'direct-C must pre-create editor/crop controls before entering the workspace')
+require('EnterEditWorkspace(true)' in quick_c and 'EnsureEditorWorkspaceControls();' not in quick_c and 'EnsureCustomCropControls();' not in quick_c,
+        'Quick C must enter without creating Full editor/crop controls')
 require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in MAIN,
         'free-aspect control must visibly advertise dropdown interaction')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')

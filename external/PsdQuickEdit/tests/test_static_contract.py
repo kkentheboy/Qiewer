@@ -15,37 +15,51 @@ def check(cond, msg):
 ui = read(ROOT / 'src' / 'psd_quick_edit_window.cpp')
 theme = read(PROJECT / 'src' / 'editor_shell_theme.h')
 
-check('qiewer::editorshell::PsdActionStrip(compactBottom)' in ui,
-      'PSD editor does not use the shared Editor Shell action strip helper')
-check('actionStrip.exportWidth' in ui and
-      'ActionSlot::Export' in ui and
-      'move(g_imageExportButton' in ui,
-      'PSD export button width/slot is not driven by ActionStrip.exportWidth')
-check('constexpr ActionStrip PsdActionStrip(bool compact)' in theme and
-      'kPrimaryActionWidth' in theme and 'kCompactPrimaryActionWidth' in theme,
-      'Shared PSD action-strip width contract is incomplete')
-check('kBottomControlInsetY' in ui and 'kControlHeight' in ui,
-      'PSD bottom actions are not aligned to shared shell vertical metrics')
-check('kRightPanelMinimumWidth' in ui and 'kRightPanelMaximumWidth' in ui,
+check('qiewer::editorshell::BuildInspectorSplit' in ui and 'DrawHistoryPane' in ui,
+      'PSD editor does not use the shared fixed inspector/history geometry')
+check('g_saveOriginalButton,g_saveButton,g_imageExportButton' in ui and 'MF_POPUP' in ui,
+      'PSD save/export actions are not reachable through the file submenu')
+check('kBottomPanelHeight = 0' in theme and 'kToolButtonHeight' in ui and
+      'g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton' in ui,
+      'PSD session actions are not aligned at the bottom of the shared icon rail')
+check('kInspectorWidth' in ui and 'g_rightPropertiesRect' in ui and 'g_propertyScrollMaximum' in ui,
       'PSD right-panel width is not bound to shared Editor Shell metrics')
 check('RDW_INVALIDATE | RDW_NOERASE' in ui,
       'Routine PSD unified-surface redraw does not preserve no-erase flicker protection')
 check('qiewer::editorshell::ResolveButtonVisual(' in ui and
       'qiewer::editorshell::DrawButtonFrame(' in ui,
       'PSD buttons do not reuse the borderless normal-viewer interaction palette')
+check('SetWindowSubclass' in ui and 'WM_MOUSEMOVE' in ui and 'WM_MOUSELEAVE' in ui and
+      'TrackMouseEvent' in ui and 'g_hoveredOwnerDrawButton' in ui,
+      'PSD owner-draw buttons do not track real hover messages')
+check('qiewer::editorshell::kToolGlyphExtent' in ui,
+      'PSD rail glyphs do not use the shared icon extent')
+check('IDT_EDITOR_EXIT_ANIMATION' in ui and 'g_exitAnimationStartRect' in ui and
+      'g_exitAnimationActive' in ui and 'BeginPsdExitAnimation' in ui and
+      'PreparePsdCloseInteraction' in ui,
+      'PSD close path is missing the reverse preview animation state')
+check('L"PSD 编辑"' in ui and 'L"PSD 快速编辑"' not in ui,
+      'PSD user-visible title still uses the old 快速编辑 wording')
 check('if (tool == g_workspaceTool) return;' in ui,
       'Clicking the active PSD tool still relayouts/repaints the whole editor')
 check('setVisible(g_dirtyStatus, false);' in ui,
       'PSD editor still renders the redundant detached dirty-status strip')
-check('const int normalBottomW = 560;' in ui and
-      'const int bottomW = std::min(w - 28, normalBottomW);' in ui,
-      'PSD session actions are still split by an oversized empty footer')
+check('g_bottomPanelRect = RECT{};' in ui,
+      'PSD still reserves the removed full-width footer')
 # Full background erase is allowed for DPI-parent transitions, but ordinary layout/tool switching
 # should not use it as a masking refresh strategy.
 layout_start = ui.index('void Layout(')
 layout_end = ui.index('LRESULT CALLBACK WndProc', layout_start)
 layout = ui[layout_start:layout_end]
-check('InvalidateRect(hwnd, nullptr, TRUE)' not in layout and 'RDW_ERASE' not in layout,
+check('InvalidateRect(hwnd, nullptr, TRUE)' not in layout and 'RDW_ALLCHILDREN' not in layout and
+      'RedrawWindow(hwnd' not in layout and
+      'for (const auto& [control, rowHeight] : propertyRows)' in layout and
+      'RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME)' in layout and
+      '(hnd == g_layerList || hnd == g_batchList)' in layout and
+      '? RDW_INVALIDATE | RDW_ERASE | RDW_FRAME : RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME' in layout and
+      layout.index('RedrawWindow(hnd, nullptr, nullptr, repaintFlags)') <
+      layout.index('RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME)') and
+      'g_containerRemoveButton, g_moreCommandsButton, g_dirtyStatus' in layout,
       'Routine PSD Layout still erases/rebuilds the whole workspace')
 check('WM_ERASEBKGND' in ui and 'return 1;' in ui[ui.index('case WM_ERASEBKGND'):ui.index('case WM_CTLCOLORSTATIC')],
       'PSD workspace does not suppress background erase flicker')

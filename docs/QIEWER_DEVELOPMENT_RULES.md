@@ -38,6 +38,29 @@ Status: **Current hard rules for future AI/developers**. Read `QIEWER_ARCHITECTU
 
 ## Input context and shortcuts
 
+Raster QuickOverlay retains the active Edit input context even though its Full
+panels and toolbar are absent. Browser/global commands cannot fall through.
+C still uses the configured shortcut policy and original operation admission.
+Saving consumes mutation commands and Escape without cancelling a commit;
+transaction-owned Ctrl+Z keeps its existing deferred disk Undo semantics.
+Full Inspector controls preserve the existing parameter scrub/checkpoint logic.
+Full Editor chrome has fixed left/right docks and a full-height central image
+opening. Session actions sit at the bottom of the icon rail, with native command
+submenus. Inspector/history split, collapse and scroll remain presentation state;
+the existing document histories are authoritative. O has no fixed quick-auto
+fallback. Entry and accepted exit use the existing presentation animation path with cubic ease-out.
+Native owner-draw buttons track mouse enter/leave and use shared glyph metrics.
+Left-rail glyph artwork uses the shared 80% drawing scale in Raster, PSD/PSB and AI;
+the button bounds and native input targets keep their existing dimensions.
+Split row/column and Crop width/height notifications retain native EDIT focus, and toolbar snapshots
+recapture controls after the base layout reveals them. Compare hover updates
+only CompareSessionRuntime active pane; captured gestures retain their owner.
+Pointer interaction does not reacquire capture already held by its own HWND;
+the resulting capture-change notification must not cancel a newly accepted gesture.
+Hidden or scrolled-out child controls give focus back to their owner window.
+Fit reads the shared safe rectangle; 100% and custom zoom/pan retain the full
+client transform. No panel helper writes Session, camera or generation state.
+
 Normal thumbnail walls and Compare pane pickers use the same stateless visible
 path collection, item hit testing, selection gestures and chrome action mapping.
 FolderBrowseRuntime still owns candidate/filter/sort/history state; Normal keeps
@@ -54,6 +77,8 @@ distinct from human visual acceptance.
   Compare pane/picker; an applicable wall consumes unlisted browse/edit commands.
   `R`, paste, save, Undo/Redo, invert, fit/actual and zoom cannot affect its backing
   image. Compare thumbnail input closes only its current pane wall.
+  Embedded PSD/AI child Esc also leaves an expanded native ComboBox (including
+  its inner Edit) to native dropdown cancellation before workspace close routing.
 - Thumbnail Esc closes the current popup first. A pending recursive search is
   cancelled by `FolderBrowseRuntime` while retaining its applied query and partial
   results; the next Esc clears that query, and a subsequent Esc closes the wall.
@@ -66,6 +91,8 @@ distinct from human visual acceptance.
   path remain authoritative. Successful deletion chooses the next candidate, or
   the previous one at the end, only while the originating directory/candidate
   revision remains current; otherwise the selection is cleared.
+  A configured binding on Delete is resolved first by the shared thumbnail input
+  route; an unsafe binding is consumed rather than falling through to deletion.
 - `settings.h` owns shortcut binding validation, action/context policy and fixed
   fallback aliases. Settings UI, INI decoding and context dispatch use that policy.
   Effective invalid/duplicate groups revert together to the verified default group

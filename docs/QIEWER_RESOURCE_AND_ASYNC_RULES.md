@@ -49,6 +49,19 @@ recovery cannot give an older result or lease commit authority.
 
 ## 2.1 Exact-ticket retirement for ordinary foreground work
 
+Accepted navigation retires old Native/detail tickets and stable pending commits
+before title/layout or target handoff can re-enter presentation. Queued folder-order
+navigation intent also cancels that old upgrade through ImageLoadRuntime and
+ViewerPipelineRuntime; no new generation owner is introduced. Stable replacement
+cannot commit while navigation awaits a target, a browse key is held, a fast burst
+is active or a folder-order navigation step remains pending. The retained old
+bitmap keeps its Fit/zoom/pan until the target bitmap is uploadable; view reset is
+finalized only at its atomic swap, including cooperative and progressive delivery.
+RAW bounded foreground requests use the actual Fit viewport decode edge. A fixed
+2560 edge must not strand a 4K ARW below ViewportReady and thus prevent the shared
+idle Native admission from ever reaching the existing isolated full decoder.
+
+
 An identified bounded raster first frame may complete the foreground ticket
 before Fit quality exists. `DecodedImage::firstFrameOnly` records that quality
 boundary, independently of the intermediate JPEG progressive callback.
@@ -617,3 +630,17 @@ Before merge, document:
 - shutdown owner;
 - process location;
 - failure/fallback behavior.
+
+PSD initial/exact preview jobs capture the existing host composite decode
+execution callback and source path by value. Decoder source-identity checks and
+caller cancellation precede result delivery; native PSD generation/session
+checks remain the only admission to preview state. The callback has no ViewerApp
+capture and owns no UI, session, history, save, or generation state.
+The PSD host ready handler rejects an already accepted close even while the
+child HWND remains alive for its reverse animation. A queued ready notification
+cannot reveal or focus that closing workspace again.
+
+Render-to-raster uses the ordinary deferred editor-entry intent. The existing
+initial-path resolver pending state prevents old-frame housekeeping from
+consuming it; accepted resolve failure or target-open rejection retires it.
+Target presentation consumes it through the ordinary entry/eligibility checks.

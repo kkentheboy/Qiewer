@@ -33,7 +33,7 @@ assert '.CanCommit()' in block('bool SaveCurrentEdits(', 'void ReapCompareUpgrad
 assert '.CanNavigate()' in block('void Navigate(int direction)', 'void NavigateToBoundaryImage(')
 assert '.CanNavigate()' in block('void NavigateTo(size_t index)', 'void NavigateSingleComparePane(')
 assert '.CanDelete()' in block('bool DeletePhotoAsset(', 'void HandleDeletePhotoReady(')
-assert '.CanEnterEdit()' in block('bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepareTerminal(')
+assert '.CanEnterEdit()' in block('bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepareTerminal(')
 assert '.CanStartExternalEdit()' in block('void EditCurrentImage(bool)', 'void HandleExternalEditReturn(')
 assert '.CanMutateImage()' in block('void RotateCurrent(bool clockwise)', 'void FlipCurrent(bool horizontal)')
 assert '.CanMutateImage()' in block('void FlipCurrent(bool horizontal)', 'void EnterChromaMode()')
@@ -73,7 +73,7 @@ assert ('canMutateImage = operationGate.CanMutateImage().allowed' in toolbar or 
 assert 'operationGate.CanEnterEdit().allowed' in toolbar
 assert 'structuredEdit =' not in toolbar
 
-enter_edit = block('bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepareTerminal(')
+enter_edit = block('bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepareTerminal(')
 assert enter_edit.index('CurrentOperationGate().CanEnterEdit()') < enter_edit.index('EnterPsdQuickEdit()')
 assert enter_edit.index('CurrentOperationGate().CanEnterEdit()') < enter_edit.index('EnterAiElementEdit()')
 assert 'structuredDocument' in enter_edit

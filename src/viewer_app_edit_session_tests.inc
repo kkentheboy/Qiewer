@@ -202,6 +202,155 @@
             return -1;
         }
 
+        // P0 Quick presentation: entering C must reuse the edit runtime/session
+        // without eagerly constructing the Full editor HWND hierarchy.  This is
+        // an in-memory presentation check; it never queues a disk commit.
+        const HWND fullToolBeforeQuick = editorToolAutoButton_;
+        const HWND fullExitBeforeQuick = editorExitButton_;
+        const HWND quickCropBeforeQuick = customCropConfirmButton_;
+        check(fullToolBeforeQuick == nullptr && fullExitBeforeQuick == nullptr &&
+            quickCropBeforeQuick == nullptr,
+            L"clean browse defers Full editor HWND creation");
+        const auto browseGeometry = CurrentViewportGeometry();
+        EnterQuickCrop();
+        const auto quickGeometry = CurrentViewportGeometry();
+        check(quickGeometry.fitScale == browseGeometry.fitScale &&
+            quickGeometry.destination.left == browseGeometry.destination.left &&
+            quickGeometry.destination.top == browseGeometry.destination.top,
+            L"Quick C preserves the browse camera and Fit geometry");
+        check(editWorkspaceRuntime_.Active() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editActiveTool_ == fasticc::EditTool::CropTransform,
+            L"Quick C enters the lightweight crop presentation");
+        check(editorToolAutoButton_ == fullToolBeforeQuick &&
+            editorExitButton_ == fullExitBeforeQuick &&
+            customCropConfirmButton_ == quickCropBeforeQuick,
+            L"Quick C does not create Full editor or crop HWNDs");
+
+        const auto quickCropRevision = editWorkspaceRuntime_.Session().Revision();
+        const auto quickCropState = editWorkspaceRuntime_.Session().State();
+        const std::size_t quickCropHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        cropHasSelection_ = false;
+        HandleKey(VK_RETURN);
+        check(editWorkspaceRuntime_.Active() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editActiveTool_ == fasticc::EditTool::CropTransform &&
+            editWorkspaceRuntime_.Session().Revision() == quickCropRevision &&
+            HistoryEquivalent(quickCropState, editWorkspaceRuntime_.Session().State()) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickCropHistory,
+            L"Enter without a crop selection leaves Quick C untouched");
+        CancelEditorCrop();
+        check(!editWorkspaceRuntime_.Active() &&
+            editorPresentation_ == EditorPresentation::Browse &&
+            !editWorkspaceRuntime_.Session().Active() &&
+            editorToolAutoButton_ == fullToolBeforeQuick &&
+            editorExitButton_ == fullExitBeforeQuick &&
+            customCropConfirmButton_ == quickCropBeforeQuick,
+            L"clean Quick C cancel returns to browse without creating Full HWNDs");
+
+        // An explicit Full entry promotes the same live Session.  SaveBusy is
+        // an owner-level barrier: it must reject promotion without resetting
+        // the Quick presentation or its history, and the retry after the
+        // barrier clears must create the Full controls once.
+        check(EnterEditWorkspace(true) &&
+            editorPresentation_ == EditorPresentation::QuickOverlay,
+            L"direct Quick entry keeps the lightweight presentation");
+        const auto* quickSessionOwner = &editWorkspaceRuntime_.Session();
+        const auto quickSessionState = editWorkspaceRuntime_.Session().State();
+        const auto quickSessionRevision = editWorkspaceRuntime_.Session().Revision();
+        const std::size_t quickSessionHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+        editWorkspaceRuntime_.MarkSaveQueued();
+        HandleKey(VK_ESCAPE);
+        HandleKey(VK_RETURN);
+        check(editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.SaveBusy() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editWorkspaceRuntime_.Session().Revision() == quickSessionRevision,
+            L"SaveBusy Quick ignores Esc and Enter without cancelling its owner");
+        check(!EnterEditWorkspace() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editWorkspaceRuntime_.Session().Revision() == quickSessionRevision &&
+            HistoryEquivalent(quickSessionState, editWorkspaceRuntime_.Session().State()),
+            L"SaveBusy rejects Quick to Full promotion without state loss");
+        editWorkspaceRuntime_.MarkSaveFailed();
+        check(EnterEditWorkspace() && FullEditorVisible() &&
+            &editWorkspaceRuntime_.Session() == quickSessionOwner &&
+            editWorkspaceRuntime_.Session().Revision() == quickSessionRevision &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickSessionHistory &&
+            HistoryEquivalent(quickSessionState, editWorkspaceRuntime_.Session().State()) &&
+            editorToolAutoButton_ && editorExitButton_,
+            L"Full promotion reuses the same Session and lazily creates controls");
+        // Native EDIT focus notifications travel through the production command
+        // dispatcher. They must not be treated as toolbar clicks that return
+        // focus to the Viewer before the user can type a crop dimension.
+        editActiveTool_ = fasticc::EditTool::CropTransform;
+        EnsureCustomCropControls();
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+        for (HWND dimension : {cropPixelWidthEdit_, cropPixelHeightEdit_}) {
+            SetFocus(dimension);
+            check(GetFocus() == dimension && IsTextEntryFocused(),
+                L"Full crop dimension retains native EN_SETFOCUS");
+            SendMessageW(dimension, EM_SETSEL, 0, -1);
+            SendMessageW(dimension, WM_CHAR, L'3', 1);
+            wchar_t dimensionText[8]{};
+            GetWindowTextW(dimension, dimensionText, static_cast<int>(std::size(dimensionText)));
+            check(GetFocus() == dimension && std::wstring(dimensionText) == L"3" && cropHasSelection_,
+                L"Full crop native typing retains focus and updates pending selection");
+            SetWindowTextW(dimension, L"");
+            SetFocus(hwnd_);
+            GetWindowTextW(dimension, dimensionText, static_cast<int>(std::size(dimensionText)));
+            check(dimensionText[0] != L'\0' && GetFocus() == hwnd_,
+                L"Full crop invalid empty input normalizes on native blur");
+        }
+        check(editWorkspaceRuntime_.Session().Revision() == quickSessionRevision &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickSessionHistory,
+            L"Full crop input draft does not create a Session checkpoint");
+        cropHasSelection_ = false;
+        const bool savedFit = fitMode_;
+        const float savedZoom = actualZoom_, savedPanX = panX_, savedPanY = panY_;
+        fitMode_ = true;
+        editActiveTool_ = fasticc::EditTool::ColorAdjustment;
+        const auto collapsedFit = CurrentViewportGeometry();
+        editorInspectorVisible_ = true;
+        LayoutToolbarButtons();
+        const auto expandedFit = CurrentViewportGeometry();
+        check(expandedFit.fitScale == collapsedFit.fitScale &&
+            expandedFit.fitViewport.right == CurrentEditorShellLayout().inspector.left &&
+            expandedFit.canvas.right == collapsedFit.canvas.right,
+            L"Full fixed frame preserves the central opening when parameter content changes");
+        SetFocus(editorColorExposureButton_);
+        HandleCommand(kEditorInspector, BN_CLICKED, editorInspectorButton_);
+        check(!editorInspectorVisible_ && !IsWindowVisible(editorColorExposureButton_) &&
+            GetFocus() != editorColorExposureButton_ &&
+            editWorkspaceRuntime_.Session().Revision() == quickSessionRevision &&
+            CurrentViewportGeometry().canvas.right == expandedFit.canvas.right,
+            L"Full inspector menu hides parameters and retires focus without mutating the Session or frame");
+        HandleCommand(kEditorInspector, BN_CLICKED, editorInspectorButton_);
+        check(editorInspectorVisible_ && IsWindowVisible(editorColorExposureButton_) &&
+            editWorkspaceRuntime_.Session().CurrentHistoryIndex() == quickSessionHistory,
+            L"Full inspector menu shows parameters again without creating history");
+        fitMode_ = false; actualZoom_ = 1.4f; panX_ = 27.0f; panY_ = -13.0f;
+        const auto expandedCustom = CurrentViewportGeometry();
+        editorInspectorVisible_ = false;
+        const auto collapsedCustom = CurrentViewportGeometry();
+        check(expandedCustom.scale == collapsedCustom.scale &&
+            expandedCustom.destination.left == collapsedCustom.destination.left &&
+            expandedCustom.destination.top == collapsedCustom.destination.top,
+            L"Full inspector toggle preserves custom zoom and pan");
+        editorInspectorVisible_ = true;
+        LayoutToolbarButtons();
+        SetFocus(editorColorExposureButton_);
+        ScrollEditorInspector(UiF(2000.0f));
+        check(!IsWindowVisible(editorColorExposureButton_) && IsWindowVisible(editorColorResetButton_) &&
+            GetFocus() != editorColorExposureButton_,
+            L"Full inspector scrolling reaches the final parameter and retires hidden focus");
+        fitMode_ = savedFit; actualZoom_ = savedZoom; panX_ = savedPanX; panY_ = savedPanY;
+        editorInspectorVisible_ = false; editorInspectorScrollOffset_ = 0.0f;
+        editActiveTool_ = fasticc::EditTool::None;
+        LeaveEditWorkspaceNow();
+        check(!editWorkspaceRuntime_.Active() && editorPresentation_ == EditorPresentation::Browse,
+            L"promoted Full workspace leaves cleanly back to browse");
+
         // The production FlipCurrent path must open the shared Session itself
         // when a clean browse image is edited.  Two inverse flips must
         // canonicalize to the original state and become clean again.
@@ -392,6 +541,11 @@
         // not let a user's default overwrite preference turn the S1 probe into
         // a source-file transaction.
         settings_.overwriteOriginal = false;
+        // Hold completion at the existing controlled production seam. UI
+        // relayout may consume the mailbox before the next test instruction;
+        // that timing must not turn the S1/S2 competition into a synchronous save.
+        controlledRestoreSaveResult_.reset();
+        controlledRestoreCaptureSave_ = true;
         const bool saveQueued = SaveCurrentEdits(saveCopyRequest);
         settings_.overwriteOriginal = overwriteOriginalBeforeSave;
         check(saveQueued,
@@ -412,16 +566,18 @@
 
         bool saveCompletionDispatched = false;
         const ULONGLONG saveDeadline = GetTickCount64() + 15000u;
-        while (recipeSave_.HasPending() && GetTickCount64() < saveDeadline) {
-            MSG message{};
-            if (PeekMessageW(&message, hwnd_, kMessageRecipeSaveReady,
-                    kMessageRecipeSaveReady, PM_REMOVE)) {
-                DispatchMessageW(&message);
+        while (!saveCompletionDispatched && GetTickCount64() < saveDeadline) {
+            auto completion = controlledRestoreSaveResult_
+                ? std::move(controlledRestoreSaveResult_) : recipeSaveMailbox_.TakeOldest();
+            if (completion) {
+                controlledRestoreCaptureSave_ = false;
+                HandleRecipeSaveReady(completion.release());
                 saveCompletionDispatched = true;
                 continue;
             }
             Sleep(10u);
         }
+        controlledRestoreCaptureSave_ = false;
         check(saveCompletionDispatched && !recipeSave_.HasPending(),
             L"production save worker completion reaches the real handler");
         std::filesystem::path saveCopyPath;
@@ -490,6 +646,476 @@
         // This is an explicit discard boundary for the in-memory controlled
         // test.  It must not invoke the interactive save/discard dialog.
         LeaveEditWorkspaceNow();
+
+        // Q08/Q09: a real Quick OneShot owns the workspace while its immutable
+        // snapshot is queued.  Exercise every known late mutation/exit entry
+        // through the production dispatcher, then hold the worker completion
+        // at the existing controlled seam so the queued Ctrl+Z intent can be
+        // observed before HandleRecipeSaveReady installs the disk boundary.
+        const auto takeHeldEditSave = [&](std::unique_ptr<RecipeSaveAsyncResult>& completion) {
+            const ULONGLONG deadline = GetTickCount64() + 15000u;
+            while (!completion && GetTickCount64() < deadline) {
+                if (controlledRestoreSaveResult_) {
+                    completion = std::move(controlledRestoreSaveResult_);
+                } else {
+                    completion = recipeSaveMailbox_.TakeOldest();
+                }
+                if (!completion) Sleep(5u);
+            }
+            controlledRestoreCaptureSave_ = false;
+            return static_cast<bool>(completion);
+        };
+        // The previous Chroma discard retains a preview that does not match
+        // disk. Restore the real source via the existing handoff before a new
+        // source-backed Quick entry; never relabel those preview pixels.
+        OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+        check(!editWorkspaceRuntime_.Active() && !editWorkspaceRuntime_.Session().Active() &&
+            !dirty_ && workspaceMode_ == WorkspaceMode::Normal &&
+            SamePath(CurrentSourcePath(), sourcePath) && currentImage_ == sourceImage &&
+            currentImageMatchesSource_ && displayedSourceIdentity_.valid &&
+            SamePath(displayedSourceIdentityPath_, sourcePath),
+            L"OneShot fixture restores source-backed browse identity");
+        std::vector<BYTE> oneShotOriginalBytes;
+        const bool oneShotOriginalRead = ReadImageFileBytes(sourcePath, oneShotOriginalBytes);
+        const FileIdentityRecord oneShotOriginalIdentity = QueryFileIdentity(sourcePath);
+        check(oneShotOriginalRead && oneShotOriginalIdentity.valid,
+            L"OneShot disk-Undo fixture reads the isolated source bytes");
+
+        EnterQuickCrop();
+        const bool oneShotQuickEntered = editWorkspaceRuntime_.Active() &&
+            editorPresentation_ == EditorPresentation::QuickOverlay &&
+            editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_;
+        check(oneShotQuickEntered,
+            L"OneShot regression enters Quick Crop through the production entry");
+        if (oneShotQuickEntered) {
+            const float imageWidth = static_cast<float>(currentImage_->width);
+            const float imageHeight = static_cast<float>(currentImage_->height);
+            const float insetX = imageWidth >= 4.0f ? imageWidth * 0.1f : 0.0f;
+            const float insetY = imageHeight >= 4.0f ? imageHeight * 0.1f : 0.0f;
+            cropRectImage_ = D2D1::RectF(
+                insetX, insetY,
+                imageWidth >= 4.0f ? imageWidth - insetX : imageWidth,
+                imageHeight >= 4.0f ? imageHeight - insetY : imageHeight);
+            cropHasSelection_ = imageWidth >= 2.0f && imageHeight >= 2.0f;
+            cropRotationDegrees_ = 0.0f;
+            check(cropHasSelection_,
+                L"OneShot regression supplies a production-valid crop selection");
+
+            controlledRestoreSaveResult_.reset();
+            controlledRestoreCaptureSave_ = true;
+            const bool oneShotConfirmed = cropHasSelection_ && ConfirmEditorCrop();
+            const bool oneShotQueued = oneShotConfirmed &&
+                editCommitCoordinator_.Active() && editWorkspaceRuntime_.Active() &&
+                editWorkspaceRuntime_.SaveBusy() &&
+                recipeSave_.PendingCount() == 1u &&
+                editCommitCoordinator_.ActiveRequest().presentation ==
+                    fasticc::EditCommitPresentation::OneShot &&
+                editCommitCoordinator_.ActiveRequest().writeMode ==
+                    fasticc::EditCommitWriteMode::OverwriteOriginal &&
+                editCommitCoordinator_.ActiveRequest().exitPolicy ==
+                    fasticc::EditCommitExitPolicy::ExitOnSuccess &&
+                editCommitCoordinator_.ActiveRequest().undoPolicy ==
+                    fasticc::EditCommitUndoPolicy::InstallDiskBoundary;
+            check(oneShotConfirmed && oneShotQueued,
+                L"Quick Crop confirms and queues one immutable OneShot commit");
+
+            if (oneShotQueued) {
+                const auto queuedRequest = editCommitCoordinator_.ActiveRequest();
+                const auto queuedState = editWorkspaceRuntime_.Session().State();
+                const auto queuedRevision = editWorkspaceRuntime_.Session().Revision();
+                const auto queuedHistory = editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const unsigned int queuedPending = recipeSave_.PendingCount();
+                const std::size_t legacyUndoBefore = undoStack_.size();
+
+                // Esc, C, the removed O shortcut, Ctrl+S and Full promotion all
+                // arrive while the same SaveBusy owner is active.  Repeating
+                // each action must leave the submitted request and live Session
+                // unchanged; no second owner or queue entry is allowed.
+                HandleKey(VK_ESCAPE);
+                HandleKey(VK_ESCAPE);
+                for (int repeat = 0; repeat != 2; ++repeat) {
+                    HandleEditWorkspaceKeyRoute('C', false);
+                    HandleEditWorkspaceKeyRoute('O', false);
+                    HandleEditWorkspaceKeyRoute('S', true);
+                }
+                const bool fullPromotionFirst = EnterEditWorkspace();
+                const bool fullPromotionSecond = EnterEditWorkspace();
+                HandleEditWorkspaceKeyRoute('Z', true);
+                HandleEditWorkspaceKeyRoute('Z', true);
+                const auto& requestAfterQueuedInput = editCommitCoordinator_.ActiveRequest();
+                check(!fullPromotionFirst && !fullPromotionSecond &&
+                    recipeSave_.PendingCount() == queuedPending &&
+                    editCommitCoordinator_.Active() && editWorkspaceRuntime_.Active() &&
+                    editWorkspaceRuntime_.SaveBusy() &&
+                    editWorkspaceRuntime_.Session().Revision() == queuedRevision &&
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex() == queuedHistory &&
+                    PersistentEquivalent(queuedState, editWorkspaceRuntime_.Session().State()) &&
+                    editCommitCoordinator_.UndoRequested() &&
+                    requestAfterQueuedInput.presentation == queuedRequest.presentation &&
+                    requestAfterQueuedInput.writeMode == queuedRequest.writeMode &&
+                    requestAfterQueuedInput.exitPolicy == queuedRequest.exitPolicy &&
+                    requestAfterQueuedInput.undoPolicy == queuedRequest.undoPolicy &&
+                    requestAfterQueuedInput.overwriteRule == queuedRequest.overwriteRule &&
+                    requestAfterQueuedInput.postAction.kind == queuedRequest.postAction.kind &&
+                    requestAfterQueuedInput.postAction.path == queuedRequest.postAction.path &&
+                    requestAfterQueuedInput.postAction.index == queuedRequest.postAction.index,
+                    L"queued OneShot swallows repeated Esc/C/O/Ctrl+S/Full without requeue or mutation");
+                check(editCommitCoordinator_.UndoRequested(),
+                    L"duplicate queued Ctrl+Z requests collapse to one disk-Undo intent");
+
+                std::unique_ptr<RecipeSaveAsyncResult> oneShotCompletion;
+                const bool completionHeld = takeHeldEditSave(oneShotCompletion);
+                check(completionHeld && oneShotCompletion && oneShotCompletion->editSessionSave &&
+                    oneShotCompletion->diskSaveAttempted && oneShotCompletion->diskSaved,
+                    L"OneShot reaches the real save worker and yields a successful commit result");
+                std::vector<BYTE> committedBytes;
+                const bool committedRead = oneShotCompletion &&
+                    ReadImageFileBytes(oneShotCompletion->outputPath.empty()
+                        ? sourcePath : oneShotCompletion->outputPath, committedBytes);
+                check(committedRead && committedBytes != oneShotOriginalBytes,
+                    L"held OneShot result observes changed bytes on the isolated source file");
+                if (oneShotCompletion) {
+                    HandleRecipeSaveReady(oneShotCompletion.release());
+                }
+
+                std::vector<BYTE> restoredBytes;
+                const bool restoredRead = ReadImageFileBytes(sourcePath, restoredBytes);
+                check(restoredRead && restoredBytes == oneShotOriginalBytes &&
+                    !editWorkspaceRuntime_.Active() && !editCommitCoordinator_.Active() &&
+                    !recipeSave_.HasPending() && undoStack_.size() == legacyUndoBefore,
+                    L"queued disk Undo restores isolated source bytes exactly once");
+                check(oneShotOriginalIdentity.valid && QueryFileIdentity(sourcePath).valid,
+                    L"queued disk Undo leaves a valid source identity");
+                // Cleanup follows the assertion so a failed production exit
+                // cannot be hidden by the controlled test's discard boundary.
+                if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+            } else {
+                controlledRestoreCaptureSave_ = false;
+                if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+            }
+        } else {
+            controlledRestoreCaptureSave_ = false;
+        }
+
+        // Q09/Q10 opt-in production failure coverage.  The worker failure
+        // cases deliberately live behind an environment switch because the
+        // real edit-save error path owns a blocking MessageBox.  The default
+        // unattended stage3 run therefore keeps its existing non-modal scope;
+        // the parent controlled run enables this block and closes each dialog
+        // through the normal UI automation path.
+        const auto runOptInEditSaveFailureCases = [&]() {
+            wchar_t enabledText[8]{};
+            const DWORD enabledLength = GetEnvironmentVariableW(
+                L"QIEWER_TEST_EDIT_SAVE_FAILURES", enabledText,
+                static_cast<DWORD>(std::size(enabledText)));
+            if (enabledLength == 0u || enabledLength >= std::size(enabledText) ||
+                std::wcscmp(enabledText, L"1") != 0) {
+                fasticc::AppendDiagnosticLog(
+                    L"EDIT_SESSION_TEST", L"SKIP opt-in real edit-save failure cases");
+                return;
+            }
+
+            wchar_t rootText[32768]{};
+            const DWORD rootLength = GetEnvironmentVariableW(
+                L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+                static_cast<DWORD>(std::size(rootText)));
+            if (rootLength == 0u || rootLength >= std::size(rootText)) {
+                check(false, L"opt-in edit-save failure cases have a controlled root");
+                return;
+            }
+
+            const std::filesystem::path runRoot =
+                std::filesystem::path(rootText) /
+                (L"edit-save-failures-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                    std::to_wstring(GetTickCount64()));
+            std::error_code runRootError;
+            std::filesystem::create_directories(runRoot, runRootError);
+            runRootError.clear();
+            const bool runRootReady = std::filesystem::is_directory(runRoot, runRootError) &&
+                !runRootError;
+            check(runRootReady, L"opt-in edit-save failure cases create an isolated run root");
+            if (!runRootReady) return;
+
+            const auto sameHistoryItems = [](const auto& left, const auto& right) {
+                if (left.size() != right.size()) return false;
+                for (std::size_t index = 0u; index < left.size(); ++index) {
+                    if (left[index].label != right[index].label ||
+                        left[index].revision != right[index].revision ||
+                        left[index].historyNodeId != right[index].historyNodeId) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const auto snapshotSessionState = [&]() {
+                const fasticc::DocumentSession& session = editWorkspaceRuntime_.Session();
+                return session.State();
+            };
+            const auto snapshotSessionHistory = [&]() {
+                const fasticc::DocumentSession& session = editWorkspaceRuntime_.Session();
+                return session.History();
+            };
+
+            const auto runFailureCase = [&](bool requestUndo, const wchar_t* caseName) {
+                const std::wstring prefix = std::wstring(caseName) + L": ";
+                const auto caseCheck = [&](bool value, const wchar_t* detail) {
+                    ++checks;
+                    if (!value) ++failures;
+                    fasticc::AppendDiagnosticLog(
+                        L"EDIT_SESSION_TEST",
+                        std::wstring(value ? L"PASS " : L"FAIL ") + prefix + detail);
+                };
+
+                const std::filesystem::path caseRoot = runRoot / std::filesystem::path(caseName);
+                std::error_code caseError;
+                std::filesystem::create_directories(caseRoot, caseError);
+                caseError.clear();
+                const bool caseRootReady = std::filesystem::is_directory(caseRoot, caseError) &&
+                    !caseError;
+                caseCheck(caseRootReady, L"creates an independent case directory");
+                if (!caseRootReady) return;
+
+                const std::wstring isolatedSource =
+                    (caseRoot / L"source.png").wstring();
+                const bool copiedSource = CopyFileW(
+                    sourcePath.c_str(), isolatedSource.c_str(), TRUE) != FALSE;
+                caseCheck(copiedSource, L"copies the source into the isolated case");
+                if (!copiedSource) {
+                    return;
+                }
+
+                // A regular file occupies the sibling backup directory name,
+                // forcing CreateUndoCheckpoint() to use the controlled Undo
+                // fallback copy.  The source handle below then tests only the
+                // real ReplaceFileW/MoveFileExW publication failure.
+                const std::filesystem::path undoSibling = caseRoot / L".qiewer_undo";
+                HANDLE undoSiblingBlocker = CreateFileW(
+                    undoSibling.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+                const bool blockerReady = undoSiblingBlocker != INVALID_HANDLE_VALUE;
+                caseCheck(blockerReady, L"occupies sibling undo name to force copy backup");
+                if (blockerReady) CloseHandle(undoSiblingBlocker);
+                if (!blockerReady) {
+                    return;
+                }
+
+                // OpenResolvedPath is the existing source handoff.  It resets
+                // any prior Session and binds the predecoded pixels to this
+                // copied source identity; no original fixture is edited.
+                OpenResolvedPath(isolatedSource, std::wstring{}, sourceImage);
+                const bool caseBrowseReady = !editWorkspaceRuntime_.Active() &&
+                    !editWorkspaceRuntime_.Session().Active() && !dirty_ &&
+                    workspaceMode_ == WorkspaceMode::Normal &&
+                    SamePath(CurrentSourcePath(), isolatedSource) &&
+                    currentImage_ == sourceImage && currentImageMatchesSource_ &&
+                    displayedSourceIdentity_.valid &&
+                    SamePath(displayedSourceIdentityPath_, isolatedSource);
+                caseCheck(caseBrowseReady, L"restores source-backed isolated browse identity");
+                if (!caseBrowseReady) {
+                    controlledRestoreCaptureSave_ = false;
+                    if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                    return;
+                }
+
+                std::vector<BYTE> originalBytes;
+                const FileIdentityRecord originalIdentity = QueryFileIdentity(isolatedSource);
+                const bool originalRead = ReadImageFileBytes(isolatedSource, originalBytes);
+                caseCheck(originalRead && originalIdentity.valid,
+                    L"reads isolated source bytes and identity before failure");
+
+                EnterQuickCrop();
+                const bool entered = editWorkspaceRuntime_.Active() &&
+                    editorPresentation_ == EditorPresentation::QuickOverlay &&
+                    editActiveTool_ == fasticc::EditTool::CropTransform && currentImage_;
+                caseCheck(entered, L"enters Quick Crop through the production entry");
+                if (!entered) {
+                    controlledRestoreCaptureSave_ = false;
+                    if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                    return;
+                }
+
+                const auto preCommitState = snapshotSessionState();
+                const auto preCommitRevision = editWorkspaceRuntime_.Session().Revision();
+                const auto preCommitHistoryIndex =
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+
+                const float imageWidth = static_cast<float>(currentImage_->width);
+                const float imageHeight = static_cast<float>(currentImage_->height);
+                const float insetX = imageWidth >= 4.0f ? imageWidth * 0.1f : 0.0f;
+                const float insetY = imageHeight >= 4.0f ? imageHeight * 0.1f : 0.0f;
+                cropRectImage_ = D2D1::RectF(
+                    insetX, insetY,
+                    imageWidth >= 4.0f ? imageWidth - insetX : imageWidth,
+                    imageHeight >= 4.0f ? imageHeight - insetY : imageHeight);
+                cropHasSelection_ = imageWidth >= 2.0f && imageHeight >= 2.0f;
+                cropRotationDegrees_ = 0.0f;
+                caseCheck(cropHasSelection_, L"supplies a production-valid crop selection");
+                if (!cropHasSelection_) {
+                    if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                    return;
+                }
+
+                // The handle intentionally shares READ|WRITE but omits DELETE.
+                // Keep it alive until the worker result has been captured so the
+                // physical publication cannot win between queueing and capture.
+                HANDLE sourceLock = CreateFileW(
+                    isolatedSource.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                const bool sourceLockReady = sourceLock != INVALID_HANDLE_VALUE;
+                caseCheck(sourceLockReady, L"opens source lock with delete sharing denied");
+                if (!sourceLockReady) {
+                    controlledRestoreCaptureSave_ = false;
+                    if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                    return;
+                }
+
+                controlledRestoreSaveResult_.reset();
+                controlledRestoreCaptureSave_ = true;
+                const bool confirmed = ConfirmEditorCrop();
+                const bool queued = confirmed && editCommitCoordinator_.Active() &&
+                    editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.SaveBusy() &&
+                    recipeSave_.PendingCount() == 1u &&
+                    editCommitCoordinator_.ActiveRequest().presentation ==
+                        fasticc::EditCommitPresentation::OneShot &&
+                    editCommitCoordinator_.ActiveRequest().writeMode ==
+                        fasticc::EditCommitWriteMode::OverwriteOriginal &&
+                    editCommitCoordinator_.ActiveRequest().exitPolicy ==
+                        fasticc::EditCommitExitPolicy::ExitOnSuccess &&
+                    editCommitCoordinator_.ActiveRequest().undoPolicy ==
+                        fasticc::EditCommitUndoPolicy::InstallDiskBoundary;
+                caseCheck(confirmed && queued,
+                    L"queues OneShot through ConfirmEditorCrop and ActiveRequest");
+                if (!queued) {
+                    controlledRestoreCaptureSave_ = false;
+                    CloseHandle(sourceLock);
+                    if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                    OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                    return;
+                }
+
+                const auto queuedState = snapshotSessionState();
+                const auto queuedHistory = snapshotSessionHistory();
+                const auto queuedRevision = editWorkspaceRuntime_.Session().Revision();
+                const auto queuedHistoryIndex =
+                    editWorkspaceRuntime_.Session().CurrentHistoryIndex();
+                const auto queuedStateVersion = editWorkspaceRuntime_.Session().StateVersion();
+
+                if (requestUndo) {
+                    HandleEditWorkspaceKeyRoute('Z', true);
+                    HandleEditWorkspaceKeyRoute('Z', true);
+                    const fasticc::DocumentSession& session = editWorkspaceRuntime_.Session();
+                    caseCheck(editCommitCoordinator_.UndoRequested() &&
+                        session.Revision() == queuedRevision &&
+                        session.CurrentHistoryIndex() == queuedHistoryIndex &&
+                        session.StateVersion() == queuedStateVersion &&
+                        PersistentEquivalent(queuedState, session.State()),
+                        L"duplicate queued Ctrl+Z requests retain one intent without Session mutation");
+                }
+
+                std::unique_ptr<RecipeSaveAsyncResult> completion;
+                const bool completionHeld = takeHeldEditSave(completion);
+                const bool replacementFailure = completion && completion->editSessionSave &&
+                    completion->diskSaveAttempted && !completion->diskSaved &&
+                    completion->rendered &&
+                    completion->error.find(L"无法覆盖源文件") != std::wstring::npos &&
+                    (completion->error.find(L"Windows 错误代码：32") != std::wstring::npos ||
+                        completion->error.find(L"Windows 错误代码：5") != std::wstring::npos) &&
+                    completion->error.find(L"撤销备份") == std::wstring::npos;
+                caseCheck(completionHeld && completion,
+                    L"captures the real RecipeSaveWorker completion");
+                caseCheck(replacementFailure,
+                    L"worker result proves atomic replacement failure after backup");
+
+                const std::wstring completionError = completion ? completion->error : std::wstring{};
+                if (sourceLock != INVALID_HANDLE_VALUE) {
+                    CloseHandle(sourceLock);
+                    sourceLock = INVALID_HANDLE_VALUE;
+                }
+                controlledRestoreCaptureSave_ = false;
+                if (completion) {
+                    // This is the real completion path.  It deliberately opens
+                    // the Qiewer error MessageBox; the parent controlled runner
+                    // must close its IDOK before post-handler assertions run.
+                    HandleRecipeSaveReady(completion.release());
+                }
+
+                std::vector<BYTE> afterBytes;
+                const FileIdentityRecord afterIdentity = QueryFileIdentity(isolatedSource);
+                const bool sourceUnchanged =
+                    ReadImageFileBytes(isolatedSource, afterBytes) &&
+                    afterBytes == originalBytes &&
+                    SameFileIdentity(originalIdentity, afterIdentity);
+                caseCheck(sourceUnchanged,
+                    L"failed commit preserves isolated source bytes and identity");
+                caseCheck(saveStatusWarning_ == L"编辑工作区保存失败，原文件未被替换",
+                    L"failed completion exposes the production retained-source warning");
+                caseCheck(completionHeld && !completionError.empty(),
+                    L"captured failure retains a diagnostic error");
+                caseCheck(!editWorkspaceRuntime_.SaveBusy() &&
+                    !editCommitCoordinator_.Active() && recipeSave_.PendingCount() == 0u,
+                    L"failed completion retires the exact save owner once");
+                caseCheck(!recipeSave_.HasFailedSaves(),
+                    L"EditSession failure does not enter legacy failed-save retry state");
+
+                const fasticc::DocumentSession& sessionAfter = editWorkspaceRuntime_.Session();
+                const auto afterState = sessionAfter.State();
+                const auto afterHistory = sessionAfter.History();
+                if (requestUndo) {
+                    caseCheck(editWorkspaceRuntime_.Active() &&
+                        editorPresentation_ == EditorPresentation::QuickOverlay &&
+                        PersistentEquivalent(preCommitState, afterState) &&
+                        sessionAfter.Revision() == preCommitRevision &&
+                        sessionAfter.CurrentHistoryIndex() == preCommitHistoryIndex &&
+                        sameHistoryItems(queuedHistory, afterHistory) &&
+                        !sessionAfter.HasUnsavedChanges() && !dirty_,
+                        L"failed queued Undo falls back to the initial Session exactly once");
+                    const auto fallbackState = afterState;
+                    const auto fallbackHistory = afterHistory;
+                    const auto fallbackRevision = sessionAfter.Revision();
+                    const auto fallbackHistoryIndex = sessionAfter.CurrentHistoryIndex();
+                    const auto fallbackStateVersion = sessionAfter.StateVersion();
+                    HandleEditWorkspaceKeyRoute('Z', true);
+                    const fasticc::DocumentSession& afterDuplicateUndo = editWorkspaceRuntime_.Session();
+                    caseCheck(PersistentEquivalent(fallbackState, afterDuplicateUndo.State()) &&
+                        sameHistoryItems(fallbackHistory, afterDuplicateUndo.History()) &&
+                        afterDuplicateUndo.Revision() == fallbackRevision &&
+                        afterDuplicateUndo.CurrentHistoryIndex() == fallbackHistoryIndex &&
+                        afterDuplicateUndo.StateVersion() == fallbackStateVersion,
+                        L"post-fallback Ctrl+Z cannot consume another history entry");
+                } else {
+                    caseCheck(editWorkspaceRuntime_.Active() &&
+                        editorPresentation_ == EditorPresentation::QuickOverlay &&
+                        PersistentEquivalent(queuedState, afterState) &&
+                        sessionAfter.Revision() == queuedRevision &&
+                        sessionAfter.CurrentHistoryIndex() == queuedHistoryIndex &&
+                        sessionAfter.StateVersion() == queuedStateVersion &&
+                        sameHistoryItems(queuedHistory, afterHistory) &&
+                        sessionAfter.HasUnsavedChanges() && dirty_ &&
+                        quickEditAction_ == QuickEditAction::None,
+                        L"failed OneShot without Undo retains dirty Session and Quick presentation");
+                }
+
+                // Restore the next fixture after all assertions; retain isolated
+                // failure sources and backup evidence in the controlled root.
+                if (editWorkspaceRuntime_.Active()) LeaveEditWorkspaceNow();
+                OpenResolvedPath(sourcePath, std::wstring{}, sourceImage);
+                caseCheck(!editWorkspaceRuntime_.Active() && !dirty_ &&
+                    SamePath(CurrentSourcePath(), sourcePath) && currentImage_ == sourceImage &&
+                    currentImageMatchesSource_ && displayedSourceIdentity_.valid &&
+                    SamePath(displayedSourceIdentityPath_, sourcePath),
+                    L"restores original source handoff for following tests");
+            };
+
+            runFailureCase(false, L"Q10-no-undo");
+            runFailureCase(true, L"Q09-queued-undo");
+        };
+        runOptInEditSaveFailureCases();
 
         // Clipboard images have no file identity, but they still need the same
         // single DocumentSession owner once a real edit intent begins.  Adopt a
@@ -688,8 +1314,28 @@
         check(editWorkspaceRuntime_.Session().HasUnsavedChanges() && dirty_,
             L"late quality callback preserves dirty Session state");
 
+        editWorkspaceRuntime_.ResetWorkspace();
+        ResetEditSession();
+        currentImage_ = sourceImage;
+        currentImageMatchesSource_ = true;
+        dirty_ = false;
+        InvertCurrentImage();
+        const auto dirtyQuickState = CurrentEditSessionState();
+        const auto dirtyQuickHistory = editWorkspaceRuntime_.Session().History().size();
+        EnterQuickCrop();
+        controlledEditExitChoice_ = 2253;
+        HandleKey(VK_ESCAPE);
+        controlledEditExitChoice_ = 0;
+        check(editWorkspaceRuntime_.Active() && !FullEditorVisible() &&
+            editWorkspaceRuntime_.Session().HasUnsavedChanges() &&
+            PersistentEquivalent(dirtyQuickState, CurrentEditSessionState()) &&
+            editWorkspaceRuntime_.Session().History().size() == dirtyQuickHistory,
+            L"dirty Quick C Esc cancel-exit preserves prior Session history and edits");
+
         // Restore the exact browse presentation held by the caller.  The test
         // only uses in-memory Session state and never writes a source file.
+        editorPresentation_ = EditorPresentation::Browse;
+        editWorkspacePresentationReady_ = false;
         editWorkspaceRuntime_.ResetWorkspace();
         ResetEditSession();
         SetWorkspaceMode(WorkspaceMode::Normal);

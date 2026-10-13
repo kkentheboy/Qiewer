@@ -67,11 +67,11 @@ else:
 
 if 'void HandleCompareKeyRoute(WPARAM key, bool control)' in main:
     compare_keys = block(main, 'void HandleCompareKeyRoute(WPARAM key, bool control) {', 'void HandleNormalKeyRoute(')
-    require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
+    require('FitActiveComparePane();' in compare_keys and 'ZoomCompare(' in compare_keys,
             'compare keyboard routing is not self-contained')
 else:
     compare_keys = block(handle_key, 'if (IsCompareVisualMode()) {', "if (workspaceMode_ == WorkspaceMode::Normal && control && key == 'V')")
-    require('ResetCompareTransforms();' in compare_keys and 'ZoomCompare(' in compare_keys,
+    require('FitActiveComparePane();' in compare_keys and 'ZoomCompare(' in compare_keys,
             'compare keyboard routing is not self-contained')
 require('PrepareActiveWorkspaceForWindowClose()' in main and
         'if (!PrepareActiveWorkspaceForWindowClose()) return 0;' in main,
@@ -228,8 +228,8 @@ for function_name, end_marker in ((
     require('workspaceMode_ != WorkspaceMode::Normal' in segment or
             ('CanMutateImage()' in segment and '!state_.normalWorkspace' in operation_gate),
             f'direct edit entry lacks normal-workspace guard: {function_name}')
-edit_entry = block(main, 'bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepareTerminal(')
-require('bool EnterEditWorkspace()' in main and
+edit_entry = block(main, 'bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepareTerminal(')
+require('bool EnterEditWorkspace(bool quickOverlay = false)' in main and
         ('workspaceMode_ != WorkspaceMode::Normal' in edit_entry or
          ('CanEnterEdit()' in edit_entry and '!state_.normalWorkspace' in operation_gate)),
         'edit workspace direct-entry guard is missing')

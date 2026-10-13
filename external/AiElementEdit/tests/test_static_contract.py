@@ -81,20 +81,18 @@ check('BeginExportGroupChildren' in ui and 'ExportSeparate' in worker and 'Expor
       'Single/group-children/multi export paths are not all wired')
 project_root = ROOT.parents[1]
 theme = (project_root / 'src' / 'editor_shell_theme.h').read_text(encoding='utf-8', errors='replace')
-check('editorshell::AiActionStrip(compactBottom)' in ui,
-      'AI editor is not using the shared Editor Shell action strip helper')
+check('editorshell::BuildInspectorSplit' in ui and 'DrawHistoryPane' in ui,
+      'AI editor is not using the shared fixed inspector/history geometry')
 check('editorshell::ResolveButtonVisual(' in ui and 'editorshell::DrawButtonFrame(' in ui,
       'AI buttons do not reuse the borderless normal-viewer interaction palette')
 check('if (mode == s.toolMode)' in ui,
       'Clicking the active AI tool still relayouts/repaints the whole editor')
-check('const int topW = std::min(820, std::max(360, w - margin * 2));' in ui and
-      'const int preferredBottomW = compactBottom ? 480 : 640;' in ui and
-      'SetVisible(s.status, false);' in ui,
+check('s.topPanelRect = RECT{};' in ui and 'editorshell::kInspectorWidth' in ui and 's.propertyScrollMaximum' in ui and
+      's.bottomPanelRect = RECT{};' in ui and 's.moreCommandsButton' in ui and
+      'properties.push_back({s.status, 48})' in ui,
       'AI contextual/session bars still expand into redundant full-width chrome')
-check('constexpr ActionStrip AiActionStrip(bool compact)' in theme and
-      'constexpr ActionStrip PsdActionStrip(bool compact)' in theme and
-      'kBottomControlInsetY' in theme and 'kControlHeight' in theme,
-      'Shared Editor Shell metrics/action-strip helpers are incomplete')
+check('kBottomPanelHeight = 0' in theme and 'kHistoryHeaderHeight' in theme and 'ToolGlyph::Undo' in ui,
+      'Shared icon rail/history geometry is incomplete')
 check('if (artwork.Valid()) {' in ui and 'FitBounds(s, artwork);' in ui and
       'return SnapshotArtboardBounds(*page);' in ui,
       'AI viewport is not content-first with artboard-only fallback')
@@ -102,8 +100,11 @@ selection_union = ui[ui.index('AiRectF SelectionUnionBounds'):ui.index('void Fit
 check('VisibleSubtreeBounds(s, id)' in selection_union,
       'Selection union still trusts stale group bounds instead of visible subtree bounds')
 
-check('CancelPendingColorEdit(*s)' in ui and 'case WM_KILLFOCUS:' in ui and 's->spaceDown = false;' in ui,
+check('SendMessageW(hwnd,WM_CLOSE,0,0)' in ui and 'case WM_KILLFOCUS:' in ui and 's->spaceDown = false;' in ui,
       'AI Esc/focus-loss shortcut state cleanup is incomplete')
+check('for (const auto& row : properties)' in ui and
+      'RedrawWindow(row.first, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE)' in ui,
+      'AI moved property controls can retain pixels from the previous tool')
 check('ParsePages' in doc and 'EnumerateElements' in doc and
       'AiElementDocument::Open(path, result->error, true)' in worker,
       'Vector page open and editable element indexing are not separated')

@@ -29,7 +29,7 @@ toolbar = MAIN[start:end]
 assert ("canMutateImage = operationGate.CanMutateImage().allowed" in toolbar or "canMutate = operationGate.CanMutateImage().allowed" in toolbar)
 assert "operationGate.CanEnterEdit().allowed" in toolbar
 
-start = MAIN.index("bool EnterEditWorkspace()")
+start = MAIN.index("bool EnterEditWorkspace(bool quickOverlay = false)")
 end = MAIN.index("void HandleEditWorkspacePrepareTerminal(", start)
 entry = MAIN[start:end]
 assert entry.index("CanEnterEdit()") < entry.index("EnterPsdQuickEdit()")

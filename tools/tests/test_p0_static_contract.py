@@ -112,14 +112,20 @@ check(('SetControlEnabledIfChanged(advancedPreviewButton_, normalWorkspace && pr
       'main toolbar does not enable Advanced button from capability state')
 
 # AI/PSD share shell grammar for common controls and avoid ordinary whole-workspace erase.
-check('AiActionStrip(bool compact)' in theme and 'PsdActionStrip(bool compact)' in theme,
-      'shared Editor Shell action strips are missing')
-check('editorshell::AiActionStrip(compactBottom)' in ai_ui,
-      'AI bottom strip is not using the shared shell')
-check('qiewer::editorshell::PsdActionStrip(compactBottom)' in psd_ui,
-      'PSD bottom strip is not using the shared shell')
-check('RDW_INVALIDATE | RDW_NOERASE' in ai_ui and 'RDW_INVALIDATE | RDW_NOERASE' in psd_ui,
-      'AI/PSD routine redraws do not both use no-erase invalidation')
+check('enum class ToolGlyph' in theme and 'BuildInspectorSplit' in theme and 'DrawHistoryPane' in theme,
+      'shared Editor Shell icons/history layout are missing')
+check('s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton' in ai_ui and
+      's.bottomPanelRect = RECT{};' in ai_ui and 'editorshell::BuildInspectorSplit' in ai_ui,
+      'AI does not use the shared icon rail and fixed Inspector history')
+check('g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton' in psd_ui and
+      'g_bottomPanelRect = RECT{};' in psd_ui and 'editorshell::BuildInspectorSplit' in psd_ui,
+      'PSD does not use the shared icon rail and fixed Inspector history')
+check('const UINT repaintFlags = RDW_INVALIDATE | (control == s.tree ? RDW_ERASE : RDW_NOERASE);' in ai_ui and
+      'RedrawWindow(control, nullptr, nullptr, repaintFlags)' in ai_ui and
+      'RDW_ALLCHILDREN' not in ai_ui and 'RDW_ALLCHILDREN' not in psd_ui and
+      '(hnd == g_layerList || hnd == g_batchList)' in psd_ui and
+      '? RDW_INVALIDATE | RDW_ERASE | RDW_FRAME : RDW_INVALIDATE | RDW_NOERASE' in psd_ui,
+      'AI/PSD localized redraw must preserve no-erase chrome and repaint moved native fields/list backgrounds')
 
 if errors:
     print('Qiewer P0 static contract: FAILED')

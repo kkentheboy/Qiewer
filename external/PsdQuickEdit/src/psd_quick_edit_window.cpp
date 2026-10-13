@@ -184,6 +184,22 @@ HWND g_imagePreviewHint = nullptr;
 HFONT g_uiFont = nullptr;
 RECT g_hostImageRect{};
 bool g_hostImageRectValid = false;
+ULONGLONG g_entryAnimationStartedAt = 0u;
+bool g_animateEntry = true;
+constexpr UINT_PTR IDT_EDITOR_ENTRY_ANIMATION = 2191;
+bool g_closing = false;
+bool g_closeAnimate = true;
+bool g_exitAnimationActive = false;
+RECT g_exitAnimationStartRect{};
+ULONGLONG g_exitAnimationStartedAt = 0u;
+constexpr UINT_PTR IDT_EDITOR_EXIT_ANIMATION = 2192;
+HWND g_hoveredOwnerDrawButton = nullptr;
+constexpr UINT_PTR kOwnerDrawButtonHoverSubclassId = 2;
+qiewer::editorshell::InspectorSplit g_inspectorSplit{};
+int g_historyHeight = qiewer::editorshell::kHistoryHeight;
+int g_historyScroll = 0;
+bool g_historyCollapsed = false;
+bool g_historyDividerDragging = false;
 std::vector<uint8_t> g_hostEntryPreviewBgra;
 std::uint32_t g_hostEntryPreviewWidth = 0;
 std::uint32_t g_hostEntryPreviewHeight = 0;
@@ -232,6 +248,15 @@ HIMAGELIST g_batchRowImageList = nullptr;
 RECT g_leftPanelRect{};
 RECT g_topPanelRect{};
 RECT g_rightPanelRect{};
+RECT g_rightLayersRect{};
+RECT g_rightPropertiesRect{};
+RECT g_canvasRect{};
+HWND g_propertyScrollBar = nullptr;
+HWND g_moreCommandsButton = nullptr;
+int g_propertyScroll = 0;
+int g_propertyScrollMaximum = 0;
+constexpr int IDC_PROPERTY_SCROLL = 1490;
+constexpr int IDC_MORE_COMMANDS = 1491;
 RECT g_bottomPanelRect{};
 RECT g_batchPanelRect{};
 HBRUSH g_panelBrush = nullptr;
@@ -314,6 +339,7 @@ std::wstring g_imageStackApproxNote;
 // the decoded replacement on the GPU until the interaction settles.
 ComPtr<ID2D1Factory> g_previewD2dFactory;
 ComPtr<ID2D1HwndRenderTarget> g_previewD2dTarget;
+ComPtr<IDWriteTextFormat> g_previewHistoryTextFormat;
 ComPtr<ID2D1Bitmap> g_previewD2dExactBitmap;
 ComPtr<ID2D1Bitmap> g_previewD2dBackdropBitmap;
 ComPtr<ID2D1Bitmap> g_previewD2dSourceBitmap;
@@ -1268,6 +1294,7 @@ void SetEditorMode(int mode);
 UINT PsdWorkspaceDpi(HWND hwnd) noexcept;
 int PsdUiPx(HWND hwnd, int logical) noexcept;
 void Layout(HWND hwnd);
+bool ScrollPropertyWheel(WPARAM wParam, LPARAM lParam);
 void LoadContainerControls();
 void RefreshTextOverflowWarningUi();
 void SetDoubleControl(HWND edit, double value);
@@ -1750,6 +1777,7 @@ struct PsdInitialPreviewAsyncResult {
 
 std::atomic<std::uint64_t> g_psdOpenGeneration{1};
 bool g_psdOpenBusy = false;
+qiewer::psdedit::CompositePreviewDecoder g_compositePreviewDecoder;
 
 struct PsdOpenAsyncJob {
     std::wstring path;
@@ -1757,6 +1785,7 @@ struct PsdOpenAsyncJob {
     std::uint64_t sessionGeneration = 0;
     std::uint64_t requestGeneration = 0;
     std::uint32_t previewEdge = IMAGE_PREVIEW_MAX_EDGE;
+    qiewer::psdedit::CompositePreviewDecoder compositeDecoder;
 };
 std::mutex g_psdOpenWorkerMutex;
 std::condition_variable g_psdOpenWorkerCv;
@@ -1770,6 +1799,8 @@ struct PreviewAsyncJob {
     std::shared_ptr<ITextDocument> document;
     std::shared_ptr<const psdtext::RgbRaster> nativeBase;
     uint32_t previewMaxEdge = IMAGE_PREVIEW_MAX_EDGE;
+    std::wstring path;
+    qiewer::psdedit::CompositePreviewDecoder compositeDecoder;
 };
 
 struct PreviewAsyncResult {
@@ -2088,7 +2119,7 @@ void ApplySelectedFontSize(double value, bool updateControl) {
 }
 
 void StoreCurrentLayerEdits() {
-    if (g_loadingUi || !g_doc || g_selectedLayer < 0 ||
+    if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedLayer < 0 ||
         static_cast<size_t>(g_selectedLayer) >= g_doc->layerCount()) return;
 
     auto& li = g_doc->info(static_cast<size_t>(g_selectedLayer));
@@ -2401,6 +2432,7 @@ void UpdateDirtyStatus() {
         (g_doc && !g_textEditPending && !g_redoHistory.empty()) ? TRUE : FALSE);
     if (g_textConfirmButton) EnableWindow(g_textConfirmButton, g_textEditPending ? TRUE : FALSE);
     if (g_textCancelButton) EnableWindow(g_textCancelButton, g_textEditPending ? TRUE : FALSE);
+    if (g_imagePreview) InvalidateRect(g_imagePreview,&g_rightPanelRect,FALSE);
 }
 
 bool UnifiedLayerMatchesSearch(const UnifiedLayerRef& ref, const std::wstring& rawQuery) {
@@ -2721,12 +2753,12 @@ void ReloadWorkspaceAfterSnapshot(int preferredMode, int preferredText, int pref
     PopulateLayerList();
     if (preferredMode == 0 && preferredText >= 0 &&
         static_cast<size_t>(preferredText) < g_doc->layerCount()) {
-        SetEditorMode(0);
-        LoadLayerIntoUi(preferredText);
+        SelectUnifiedLayerByRef(UnifiedLayerRef{
+            UnifiedLayerKind::Text, static_cast<size_t>(preferredText)});
     } else if (preferredMode == 1 && preferredImage >= 0 &&
                static_cast<size_t>(preferredImage) < g_doc->imageLayerCount()) {
-        SetEditorMode(1);
-        LoadImageLayerIntoUi(preferredImage);
+        SelectUnifiedLayerByRef(UnifiedLayerRef{
+            UnifiedLayerKind::Image, static_cast<size_t>(preferredImage)});
     } else {
         SetEditorMode(2);
     }
@@ -3146,30 +3178,48 @@ void ConfirmBatchEdits() {
 }
 
 RECT ImagePreviewDrawRect(HWND hwnd) {
-    if (!g_psdDocumentViewportReady && g_hostImageRectValid &&
-        g_hostImageRect.right > g_hostImageRect.left &&
-        g_hostImageRect.bottom > g_hostImageRect.top) {
-        return g_hostImageRect;
+    if (g_exitAnimationActive && g_hostImageRectValid &&
+        g_exitAnimationStartRect.right > g_exitAnimationStartRect.left &&
+        g_exitAnimationStartRect.bottom > g_exitAnimationStartRect.top) {
+        return qiewer::editorshell::EntryAnimatedRect(
+            g_hostImageRect, g_exitAnimationStartRect, g_exitAnimationStartedAt);
     }
     RECT rc{};
     GetClientRect(hwnd, &rc);
+    RECT canvas = g_canvasRect;
+    if (canvas.right <= canvas.left || canvas.bottom <= canvas.top)
+        canvas = rc;
+    if (!g_psdDocumentViewportReady && g_hostImageRectValid &&
+        g_hostImageRect.right > g_hostImageRect.left &&
+        g_hostImageRect.bottom > g_hostImageRect.top) {
+        const double sourceW = static_cast<double>(g_hostImageRect.right - g_hostImageRect.left);
+        const double sourceH = static_cast<double>(g_hostImageRect.bottom - g_hostImageRect.top);
+        const double scale = std::min(
+            static_cast<double>(std::max(1L, canvas.right - canvas.left)) / sourceW,
+            static_cast<double>(std::max(1L, canvas.bottom - canvas.top)) / sourceH);
+        const int width = std::max(1, static_cast<int>(std::lround(sourceW * scale)));
+        const int height = std::max(1, static_cast<int>(std::lround(sourceH * scale)));
+        const int x = canvas.left + ((canvas.right - canvas.left) - width) / 2;
+        const int y = canvas.top + ((canvas.bottom - canvas.top) - height) / 2;
+        return qiewer::editorshell::EntryAnimatedRect(RECT{x,y,x+width,y+height},g_hostImageRect,g_entryAnimationStartedAt);
+    }
     // RECT fields are Win32 LONG. Avoid STL template deduction entirely.
-    int cw = static_cast<int>(rc.right - rc.left);
-    int ch = static_cast<int>(rc.bottom - rc.top);
+    int cw = static_cast<int>(canvas.right - canvas.left);
+    int ch = static_cast<int>(canvas.bottom - canvas.top);
     if (cw < 1) cw = 1;
     if (ch < 1) ch = 1;
-    RECT out{8, 8, cw - 8, ch - 8};
-    if (g_imageCompositedPreview.width == 0 || g_imageCompositedPreview.height == 0) return out;
+    RECT out{canvas.left + 8, canvas.top + 8, canvas.right - 8, canvas.bottom - 8};
+    if (g_imageCompositedPreview.width == 0 || g_imageCompositedPreview.height == 0) return qiewer::editorshell::EntryAnimatedRect(out,g_hostImageRect,g_entryAnimationStartedAt);
     const double s = std::min(
         static_cast<double>(std::max(1, cw - 16)) / g_imageCompositedPreview.width,
         static_cast<double>(std::max(1, ch - 16)) / g_imageCompositedPreview.height);
     const int dw = std::max(1, static_cast<int>(std::lround(g_imageCompositedPreview.width * s)));
     const int dh = std::max(1, static_cast<int>(std::lround(g_imageCompositedPreview.height * s)));
-    out.left = (cw - dw) / 2;
-    out.top = (ch - dh) / 2;
+    out.left = canvas.left + (cw - dw) / 2;
+    out.top = canvas.top + (ch - dh) / 2;
     out.right = out.left + dw;
     out.bottom = out.top + dh;
-    return out;
+    return qiewer::editorshell::EntryAnimatedRect(out,g_hostImageRect,g_entryAnimationStartedAt);
 }
 
 void ConvertRasterToBgra(const psdtext::RgbRaster& src, std::vector<uint8_t>& dst) {
@@ -4378,6 +4428,11 @@ void PreviewWorkerMain() {
         if (!hydratedNativeBase) {
             std::string baseNote;
             auto native = job.document->mergedPreview(0, baseNote);
+            if (!native && job.compositeDecoder && !stale()) {
+                psdtext::RgbRaster decoded;
+                if (job.compositeDecoder(job.path, 0u, decoded, baseNote, stale))
+                    native = std::move(decoded);
+            }
             if (!native || stale()) continue;
             hydratedNativeBase = std::make_shared<const psdtext::RgbRaster>(std::move(*native));
         }
@@ -4470,6 +4525,8 @@ void QueueExactPreviewAsync() {
     job.notifyWindow = g_hwnd;
     job.document = g_doc->snapshot();
     job.nativeBase = g_imageNativeBasePreview;
+    job.path = g_openPath;
+    job.compositeDecoder = g_compositePreviewDecoder;
     job.previewMaxEdge = CurrentPreviewBudgetEdge();
 
 
@@ -4528,6 +4585,10 @@ bool HasPendingImageReplacement() {
 std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
     if (!g_doc) return std::nullopt;
 
+    // Text mutations require the document's edited composite. A retained
+    // original/native base must never hide unsupported or changed text.
+    if (g_doc->hasVisualTextEdit()) return g_doc->editedTextPreview(0, note);
+
     // RefreshImageBasePreview keeps the native Photoshop composite cached.
     // Copying that raster for a settled delta is far cheaper than decoding the
     // PSD merged image again after every drag/zoom settle.
@@ -4542,23 +4603,20 @@ std::optional<psdtext::RgbRaster> NativeImagePreviewBase(std::string& note) {
     // Safety fallback if a caller reaches here before the base preview cache.
     auto base = g_doc->editedTextPreview(0, note);
     if (base) return base;
-
-    if (!g_openPath.empty()) {
-        const std::string mergedFailure = note;
-        std::string fallbackNote;
-        auto fallback = LoadPsdEmbeddedThumbnailWic(
-            std::filesystem::path(g_openPath), 0, fallbackNote);
-        if (fallback) {
-            note = fallbackNote;
-            if (!mergedFailure.empty()) note += " / merged composite: " + mergedFailure;
-            return fallback;
-        }
+    // Only original merged truth can use the host decoder; unsupported text
+    // mutations must not be replaced by an unedited source composite.
+    if (!g_doc->hasVisualTextEdit() && g_compositePreviewDecoder) {
+        psdtext::RgbRaster decoded;
+        if (g_compositePreviewDecoder(g_openPath, 0u, decoded, note, {})) return decoded;
     }
+
+    // Native output cannot silently substitute an embedded thumbnail.
     return std::nullopt;
 }
 
 
 void ReleasePreviewD2DTarget() {
+    g_previewHistoryTextFormat.Reset();
     g_previewD2dOutlineBrush.Reset();
     g_previewD2dExactBitmap.Reset();
     g_previewD2dBackdropBitmap.Reset();
@@ -4983,6 +5041,8 @@ void RebuildImagePreviewCache() {
 }
 
 void UpdateImagePreviewHint() {
+    const bool embeddedThumbnail =
+        g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos;
     std::wstring hint =
         L"预览：黄框=原图层容器 · 左键拖动位置 · 滚轮缩放 · 方向键微调 · 双击复位";
     if (!g_imagePreviewSourceNote.empty()) {
@@ -4991,7 +5051,14 @@ void UpdateImagePreviewHint() {
     if (!g_imageStackApproxNote.empty()) {
         hint += L" · " + g_imageStackApproxNote;
     }
-    if (g_imagePreviewHint) SetWindowTextW(g_imagePreviewHint, hint.c_str());
+    if (embeddedThumbnail) hint = L"当前为内嵌缩略图预览，清晰度受限。";
+    if (g_imagePreviewHint) {
+        SetWindowTextW(g_imagePreviewHint, hint.c_str());
+        const bool visible = IsWindowVisible(g_imagePreviewHint) != FALSE;
+        if (g_hwnd && ((embeddedThumbnail && !visible && g_propertyScroll == 0 &&
+                       g_workspaceTool != PsdWorkspaceTool::Batch) || (!embeddedThumbnail && visible)))
+            Layout(g_hwnd);
+    }
 }
 
 void RefreshImageBasePreview(bool includeCurrentTextEdits) {
@@ -5017,6 +5084,13 @@ void RefreshImageBasePreview(bool includeCurrentTextEdits) {
             ? g_doc->editedTextPreview(previewEdge, note)
             : g_doc->mergedPreview(previewEdge, note);
 
+    // Unsupported merged modes reuse the already accepted source composite.
+    // Do not decode native source pixels from a UI preview refresh.
+    if (!base && g_doc->colorMode() != 3 && !g_doc->hasVisualTextEdit() &&
+        g_imageBasePreview.width && !g_imageBasePreview.rgb.empty()) {
+        base = ResizeRasterForPreview(g_imageNativeBasePreview ? *g_imageNativeBasePreview : g_imageBasePreview, previewEdge);
+        note = "host composite preview (sRGB)";
+    }
     if (!base && !g_openPath.empty()) {
         const std::string mergedFailure = note;
         std::string fallbackNote;
@@ -5141,16 +5215,93 @@ bool PsdPanelRectVisible(const RECT& rect) noexcept {
     return rect.right > rect.left && rect.bottom > rect.top;
 }
 
+std::wstring PsdHistoryLabel(int i) {
+    if (i==0) return L"原始状态";
+    const auto index=static_cast<std::size_t>(i-1);
+    if (index<g_undoHistory.size()) return g_undoHistory[index].label;
+    return g_redoHistory[g_redoHistory.size()-1-(index-g_undoHistory.size())].label;
+}
+
+void DrawPsdHistoryD2D(HWND hwnd) {
+    if (!g_previewD2dTarget) return;
+    const float scale=static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f;
+    const float fontSize=qiewer::editorshell::kBodyFontLogicalPx*scale;
+    if (!g_previewHistoryTextFormat || g_previewHistoryTextFormat->GetFontSize()!=fontSize) {
+        ComPtr<IDWriteFactory> factory;
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(factory.GetAddressOf())))) return;
+        g_previewHistoryTextFormat.Reset();
+        if (FAILED(factory->CreateTextFormat(L"Segoe UI",nullptr,DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,fontSize,L"zh-cn",&g_previewHistoryTextFormat))) return;
+        g_previewHistoryTextFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    ComPtr<ID2D1SolidColorBrush> text,edge,selected;
+    if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255),&text)) ||
+        FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(205.0f/255,205.0f/255,205.0f/255),&edge)) ||
+        FAILED(g_previewD2dTarget->CreateSolidColorBrush(D2D1::ColorF(232.0f/255,226.0f/255,218.0f/255),&selected))) return;
+    const auto rect=[](const RECT& r) {return D2D1::RectF(static_cast<float>(r.left),static_cast<float>(r.top),
+        static_cast<float>(r.right),static_cast<float>(r.bottom));};
+    auto divider=rect(g_inspectorSplit.divider);
+    g_previewD2dTarget->FillRectangle(D2D1::RectF(divider.left+12*scale,divider.top+2*scale,
+        divider.right-12*scale,divider.top+4*scale),edge.Get());
+    auto header=rect(g_inspectorSplit.header);header.left+=12*scale;header.right-=12*scale;
+    const wchar_t* caption=g_historyCollapsed?L"历史记录  ▸":L"历史记录  ▾";
+    g_previewD2dTarget->DrawTextW(caption,static_cast<UINT32>(wcslen(caption)),g_previewHistoryTextFormat.Get(),header,text.Get());
+    if (g_historyCollapsed) return;
+    const auto body=rect(g_inspectorSplit.history);
+    g_previewD2dTarget->PushAxisAlignedClip(body,D2D1_ANTIALIAS_MODE_ALIASED);
+    const int count=static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1);
+    for (int i=0;i<count;++i) {
+        auto row=D2D1::RectF(body.left+8*scale,body.top+(4+i*30)*scale-g_historyScroll,
+            body.right-8*scale,body.top+(30+i*30)*scale-g_historyScroll);
+        if (row.bottom<body.top || row.top>body.bottom) continue;
+        const bool current=static_cast<std::size_t>(i)==g_undoHistory.size();
+        if (current) g_previewD2dTarget->FillRectangle(row,selected.Get());
+        text->SetColor(current?D2D1::ColorF(42.0f/255,42.0f/255,42.0f/255):D2D1::ColorF(108.0f/255,108.0f/255,108.0f/255));
+        row.left+=8*scale;const auto label=PsdHistoryLabel(i);
+        g_previewD2dTarget->DrawTextW(label.c_str(),static_cast<UINT32>(label.size()),g_previewHistoryTextFormat.Get(),row,text.Get(),D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    g_previewD2dTarget->PopAxisAlignedClip();
+}
+
 void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
     if (!g_previewD2dTarget) return;
     ComPtr<ID2D1SolidColorBrush> fill;
     ComPtr<ID2D1SolidColorBrush> border;
     if (FAILED(g_previewD2dTarget->CreateSolidColorBrush(
-            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 0.985f), &fill)) ||
+            D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f, 1.0f), &fill)) ||
         FAILED(g_previewD2dTarget->CreateSolidColorBrush(
             D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f, 0.92f), &border))) return;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    RECT canvas = g_canvasRect;
+    if (canvas.right <= canvas.left || canvas.bottom <= canvas.top) {
+        // Until the first layout pass completes, keep the backing image fully
+        // covered by the opaque shell instead of treating the entire client as
+        // the hollow opening and allowing image pixels through the dock sides.
+        canvas = RECT{client.left, client.top, client.left, client.top};
+    }
+    const auto fillRect = [&](const RECT& rect) {
+        if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+        g_previewD2dTarget->FillRectangle(
+            D2D1::RectF(static_cast<float>(rect.left), static_cast<float>(rect.top),
+                        static_cast<float>(rect.right), static_cast<float>(rect.bottom)), fill.Get());
+    };
+    // The fixed shell is one contiguous square frame. The center remains
+    // untouched so the image viewport and its aspect-ratio fit stay in the
+    // hollow middle between the three docked sides.
+    fillRect(RECT{client.left, client.top, canvas.left, client.bottom});
+    fillRect(RECT{canvas.right, client.top, client.right, client.bottom});
+    fillRect(RECT{canvas.left, client.top, canvas.right, canvas.top});
+    fillRect(RECT{canvas.left, canvas.bottom, canvas.right, client.bottom});
+    const D2D1_RECT_F canvasOutline = D2D1::RectF(
+        static_cast<float>(canvas.left), static_cast<float>(canvas.top),
+        static_cast<float>(canvas.right), static_cast<float>(canvas.bottom));
+    g_previewD2dTarget->DrawRectangle(canvasOutline, border.Get(),
+        static_cast<float>(std::max(1, PsdUiPx(hwnd, 1))));
+
     const float radius = static_cast<float>(std::max(4, PsdUiPx(hwnd, 12)));
-    for (const RECT& rect : {g_leftPanelRect, g_topPanelRect, g_rightPanelRect, g_bottomPanelRect, g_batchPanelRect}) {
+    for (const RECT& rect : {g_topPanelRect, g_batchPanelRect}) {
         if (!PsdPanelRectVisible(rect)) continue;
         const D2D1_RECT_F r = D2D1::RectF(
             static_cast<float>(rect.left), static_cast<float>(rect.top),
@@ -5160,16 +5311,24 @@ void DrawPsdWorkspaceChromeD2D(HWND hwnd) {
         g_previewD2dTarget->DrawRoundedRectangle(rounded, border.Get(),
             static_cast<float>(std::max(1, PsdUiPx(hwnd, 1))));
     }
+    DrawPsdHistoryD2D(hwnd);
 }
 
 void DrawPsdWorkspaceChromeGdi(HWND hwnd, HDC dc) {
     if (!dc) return;
+    RECT client{};
+    GetClientRect(hwnd, &client);
+    qiewer::editorshell::DrawDockedFrame(dc, client, g_canvasRect);
+    qiewer::editorshell::DrawHistoryPane(dc,g_inspectorSplit,g_uiFont,g_historyCollapsed,
+        static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1),static_cast<int>(g_undoHistory.size()),
+        g_historyScroll,static_cast<float>(PsdWorkspaceDpi(hwnd))/96.0f,
+        PsdHistoryLabel);
     HBRUSH fill = CreateSolidBrush(qiewer::editorshell::kPanelColor);
     HPEN border = CreatePen(PS_SOLID, std::max(1, PsdUiPx(hwnd, 1)), qiewer::editorshell::kPanelBorderColor);
     const HGDIOBJ oldBrush = SelectObject(dc, fill);
     const HGDIOBJ oldPen = SelectObject(dc, border);
     const int radius = std::max(4, PsdUiPx(hwnd, 12));
-    for (const RECT& rect : {g_leftPanelRect, g_topPanelRect, g_rightPanelRect, g_bottomPanelRect, g_batchPanelRect}) {
+    for (const RECT& rect : {g_topPanelRect, g_batchPanelRect}) {
         if (!PsdPanelRectVisible(rect)) continue;
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
     }
@@ -5238,7 +5397,7 @@ bool PaintImagePreviewCanvasD2D(HWND hwnd) {
         }
     }
 
-    DrawPsdWorkspaceChromeD2D(hwnd);
+    if (!g_exitAnimationActive) DrawPsdWorkspaceChromeD2D(hwnd);
 
     const HRESULT hr = g_previewD2dTarget->EndDraw();
     if (hr == D2DERR_RECREATE_TARGET) {
@@ -5331,9 +5490,13 @@ void PaintImagePreviewCanvasGdi(HWND hwnd) {
         SetTextColor(hdc, RGB(220, 220, 220));
         std::wstring msg = g_psdOpenBusy ? L"正在解析 PSD / PSB…" : L"当前 PSD 无法生成预览";
         if (!g_imagePreviewSourceNote.empty()) msg += L"： " + g_imagePreviewSourceNote;
-        DrawTextW(hdc, msg.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        RECT messageRect = g_canvasRect;
+        if (messageRect.right <= messageRect.left || messageRect.bottom <= messageRect.top)
+            messageRect = rc;
+        DrawTextW(hdc, msg.c_str(), -1, &messageRect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
-    DrawPsdWorkspaceChromeGdi(hwnd, hdc);
+    if (!g_exitAnimationActive) DrawPsdWorkspaceChromeGdi(hwnd, hdc);
     EndPaint(hwnd, &ps);
 }
 
@@ -5400,6 +5563,10 @@ void ApplyPendingImageDragFrame(HWND hwnd) {
 }
 
 LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (g_closing && msg != WM_PAINT && msg != WM_TIMER && msg != WM_ERASEBKGND &&
+        msg != WM_NCDESTROY) {
+        return 0;
+    }
     switch (msg) {
         case WM_PAINT:
             PaintImagePreviewCanvas(hwnd);
@@ -5407,8 +5574,17 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         case WM_ERASEBKGND:
             return 1;
         case WM_LBUTTONDOWN: {
+            const POINT chromePoint{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)};
+            if (PtInRect(&g_inspectorSplit.header,chromePoint)) {
+                g_historyCollapsed=!g_historyCollapsed; Layout(GetParent(hwnd)); InvalidateRect(hwnd,&g_rightPanelRect,FALSE); return 0;
+            }
+            if (PtInRect(&g_inspectorSplit.divider,chromePoint)) {
+                g_historyCollapsed=false; g_historyDividerDragging=true; SetCapture(hwnd); SetCursor(LoadCursorW(nullptr,IDC_SIZENS)); return 0;
+            }
             if (!g_doc) return 0;
             const POINT pt = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top &&
+                !PtInRect(&g_canvasRect, pt)) return 0;
             const RECT dr = ImagePreviewDrawRect(hwnd);
             const double displayScaleX = (dr.right > dr.left && g_doc->documentWidth() > 0)
                 ? static_cast<double>(dr.right - dr.left) / g_doc->documentWidth() : 0.0;
@@ -5456,6 +5632,9 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             return 0;
         }
         case WM_LBUTTONUP:
+            if (g_historyDividerDragging) {
+                g_historyDividerDragging=false;if (GetCapture()==hwnd) ReleaseCapture();SetCursor(LoadCursorW(nullptr,IDC_ARROW));return 0;
+            }
             if (g_previewDragging) {
                 ApplyPendingImageDragFrame(hwnd);
                 StopImageDragFrameTimer(hwnd);
@@ -5466,6 +5645,7 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             return 0;
         case WM_CAPTURECHANGED:
+            g_historyDividerDragging=false;
             if (g_previewDragging) {
                 ApplyPendingImageDragFrame(hwnd);
                 StopImageDragFrameTimer(hwnd);
@@ -5475,6 +5655,10 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             return 0;
         case WM_MOUSEMOVE:
+            if (g_historyDividerDragging) {
+                g_historyHeight=std::max(0,MulDiv(g_rightPanelRect.bottom-GET_Y_LPARAM(lParam),96,static_cast<int>(PsdWorkspaceDpi(hwnd)))-qiewer::editorshell::kHistoryHeaderHeight-qiewer::editorshell::kHistoryDividerHeight);
+                Layout(GetParent(hwnd));InvalidateRect(hwnd,&g_rightPanelRect,FALSE);return 0;
+            }
             if (g_previewDragging && g_doc && g_selectedImageLayer >= 0) {
                 // Pointer messages can arrive much faster than D2D can present.
                 // Keep only the newest point and apply the transform on an 8ms
@@ -5488,6 +5672,26 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
             return 0;
         case WM_TIMER:
+            if (g_closing && wParam != IDT_EDITOR_EXIT_ANIMATION) return 0;
+            if (wParam == IDT_EDITOR_EXIT_ANIMATION) {
+                if (!g_exitAnimationActive) {
+                    KillTimer(hwnd, IDT_EDITOR_EXIT_ANIMATION);
+                    return 0;
+                }
+                if (GetTickCount64() - g_exitAnimationStartedAt >=
+                    qiewer::editorshell::kEntryAnimationDurationMs) {
+                    KillTimer(hwnd, IDT_EDITOR_EXIT_ANIMATION);
+                    g_exitAnimationActive = false;
+                    if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);
+                    return 0;
+                }
+                InvalidateRect(hwnd, &g_canvasRect, FALSE);
+                return 0;
+            }
+            if (wParam==IDT_EDITOR_ENTRY_ANIMATION) {
+                if (GetTickCount64()-g_entryAnimationStartedAt>=qiewer::editorshell::kEntryAnimationDurationMs) KillTimer(hwnd,IDT_EDITOR_ENTRY_ANIMATION);
+                InvalidateRect(hwnd,&g_canvasRect,FALSE);return 0;
+            }
             if (wParam == IDT_IMAGE_DRAG_FRAME) {
                 // One-shot pacing: consume the newest point, then let the next
                 // pointer message arm another frame only when there is new work.
@@ -5496,8 +5700,18 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 return 0;
             }
             break;
-        case WM_MOUSEWHEEL:
-            if (g_doc && g_selectedImageLayer >= 0) {
+        case WM_MOUSEWHEEL: {
+            if (ScrollPropertyWheel(wParam, lParam)) return 0;
+            POINT wheelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &wheelPoint);
+            if (PtInRect(&g_inspectorSplit.history,wheelPoint)) {
+                const int maximum=std::max(0,PsdUiPx(hwnd,static_cast<int>(g_undoHistory.size()+g_redoHistory.size()+1)*30+8)-static_cast<int>(g_inspectorSplit.history.bottom-g_inspectorSplit.history.top));
+                g_historyScroll=std::clamp(g_historyScroll-(GET_WHEEL_DELTA_WPARAM(wParam)>0?PsdUiPx(hwnd,60):-PsdUiPx(hwnd,60)),0,maximum);
+                InvalidateRect(hwnd,&g_rightPanelRect,FALSE);return 0;
+            }
+            const bool overCanvas = g_canvasRect.right <= g_canvasRect.left ||
+                g_canvasRect.bottom <= g_canvasRect.top || PtInRect(&g_canvasRect, wheelPoint);
+            if (g_doc && g_selectedImageLayer >= 0 && overCanvas) {
                 if (g_workspaceTool == PsdWorkspaceTool::SelectMove) return 0;
                 auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
                 const bool canWheel = (ii.containerMode == ContainerMode::Removed)
@@ -5531,7 +5745,10 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 }
             }
             return 0;
+        }
         case WM_LBUTTONDBLCLK:
+            if (g_canvasRect.right > g_canvasRect.left && g_canvasRect.bottom > g_canvasRect.top &&
+                !PtInRect(&g_canvasRect, POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) return 0;
             ResetCurrentImageTransform();
             return 0;
         case WM_KEYDOWN: {
@@ -5658,7 +5875,7 @@ void ExportImageModulePreview() {
     }
 
     std::string note;
-    auto full = g_doc->editedTextPreview(0, note);
+    auto full = NativeImagePreviewBase(note);
     if (!full) {
         MessageBoxW(g_hwnd,
             (L"无法生成包含当前文字修改的 PSD 复合预览：\n" + Utf8ToWide(note)).c_str(),
@@ -5710,7 +5927,7 @@ void ExportImageModulePreview() {
 }
 
 void StoreCurrentImageEdits() {
-    if (g_loadingUi || !g_doc || g_selectedImageLayer < 0 ||
+    if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedImageLayer < 0 ||
         static_cast<size_t>(g_selectedImageLayer) >= g_doc->imageLayerCount()) return;
     auto& ii = g_doc->imageInfo(static_cast<size_t>(g_selectedImageLayer));
     const std::wstring name = GetWindowTextString(g_imageNameEdit);
@@ -6092,6 +6309,11 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
         try {
             std::string note;
             auto base = document->mergedPreview(job.previewEdge, note);
+            if (!base && job.compositeDecoder && !stale()) {
+                psdtext::RgbRaster decoded;
+                if (job.compositeDecoder(job.path, job.previewEdge, decoded, note, stale))
+                    base = std::move(decoded);
+            }
             if (!base) {
                 const std::string mergedFailure = note;
                 std::string fallbackNote;
@@ -6211,6 +6433,7 @@ void OpenPsd(const std::wstring& path) {
     job.sessionGeneration = sessionGeneration;
     job.requestGeneration = requestGeneration;
     job.previewEdge = previewEdge;
+    job.compositeDecoder = g_compositePreviewDecoder;
     if (!QueuePsdOpenJob(std::move(job))) {
         g_psdOpenBusy = false;
         SetWindowTextW(g_infoLabel, L"无法启动 PSD 解析线程");
@@ -6339,7 +6562,7 @@ void RenderAsImageAndEdit() {
     }
     try {
         std::string note;
-        auto full = g_doc->editedTextPreview(0, note);
+        auto full = NativeImagePreviewBase(note);
         if (!full) throw std::runtime_error("Cannot build flattened PSD preview: " + note);
         CompositeImageEditsInto(*full);
         wchar_t tempDir[MAX_PATH + 2]{};
@@ -6427,11 +6650,11 @@ void SaveDocument() {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
         NotifyQuickEditSaved(false);
         MessageBoxW(g_hwnd, L"PSD 副本已保存。原文件未修改。",
-                    L"PSD 快速编辑", MB_OK | MB_ICONINFORMATION);
+                    L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
     } catch (const std::exception& e) {
         DeleteFileW(temp.c_str());
         MessageBoxW(g_hwnd, (L"保存副本失败：\n" + Utf8ToWide(e.what())).c_str(),
-                    L"PSD 快速编辑", MB_OK | MB_ICONERROR);
+                    L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -6476,7 +6699,7 @@ void SaveOriginalDocument() {
     } catch (const std::exception& e) {
         DeleteFileW(temp.c_str());
         MessageBoxW(g_hwnd, (L"保存原 PSD 失败，原文件未被替换：\n" + Utf8ToWide(e.what())).c_str(),
-                    L"PSD 快速编辑", MB_OK | MB_ICONERROR);
+                    L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
 }
 
@@ -6526,6 +6749,45 @@ int PsdUiPx(HWND hwnd, int logical) noexcept {
     return MulDiv(logical, static_cast<int>(PsdWorkspaceDpi(hwnd)), 96);
 }
 
+void InvalidateOwnerDrawButton(HWND button) noexcept {
+    if (button && IsWindow(button)) InvalidateRect(button, nullptr, FALSE);
+}
+
+void SetHoveredOwnerDrawButton(HWND button) noexcept {
+    if (g_hoveredOwnerDrawButton == button) return;
+    const HWND previous = g_hoveredOwnerDrawButton;
+    g_hoveredOwnerDrawButton = button;
+    InvalidateOwnerDrawButton(previous);
+    InvalidateOwnerDrawButton(button);
+}
+
+LRESULT CALLBACK OwnerDrawButtonHoverSubclassProc(
+    HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    switch (msg) {
+        case WM_MOUSEMOVE: {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+            SetHoveredOwnerDrawButton(hwnd);
+            break;
+        }
+        case WM_MOUSELEAVE:
+            if (g_hoveredOwnerDrawButton == hwnd) SetHoveredOwnerDrawButton(nullptr);
+            break;
+        case WM_NCDESTROY:
+            if (g_hoveredOwnerDrawButton == hwnd) SetHoveredOwnerDrawButton(nullptr);
+            RemoveWindowSubclass(hwnd, OwnerDrawButtonHoverSubclassProc, subclassId);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void TrackOwnerDrawButton(HWND button) noexcept {
+    if (button) SetWindowSubclass(button, OwnerDrawButtonHoverSubclassProc,
+                                  kOwnerDrawButtonHoverSubclassId, 0);
+}
+
 void RecreatePsdUiFont(HWND hwnd) {
     const int fontHeight = -std::max(12, PsdUiPx(hwnd, qiewer::editorshell::kBodyFontLogicalPx));
     HFONT replacement = CreateFontW(fontHeight, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -6548,6 +6810,7 @@ void SetWorkspaceTool(PsdWorkspaceTool tool) {
         SetFocus(g_textEdit);
         return;
     }
+    g_propertyScroll = 0;
     g_workspaceTool = tool;
     if (tool == PsdWorkspaceTool::Batch) PopulateBatchList();
     if (tool == PsdWorkspaceTool::Text && g_editorMode != 0) {
@@ -6568,6 +6831,25 @@ void SetWorkspaceTool(PsdWorkspaceTool tool) {
     // Layout repaints the preview/chrome and the affected child controls. Do not
     // invalidate the full workspace on a tool switch: that erased canvas causes
     // the visible whole-window flash on rapid PSD editing clicks.
+}
+
+bool ScrollPropertyWheel(WPARAM wParam, LPARAM lParam) {
+    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    if (!g_hwnd || !g_propertyScrollBar || g_propertyScrollMaximum <= 0 ||
+        !(GetWindowLongPtrW(g_propertyScrollBar, GWL_STYLE) & WS_VISIBLE)) return false;
+    ScreenToClient(g_hwnd, &point);
+    if (!PtInRect(&g_rightPropertiesRect, point)) return false;
+    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+    if (!delta) return false;
+    // Reuse the Inspector's native scroll command and logical row step. A
+    // wheel over panel chrome must never scale the selected document image.
+    const int steps = std::max(1, std::abs(delta) / WHEEL_DELTA);
+    for (int i = 0; i < steps; ++i) {
+        SendMessageW(g_hwnd, WM_VSCROLL,
+            delta > 0 ? SB_LINEUP : SB_LINEDOWN,
+            reinterpret_cast<LPARAM>(g_propertyScrollBar));
+    }
+    return true;
 }
 
 void Layout(HWND hwnd) {
@@ -6617,6 +6899,7 @@ void Layout(HWND hwnd) {
     const RECT oldRightPanelRect = g_rightPanelRect;
     const RECT oldBottomPanelRect = g_bottomPanelRect;
     const RECT oldBatchPanelRect = g_batchPanelRect;
+    const RECT oldCanvasRect = g_canvasRect;
     // Panel chrome is painted atomically by the preview surface. The legacy
     // STATIC helper windows stay hidden for the entire layout pass so they can
     // never flash above/below the preview during WM_SIZE/WM_DPICHANGED.
@@ -6627,17 +6910,28 @@ void Layout(HWND hwnd) {
     const int toolW = qiewer::editorshell::kRailWidth;
     const int toolButtonH = qiewer::editorshell::kToolButtonHeight;
     const int toolGap = qiewer::editorshell::kControlGap;
-    const int leftH = 16 + 5 * toolButtonH + 4 * toolGap + 16;
-    const int rightW = std::clamp(w / 4, qiewer::editorshell::kRightPanelMinimumWidth, qiewer::editorshell::kRightPanelMaximumWidth);
-    const int rightTop = 72;
-    const int rightBottom = std::max(rightTop + 220, h - 76);
-    const int rightH = std::max(220, rightBottom - rightTop);
     const int bottomH = qiewer::editorshell::kBottomPanelHeight;
+    const int bottomY = std::max(0, h - bottomH);
+    const int rightW = std::min(qiewer::editorshell::kInspectorWidth,
+        std::max(160, w - toolW - 1));
+    const int canvasLeft = toolW;
+    const int rightX = std::max(canvasLeft + 1, w - rightW);
+    const int canvasRight = rightX;
+    const int rightTop = 0;
+    const auto split = qiewer::editorshell::BuildInspectorSplit(RECT{rightX,rightTop,rightX+rightW,bottomY},
+        g_historyHeight,g_historyCollapsed);
+    g_inspectorSplit = {makeRect(split.upper.left,split.upper.top,split.upper.right,split.upper.bottom),
+        makeRect(split.divider.left,split.divider.top,split.divider.right,split.divider.bottom),
+        makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
+        makeRect(split.history.left,split.history.top,split.history.right,split.history.bottom)};
+    const int rightBottom = split.upper.bottom;
+    const int rightH = std::max(1,rightBottom-rightTop);
+    g_canvasRect = makeRect(canvasLeft, 0, canvasRight, bottomY);
     const bool batch = g_workspaceTool == PsdWorkspaceTool::Batch;
 
-    // The PSD preview remains the same full Qiewer canvas. Floating editor
-    // panels are siblings above it; entering PSD edit does not resize or move
-    // the central image.
+    // The PSD preview remains the same full Qiewer surface. The docked shell is
+    // painted by that surface while the hollow middle retains the document
+    // viewport; entering PSD edit does not create a second top-level owner.
     bool previewResized = false;
     if (g_imagePreview) {
         RECT previewClient{};
@@ -6658,46 +6952,35 @@ void Layout(HWND hwnd) {
         }
     }
 
-    const int leftX = margin;
-    const int leftY = std::max(margin + 46, (h - leftH) / 2);
-    g_leftPanelRect = makeRect(leftX, leftY, leftX + toolW, leftY + leftH);
+    const int leftX = 0;
+    const int leftY = 0;
+    g_leftPanelRect = makeRect(leftX, leftY, leftX + toolW, bottomY);
     HWND tools[] = {g_toolSelectMoveButton, g_toolTextButton, g_toolImageButton,
                     g_toolTransformButton, g_toolBatchButton};
-    int ty = leftY + 16;
+    int ty = 5;
     for (HWND tool : tools) {
-        move(tool, leftX + 8, ty, toolW - 16, toolButtonH, TRUE);
+        move(tool, leftX + 6, ty, toolW - 12, toolButtonH, TRUE);
         ty += toolButtonH + toolGap;
     }
 
-    // Right Layers panel: independent rounded float, no full-height sidebar.
-    const int rightX = std::max(leftX + toolW + 40, w - margin - rightW);
-    g_rightPanelRect = batch ? RECT{} : makeRect(rightX, rightTop, rightX + rightW, rightTop + rightH);
+    // Right Layers panel is the fixed inspector dock. Batch content may hide
+    // its controls, but the shell remains flush with the right edge through the
+    // footer so the image viewport never grows underneath it.
+    g_rightPanelRect = makeRect(rightX, rightTop, rightX + rightW, bottomY);
     const int rp = 12;
     move(g_layerSearchEdit, rightX + rp, rightTop + rp, rightW - rp * 2, 30, TRUE);
-    int layerListH = rightH - 54;
-    const bool textExpanded = !batch && g_editorMode == 0 && g_workspaceTool == PsdWorkspaceTool::Text;
-    if (textExpanded) layerListH = std::max(130, rightH / 2 - 14);
+    const int layersH = std::max(90, rightH * 2 / 5);
+    const int layerListH = std::max(36, layersH - 54);
+    g_rightLayersRect = batch ? RECT{} : makeRect(rightX, rightTop, rightX + rightW, rightTop + layersH);
+    const int propertiesTop = rightTop + layersH + 8;
+    g_rightPropertiesRect = batch ? RECT{} : makeRect(rightX, propertiesTop, rightX + rightW, rightBottom);
     move(g_layerList, rightX + rp, rightTop + 48, rightW - rp * 2, layerListH, TRUE);
     setVisible(g_layerSearchEdit, !batch);
     setVisible(g_layerList, !batch);
+    for (HWND control : {g_textContentLabel, g_textEdit, g_textCancelButton, g_textConfirmButton}) setVisible(control, false);
 
-    // Text confirmation editor expands inside the layer float, not a new page.
-    const int textEditorTop = rightTop + 54 + layerListH;
-    for (HWND hnd : {g_textContentLabel, g_textEdit, g_textCancelButton, g_textConfirmButton})
-        if (hnd) setVisible(hnd, textExpanded);
-    if (textExpanded) {
-        move(g_textContentLabel, rightX + rp, textEditorTop, rightW - rp * 2, 18, TRUE);
-        move(g_textEdit, rightX + rp, textEditorTop + 20, rightW - rp * 2,
-                   std::max(54, rightTop + rightH - textEditorTop - 62), TRUE);
-        move(g_textCancelButton, rightX + rightW - rp - 154, rightTop + rightH - 38, 72, 28, TRUE);
-        move(g_textConfirmButton, rightX + rightW - rp - 76, rightTop + rightH - 38, 72, 28, TRUE);
-    }
-
-    // Top options live above the floating side panels. They must not be sized
-    // from the *remaining center strip*: at 640x480 that old calculation left
-    // only ~160 logical pixels and silently hid the active tool's key controls.
-    // The top band may span the canvas because the left/right floats start below
-    // it, so minimum-window and high-DPI layouts stay fully reachable.
+    // Batch options remain an optional overlay inside the hollow center. They
+    // are sized from the middle region so they never claim the fixed rails.
     constexpr int topH = qiewer::editorshell::kTopPanelHeight;
     int preferredTopW = 0;
     switch (g_workspaceTool) {
@@ -6707,11 +6990,10 @@ void Layout(HWND hwnd) {
         case PsdWorkspaceTool::Batch: preferredTopW = 420; break;
         default: preferredTopW = 0; break;
     }
-    const int availableTopW = std::max(0, w - margin * 2);
+    const int availableTopW = std::max(0, canvasRight - canvasLeft - margin * 2);
     const int topW = std::min(preferredTopW, availableTopW);
-    const bool showTop = topW >= 320 && g_workspaceTool != PsdWorkspaceTool::SelectMove;
-    const bool compactTop = topW < 700;
-    const int topX = std::max(margin, (w - topW) / 2);
+    const bool showTop = topW >= 320 && batch;
+    const int topX = canvasLeft + std::max(margin, (canvasRight - canvasLeft - topW) / 2);
     const int topY = margin;
     g_topPanelRect = showTop ? makeRect(topX, topY, topX + topW, topY + topH) : RECT{};
 
@@ -6726,52 +7008,69 @@ void Layout(HWND hwnd) {
                      g_containerRestoreButton, g_batchSearchEdit, g_batchFilterCombo}) {
         if (hnd) setVisible(hnd, false);
     }
-    if (showTop && g_workspaceTool == PsdWorkspaceTool::Text) {
-        const int nameW = compactTop ? 104 : 132;
-        const int fontW = compactTop ? 140 : 165;
-        const int sizeW = compactTop ? 58 : 66;
-        const int colorW = compactTop ? 60 : 68;
-        int x = topX + 12;
-        move(g_layerNameEdit, x, topY + 11, nameW, 28, TRUE); setVisible(g_layerNameEdit, true); x += nameW + 6;
-        move(g_fontCombo, x, topY + 11, fontW, 220, TRUE); setVisible(g_fontCombo, true); x += fontW + 6;
-        move(g_fontSizeEdit, x, topY + 11, sizeW, 28, TRUE); setVisible(g_fontSizeEdit, true); x += sizeW + 6;
-        move(g_textColorButton, x, topY + 9, colorW, 32, TRUE); setVisible(g_textColorButton, true); x += colorW + 6;
-        move(g_textAlignCombo, x, topY + 11, std::max(76, topX + topW - x - 12), 180, TRUE); setVisible(g_textAlignCombo, true);
-    } else if (showTop && g_workspaceTool == PsdWorkspaceTool::ImageReplace) {
-        const int chooseW = compactTop ? 78 : 88;
-        const int fitW = compactTop ? 98 : 126;
-        const int scaleW = compactTop ? 96 : 126;
-        const int editW = compactTop ? 58 : 66;
-        int x = topX + 10;
-        move(g_imageChooseButton, x, topY + 9, chooseW, 32, TRUE); setVisible(g_imageChooseButton, true); x += chooseW + 6;
-        move(g_imageFitCombo, x, topY + 11, fitW, 180, TRUE); setVisible(g_imageFitCombo, true); x += fitW + 6;
-        move(g_imageScaleTrack, x, topY + 10, scaleW, 30, TRUE); setVisible(g_imageScaleTrack, true); x += scaleW + 6;
-        for (HWND e : {g_imageOffsetXEdit, g_imageOffsetYEdit, g_imageRotationEdit}) {
-            move(e, x, topY + 11, editW, 28, TRUE); setVisible(e, true); x += editW + 6;
-        }
-        move(g_imageResetButton, x, topY + 9, std::max(56, topX + topW - x - 10), 32, TRUE); setVisible(g_imageResetButton, true);
-    } else if (showTop && g_workspaceTool == PsdWorkspaceTool::Transform) {
-        const int editW = compactTop ? 58 : 72;
-        const int lockW = compactTop ? 74 : 88;
-        HWND edits[] = {g_containerXEdit, g_containerYEdit, g_containerWEdit, g_containerHEdit, g_containerRotationEdit};
-        int x = topX + 10;
-        for (HWND e : edits) { move(e, x, topY + 11, editW, 28, TRUE); setVisible(e, true); x += editW + 6; }
-        move(g_containerLockButton, x, topY + 9, lockW, 32, TRUE); setVisible(g_containerLockButton, true); x += lockW + 6;
-        move(g_containerRestoreButton, x, topY + 9, std::max(76, topX + topW - x - 10), 32, TRUE); setVisible(g_containerRestoreButton, true);
-    } else if (showTop && g_workspaceTool == PsdWorkspaceTool::Batch) {
+    if (!g_propertyScrollBar || !IsWindow(g_propertyScrollBar)) {
+        g_propertyScrollBar = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
+            0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PROPERTY_SCROLL)), GetModuleHandleW(nullptr), nullptr);
+        // Layout creates this after the preview's one-time HWND_BOTTOM pass.
+        // Keep its painted track and its actual mouse target above that surface.
+        SetWindowPos(g_propertyScrollBar, HWND_TOP, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+    }
+    std::vector<std::pair<HWND, int>> propertyRows;
+    const auto row = [&](HWND control, int height = 28) { if (control) propertyRows.emplace_back(control, height); };
+    setVisible(g_imagePreviewHint, false);
+    if (!batch && g_imagePreviewSourceNote.find(L"using PSD embedded JPEG thumbnail fallback") != std::wstring::npos)
+        row(g_imagePreviewHint, 40);
+    if (!batch && g_workspaceTool == PsdWorkspaceTool::Text && g_editorMode == 0) {
+        row(g_textNameLabel, 18); row(g_layerNameEdit); row(g_textFontLabel, 18); row(g_fontCombo);
+        row(g_fontSizeLabel, 18); row(g_fontSizeEdit); row(g_textColorButton, 32); row(g_textAlignCombo);
+        row(g_textContentLabel, 18); row(g_textEdit, 80); row(g_textCancelButton); row(g_textConfirmButton);
+    } else if (!batch && g_workspaceTool == PsdWorkspaceTool::ImageReplace && g_editorMode == 1) {
+        row(g_imageNameLabel, 18); row(g_imageNameEdit); row(g_imageChooseButton, 32); row(g_imageFitLabel, 18); row(g_imageFitCombo);
+        row(g_imageScaleTrack, 30); row(g_imageOffsetXEdit); row(g_imageOffsetYEdit); row(g_imageRotationEdit);
+        row(g_imageResetButton, 32); row(g_imageStatus, 48);
+    } else if (!batch && g_workspaceTool == PsdWorkspaceTool::Transform) {
+        row(g_containerXEdit); row(g_containerYEdit); row(g_containerWEdit); row(g_containerHEdit); row(g_containerRotationEdit);
+        row(g_containerLockButton, 32); row(g_containerRestoreButton, 32);
+    } else if (!batch) {
+        row(g_layerFeatureStatus, 54);
+    }
+    for (HWND control : {g_textNameLabel, g_textFontLabel, g_fontSizeLabel, g_imageNameLabel, g_imageNameEdit,
+            g_imageStatus, g_layerFeatureStatus}) setVisible(control, false);
+    int propertyContentHeight = 16;
+    for (const auto& entry : propertyRows) propertyContentHeight += entry.second + 8;
+    const int propertyViewportHeight = std::max(1, rightBottom - propertiesTop - 16);
+    g_propertyScrollMaximum = std::max(0, propertyContentHeight - propertyViewportHeight);
+    g_propertyScroll = std::clamp(g_propertyScroll, 0, g_propertyScrollMaximum);
+    int propertyY = propertiesTop + 8 - g_propertyScroll;
+    for (const auto& [control, rowHeight] : propertyRows) {
+        const bool fits = propertyY >= propertiesTop + 4 && propertyY + rowHeight <= rightBottom - 8;
+        // Combo drop-down height is execution-local native UI; the closed row
+        // participates in the same geometry/scroll/focus decision as other fields.
+        const bool combo = control == g_fontCombo || control == g_textAlignCombo || control == g_imageFitCombo;
+        move(control, rightX + rp, propertyY, rightW - rp * 2 - 18, combo ? 220 : rowHeight, TRUE);
+        setVisible(control, fits);
+        propertyY += rowHeight + 8;
+    }
+    move(g_propertyScrollBar, rightX + rightW - 22, propertiesTop + 4, 14, propertyViewportHeight, TRUE);
+    setVisible(g_propertyScrollBar, !batch && g_propertyScrollMaximum > 0);
+    SCROLLINFO propertyScrollInfo{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+    propertyScrollInfo.nMin = 0; propertyScrollInfo.nMax = propertyContentHeight - 1;
+    propertyScrollInfo.nPage = propertyViewportHeight; propertyScrollInfo.nPos = g_propertyScroll;
+    SetScrollInfo(g_propertyScrollBar, SB_CTL, &propertyScrollInfo, TRUE);
+    if (showTop) {
         move(g_batchSearchEdit, topX + 12, topY + 11, std::max(140, topW - 154), 28, TRUE); setVisible(g_batchSearchEdit, true);
         move(g_batchFilterCombo, topX + topW - 132, topY + 11, 120, 180, TRUE); setVisible(g_batchFilterCombo, true);
     }
 
-    // Batch owns the content area while active. Do not leave the right Layers
-    // float underneath it at minimum width: that produced a 200+ px overlap at
-    // 640x480. Keep the left tool rail reachable, hide the right float, and fit
-    // the batch surface into the remaining logical client above the bottom bar.
-    const int batchLeft = leftX + toolW + margin;
-    const int batchW = std::min(920, std::max(320, w - batchLeft - margin));
+    // Batch owns the content area while active. Keep its overlay inside the
+    // hollow middle above the footer; the right inspector remains a fixed dock
+    // even while its layer controls are hidden for batch mode.
+    const int batchLeft = canvasLeft + margin;
+    const int batchW = std::min(920, std::max(1, canvasRight - batchLeft - margin));
     const int batchX = batchLeft;
     const int batchTop = 72;
-    const int batchBottomLimit = std::max(batchTop + 260, h - margin - bottomH - 12);
+    const int batchBottomLimit = std::max(batchTop + 260, bottomY - margin - 12);
     const int batchH = std::min(560, std::max(260, batchBottomLimit - batchTop));
     const int batchY = batchTop;
     g_batchPanelRect = batch ? makeRect(batchX, batchY, batchX + batchW, batchY + batchH) : RECT{};
@@ -6805,49 +7104,26 @@ void Layout(HWND hwnd) {
         }
     }
 
-    // Bottom session control float.
-    // Keep the session actions as one compact floating cluster. A wide empty
-    // middle made Exit/Undo and Save look like unrelated toolbars.
-    const int normalBottomW = 560;
-    const bool imageSelected = g_editorMode == 1 && g_selectedImageLayer >= 0;
-    const int bottomW = std::min(w - 28, normalBottomW);
-    const int bottomX = (w - bottomW) / 2;
-    const int bottomY = h - margin - bottomH;
-    g_bottomPanelRect = makeRect(bottomX, bottomY, bottomX + bottomW, bottomY + bottomH);
-    const bool compactBottom = bottomW < 760;
-    // Shared actions occupy the same leading shell strip as the AI editor.
-    // PSD has no document-viewport zoom action, so those optional slots collapse
-    // at minimum size instead of making save/exit unreachable.
-    const qiewer::editorshell::ActionStrip actionStrip = qiewer::editorshell::PsdActionStrip(compactBottom);
-    const int actionStart = bottomX + 10;
-    move(g_closeButton, qiewer::editorshell::ActionSlotX(actionStart, actionStrip, qiewer::editorshell::ActionSlot::Exit), bottomY + qiewer::editorshell::kBottomControlInsetY, actionStrip.exitWidth, qiewer::editorshell::kControlHeight, TRUE);
-    move(g_undoButton, qiewer::editorshell::ActionSlotX(actionStart, actionStrip, qiewer::editorshell::ActionSlot::Undo), bottomY + qiewer::editorshell::kBottomControlInsetY, actionStrip.undoWidth, qiewer::editorshell::kControlHeight, TRUE);
-    move(g_redoButton, qiewer::editorshell::ActionSlotX(actionStart, actionStrip, qiewer::editorshell::ActionSlot::Redo), bottomY + qiewer::editorshell::kBottomControlInsetY, actionStrip.redoWidth, qiewer::editorshell::kControlHeight, TRUE);
-    move(g_imageExportButton, qiewer::editorshell::ActionSlotX(actionStart, actionStrip, qiewer::editorshell::ActionSlot::Export), bottomY + qiewer::editorshell::kBottomControlInsetY, actionStrip.exportWidth, qiewer::editorshell::kControlHeight, TRUE);
-    struct BottomItem { HWND hwnd; int width; bool show; } processItems[] = {
-        {g_renderToImageButton, 142, !compactBottom},
-        {g_containerAdjustButton, 86, imageSelected && !compactBottom},
-        {g_containerRemoveButton, 86, imageSelected && !compactBottom},
-    };
-    setVisible(g_closeButton, true);
-    setVisible(g_undoButton, true);
-    setVisible(g_redoButton, true);
-    setVisible(g_imageExportButton, true);
-    int bx = qiewer::editorshell::ActionSlotX(actionStart, actionStrip, qiewer::editorshell::ActionSlot::Export) + actionStrip.exportWidth + qiewer::editorshell::kControlGap;
-    for (auto& item : processItems) {
-        setVisible(item.hwnd, item.show);
-        if (!item.show) continue;
-        move(item.hwnd, bx, bottomY + qiewer::editorshell::kBottomControlInsetY, item.width, qiewer::editorshell::kControlHeight, TRUE);
-        bx += item.width + qiewer::editorshell::kControlGap;
+    g_bottomPanelRect = RECT{};
+    for (HWND control : {g_renderToImageButton,g_containerAdjustButton,g_containerRemoveButton,
+            g_imageExportButton,g_saveButton,g_saveOriginalButton}) setVisible(control,false);
+    if (!g_moreCommandsButton || !IsWindow(g_moreCommandsButton)) {
+        g_moreCommandsButton=CreateWindowExW(0,L"BUTTON",L"更多",WS_CHILD|BS_OWNERDRAW,
+            0,0,0,0,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_MORE_COMMANDS)),GetModuleHandleW(nullptr),nullptr);
+        TrackOwnerDrawButton(g_moreCommandsButton);
+        // This control is created after the full-client preview's initial
+        // HWND_BOTTOM pass; place it above that surface once at creation.
+        SetWindowPos(g_moreCommandsButton,HWND_TOP,0,0,0,0,
+            SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOREDRAW);
     }
-    const int saveOriginalWidth = 78;
-    const int saveCopyWidth = 82;
-    const int saveOriginalX = bottomX + bottomW - 10 - saveOriginalWidth;
-    const int saveCopyX = saveOriginalX - 6 - saveCopyWidth;
-    move(g_saveButton, saveCopyX, bottomY + qiewer::editorshell::kBottomControlInsetY, saveCopyWidth, qiewer::editorshell::kControlHeight, TRUE);
-    move(g_saveOriginalButton, saveOriginalX, bottomY + qiewer::editorshell::kBottomControlInsetY, saveOriginalWidth, qiewer::editorshell::kControlHeight, TRUE);
-    setVisible(g_saveButton, true);
-    setVisible(g_saveOriginalButton, true);
+    SendMessageW(g_moreCommandsButton,WM_SETFONT,reinterpret_cast<WPARAM>(g_uiFont),FALSE);
+    const HWND actions[]{g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton};
+    int actionY=bottomY-8-4*(toolButtonH+toolGap)+toolGap;
+    for (HWND control : actions) {
+        move(control,6,actionY,toolW-12,toolButtonH,TRUE);
+        setVisible(control,actionY>=ty);
+        actionY+=toolButtonH+toolGap;
+    }
     // The save actions already communicate whether the document is dirty. Keep
     // the internal status HWND for existing state updates, but do not draw a
     // detached second strip above the session toolbar.
@@ -6856,16 +7132,20 @@ void Layout(HWND hwnd) {
     if (deferred) EndDeferWindowPos(deferred);
     bool childVisibilityChanged = false;
     for (const auto& [control, visible] : visibilityChanges) {
-        if (!control || ((IsWindowVisible(control) != FALSE) == visible)) continue;
+        // Compare the child's own layout state even when its workspace is
+        // deferred/hidden. Ancestor visibility must not leave retired fields
+        // visible or focused when the workspace is shown again.
+        if (!control || (((GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0) == visible)) continue;
         childVisibilityChanged = true;
+        if (!visible && GetFocus() == control) SetFocus(hwnd);
         ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
     }
 
     // Keep obsolete form controls absent from the unified surface.
     for (HWND obsolete : {g_pathLabel, g_infoLabel, g_replaceEdit, g_replaceCurrentButton, g_replaceAllButton,
-                          g_fontSearchEdit, g_fontStatus, g_layerFeatureStatus, g_fontAdobeButton,
-                          g_fontGoogleButton, g_fontWebButton, g_imageNameLabel, g_imageNameEdit,
-                          g_imageReplaceLabel, g_imagePathEdit, g_imageStatus, g_imagePreviewHint,
+                          g_fontSearchEdit, g_fontStatus, g_fontAdobeButton,
+                          g_fontGoogleButton, g_fontWebButton,
+                          g_imageReplaceLabel, g_imagePathEdit,
                           g_imageTransformStatus}) {
         if (obsolete && IsWindowVisible(obsolete)) ShowWindow(obsolete, SW_HIDE);
     }
@@ -6878,10 +7158,18 @@ void Layout(HWND hwnd) {
                      g_batchList, g_batchNewContentEdit, g_batchChooseImageButton, g_batchStageButton,
                      g_batchCancelButton, g_batchConfirmButton, g_closeButton, g_saveOriginalButton, g_saveButton,
                      g_undoButton, g_redoButton, g_renderToImageButton, g_imageExportButton,
-                     g_containerAdjustButton, g_containerRemoveButton, g_dirtyStatus}) {
+                     g_containerAdjustButton, g_containerRemoveButton, g_moreCommandsButton, g_dirtyStatus}) {
         if (hnd && IsWindowVisible(hnd)) {
-            RedrawWindow(hnd, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+            const UINT repaintFlags = (hnd == g_layerList || hnd == g_batchList)
+                ? RDW_INVALIDATE | RDW_ERASE | RDW_FRAME : RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME;
+            RedrawWindow(hnd, nullptr, nullptr, repaintFlags);
         }
+    }
+    // Repaint moved native fields and static labels after the common controls,
+    // so no-erase chrome invalidation cannot cancel their background refresh.
+    for (const auto& [control, rowHeight] : propertyRows) {
+        if (control && IsWindowVisible(control))
+            RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
     }
     // The preview owns the panel chrome. Repaint it only when its size or panel
     // geometry/visibility changed; ordinary value edits/tool clicks must not
@@ -6890,6 +7178,7 @@ void Layout(HWND hwnd) {
         return a.left != b.left || a.top != b.top || a.right != b.right || a.bottom != b.bottom;
     };
     const bool chromeGeometryChanged =
+        rectChanged(oldCanvasRect, g_canvasRect) ||
         rectChanged(oldLeftPanelRect, g_leftPanelRect) ||
         rectChanged(oldTopPanelRect, g_topPanelRect) ||
         rectChanged(oldRightPanelRect, g_rightPanelRect) ||
@@ -6901,8 +7190,136 @@ void Layout(HWND hwnd) {
     UpdateDirtyStatus();
 }
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+void PreparePsdCloseInteraction(HWND hwnd) {
+    g_historyDividerDragging = false;
+    if (g_imagePreview) {
+        if (g_previewDragging) {
+            ApplyPendingImageDragFrame(g_imagePreview);
+            g_previewDragging = false;
+        }
+        StopImageDragFrameTimer(g_imagePreview);
+        if (GetCapture() == g_imagePreview) ReleaseCapture();
+    }
+    g_previewDragFramePending = false;
+    if (g_previewFastInteraction || g_imageInteractionBaseline)
+        EndFastImageInteraction(g_previewFastInteraction);
+    KillTimer(hwnd, IDT_IMAGE_PREVIEW_SETTLE);
+    KillTimer(hwnd, IDT_IMAGE_EXACT_PREVIEW_QUEUE);
+    KillTimer(hwnd, IDT_IMAGE_SCALE_FRAME);
+}
+
+void DiscardPsdAsyncMessage(UINT msg, LPARAM lParam) noexcept {
     switch (msg) {
+        case WM_APP_PSD_OPEN_READY:
+            delete reinterpret_cast<PsdOpenAsyncResult*>(lParam);
+            break;
+        case WM_APP_PSD_PREVIEW_READY:
+            delete reinterpret_cast<PsdInitialPreviewAsyncResult*>(lParam);
+            break;
+        case WM_APP_IMAGE_PREVIEW_READY:
+            delete reinterpret_cast<PreviewAsyncResult*>(lParam);
+            break;
+        case WM_APP_LAYER_THUMB_READY: {
+            std::unique_ptr<LayerThumbReady> ready(reinterpret_cast<LayerThumbReady*>(lParam));
+            if (ready) {
+                std::lock_guard lock(g_layerThumbMutex);
+                g_layerThumbPending.erase(ready->key);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void DrainPsdAsyncMessages(HWND hwnd) noexcept {
+    if (!hwnd) return;
+    MSG pending{};
+    while (PeekMessageW(&pending, hwnd, WM_APP_IMAGE_PREVIEW_READY,
+                        WM_APP_PSD_PREVIEW_READY, PM_REMOVE)) {
+        DiscardPsdAsyncMessage(pending.message, pending.lParam);
+    }
+}
+
+void BeginPsdExitAnimation(HWND hwnd) {
+    if (g_closing || !hwnd || !IsWindow(hwnd)) return;
+
+    RECT currentPreviewRect{};
+    if (g_imagePreview && IsWindow(g_imagePreview))
+        currentPreviewRect = ImagePreviewDrawRect(g_imagePreview);
+    const bool currentRectValid = currentPreviewRect.right > currentPreviewRect.left &&
+        currentPreviewRect.bottom > currentPreviewRect.top;
+
+    g_closing = true;
+    CancelQueuedPsdOpenWork();
+    CancelLayerThumbWork();
+    StopPreviewWorker();
+    g_entryAnimationStartedAt = 0u;
+    if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_ENTRY_ANIMATION);
+    g_historyDividerDragging = false;
+    g_previewDragging = false;
+    g_previewDragFramePending = false;
+    StopImageDragFrameTimer(g_imagePreview);
+    if (GetCapture() == g_imagePreview) ReleaseCapture();
+    EnumChildWindows(hwnd, [](HWND child, LPARAM) -> BOOL {
+        if (child != g_imagePreview) ShowWindow(child, SW_HIDE);
+        return TRUE;
+    }, 0);
+
+    if (!g_closeAnimate || !g_animateEntry || !g_hostImageRectValid || !currentRectValid ||
+        !g_imagePreview || !IsWindow(g_imagePreview)) {
+        DestroyWindow(hwnd);
+        return;
+    }
+
+    // The reverse transition is allowed to cross the editor rails and
+    // inspector because the host image rectangle belongs to the parent view.
+    // Expand the backing surface before the first exit paint; otherwise the
+    // static docked frame is painted over the growing image on every frame.
+    RECT fullClient{};
+    GetClientRect(hwnd, &fullClient);
+    g_canvasRect = fullClient;
+    g_leftPanelRect = RECT{};
+    g_topPanelRect = RECT{};
+    g_rightPanelRect = RECT{};
+    g_rightLayersRect = RECT{};
+    g_rightPropertiesRect = RECT{};
+    g_bottomPanelRect = RECT{};
+    g_batchPanelRect = RECT{};
+    g_inspectorSplit = {};
+
+    g_exitAnimationStartRect = currentPreviewRect;
+    g_exitAnimationStartedAt = GetTickCount64();
+    g_exitAnimationActive = true;
+    SetFocus(g_imagePreview);
+    SetTimer(g_imagePreview, IDT_EDITOR_EXIT_ANIMATION, 16, nullptr);
+    InvalidateRect(g_imagePreview, nullptr, FALSE);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_closing && (msg == WM_APP_IMAGE_PREVIEW_READY ||
+                      msg == WM_APP_LAYER_THUMB_READY ||
+                      msg == WM_APP_PSD_OPEN_READY ||
+                      msg == WM_APP_PSD_PREVIEW_READY)) {
+        DiscardPsdAsyncMessage(msg, lParam);
+        return 0;
+    }
+    if (g_closing && msg == WM_DROPFILES) {
+        DragFinish(reinterpret_cast<HDROP>(wParam));
+        return 0;
+    }
+    if (g_closing && msg != WM_PAINT && msg != WM_ERASEBKGND && msg != WM_TIMER &&
+        msg != WM_CLOSE && msg != WM_DESTROY && msg != WM_NCDESTROY) {
+        return 0;
+    }
+    if (g_closing && msg == WM_TIMER) return 0;
+    switch (msg) {
+        case WM_SHOWWINDOW:
+            if (wParam && !g_closing && g_animateEntry && g_hostImageRectValid &&
+                !g_entryAnimationStartedAt && g_imagePreview) {
+                g_entryAnimationStartedAt=GetTickCount64();SetTimer(g_imagePreview,IDT_EDITOR_ENTRY_ANIMATION,16,nullptr);
+            }
+            break;
         case WM_ERASEBKGND:
             return 1;
 
@@ -6969,6 +7386,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return TRUE;
             }
             if (dis->CtlType != ODT_BUTTON) break;
+            TrackOwnerDrawButton(dis->hwndItem);
             const int id = static_cast<int>(dis->CtlID);
             bool active = false;
             if (id == IDC_TOOL_SELECT_MOVE) active = g_workspaceTool == PsdWorkspaceTool::SelectMove;
@@ -6979,7 +7397,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
             const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
             const bool hovered = !disabled &&
-                (((dis->itemState & ODS_HOTLIGHT) != 0) || GetCapture() == dis->hwndItem);
+                (g_hoveredOwnerDrawButton == dis->hwndItem ||
+                 (dis->itemState & ODS_HOTLIGHT) != 0 || GetCapture() == dis->hwndItem);
             wchar_t text[128]{};
             GetWindowTextW(dis->hwndItem, text, static_cast<int>(std::size(text)));
             const bool exitAction = wcsncmp(text, L"退出", 2) == 0;
@@ -6992,13 +7411,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SetTextColor(dis->hDC, visual.text);
             HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dis->hDC, g_uiFont)) : nullptr;
             RECT tr = dis->rcItem;
-            DrawTextW(dis->hDC, text, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            qiewer::editorshell::ToolGlyph glyph = qiewer::editorshell::ToolGlyph::Select;
+            bool drawGlyph = true;
+            if (id == IDC_TOOL_SELECT_MOVE) glyph = qiewer::editorshell::ToolGlyph::Select;
+            else if (id == IDC_TOOL_TEXT) glyph = qiewer::editorshell::ToolGlyph::Text;
+            else if (id == IDC_TOOL_IMAGE) glyph = qiewer::editorshell::ToolGlyph::Image;
+            else if (id == IDC_TOOL_TRANSFORM) glyph = qiewer::editorshell::ToolGlyph::Transform;
+            else if (id == IDC_TOOL_BATCH) glyph = qiewer::editorshell::ToolGlyph::Batch;
+            else if (id == IDC_UNDO) glyph = qiewer::editorshell::ToolGlyph::Undo;
+            else if (id == IDC_REDO) glyph = qiewer::editorshell::ToolGlyph::Redo;
+            else if (id == IDC_MORE_COMMANDS) glyph = qiewer::editorshell::ToolGlyph::Menu;
+            else if (id == IDC_CLOSE_BUTTON) glyph = qiewer::editorshell::ToolGlyph::Exit;
+            else drawGlyph = false;
+            if (drawGlyph) {
+                const int glyphSize=PsdUiPx(hwnd,qiewer::editorshell::kToolGlyphExtent);
+                RECT glyphRect{(tr.left+tr.right-glyphSize)/2,(tr.top+tr.bottom-glyphSize)/2,
+                    (tr.left+tr.right+glyphSize)/2,(tr.top+tr.bottom+glyphSize)/2};
+                qiewer::editorshell::DrawToolGlyph(dis->hDC,glyphRect,visual.text,glyph);
+            }
+            if (!drawGlyph) DrawTextW(dis->hDC,text,-1,&tr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
             if (oldFont) SelectObject(dis->hDC, oldFont);
             return TRUE;
         }
 
         case WM_CREATE: {
             g_hwnd = hwnd;
+            g_propertyScrollBar = nullptr; g_moreCommandsButton = nullptr; g_propertyScroll = 0;
             g_imagePreviewZOrderInitialized = false;
             DragAcceptFiles(hwnd, TRUE);
 
@@ -7013,12 +7451,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PATH_LABEL)), nullptr, nullptr);
 
-            g_infoLabel = CreateWindowExW(0, L"STATIC", L"PSD 快速编辑 · 左侧实时预览，右侧 Layers",
+            g_infoLabel = CreateWindowExW(0, L"STATIC", L"PSD 编辑 · 左侧实时预览，右侧 Layers",
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_INFO_LABEL)), nullptr, nullptr);
 
             g_closeButton = CreateWindowExW(0, L"BUTTON", L"退出", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CLOSE_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_closeButton);
             g_layerSearchEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", nullptr,
                 WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LAYER_SEARCH_EDIT)), nullptr, nullptr);
@@ -7155,16 +7594,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_imageExportButton = CreateWindowExW(0, L"BUTTON", L"导出",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_IMAGE_EXPORT_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_imageExportButton);
 
             g_dirtyStatus = CreateWindowExW(0, L"STATIC", L"未修改", WS_CHILD | WS_VISIBLE | SS_LEFT,
                 0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_DIRTY_STATUS)), nullptr, nullptr);
             g_saveOriginalButton = CreateWindowExW(0, L"BUTTON", L"保存PSD",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_ORIGINAL_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_saveOriginalButton);
             g_saveButton = CreateWindowExW(0, L"BUTTON", L"保存副本",
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_SAVE_BUTTON)), nullptr, nullptr);
+            TrackOwnerDrawButton(g_saveButton);
 
             // Floating chrome backgrounds. They are siblings of the full-canvas
             // preview and use rounded window regions, so PSD editing never paints
@@ -7185,12 +7627,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                     0, 0, 0, 0, hwnd,
                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
+                TrackOwnerDrawButton(out);
             };
             createToolButton(g_toolSelectMoveButton, IDC_TOOL_SELECT_MOVE, L"选择/移动");
             createToolButton(g_toolTextButton, IDC_TOOL_TEXT, L"文字");
             createToolButton(g_toolImageButton, IDC_TOOL_IMAGE, L"图片替换");
             createToolButton(g_toolTransformButton, IDC_TOOL_TRANSFORM, L"变换");
             createToolButton(g_toolBatchButton, IDC_TOOL_BATCH, L"批量修改");
+            SetWindowTextW(g_toolSelectMoveButton, L"选择");
+            SetWindowTextW(g_toolImageButton, L"图片");
+            SetWindowTextW(g_toolBatchButton, L"批量");
             createToolButton(g_textCancelButton, IDC_TEXT_CANCEL, L"取消");
             createToolButton(g_textConfirmButton, IDC_TEXT_CONFIRM, L"确定");
             createToolButton(g_undoButton, IDC_UNDO, L"撤回");
@@ -7518,6 +7964,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_MOUSEWHEEL:
+            if (ScrollPropertyWheel(wParam, lParam)) return 0;
+            break;
+        case WM_VSCROLL: {
+            if (reinterpret_cast<HWND>(lParam) != g_propertyScrollBar) break;
+            const int code = LOWORD(wParam);
+            SCROLLINFO info{sizeof(SCROLLINFO), SIF_TRACKPOS}; GetScrollInfo(g_propertyScrollBar, SB_CTL, &info);
+            if (code == SB_THUMBTRACK || code == SB_THUMBPOSITION) g_propertyScroll = info.nTrackPos;
+            else if (code == SB_LINEUP) g_propertyScroll -= 36;
+            else if (code == SB_LINEDOWN) g_propertyScroll += 36;
+            else if (code == SB_PAGEUP) g_propertyScroll -= 120;
+            else if (code == SB_PAGEDOWN) g_propertyScroll += 120;
+            else if (code == SB_TOP) g_propertyScroll = 0;
+            else if (code == SB_BOTTOM) g_propertyScroll = g_propertyScrollMaximum;
+            Layout(hwnd); return 0;
+        }
         case WM_HSCROLL: {
             if (reinterpret_cast<HWND>(lParam) == g_imageScaleTrack && !g_loadingUi &&
                 g_doc && g_selectedImageLayer >= 0) {
@@ -7557,6 +8019,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_COMMAND: {
             int id = LOWORD(wParam);
             int code = HIWORD(wParam);
+
+            if (id==IDC_MORE_COMMANDS && code==BN_CLICKED) {
+                HMENU menu=CreatePopupMenu(),file=CreatePopupMenu(),edit=CreatePopupMenu();
+                if (!menu||!file||!edit) {for (HMENU m : {menu,file,edit}) if (m) DestroyMenu(m);return 0;}
+                const auto add=[](HMENU m,HWND control) {
+                    wchar_t caption[128]{};GetWindowTextW(control,caption,128);
+                    AppendMenuW(m,MF_STRING|(IsWindowEnabled(control)?0:MF_GRAYED),GetDlgCtrlID(control),caption);
+                };
+                for (HWND h : {g_saveOriginalButton,g_saveButton,g_imageExportButton}) add(file,h);
+                AppendMenuW(file,MF_SEPARATOR,0,nullptr);add(file,g_closeButton);
+                for (HWND h : {g_undoButton,g_redoButton}) add(edit,h);
+                AppendMenuW(edit,MF_SEPARATOR,0,nullptr);
+                for (HWND h : {g_renderToImageButton,g_containerAdjustButton,g_containerRemoveButton}) add(edit,h);
+                AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"文件");
+                AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"编辑");
+                RECT r{};GetWindowRect(g_moreCommandsButton,&r);
+                const UINT command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.right,r.top,hwnd,nullptr);
+                DestroyMenu(menu);if (command) SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(command,BN_CLICKED),0);return 0;
+            }
 
             if (code == BN_CLICKED) {
                 if (id == IDC_TOOL_SELECT_MOVE) { SetWorkspaceTool(PsdWorkspaceTool::SelectMove); return 0; }
@@ -7934,10 +8415,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             if (wParam == VK_ESCAPE) {
-                if (g_textEditPending) {
-                    CancelPendingTextEdit();
-                    return 0;
-                }
+                if (g_textEditPending) { SendMessageW(hwnd,WM_CLOSE,0,0);return 0; }
                 if (g_workspaceTool == PsdWorkspaceTool::Batch) {
                     g_batchPending.clear();
                     if (g_batchNewContentEdit) SetWindowTextW(g_batchNewContentEdit, L"");
@@ -7967,15 +8445,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_CLOSE:
+            if (g_forceClose) {
+                if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_EXIT_ANIMATION);
+                g_exitAnimationActive = false;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (g_closing) return 0;
+            PreparePsdCloseInteraction(hwnd);
             StoreCurrentLayerEdits();
             StoreCurrentImageEdits();
-            if (!g_forceClose && g_textEditPending) {
+            if (g_textEditPending) {
                 SetFocus(g_textEdit);
                 MessageBoxW(hwnd, L"当前文字修改还没有确定。请先点“确定”或“取消”。",
                             L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
-            if (!g_forceClose && SessionDirty()) {
+            if (SessionDirty()) {
                 const int answer = MessageBoxW(hwnd,
                     L"PSD 有未保存修改。\n\n是 = 保存并退出\n否 = 放弃并退出\n取消 = 继续编辑",
                     L"退出 PSD 编辑", MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3);
@@ -7985,7 +8471,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (SessionDirty()) return 0;
                 }
             }
-            DestroyWindow(hwnd);
+            BeginPsdExitAnimation(hwnd);
             return 0;
 
         case WM_DESTROY: {
@@ -7995,8 +8481,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             CancelQueuedPsdOpenWork();
             CancelLayerThumbWork();
             KillTimer(hwnd, IDT_IMAGE_PREVIEW_SETTLE);
+            if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_ENTRY_ANIMATION);
+            if (g_imagePreview) KillTimer(g_imagePreview, IDT_EDITOR_EXIT_ANIMATION);
             StopImageScaleFrameTimer();
             StopPreviewWorker();
+            DrainPsdAsyncMessages(hwnd);
             ReleasePreviewD2DTarget();
             g_previewD2dFactory.Reset();
             g_doc.reset();
@@ -8014,6 +8503,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_panelBrush) { DeleteObject(g_panelBrush); g_panelBrush = nullptr; }
             if (g_editBrush) { DeleteObject(g_editBrush); g_editBrush = nullptr; }
             g_hwnd = nullptr;
+            g_closing = false;
+            g_closeAnimate = true;
+            g_exitAnimationActive = false;
+            g_exitAnimationStartRect = RECT{};
+            g_exitAnimationStartedAt = 0u;
+            g_hoveredOwnerDrawButton = nullptr;
             g_forceClose = false;
             if (g_parentHwnd && IsWindow(g_parentHwnd)) {
                 PostMessageW(g_parentHwnd, qiewer::psdedit::kMessageQuickEditClosed,
@@ -8061,7 +8556,8 @@ bool EnsureWorkspaceClass(HINSTANCE instance) {
 HWND Open(const OpenOptions& options) {
     if (!options.parent || !IsWindow(options.parent) || options.path.empty()) return nullptr;
     if (g_hwnd && IsWindow(g_hwnd)) {
-        if (!RequestClose(g_hwnd)) return nullptr;
+        if (!RequestClose(g_hwnd, true)) return nullptr;
+        if (g_hwnd && IsWindow(g_hwnd)) return nullptr;
     }
     const HINSTANCE instance = options.instance ? options.instance :
         reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(options.parent, GWLP_HINSTANCE));
@@ -8071,8 +8567,17 @@ HWND Open(const OpenOptions& options) {
     g_instance = instance;
     g_sessionGeneration = options.generation;
     g_forceClose = false;
+    g_closeAnimate = true;
+    g_closing = false;
+    g_exitAnimationActive = false;
+    g_exitAnimationStartRect = RECT{};
+    g_exitAnimationStartedAt = 0u;
+    g_hoveredOwnerDrawButton = nullptr;
+    g_entryAnimationStartedAt=0u;g_animateEntry=options.animateEntry;
+    g_historyHeight=qiewer::editorshell::kHistoryHeight;g_historyScroll=0;g_historyCollapsed=false;g_historyDividerDragging=false;
     g_psdDocumentViewportReady = false;
     g_deferShowUntilReady = options.deferShowUntilReady;
+    g_compositePreviewDecoder = options.compositePreviewDecoder;
     g_readyNotified = false;
     g_hostImageRect = options.hostImageRect;
     g_hostImageRectValid = options.hostImageRectValid &&
@@ -8097,7 +8602,7 @@ HWND Open(const OpenOptions& options) {
     const DWORD workspaceStyle = WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS |
         (options.deferShowUntilReady ? 0u : WS_VISIBLE);
     HWND workspace = CreateWindowExW(
-        WS_EX_CONTROLPARENT, kWorkspaceClassName, L"PSD 快速编辑",
+        WS_EX_CONTROLPARENT, kWorkspaceClassName, L"PSD 编辑",
         workspaceStyle,
         rc.left, rc.top, std::max<LONG>(1, rc.right - rc.left),
         std::max<LONG>(1, rc.bottom - rc.top),
@@ -8132,10 +8637,17 @@ void SetHostImageRect(HWND workspace, const RECT& imageRect) {
         InvalidateRect(g_imagePreview, nullptr, FALSE);
 }
 
-bool RequestClose(HWND workspace) {
+bool RequestClose(HWND workspace, bool animate) {
     if (!workspace || workspace != g_hwnd || !IsWindow(workspace)) return true;
+    if (g_closing) {
+        if (animate) return true;
+        g_forceClose = true;
+        SendMessageW(workspace, WM_CLOSE, 0, 0);
+        return !IsWindow(workspace);
+    }
+    g_closeAnimate = animate;
     SendMessageW(workspace, WM_CLOSE, 0, 0);
-    return !IsWindow(workspace);
+    return !IsWindow(workspace) || (animate && g_closing);
 }
 
 void ForceClose(HWND workspace) {
@@ -8146,6 +8658,10 @@ void ForceClose(HWND workspace) {
 
 bool IsWorkspace(HWND hwnd) noexcept {
     return hwnd && hwnd == g_hwnd && IsWindow(hwnd);
+}
+
+bool IsClosing(HWND workspace) noexcept {
+    return IsWorkspace(workspace) && g_closing;
 }
 
 bool IsDirty(HWND workspace) noexcept {

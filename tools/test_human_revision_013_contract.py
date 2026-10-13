@@ -38,7 +38,7 @@ require("normalThumbnailRecursiveSearchPending_", "recursive no-result readiness
 # opaque white edit-control background rather than a short hollow-looking band.
 require("if (control == cropPixelWidthEdit_ || control == cropPixelHeightEdit_)", "crop edit color routing")
 require("SetBkColor(dc, RGB(255, 255, 255));", "crop edit white background")
-require("place(controls[i].first, ox, optionY, widths[i], buttonSize);", "editor crop full-height edit geometry")
+require("place(entry.first, ox, oy, width, buttonSize);", "editor crop full-height edit geometry")
 require("place(cropPixelWidthEdit_, x, rowY, widths[wi], buttonSize);", "crop workspace width full-height geometry")
 require("place(cropPixelHeightEdit_, x, rowY, widths[wi], buttonSize);", "crop workspace height full-height geometry")
 
@@ -48,31 +48,9 @@ require("place(cropPixelHeightEdit_, x, rowY, widths[wi], buttonSize);", "crop w
 require("const bool quickCrop = quickEditAction_ == QuickEditAction::Crop;", "quick crop mode capture")
 require("if (!editWorkspaceRuntime_.Session().HasUnsavedChanges())", "unchanged quick-crop direct exit")
 require("QueueQuickEditSaveAndExit(QuickEditAction::Crop);", "changed quick-crop save and exit")
-require("if (quickCrop) BeginEditWorkspaceExitAnimation();", "quick-crop cancel exit")
+require("if (quickCrop && requestExit) RequestExitEditWorkspace();", "Quick crop cancel follows unsaved-session exit confirmation")
 
-# 013-06: O preselects Auto Optimize before the first layout and presents the whole
-# editor hierarchy before synchronous analysis. This prevents a rail-only frame.
-require("const bool quickAutoOptimizeEntry = quickEditAction_ == QuickEditAction::AutoOptimize;", "quick O entry gate")
-enter_start = MAIN.index("    bool EnterEditWorkspace()")
-enter_end = MAIN.index("    void HandleEditWorkspacePrepareTerminal", enter_start)
-ENTER = MAIN[enter_start:enter_end]
-
-def require_enter_order(first: str, second: str, label: str) -> None:
-    a = ENTER.find(first)
-    b = ENTER.find(second)
-    if a < 0 or b < 0 or a >= b:
-        raise AssertionError(f"bad EnterEditWorkspace order for {label}: {first!r} -> {second!r}")
-
-require_enter_order(
-    "editActiveTool_ = fasticc::EditTool::AutoOptimize;",
-    "LayoutToolbarButtons();",
-    "Auto Optimize selected before first editor layout",
-)
-require("RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN", "coherent first-frame redraw")
-require_enter_order(
-    "RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN",
-    "if (!EnsureEditorAutoOptimizePlan())",
-    "complete editor frame before Auto Optimize analysis",
-)
-
+# Quick-O was retired; full editor entry still presents controls atomically.
+assert "QuickAutoOptimize" not in MAIN, "retired Quick-O mode must be absent"
+require("CommitEditWorkspacePresentationBarrier();", "coherent editor presentation")
 print("PASS: Human Revision 013 contract")

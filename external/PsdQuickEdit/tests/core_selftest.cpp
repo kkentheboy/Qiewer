@@ -1,12 +1,15 @@
+#include "psd_quick_edit.h"
 #include "psd_text_core.h"
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -277,6 +280,417 @@ void write(const std::filesystem::path&p,const std::vector<uint8_t>&d){std::ofst
 std::vector<uint8_t> read(const std::filesystem::path&p){std::ifstream f(p,std::ios::binary);return {std::istreambuf_iterator<char>(f),{}};}
 bool contains(const std::vector<uint8_t>&d,const std::string&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
 bool containsBytes(const std::vector<uint8_t>&d,const std::vector<uint8_t>&s){return std::search(d.begin(),d.end(),s.begin(),s.end())!=d.end();}
+
+// These IDs intentionally mirror the production controls. The regression must
+// enter the real WndProc WM_COMMAND path, rather than introduce a test-only
+// edit/undo API or call the internal handlers directly.
+constexpr int kLayerListControlId = 1001;
+constexpr int kTextEditControlId = 1002;
+constexpr int kLayerNameControlId = 1008;
+constexpr int kImagePreviewControlId = 1107;
+constexpr int kToolTextControlId = 1302;
+constexpr int kTextCancelControlId = 1310;
+constexpr int kTextConfirmControlId = 1311;
+constexpr int kUndoControlId = 1312;
+constexpr int kRedoControlId = 1313;
+constexpr int kPropertyScrollControlId = 1490;
+
+std::wstring windowText(HWND hwnd) {
+    if (!hwnd) return {};
+    const int length = GetWindowTextLengthW(hwnd);
+    if (length <= 0) return {};
+    std::wstring value(static_cast<size_t>(length) + 1u, L'\0');
+    const int copied = GetWindowTextW(hwnd, value.data(), length + 1);
+    if (copied <= 0) return {};
+    value.resize(static_cast<size_t>(copied));
+    return value;
+}
+
+std::wstring listBoxText(HWND list, int row) {
+    if (!list || row < 0) return {};
+    const LRESULT length = SendMessageW(list, LB_GETTEXTLEN, static_cast<WPARAM>(row), 0);
+    if (length == LB_ERR || length < 0) return {};
+    std::wstring value(static_cast<size_t>(length) + 1u, L'\0');
+    const LRESULT copied = SendMessageW(
+        list, LB_GETTEXT, static_cast<WPARAM>(row), reinterpret_cast<LPARAM>(value.data()));
+    if (copied == LB_ERR || copied < 0) return {};
+    value.resize(static_cast<size_t>(copied));
+    return value;
+}
+
+bool hasVisibleStyle(HWND hwnd) {
+    return hwnd &&
+           (GetWindowLongPtrW(hwnd, GWL_STYLE) & static_cast<LONG_PTR>(WS_VISIBLE)) != 0;
+}
+
+void sendCommand(HWND workspace, int controlId, int code, HWND control) {
+    SendMessageW(workspace, WM_COMMAND, MAKEWPARAM(controlId, code),
+                 reinterpret_cast<LPARAM>(control));
+}
+
+void setTextThroughProductionCommand(HWND workspace, HWND edit, const std::wstring& value) {
+    SetWindowTextW(edit, value.c_str());
+    // WM_SETTEXT is not a user edit notification. Send the same EN_CHANGE
+    // notification that the real edit control sends so the production WndProc
+    // owns pending-state and dirty-state transitions in this test.
+    sendCommand(workspace, kTextEditControlId, EN_CHANGE, edit);
+}
+
+template <typename Predicate>
+bool pumpUntil(Predicate&& predicate, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        MSG msg{};
+        bool drained = false;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            drained = true;
+            if (msg.message == WM_QUIT) return false;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (predicate()) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (!drained) Sleep(1);
+    }
+}
+
+struct PsdQuickEditUiSession {
+    HWND parent = nullptr;
+    HWND workspace = nullptr;
+
+    ~PsdQuickEditUiSession() {
+        if (workspace && qiewer::psdedit::IsWorkspace(workspace)) {
+            qiewer::psdedit::ForceClose(workspace);
+        }
+        workspace = nullptr;
+        if (parent && IsWindow(parent)) DestroyWindow(parent);
+        parent = nullptr;
+    }
+};
+
+struct TestFixtureCleanup {
+    std::filesystem::path path;
+
+    ~TestFixtureCleanup() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+bool runPsdQuickEditUiHistoryRegression() {
+    // CTest may set its working directory to the build tree. Keep this
+    // generated fixture in the repository's allowed test_artifacts/build
+    // scope, rather than using an external user fixture or changing an
+    // existing fixture's behavior.
+    const std::filesystem::path fixture =
+        std::filesystem::current_path() / "test_artifacts" /
+        "psd_quick_edit_ui_history_regression.psd";
+    TestFixtureCleanup fixtureCleanup{fixture};
+    PsdQuickEditUiSession session;
+
+    try {
+        std::error_code ec;
+        std::filesystem::create_directories(fixture.parent_path(), ec);
+        if (ec) throw std::runtime_error("cannot create test_artifacts directory");
+        write(fixture, makePsd());
+        if (!std::filesystem::exists(fixture))
+            throw std::runtime_error("PSD UI fixture was not written");
+
+        HINSTANCE instance = GetModuleHandleW(nullptr);
+        session.parent = CreateWindowExW(
+            0, L"STATIC", L"Qiewer PSD UI self-test parent",
+            WS_POPUP, 0, 0, 1024, 768, nullptr, nullptr, instance, nullptr);
+        if (!session.parent) throw std::runtime_error("hidden STATIC parent creation failed");
+        ShowWindow(session.parent, SW_HIDE);
+
+        qiewer::psdedit::OpenOptions options;
+        options.parent = session.parent;
+        options.instance = instance;
+        options.path = std::filesystem::absolute(fixture).wstring();
+        options.generation = 1;
+        options.deferShowUntilReady = true;
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace) throw std::runtime_error("PSD workspace Open failed");
+
+        HWND layerList = nullptr;
+        HWND textEdit = nullptr;
+        const bool listReady = pumpUntil([&]() {
+            layerList = GetDlgItem(session.workspace, kLayerListControlId);
+            textEdit = GetDlgItem(session.workspace, kTextEditControlId);
+            return layerList && textEdit &&
+                   SendMessageW(layerList, LB_GETCOUNT, 0, 0) >= 2;
+        }, std::chrono::seconds(5));
+        if (!listReady) throw std::runtime_error("PSD layer list was not ready within 5 seconds");
+
+        HWND more = GetDlgItem(session.workspace,1491);
+        RECT moreRect{};
+        if (!more || !GetWindowRect(more,&moreRect))
+            throw std::runtime_error("PSD secondary-command button is missing");
+        POINT moreCenter{(moreRect.left+moreRect.right)/2,(moreRect.top+moreRect.bottom)/2};
+        ScreenToClient(session.workspace,&moreCenter);
+        if (ChildWindowFromPointEx(session.workspace,moreCenter,CWP_ALL)!=more)
+            throw std::runtime_error("PSD secondary-command button is covered by the full-client preview");
+
+        // Exercise the real owner-draw button subclass messages. ODS_HOTLIGHT
+        // is not reliable for BS_OWNERDRAW, so this must reach WM_MOUSEMOVE /
+        // WM_MOUSELEAVE on the production button before it is repainted.
+        RECT moreClient{};
+        if (!GetClientRect(more, &moreClient) || moreClient.right <= moreClient.left ||
+            moreClient.bottom <= moreClient.top)
+            throw std::runtime_error("PSD secondary-command button has no client area");
+        const LPARAM morePoint = MAKELPARAM(
+            (moreClient.left + moreClient.right) / 2,
+            (moreClient.top + moreClient.bottom) / 2);
+        const auto buttonFill = [&]() {
+            HDC reference = GetDC(session.workspace);
+            HDC surface = CreateCompatibleDC(reference);
+            HBITMAP bitmap = CreateCompatibleBitmap(reference, moreClient.right, moreClient.bottom);
+            const auto previous = SelectObject(surface, bitmap);
+            DRAWITEMSTRUCT item{};
+            item.CtlType = ODT_BUTTON; item.CtlID = 1491; item.hwndItem = more;
+            item.hDC = surface; item.rcItem = moreClient;
+            SendMessageW(session.workspace, WM_DRAWITEM, 1491, reinterpret_cast<LPARAM>(&item));
+            const auto color = GetPixel(surface, 6, moreClient.bottom / 2);
+            SelectObject(surface, previous); DeleteObject(bitmap); DeleteDC(surface);
+            ReleaseDC(session.workspace, reference);
+            return color;
+        };
+        SendMessageW(more, WM_MOUSELEAVE, 0, 0);
+        const auto normalFill = buttonFill();
+        SendMessageW(more, WM_MOUSEMOVE, 0, morePoint);
+        if (buttonFill() == normalFill) throw std::runtime_error("PSD hover did not change the production button fill");
+        RedrawWindow(more, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+        SendMessageW(more, WM_MOUSELEAVE, 0, 0);
+        if (buttonFill() != normalFill) throw std::runtime_error("PSD mouse leave did not restore the production button fill");
+        RedrawWindow(more, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
+
+        const int rowCount = static_cast<int>(SendMessageW(layerList, LB_GETCOUNT, 0, 0));
+        int textRow = -1;
+        int textRowsSeen = 0;
+        for (int row = 0; row < rowCount; ++row) {
+            if (listBoxText(layerList, row).find(L"[文字]") != std::wstring::npos) {
+                if (++textRowsSeen == 2) {
+                    textRow = row;
+                    break;
+                }
+            }
+        }
+        if (textRow < 0) throw std::runtime_error("PSD layer list has no second text row");
+
+        const int selectedTextRow = textRow;
+        SendMessageW(layerList, LB_SETCURSEL, static_cast<WPARAM>(selectedTextRow), 0);
+        sendCommand(session.workspace, kLayerListControlId, LBN_SELCHANGE, layerList);
+        const std::wstring baseline = windowText(textEdit);
+        if (baseline.empty()) throw std::runtime_error("text layer baseline was not loaded");
+        if (SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow)
+            throw std::runtime_error("selected second text row was not retained initially");
+        if (qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("fresh PSD workspace is dirty");
+
+        // The Inspector is a real set of child HWNDs over a full-client preview
+        // surface. Keep this host hidden, so hit testing must use the workspace's
+        // child tree instead of WindowFromPoint (which requires a visible parent).
+        HWND textTool = GetDlgItem(session.workspace, kToolTextControlId);
+        HWND preview = GetDlgItem(session.workspace, kImagePreviewControlId);
+        HWND layerNameEdit = GetDlgItem(session.workspace, kLayerNameControlId);
+        if (!textTool || !preview || !layerNameEdit)
+            throw std::runtime_error("PSD text-tool controls were not created");
+
+        RECT originalWorkspaceClient{};
+        if (!GetClientRect(session.workspace, &originalWorkspaceClient) ||
+            originalWorkspaceClient.right <= originalWorkspaceClient.left ||
+            originalWorkspaceClient.bottom <= originalWorkspaceClient.top)
+            throw std::runtime_error("PSD workspace client rectangle is invalid");
+
+        sendCommand(session.workspace, kToolTextControlId, BN_CLICKED, textTool);
+        const std::wstring scrollDraft = baseline + L" scroll draft";
+        setTextThroughProductionCommand(session.workspace, textEdit, scrollDraft);
+        const bool scrollDraftDirty = qiewer::psdedit::IsDirty(session.workspace);
+        if (windowText(textEdit) != scrollDraft || !scrollDraftDirty)
+            throw std::runtime_error("PSD Inspector scroll draft did not become pending/dirty");
+        const UINT dpi = std::max<UINT>(96u, GetDpiForWindow(session.workspace));
+        const auto logicalToDevice = [dpi](int logical) {
+            return MulDiv(logical, static_cast<int>(dpi), 96);
+        };
+        // Keep the reproduction size in logical pixels and let the real window
+        // DPI convert it once. This exercises the same low-height geometry at
+        // 96, 144, and other per-monitor DPI values without changing system DPI.
+        const RECT lowHeightClient{0, 0, logicalToDevice(840), logicalToDevice(510)};
+        qiewer::psdedit::Resize(session.workspace, lowHeightClient);
+
+        HWND propertyScroll = GetDlgItem(session.workspace, kPropertyScrollControlId);
+        HWND bottomConfirm = GetDlgItem(session.workspace, kTextConfirmControlId);
+        if (!propertyScroll || !bottomConfirm)
+            throw std::runtime_error("PSD Inspector scrollbar or confirm button is missing");
+        if (!hasVisibleStyle(propertyScroll) || !IsWindowEnabled(propertyScroll))
+            throw std::runtime_error("PSD Inspector scrollbar is not visible and enabled at low height");
+
+        SCROLLINFO initialScroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        if (!GetScrollInfo(propertyScroll, SB_CTL, &initialScroll) ||
+            initialScroll.nMax <= initialScroll.nMin || initialScroll.nPage == 0)
+            throw std::runtime_error("PSD Inspector scrollbar has no low-height scroll range");
+        const int expectedScrollMaximum = std::max<int>(
+            initialScroll.nMin,
+            initialScroll.nMax - static_cast<int>(initialScroll.nPage) + 1);
+        if (expectedScrollMaximum <= initialScroll.nMin)
+            throw std::runtime_error("PSD Inspector scrollbar cannot reach its bottom");
+
+        RECT scrollbarScreen{};
+        if (!GetWindowRect(propertyScroll, &scrollbarScreen))
+            throw std::runtime_error("PSD Inspector scrollbar rectangle is unavailable");
+        POINT scrollbarPoint{
+            (scrollbarScreen.left + scrollbarScreen.right) / 2,
+            (scrollbarScreen.top + scrollbarScreen.bottom) / 2};
+        if (!ScreenToClient(session.workspace, &scrollbarPoint) ||
+            ChildWindowFromPointEx(session.workspace, scrollbarPoint, CWP_ALL) != propertyScroll)
+            throw std::runtime_error("PSD Inspector scrollbar is covered by the full-client preview");
+
+        HWND scrollConfirm = GetDlgItem(session.workspace, kTextConfirmControlId);
+        if (!scrollConfirm || !IsWindowEnabled(scrollConfirm))
+            throw std::runtime_error("PSD pending scroll draft did not enable text confirm");
+
+        // Focus an upper field that the bottom position must hide. The
+        // production Layout path must retire that focus before hiding the HWND.
+        if (!hasVisibleStyle(layerNameEdit) || !IsWindowEnabled(layerNameEdit))
+            throw std::runtime_error("PSD layer-name field is not visible before Inspector scroll");
+        SetFocus(layerNameEdit);
+        if (GetFocus() != layerNameEdit)
+            throw std::runtime_error("PSD Inspector test could not focus the upper field");
+
+        SendMessageW(session.workspace, WM_VSCROLL, MAKEWPARAM(SB_BOTTOM, 0),
+                     reinterpret_cast<LPARAM>(propertyScroll));
+        SCROLLINFO bottomScroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        if (!GetScrollInfo(propertyScroll, SB_CTL, &bottomScroll) ||
+            bottomScroll.nPos <= initialScroll.nPos ||
+            bottomScroll.nPos != expectedScrollMaximum)
+            throw std::runtime_error("PSD Inspector WM_VSCROLL did not reach the bottom");
+        if (!hasVisibleStyle(bottomConfirm) || !IsWindowEnabled(bottomConfirm))
+            throw std::runtime_error("PSD text confirm button is not reachable at Inspector bottom");
+        RECT confirmScreen{};
+        if (!GetWindowRect(bottomConfirm, &confirmScreen))
+            throw std::runtime_error("PSD text confirm button rectangle is unavailable at Inspector bottom");
+        POINT confirmPoint{
+            (confirmScreen.left + confirmScreen.right) / 2,
+            (confirmScreen.top + confirmScreen.bottom) / 2};
+        if (!ScreenToClient(session.workspace, &confirmPoint) ||
+            ChildWindowFromPointEx(session.workspace, confirmPoint,
+                                   CWP_SKIPINVISIBLE | CWP_SKIPDISABLED) != bottomConfirm)
+            throw std::runtime_error("PSD text confirm button is covered at Inspector bottom");
+        if (GetFocus() == layerNameEdit)
+            throw std::runtime_error("PSD Inspector kept focus on a hidden upper field");
+        if (windowText(textEdit) != scrollDraft ||
+            SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow ||
+            qiewer::psdedit::IsDirty(session.workspace) != scrollDraftDirty)
+            throw std::runtime_error("PSD Inspector scroll changed text, selection, or dirty state");
+
+        SendMessageW(session.workspace, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0),
+                     reinterpret_cast<LPARAM>(propertyScroll));
+        SCROLLINFO topScroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        if (!GetScrollInfo(propertyScroll, SB_CTL, &topScroll) ||
+            topScroll.nPos != topScroll.nMin)
+            throw std::runtime_error("PSD Inspector did not restore its top scroll position");
+
+        // Exercise both real wheel owners. lParam must remain a screen point,
+        // just as it is for a user wheel over the preview or workspace chrome.
+        // The parent intentionally stays hidden: production routing must keep
+        // its own current-window/enabled checks, but cannot use IsWindowVisible
+        // for this child because that API includes the hidden ancestor.
+        RECT propertyScreen{};
+        if (!GetWindowRect(propertyScroll, &propertyScreen))
+            throw std::runtime_error("PSD Inspector viewport rectangle is unavailable for wheel test");
+        const LPARAM wheelPoint = MAKELPARAM(
+            (propertyScreen.left + propertyScreen.right) / 2,
+            (propertyScreen.top + propertyScreen.bottom) / 2);
+        const WPARAM wheelDown = MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA));
+        SendMessageW(preview, WM_MOUSEWHEEL, wheelDown, wheelPoint);
+        SCROLLINFO previewWheelScroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        if (!GetScrollInfo(propertyScroll, SB_CTL, &previewWheelScroll) ||
+            previewWheelScroll.nPos <= topScroll.nMin)
+            throw std::runtime_error("PSD preview wheel did not route to Inspector scrolling");
+        SendMessageW(session.workspace, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0),
+                     reinterpret_cast<LPARAM>(propertyScroll));
+        SendMessageW(session.workspace, WM_MOUSEWHEEL, wheelDown, wheelPoint);
+        SCROLLINFO workspaceWheelScroll{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+        if (!GetScrollInfo(propertyScroll, SB_CTL, &workspaceWheelScroll) ||
+            workspaceWheelScroll.nPos <= topScroll.nMin)
+            throw std::runtime_error("PSD workspace wheel did not route to Inspector scrolling");
+        SendMessageW(session.workspace, WM_VSCROLL, MAKEWPARAM(SB_TOP, 0),
+                     reinterpret_cast<LPARAM>(propertyScroll));
+        if (windowText(textEdit) != scrollDraft ||
+            SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow ||
+            qiewer::psdedit::IsDirty(session.workspace) != scrollDraftDirty)
+            throw std::runtime_error("PSD Inspector wheel changed text, selection, or dirty state");
+
+        // The rest of this regression intentionally continues with its original
+        // history/close sequence at the original workspace size.
+        qiewer::psdedit::Resize(session.workspace, originalWorkspaceClient);
+        HWND scrollCancel = GetDlgItem(session.workspace, kTextCancelControlId);
+        if (!scrollCancel || !IsWindowEnabled(scrollCancel))
+            throw std::runtime_error("PSD pending scroll draft cancel button was not restored");
+        sendCommand(session.workspace, kTextCancelControlId, BN_CLICKED, scrollCancel);
+        if (windowText(textEdit) != baseline || qiewer::psdedit::IsDirty(session.workspace) ||
+            SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow)
+            throw std::runtime_error("PSD Inspector scroll draft cancel did not restore clean baseline");
+
+        const std::wstring draft = baseline + L" draft";
+        setTextThroughProductionCommand(session.workspace, textEdit, draft);
+        if (windowText(textEdit) != draft || !qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("WM_COMMAND text edit did not become pending/dirty");
+
+        HWND cancelButton = GetDlgItem(session.workspace, kTextCancelControlId);
+        if (!cancelButton || !IsWindowEnabled(cancelButton))
+            throw std::runtime_error("cancel button was not enabled for pending text");
+        sendCommand(session.workspace, kTextCancelControlId, BN_CLICKED, cancelButton);
+        if (windowText(textEdit) != baseline || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("cancel did not restore baseline text and clean state");
+        if (SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow)
+            throw std::runtime_error("cancel changed the selected second text row");
+
+        setTextThroughProductionCommand(session.workspace, textEdit, draft);
+        HWND confirmButton = GetDlgItem(session.workspace, kTextConfirmControlId);
+        if (!confirmButton || !IsWindowEnabled(confirmButton))
+            throw std::runtime_error("confirm button was not enabled for pending text");
+        sendCommand(session.workspace, kTextConfirmControlId, BN_CLICKED, confirmButton);
+        if (windowText(textEdit) != draft || !qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("confirm did not commit text and dirty state");
+
+        HWND undoButton = GetDlgItem(session.workspace, kUndoControlId);
+        if (!undoButton || !IsWindowEnabled(undoButton))
+            throw std::runtime_error("undo button was not enabled after confirm");
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undoButton);
+        if (windowText(textEdit) != baseline || qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("undo did not restore baseline text and clean state");
+        if (SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow)
+            throw std::runtime_error("undo changed the selected second text row");
+
+        HWND redoButton = GetDlgItem(session.workspace, kRedoControlId);
+        if (!redoButton || !IsWindowEnabled(redoButton))
+            throw std::runtime_error("redo button was not enabled after undo");
+        sendCommand(session.workspace, kRedoControlId, BN_CLICKED, redoButton);
+        if (windowText(textEdit) != draft || !qiewer::psdedit::IsDirty(session.workspace))
+            throw std::runtime_error("redo did not restore committed text and dirty state");
+        if (SendMessageW(layerList, LB_GETCURSEL, 0, 0) != selectedTextRow)
+            throw std::runtime_error("redo changed the selected second text row");
+
+        sendCommand(session.workspace, kUndoControlId, BN_CLICKED, undoButton);
+        qiewer::psdedit::SetHostImageRect(session.workspace, RECT{80, 40, 920, 700});
+        if (!qiewer::psdedit::RequestClose(session.workspace) || !IsWindow(session.workspace) ||
+            !qiewer::psdedit::IsClosing(session.workspace))
+            throw std::runtime_error("accepted PSD exit did not retain its window for reverse animation");
+        if (qiewer::psdedit::Open(options))
+            throw std::runtime_error("PSD Open created a second workspace during accepted exit");
+        if (!pumpUntil([&]() { return !IsWindow(session.workspace); }, std::chrono::seconds(2)))
+            throw std::runtime_error("PSD reverse animation did not complete its close");
+        session.workspace = qiewer::psdedit::Open(options);
+        if (!session.workspace || !qiewer::psdedit::RequestClose(session.workspace, false) || IsWindow(session.workspace))
+            throw std::runtime_error("synchronous PSD application close did not destroy its workspace");
+
+        return true;
+    } catch (const std::exception& error) {
+        std::cerr << "PSD quick-edit UI history regression failed: " << error.what() << '\n';
+        return false;
+    }
+}
 }
 
 int main(){
@@ -522,6 +936,7 @@ int main(){
     std::filesystem::remove(rin); std::filesystem::remove(rout);
     std::filesystem::remove(r16in); std::filesystem::remove(r16out);
     std::filesystem::remove(imageIn); std::filesystem::remove(imageOut); std::filesystem::remove(smartIn); std::filesystem::remove(lockIn);
-    std::cout << "psd_text_core v37 text + image-preview-module regression self-test OK\n";
+    if (!runPsdQuickEditUiHistoryRegression()) return 1;
+    std::cout << "psd_text_core text + image-preview-module + UI history regression self-test OK\n";
     return 0;
 }

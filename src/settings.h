@@ -44,7 +44,6 @@ enum class ShortcutAction : std::uint8_t {
     ToggleFileDetails,
     ToggleThumbnailBrowser,
     QuickCrop,
-    QuickAutoOptimize,
     Reload,
     Delete,
     Paste,
@@ -349,8 +348,7 @@ inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
         action = ShortcutAction::ToggleThumbnailBrowser;
     } else if (binding == MakeShortcutBinding('C')) {
         action = ShortcutAction::QuickCrop;
-    } else if (binding == MakeShortcutBinding('O')) {
-        action = ShortcutAction::QuickAutoOptimize;
+
     } else if (binding == MakeShortcutBinding('R')) {
         action = ShortcutAction::Reload;
     } else if (binding == MakeShortcutBinding('I')) {
@@ -366,7 +364,7 @@ inline ShortcutAction FixedShortcutFallback(std::uint16_t binding,
     if (action == ShortcutAction::ToggleThumbnailBrowser) {
         return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
     }
-    if (action == ShortcutAction::QuickCrop || action == ShortcutAction::QuickAutoOptimize ||
+    if (action == ShortcutAction::QuickCrop ||
         action == ShortcutAction::Reload) {
         return ShortcutActionAllowed(action, context) ? action : ShortcutAction::None;
     }

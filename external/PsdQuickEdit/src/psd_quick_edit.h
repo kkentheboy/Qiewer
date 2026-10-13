@@ -3,9 +3,17 @@
 #include <windows.h>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
+namespace psdtext { struct RgbRaster; }
+
 namespace qiewer::psdedit {
+
+// Read-only composite execution supplied by the host's existing decoder.
+// Native jobs carry this callback; the PSD session still owns result currentness.
+using CompositePreviewDecoder = std::function<bool(const std::wstring&, std::uint32_t,
+    psdtext::RgbRaster&, std::string&, const std::function<bool()>&)>;
 
 // Parent notifications. wParam carries the edit-session generation supplied to Open().
 constexpr UINT kMessageQuickEditClosed = WM_APP + 53;
@@ -25,6 +33,7 @@ struct OpenOptions {
     // keeps the artwork stationary while editor chrome is added on top.
     RECT hostImageRect{};
     bool hostImageRectValid = false;
+    bool animateEntry = true;
     // Transient host-viewer pixels copied synchronously by Open(). They keep the
     // artwork visually stationary while the structured editor prepares its first frame.
     const std::uint8_t* hostPreviewBgra = nullptr;
@@ -35,6 +44,7 @@ struct OpenOptions {
     // The host reveals it after kMessageQuickEditReady, allowing the Viewer to keep
     // its current frame and loading feedback instead of exposing a half-built editor.
     bool deferShowUntilReady = false;
+    CompositePreviewDecoder compositePreviewDecoder;
 };
 
 // Creates an in-client PSD quick-edit workspace. Only one workspace is active at
@@ -48,12 +58,14 @@ void Resize(HWND workspace, const RECT& parentClientRect);
 void SetHostImageRect(HWND workspace, const RECT& imageRect);
 
 // Requests close. Returns false when the user cancels a dirty-state prompt.
-bool RequestClose(HWND workspace);
+bool RequestClose(HWND workspace, bool animate = true);
 
 // Host shutdown path: closes without showing a dirty prompt.
 void ForceClose(HWND workspace);
 
 bool IsWorkspace(HWND hwnd) noexcept;
+// Accepted close owns presentation until the retained workspace is destroyed.
+bool IsClosing(HWND workspace) noexcept;
 bool IsDirty(HWND workspace) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
 
