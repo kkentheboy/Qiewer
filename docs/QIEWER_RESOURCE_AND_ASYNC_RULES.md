@@ -207,6 +207,24 @@ before refreshing presentation. A newly created lease remains local until the
 refresh returns and the owner confirms the request/drain is still active;
 reentrant completion must not resurrect a retired lease or replace a newer one.
 
+Disk-backed Undo now creates an independent physical copy under a source
+read lease that denies concurrent writable/delete handles; it never uses a
+hard link as a recovery checkpoint. On restoration from any volume, the
+checkpoint is copied to a new sibling staging path, checked, and published
+through the file-commit authority. Failure retains the original pathname
+and the checkpoint; a missing committed source identity blocks restoration
+into an existing destination.
+
+Safety boundaries still needing native Windows closure: ordinary JPG/RAW
+deletion checks identities but submits pathnames to `SHFileOperationW`, so a
+last-moment path replacement remains possible. The Split object-bound staging
+path protects against that replacement but gives Shell a staging pathname,
+which is not the original Recycle Bin restore location. Neither route may be
+reported as fully race-free and native-Restore-correct until the two properties
+are demonstrated together. Watchdog shutdown still has a bounded forced-exit
+fallback; active transaction journaling and crash recovery require further
+work before it can be considered safe under unresponsive filesystem I/O.
+
 Publication captures committed file identity from the owned staging file's
 open handle, rather than adopting a later file at the destination path.
 Recipe undo boundaries retain that identity. If another writer replaced the
