@@ -19,6 +19,8 @@ struct FileCommitBackupResult {
 
 struct FileCommitPublishResult {
     bool committed = false;
+    // Durable recovery object when the publication or cleanup was uncertain.
+    std::wstring recoveryPath;
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
     FileIdentityRecord committedIdentity{};

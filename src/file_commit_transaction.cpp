@@ -471,75 +471,155 @@ FileCommitPublishResult FileCommitTransaction::ReplaceSource(
     const FileIdentityRecord* expectedIdentity,
     bool preserveTimes) {
     FileCommitPublishResult result;
-    if (source.empty() || stagedPath.empty()) {
-        result.error = L"提交路径无效。";
-        return result;
-    }
-    const auto sourceStillExpected = [&]() {
-        return !expectedIdentity || !expectedIdentity->valid ||
-            SameFileIdentity(*expectedIdentity, QueryFileIdentity(source));
-    };
-    const auto rejectStaleSource = [&]() {
-        DeleteFileW(stagedPath.c_str());
-        result.error = L"原文件在提交前已被其他程序修改，本次提交已取消。";
-    };
-    if (!sourceStillExpected()) {
-        rejectStaleSource();
+    if (source.empty() || stagedPath.empty() || !expectedIdentity ||
+        !expectedIdentity->valid || !expectedIdentity->hasStableFileId) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"原位保存缺少源文件稳定版本身份，未覆盖任何文件。";
         return result;
     }
 
-    FILETIME creation{};
-    FILETIME access{};
-    FILETIME write{};
-    const bool haveTimes = preserveTimes && CaptureTimes(source, creation, access, write);
+    // Both open handles reject external write/delete sharing while the
+    // transaction moves the exact objects, not pathnames checked earlier.
+    ScopedFileHandle original(OpenExclusiveDeleteHandle(source));
+    if (original.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法锁定原始文件对象：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord before = QueryFileHandleIdentity(original.value);
+    if (!SameStableFileObject(*expectedIdentity, before) ||
+        !SameFileIdentity(*expectedIdentity, before)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"源文件的实际对象或版本已变更，拒绝覆盖。";
+        return result;
+    }
 
-    PublishedFileHandle publishedFile(stagedPath);
-    BOOL replaced = ReplaceFileW(
-        source.c_str(), stagedPath.c_str(), nullptr,
-        REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
-    DWORD error = replaced ? ERROR_SUCCESS : GetLastError();
-    if (!replaced) {
-        // ReplaceFileW may fail because another process temporarily owns a handle.
-        // Revalidate the exact source before every fallback publication attempt so
-        // a delayed retry cannot overwrite a file that changed while we waited.
-        if (!sourceStillExpected()) {
-            rejectStaleSource();
+    ScopedFileHandle stage(CreateFileW(
+        stagedPath.c_str(), DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (stage.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法保护暂存对象：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord prepared = QueryFileHandleIdentity(stage.value);
+    if (!prepared.valid || !prepared.hasStableFileId ||
+        SameStableFileObject(before, prepared)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"暂存对象身份不可用或与原文件共享对象，拒绝覆盖。";
+        return result;
+    }
+
+    FILETIME creation{}, access{}, write{};
+    if (preserveTimes && GetFileTime(original.value, &creation, &access, &write)) {
+        if (!SetFileTime(stage.value, &creation, &access, &write)) {
+            result.errorCode = GetLastError();
+            result.error = L"暂存文件时间信息无法安全保留，拒绝覆盖。";
             return result;
         }
-        replaced = MoveFileExW(
-            stagedPath.c_str(), source.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        if (!replaced) error = GetLastError();
     }
-    if (!replaced &&
-        (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
-         error == ERROR_ACCESS_DENIED)) {
-        for (int attempt = 0; attempt < 3 && !replaced; ++attempt) {
-            Sleep(35u * static_cast<DWORD>(attempt + 1));
-            if (!sourceStillExpected()) {
-                rejectStaleSource();
-                return result;
-            }
-            replaced = MoveFileExW(
-                stagedPath.c_str(), source.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-            if (!replaced) error = GetLastError();
+
+    // Persist recovery intent BEFORE moving the original. A crash between
+    // these two handle renames leaves the original object in the recorded
+    // recovery path. Do not infer success from the destination pathname.
+    static std::atomic<std::uint64_t> transactionSequence{0u};
+    const std::filesystem::path parent = std::filesystem::path(source).parent_path();
+    std::wstring recoveryPath, journalPath;
+    ScopedFileHandle journal;
+    for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
+        const std::wstring token = std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(transactionSequence.fetch_add(1u, std::memory_order_relaxed));
+        recoveryPath = (parent / (L".qiewer_replace_" + token + L".recovery")).wstring();
+        journalPath = (parent / (L".qiewer_replace_" + token + L".journal")).wstring();
+        journal.reset(CreateFileW(journalPath.c_str(), GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (journal.value != INVALID_HANDLE_VALUE) break;
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+            result.errorCode = error;
+            result.error = Win32ErrorText(L"无法建立恢复责任记录：", error);
+            return result;
         }
     }
-    if (!replaced) {
-        DeleteFileW(stagedPath.c_str());
-        result.errorCode = error;
-        result.error = Win32ErrorText(L"无法覆盖源文件，Windows 错误代码：", error);
+    if (journal.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = ERROR_ALREADY_EXISTS;
+        result.error = L"无法取得唯一恢复事务记录名。";
         return result;
     }
-    if (haveTimes) {
-        if (publishedFile.value != INVALID_HANDLE_VALUE)
-            SetFileTime(publishedFile.value, &creation, &access, &write);
-        else RestoreTimesBestEffort(source, creation, access, write);
+    const auto disposition = [](HANDLE object) {
+        FILE_DISPOSITION_INFO info{};
+        info.DeleteFile = TRUE;
+        return SetFileInformationByHandle(object, FileDispositionInfo,
+            &info, sizeof(info)) != FALSE;
+    };
+    const auto clearJournal = [&]() { return disposition(journal.value); };
+    std::wstring intent = L"QIEWER_REPLACE_V1\r\nsource=" + source +
+        L"\r\nrecovery=" + recoveryPath + L"\r\nstage=" + stagedPath +
+        L"\r\nvolume=" + std::to_wstring(before.volumeSerialNumber) +
+        L"\r\nfileid=" + std::to_wstring(before.fileIndex) + L"\r\n";
+    DWORD written = 0u;
+    const std::size_t bytes = intent.size() * sizeof(wchar_t);
+    if (bytes > (std::numeric_limits<DWORD>::max)() ||
+        !WriteFile(journal.value, intent.data(), static_cast<DWORD>(bytes),
+            &written, nullptr) || written != bytes ||
+        !FlushFileBuffers(journal.value)) {
+        result.errorCode = GetLastError();
+        if (result.errorCode == ERROR_SUCCESS) result.errorCode = ERROR_WRITE_FAULT;
+        result.error = L"持久恢复记录写入失败，未移动或覆盖原文件。";
+        clearJournal();
+        return result;
     }
+
+    DWORD renameError = ERROR_SUCCESS;
+    if (!RenameFileHandleWithoutReplacement(original.value, recoveryPath, renameError)) {
+        result.errorCode = renameError;
+        result.error = Win32ErrorText(L"无法安全移动原件，原路径未提交：", renameError);
+        clearJournal();
+        return result;
+    }
+    if (!RenameFileHandleWithoutReplacement(stage.value, source, renameError)) {
+        // A competing file may have occupied source. NEVER use replace-existing
+        // for rollback or publication, and never delete the competing object.
+        DWORD restoreError = ERROR_SUCCESS;
+        const bool restored = RenameFileHandleWithoutReplacement(
+            original.value, source, restoreError);
+        if (restored) {
+            clearJournal();
+            result.errorCode = renameError;
+            result.error = Win32ErrorText(L"目标被占用或发布失败，原件已无覆盖恢复：", renameError);
+        } else {
+            result.errorCode = restoreError;
+            result.recoveryPath = recoveryPath;
+            result.error = L"发布失败且原路径被占用；原文件和持久事务记录保留于：" +
+                recoveryPath + L"；" + journalPath;
+        }
+        return result;
+    }
+
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(prepared, committed)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.recoveryPath = recoveryPath;
+        result.error = L"发布结果无法确认，未销毁原文件恢复件：" + recoveryPath +
+            L"；事务记录：" + journalPath;
+        return result;
+    }
+
     result.committed = true;
     result.committedPath = source;
-    result.committedIdentity = QueryFileHandleIdentity(publishedFile.value);
+    result.committedIdentity = committed;
+    if (disposition(original.value)) {
+        if (!clearJournal()) {
+            result.error = L"提交已完成，但恢复事务记录清理失败：" + journalPath;
+        }
+    } else {
+        // Source is safely committed, but its predecessor remains an owned
+        // recovery object until a separate, identity-checked cleanup.
+        result.recoveryPath = recoveryPath;
+        result.error = L"提交成功，但旧源恢复件和事务记录仍需检查：" +
+            recoveryPath + L"；" + journalPath;
+    }
     return result;
 }
 
@@ -548,30 +628,40 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
     const std::wstring& destination) {
     FileCommitPublishResult result;
     if (stagedPath.empty() || destination.empty()) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
         result.error = L"提交路径无效。";
         return result;
     }
-    if (GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        DeleteFileW(stagedPath.c_str());
-        result.errorCode = ERROR_FILE_EXISTS;
-        result.error = L"目标文件已经存在，未覆盖任何文件。";
+    ScopedFileHandle stage(OpenExclusiveDeleteHandle(stagedPath));
+    if (stage.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法取得暂存文件句柄：", result.errorCode);
         return result;
     }
-    PublishedFileHandle publishedFile(stagedPath);
-    if (!MoveFileExW(stagedPath.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        const DWORD error = GetLastError();
-        DeleteFileW(stagedPath.c_str());
+    const FileIdentityRecord before = QueryFileHandleIdentity(stage.value);
+    if (!before.valid || !before.hasStableFileId) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"暂存文件没有稳定对象身份。";
+        return result;
+    }
+    DWORD error = ERROR_SUCCESS;
+    if (!RenameFileHandleWithoutReplacement(stage.value, destination, error)) {
+        FILE_DISPOSITION_INFO cleanup{};
+        cleanup.DeleteFile = TRUE;
+        SetFileInformationByHandle(stage.value, FileDispositionInfo, &cleanup, sizeof(cleanup));
         result.errorCode = error;
-        if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
-            result.error = L"保存目标已被其他程序创建，本次保存已取消，未覆盖该文件。";
-        } else {
-            result.error = Win32ErrorText(L"无法发布保存文件，Windows 错误代码：", error);
-        }
+        result.error = Win32ErrorText(L"目标无法无覆盖发布：", error);
+        return result;
+    }
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(before, committed)) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"发布操作已经返回，但提交对象身份未确认；不得按路径回滚。";
         return result;
     }
     result.committed = true;
     result.committedPath = destination;
-    result.committedIdentity = QueryFileHandleIdentity(publishedFile.value);
+    result.committedIdentity = committed;
     return result;
 }
 

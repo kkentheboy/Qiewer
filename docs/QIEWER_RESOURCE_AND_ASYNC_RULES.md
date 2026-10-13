@@ -739,3 +739,8 @@ Render-to-raster uses the ordinary deferred editor-entry intent. The existing
 initial-path resolver pending state prevents old-frame housekeeping from
 consuming it; accepted resolve failure or target-open rejection retires it.
 Target presentation consumes it through the ordinary entry/eligibility checks.
+
+
+### PR67 object-bound publication (2026-10-13)
+
+`FileCommitTransaction::ReplaceSource` acquires DELETE handles for the expected original and prepared staged object, flushes a `.qiewer_replace_*.journal` intent before moving the original to `.recovery`, and publishes the staged object with no-overwrite handle rename. A third-party pathname occupant is not overwritten in publish/rollback. The journal records original/recovery/staged paths and the original stable file ID. On rollback conflict or uncertain publication, the original recovery object and journal remain available for diagnosis. This is a durable recovery breadcrumb, not automatic startup crash-journal replay; T02/T03/T05 crash-restart acceptance remains pending. `PublishNew` uses identity-bound no-overwrite handle rename.

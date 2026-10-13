@@ -129,7 +129,30 @@ int main() {
         source.wstring(), staleStage.wstring(), &initial, false);
     assert(!stale.committed);
     assert(ReadBytes(source) == "after");
-    assert(!std::filesystem::exists(staleStage));
+    // Unsafe cleanup-by-path is not required; prepared output may be retained.
+    assert(!stale.committed);
+
+    // A foreign reader that denies DELETE prevents any object displacement.
+    const auto heldSource = root / L"held-replace.bin";
+    const auto heldStage = root / L"held-replace-stage.bin";
+    WriteBytes(heldSource, "protected-original");
+    WriteBytes(heldStage, "prepared-version");
+    const auto heldIdentity = fasticc::QueryFileIdentity(heldSource.wstring());
+    HANDLE heldReader = CreateFileW(heldSource.c_str(), GENERIC_READ,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(heldReader != INVALID_HANDLE_VALUE);
+    const auto blockedReplace = fasticc::FileCommitTransaction::ReplaceSource(
+        heldSource.wstring(), heldStage.wstring(), &heldIdentity, false);
+    assert(!blockedReplace.committed);
+    assert(ReadBytes(heldSource) == "protected-original");
+    CloseHandle(heldReader);
+
+    const auto successfulReplace = fasticc::FileCommitTransaction::ReplaceSource(
+        heldSource.wstring(), heldStage.wstring(), &heldIdentity, false);
+    assert(successfulReplace.committed);
+    assert(ReadBytes(heldSource) == "prepared-version");
+    assert(fasticc::SameFileIdentity(successfulReplace.committedIdentity,
+        fasticc::QueryFileIdentity(heldSource.wstring())));
 
     const std::filesystem::path newStage = root / L"new-stage.bin";
     const std::filesystem::path destination = root / L"published.bin";
