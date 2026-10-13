@@ -177,6 +177,7 @@ struct AppSettings {
     bool confirmDelete = false;
     bool autoRefreshExternalChanges = true;
     bool uiAnimations = true;
+    bool showModeHelpButton = true;
     // User-editable shortcuts for the normal browser/common actions. Modal
     // workspaces keep their documented safety keys so a remap cannot make Esc/
     // Enter/selection confirmation unreachable.
@@ -395,6 +396,15 @@ enum class OcrConfigFocus : std::uint8_t {
     SecretKey
 };
 
+enum class SettingsSection : int {
+    General = 0,
+    Viewing = 1,
+    EditingOcr = 2,
+    FilesSystem = 3,
+    Shortcuts = 4,
+    Help = 5,
+};
+
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();
 bool SaveSettings(AppSettings& settings);
@@ -407,7 +417,8 @@ SettingsDialogResult ShowSettingsDialog(
     HWND owner,
     HINSTANCE instance,
     AppSettings& settings,
-    OcrConfigFocus focus = OcrConfigFocus::None);
+    OcrConfigFocus focus = OcrConfigFocus::None,
+    SettingsSection initialSection = SettingsSection::General);
 bool RegisterOpenWithCurrentExecutable(HWND owner, std::uint64_t associationExtensionMask);
 // Repairs stale per-user associations created from a development build so Explorer
 // no longer watches build\vscode\Qiewer.exe as an icon source. This is silent and

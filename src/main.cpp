@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>
@@ -9502,6 +9502,7 @@ private:
             case WM_ACTIVATE:
                 if (LOWORD(wParam) == WA_INACTIVE) {
                     fileDetailsToggleKeyDown_ = false;
+                    CloseModeGuidancePopup();
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
                     DWORD activatedProcessId = 0u;
                     if (activatedWindow) GetWindowThreadProcessId(activatedWindow, &activatedProcessId);
@@ -10069,6 +10070,10 @@ private:
                 if (SequenceBufferingInteractionLocked()) return 0;
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
+                if (modeGuidancePopupOpen_ && modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+                    IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(point.x), static_cast<float>(point.y))) {
+                    return 0;
+                }
                 if (pdfRuntime_.DocumentActive()) {
                     const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if (pdfRuntime_.PageSelectionActive()) {
@@ -11407,6 +11412,7 @@ private:
             if (GetClassNameW(focus, className, static_cast<int>(std::size(className))) &&
                 _wcsicmp(className, L"Edit") == 0) return true;
         }
+        if (modeGuidancePopupOpen_) return true;
         return contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
     }
 
@@ -17986,7 +17992,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (normal) {
-            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
+            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, thumbnailListButton_, saveButton_,
                     buttons_[0], buttons_[1], buttons_[2], buttons_[3], operationsButton_, autoOptimizeButton_}) {
                 show(control, true);
             }
@@ -17994,12 +18000,11 @@ void RefreshUiFeedbackTicker() {
             const int operationWidth = Ui(52);
             const int optimizeStrengthGap = Ui(2);
             // Preserve the retired strength-control slot as inert spacing so cleanup cannot shift accepted toolbar geometry.
-            const int rowWidth = buttonSize * 10 + gap * 7 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize;
+            const int rowWidth = buttonSize * 9 + gap * 6 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
-            place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
             for (std::size_t index = 0; index < 4; ++index) {
@@ -18443,7 +18448,6 @@ void RefreshUiFeedbackTicker() {
                     !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ &&
                     sequenceSourceReady && !dirty_);
                 add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);
-                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
                 add(kButtonPrevious, normalInteractionReady && canNavigate);
                 add(kButtonNext, normalInteractionReady && canNavigate);
                 add(kButtonRotateLeft, normalInteractionReady && canMutate);
@@ -30561,16 +30565,25 @@ void RefreshUiFeedbackTicker() {
 
     void ArmModeGuidanceExpiryTimer() {
         KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-        SetTimer(hwnd_, kModeGuidanceExpiryTimerId, kModeGuidanceLifetimeMs, nullptr);
     }
 
     void ActivateModeGuidance() {
-        modeGuidanceStartedAt_ = GetTickCount64();
+        modeGuidanceStartedAt_ = 1u;
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupAnimationFrom_ = 0.0f;
         modeGuidancePopupAnimationStartedAt_ = 0u;
         ArmModeGuidanceExpiryTimer();
+        RefreshUiFeedbackTicker();
+        InvalidateImageViewport();
+    }
+
+    void CloseModeGuidancePopup() {
+        if (!modeGuidancePopupOpen_ && !modeGuidancePopupAnimating_) return;
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimationFrom_ = ModeGuidancePopupProgress();
+        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+        modeGuidancePopupAnimating_ = settings_.uiAnimations;
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
     }
@@ -30587,30 +30600,77 @@ void RefreshUiFeedbackTicker() {
             (target - modeGuidancePopupAnimationFrom_) * EaseOutCubic(t);
     }
 
+    bool IsDangerousActionClick(int x, int y) const {
+        if (IsCropMode() || IsRedactMode() || IsChromaMode() || IsSplitMode() ||
+            editWorkspaceRuntime_.Active() || (workspaceMode_ == WorkspaceMode::CompressionCompare)) {
+            return true;
+        }
+        if (ToolbarPanelContainsPoint(x, y)) {
+            return true;
+        }
+        return false;
+    }
+
     bool HandleModeGuidanceClick(int x, int y) {
-        if (modeGuidanceStartedAt_ == 0u ||
-            GetTickCount64() - modeGuidanceStartedAt_ >= kModeGuidanceLifetimeMs ||
-            modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left ||
-            !IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
+        if (!settings_.showModeHelpButton) {
+            CloseModeGuidancePopup();
             return false;
         }
-        const float current = ModeGuidancePopupProgress();
-        modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
-        modeGuidancePopupAnimationFrom_ = current;
-        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
-        modeGuidancePopupAnimating_ = settings_.uiAnimations;
-        RefreshUiFeedbackTicker();
-        InvalidateImageViewport();
-        return true;
+        if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left &&
+            IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
+            const float current = ModeGuidancePopupProgress();
+            modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
+            modeGuidancePopupAnimationFrom_ = current;
+            modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+            modeGuidancePopupAnimating_ = settings_.uiAnimations;
+            RefreshUiFeedbackTicker();
+            InvalidateImageViewport();
+            return true;
+        }
+        if (modeGuidancePopupOpen_ && modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+            IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y))) {
+            return true;
+        }
+        if (modeGuidancePopupOpen_) {
+            CloseModeGuidancePopup();
+            if (IsDangerousActionClick(x, y)) {
+                return true;
+            }
+            return false;
+        }
+        return false;
     }
 
     void DrawModeGuidanceOverlay() {
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
+        if (!settings_.showModeHelpButton) {
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            modeGuidancePopupOpen_ = false;
+            modeGuidancePopupAnimating_ = false;
+            return;
+        }
+
+        // Exclude QuickOverlay, native PSD/AI, AdvancedPreview, and OCR split from manual guidance in round 1
+        if (AiElementEditActive() || PsdQuickEditActive() ||
+            ocrOverlay_.UsesSplitWorkspace() ||
+            ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview ||
+            advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive() ||
+            (editWorkspaceRuntime_.Active() && !FullEditorVisible())) {
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            modeGuidancePopupOpen_ = false;
+            modeGuidancePopupAnimating_ = false;
+            return;
+        }
+
         std::wstring hint;
         if (IsCropMode()) {
-            hint = L"四角外拖动旋转 — Shift 吸附 15°\nEnter / 双击框内 确认裁剪\nCtrl+Z / Esc 清框 — 再按 Esc 退出";
+            hint = L"拖动调整范围 — 四角外拖动旋转 — Shift 吸附 15°\nEnter / 双击框内 确认裁剪 — Esc 清除选框 / 退出";
         } else if (IsRedactMode()) {
-            hint = L"拖动批注区域 — 滚轮调笔刷大小（画笔工具）\n右键圈套 快速打码/OCR\nCtrl+Z 撤销上一笔 — Enter 确认 — Esc 退出";
+            hint = L"选框 / 套索 / 画笔直接作用于图片 — 滚轮调笔刷大小（画笔工具）\n右键圈套 快速打码/OCR\nCtrl+Z 撤销上一笔 — Enter 确认 — Esc 退出";
         } else if (IsSplitMode()) {
             hint = L"单击加线 — 拖动调整 — 右键/Delete 删线\nCtrl+Z 撤销 — 0 适应 — 1 实际 — +/- 缩放\nEnter 导出 — Esc 退出";
         } else if (IsChromaMode()) {
@@ -30621,27 +30681,19 @@ void RefreshUiFeedbackTicker() {
             hint = L"按住 D — 差异热力图";
         } else if (IsCompareVisualMode()) {
             hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
-        }
-        if (hint.empty()) {
-            modeGuidanceRect_ = D2D1::RectF();
-            modeGuidanceTriggerRect_ = D2D1::RectF();
-            modeGuidancePopupRect_ = D2D1::RectF();
-            if (modeGuidanceStartedAt_ != 0u) {
-                modeGuidanceStartedAt_ = 0u;
-                modeGuidancePopupOpen_ = false;
-                modeGuidancePopupAnimating_ = false;
-                modeGuidancePopupAnimationStartedAt_ = 0u;
-                KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-            }
-            return;
+        } else if (SequenceActive() || IsSequenceWorkspace()) {
+            hint = L"Space 播放 / 暂停 — Home / End 第一帧 / 最后一帧\n← / → 逐帧步进 — 调节下方 FPS 控制播放速率\nCtrl+O 打开序列 — Esc 退出";
+        } else if (pdfRuntime_.DocumentActive()) {
+            hint = pdfRuntime_.PageSelectionActive()
+                ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
+                : L"上一页 / 下一页 — 0 适应窗口 — 1 实际大小\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+        } else if (FullEditorVisible()) {
+            hint = L"左侧工具栏切换工具 — 右侧属性栏调整参数\nCtrl+Z 撤销 — Ctrl+Shift+Z 重做\nCtrl+S 保存 — Ctrl+Shift+S 保存副本 — Esc 退出";
+        } else if (workspaceMode_ == WorkspaceMode::Normal) {
+            hint = L"方向键 / 滚轮 / 拖拽漫游\n0 适应窗口 — 1 实际大小 — F11 全屏\nCtrl+O 打开 — Ctrl+S 保存 — Ctrl+C 复制\nC 快速裁剪 — 空格播放序列帧 — 右键手势对比";
         }
 
-        if (modeGuidanceStartedAt_ == 0u) {
-            modeGuidanceStartedAt_ = GetTickCount64();
-            ArmModeGuidanceExpiryTimer();
-        }
-        const ULONGLONG elapsed = GetTickCount64() - modeGuidanceStartedAt_;
-        if (elapsed >= kModeGuidanceLifetimeMs) {
+        if (hint.empty()) {
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30650,6 +30702,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
+        modeGuidanceStartedAt_ = 1u;
         const RECT viewport = OverlaySafeViewportRect();
         const float padH = UiF(11.0f);
         const float padV = UiF(6.0f);
@@ -30673,28 +30726,52 @@ void RefreshUiFeedbackTicker() {
         layout->SetMaxHeight(std::max(UiF(1.0f), height - padV * 2.0f));
 
         const float diameter = UiF(22.0f);
-        const float triggerLeft = static_cast<float>(viewport.left) + horizontalMargin;
-        const float triggerBottom = static_cast<float>(viewport.bottom) - UiF(10.0f);
-        modeGuidanceTriggerRect_ = D2D1::RectF(
-            triggerLeft, triggerBottom - diameter, triggerLeft + diameter, triggerBottom);
+        D2D1_POINT_2F anchor{};
+        D2D1_RECT_F finalPopupRect{};
+
+        if (FullEditorVisible()) {
+            const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
+            if (rail.right <= rail.left || rail.bottom <= rail.top) {
+                SafeRelease(layout);
+                return;
+            }
+            const float toolButtonH = UiF(static_cast<float>(qiewer::editorshell::kToolButtonHeight));
+            const float btnGap = UiF(static_cast<float>(kButtonGap));
+            const float triggerLeft = rail.left + (rail.right - rail.left - diameter) * 0.5f;
+            const float triggerTop = rail.top + UiF(5.0f) + 5.0f * (toolButtonH + btnGap) + UiF(8.0f);
+            modeGuidanceTriggerRect_ = D2D1::RectF(
+                triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
+            anchor = D2D1::Point2F(rail.right + UiF(8.0f), triggerTop);
+            finalPopupRect = D2D1::RectF(anchor.x, anchor.y, anchor.x + width, anchor.y + height);
+        } else {
+            const D2D1_RECT_F panel = ToolbarPanelRect();
+            if (panel.right <= panel.left || panel.bottom <= panel.top) {
+                SafeRelease(layout);
+                return;
+            }
+            const float triggerLeft = panel.left + UiF(10.0f);
+            const float triggerTop = panel.top + (panel.bottom - panel.top - diameter) * 0.5f;
+            modeGuidanceTriggerRect_ = D2D1::RectF(
+                triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
+            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, modeGuidanceTriggerRect_.top - UiF(6.0f));
+            finalPopupRect = D2D1::RectF(anchor.x, anchor.y - height, anchor.x + width, anchor.y);
+        }
 
         const float progress = ModeGuidancePopupProgress();
-        const D2D1_POINT_2F anchor = D2D1::Point2F(
-            modeGuidanceTriggerRect_.right + UiF(4.0f), modeGuidanceTriggerRect_.top - UiF(4.0f));
-        const D2D1_RECT_F finalPopupRect = D2D1::RectF(
-            anchor.x, anchor.y - height, anchor.x + width, anchor.y);
-        const D2D1_RECT_F rect = D2D1::RectF(
-            anchor.x, anchor.y - height * progress,
-            anchor.x + width * progress, anchor.y);
+        const D2D1_RECT_F rect = FullEditorVisible()
+            ? D2D1::RectF(anchor.x, anchor.y, anchor.x + width * progress, anchor.y + height * progress)
+            : D2D1::RectF(anchor.x, anchor.y - height * progress, anchor.x + width * progress, anchor.y);
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         modeGuidanceRect_ = D2D1::RectF(
             modeGuidanceTriggerRect_.left,
             std::min(modeGuidanceTriggerRect_.top, finalPopupRect.top),
             std::max(modeGuidanceTriggerRect_.right, finalPopupRect.right),
-            modeGuidanceTriggerRect_.bottom);
+            std::max(modeGuidanceTriggerRect_.bottom, finalPopupRect.bottom));
 
         ID2D1SolidColorBrush* triggerBackground = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));
+            modeGuidancePopupOpen_
+                ? D2D1::ColorF(0.85f, 0.45f, 0.15f, 1.0f)
+                : D2D1::ColorF(1.0f, 0.55f, 0.20f, 0.85f));
         ID2D1SolidColorBrush* triggerText = GetCachedSolidColorBrush(
             D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
         if (triggerBackground) renderTarget_->FillEllipse(
@@ -30721,7 +30798,7 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), progress * 0.95f);
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.16f);
+            D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.35f);
         ID2D1SolidColorBrush* text = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(0.96f, 0.96f, 0.96f, 1.0f), progress * 0.96f);
         renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -31944,6 +32021,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+        ctx.modeGuidancePopupVisible = modeGuidancePopupOpen_;
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
         ctx.colorSamplerActive = colorSamplerActive_;
@@ -32035,6 +32113,8 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EscapeActionTarget::ImeCancel: return true;
             case fasticc::EscapeActionTarget::ContextPopup:
                 CloseContextPopup(); return true;
+            case fasticc::EscapeActionTarget::ModeGuidancePopup:
+                CloseModeGuidancePopup(); return true;
             case fasticc::EscapeActionTarget::OcrBoxSelection:
                 if (ocrBoxDragging_) EndPointerInteraction();
                 ocrBoxSelectionActive_ = false;
@@ -32889,10 +32969,18 @@ void RefreshUiFeedbackTicker() {
             hwnd_,
             instance_,
             settings_,
-            focus);
+            focus,
+            focus != fasticc::OcrConfigFocus::None
+                ? fasticc::SettingsSection::EditingOcr
+                : fasticc::SettingsSection::General);
         settingsDialogOpen_ = false;
         SetToolbarAutoHideStateImmediate(restoreToolbarHidden, false);
         ApplyDeferredEditorDetection();
+        if (result.accepted) {
+            if (!settings_.showModeHelpButton) {
+                CloseModeGuidancePopup();
+            }
+        }
         if (!result.accepted && !result.clearMemoryCache) {
             return;
         }

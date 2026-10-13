@@ -47,7 +47,7 @@ int main() {
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
     CHECK(parsed.toolbarAutoHideSeconds == 0.25);
-    CHECK(!parsed.fileDetailsHidden);
+    CHECK(!parsed.fileDetailsHidden && parsed.showModeHelpButton);
 
     const AppSettings defaultShortcuts;
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
@@ -97,13 +97,14 @@ int main() {
     roundTrip.normalWindowWidth = 1440;
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
+    roundTrip.showModeHelpButton = false;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeColorStrength") == std::wstring::npos);
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
-    CHECK(decodedRoundTrip.fileDetailsHidden);
+    CHECK(decodedRoundTrip.fileDetailsHidden && !decodedRoundTrip.showModeHelpButton);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);
     CHECK(bytes.size() == kWindowPlacementRecordSize);
@@ -128,9 +129,10 @@ int main() {
     current.normalWindowWidth = 900;
     current.normalWindowHeight = 700;
     current.normalWindowDpi = 120;
+    current.showModeHelpButton = false;
     const AppSettings merged = MergeSettings(current, &baseline, disk);
     CHECK(merged.lastSequenceFps == 60 && merged.cropJpegQuality == 77);
-    CHECK(merged.fileDetailsHidden);
+    CHECK(merged.fileDetailsHidden && !merged.showModeHelpButton);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
 
     AppSettings diskShortcutGroup = baseline;

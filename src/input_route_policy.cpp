@@ -103,6 +103,7 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     }
     if (ctx.colorSamplerActive) return EscapeActionTarget::ColorSampler;
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
+    if (ctx.modeGuidancePopupVisible) return EscapeActionTarget::ModeGuidancePopup;
 
     if (ctx.pdfActive) {
         if (ctx.pdfPageScrubActive) return EscapeActionTarget::PdfPageScrub;

@@ -371,6 +371,7 @@ AppSettings DecodeSettingsIni(const SettingsIniDocument& document, bool* shortcu
     settings.confirmDelete = document.GetInt(L"Interaction", L"ConfirmDelete", 0) != 0;
     settings.autoRefreshExternalChanges = document.GetInt(L"Interaction", L"AutoRefreshExternalChanges", 1) != 0;
     settings.uiAnimations = document.GetInt(L"Viewing", L"UiAnimations", 1) != 0;
+    settings.showModeHelpButton = document.GetInt(L"Viewing", L"ShowModeHelpButton", 1) != 0;
     bool malformedShortcutGroup = false;
     for (const auto& definition : kShortcutDefinitions) {
         settings.*definition.member = DecodeShortcutBinding(document, definition.iniKey,
@@ -446,6 +447,7 @@ SettingsIniDocument EncodeSettingsIni(const AppSettings& settings) {
     document.Set(L"Interaction", L"ConfirmDelete", settings.confirmDelete ? L"1" : L"0");
     document.Set(L"Interaction", L"AutoRefreshExternalChanges", settings.autoRefreshExternalChanges ? L"1" : L"0");
     document.Set(L"Viewing", L"UiAnimations", settings.uiAnimations ? L"1" : L"0");
+    document.Set(L"Viewing", L"ShowModeHelpButton", settings.showModeHelpButton ? L"1" : L"0");
     for (const auto& definition : kShortcutDefinitions) {
         document.Set(L"Shortcuts", definition.iniKey, std::to_wstring(settings.*definition.member));
     }
@@ -486,6 +488,7 @@ AppSettings MergeSettings(const AppSettings& current, const AppSettings* baselin
     QIEWER_MERGE_FIELD(toolbarAutoHideSeconds); QIEWER_MERGE_FIELD(rightMouseGestures); QIEWER_MERGE_FIELD(showGestureResultHint);
     QIEWER_MERGE_FIELD(preserveTemporaryGroup); QIEWER_MERGE_FIELD(compareDefaultSync); QIEWER_MERGE_FIELD(rememberZoomMode);
     QIEWER_MERGE_FIELD(confirmDelete); QIEWER_MERGE_FIELD(autoRefreshExternalChanges); QIEWER_MERGE_FIELD(uiAnimations);
+    QIEWER_MERGE_FIELD(showModeHelpButton);
     // Shortcuts are one validated group: fieldwise concurrent merges could
     // create a duplicate even when both independently edited groups were valid.
     const bool shortcutsChanged = ShortcutGroupChanged(current, baseline);

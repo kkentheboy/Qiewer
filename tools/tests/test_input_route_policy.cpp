@@ -228,8 +228,17 @@ void TestResolveEscapeAction() {
     ctx.fullscreen = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::NormalOverscroll);
     ctx.overscrollActive = false;
+    ctx.fullscreen = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::Fullscreen);
     ctx.fullscreen = false;
+
+    // Guidance popup takes precedence over underlying modes, but yields when closed.
+    ctx.cropActive = true;
+    ctx.modeGuidancePopupVisible = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ModeGuidancePopup);
+    ctx.modeGuidancePopupVisible = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CropMode);
+    ctx.cropActive = false;
 
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::None);
 }
