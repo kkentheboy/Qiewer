@@ -53,6 +53,19 @@ public:
         const std::wstring& stagedPath,
         const std::wstring& destination);
 
+    // Copy from a protected, stable source handle into a new sibling on the
+    // destination volume, then rename the owned staged object without overwrite.
+    // No source/backup is consumed even when publication fails.
+    static FileCommitPublishResult RestoreCheckpointNew(
+        const std::wstring& checkpoint,
+        const std::wstring& destination);
+
+    // Delete the actual expected file object while holding a DELETE handle.
+    // A pathname occupied by another file is never an authorization to delete.
+    static bool DeleteOwnedFile(
+        const std::wstring& path,
+        const FileIdentityRecord& expectedIdentity) noexcept;
+
     // Move the exact file object identified by expectedIdentity to a private
     // sibling staging path, then let the caller hand that path to its
     // recoverable recycle implementation. The callback runs after the staging

@@ -47,6 +47,21 @@ assert 'FileCommitTransaction::ReplaceSource(' in undo
 assert 'FileCommitTransaction::PublishNew(' in undo
 assert 'snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE' not in undo
 assert '!snapshot.committedIdentity.valid' in undo
+assert 'FileCommitTransaction::DeleteOwnedFile(' in undo
+assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
+
+delete_undo = block('bool UndoLastDeletedAsset() {', 'static void DeleteSnapshotBackup(')
+assert 'FileCommitTransaction::RestoreCheckpointNew(' in delete_undo
+assert 'CreateHardLinkW(' not in delete_undo
+assert 'DeleteFileW(path.c_str())' not in delete_undo
+assert 'for (const auto& path : restored) DeleteFileW' not in delete_undo
+assert 'PreserveDeleteRecoveryOnPartialRecycle(result->record' in delete_undo
+assert 'restoredIdentities' in delete_undo
+
+delete_cleanup = block('static void DeleteDeletedAssetUndoRecord(', 'void ClearDeletedAssetUndoHistory()')
+assert 'DeleteOwnedFile(entry.second, owned->second)' in delete_cleanup
+assert 'GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES' not in delete_cleanup
+assert 'record.files.clear()' in delete_cleanup
 
 asset_paths = block('std::vector<std::wstring> PhotoAssetPaths(', 'static bool MovePathsToRecycleBinWithOwner(')
 assert 'asset.casePolicy != currentPolicy' in asset_paths

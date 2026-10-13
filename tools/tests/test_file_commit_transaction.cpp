@@ -77,6 +77,42 @@ int main() {
     fasticc::FileCommitTransaction::DeleteUndoCheckpoint(afterWriterClosed.backupPath);
 
 
+    // Recovery is a non-consuming copy from a held checkpoint handle and a
+    // no-overwrite object publication; rollback never hardlinks the backup.
+    const auto undoDestination = root / L"deleted-undo-new.bin";
+    const auto recovery = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+        backup.backupPath, undoDestination.wstring());
+    assert(recovery.committed && recovery.committedIdentity.hasStableFileId);
+    assert(ReadBytes(undoDestination) == "before");
+    assert(ReadBytes(backup.backupPath) == "before");
+    const auto restoredIdentity = fasticc::QueryFileIdentity(undoDestination.wstring());
+    assert(restoredIdentity.valid && restoredIdentity.hasStableFileId);
+    assert(restoredIdentity.fileIndex != backupIdentity.fileIndex ||
+           restoredIdentity.volumeSerialNumber != backupIdentity.volumeSerialNumber);
+
+    const auto occupiedRestore = root / L"occupied-undo-new.bin";
+    WriteBytes(occupiedRestore, "third-party-occupant");
+    const auto restoreCollision = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+        backup.backupPath, occupiedRestore.wstring());
+    assert(!restoreCollision.committed);
+    assert(ReadBytes(occupiedRestore) == "third-party-occupant");
+    assert(ReadBytes(backup.backupPath) == "before");
+
+    // An old expected identity is not permission to delete a new occupant.
+    const auto ownedRemoval = root / L"owned-remove.bin";
+    const auto replacementRemoval = root / L"replacement-remove.bin";
+    WriteBytes(ownedRemoval, "original-owned");
+    const auto expectedRemoval = fasticc::QueryFileIdentity(ownedRemoval.wstring());
+    WriteBytes(replacementRemoval, "replacement-owned");
+    assert(MoveFileExW(replacementRemoval.c_str(), ownedRemoval.c_str(), MOVEFILE_REPLACE_EXISTING));
+    assert(!fasticc::FileCommitTransaction::DeleteOwnedFile(
+        ownedRemoval.wstring(), expectedRemoval));
+    assert(ReadBytes(ownedRemoval) == "replacement-owned");
+    const auto matchingRemoval = fasticc::QueryFileIdentity(ownedRemoval.wstring());
+    assert(fasticc::FileCommitTransaction::DeleteOwnedFile(
+        ownedRemoval.wstring(), matchingRemoval));
+    assert(!std::filesystem::exists(ownedRemoval));
+
     const std::filesystem::path staged = root / L"staged.bin";
     WriteBytes(staged, "after");
     auto replace = fasticc::FileCommitTransaction::ReplaceSource(

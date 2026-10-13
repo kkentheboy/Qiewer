@@ -1672,9 +1672,10 @@ struct DeletedAssetUndoRecord {
     std::uint64_t actionSequence = 0u;
     std::wstring displayPath;
     bool wasCurrentNormalPhoto = false;
-    // original path -> private undo checkpoint. Checkpoints are hard links on
-    // supporting local filesystems and bounded copies otherwise.
+    // Original path -> independent checkpoint.
     std::vector<std::pair<std::wstring, std::wstring>> files;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> backupIdentities;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> restoredIdentities;
 };
 
 enum class DeleteVisualState : std::uint8_t {
@@ -1737,6 +1738,7 @@ struct DeletePhotoAsyncResult {
     std::uint64_t generation = 0u;
     bool success = false;
     bool fromComparePane = false;
+    bool recycleAttempted = false;
     int comparePane = -1;
     CompareRole compareRole = CompareRole::Original;
     std::wstring displayPath;
@@ -48442,12 +48444,18 @@ void RefreshUiFeedbackTicker() {
         return result.backupPath;
     }
 
+
     static void DeleteDeletedAssetUndoRecord(DeletedAssetUndoRecord& record) {
-        for (auto& entry : record.files) {
-            if (!entry.second.empty()) DeleteUndoBackupFile(entry.second);
-            entry.second.clear();
+        for (const auto& entry : record.files) {
+            const auto owned = std::find_if(record.backupIdentities.begin(),
+                record.backupIdentities.end(),
+                [&](const auto& item) { return item.first == entry.second; });
+            if (owned != record.backupIdentities.end())
+                fasticc::FileCommitTransaction::DeleteOwnedFile(entry.second, owned->second);
         }
         record.files.clear();
+        record.backupIdentities.clear();
+        record.restoredIdentities.clear();
         record.displayPath.clear();
         record.wasCurrentNormalPhoto = false;
         record.actionSequence = 0u;
@@ -48455,29 +48463,16 @@ void RefreshUiFeedbackTicker() {
 
     static void PreserveDeleteRecoveryOnPartialRecycle(
         DeletedAssetUndoRecord& record, std::wstring& error) {
-        bool mayHaveRecycledFiles = false;
+        // Pathname existence after SHFileOperation cannot prove the original
+        // object survived. Unknown/partial results retain all checkpoints.
+        if (record.files.empty()) return;
+        error += L"\n\n回收结果未确认；独立备份已保留供人工恢复：";
         for (const auto& entry : record.files) {
-            if (!entry.first.empty() &&
-                GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                mayHaveRecycledFiles = true;
-                break;
-            }
+            if (entry.second.empty()) continue;
+            error += L"\n" + entry.second;
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
+                L"original=" + entry.first + L"; checkpoint=" + entry.second);
         }
-        if (!mayHaveRecycledFiles) {
-            DeleteDeletedAssetUndoRecord(record);
-            return;
-        }
-        // Shell can report failure after moving only one group member. In that
-        // case these independent copies are the last usable recovery evidence.
-        // Keep them outside ordinary Undo cleanup and tell the user where they are.
-        error += L"\n\n部分文件可能已进入回收站。以下独立备份已保留，请核对后手动恢复：";
-        for (const auto& entry : record.files) {
-            if (!entry.second.empty()) {
-                error += L"\n";
-                error += entry.second;
-            }
-        }
-        record.files.clear();
     }
 
     void ClearDeletedAssetUndoHistory() {
@@ -48508,6 +48503,12 @@ void RefreshUiFeedbackTicker() {
                 return false;
             }
             record.files.emplace_back(original, backup);
+            const FileIdentityRecord backupIdentity = QueryFileIdentity(backup);
+            if (!backupIdentity.valid || !backupIdentity.hasStableFileId) {
+                DeleteDeletedAssetUndoRecord(record);
+                return false;
+            }
+            record.backupIdentities.emplace_back(backup, backupIdentity);
             if (identitiesAfterBackup) identitiesAfterBackup->emplace_back(original, afterBackup);
         }
         if (record.files.empty()) {
@@ -48552,11 +48553,17 @@ void RefreshUiFeedbackTicker() {
                         return shuttingDown_.load(std::memory_order_acquire) ||
                             deletedAssetUndoGeneration_.load(std::memory_order_acquire) != generation;
                     };
-                    if (cancelled()) {
-                        DeleteDeletedAssetUndoRecord(result->record);
-                        return;
-                    }
+                    if (cancelled()) result->error = ERROR_CANCELLED;
                     for (const auto& entry : result->record.files) {
+                        if (result->error != ERROR_SUCCESS) break;
+                        const auto done = std::find_if(result->record.restoredIdentities.begin(),
+                            result->record.restoredIdentities.end(),
+                            [&](const auto& item) { return item.first == entry.first; });
+                        if (done != result->record.restoredIdentities.end()) {
+                            if (!SameFileIdentity(done->second, QueryFileIdentity(entry.first)))
+                                result->error = ERROR_INVALID_DATA;
+                            continue;
+                        }
                         if (entry.first.empty() || entry.second.empty() ||
                             GetFileAttributesW(entry.second.c_str()) == INVALID_FILE_ATTRIBUTES) {
                             result->error = ERROR_FILE_NOT_FOUND;
@@ -48574,48 +48581,43 @@ void RefreshUiFeedbackTicker() {
                             break;
                         }
                         if (cancelled()) {
-                            DeleteDeletedAssetUndoRecord(result->record);
-                            return;
+                            result->error = ERROR_CANCELLED;
+                            break;
                         }
                     }
-                    std::vector<std::wstring> restored;
                     if (result->error == ERROR_SUCCESS) {
-                        restored.reserve(result->record.files.size());
                         for (const auto& entry : result->record.files) {
+                            const auto done = std::find_if(result->record.restoredIdentities.begin(),
+                                result->record.restoredIdentities.end(),
+                                [&](const auto& item) { return item.first == entry.first; });
+                            if (done != result->record.restoredIdentities.end()) continue;
                             if (cancelled()) {
-                                for (const auto& path : restored) DeleteFileW(path.c_str());
-                                DeleteDeletedAssetUndoRecord(result->record);
-                                return;
-                            }
-                            bool ok = CreateHardLinkW(
-                                entry.first.c_str(), entry.second.c_str(), nullptr) != FALSE;
-                            if (!ok) {
-                                ok = CopyFileW(
-                                    entry.second.c_str(), entry.first.c_str(), TRUE) != FALSE;
-                            }
-                            if (!ok) {
-                                result->error = GetLastError();
+                                result->error = ERROR_CANCELLED;
                                 break;
                             }
-                            restored.push_back(entry.first);
+                            const auto published = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                                entry.second, entry.first);
+                            if (!published.committed || !published.committedIdentity.valid ||
+                                !published.committedIdentity.hasStableFileId) {
+                                result->error = published.errorCode != ERROR_SUCCESS
+                                    ? published.errorCode : ERROR_GEN_FAILURE;
+                                break;
+                            }
+                            result->record.restoredIdentities.emplace_back(
+                                entry.first, published.committedIdentity);
                         }
                     }
-                    if (restored.size() != result->record.files.size()) {
-                        for (const auto& path : restored) DeleteFileW(path.c_str());
-                    } else {
-                        result->success = true;
-                    }
-                    if (cancelled()) {
-                        DeleteDeletedAssetUndoRecord(result->record);
-                        return;
-                    }
+                    result->success = result->error == ERROR_SUCCESS &&
+                        result->record.restoredIdentities.size() == result->record.files.size();
+                    // Partial success retains all checkpoints; no path-based rollback.
                     const HWND owner = hwnd_;
                     if (owner && IsWindow(owner) && PostMessageW(
                             owner, kMessageDeletedAssetUndoReady, 0,
                             reinterpret_cast<LPARAM>(result.get()))) {
                         result.release();
                     } else {
-                        DeleteDeletedAssetUndoRecord(result->record);
+                        std::wstring diagnostic;
+                        PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
                     }
                 });
         } catch (...) {
@@ -48636,12 +48638,23 @@ void RefreshUiFeedbackTicker() {
         std::unique_ptr<DeletedAssetUndoAsyncResult> result(rawResult);
         if (!result) return;
         if (result->generation != deletedAssetUndoGeneration_.load()) {
-            DeleteDeletedAssetUndoRecord(result->record);
+            std::wstring diagnostic;
+            PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
             return;
         }
         deletedAssetUndoBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, result->generation);
+        if (result->success) {
+            for (const auto& item : result->record.restoredIdentities) {
+                if (!SameFileIdentity(item.second, QueryFileIdentity(item.first))) {
+                    result->success = false;
+                    result->error = ERROR_INVALID_DATA;
+                    break;
+                }
+            }
+        }
         if (!result->success) {
+            const bool partial = !result->record.restoredIdentities.empty();
             deletedAssetUndoStack_.push_back(std::move(result->record));
             if (!shuttingDown_.load()) {
                 std::wstring message;
@@ -48655,7 +48668,8 @@ void RefreshUiFeedbackTicker() {
                     message = L"无法恢复删除的文件，撤销已取消。错误代码：" +
                         std::to_wstring(static_cast<unsigned long>(result->error));
                 }
-                ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
+                if (partial) message += L"\n部分成员已恢复，剩余备份保留供重试。";
+                ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);
             }
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -48664,9 +48678,8 @@ void RefreshUiFeedbackTicker() {
         for (const auto& entry : result->record.files) {
             SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, entry.first.c_str(), nullptr);
             InvalidateCachedPath(entry.first);
-            DeleteUndoBackupFile(entry.second);
         }
-        result->record.files.clear();
+        DeleteDeletedAssetUndoRecord(result->record);
         ClearSnapshotDeque(redoStack_);
         std::wstring refreshTarget = result->record.wasCurrentNormalPhoto
             ? result->record.displayPath : CurrentSourcePath();
@@ -49110,7 +49123,8 @@ void RefreshUiFeedbackTicker() {
             bool replacementRemoved = true;
             if (hasReplacement && !SamePath(snapshot.replacementPath, snapshot.originalPath) &&
                 GetFileAttributesW(snapshot.replacementPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replacementRemoved = DeleteFileW(snapshot.replacementPath.c_str()) != FALSE;
+                replacementRemoved = fasticc::FileCommitTransaction::DeleteOwnedFile(
+                    snapshot.replacementPath, snapshot.committedIdentity);
             }
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, snapshot.originalPath.c_str(), nullptr);
             if (hasReplacement && replacementRemoved) {
@@ -49490,6 +49504,7 @@ void RefreshUiFeedbackTicker() {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                         result->error = L"图片在建立撤销点后发生变化，已取消删除。";
                     } else {
+                        result->recycleAttempted = true;
                         const bool shellSucceeded = MovePathsToRecycleBinWithOwner(paths, nullptr);
                         const bool allMoved = std::all_of(paths.begin(), paths.end(),
                             [](const std::wstring& path) {
@@ -49516,6 +49531,9 @@ void RefreshUiFeedbackTicker() {
                             owner, kMessageDeletePhotoReady, 0,
                             reinterpret_cast<LPARAM>(result.get()))) {
                         result.release();
+                    } else if (result->recycleAttempted) {
+                        std::wstring diagnostic;
+                        PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
                     } else {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                     }
@@ -49535,14 +49553,22 @@ void RefreshUiFeedbackTicker() {
     void HandleDeletePhotoReady(DeletePhotoAsyncResult* rawResult) {
         std::unique_ptr<DeletePhotoAsyncResult> result(rawResult);
         if (!result || result->generation != deletePhotoGeneration_.load()) {
-            if (result) DeleteDeletedAssetUndoRecord(result->undoRecord);
+            if (result) {
+                if (result->recycleAttempted) {
+                    std::wstring diagnostic;
+                    PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                } else DeleteDeletedAssetUndoRecord(result->undoRecord);
+            }
             return;
         }
         deletePhotoBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, result->generation);
         if (!result->success) {
             if (result->deletingCurrentNormalPhoto) ResetDeleteVisualState();
-            DeleteDeletedAssetUndoRecord(result->undoRecord);
+            if (result->recycleAttempted)
+                PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, result->error);
+            else
+                DeleteDeletedAssetUndoRecord(result->undoRecord);
             if (!shuttingDown_.load()) {
                 ShowCenteredMessageBox(
                     hwnd_, result->error.empty() ? L"删除失败。" : result->error.c_str(),

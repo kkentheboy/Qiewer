@@ -215,6 +215,16 @@ through the file-commit authority. Failure retains the original pathname
 and the checkpoint; a missing committed source identity blocks restoration
 into an existing destination.
 
+Deleted-file Ctrl+Z uses independent, handle-copied checkpoints and publishes
+each recovered member by a no-overwrite rename of its staged file object. It
+never hardlinks a recovered file to its checkpoint or path-deletes already
+restored members during a later failure. Partially restored members retain
+their committed File IDs for in-process retry; if a result is stale or
+undeliverable, remaining checkpoints are retained and paths logged. Conversion
+Undo removes its generated output only through a DELETE handle matching the
+captured committed identity. These guards do not constitute a crash-recoverable
+journal: after process failure, recovery may still require manual identification.
+
 Safety boundaries still needing native Windows closure: ordinary JPG/RAW
 deletion checks identities but submits pathnames to `SHFileOperationW`, so a
 last-moment path replacement remains possible. The Split object-bound staging

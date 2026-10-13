@@ -248,39 +248,26 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
             result.error = L"磁盘可用空间不足以安全创建独立撤销副本（需为其他写入预留空间）。";
             return false;
         }
-        const std::wstring backupLeaf = UniqueBackupLeaf();
-        const std::wstring ready = (directory / backupLeaf).wstring();
-        const std::wstring partial = ready + L".partial";
-        if (!CopyFileW(source.c_str(), partial.c_str(), TRUE)) {
-            const DWORD error = GetLastError();
-            // ERROR_FILE_EXISTS means the path belongs to someone else.
-            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
-                DeleteFileW(partial.c_str());
-            }
-            result.error = Win32ErrorText(L"无法创建独立撤销副本。Windows 错误代码：", error);
+        const std::wstring ready = (directory / UniqueBackupLeaf()).wstring();
+        const FileCommitPublishResult published = RestoreCheckpointNew(source, ready);
+        if (!published.committed) {
+            result.error = published.error.empty()
+                ? L"无法创建独立撤销副本。" : published.error;
             return false;
         }
-
-        const FileIdentityRecord copyIdentity = QueryFileIdentity(partial);
         const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle.value);
         const FileIdentityRecord pathAfter = QueryFileIdentity(source);
+        const FileIdentityRecord& copyIdentity = published.committedIdentity;
         const bool valid = copyIdentity.valid && copyIdentity.hasStableFileId &&
             copyIdentity.fileSize == identity.fileSize &&
             !SameStableFileObject(copyIdentity, identity) &&
             SameFileIdentity(identity, sourceAfter) &&
             SameFileIdentity(identity, pathAfter);
         if (!valid) {
-            DeleteFileW(partial.c_str());
+            // Only delete the actual checkpoint we just created, never a
+            // third-party object that may occupy its pathname.
+            DeleteOwnedFile(ready, copyIdentity);
             result.error = L"复制期间源文件或撤销副本身份无法验证，未建立撤销备份。";
-            return false;
-        }
-
-        // Publish only a fully copied, independently identified checkpoint.
-        // No replace flag: never overwrite an existing backup or other file.
-        if (!MoveFileExW(partial.c_str(), ready.c_str(), MOVEFILE_WRITE_THROUGH)) {
-            const DWORD error = GetLastError();
-            DeleteFileW(partial.c_str());
-            result.error = Win32ErrorText(L"无法发布独立撤销副本。Windows 错误代码：", error);
             return false;
         }
         result.backupPath = ready;
@@ -324,6 +311,158 @@ void FileCommitTransaction::DeleteUndoCheckpoint(const std::wstring& backup) noe
         std::error_code error;
         std::filesystem::remove(parent, error);
     }
+}
+
+bool FileCommitTransaction::DeleteOwnedFile(
+    const std::wstring& path,
+    const FileIdentityRecord& expectedIdentity) noexcept {
+    if (path.empty() || !expectedIdentity.valid || !expectedIdentity.hasStableFileId) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    ScopedFileHandle file(OpenExclusiveDeleteHandle(path));
+    if (file.value == INVALID_HANDLE_VALUE) return false;
+    const FileIdentityRecord current = QueryFileHandleIdentity(file.value);
+    if (!SameFileIdentity(expectedIdentity, current) ||
+        !SameStableFileObject(expectedIdentity, current)) {
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    if (!SetFileInformationByHandle(
+            file.value, FileDispositionInfo, &disposition, sizeof(disposition))) {
+        return false;
+    }
+    return true;
+}
+
+FileCommitPublishResult FileCommitTransaction::RestoreCheckpointNew(
+    const std::wstring& checkpoint,
+    const std::wstring& destination) {
+    FileCommitPublishResult result;
+    if (checkpoint.empty() || destination.empty()) {
+        result.errorCode = ERROR_INVALID_PARAMETER;
+        result.error = L"撤销备份或目标路径无效。";
+        return result;
+    }
+    // This handle is the source of every ReadFile. Never reopen checkpoint
+    // by pathname for the data copy (rename/alias races).
+    ScopedFileHandle source(CreateFileW(
+        checkpoint.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (source.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = GetLastError();
+        result.error = Win32ErrorText(L"无法保护撤销备份。Windows 错误代码：", result.errorCode);
+        return result;
+    }
+    const FileIdentityRecord before = QueryFileHandleIdentity(source.value);
+    if (!before.valid || !before.hasStableFileId) {
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"撤销备份缺少稳定文件身份。";
+        return result;
+    }
+
+    static std::atomic<std::uint64_t> restoreSequence{0u};
+    const std::filesystem::path parent = std::filesystem::path(destination).parent_path();
+    ScopedFileHandle stage;
+    std::wstring stagingPath;
+    DWORD openError = ERROR_ALREADY_EXISTS;
+    for (unsigned attempt = 0; attempt < 64u; ++attempt) {
+        stagingPath = (parent / (L".qiewer_undo_restore_" +
+            std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(restoreSequence.fetch_add(1u, std::memory_order_relaxed)) +
+            L".staging")).wstring();
+        stage.reset(CreateFileW(
+            stagingPath.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+        if (stage.value != INVALID_HANDLE_VALUE) break;
+        openError = GetLastError();
+        if (openError != ERROR_ALREADY_EXISTS && openError != ERROR_FILE_EXISTS) break;
+    }
+    if (stage.value == INVALID_HANDLE_VALUE) {
+        result.errorCode = openError;
+        result.error = Win32ErrorText(L"无法创建恢复暂存对象。Windows 错误代码：", openError);
+        return result;
+    }
+    const auto discardOwnedStage = [&]() {
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        SetFileInformationByHandle(
+            stage.value, FileDispositionInfo, &disposition, sizeof(disposition));
+    };
+
+    constexpr DWORD kChunk = 1024u * 1024u;
+    std::vector<BYTE> buffer(kChunk);
+    std::uint64_t copied = 0u;
+    bool ok = true;
+    DWORD failure = ERROR_SUCCESS;
+    for (;;) {
+        DWORD read = 0u;
+        if (!ReadFile(source.value, buffer.data(), kChunk, &read, nullptr)) {
+            failure = GetLastError();
+            ok = false;
+            break;
+        }
+        if (read == 0u) break;
+        DWORD offset = 0u;
+        while (offset < read) {
+            DWORD written = 0u;
+            if (!WriteFile(stage.value, buffer.data() + offset,
+                    read - offset, &written, nullptr) || written == 0u) {
+                failure = GetLastError();
+                if (failure == ERROR_SUCCESS) failure = ERROR_WRITE_FAULT;
+                ok = false;
+                break;
+            }
+            offset += written;
+        }
+        if (!ok) break;
+        copied += read;
+    }
+    if (ok && !FlushFileBuffers(stage.value)) {
+        failure = GetLastError();
+        ok = false;
+    }
+    const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(source.value);
+    const FileIdentityRecord stageIdentity = QueryFileHandleIdentity(stage.value);
+    if (ok && (copied != before.fileSize ||
+        !SameFileIdentity(before, sourceAfter) ||
+        !stageIdentity.valid || !stageIdentity.hasStableFileId ||
+        stageIdentity.fileSize != copied ||
+        SameStableFileObject(before, stageIdentity))) {
+        failure = ERROR_INVALID_DATA;
+        ok = false;
+    }
+    if (!ok) {
+        discardOwnedStage();
+        result.errorCode = failure;
+        result.error = Win32ErrorText(L"恢复副本准备或核验失败。Windows 错误代码：", failure);
+        return result;
+    }
+
+    // The DELETE-capable handle identifies the staged object throughout the
+    // non-replacing rename; another process cannot claim its identity.
+    DWORD renameError = ERROR_SUCCESS;
+    if (!RenameFileHandleWithoutReplacement(stage.value, destination, renameError)) {
+        discardOwnedStage();
+        result.errorCode = renameError;
+        result.error = Win32ErrorText(L"目标已被占用或无法无覆盖恢复。Windows 错误代码：", renameError);
+        return result;
+    }
+    const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
+    if (!SameStableFileObject(stageIdentity, committed)) {
+        // Rename may already have committed. Do not delete by either name.
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"恢复文件已发布，但提交对象身份无法确认；备份保留供人工核对。";
+        return result;
+    }
+    result.committed = true;
+    result.committedPath = destination;
+    result.committedIdentity = committed;
+    return result;
 }
 
 FileCommitPublishResult FileCommitTransaction::ReplaceSource(
