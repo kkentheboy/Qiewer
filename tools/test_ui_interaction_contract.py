@@ -664,11 +664,16 @@ require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
 require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
         'switching settings sections may retain focus in a hidden page')
-require('const bool cropToolbar = toolbarMode == fasticc::ToolbarLayoutMode::Crop' in main and
-        'if (cropToolbar) show(openButton_, true);' in main and
-        'if (cropToolbar) {' in main and
-        'place(openButton_, x, rowY, buttonSize, buttonSize);' in main,
-        'Normal-only Open removal accidentally removed Crop existing Open entry')
+toolbar_layout = block(main, '    void LayoutToolbarButtons()', '    static void SetControlEnabledIfChanged(')
+dedicated_crop = block(toolbar_layout,
+    '        if (toolbarMode == fasticc::ToolbarLayoutMode::Crop) {',
+    '        if (compareWorkspace) {')
+require('if (!customCompressionCrop_) add(kButtonOpen);' in main and
+        'show(openButton_, true);' in dedicated_crop and
+        'place(openButton_, static_cast<int>(std::lround(panel.left + UiF(56.0f)))' in dedicated_crop and
+        dedicated_crop.find('show(openButton_, true);') < dedicated_crop.find('finishLayout();') and
+        'return;' in dedicated_crop,
+        'dedicated Crop returns before shared Normal layout; Open must be reachable there')
 require('SetCapture(hwnd); // route the matching mouse-up' in button_subclass and
         'message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd' in button_subclass and
         'ReleaseCapture();' in button_subclass,
