@@ -702,6 +702,20 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                     original.hwnd == state.wheelBehavior;
                 if (original.hwnd == state.helpText) {
                     item.height = std::max(190, std::min(400, logicalHeight - 200));
+                } else if (!combo) {
+                    // Long labels expand instead of truncating on narrow windows.
+                    wchar_t cls[32]{};
+                    GetClassNameW(original.hwnd, cls, static_cast<int>(std::size(cls)));
+                    const bool label = _wcsicmp(cls, L"Static") == 0;
+                    const bool toggle = std::find(state.switchControls.begin(),
+                        state.switchControls.end(), original.hwnd) != state.switchControls.end();
+                    if (label || toggle) {
+                        const int chars = GetWindowTextLengthW(original.hwnd);
+                        const int usable = std::max(56, item.width - (toggle ? 65 : 12));
+                        const int perLine = std::max(5, usable / 13);
+                        const int rows = std::max(1, (chars + perLine - 1) / perLine);
+                        item.height = std::max(item.height, rows * 22 + 8);
+                    }
                 }
                 // A Win32 CBS_DROPDOWNLIST uses the tall HWND height for its list,
                 // but occupies only one line of card layout while collapsed.
@@ -2117,7 +2131,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 RECT textRect = item;
                 textRect.right -= ScaleForSettings(*state, 58);
                 DrawTextW(draw->hDC, label, -1, &textRect,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    state->narrowLayout && (item.bottom - item.top) > ScaleForSettings(*state, 34)
+                        ? (DT_LEFT | DT_WORDBREAK | DT_NOPREFIX)
+                        : (DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS));
                 SelectObject(draw->hDC, oldFont);
 
                 const int switchWidth = ScaleForSettings(*state, 42);
