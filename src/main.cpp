@@ -9619,6 +9619,15 @@ private:
                 break;
 
             case WM_COMMAND:
+                // Native BUTTON children dispatch BN_CLICKED directly to this
+                // parent; they do not traverse HandleLeftButtonDown. Consume the
+                // first click while guidance is open rather than committing a
+                // Save/Confirm/Cancel action under the overlay.
+                if (modeGuidancePopupOpen_ && lParam != 0 &&
+                    HIWORD(wParam) == BN_CLICKED) {
+                    CloseModeGuidancePopup();
+                    return 0;
+                }
                 HandleCommand(
                     LOWORD(wParam),
                     HIWORD(wParam),
@@ -10449,6 +10458,9 @@ private:
             case WM_LBUTTONDOWN: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+                // Main-window guidance is a read-only overlay. Route its hit before
+                // the FullEditor rail, PDF selection and OCR pointer owners.
+                if (HandleModeGuidanceClick(x, y)) return 0;
                 if (HandleEditHistoryClick(x, y)) return 0;
                 if (EditorChromeContainsPoint(x, y)) return 0;
                 if (ocrBoxSelectionActive_) {
@@ -12989,12 +13001,9 @@ private:
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
         const ULONGLONG now = GetTickCount64();
-        const ULONGLONG guidanceElapsed = modeGuidanceStartedAt_ == 0u
-            ? kModeGuidanceLifetimeMs
-            : now - modeGuidanceStartedAt_;
-        const bool guidanceVisible = modeGuidanceStartedAt_ != 0u && guidanceElapsed < kModeGuidanceLifetimeMs;
-        const bool guidanceAnimating = settings_.uiAnimations &&
-            guidanceVisible && modeGuidancePopupAnimating_;
+        // Manual guidance no longer expires. Its open/close animation must be
+        // eligible for UI ticks regardless of the former 60s expiry timestamp.
+        const bool guidanceAnimating = settings_.uiAnimations && modeGuidancePopupAnimating_;
         const bool imageInfoAnimating = settings_.uiAnimations && currentImageInfoExpansionAnimating_;
         bool compareThumbnailBrowserWorkPending = false;
         if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -13723,7 +13732,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (modeGuidanceRect_.right > modeGuidanceRect_.left &&
-            modeGuidanceStartedAt_ != 0u && GetTickCount64() - modeGuidanceStartedAt_ < kModeGuidanceLifetimeMs) {
+            (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) {
             RECT dirty{
                 static_cast<LONG>(std::floor(modeGuidanceRect_.left - 2.0f)),
                 static_cast<LONG>(std::floor(modeGuidanceRect_.top - 2.0f)),
@@ -30612,6 +30621,9 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool HandleModeGuidanceClick(int x, int y) {
+        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) || GetCapture() == hwnd_) {
+            return false; // The current drag/capture owner has priority over help.
+        }
         if (!settings_.showModeHelpButton) {
             CloseModeGuidancePopup();
             return false;
@@ -30639,6 +30651,32 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         return false;
+    }
+
+    std::wstring ModeGuidanceShortcutLabel(std::uint16_t binding) const {
+        std::wstring label;
+        const std::uint8_t modifiers = fasticc::ShortcutModifiers(binding);
+        if (modifiers & fasticc::kShortcutModifierCtrl) label += L"Ctrl+";
+        if (modifiers & fasticc::kShortcutModifierAlt) label += L"Alt+";
+        if (modifiers & fasticc::kShortcutModifierShift) label += L"Shift+";
+        const std::uint8_t key = fasticc::ShortcutVirtualKey(binding);
+        switch (key) {
+            case VK_LEFT: return label + L"←";
+            case VK_RIGHT: return label + L"→";
+            case VK_UP: return label + L"↑";
+            case VK_DOWN: return label + L"↓";
+            case VK_SPACE: return label + L"Space";
+            case VK_HOME: return label + L"Home";
+            case VK_END: return label + L"End";
+            case VK_DELETE: return label + L"Delete";
+            default: break;
+        }
+        if (key >= VK_F1 && key <= VK_F24) return label + L"F" + std::to_wstring(key - VK_F1 + 1);
+        if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) {
+            label += static_cast<wchar_t>(key);
+            return label;
+        }
+        return label + L"按键 " + std::to_wstring(key);
     }
 
     void DrawModeGuidanceOverlay() {
@@ -30682,15 +30720,27 @@ void RefreshUiFeedbackTicker() {
         } else if (IsCompareVisualMode()) {
             hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
         } else if (SequenceActive() || IsSequenceWorkspace()) {
-            hint = L"Space 播放 / 暂停 — Home / End 第一帧 / 最后一帧\n← / → 逐帧步进 — 调节下方 FPS 控制播放速率\nCtrl+O 打开序列 — Esc 退出";
+            hint = L"Space 播放 / 暂停 — Home / End 第一帧 / 最后一帧\n← / → 逐帧步进 — 调节下方 FPS 控制播放速率\n" +
+                ModeGuidanceShortcutLabel(settings_.shortcutOpen) + L" 打开序列 — Esc 退出";
         } else if (pdfRuntime_.DocumentActive()) {
             hint = pdfRuntime_.PageSelectionActive()
                 ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
-                : L"上一页 / 下一页 — 0 适应窗口 — 1 实际大小\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+                : L"上一页 / 下一页 — " + ModeGuidanceShortcutLabel(settings_.shortcutFit) +
+                    L" 适应窗口 — " + ModeGuidanceShortcutLabel(settings_.shortcutActual) +
+                    L" 实际大小\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
         } else if (FullEditorVisible()) {
             hint = L"左侧工具栏切换工具 — 右侧属性栏调整参数\nCtrl+Z 撤销 — Ctrl+Shift+Z 重做\nCtrl+S 保存 — Ctrl+Shift+S 保存副本 — Esc 退出";
         } else if (workspaceMode_ == WorkspaceMode::Normal) {
-            hint = L"方向键 / 滚轮 / 拖拽漫游\n0 适应窗口 — 1 实际大小 — F11 全屏\nCtrl+O 打开 — Ctrl+S 保存 — Ctrl+C 复制\nC 快速裁剪 — 空格播放序列帧 — 右键手势对比";
+            const wchar_t* wheel = settings_.wheelBehavior == 1
+                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
+            hint = std::wstring(L"方向键浏览 / 拖拽漫游 / ") + wheel +
+                L"\n" + ModeGuidanceShortcutLabel(settings_.shortcutFit) + L" 适应窗口 — " +
+                ModeGuidanceShortcutLabel(settings_.shortcutActual) + L" 实际大小 — " +
+                ModeGuidanceShortcutLabel(settings_.shortcutFullscreen) + L" 全屏\n" +
+                ModeGuidanceShortcutLabel(settings_.shortcutOpen) + L" 打开 — " +
+                ModeGuidanceShortcutLabel(settings_.shortcutSave) + L" 保存 — " +
+                ModeGuidanceShortcutLabel(settings_.shortcutCopy) +
+                L" 复制\nC 快速裁剪 — Space 播放序列帧 — 右键手势对比";
         }
 
         if (hint.empty()) {
@@ -30721,7 +30771,10 @@ void RefreshUiFeedbackTicker() {
         const float width = std::min(
             std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
             availableWidth);
-        const float height = std::max(UiF(28.0f), metrics.height + padV * 2.0f);
+        const float maxPopupHeight = std::max(UiF(28.0f),
+            static_cast<float>(viewport.bottom - viewport.top) - UiF(16.0f));
+        const float height = std::min(maxPopupHeight,
+            std::max(UiF(28.0f), metrics.height + padV * 2.0f));
         layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
         layout->SetMaxHeight(std::max(UiF(1.0f), height - padV * 2.0f));
 
@@ -30742,7 +30795,14 @@ void RefreshUiFeedbackTicker() {
             modeGuidanceTriggerRect_ = D2D1::RectF(
                 triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
             anchor = D2D1::Point2F(rail.right + UiF(8.0f), triggerTop);
-            finalPopupRect = D2D1::RectF(anchor.x, anchor.y, anchor.x + width, anchor.y + height);
+            const auto canvas = CurrentEditorShellLayout().safeCanvas;
+            const float right = std::max(anchor.x + UiF(1.0f),
+                std::min(canvas.right, static_cast<float>(viewport.right)) - UiF(6.0f));
+            const float left = std::min(anchor.x, right - width);
+            const float top = std::clamp(anchor.y, static_cast<float>(viewport.top) + UiF(6.0f),
+                std::max(static_cast<float>(viewport.top) + UiF(6.0f),
+                    static_cast<float>(viewport.bottom) - height - UiF(6.0f)));
+            finalPopupRect = D2D1::RectF(left, top, right, top + height);
         } else {
             const D2D1_RECT_F panel = ToolbarPanelRect();
             if (panel.right <= panel.left || panel.bottom <= panel.top) {
@@ -30754,13 +30814,21 @@ void RefreshUiFeedbackTicker() {
             modeGuidanceTriggerRect_ = D2D1::RectF(
                 triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
             anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, modeGuidanceTriggerRect_.top - UiF(6.0f));
-            finalPopupRect = D2D1::RectF(anchor.x, anchor.y - height, anchor.x + width, anchor.y);
+            const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
+                std::max(static_cast<float>(viewport.left) + UiF(6.0f),
+                    static_cast<float>(viewport.right) - width - UiF(6.0f)));
+            const float bottom = std::max(static_cast<float>(viewport.top) + height + UiF(6.0f),
+                std::min(anchor.y, static_cast<float>(viewport.bottom) - UiF(6.0f)));
+            finalPopupRect = D2D1::RectF(left, bottom - height, left + width, bottom);
         }
 
         const float progress = ModeGuidancePopupProgress();
         const D2D1_RECT_F rect = FullEditorVisible()
-            ? D2D1::RectF(anchor.x, anchor.y, anchor.x + width * progress, anchor.y + height * progress)
-            : D2D1::RectF(anchor.x, anchor.y - height * progress, anchor.x + width * progress, anchor.y);
+            ? D2D1::RectF(finalPopupRect.left, finalPopupRect.top,
+                finalPopupRect.left + (finalPopupRect.right - finalPopupRect.left) * progress,
+                finalPopupRect.top + height * progress)
+            : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
+                finalPopupRect.left + width * progress, finalPopupRect.bottom);
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         modeGuidanceRect_ = D2D1::RectF(
             modeGuidanceTriggerRect_.left,
@@ -33629,6 +33697,7 @@ void RefreshUiFeedbackTicker() {
             if (!replaceReason.empty()) ShowToast(replaceReason);
             return;
         }
+        CloseModeGuidancePopup();
         folderBrowse_.SetDirectoryOrderSource(followDirectoryExplorer);
         if (followDirectoryExplorer) folderBrowse_.SetOrderSource(0u);
         CancelEditWorkspacePreparation();
@@ -39796,6 +39865,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!CurrentOperationGate().CanNavigate().allowed) return;
         if (files_.empty() || direction == 0) return;
+        CloseModeGuidancePopup();
         // PDF and 3D are standalone single-file viewers. Folder navigation belongs
         // to the 2D image chain only; standalone viewers are entered explicitly in
         // their own Qiewer windows and never participate in Next/Previous.
@@ -39975,6 +40045,7 @@ void RefreshUiFeedbackTicker() {
             BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D) return;
         if (DeferToolbarRotationNavigation(index)) return;
         if (index == currentIndex_) return;
+        CloseModeGuidancePopup();
         const int navigationDirection = index > currentIndex_ ? 1 : -1;
         if (!ConfirmSaveOrDiscardEdits()) return;
         ClearDirectCompareRecall();
@@ -43261,7 +43332,6 @@ void RefreshUiFeedbackTicker() {
 
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
-        if (HandleModeGuidanceClick(x, y)) return;
         if (HandleCurrentImageInfoClick(x, y)) return;
         if (HandleRunningImagePanelLeftButtonDown(x, y)) return;
         if (HandleTemporaryGroupLeftButtonDown(x, y)) return;

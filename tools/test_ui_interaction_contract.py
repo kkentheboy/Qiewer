@@ -589,6 +589,27 @@ require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
         file_info_draw < toolbar_background_draw,
         'file info must be painted before the toolbar background so it stays below the toolbar')
 
+# PR66 manual-help interaction regression. The real Win32 pointer and native
+# BN_CLICKED paths must both close/consume help before dispatching edit/PDF commands.
+button_down = block(main, '            case WM_LBUTTONDOWN: {', '            case WM_MOUSEMOVE: {')
+require(button_down.find('if (HandleModeGuidanceClick(x, y)) return 0;') >= 0 and
+        button_down.find('HandleModeGuidanceClick(x, y)') < button_down.find('EditorChromeContainsPoint(x, y)') and
+        button_down.find('HandleModeGuidanceClick(x, y)') < button_down.find('pdfRuntime_.PageSelectionActive()'),
+        'FullEditor/PDF native pointer owners can swallow the manual help button')
+wm_command = block(main, '            case WM_COMMAND:', '            case WM_DROPFILES:')
+require('modeGuidancePopupOpen_' in wm_command and 'HIWORD(wParam) == BN_CLICKED' in wm_command and
+        wm_command.find('CloseModeGuidancePopup();') < wm_command.find('HandleCommand('),
+        'native toolbar commands bypass help popup click protection')
+help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void EnsureUiFeedbackTickerRunning()')
+require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
+        'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
+        'manual-help open/close animation is still gated by obsolete 60s expiry')
+help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
+require('ModeGuidanceShortcutLabel(settings_.shortcutOpen)' in help_draw and
+        'ModeGuidanceShortcutLabel(settings_.shortcutSave)' in help_draw and
+        'settings_.wheelBehavior' in help_draw,
+        'manual-help texts no longer reflect user-configured shortcuts/wheel')
+
 if failures:
     print('UI INTERACTION CONTRACT FAILED')
     for failure in failures:
