@@ -9661,10 +9661,12 @@ private:
                 // Fail closed for un-subclassed children, while owned toolbar
                 // buttons handle mouse-down without swallowing keyboard actions.
                 if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
-                    lParam != 0 && HIWORD(wParam) == BN_CLICKED &&
-                    GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr) {
+                    lParam != 0 && HIWORD(wParam) == BN_CLICKED) {
                     CloseModeGuidancePopup();
-                    return 0;
+                    if (GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr)
+                        return 0;
+                    // Owned child keyboard activation is allowed to continue.
+                    // Its mouse press was already consumed by the subclass.
                 }
                 HandleCommand(
                     LOWORD(wParam),
