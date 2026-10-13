@@ -592,9 +592,23 @@ require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
 # PR66 manual-help interaction regression. The real Win32 pointer and native
 # BN_CLICKED paths must both close/consume help before dispatching edit/PDF commands.
 button_down = block(main, '            case WM_LBUTTONDOWN: {', '            case WM_MOUSEMOVE: {')
-require(button_down.find('if (HandleModeGuidanceClick(x, y)) return 0;') >= 0 and
-        button_down.find('HandleModeGuidanceClick(x, y)') < button_down.find('EditorChromeContainsPoint(x, y)') and
-        button_down.find('HandleModeGuidanceClick(x, y)') < button_down.find('pdfRuntime_.PageSelectionActive()'),
+# Match the actual guarded block, not a retired one-line spelling of the same check.
+# Preserve the input ownership contract: claim mouse-down, capture its matching
+# release, then return before any history/editor/PDF pointer handler runs.
+guidance_click = re.search(
+    r'if\s*\(\s*HandleModeGuidanceClick\(x,\s*y\)\s*\)\s*\{'
+    r'(?P<body>.*?)\n\s*\}',
+    button_down, re.S)
+guidance_body = guidance_click.group('body') if guidance_click else ''
+guidance_offset = guidance_click.start() if guidance_click else -1
+claim_offset = guidance_body.find('modeGuidanceConsumedMainMouseDown_ = true;')
+capture_offset = guidance_body.find('SetCapture(hwnd_);')
+return_offset = guidance_body.find('return 0;')
+require(guidance_click is not None and
+        0 <= claim_offset < capture_offset < return_offset and
+        0 <= guidance_offset < button_down.find('HandleEditHistoryClick(x, y)') and
+        0 <= guidance_offset < button_down.find('EditorChromeContainsPoint(x, y)') and
+        0 <= guidance_offset < button_down.find('pdfRuntime_.PageSelectionActive()'),
         'FullEditor/PDF native pointer owners can swallow the manual help button')
 wm_command = block(main, '            case WM_COMMAND:', '            case WM_DROPFILES:')
 button_subclass = block(main, '    static LRESULT CALLBACK ToolbarButtonWndProc(', '    void SubclassToolbarButton(')
