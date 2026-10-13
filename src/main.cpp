@@ -13001,7 +13001,6 @@ private:
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
-        const ULONGLONG now = GetTickCount64();
         // Manual guidance no longer expires. Its open/close animation must be
         // eligible for UI ticks regardless of the former 60s expiry timestamp.
         const bool guidanceAnimating = settings_.uiAnimations && modeGuidancePopupAnimating_;
