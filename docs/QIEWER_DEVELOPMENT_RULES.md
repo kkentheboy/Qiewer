@@ -136,7 +136,9 @@ does not replace cross-monitor or manual OCR-entry acceptance.
 Help topics reflow into a compact grid above the readable body at narrow widths.
 SettingsWindowState retains only derived layout descriptors and immutable help
 heading offsets; resize/DPI remeasures geometry, while scrolling moves the active
-page without remeasuring every page. Native dropdown/focus retirement continues
+page without remeasuring every page. Changes to wrapped editor/status text also
+invalidate derived geometry and reflow an initialized dialog on its UI thread.
+Native dropdown/focus retirement continues
 on that production path. Scroll timing reports include message handling and
 completed native painting; they do not stand in for monitor presentation FPS.
 The mode-help utility shares the toolbar's button surface and size, immediately

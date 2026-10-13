@@ -1404,6 +1404,15 @@ std::wstring EditorDisplayName(const std::wstring& executable) {
     return stem.empty() ? executable : stem;
 }
 
+void RefreshSettingsDynamicTextLayout(SettingsWindowState& state) {
+    // Wrapped label heights depend on asynchronous status/editor text as well
+    // as viewport size. Populate defers layout until all controls are ready.
+    state.layoutDirty = true;
+    if (!state.tabVisibilityInitialized) return;
+    UpdateSettingsScrollInfo(state, true);
+    InvalidateRect(state.hwnd, nullptr, TRUE);
+}
+
 void RefreshEditorDisplayControls(SettingsWindowState& state) {
     SetControlText(state.staticEditorPath, EditorDisplayName(state.edited.staticImageEditorExecutable));
     SetControlText(state.rawEditorPath, EditorDisplayName(state.edited.rawEditorExecutable));
@@ -1421,6 +1430,7 @@ void RefreshEditorDisplayControls(SettingsWindowState& state) {
     SetSettingsTooltip(state, state.aiEditorPath,
         state.edited.aiEditorExecutable.empty()
             ? L"未设置 AI 编辑器" : state.edited.aiEditorExecutable);
+    RefreshSettingsDynamicTextLayout(state);
 }
 
 bool ExistingExecutable(const std::wstring& path) {
@@ -1583,6 +1593,7 @@ void ApplyThumbnailProviderStatus(SettingsWindowState& state,
     }
     SetControlText(state.thumbnailDetail,
         detail.empty() ? L"14 种格式的 Thumbnail Handler 均正常" : detail);
+    RefreshSettingsDynamicTextLayout(state);
 }
 
 bool ConsumePendingThumbnailCheck(SettingsWindowState& state) {
@@ -1635,6 +1646,7 @@ void StartThumbnailProviderCheck(SettingsWindowState& state) {
     state.thumbnailCheckBusy = true;
     SetControlText(state.thumbnailStatus, L"缩略图：正在检查…");
     SetControlText(state.thumbnailDetail, L"正在检查 Provider 与 14 种格式的接管状态…");
+    RefreshSettingsDynamicTextLayout(state);
     const HWND targetWindow = state.hwnd;
     const std::uint64_t token = state.windowToken;
     try {

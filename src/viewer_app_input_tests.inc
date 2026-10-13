@@ -528,6 +528,17 @@
         normalThumbnailBrowserState_.Reset(true);
         SetWorkspaceMode(WorkspaceMode::Normal);
         settings_.uiAnimations = false;
+        // Earlier mode cases may leave a content collapse in progress. The
+        // synchronous input suite does not dispatch its animation timer, so
+        // finish that real transition before asserting the settled geometry.
+        const ULONGLONG geometryDeadline = GetTickCount64() + 500u;
+        while (toolbarAutoHideAnimating_ && GetTickCount64() < geometryDeadline) {
+            Sleep(10);
+            AdvanceToolbarAutoHideAnimation();
+        }
+        check(toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None,
+            L"toolbar content transition settles before native geometry checks");
+        SetToolbarAutoHideStateImmediate(false, false);
         const auto toolbarControlRect = [this](HWND control) {
             RECT rect{};
             GetWindowRect(control, &rect);

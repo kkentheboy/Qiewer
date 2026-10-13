@@ -742,6 +742,18 @@ settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHe
 settings_measure = block(settings, 'void MeasureSettingsLayout(', 'int ActiveSettingsContentHeightLogical(')
 settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
                         'void ScrollSettingsHorizontalTo(')
+dynamic_text_layout = block(settings, 'void RefreshSettingsDynamicTextLayout(',
+                            'void RefreshEditorDisplayControls(')
+require('state.layoutDirty = true;' in dynamic_text_layout and
+        'if (!state.tabVisibilityInitialized) return;' in dynamic_text_layout and
+        'UpdateSettingsScrollInfo(state, true);' in dynamic_text_layout,
+        'dynamic wrapped text must invalidate cached geometry and refresh an initialized dialog')
+for start, end in (
+        ('void RefreshEditorDisplayControls(', 'bool ExistingExecutable('),
+        ('void ApplyThumbnailProviderStatus(', 'bool ConsumePendingThumbnailCheck('),
+        ('void StartThumbnailProviderCheck(', 'void PopulateSettingsControls(')):
+    require('RefreshSettingsDynamicTextLayout(state);' in block(settings, start, end),
+            f'{start} leaves async text changes in stale measured layout')
 require('state.narrowLayout = logicalWidth < 900' in settings_measure and
         'state.measuredCards = state.sectionCards' in settings_measure and
         'state.measuredControls = state.controls' in settings_measure and
