@@ -650,6 +650,12 @@ require('case WM_HSCROLL:' in settings and 'ScrollSettingsHorizontalTo(*state, n
 
 require('(modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)' in main,
         'closing guidance popup permits click or wheel-through during fade')
+require('const bool fading = modeGuidancePopupAnimating_;' in main and
+        'return fading || IsDangerousActionClick(x, y);' in main,
+        'closing guidance fade must consume outside pointer presses')
+require('id == kButtonModeGuidanceHelp' in main and
+        'DrawTextW(item->hDC, L"?", 1, &textRect' in main,
+        'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
 require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
