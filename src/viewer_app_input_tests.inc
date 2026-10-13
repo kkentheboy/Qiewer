@@ -544,6 +544,18 @@
             check(modeHelpConsumedMouseButton_ == nullptr && GetCapture() != saveButton_,
                 L"native Save mouse-up is consumed and releases capture");
         }
+        // The D2D popup is owned by the main window. Verify its mouse-up cannot
+        // fall into PDF/edit or image navigation after mouse-down was consumed.
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidanceTriggerRect_ = D2D1::RectF(-10, -10, -5, -5);
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+        check(modeGuidanceConsumedMainMouseDown_ && modeGuidancePopupOpen_,
+            L"main-window popup click consumes press without closing interior");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
+        check(!modeGuidanceConsumedMainMouseDown_,
+            L"main-window popup click also consumes matching release");
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupRect_ = D2D1::RectF();
