@@ -30662,6 +30662,7 @@ void RefreshUiFeedbackTicker() {
         if (modifiers & fasticc::kShortcutModifierAlt) label += L"Alt+";
         if (modifiers & fasticc::kShortcutModifierShift) label += L"Shift+";
         const std::uint8_t key = fasticc::ShortcutVirtualKey(binding);
+        if (key == VK_DELETE) return label + L"Delete";
         switch (key) {
             case VK_LEFT: return label + L"←";
             case VK_RIGHT: return label + L"→";
@@ -30670,7 +30671,6 @@ void RefreshUiFeedbackTicker() {
             case VK_SPACE: return label + L"Space";
             case VK_HOME: return label + L"Home";
             case VK_END: return label + L"End";
-            case VK_DELETE: return label + L"Delete";
             default: break;
         }
         if (key >= VK_F1 && key <= VK_F24) return label + L"F" + std::to_wstring(key - VK_F1 + 1);
