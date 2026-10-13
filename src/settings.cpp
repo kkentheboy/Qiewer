@@ -350,6 +350,11 @@ struct SettingsWindowState {
     OcrConfigFocus ocrFocus = OcrConfigFocus::None;
     std::vector<ControlPlacement> controls;
     std::vector<SectionCard> sectionCards;
+    // Recomputed per viewport: original descriptors retain their immutable geometry.
+    std::vector<ControlPlacement> measuredControls;
+    std::vector<SectionCard> measuredCards;
+    int navigationWidthLogical = 164;
+    bool narrowLayout = false;
 
     HWND jpegQuality = nullptr;
     HWND quickJpegQuality = nullptr;
@@ -650,12 +655,70 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     InvalidateRect(state.helpText, nullptr, TRUE);
 }
 
+int SettingsNavigationWidthLogical(int clientWidth) {
+    return clientWidth < 900 ? std::clamp(clientWidth / 4, 108, 164) : 164;
+}
+
+int SettingsContentClipLeftPx(const SettingsWindowState& state) {
+    return ScaleForSettings(state, state.navigationWidthLogical + 6);
+}
+
+// Layout reflow operates on descriptors, not HWND recreation or persistence state.
+void MeasureSettingsLayout(SettingsWindowState& state) {
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int logicalWidth = MulDiv(std::max<LONG>(1, client.right - client.left),
+        96, std::max<UINT>(96u, state.dpi));
+    const int logicalHeight = MulDiv(std::max<LONG>(1, client.bottom - client.top),
+        96, std::max<UINT>(96u, state.dpi));
+    state.navigationWidthLogical = SettingsNavigationWidthLogical(logicalWidth);
+    state.narrowLayout = logicalWidth < 900;
+    state.measuredControls = state.controls;
+    state.measuredCards = state.sectionCards;
+    if (!state.narrowLayout) return;
+
+    const int left = state.navigationWidthLogical + 16;
+    const int cardWidth = std::max(110, logicalWidth - left - 16);
+    for (int tab = kSettingsGeneralTab; tab <= kSettingsHelpTab; ++tab) {
+        int nextCardY = 12;
+        for (std::size_t cardIndex = 0; cardIndex < state.sectionCards.size(); ++cardIndex) {
+            const SectionCard& originalCard = state.sectionCards[cardIndex];
+            if (originalCard.tab != tab) continue;
+            SectionCard& card = state.measuredCards[cardIndex];
+            card.x = left;
+            card.y = nextCardY;
+            card.width = cardWidth;
+            int cursor = nextCardY + 34;
+            for (std::size_t i = 0; i < state.controls.size(); ++i) {
+                const ControlPlacement& original = state.controls[i];
+                if (original.tab != tab || !original.hwnd ||
+                    original.y < originalCard.y ||
+                    original.y >= originalCard.y + originalCard.height) continue;
+                ControlPlacement& item = state.measuredControls[i];
+                item.x = left + 12;
+                item.y = cursor;
+                item.width = std::max(86, cardWidth - 24);
+                const bool combo = original.hwnd == state.ocrEngine ||
+                    original.hwnd == state.wheelBehavior;
+                if (original.hwnd == state.helpText) {
+                    item.height = std::max(190, std::min(400, logicalHeight - 200));
+                }
+                // A Win32 CBS_DROPDOWNLIST uses the tall HWND height for its list,
+                // but occupies only one line of card layout while collapsed.
+                cursor += (combo ? 30 : item.height) + 8;
+            }
+            card.height = std::max(68, cursor - nextCardY + 8);
+            nextCardY += card.height + 12;
+        }
+    }
+}
+
 int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
     int bottom = 80;
-    for (const SectionCard& card : state.sectionCards) {
+    for (const SectionCard& card : state.measuredCards) {
         if (card.tab == state.activeTab) bottom = std::max(bottom, card.y + card.height);
     }
-    for (const ControlPlacement& placement : state.controls) {
+    for (const ControlPlacement& placement : state.measuredControls) {
         if (placement.tab == state.activeTab) bottom = std::max(bottom, placement.y + placement.height);
     }
     return bottom + 32;
@@ -664,6 +727,7 @@ int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
 void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout);
 
 void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = true) {
+    MeasureSettingsLayout(state);
     RECT client{};
     GetClientRect(state.hwnd, &client);
     const int clientWidthPx = std::max<int>(1, static_cast<int>(client.right - client.left));
@@ -679,7 +743,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
         (redrawChildren ? 0u : SWP_NOREDRAW);
 
-    for (const ControlPlacement& placement : state.controls) {
+    for (const ControlPlacement& placement : state.measuredControls) {
         if (!placement.hwnd) continue;
         int logicalX = placement.x;
         int logicalY = placement.y;
@@ -690,7 +754,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         if (tab == -4) {
             if (placement.hwnd == state.headerBackdrop) {
                 SetWindowPos(placement.hwnd, nullptr, 0, 0,
-                    ScaleForSettings(state, 164), footerTopPx, moveFlags);
+                    ScaleForSettings(state, state.navigationWidthLogical), footerTopPx, moveFlags);
             } else {
                 SetWindowPos(placement.hwnd, nullptr, 0, footerTopPx, clientWidthPx,
                     std::max(1, clientHeightPx - footerTopPx), moveFlags);
@@ -700,7 +764,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
         if (tab == -2) {
             if (placement.hwnd == state.tabSeparator) {
-                logicalX = 164;
+                logicalX = state.navigationWidthLogical;
                 logicalY = 16;
                 logicalWidth = 1;
                 logicalHeight = std::max(100, logicalClientHeight - 16 - 58);
@@ -710,7 +774,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
                     const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
                     logicalX = 16;
                     logicalY = 16 + index * 44;
-                    logicalWidth = 136;
+                    logicalWidth = state.navigationWidthLogical - 28;
                     logicalHeight = 38;
                 }
             }
@@ -872,7 +936,7 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
     const int contentTop = ScaleForSettings(state, 12);
     const int footerTop = std::max(contentTop + ScaleForSettings(state, 80),
         static_cast<int>(client.bottom) - ScaleForSettings(state, 58));
-    RECT dirty{ScaleForSettings(state, 170), contentTop, client.right, footerTop};
+    RECT dirty{SettingsContentClipLeftPx(state), contentTop, client.right, footerTop};
     RedrawWindow(state.hwnd, &dirty, nullptr,
         RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     for (HWND tabButton : state.tabs) {
@@ -881,6 +945,7 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
 }
 
 void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) {
+    MeasureSettingsLayout(state);
     RECT client{};
     GetClientRect(state.hwnd, &client);
     const int clientHeight = std::max<int>(1, static_cast<int>(client.bottom - client.top));
@@ -902,12 +967,13 @@ void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) 
     SetScrollInfo(state.hwnd, SB_VERT, &info, TRUE);
     ShowScrollBar(state.hwnd, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
 
-    // Keep the left navigation fixed. If the available content viewport is
-    // narrower than 696 DIP, make offscreen controls reachable rather than
-    // silently clipping their input and Save/Cancel workflow.
+    // Content uses one column below 900 DIP; horizontal overflow is a fallback
+    // only when even the minimum 110-DIP card does not fit.
     const int visibleWidth = std::max(1, static_cast<int>(client.right) -
-        ScaleForSettings(state, 184 + 16));
-    const int fullWidth = ScaleForSettings(state, 696);
+        ScaleForSettings(state, state.navigationWidthLogical + 32));
+    const int fullWidth = ScaleForSettings(state,
+        state.narrowLayout ? std::max(110, state.measuredCards.empty() ? 110 :
+            state.measuredCards.front().width) : 696);
     const int maxHorizontal = std::max(0, fullWidth - visibleWidth);
     state.scrollX = std::clamp(state.scrollX, 0, maxHorizontal);
     SCROLLINFO horizontal{};
@@ -926,14 +992,17 @@ void ScrollSettingsHorizontalTo(SettingsWindowState& state, int position) {
     RECT client{};
     GetClientRect(state.hwnd, &client);
     const int visibleWidth = std::max(1, static_cast<int>(client.right) -
-        ScaleForSettings(state, 184 + 16));
-    const int maxHorizontal = std::max(0, ScaleForSettings(state, 696) - visibleWidth);
+        ScaleForSettings(state, state.navigationWidthLogical + 32));
+    const int fullWidth = ScaleForSettings(state,
+        state.narrowLayout ? std::max(110, state.measuredCards.empty() ? 110 :
+            state.measuredCards.front().width) : 696);
+    const int maxHorizontal = std::max(0, fullWidth - visibleWidth);
     const int next = std::clamp(position, 0, maxHorizontal);
     if (next == state.scrollX) return;
     state.scrollX = next;
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);
-    RECT dirty{ScaleForSettings(state, 170), 0, client.right, client.bottom};
+    RECT dirty{SettingsContentClipLeftPx(state), 0, client.right, client.bottom};
     RedrawWindow(state.hwnd, &dirty, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
@@ -955,7 +1024,7 @@ void ScrollSettingsTo(SettingsWindowState& state, int position) {
     UpdateSettingsScrollInfo(state, false);
     LayoutSettingsControls(state, false);
     SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
-    RECT dirty{ScaleForSettings(state, 170), topContent, client.right, contentBottom};
+    RECT dirty{SettingsContentClipLeftPx(state), topContent, client.right, contentBottom};
     RedrawWindow(state.hwnd, &dirty, nullptr,
         RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
 }
@@ -1054,8 +1123,8 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
         topContent + ScaleForSettings(state, 80),
         static_cast<int>(windowClient.bottom) - ScaleForSettings(state, 58));
     const int savedDc = SaveDC(dc);
-    IntersectClipRect(dc, ScaleForSettings(state, 170), topContent, windowClient.right, footerTop);
-    for (const SectionCard& section : state.sectionCards) {
+    IntersectClipRect(dc, SettingsContentClipLeftPx(state), topContent, windowClient.right, footerTop);
+    for (const SectionCard& section : state.measuredCards) {
         if (section.tab != state.activeTab) continue;
         RECT client{};
         GetClientRect(state.hwnd, &client);
@@ -1126,7 +1195,7 @@ void FocusOcrControl(SettingsWindowState& state) {
     HWND target = state.ocrFocus == OcrConfigFocus::SecretKey
         ? state.ocrSecretKey : state.ocrSecretId;
     if (!target) return;
-    for (const ControlPlacement& placement : state.controls) {
+    for (const ControlPlacement& placement : state.measuredControls) {
         if (placement.hwnd != target) continue;
         const int targetTop = ScaleForSettings(state, 16 + placement.y);
         const int topContent = ScaleForSettings(state, 16);
@@ -1134,9 +1203,9 @@ void FocusOcrControl(SettingsWindowState& state) {
         RECT client{};
         GetClientRect(state.hwnd, &client);
         const int logicalLeft = ScaleForSettings(state, placement.x);
-        const int contentStart = ScaleForSettings(state, 184);
+        const int contentStart = ScaleForSettings(state, state.navigationWidthLogical + 16);
         const int contentWidth = std::max(1, static_cast<int>(client.right) -
-            ScaleForSettings(state, 184 + 16));
+            ScaleForSettings(state, state.navigationWidthLogical + 32));
         if (logicalLeft - state.scrollX < contentStart ||
             logicalLeft - state.scrollX >= contentStart + contentWidth) {
             ScrollSettingsHorizontalTo(state, logicalLeft - contentStart);
