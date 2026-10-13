@@ -38,86 +38,6 @@ struct ScopedFileHandle {
     }
 };
 
-bool QueryQuickFingerprint(const std::wstring& path, std::uint64_t& fingerprint) {
-    fingerprint = 0u;
-    HANDLE file = CreateFileW(
-        path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0) {
-        CloseHandle(file);
-        return false;
-    }
-    constexpr DWORD kSampleBytes = 64u * 1024u;
-    std::vector<BYTE> buffer(kSampleBytes);
-    std::uint64_t hash = 1469598103934665603ull;
-    const auto mix = [&](const BYTE* data, std::size_t count) {
-        for (std::size_t index = 0; index < count; ++index) {
-            hash ^= static_cast<std::uint64_t>(data[index]);
-            hash *= 1099511628211ull;
-        }
-    };
-    const std::uint64_t fileBytes = static_cast<std::uint64_t>(size.QuadPart);
-    mix(reinterpret_cast<const BYTE*>(&fileBytes), sizeof(fileBytes));
-    DWORD got = 0u;
-    const DWORD headBytes = static_cast<DWORD>(std::min<std::uint64_t>(fileBytes, kSampleBytes));
-    bool ok = true;
-    if (headBytes > 0u) {
-        ok = ReadFile(file, buffer.data(), headBytes, &got, nullptr) != FALSE && got == headBytes;
-        if (ok) mix(buffer.data(), got);
-    }
-    if (ok && fileBytes > kSampleBytes) {
-        LARGE_INTEGER offset{};
-        offset.QuadPart = static_cast<LONGLONG>(fileBytes - std::min<std::uint64_t>(fileBytes, kSampleBytes));
-        ok = SetFilePointerEx(file, offset, nullptr, FILE_BEGIN) != FALSE;
-        if (ok) {
-            got = 0u;
-            const DWORD tailBytes = static_cast<DWORD>(std::min<std::uint64_t>(fileBytes, kSampleBytes));
-            ok = ReadFile(file, buffer.data(), tailBytes, &got, nullptr) != FALSE && got == tailBytes;
-            if (ok) mix(buffer.data(), got);
-        }
-    }
-    CloseHandle(file);
-    if (!ok) return false;
-    fingerprint = hash;
-    return true;
-}
-
-bool ProcessStillRunning(DWORD processId) {
-    if (processId == 0u) return false;
-    HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, processId);
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
-    const DWORD wait = WaitForSingleObject(process, 0u);
-    CloseHandle(process);
-    return wait == WAIT_TIMEOUT;
-}
-
-void CleanupStaleSiblingBackups(const std::filesystem::path& root) {
-    std::error_code error;
-    if (!std::filesystem::is_directory(root, error) || error) return;
-    const std::wstring prefix = L"qiewer_undo_";
-    for (std::filesystem::directory_iterator iterator(root, error), end;
-         !error && iterator != end; iterator.increment(error)) {
-        if (!iterator->is_regular_file(error) || error) continue;
-        const std::wstring name = iterator->path().filename().wstring();
-        if (name.rfind(prefix, 0u) != 0u) continue;
-        const std::size_t pidEnd = name.find(L'_', prefix.size());
-        if (pidEnd == std::wstring::npos) continue;
-        const std::wstring pidText = name.substr(prefix.size(), pidEnd - prefix.size());
-        wchar_t* parseEnd = nullptr;
-        const unsigned long parsed = wcstoul(pidText.c_str(), &parseEnd, 10);
-        if (!parseEnd || *parseEnd != L'\0' || parsed == 0ul ||
-            parsed > std::numeric_limits<DWORD>::max()) {
-            continue;
-        }
-        const DWORD ownerPid = static_cast<DWORD>(parsed);
-        if (ownerPid == GetCurrentProcessId() || ProcessStillRunning(ownerPid)) continue;
-        DeleteFileW(iterator->path().c_str());
-    }
-}
-
 std::wstring UniqueBackupLeaf() {
     static std::atomic<std::uint64_t> sequence{0u};
     return std::wstring(L"qiewer_undo_") +
@@ -292,88 +212,107 @@ FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(
     const std::wstring& fallbackUndoRoot,
     const FileIdentityRecord* expectedIdentity) {
     FileCommitBackupResult result;
-    if (source.empty() || GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        result.error = L"源文件不存在，无法建立撤销备份。";
-        return result;
-    }
-    const FileIdentityRecord identity = QueryFileIdentity(source);
-    if (!identity.valid) {
-        result.error = L"无法确认源文件身份，未建立撤销备份。";
-        return result;
-    }
-    if (expectedIdentity && expectedIdentity->valid &&
-        !SameFileIdentity(*expectedIdentity, identity)) {
-        result.error = L"原文件已变化，未建立撤销备份。";
+    if (source.empty()) {
+        result.error = L"源文件路径无效，未建立撤销备份。";
         return result;
     }
 
-    std::uint64_t fingerprint = 0u;
-    const bool haveFingerprint = QueryQuickFingerprint(source, fingerprint);
-    const auto verifyTransition = [&](const std::wstring& backup) {
-        const FileIdentityRecord after = QueryFileIdentity(source);
-        if (!SameFileIdentityIgnoringChangeTime(identity, after)) {
-            DeleteFileW(backup.c_str());
+    // Deny write and delete sharing for the lifetime of the physical copy.
+    // Any already-open writer makes this open fail rather than producing a
+    // mutable or torn Undo checkpoint. The read lease also pins the pathname.
+    ScopedFileHandle sourceHandle(CreateFileW(
+        source.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (sourceHandle.value == INVALID_HANDLE_VALUE) {
+        result.error = Win32ErrorText(
+            L"无法独占读取源文件（可能正在被其他程序编辑），未建立撤销备份。Windows 错误代码：",
+            GetLastError());
+        return result;
+    }
+    const FileIdentityRecord identity = QueryFileHandleIdentity(sourceHandle.value);
+    if (!identity.valid || !identity.hasStableFileId ||
+        (expectedIdentity && expectedIdentity->valid &&
+         !SameFileIdentity(*expectedIdentity, identity))) {
+        result.error = L"无法确认未变化的源文件身份，未建立撤销备份。";
+        return result;
+    }
+
+    const auto tryIndependentCopy = [&](const std::filesystem::path& directory) {
+        // Keep space available for unrelated user/system writes. This is only
+        // a preflight reserve, not a substitute for handling ERROR_DISK_FULL.
+        constexpr std::uint64_t kFreeSpaceReserve = 128ull * 1024ull * 1024ull;
+        ULARGE_INTEGER freeBytes{};
+        if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr) ||
+            identity.fileSize > (std::numeric_limits<std::uint64_t>::max)() - kFreeSpaceReserve ||
+            freeBytes.QuadPart < identity.fileSize + kFreeSpaceReserve) {
+            result.error = L"磁盘可用空间不足以安全创建独立撤销副本（需为其他写入预留空间）。";
             return false;
         }
-        if (haveFingerprint) {
-            std::uint64_t afterFingerprint = 0u;
-            if (!QueryQuickFingerprint(source, afterFingerprint) || afterFingerprint != fingerprint) {
-                DeleteFileW(backup.c_str());
-                return false;
+        const std::wstring backupLeaf = UniqueBackupLeaf();
+        const std::wstring ready = (directory / backupLeaf).wstring();
+        const std::wstring partial = ready + L".partial";
+        if (!CopyFileW(source.c_str(), partial.c_str(), TRUE)) {
+            const DWORD error = GetLastError();
+            // ERROR_FILE_EXISTS means the path belongs to someone else.
+            if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) {
+                DeleteFileW(partial.c_str());
             }
+            result.error = Win32ErrorText(L"无法创建独立撤销副本。Windows 错误代码：", error);
+            return false;
         }
-        result.backupPath = backup;
-        result.sourceIdentity = after;
+
+        const FileIdentityRecord copyIdentity = QueryFileIdentity(partial);
+        const FileIdentityRecord sourceAfter = QueryFileHandleIdentity(sourceHandle.value);
+        const FileIdentityRecord pathAfter = QueryFileIdentity(source);
+        const bool valid = copyIdentity.valid && copyIdentity.hasStableFileId &&
+            copyIdentity.fileSize == identity.fileSize &&
+            !SameStableFileObject(copyIdentity, identity) &&
+            SameFileIdentity(identity, sourceAfter) &&
+            SameFileIdentity(identity, pathAfter);
+        if (!valid) {
+            DeleteFileW(partial.c_str());
+            result.error = L"复制期间源文件或撤销副本身份无法验证，未建立撤销备份。";
+            return false;
+        }
+
+        // Publish only a fully copied, independently identified checkpoint.
+        // No replace flag: never overwrite an existing backup or other file.
+        if (!MoveFileExW(partial.c_str(), ready.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            const DWORD error = GetLastError();
+            DeleteFileW(partial.c_str());
+            result.error = Win32ErrorText(L"无法发布独立撤销副本。Windows 错误代码：", error);
+            return false;
+        }
+        result.backupPath = ready;
+        result.sourceIdentity = sourceAfter;
+        result.error.clear();
         return true;
     };
 
     const std::filesystem::path sourceFolder = std::filesystem::path(source).parent_path();
     const std::filesystem::path siblingRoot = sourceFolder / L".qiewer_undo";
-    std::error_code siblingError;
-    const bool createdSiblingRoot = std::filesystem::create_directory(siblingRoot, siblingError);
-    siblingError.clear();
-    const bool siblingRootIsDirectory = std::filesystem::is_directory(siblingRoot, siblingError);
-    if (!siblingError && siblingRootIsDirectory) {
-        CleanupStaleSiblingBackups(siblingRoot);
+    std::error_code directoryError;
+    const bool createdSiblingRoot = std::filesystem::create_directory(siblingRoot, directoryError);
+    directoryError.clear();
+    if (std::filesystem::is_directory(siblingRoot, directoryError) && !directoryError) {
         if (createdSiblingRoot) {
             const DWORD attributes = GetFileAttributesW(siblingRoot.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_HIDDEN) == 0u) {
                 SetFileAttributesW(siblingRoot.c_str(), attributes | FILE_ATTRIBUTE_HIDDEN);
             }
         }
-        const std::filesystem::path sibling = siblingRoot / UniqueBackupLeaf();
-        if (CreateHardLinkW(sibling.c_str(), source.c_str(), nullptr)) {
-            if (verifyTransition(sibling.wstring())) return result;
-            result.error = L"建立撤销备份后检测到源文件变化。";
-            return result;
-        }
-        if (createdSiblingRoot) {
-            std::error_code cleanupError;
-            std::filesystem::remove(siblingRoot, cleanupError);
-        }
+        if (tryIndependentCopy(siblingRoot)) return result;
     }
 
-    if (fallbackUndoRoot.empty()) {
-        result.error = L"当前文件系统不支持快速撤销备份。";
-        return result;
+    // A fallback root may be on another volume. Its backup is still a real
+    // copy, never a hard link. The exclusive source lease remains held.
+    if (!fallbackUndoRoot.empty()) {
+        const std::filesystem::path fallbackRoot(fallbackUndoRoot);
+        std::error_code fallbackError;
+        std::filesystem::create_directories(fallbackRoot, fallbackError);
+        if (!fallbackError && tryIndependentCopy(fallbackRoot)) return result;
     }
-    const std::filesystem::path root(fallbackUndoRoot);
-    std::error_code error;
-    std::filesystem::create_directories(root, error);
-    if (error) {
-        result.error = L"无法创建撤销备份目录。";
-        return result;
-    }
-    const std::filesystem::path output = root /
-        (std::filesystem::path(source).filename().wstring() + L"." + UniqueBackupLeaf());
-    if (!CopyFileW(source.c_str(), output.c_str(), FALSE)) {
-        result.error = Win32ErrorText(L"无法复制撤销备份，Windows 错误代码：", GetLastError());
-        return result;
-    }
-    if (!verifyTransition(output.wstring())) {
-        result.error = L"建立撤销备份后检测到源文件变化。";
-        return result;
-    }
+    if (result.error.empty()) result.error = L"无法为当前文件建立独立撤销备份。";
     return result;
 }
 

@@ -49,6 +49,33 @@ int main() {
     assert(backup.Succeeded());
     assert(std::filesystem::exists(backup.backupPath));
     assert(ReadBytes(backup.backupPath) == "before");
+    const auto backupIdentity = fasticc::QueryFileIdentity(backup.backupPath);
+    const auto sourceIdentity = fasticc::QueryFileIdentity(source.wstring());
+    assert(backupIdentity.valid && backupIdentity.hasStableFileId);
+    assert(sourceIdentity.valid && sourceIdentity.hasStableFileId);
+    assert(backupIdentity.volumeSerialNumber != sourceIdentity.volumeSerialNumber ||
+           backupIdentity.fileIndex != sourceIdentity.fileIndex);
+
+    // An already-open writer must block creation instead of allowing a
+    // checkpoint that the writer can mutate via the original file object.
+    const std::filesystem::path writerSource = root / L"writer-source.bin";
+    WriteBytes(writerSource, "protected-content");
+    HANDLE writer = CreateFileW(
+        writerSource.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    assert(writer != INVALID_HANDLE_VALUE);
+    const auto writerIdentity = fasticc::QueryFileIdentity(writerSource.wstring());
+    auto rejected = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        writerSource.wstring(), fallbackUndo.wstring(), &writerIdentity);
+    assert(!rejected.Succeeded());
+    assert(ReadBytes(writerSource) == "protected-content");
+    CloseHandle(writer);
+    auto afterWriterClosed = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        writerSource.wstring(), fallbackUndo.wstring(), &writerIdentity);
+    assert(afterWriterClosed.Succeeded());
+    fasticc::FileCommitTransaction::DeleteUndoCheckpoint(afterWriterClosed.backupPath);
+
 
     const std::filesystem::path staged = root / L"staged.bin";
     WriteBytes(staged, "after");
