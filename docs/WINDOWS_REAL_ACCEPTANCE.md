@@ -73,17 +73,29 @@ This document is the current real-machine acceptance contract for host-state, in
 - Save, save copy and exit-after-save behavior.
 - Trigger a new recipe preview before a previous preview completes; verify only the current result commits.
 - Close the app during preview/save and verify worker cleanup.
-- Enter Edit repeatedly with UI animations enabled: the left rail background and its five buttons must move as one visual; button text/icons must never precede the panel or pop in late.
+- Enter and exit Edit repeatedly with UI animations enabled: artwork interpolates between its retained browse rectangle and editor Fit with cubic ease-out. Exit reverses entry; no late preparation may replace the exit frame. Rail buttons appear with their panel.
+- Move over each visible Compare pane without clicking: pane-local shortcuts target the hovered pane; captured drag keeps its existing owner, and synchronized operations retain their explicit policy.
+- In Split mode, type multi-digit row/column counts, collapse/reveal the toolbar, and Delete a hovered cut boundary. Native text Delete remains text editing and revealed inputs retain an opaque background.
 - Hold `D` in Edit or Compare: show the black-to-white difference heatmap and restore the image on key-up.
 - Press `H` in browse or compare: hide or restore the format label and file information; close and reopen Qiewer to confirm the last hidden state remains. Thumbnail browser labels, badges and tooltips remain unchanged.
-- Press `C` while browsing a raster image: enter Edit crop/scale; confirming and saving, or exiting, returns to browsing.
+- Press `C` while browsing a raster image: enter lightweight crop without Full rail, Inspector, History or bottom toolbar; preserve the browse camera and create no initial crop box. Enter without a selection does not save. Confirm retains 1x crop and the existing OneShot commit.
+- Enter Quick C with same-source dirty edits, then Escape: unconfirmed crop is cancelled, and save/discard/cancel confirmation protects the existing Session. Cancelling exit must preserve its prior edits/history and Quick presentation.
+- Press `O` while browsing JPEG/PNG: it must not launch optimization or create a quick-edit session. Full editor Auto Optimize retains its existing admission, analysis, preview and save behavior.
+- Open Full explicitly or promote Quick: preserve source/history, lazily create Full controls, reject promotion during save/commit, and test Ctrl+Z during OneShot. No second commit or Session Undo may consume the same key.
+- Exercise the continuous fixed frame (56 DIP left rail, 320 DIP right Inspector, no footer) at 100/150/200% DPI, narrow and low windows. The two full-height sides touch the client edges; the central image opening remains stable across tool/content changes. Fit uses that opening; 100%/custom zoom/pan must not jump. Scrolled-out controls must not retain focus or input; History/original/difference and every original tool option remain reachable.
 - Press `Ctrl+H`: toggle all edit effects off for original inspection; press again to restore the exact edited preview without changing history/dirty state.
 
 ## G. PSD Quick Edit / AI Element Edit
 
 - Open real PSD/PSB samples in PSD Quick Edit.
 - Open real AI samples in AI Element Edit.
-- Verify editor chrome/layout consistency, fit/content actions, render visibility and return to viewer.
+- Verify editor chrome/layout consistency, actual button hover, shared icon scale, fit/content actions, render visibility and animated return to viewer. The CMYK PSB editor must display the real merged composite instead of its embedded thumbnail.
+- Verify raster/PSD/PSB/AI entry shrinks the retained browse rectangle into editor Fit with ease-out; animation-disabled entry settles immediately.
+- Verify the fixed left icon rail and right Inspector leave a full-height central opening, with no bottom footer; grouped native menus retain file/edit/view commands.
+- Verify history is initially present at the Inspector bottom, divider dragging changes its height, and header collapse preserves document/history state.
+- With committed edits and with focus inside native fields/buttons, verify Esc/close warns about unsaved work and Cancel retains the workspace; IME composition retains its own Esc handling.
+- Verify PSD Layers/properties upper/lower Inspector, pending text confirmation, image name/instance information and property scrolling. Compact menus must retain render-as-image-and-edit and container actions alongside original/copy save and export.
+- Verify AI page navigation, Single Color/Color Cluster, scrollable properties and 1x/2x/4x export scale remain reachable. Indexing/count text observes the current page's adopted snapshot and cannot claim complete indexing from selection count.
 - Repeat enter/exit and resize/DPI changes; check for blank canvas, stale child windows, residual controls or crashes.
 
 ## H. OCR

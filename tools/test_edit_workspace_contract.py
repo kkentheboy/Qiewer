@@ -37,16 +37,49 @@ for retired_from_tools in ('kOperationCrop', 'kOperationInvert', 'kOperationReda
 # Edit workspace owns five tool states, top options and session-level bottom controls.
 for token in ('L"自动优化"', 'L"颜色调整"', 'L"裁剪"', 'L"抠像"', 'L"批注打码"'):
     assert token in body('void EnsureEditorWorkspaceControls()', 'void CreateToolbarButtons()'), token
-for token in ('L"退出"', 'L"保存"', 'L"保存副本"', 'L"撤回"', 'L"重做"'):
-    assert token in body('void EnsureEditorWorkspaceControls()', 'void CreateToolbarButtons()'), token
+editor_controls = body('void EnsureEditorWorkspaceControls()', 'void CreateToolbarButtons()')
+for token in ('L"保存"', 'L"保存副本"', 'L"撤回"', 'L"重做"'):
+    assert token in editor_controls, token
+# Exit/recovery are shared lazy controls; their text/IDs remain explicit in
+# the helper so this contract still covers the actual Full-only HWND boundary.
+assert 'EnsureEditorExitControl();' in editor_controls
+assert 'EnsureEditorRecoveryControl();' in editor_controls
+assert 'CreateOwnerButton(L"退出", kEditorExit' in VIEWER_APP_IMPL
 for token in ('L"曝光 0.0"', 'L"对比 0"', 'L"高光 0"', 'L"阴影 0"', 'L"色温 0"',
               'L"色调 0"', 'L"饱和 0"', 'L"H 0"', 'L"S 0"', 'L"L 0"', 'L"反相"'):
     assert token in MAIN, token
-assert 'const float top = static_cast<float>(client.top) + UiF(14.0f);' in VIEWER_APP_IMPL
+# Full editor geometry is now derived by the shared pure layout helper.  Keep
+# the contract tied to the owner-visible surfaces rather than the retired
+# hard-coded top/width equations.
+assert 'BuildEditorShellLayout' in VIEWER_APP_IMPL
+assert 'CurrentEditorShellLayout().rail' in VIEWER_APP_IMPL
+assert 'FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport)' in VIEWER_APP_IMPL
 assert 'const WorkspaceSurface surface = ActiveWorkspaceSurface();' in MAIN
 assert 'surface == WorkspaceSurface::AdvancedPreview' in MAIN
-assert ('case WorkspaceSurface::Edit: mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN or 'spec.mode = fasticc::ToolbarLayoutMode::Edit;' in MAIN)
+assert ('spec.mode = FullEditorVisible() ? fasticc::ToolbarLayoutMode::Edit : '
+        'fasticc::ToolbarLayoutMode::QuickOverlay;' in MAIN)
 assert 'surface == WorkspaceSurface::Edit ||' not in body('bool ToolbarCursorAutoHideEligible() const noexcept', 'bool ToolbarInteractionOwnsFocusOrCapture() const')
+
+# Ready native editors own the footer. Keep the host exit only during PSD prepare
+# so resize/state refresh cannot resurrect a second overlapping exit command.
+footer_owner = body('bool ExternalEditorOwnsFooter() const noexcept', 'fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const')
+assert 'AiElementEditActive()' in footer_owner
+assert '(PsdQuickEditActive() && !psdQuickEditPendingReady_)' in footer_owner
+quick_layout = MAIN[MAIN.index('if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {'):]
+quick_layout = quick_layout[:quick_layout.index('if (toolbarMode == fasticc::ToolbarLayoutMode::Ocr) {')]
+assert 'show(editorExitButton_, hostExitVisible)' in quick_layout
+assert 'hostExitVisible = !ExternalEditorOwnsFooter()' in quick_layout
+assert 'if (hostExitVisible && editorExitButton_' in quick_layout
+assert 'if (!ExternalEditorOwnsFooter()) add(kEditorExit);' in MAIN
+ready = body('case qiewer::psdedit::kMessageQuickEditReady:', 'case qiewer::psdedit::kMessageQuickEditClosed:')
+assert 'SetWindowPos(editorExitButton_' not in ready
+ai_enter = body('void EnterAiElementEdit()', 'void HandleAiPhotoshopSend(')
+assert 'SetWindowPos(editorExitButton_' not in ai_enter
+psd_enter = body('void EnterPsdQuickEdit()', 'void ShowImageContextMenu(')
+assert 'psdQuickEditPendingReady_ = true;' in psd_enter
+assert 'SetWindowPos(editorExitButton_' in psd_enter
+assert 'qiewer::psdedit::RequestClose(psdQuickEditWindow_)' in MAIN
+assert 'qiewer::aiedit::RequestClose(aiElementEditWindow_)' in MAIN
 
 # State engine: original + independent non-destructive states and shared state history.
 for token in ('AutoOptimizeState autoOptimize', 'ColorAdjustmentState color', 'MaskState mask',
@@ -68,7 +101,7 @@ switch = body('void DeactivateEditorTool(', 'void SelectEditTool(')
 assert 'ConfirmEditorCrop' not in switch and 'Checkpoint(' not in switch
 assert 'CancelEditorTransientAction();' in switch
 assert 'ApplyEditRecipe' not in switch and 'SaveRenderedRecipeResult' not in switch
-assert 'bool ConfirmEditorCrop()' in MAIN and 'void CancelEditorCrop()' in MAIN
+assert 'bool ConfirmEditorCrop()' in MAIN and 'void CancelEditorCrop(' in MAIN
 assert ('ConfirmEditorCrop(); return;' in MAIN or 'ConfirmEditorCrop();' in MAIN)
 assert 'editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN
 assert 'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN
@@ -166,13 +199,12 @@ if 'void HandleEditWorkspaceKeyRoute(' in MAIN:
 else:
     keys = body('if (editWorkspaceRuntime_.Active()) {', 'if (!colorSamplerActive_ && !ocrOverlay_.UsesSplitWorkspace() && HandleThumbnailKey(key))')
 assert "if (!control && key == 'C') { SelectEditTool(fasticc::EditTool::CropTransform); return; }" in keys
-assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace()')
-assert 'void EnterQuickAutoOptimize()' in MAIN
+assert 'void EnterQuickCrop()' in MAIN and 'SelectEditTool(fasticc::EditTool::CropTransform);' in body('void EnterQuickCrop()', 'bool EnterEditWorkspace(')
+assert 'QuickAutoOptimize' not in MAIN
 shortcut_policy = (ROOT / 'src/settings.h').read_text(encoding='utf-8-sig')
-assert "binding == MakeShortcutBinding('O')" in shortcut_policy and 'ShortcutAction::QuickAutoOptimize' in shortcut_policy
+assert "binding == MakeShortcutBinding('O')" not in shortcut_policy and 'QuickAutoOptimize' not in shortcut_policy
 assert "binding == MakeShortcutBinding('C')" in shortcut_policy and 'ShortcutAction::QuickCrop' in shortcut_policy
 assert 'case Action::QuickCrop: EnterQuickCrop();' in MAIN
-assert 'case Action::QuickAutoOptimize: EnterQuickAutoOptimize();' in MAIN
 if 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN:
     assert 'if (HandleConfiguredNormalShortcut(key)) return;' in MAIN
     normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
@@ -182,24 +214,25 @@ else:
     normal_input = body('void HandleKey(WPARAM key)', 'void StartClearCachesAsync')
     assert normal_input.index('if (HandleConfiguredBrowseShortcut(key, routeOwner)) return;') < normal_input.index('const auto fallback')
 assert 'QueueQuickEditSaveAndExit(QuickEditAction::Crop)' in MAIN
-assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' in MAIN
+assert 'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' not in MAIN
 # Auto Optimize admission is intentionally narrow: JPEG/PNG only and <= 30MP.
 assert 'kAutoOptimizeMaximumPixels = 30ull * 1000ull * 1000ull' in MAIN
 assert 'bool CurrentAutoOptimizeEligible(std::wstring* reason = nullptr) const' in MAIN
-eligibility = body('bool CurrentAutoOptimizeEligible(', 'void EnterQuickAutoOptimize()')
+eligibility = body('bool CurrentAutoOptimizeEligible(', 'void BeginEditWorkspacePresentationBarrier()')
 for token in ('L".jpg"', 'L".jpeg"', 'L".png"', 'kAutoOptimizeMaximumPixels',
               'L"自动优化仅支持 JPG/PNG 图片"', 'L"自动优化仅支持 30MP 以内的 JPG/PNG 图片（当前 "'):
     assert token in eligibility, token
-quick_auto = body('void EnterQuickAutoOptimize()', 'bool EnterEditWorkspace()')
-assert 'CurrentAutoOptimizeEligible(&reason)' in quick_auto and 'ShowToast(reason, 2600u)' in quick_auto
 select_tool = body('void SelectEditTool(', 'void ClearEditBrowseFrameSnapshot()')
 assert 'tool == fasticc::EditTool::AutoOptimize' in select_tool
 assert 'CurrentAutoOptimizeEligible(&reason)' in select_tool
 assert ('SetControlEnabledIfChanged(editorToolAutoButton_, interactive && autoOptimizeEligible);' in MAIN or 'add(kEditorToolAutoOptimize, interactive && CurrentAutoOptimizeEligible(nullptr));' in MAIN)
-entry = body('bool EnterEditWorkspace()', 'void LeaveEditWorkspaceNow()')
+entry = body('bool EnterEditWorkspace(', 'void LeaveEditWorkspaceNow()')
 assert 'BeginToolbarContentTransition()' not in entry
 assert 'BeginEditWorkspacePresentationBarrier();' in entry
 assert 'CommitEditWorkspacePresentationBarrier();' in entry
+assert 'bool quickOverlay = false' in entry
+assert 'EditorPresentation::QuickOverlay' in entry
+assert 'if (!quickOverlay && !FullEditorVisible()) return PromoteQuickEditor();' in entry
 assert 'kEditWorkspaceEnterVisualDurationMs = 200' in MAIN
 assert 'kOperationCrop' not in MAIN
 # Legacy ConfirmCrop is retained only as the Custom Compression crop authority.
@@ -207,7 +240,7 @@ legacy_crop = body('void ConfirmCrop()', 'void UpdateChromaControlTexts()')
 assert 'workspaceMode_ != WorkspaceMode::Crop' in legacy_crop
 assert '!customCompressionCrop_' in legacy_crop
 assert 'ConfirmEditorCrop();' not in legacy_crop
-editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop()')
+editor_crop = body('bool ConfirmEditorCrop()', 'void CancelEditorCrop(')
 assert 'next.scale = 1.0;' in editor_crop
 assert 'ReadCropScaleFactor' not in editor_crop
 assert 'ConfirmLargeCropScalePrompt' not in editor_crop

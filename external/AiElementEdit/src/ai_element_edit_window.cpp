@@ -35,6 +35,7 @@ namespace qiewer::aiedit {
 namespace {
 
 constexpr wchar_t kClassName[] = L"QiewerAiElementEditWorkspace";
+HWND g_workspaceHwnd = nullptr;
 constexpr int kIdTree = 1101;
 constexpr int kIdClose = 1102;
 constexpr int kIdExport = 1103;
@@ -70,6 +71,11 @@ constexpr int kIdZoom100 = 1132;
 constexpr int kIdSelectionCount = 1133;
 constexpr int kIdExportGroupChildren = 1134;
 constexpr int kIdFitArtwork = 1135;
+constexpr int kIdPropertyScroll = 1136;
+constexpr int kIdMoreCommands = 1137;
+constexpr UINT_PTR kTimerEntryAnimation = 2105;
+constexpr UINT_PTR kTimerExitAnimation = 2106;
+constexpr UINT_PTR kOwnerDrawButtonHoverSubclassId = 2;
 constexpr UINT_PTR kTimerHiResPreview = 2101;
 constexpr UINT_PTR kTimerColorApply = 2102;
 constexpr UINT_PTR kTimerTreeFilter = 2103;
@@ -237,6 +243,11 @@ struct WorkspaceState {
     std::wstring path;
     std::uint64_t generation = 0;
     bool forceClose = false;
+    bool closeAnimate = true;
+    bool closing = false;
+    bool exitAnimationActive = false;
+    RECT exitAnimationStartRect{};
+    ULONGLONG exitAnimationStartedAt = 0u;
     bool windowOwnsState = false;
     bool opened = false;
     ULONGLONG loadingStartedAt = 0u;
@@ -328,6 +339,18 @@ struct WorkspaceState {
     HWND zoom100Button = nullptr;
     HWND exportGroupChildrenButton = nullptr;
     HWND selectionCount = nullptr;
+    HWND propertyScrollBar = nullptr;
+    HWND moreCommandsButton = nullptr;
+    HWND hoveredOwnerDrawButton = nullptr;
+    editorshell::InspectorSplit inspectorSplit{};
+    int historyHeight = editorshell::kHistoryHeight;
+    int historyScroll = 0;
+    bool historyCollapsed = false;
+    bool historyDividerDragging = false;
+    ULONGLONG entryAnimationStartedAt = 0u;
+    bool animateEntry = true;
+    int propertyScroll = 0;
+    int propertyScrollMaximum = 0;
     HWND exposureLabel = nullptr;
     HWND contrastLabel = nullptr;
     HWND saturationLabel = nullptr;
@@ -363,6 +386,7 @@ WorkspaceState* State(HWND hwnd) {
 }
 
 void Layout(WorkspaceState& s);
+void TrackOwnerDrawButton(WorkspaceState& s, HWND button) noexcept;
 void InvalidateCanvasOnly(const WorkspaceState& s);
 void EnsureSelectionVisible(WorkspaceState& s);
 
@@ -728,6 +752,7 @@ void RebuildElementIndex(WorkspaceState& s) {
 void SetVisible(HWND h, bool visible) {
     if (!h) return;
     if ((IsWindowVisible(h) != FALSE) == visible) return;
+    if (!visible && GetFocus() == h) SetFocus(GetParent(h));
     ShowWindow(h, visible ? SW_SHOWNA : SW_HIDE);
 }
 
@@ -825,6 +850,7 @@ void UpdateButtons(WorkspaceState& s) {
     for (HWND h : {s.colorValueEdit, s.colorFormatCombo, s.colorSwatchButton, s.opacity,
                    s.clusterRange, s.resetButton}) EnableWindow(h, hasEditableColor && !s.busy);
     UpdateSelectionCount(s);
+    if (s.hwnd) InvalidateRect(s.hwnd,&s.rightPanelRect,FALSE);
 }
 
 void SetTreeCheck(HWND tree, HTREEITEM item, bool checked) {
@@ -1186,7 +1212,8 @@ void BuildTree(WorkspaceState& s) {
         L" / " + std::to_wstring(s.snapshot.pages.size());
     SetWindowTextW(s.pageLabel,pageText.c_str());
     if (s.elementsTitle) {
-        const std::wstring title=truncated ? L"图层 / 分组 · 按需加载" : L"图层 / 分组";
+        const std::wstring title = s.indexingElements ? L"正在索引元素…" :
+            L"当前页已观察 " + std::to_wstring(page->elements.size()) + L" 项" + (truncated ? L" · 按需加载" : L"");
         SetWindowTextW(s.elementsTitle,title.c_str());
     }
     SyncColorControls(s);
@@ -1369,6 +1396,7 @@ void SwitchToolMode(WorkspaceState& s, ToolMode mode) {
     }
     FlushPendingColorEdit(s);
     if (s.toolMode == ToolMode::ColorCluster && mode != ToolMode::ColorCluster) ClearClusterSession(s);
+    s.propertyScroll = 0;
     ApplyToolMode(s, mode);
     if (mode == ToolMode::ColorCluster) BeginClusterSession(s);
     if (mode == ToolMode::SingleColor || mode == ToolMode::ColorCluster) SyncColorControls(s);
@@ -1466,67 +1494,45 @@ void Layout(WorkspaceState& s) {
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW);
         }
     };
+    std::vector<std::pair<HWND, bool>> visibility;
+    const auto setVisible = [&visibility](HWND control, bool visible) {
+        if (!control) return;
+        for (auto& item : visibility) {
+            if (item.first == control) { item.second = visible; return; }
+        }
+        visibility.emplace_back(control, visible);
+    };
     // Author the workspace in 96-DPI logical units, exactly like Qiewer's main
     // UI, and convert once at the HWND boundary. This keeps AI editor controls
     // readable and aligned on 150-250% / 4K displays.
     const int w = std::max(1, MulDiv(clientW, 96, static_cast<int>(dpi)));
     const int h = std::max(1, MulDiv(clientH, 96, static_cast<int>(dpi)));
-    const int margin = editorshell::kMargin;
+    const int bottomH = editorshell::kBottomPanelHeight;
+    const int bottomY = std::max(0, h - bottomH);
 
-    // Artwork remains the unchanged host canvas; editor surfaces float above it.
-    s.canvasRect = RECT{0, 0, clientW, clientH};
+    // The canvas is the hollow middle of one contiguous editor shell. Keep the
+    // three fixed sides in the same coordinate space as the child HWNDs so Fit,
+    // hit testing, preview requests, and invalidation all avoid the docked
+    // chrome rather than merely painting over it.
+    constexpr int leftW = editorshell::kRailWidth;
+    const int rightW = std::min(editorshell::kInspectorWidth,
+        std::max(160, w - leftW - 1));
+    const int leftX = 0;
+    const int rightX = std::max(leftW + 1, w - rightW);
+    s.canvasRect = makeRect(leftX + leftW, 0, rightX, bottomY);
 
     const bool colorMode = s.toolMode == ToolMode::SingleColor || s.toolMode == ToolMode::ColorCluster;
-    // Keep one stable contextual surface for every tool. Shrinking this panel
-    // when leaving a colour tool exposed stale child-control pixels outside the
-    // new narrow rect and made the toolbar appear broken and misaligned.
-    const int topW = std::min(820, std::max(360, w - margin * 2));
-    const int topX = std::max(margin, (w - topW) / 2);
-    const int topY = margin;
-    s.topPanelRect = makeRect(topX, topY, topX + topW, topY + editorshell::kTopPanelHeight);
+    // Properties are projected into the lower inspector, using the same
+    // native controls and the existing color/transform owners.
+    s.topPanelRect = RECT{};
+    for (HWND control : {s.prevButton, s.pageLabel, s.nextButton, s.adjustmentTitle,
+            s.colorSwatchButton, s.colorValueEdit, s.colorFormatCombo, s.opacityLabel,
+            s.opacity, s.clusterLabel, s.clusterRange, s.resetButton, s.scaleCombo,
+            s.exposureLabel, s.contrastLabel, s.saturationLabel, s.hueLabel,
+            s.exposure, s.contrast, s.saturation, s.hue}) setVisible(control, false);
 
-    const bool compactColor = colorMode && topW < 720;
-    SetVisible(s.prevButton, !compactColor);
-    SetVisible(s.pageLabel, !compactColor);
-    SetVisible(s.nextButton, !compactColor);
-    move(s.prevButton, topX + 10, topY + 9, 30, 32, TRUE);
-    move(s.pageLabel, topX + 45, topY + 13, 86, 24, TRUE);
-    move(s.nextButton, topX + 136, topY + 9, 30, 32, TRUE);
-    const int titleX = compactColor ? topX + 10 : topX + 174;
-    const int titleW = compactColor ? 96 : 96;
-    move(s.adjustmentTitle, titleX, topY + 13, titleW, 24, TRUE);
-
-    const int resetW = 48;
-    const int colorStart = compactColor ? topX + 112 : topX + 278;
-    const int colorRight = topX + topW - 10 - resetW - 6;
-    const int usable = std::max(70, colorRight - colorStart);
-    const bool clusterMode = s.toolMode == ToolMode::ColorCluster;
-    const int clusterW = clusterMode ? std::clamp(usable / 4, 72, 118) : 0;
-    const int formatW = std::clamp(usable / 5, 62, 78);
-    const int swatchW = 28;
-    const int opacityW = std::clamp(usable / 5, 66, 92);
-    const int valueW = std::max(72, usable - swatchW - formatW - opacityW - clusterW - 24);
-    int cx = colorStart;
-    move(s.colorSwatchButton, cx, topY + 10, swatchW, 30, TRUE); cx += swatchW + 5;
-    move(s.colorValueEdit, cx, topY + 9, valueW, 28, TRUE); cx += valueW + 5;
-    move(s.colorFormatCombo, cx, topY + 9, formatW, 220, TRUE); cx += formatW + 5;
-    move(s.opacityLabel, cx, topY + 2, opacityW, 16, TRUE);
-    move(s.opacity, cx, topY + 19, opacityW, 24, TRUE); cx += opacityW + 5;
-    move(s.clusterLabel, cx, topY + 2, clusterW, 16, TRUE);
-    move(s.clusterRange, cx, topY + 19, clusterW, 24, TRUE);
-    move(s.resetButton, topX + topW - resetW - 10, topY + 9, resetW, 32, TRUE);
-
-    // Legacy tonal controls remain hidden. Keeping the HWNDs preserves existing
-    // adjustment history compatibility without adding a second UI hierarchy.
-    for (HWND hControl : {s.exposureLabel, s.contrastLabel, s.saturationLabel, s.hueLabel,
-                          s.exposure, s.contrast, s.saturation, s.hue}) SetVisible(hControl, false);
-
-    constexpr int leftW = editorshell::kRailWidth;
-    constexpr int leftH = 5 + 4 * editorshell::kToolButtonHeight + 3 * editorshell::kControlGap + 5;
-    const int leftX = margin;
-    const int leftY = std::max(74, (h - leftH) / 2);
-    s.leftPanelRect = makeRect(leftX, leftY, leftX + leftW, leftY + leftH);
-    int ly = leftY + 5;
+    s.leftPanelRect = makeRect(0, 0, leftX + leftW, bottomY);
+    int ly = 5;
     move(s.selectToolButton, leftX + 6, ly, leftW - 12, editorshell::kToolButtonHeight, TRUE);
     ly += editorshell::kToolButtonHeight + editorshell::kControlGap;
     move(s.colorToolButton, leftX + 6, ly, leftW - 12, editorshell::kToolButtonHeight, TRUE);
@@ -1535,15 +1541,57 @@ void Layout(WorkspaceState& s) {
     ly += editorshell::kToolButtonHeight + editorshell::kControlGap;
     move(s.transformToolButton, leftX + 6, ly, leftW - 12, editorshell::kToolButtonHeight, TRUE);
 
-    const int rightW = std::clamp(w / 4, editorshell::kRightPanelMinimumWidth, editorshell::kRightPanelMaximumWidth);
-    const int rightX = std::max(leftX + leftW + 36, w - margin - rightW);
-    const int rightTop = 72;
-    const int rightBottom = std::max(rightTop + 220, h - 76);
-    const int rightH = std::max(220, rightBottom - rightTop);
-    s.rightPanelRect = makeRect(rightX, rightTop, rightX + rightW, rightTop + rightH);
+    const int rightTop = 0;
+    const auto split = editorshell::BuildInspectorSplit(RECT{rightX, rightTop, rightX+rightW, bottomY},
+        s.historyHeight, s.historyCollapsed);
+    s.inspectorSplit = {makeRect(split.upper.left,split.upper.top,split.upper.right,split.upper.bottom),
+        makeRect(split.divider.left,split.divider.top,split.divider.right,split.divider.bottom),
+        makeRect(split.header.left,split.header.top,split.header.right,split.header.bottom),
+        makeRect(split.history.left,split.history.top,split.history.right,split.history.bottom)};
+    const int rightBottom = split.upper.bottom;
+    const int rightH = std::max(1, rightBottom - rightTop);
+    s.rightPanelRect = makeRect(rightX, rightTop, rightX + rightW, bottomY);
     move(s.elementsTitle, rightX + 12, rightTop + 7, rightW - 24, 22, TRUE);
-    move(s.searchEdit, rightX + 12, rightTop + 33, rightW - 24, 28, TRUE);
-    move(s.tree, rightX + 12, rightTop + 67, rightW - 24, std::max(70, rightH - 144), TRUE);
+    move(s.prevButton, rightX + 12, rightTop + 32, 30, 28, TRUE);
+    move(s.pageLabel, rightX + 48, rightTop + 34, rightW - 96, 24, TRUE);
+    move(s.nextButton, rightX + rightW - 42, rightTop + 32, 30, 28, TRUE);
+    for (HWND control : {s.prevButton, s.pageLabel, s.nextButton}) setVisible(control, true);
+    move(s.searchEdit, rightX + 12, rightTop + 66, rightW - 24, 28, TRUE);
+    const int treeHeight = std::max(50, rightH * 2 / 5 - 68);
+    move(s.tree, rightX + 12, rightTop + 100, rightW - 24, treeHeight, TRUE);
+    const int propertyTop = rightTop + 108 + treeHeight;
+    const int propertyBottom = rightBottom - 78;
+    const int propertyViewport = std::max(1, propertyBottom - propertyTop);
+    if (!s.propertyScrollBar)
+        s.propertyScrollBar = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT,
+            0, 0, 0, 0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdPropertyScroll)), s.instance, nullptr);
+    std::vector<std::pair<HWND, int>> properties{{s.adjustmentTitle, 24}};
+    if (colorMode) {
+        properties.insert(properties.end(), {{s.colorSwatchButton, 32}, {s.colorValueEdit, 28},
+            {s.colorFormatCombo, 28}, {s.opacityLabel, 18}, {s.opacity, 24}});
+        if (s.toolMode == ToolMode::ColorCluster)
+            properties.insert(properties.end(), {{s.clusterLabel, 18}, {s.clusterRange, 24}});
+        properties.push_back({s.resetButton, 32});
+    }
+    properties.push_back({s.scaleCombo, 28});
+    properties.push_back({s.status, 48});
+    int propertyContent = 8;
+    for (const auto& row : properties) propertyContent += row.second + 8;
+    s.propertyScrollMaximum = std::max(0, propertyContent - propertyViewport);
+    s.propertyScroll = std::clamp(s.propertyScroll, 0, s.propertyScrollMaximum);
+    int propertyY = propertyTop - s.propertyScroll;
+    for (const auto& [control, height] : properties) {
+        const bool fits = propertyY >= propertyTop && propertyY + height <= propertyBottom;
+        const bool combo = control == s.colorFormatCombo || control == s.scaleCombo;
+        move(control, rightX + 12, propertyY, rightW - 44, combo ? 220 : height, TRUE);
+        setVisible(control, fits);
+        propertyY += height + 8;
+    }
+    move(s.propertyScrollBar, rightX + rightW - 24, propertyTop, 14, propertyViewport, TRUE);
+    setVisible(s.propertyScrollBar, s.propertyScrollMaximum > 0);
+    SCROLLINFO info{sizeof(SCROLLINFO), SIF_RANGE | SIF_PAGE | SIF_POS};
+    info.nMin = 0; info.nMax = propertyContent - 1; info.nPage = propertyViewport; info.nPos = s.propertyScroll;
+    SetScrollInfo(s.propertyScrollBar, SB_CTL, &info, TRUE);
     const int contextActionY = rightTop + rightH - 70;
     const int contextActionW = std::max(76, (rightW - 30) / 2);
     move(s.exportGroupChildrenButton, rightX + 12, contextActionY, contextActionW,
@@ -1552,46 +1600,41 @@ void Layout(WorkspaceState& s) {
          editorshell::kControlHeight, TRUE);
     move(s.selectionCount, rightX + 12, rightTop + rightH - 31, rightW - 24, 22, TRUE);
 
-    constexpr int bottomH = editorshell::kBottomPanelHeight;
-    // Keep the session strip compact. Selection-specific secondary actions live
-    // beside the layer tree; the bottom strip contains only session, view and
-    // primary export actions, matching the normal viewer's visual hierarchy.
-    const int availableBottomW = std::max(1, w - margin * 2);
-    const bool compactBottom = availableBottomW < 620;
-    const int preferredBottomW = compactBottom ? 480 : 640;
-    const int bottomW = std::min(preferredBottomW, availableBottomW);
-    const int bottomX = std::max(margin, (w - bottomW) / 2);
-    const int bottomY = h - margin - bottomH;
-    s.bottomPanelRect = makeRect(bottomX, bottomY, bottomX + bottomW, bottomY + bottomH);
-    SetVisible(s.scaleCombo, !compactBottom);
-    SetVisible(s.exportGroupChildrenButton, true);
-    SetVisible(s.photoshopButton, true);
-    const editorshell::ActionStrip actionStrip = editorshell::AiActionStrip(compactBottom);
-    const int actionStart = bottomX + 10;
-    move(s.closeButton, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::Exit), bottomY + editorshell::kBottomControlInsetY, actionStrip.exitWidth, editorshell::kControlHeight, TRUE);
-    move(s.undoButton, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::Undo), bottomY + editorshell::kBottomControlInsetY, actionStrip.undoWidth, editorshell::kControlHeight, TRUE);
-    move(s.redoButton, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::Redo), bottomY + editorshell::kBottomControlInsetY, actionStrip.redoWidth, editorshell::kControlHeight, TRUE);
-    move(s.fitViewButton, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::FitArtboard), bottomY + editorshell::kBottomControlInsetY, actionStrip.fitArtboardWidth, editorshell::kControlHeight, TRUE);
-    move(s.fitArtworkButton, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::FitArtwork), bottomY + editorshell::kBottomControlInsetY, actionStrip.fitArtworkWidth, editorshell::kControlHeight, TRUE);
-    move(s.zoom100Button, editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::Zoom100), bottomY + editorshell::kBottomControlInsetY, actionStrip.zoom100Width, editorshell::kControlHeight, TRUE);
-    int x = editorshell::ActionSlotX(actionStart, actionStrip, editorshell::ActionSlot::Export);
-    if (!compactBottom) {
-        move(s.scaleCombo, x, bottomY + editorshell::kBottomControlInsetY, 76, 220, TRUE);
-        x += 84;
+    s.bottomPanelRect = RECT{};
+    for (HWND control : {s.exportGroupChildrenButton, s.photoshopButton, s.fitViewButton,
+            s.fitArtworkButton, s.zoom100Button, s.exportButton}) setVisible(control, false);
+    if (!s.moreCommandsButton) {
+        s.moreCommandsButton = CreateWindowExW(0,L"BUTTON",L"更多",WS_CHILD|BS_OWNERDRAW,
+            0,0,0,0,s.hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdMoreCommands)),s.instance,nullptr);
+        TrackOwnerDrawButton(s, s.moreCommandsButton);
     }
-    move(s.exportButton, x, bottomY + editorshell::kBottomControlInsetY,
-         actionStrip.exportWidth, editorshell::kControlHeight, TRUE);
-    SetVisible(s.status, false);
+    SetFont(s.moreCommandsButton,UiFont(s));
+    const HWND actions[]{s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton};
+    int actionY = bottomY - 8 - 4*(editorshell::kToolButtonHeight+editorshell::kControlGap) + editorshell::kControlGap;
+    for (HWND control : actions) {
+        move(control,6,actionY,leftW-12,editorshell::kToolButtonHeight,TRUE);
+        setVisible(control,actionY >= ly+editorshell::kToolButtonHeight+editorshell::kControlGap);
+        actionY += editorshell::kToolButtonHeight+editorshell::kControlGap;
+    }
     if (deferred) EndDeferWindowPos(deferred);
-    ApplyToolMode(s, s.toolMode);
+    for (const auto& [control, visible] : visibility) SetVisible(control, visible);
     // Child controls were positioned with SWP_NOREDRAW. Repaint only their own
-    // bounds and the four chrome panels; never erase/redraw the whole workspace.
-    for (HWND control : {s.prevButton, s.pageLabel, s.nextButton, s.adjustmentTitle,
+    // bounds and the docked frame; never erase/redraw the whole workspace.
+    // Property rows can occupy a previous control's pixels after a tool switch.
+    // Invalidate every visible row, including the newly shown color controls.
+    for (const auto& row : properties) {
+        if (row.first && IsWindowVisible(row.first))
+            RedrawWindow(row.first, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE);
+    }
+    for (HWND control : {s.prevButton, s.pageLabel, s.nextButton,
                          s.selectToolButton, s.colorToolButton, s.clusterToolButton, s.transformToolButton,
                          s.elementsTitle, s.searchEdit, s.tree, s.selectionCount, s.closeButton,
                          s.undoButton, s.redoButton, s.fitViewButton, s.fitArtworkButton, s.zoom100Button,
-                         s.scaleCombo, s.exportButton, s.exportGroupChildrenButton, s.photoshopButton, s.status}) {
-        if (control && IsWindowVisible(control)) RedrawWindow(control, nullptr, nullptr, RDW_INVALIDATE | RDW_NOERASE);
+                         s.exportButton, s.exportGroupChildrenButton, s.photoshopButton, s.propertyScrollBar, s.moreCommandsButton}) {
+        // A resized tree needs its native background erase; other fixed controls
+        // retain the original no-erase repaint to avoid unnecessary flicker.
+        const UINT repaintFlags = RDW_INVALIDATE | (control == s.tree ? RDW_ERASE : RDW_NOERASE);
+        if (control && IsWindowVisible(control)) RedrawWindow(control, nullptr, nullptr, repaintFlags);
     }
     for (const RECT* panel : {&s.topPanelRect, &s.leftPanelRect, &s.rightPanelRect, &s.bottomPanelRect})
         InvalidateRect(s.hwnd, panel, FALSE);
@@ -1614,7 +1657,18 @@ RECT BaseBitmapRect(const WorkspaceState& s) {
     // Illustrator artboard is metadata/fallback only and must not pull the
     // zoom center toward an otherwise empty canvas.
     if (!s.opened && s.hostImageRectValid && s.hostImageRect.right > s.hostImageRect.left &&
-        s.hostImageRect.bottom > s.hostImageRect.top) return s.hostImageRect;
+        s.hostImageRect.bottom > s.hostImageRect.top) {
+        const double sourceW = static_cast<double>(s.hostImageRect.right - s.hostImageRect.left);
+        const double sourceH = static_cast<double>(s.hostImageRect.bottom - s.hostImageRect.top);
+        const double canvasW = static_cast<double>(PositiveInt(RectWidthInt(s.canvasRect)));
+        const double canvasH = static_cast<double>(PositiveInt(RectHeightInt(s.canvasRect)));
+        const double scale = std::min(canvasW / sourceW, canvasH / sourceH);
+        const int width = std::max(1, static_cast<int>(std::lround(sourceW * scale)));
+        const int height = std::max(1, static_cast<int>(std::lround(sourceH * scale)));
+        const int x = s.canvasRect.left + (RectWidthInt(s.canvasRect) - width) / 2;
+        const int y = s.canvasRect.top + (RectHeightInt(s.canvasRect) - height) / 2;
+        return RECT{x, y, x + width, y + height};
+    }
     RECT out = s.canvasRect;
     double sourceW = 0.0;
     double sourceH = 0.0;
@@ -1641,6 +1695,12 @@ RECT BaseBitmapRect(const WorkspaceState& s) {
 }
 
 RECT FitBitmapRect(const WorkspaceState& s) {
+    if (s.exitAnimationActive && s.hostImageRectValid &&
+        s.exitAnimationStartRect.right > s.exitAnimationStartRect.left &&
+        s.exitAnimationStartRect.bottom > s.exitAnimationStartRect.top) {
+        return editorshell::EntryAnimatedRect(
+            s.hostImageRect, s.exitAnimationStartRect, s.exitAnimationStartedAt);
+    }
     const RECT base = BaseBitmapRect(s);
     const double width = static_cast<double>(PositiveInt(RectWidthInt(base))) * s.viewZoom;
     const double height = static_cast<double>(PositiveInt(RectHeightInt(base))) * s.viewZoom;
@@ -1648,7 +1708,9 @@ RECT FitBitmapRect(const WorkspaceState& s) {
     const double cy = (static_cast<double>(base.top) + base.bottom) * 0.5 + s.viewPanY;
     const int left = static_cast<int>(std::lround(cx - width * 0.5));
     const int top = static_cast<int>(std::lround(cy - height * 0.5));
-    return RECT{left, top, left + static_cast<int>(std::lround(width)), top + static_cast<int>(std::lround(height))};
+    return editorshell::EntryAnimatedRect(
+        RECT{left, top, left + static_cast<int>(std::lround(width)), top + static_cast<int>(std::lround(height))},
+        s.hostImageRect, s.entryAnimationStartedAt);
 }
 
 
@@ -2283,7 +2345,7 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
             // state so a raster preview can never masquerade as editable artwork.
             SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(82, 82, 82));
             SelectObject(dc, UiFont(s));
-            RECT messageRect = rc;
+            RECT messageRect = s.canvasRect;
             const bool openTimedOut = s.openWatchdogExpired &&
                 s.openWatchdogExpired->load(std::memory_order_acquire);
             if (!s.canvasError.empty() || openTimedOut) {
@@ -2296,21 +2358,21 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
                 DrawTextW(dc, text.c_str(), -1, &messageRect,
                     DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
             } else {
-                DrawLoadingLogoMark(s, dc, rc);
+                DrawLoadingLogoMark(s, dc, s.canvasRect);
             }
         } else {
             imageRect = FitBitmapRect(s);
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = static_cast<LONG>(s.preview.width);
-        bmi.bmiHeader.biHeight = -static_cast<LONG>(s.preview.height);
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        SetStretchBltMode(dc, HALFTONE);
-        StretchDIBits(dc, imageRect.left, imageRect.top, imageRect.right - imageRect.left, imageRect.bottom - imageRect.top,
-            0, 0, static_cast<int>(s.preview.width), static_cast<int>(s.preview.height), s.preview.bgra.data(), &bmi,
-            DIB_RGB_COLORS, SRCCOPY);
+            BITMAPINFO bmi{};
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = static_cast<LONG>(s.preview.width);
+            bmi.bmiHeader.biHeight = -static_cast<LONG>(s.preview.height);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(dc, HALFTONE);
+            StretchDIBits(dc, imageRect.left, imageRect.top, imageRect.right - imageRect.left, imageRect.bottom - imageRect.top,
+                0, 0, static_cast<int>(s.preview.width), static_cast<int>(s.preview.height), s.preview.bgra.data(), &bmi,
+                DIB_RGB_COLORS, SRCCOPY);
         }
     }
 
@@ -2387,10 +2449,23 @@ void PaintToSurface(WorkspaceState& s, HDC dc) {
         }
     }
 
-    // Panel geometry comes from the same DPI-aware Layout() pass as every child
-    // control, so chrome and controls cannot drift apart at high DPI.
-    for (const RECT panel : {s.topPanelRect, s.leftPanelRect, s.rightPanelRect, s.bottomPanelRect}) {
-        DrawRoundedPanel(s, dc, panel, editorshell::kPanelColor);
+    if (!s.exitAnimationActive) {
+        // Paint one square, contiguous shell around the hollow canvas. Child HWNDs
+        // remain the owners of their controls; this is presentation only.
+        editorshell::DrawDockedFrame(dc, rc, s.canvasRect);
+        const float scale = static_cast<float>(WorkspaceDpi(s.hwnd))/96.0f;
+        editorshell::DrawHistoryPane(dc,s.inspectorSplit,s.uiFont,s.historyCollapsed,
+            static_cast<int>(s.history.size()+1),static_cast<int>(s.historyCursor),s.historyScroll,scale,
+            [&s](int i) -> std::wstring {
+                if (i==0) return L"原始状态";
+                switch (s.history[static_cast<std::size_t>(i-1)].kind) {
+                    case HistoryEntry::Kind::Visibility: return L"图层可见性";
+                    case HistoryEntry::Kind::Adjustment: return L"色彩调整";
+                    case HistoryEntry::Kind::FillColorBatch: return L"修改颜色";
+                    case HistoryEntry::Kind::Transform: return L"变换元素";
+                }
+                return L"编辑操作";
+            });
     }
 }
 
@@ -2675,28 +2750,150 @@ void ToggleTreeVisibility(WorkspaceState& s, HTREEITEM item) {
     RequestPreview(s);
 }
 
+void DiscardWorkerResult(UINT message, LPARAM lParam) noexcept {
+    switch (message) {
+        case detail::kMessageAiOpenReady:
+            delete reinterpret_cast<detail::AiOpenResult*>(lParam);
+            break;
+        case detail::kMessageAiPreviewReady:
+            delete reinterpret_cast<detail::AiPreviewResult*>(lParam);
+            break;
+        case detail::kMessageAiExportReady:
+            delete reinterpret_cast<detail::AiExportResult*>(lParam);
+            break;
+        case detail::kMessageAiIndexReady:
+            delete reinterpret_cast<detail::AiIndexResult*>(lParam);
+            break;
+        case detail::kMessageAiTransformReady:
+            delete reinterpret_cast<detail::AiTransformResult*>(lParam);
+            break;
+        default:
+            break;
+    }
+}
+
 void DrainPostedWorkerResults(HWND hwnd) {
     MSG msg{};
     while (PeekMessageW(&msg, hwnd, detail::kMessageAiOpenReady, detail::kMessageAiTransformReady, PM_REMOVE)) {
-        if (msg.message == detail::kMessageAiOpenReady) {
-            delete reinterpret_cast<detail::AiOpenResult*>(msg.lParam);
-        } else if (msg.message == detail::kMessageAiPreviewReady) {
-            delete reinterpret_cast<detail::AiPreviewResult*>(msg.lParam);
-        } else if (msg.message == detail::kMessageAiExportReady) {
-            delete reinterpret_cast<detail::AiExportResult*>(msg.lParam);
-        } else if (msg.message == detail::kMessageAiIndexReady) {
-            delete reinterpret_cast<detail::AiIndexResult*>(msg.lParam);
-        } else if (msg.message == detail::kMessageAiTransformReady) {
-            delete reinterpret_cast<detail::AiTransformResult*>(msg.lParam);
+        DiscardWorkerResult(msg.message, msg.lParam);
+    }
+}
+
+void StopWorkerForClose(WorkspaceState& s) {
+    auto worker = std::move(s.worker);
+    if (!worker) return;
+    // Detach under the worker's post mutex before draining the UI queue. This
+    // makes the queued-pointer ownership boundary explicit: after this point
+    // no result can target the closing HWND, while already-posted results are
+    // reclaimed on the UI thread.
+    worker->DetachTarget();
+    DrainPostedWorkerResults(s.hwnd);
+    std::thread([worker = std::move(worker)]() mutable { worker->Stop(); }).detach();
+}
+
+void SetHoveredOwnerDrawButton(WorkspaceState& s, HWND button) noexcept;
+
+void BeginAiExitAnimation(WorkspaceState& s) {
+    if (s.closing || !s.hwnd || !IsWindow(s.hwnd)) return;
+
+    const RECT currentRect = FitBitmapRect(s);
+    const bool currentRectValid = currentRect.right > currentRect.left &&
+        currentRect.bottom > currentRect.top;
+
+    s.closing = true;
+    s.exitAnimationActive = false;
+    s.entryAnimationStartedAt = 0u;
+    KillTimer(s.hwnd, kTimerEntryAnimation);
+    KillTimer(s.hwnd, kTimerHiResPreview);
+    KillTimer(s.hwnd, kTimerColorApply);
+    KillTimer(s.hwnd, kTimerTreeFilter);
+    KillTimer(s.hwnd, kTimerLogoLoading);
+    s.colorApplyPending = false;
+    s.panning = false;
+    s.spaceDown = false;
+    s.historyDividerDragging = false;
+    if (s.transformDragKind != TransformDragKind::None) EndTransformDrag(s, false);
+    if (GetCapture() == s.hwnd) ReleaseCapture();
+    SetHoveredOwnerDrawButton(s, nullptr);
+    EnumChildWindows(s.hwnd, [](HWND child, LPARAM) -> BOOL {
+        ShowWindow(child, SW_HIDE);
+        return TRUE;
+    }, 0);
+
+    // Detach the worker delivery target before the transition starts. The worker's stop
+    // join remains on its reaper thread so the first reverse frame is not held
+    // behind a native PDFium operation.
+    StopWorkerForClose(s);
+
+    if (!s.closeAnimate || !s.animateEntry || !s.hostImageRectValid ||
+        !currentRectValid || s.preview.Empty()) {
+        DestroyWindow(s.hwnd);
+        return;
+    }
+
+    // The host image rectangle is in the parent-view coordinate space. Expand
+    // the editor canvas before the first frame so its fixed rails cannot cover
+    // the image while it contracts back toward the host rectangle.
+    RECT fullClient{};
+    GetClientRect(s.hwnd, &fullClient);
+    s.canvasRect = fullClient;
+    s.topPanelRect = RECT{};
+    s.leftPanelRect = RECT{};
+    s.rightPanelRect = RECT{};
+    s.bottomPanelRect = RECT{};
+    s.inspectorSplit = {};
+    s.exitAnimationStartRect = currentRect;
+    s.exitAnimationStartedAt = GetTickCount64();
+    s.exitAnimationActive = true;
+    SetFocus(s.hwnd);
+    SetTimer(s.hwnd, kTimerExitAnimation, 16, nullptr);
+    InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+void SetHoveredOwnerDrawButton(WorkspaceState& s, HWND button) noexcept {
+    if (s.hoveredOwnerDrawButton == button) return;
+    const HWND previous = s.hoveredOwnerDrawButton;
+    s.hoveredOwnerDrawButton = button;
+    if (previous && IsWindow(previous)) InvalidateRect(previous, nullptr, FALSE);
+    if (button && IsWindow(button)) InvalidateRect(button, nullptr, FALSE);
+}
+
+LRESULT CALLBACK OwnerDrawButtonHoverSubclassProc(
+    HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR subclassId, DWORD_PTR) {
+    auto* s = State(GetParent(hwnd));
+    if (s) {
+        switch (message) {
+            case WM_MOUSEMOVE: {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&track);
+                SetHoveredOwnerDrawButton(*s, hwnd);
+                break;
+            }
+            case WM_MOUSELEAVE:
+                if (s->hoveredOwnerDrawButton == hwnd) SetHoveredOwnerDrawButton(*s, nullptr);
+                break;
+            case WM_NCDESTROY:
+                if (s->hoveredOwnerDrawButton == hwnd) SetHoveredOwnerDrawButton(*s, nullptr);
+                RemoveWindowSubclass(hwnd, OwnerDrawButtonHoverSubclassProc, subclassId);
+                break;
+            default:
+                break;
         }
     }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+void TrackOwnerDrawButton(WorkspaceState&, HWND button) noexcept {
+    if (button) SetWindowSubclass(button, OwnerDrawButtonHoverSubclassProc,
+                                  kOwnerDrawButtonHoverSubclassId, 0);
 }
 
 void CreateControls(WorkspaceState& s) {
     const HFONT font = UiFont(s);
     auto button = [&](int id, const wchar_t* text) {
         HWND h = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-            0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr); SetFont(h, font); return h; };
+            0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr);
+        SetFont(h, font); TrackOwnerDrawButton(s, h); return h; };
     auto label = [&](int id, const wchar_t* text) {
         HWND h = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
             0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr); SetFont(h, font); return h; };
@@ -2714,6 +2911,10 @@ void CreateControls(WorkspaceState& s) {
     s.colorToolButton = button(kIdColorTool, L"单色修改");
     s.clusterToolButton = button(kIdClusterTool, L"颜色簇");
     s.transformToolButton = button(kIdTransformTool, L"移动 / 缩放");
+    SetWindowTextW(s.selectToolButton, L"选择");
+    SetWindowTextW(s.colorToolButton, L"单色");
+    SetWindowTextW(s.clusterToolButton, L"色簇");
+    SetWindowTextW(s.transformToolButton, L"变换");
 
     s.elementsTitle = label(kIdElementsTitle, L"图层 / 分组");
     s.searchEdit = edit(kIdSearch);
@@ -2777,7 +2978,8 @@ bool DrawOwnerButton(const WorkspaceState& s, DRAWITEMSTRUCT* dis) {
         (id == kIdTransformTool && s.toolMode == ToolMode::Transform);
     RECT r = dis->rcItem;
     const bool hovered = !disabled &&
-        (((dis->itemState & ODS_HOTLIGHT) != 0) || GetCapture() == dis->hwndItem);
+        (s.hoveredOwnerDrawButton == dis->hwndItem ||
+         (dis->itemState & ODS_HOTLIGHT) != 0 || GetCapture() == dis->hwndItem);
     wchar_t caption[128]{};
     GetWindowTextW(dis->hwndItem, caption, static_cast<int>(std::size(caption)));
     const bool exitAction = wcsncmp(caption, L"退出", 2) == 0;
@@ -2801,10 +3003,29 @@ bool DrawOwnerButton(const WorkspaceState& s, DRAWITEMSTRUCT* dis) {
     }
 
     if (id != kIdColorSwatch) {
+        editorshell::ToolGlyph glyph = editorshell::ToolGlyph::Select;
+        bool drawGlyph = true;
+        switch (id) {
+            case kIdSelectTool: glyph = editorshell::ToolGlyph::Select; break;
+            case kIdColorTool: glyph = editorshell::ToolGlyph::Color; break;
+            case kIdClusterTool: glyph = editorshell::ToolGlyph::Cluster; break;
+            case kIdTransformTool: glyph = editorshell::ToolGlyph::Transform; break;
+            case kIdUndo: glyph = editorshell::ToolGlyph::Undo; break;
+            case kIdRedo: glyph = editorshell::ToolGlyph::Redo; break;
+            case kIdMoreCommands: glyph = editorshell::ToolGlyph::Menu; break;
+            case kIdClose: glyph = editorshell::ToolGlyph::Exit; break;
+            default: drawGlyph = false; break;
+        }
+        if (drawGlyph) {
+            const int glyphSize = UiPx(s.hwnd, editorshell::kToolGlyphExtent);
+            RECT glyphRect{(r.left+r.right-glyphSize)/2,(r.top+r.bottom-glyphSize)/2,
+                (r.left+r.right+glyphSize)/2,(r.top+r.bottom+glyphSize)/2};
+            editorshell::DrawToolGlyph(dis->hDC,glyphRect,visual.text,glyph);
+        }
         SetBkMode(dis->hDC, TRANSPARENT);
         SetTextColor(dis->hDC, visual.text);
         SelectObject(dis->hDC, UiFont(s));
-        DrawTextW(dis->hDC, caption, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (!drawGlyph) DrawTextW(dis->hDC, caption, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     if ((dis->itemState & ODS_FOCUS) != 0 && !disabled) {
         RECT focus = r; const int focusInset = std::max(2, UiPx(s.hwnd, 4));
@@ -2862,9 +3083,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     if (message == WM_NCCREATE) {
         auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
         auto* state = reinterpret_cast<WorkspaceState*>(create->lpCreateParams);
-        state->hwnd = hwnd; SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state)); s = state;
+        state->hwnd = hwnd; SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+        g_workspaceHwnd = hwnd;
+        s = state;
     }
     if (!s) return DefWindowProcW(hwnd, message, wParam, lParam);
+    if (s->closing && (message == detail::kMessageAiOpenReady ||
+                       message == detail::kMessageAiPreviewReady ||
+                       message == detail::kMessageAiExportReady ||
+                       message == detail::kMessageAiIndexReady ||
+                       message == detail::kMessageAiTransformReady)) {
+        DiscardWorkerResult(message, lParam);
+        return 0;
+    }
+    if (s->closing && message != WM_PAINT && message != WM_ERASEBKGND &&
+        message != WM_TIMER && message != WM_CLOSE && message != WM_DESTROY &&
+        message != WM_NCDESTROY) {
+        return 0;
+    }
     switch (message) {
         case WM_CREATE:
             s->loadingStartedAt = GetTickCount64();
@@ -2884,7 +3120,32 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             Layout(*s);
             ScheduleHiResPreview(*s);
             return 0;
+        case WM_SHOWWINDOW:
+            if (wParam && !s->closing && !s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
+                s->entryAnimationStartedAt=GetTickCount64(); SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
+            }
+            break;
         case WM_TIMER:
+            if (wParam == kTimerExitAnimation) {
+                if (!s->exitAnimationActive) {
+                    KillTimer(hwnd, kTimerExitAnimation);
+                    return 0;
+                }
+                if (GetTickCount64() - s->exitAnimationStartedAt >= editorshell::kEntryAnimationDurationMs) {
+                    KillTimer(hwnd, kTimerExitAnimation);
+                    s->exitAnimationActive = false;
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (s->closing) return 0;
+            if (wParam==kTimerEntryAnimation) {
+                if (GetTickCount64()-s->entryAnimationStartedAt>=editorshell::kEntryAnimationDurationMs)
+                    KillTimer(hwnd,kTimerEntryAnimation);
+                InvalidateCanvasOnly(*s); return 0;
+            }
             if (wParam == kTimerHiResPreview) {
                 KillTimer(hwnd, kTimerHiResPreview);
                 RequestPreview(*s);
@@ -2935,6 +3196,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_MOUSEWHEEL: {
             POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             ScreenToClient(hwnd, &p);
+            if (PtInRect(&s->inspectorSplit.history,p)) {
+                const int maximum=std::max(0,UiPx(hwnd,static_cast<int>(s->history.size()+1)*30+8)-RectHeightInt(s->inspectorSplit.history));
+                s->historyScroll=std::clamp(s->historyScroll-(GET_WHEEL_DELTA_WPARAM(wParam)>0?UiPx(hwnd,60):-UiPx(hwnd,60)),0,maximum);
+                InvalidateRect(hwnd,&s->rightPanelRect,FALSE); return 0;
+            }
             if (PointOverPanel(*s, p)) break;
             const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (delta) ZoomAt(*s, p, std::pow(1.12, static_cast<double>(delta) / WHEEL_DELTA));
@@ -2947,6 +3213,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         case WM_LBUTTONDOWN: {
             POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (PtInRect(&s->inspectorSplit.header,p)) {
+                s->historyCollapsed=!s->historyCollapsed; Layout(*s); InvalidateRect(hwnd,&s->rightPanelRect,FALSE); return 0;
+            }
+            if (PtInRect(&s->inspectorSplit.divider,p)) {
+                s->historyCollapsed=false; s->historyDividerDragging=true; SetCapture(hwnd); SetCursor(LoadCursorW(nullptr,IDC_SIZENS)); return 0;
+            }
             if (PointOverPanel(*s,p)) break;
             if (s->spaceDown) {
                 s->panning = true; s->lastPanPoint = p; SetCapture(hwnd); return 0;
@@ -2975,6 +3247,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_MOUSEMOVE: {
+            if (s->historyDividerDragging) {
+                s->historyHeight=std::max(0,MulDiv(s->rightPanelRect.bottom-GET_Y_LPARAM(lParam),96,static_cast<int>(WorkspaceDpi(hwnd)))-editorshell::kHistoryHeaderHeight-editorshell::kHistoryDividerHeight);
+                Layout(*s); InvalidateRect(hwnd,&s->rightPanelRect,FALSE); return 0;
+            }
             const POINT p{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (s->transformDragKind != TransformDragKind::None) {
                 UpdateTransformDrag(*s,p);
@@ -3005,6 +3281,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             break;
         case WM_LBUTTONUP:
+            if (s->historyDividerDragging) {
+                s->historyDividerDragging=false; if (GetCapture()==hwnd) ReleaseCapture(); SetCursor(LoadCursorW(nullptr,IDC_ARROW)); return 0;
+            }
             if (s->transformDragKind != TransformDragKind::None) {
                 UpdateTransformDrag(*s,POINT{GET_X_LPARAM(lParam),GET_Y_LPARAM(lParam)});
                 EndTransformDrag(*s,true);
@@ -3017,6 +3296,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             break;
         case WM_CAPTURECHANGED:
+            s->historyDividerDragging=false;
             if (s->transformDragKind != TransformDragKind::None) {
                 EndTransformDrag(*s,false);
                 return 0;
@@ -3168,11 +3448,44 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case WM_VSCROLL: {
+            if (reinterpret_cast<HWND>(lParam) != s->propertyScrollBar) break;
+            const int code = LOWORD(wParam);
+            SCROLLINFO info{sizeof(SCROLLINFO), SIF_TRACKPOS}; GetScrollInfo(s->propertyScrollBar, SB_CTL, &info);
+            if (code == SB_THUMBTRACK || code == SB_THUMBPOSITION) s->propertyScroll = info.nTrackPos;
+            else if (code == SB_LINEUP) s->propertyScroll -= 36;
+            else if (code == SB_LINEDOWN) s->propertyScroll += 36;
+            else if (code == SB_PAGEUP) s->propertyScroll -= 120;
+            else if (code == SB_PAGEDOWN) s->propertyScroll += 120;
+            else if (code == SB_TOP) s->propertyScroll = 0;
+            else if (code == SB_BOTTOM) s->propertyScroll = s->propertyScrollMaximum;
+            Layout(*s); return 0;
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wParam);
             const int notification = HIWORD(wParam);
             switch (id) {
-                case kIdClose: FlushPendingColorEdit(*s); DestroyWindow(hwnd); return 0;
+                case kIdMoreCommands: {
+                    HMENU menu=CreatePopupMenu(), file=CreatePopupMenu(), edit=CreatePopupMenu(), view=CreatePopupMenu();
+                    if (!menu||!file||!edit||!view) {
+                        for (HMENU h : {menu,file,edit,view}) if (h) DestroyMenu(h); return 0;
+                    }
+                    const auto add=[](HMENU m,HWND control) {
+                        wchar_t caption[128]{};GetWindowTextW(control,caption,128);
+                        AppendMenuW(m,MF_STRING|(IsWindowEnabled(control)?0:MF_GRAYED),GetDlgCtrlID(control),caption);
+                    };
+                    for (HWND h : {s->exportButton,s->exportGroupChildrenButton,s->photoshopButton}) add(file,h);
+                    AppendMenuW(file,MF_SEPARATOR,0,nullptr);add(file,s->closeButton);
+                    for (HWND h : {s->undoButton,s->redoButton}) add(edit,h);
+                    for (HWND h : {s->fitViewButton,s->fitArtworkButton,s->zoom100Button}) add(view,h);
+                    AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"文件");
+                    AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(edit),L"编辑");
+                    AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(view),L"视图");
+                    RECT r{};GetWindowRect(s->moreCommandsButton,&r);
+                    const UINT command=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY,r.right,r.top,hwnd,nullptr);
+                    DestroyMenu(menu);if (command) SendMessageW(hwnd,WM_COMMAND,MAKEWPARAM(command,BN_CLICKED),0);return 0;
+                }
+                case kIdClose: SendMessageW(hwnd,WM_CLOSE,0,0);return 0;
                 case kIdExport: BeginExport(*s); return 0;
                 case kIdExportGroupChildren: BeginExportGroupChildren(*s); return 0;
                 case kIdPhotoshop: BeginPhotoshop(*s); return 0;
@@ -3253,7 +3566,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 KillTimer(hwnd, kTimerLogoLoading);
                 s->canvasError = result->error.empty() ? L"AI 元素解析失败" : result->error;
                 SetStatus(*s, s->canvasError); UpdateButtons(*s);
-                InvalidateRect(hwnd, nullptr, FALSE); return 0;
+                if (!s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
+                s->entryAnimationStartedAt=GetTickCount64();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE); return 0;
             }
             fasticc::PerformanceMetrics::Global().EmitEvent(
                 fasticc::PerformanceStage::AiResultReceive, receiveContext, L"success");
@@ -3352,6 +3668,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (!result->error.empty()) {
                 SetStatus(*s, result->error);
                 if (s->preview.Empty()) s->canvasError = result->error;
+            }
+            if (!s->preview.Empty() && s->animateEntry && s->hostImageRectValid && !s->entryAnimationStartedAt) {
+                s->entryAnimationStartedAt=GetTickCount64();SetTimer(hwnd,kTimerEntryAnimation,16,nullptr);
             }
             InvalidateCanvasOnly(*s); return 0;
         }
@@ -3491,8 +3810,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (!ctrl && wParam == 'T') { SwitchToolMode(*s, ToolMode::Transform); return 0; }
             if (wParam == VK_ESCAPE) {
                 if (s->transformDragKind != TransformDragKind::None) { EndTransformDrag(*s,false); return 0; }
-                if (CancelPendingColorEdit(*s)) return 0;
-                DestroyWindow(hwnd); return 0;
+                SendMessageW(hwnd,WM_CLOSE,0,0); return 0;
             }
             break;
         }
@@ -3510,8 +3828,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 if (GetCapture() == hwnd) ReleaseCapture();
             }
             break;
-        case WM_CLOSE: FlushPendingColorEdit(*s); DestroyWindow(hwnd); return 0;
+        case WM_CLOSE:
+            if (s->closing) return 0;
+            if (s->forceClose) { DestroyWindow(hwnd); return 0; }
+            if (s->busy) { SetStatus(*s,L"当前操作尚未完成，请稍后退出。"); return 0; }
+            FlushPendingColorEdit(*s);
+            if (s->historyCursor>0 && MessageBoxW(hwnd,
+                L"当前 AI 有尚未保存的编辑操作。退出将放弃这些操作。\n\n如需保留结果，请先取消并导出所需元素。\n确定：放弃并退出；取消：继续编辑。",
+                L"退出 AI 编辑",MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK) return 0;
+            BeginAiExitAnimation(*s);
+            return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, kTimerEntryAnimation);
+            KillTimer(hwnd, kTimerExitAnimation);
             KillTimer(hwnd, kTimerHiResPreview);
             KillTimer(hwnd, kTimerColorApply);
             KillTimer(hwnd, kTimerTreeFilter);
@@ -3519,18 +3848,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             ReleasePaintBackbuffer(*s);
             if (s->transformDragKind != TransformDragKind::None) EndTransformDrag(*s,false);
             if (s->panning && GetCapture() == hwnd) ReleaseCapture();
-            if (s->worker) {
-                // Never block the UI thread on an in-flight PDFium render/export.
-                // The worker target is detached first, so late results cannot land in
-                // a recycled HWND. A short-lived reaper owns the join off-thread.
-                auto worker = std::move(s->worker);
-                worker->DetachTarget();
-                std::thread([worker = std::move(worker)]() mutable { worker->Stop(); }).detach();
-            }
+            s->exitAnimationActive = false;
+            StopWorkerForClose(*s);
             DrainPostedWorkerResults(hwnd);
             if (s->parent && IsWindow(s->parent)) PostMessageW(s->parent, kMessageAiEditClosed, static_cast<WPARAM>(s->generation), 0);
             return 0;
         case WM_NCDESTROY: {
+            if (g_workspaceHwnd == hwnd) g_workspaceHwnd = nullptr;
+            s->hoveredOwnerDrawButton = nullptr;
             if (s->uiFont) { DeleteObject(s->uiFont); s->uiFont = nullptr; }
             const bool deleteState = s->windowOwnsState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3554,10 +3879,20 @@ bool EnsureClass(HINSTANCE instance) {
 
 HWND Open(const OpenOptions& options) {
     if (!options.parent || !IsWindow(options.parent) || options.path.empty()) return nullptr;
+    if (g_workspaceHwnd && IsWindow(g_workspaceHwnd)) {
+        if (!RequestClose(g_workspaceHwnd, true)) return nullptr;
+        // RequestClose reports an accepted animated close while the old
+        // workspace is still live. Do not create a second Session owner during
+        // that transition.
+        if (g_workspaceHwnd && IsWindow(g_workspaceHwnd)) return nullptr;
+    } else {
+        g_workspaceHwnd = nullptr;
+    }
     HINSTANCE instance = options.instance ? options.instance : reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(options.parent, GWLP_HINSTANCE));
     if (!EnsureClass(instance)) return nullptr;
     auto state = std::make_unique<WorkspaceState>(); state->parent = options.parent; state->instance = instance;
     state->path = options.path; state->generation = options.generation;
+    state->animateEntry=options.animateEntry;
     state->hostImageRect = options.hostImageRect;
     state->hostImageRectValid = options.hostImageRectValid &&
         state->hostImageRect.right > state->hostImageRect.left &&
@@ -3593,14 +3928,29 @@ void SetHostImageRect(HWND workspace, const RECT& imageRect) {
     if (!s->opened) InvalidateRect(workspace, nullptr, FALSE);
 }
 
-bool RequestClose(HWND workspace) {
+bool RequestClose(HWND workspace, bool animate) {
     if (!IsWorkspace(workspace)) return true;
-    DestroyWindow(workspace); return true;
+    auto* s = State(workspace);
+    if (!s) return true;
+    if (s->closing) {
+        if (animate) return true;
+        s->forceClose = true;
+        s->closeAnimate = false;
+        DestroyWindow(workspace);
+        return !IsWindow(workspace);
+    }
+    s->closeAnimate = animate;
+    SendMessageW(workspace, WM_CLOSE, 0, 0);
+    if (!IsWindow(workspace)) return true;
+    return animate && s->closing;
 }
 
 void ForceClose(HWND workspace) {
     if (!IsWorkspace(workspace)) return;
-    if (auto* s = State(workspace)) s->forceClose = true;
+    if (auto* s = State(workspace)) {
+        s->forceClose = true;
+        s->closeAnimate = false;
+    }
     DestroyWindow(workspace);
 }
 

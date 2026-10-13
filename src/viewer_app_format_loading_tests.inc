@@ -949,3 +949,192 @@ int RunControlledFormatLoadingTests() {
         L" path=" + samplePath.wstring());
     return writeOk ? (overall == L"FAIL" ? 1 : 0) : -1;
 }
+
+// Real-window regression: ordinary owners/tickets and retained transforms are
+// exercised directly inside ViewerApp; the harness only launches and observes.
+int RunControlledNativeNavigationTests() {
+    if (!ControlledGuiValidationMode()) return -1;
+    int failures=0;
+    const auto check=[&](bool ok,const wchar_t* name) {
+        if (!ok) ++failures;
+        fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST",std::wstring(ok?L"PASS ":L"FAIL ")+name);
+    };
+    const auto waitFor=[&](auto predicate,ULONGLONG timeout) {
+        const auto started=GetTickCount64();
+        while (!predicate() && GetTickCount64()-started<timeout) {
+            MSG message{};
+            while (PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
+                if (message.message==WM_QUIT) return false;
+                TranslateMessage(&message);DispatchMessageW(&message);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+        return predicate();
+    };
+    const bool ready=waitFor([&]() {return currentImage_ && bitmap_ && currentImageMatchesSource_ &&
+        !imageLoad_.IsForegroundActive();},15000u);
+    check(ready,L"real source reaches a presented first frame");
+    if (!ready) return failures;
+    const auto path=CurrentSourcePath();
+    if (IsRawExtension(path)) {
+        check(ForegroundPreviewEdgeForPath(path)>=RasterViewportDecodeEdge(),L"RAW bounded request covers the actual viewport");
+        check(waitFor([&]() {return currentImage_ && currentImageMatchesSource_ &&
+            !currentImage_->fromRawPreview && !currentImage_->displayProxy;},45000u),
+            L"real RAW upgrades from embedded viewport to full developed pixels");
+    }
+    CancelPendingFullUpgrade();
+    const auto payload=currentImage_;const auto bitmap=bitmap_;
+    const auto generation=imageLoad_.CurrentGeneration();
+    const auto ticket=viewerPipeline_.Begin(fasticc::ViewerPipelineLane::Upgrade,
+        ToLower(std::filesystem::path(path).lexically_normal().wstring()));
+    auto late=std::make_unique<AsyncLoadResult>();
+    late->path=path;late->generation=generation;late->contentRevision=contentMutationRevision_;
+    late->backgroundUpgrade=true;late->upgradeEpoch=imageLoad_.CurrentUpgradeEpoch();
+    late->ticket=ticket;late->image=payload;late->result=S_OK;
+    auto pending=std::make_unique<AsyncLoadResult>(*late);
+    SchedulePendingFullResolutionCommit(std::move(pending));
+    fitMode_=false;actualZoom_=1.37f;zoomTarget_=actualZoom_;panX_=37.0f;panY_=-21.0f;
+    const auto rect=DestinationRect();
+    StartNavigationProcessFeedback(1,currentIndex_,currentIndex_);
+    check(!HasPendingStableFullResolutionCommit(),L"navigation retires an already-ready old native commit");
+    check(!CommitZoomDetailUpgradeAtomic(std::move(late)),L"old native completion is rejected before GPU upload");
+    check(currentImage_==payload && bitmap_==bitmap,L"navigation retains the old complete bitmap");
+    currentImageMatchesSource_=false;
+    ResetViewForNewImage(true);
+    const auto retained=DestinationRect();
+    check(!fitMode_ && panX_==37.0f && panY_==-21.0f && retained.left==rect.left && retained.top==rect.top,
+        L"retained native pixels never flash a reset Fit transform before target swap");
+    FinalizeDeferredBrowseView();
+    check(fitMode_ && panX_==0.0f && panY_==0.0f,L"target bitmap swap applies forced fast Fit once");
+    const bool rememberedPreference=settings_.rememberZoomMode;
+    const bool priorLock=normalViewLockActive_;
+    normalViewLockActive_=true;fitMode_=false;actualZoom_=12.0f;zoomTarget_=actualZoom_;
+    panX_=37.0f;panY_=-21.0f;currentImageMatchesSource_=false;
+    ResetViewForNewImage(false);currentImageMatchesSource_=true;ApplyConfiguredInitialView();
+    const float lockedPanX=panX_,lockedPanY=panY_,lockedZoom=actualZoom_;
+    FinalizeDeferredBrowseView();
+    check(panX_==lockedPanX && panY_==lockedPanY && actualZoom_==lockedZoom,
+        L"target swap preserves the restored locked view position and scale");
+    normalViewLockActive_=false;settings_.rememberZoomMode=true;fitMode_=false;actualZoom_=1.2f;
+    zoomAnimating_=true;zoomAnimTargetFit_=false;zoomAnimTargetScale_=1.8f;currentImageMatchesSource_=false;
+    ResetViewForNewImage(false);currentImageMatchesSource_=true;FinalizeDeferredBrowseView();
+    check(!fitMode_ && actualZoom_==1.8f && panX_==0.0f && panY_==0.0f,
+        L"navigation during zoom retains the requested target after bitmap swap");
+    normalViewLockActive_=priorLock;settings_.rememberZoomMode=rememberedPreference;
+    fitMode_=true;actualZoom_=1.0f;zoomTarget_=actualZoom_;
+    navigationAwaitingNewFrame_=false;navigationProcessFeedbackActive_=false;
+    navigationVisualAckPending_=false;navigationTargetVisualAckPending_=false;
+    currentImageMatchesSource_=true;
+    check(fasticc::FixedShortcutFallback(fasticc::MakeShortcutBinding('O'),fasticc::ShortcutContext::Normal)==
+        fasticc::ShortcutAction::None,L"O has no quick optimization action");
+    if (!IsRawExtension(path)) {
+        check(EnterEditWorkspace(),L"full editor enters the existing workspace");
+        if (editWorkspaceRuntime_.Active()) {
+            auto& session=editWorkspaceRuntime_.Session();
+            const auto initialRevision=session.Revision();
+            auto shell=CurrentEditorShellLayout();
+            HandleEditHistoryClick(static_cast<int>((shell.historyHeader.left+shell.historyHeader.right)*0.5f),
+                static_cast<int>((shell.historyHeader.top+shell.historyHeader.bottom)*0.5f));
+            check(!editorHistoryVisible_ && session.Revision()==initialRevision,
+                L"history header click collapses only the presentation");
+            shell=CurrentEditorShellLayout();
+            HandleEditHistoryClick(static_cast<int>((shell.historyHeader.left+shell.historyHeader.right)*0.5f),
+                static_cast<int>((shell.historyHeader.top+shell.historyHeader.bottom)*0.5f));
+            shell=CurrentEditorShellLayout();
+            const int dividerX=static_cast<int>((shell.historyDivider.left+shell.historyDivider.right)*0.5f);
+            const int dividerY=static_cast<int>((shell.historyDivider.top+shell.historyDivider.bottom)*0.5f);
+            const float previousHeight=editorHistoryHeightDip_;
+            HandleEditHistoryClick(dividerX,dividerY);
+            check(pointerInteractionOwner_==fasticc::PointerInteractionOwner::EditorHistoryDivider,
+                L"history divider click enters the existing captured pointer owner");
+            DispatchPointerInteractionMove(dividerX,dividerY-Ui(60),MK_LBUTTON);
+            DispatchPointerInteractionUp(dividerX,dividerY-Ui(60));
+            check(editorHistoryHeightDip_>previousHeight && session.Revision()==initialRevision &&
+                pointerInteractionOwner_==fasticc::PointerInteractionOwner::None,
+                L"history divider drag changes layout and releases capture without editing the document");
+            session.State().color.exposureEv=0.25f;session.Checkpoint(L"调整曝光");
+            dirty_=session.HasUnsavedChanges();const auto revision=session.Revision();
+            controlledEditExitChoice_=2253;RequestExitEditWorkspace();controlledEditExitChoice_=0;
+            check(editWorkspaceRuntime_.Active() && session.HasUnsavedChanges() && session.Revision()==revision,
+                L"unsaved exit Cancel preserves workspace and history");
+            session.MarkSaved(); dirty_=false;
+            check(editWorkspacePresentationReady_ && FullEditorVisible(), L"exit regression starts from a ready full editor");
+            const bool priorAnimations=settings_.uiAnimations;
+            settings_.uiAnimations=true; normalRectVisualActive_=false;
+            const auto editorRect=DestinationRect();
+            BeginEditWorkspaceExitAnimation();
+            fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST", L"exit state active=" + std::to_wstring(editWorkspaceRuntime_.Active()) +
+                L" visual=" + std::to_wstring(editWorkspaceExitVisualActive_) + L" rect=" + std::to_wstring(normalRectVisualActive_) +
+                L" presentation=" + std::to_wstring(static_cast<int>(editorPresentation_)) + L" busy=" + std::to_wstring(editWorkspaceRuntime_.SaveBusy()));
+            check(editWorkspaceExitVisualActive_ && normalRectVisualActive_ &&
+                !FullEditorVisible() && std::fabs(normalRectVisualStart_.left-editorRect.left)<0.01f &&
+                std::fabs(normalRectVisualStart_.right-editorRect.right)<0.01f,
+                L"exit animation begins at editor image rect and targets the retained browse camera");
+            check(waitFor([&]() {return !editWorkspaceRuntime_.Active();},2000u),
+                L"exit animation ends and existing workspace owner releases the session");
+            settings_.uiAnimations=priorAnimations;
+
+        }
+    }
+    if (!IsRawExtension(path)) {
+        check(EnterEmptyCompareFromGesture(DestinationRect()),L"hover regression enters the real Compare owner");
+        if (workspaceMode_==WorkspaceMode::Compare) {
+            CancelRightCompareCandidatePreparation();
+            compareSession_.SetSyncOperations(false);
+            for (const auto layout : {CompareLayout::TwoVertical,CompareLayout::ThreeColumns,CompareLayout::FourGrid}) {
+                compareSession_.ConfigureLayout(layout,{CompareRole::Compare1,CompareRole::Compare2,CompareRole::Compare3},BuildCompareLayoutRoles(layout));
+                LayoutToolbarButtons();
+                for (int pane=0; pane<ComparePaneCount(); ++pane) {
+                    compareSession_.CommitPaneImage(CompareStorageIndexForPane(pane),currentImage_);
+                    compareSession_.SetPaneZoom(CompareStorageIndexForPane(pane),2.0f);
+                }
+                const auto panes=ComparePaneRects();
+                const int target=ComparePaneCount()-1;
+                compareSession_.SetActivePane(0);
+                const auto r=panes[static_cast<std::size_t>(target)];
+                SendMessageW(hwnd_,WM_MOUSEMOVE,0,MAKELPARAM(static_cast<int>((r.left+r.right)*0.5f),static_cast<int>((r.top+r.bottom)*0.5f)));
+                check(compareSession_.ActivePane()==target,L"pointer hover targets the pane without click in 2/3/4 layouts");
+                FitActiveComparePane();
+                check(compareSession_.ZoomFactor()[CompareStorageIndexForPane(target)]==1.0f &&
+                    compareSession_.ZoomFactor()[CompareStorageIndexForPane(0)]==2.0f,
+                    L"Fit affects the hovered pane and preserves unsynchronized peers");
+                compareSession_.SetSyncOperations(true); FitActiveComparePane();
+                check(compareSession_.ZoomFactor()[CompareStorageIndexForPane(0)]==1.0f,
+                    L"Fit retains the existing explicit synchronized operation policy");
+                compareSession_.SetSyncOperations(false);
+                compareSession_.SetPanning(true);
+                lastMouse_ = POINT{static_cast<int>((r.left+r.right)*0.5f),static_cast<int>((r.top+r.bottom)*0.5f)};
+                BeginPointerInteraction(fasticc::PointerInteractionOwner::ComparePan);
+                const int capturedPane = compareSession_.ActivePane();
+                fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST", L"capture before owner=" +
+                    std::to_wstring(static_cast<int>(pointerInteractionOwner_)) + L" pane=" + std::to_wstring(capturedPane));
+                UpdateCompareActivePaneFromPointer(static_cast<int>((panes[0].left+panes[0].right)*0.5f),static_cast<int>((panes[0].top+panes[0].bottom)*0.5f));
+                fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST", L"capture after owner=" +
+                    std::to_wstring(static_cast<int>(pointerInteractionOwner_)) + L" pane=" + std::to_wstring(compareSession_.ActivePane()));
+                check(compareSession_.ActivePane()==capturedPane && pointerInteractionOwner_==fasticc::PointerInteractionOwner::ComparePan,
+                    L"captured Compare gesture retains its pane owner across hover");
+                CancelPointerInteraction();
+            }
+            ExitCompareWorkspace();
+        }
+    }
+    if (!IsRawExtension(path)) {
+        const auto renderedPath=(std::filesystem::path(path).parent_path()/L"B.png").wstring();
+        SendMessageW(hwnd_,qiewer::psdedit::kMessageQuickEditRenderAsImage,0,
+            reinterpret_cast<LPARAM>(new std::wstring(renderedPath)));
+        TryResumePendingEditWorkspaceRequest();
+        check(!editWorkspaceRuntime_.Active() && !pendingEditWorkspaceRequestPath_.empty(),
+            L"async rendered target cannot enter against the old presented source");
+        check(waitFor([&]() {return SamePath(CurrentSourcePath(),renderedPath) &&
+            editWorkspaceRuntime_.Active() && FullEditorVisible();},5000u),
+            L"rendered image message resumes the ordinary full editor entry across load presentation");
+        check(pendingEditWorkspaceRequestPath_.empty(),L"rendered entry intent is consumed once by the existing owner");
+        if (editWorkspaceRuntime_.Active()) {
+            editWorkspaceRuntime_.Session().MarkSaved();dirty_=false;
+            const bool previousAnimations=settings_.uiAnimations;settings_.uiAnimations=false;
+            RequestExitEditWorkspace();settings_.uiAnimations=previousAnimations;
+        }
+    }
+    fasticc::AppendDiagnosticLog(L"NATIVE_NAVIGATION_TEST",L"COMPLETE failures="+std::to_wstring(failures));
+    return failures;
+}

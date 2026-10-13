@@ -15,9 +15,9 @@ checks = {
         "kCanvasColor", "kPanelColor", "kPanelBorderColor", "kTextColor", "kSelectedColor",
         "kTopPanelHeight", "kRailWidth", "kRightPanelMinimumWidth", "kBottomPanelHeight",
         "kControlHeight", "kInputHeight", "kPanelRadius", "kBodyFontLogicalPx")),
-    "shared shell owns action slots": "enum class ActionSlot" in THEME and "ActionStrip" in THEME and "ActionSlotX" in THEME,
+    "shared shell owns icons and inspector split": "enum class ToolGlyph" in THEME and "BuildInspectorSplit" in THEME and "DrawHistoryPane" in THEME,
     "shared shell matches native image editor metrics": all(token in THEME for token in (
-        "kTopPanelHeight = 44", "kRailWidth = 94", "kBottomPanelHeight = 44",
+        "kTopPanelHeight = 44", "kRailWidth = 56", "kInspectorWidth = 320", "kBottomPanelHeight = 0",
         "kPanelRadius = 18", "kButtonRadius = 10")),
     "shared shell owns native image editor button states":
         "ResolveButtonVisual" in THEME and "DrawButtonFrame" in THEME and
@@ -37,18 +37,24 @@ checks = {
         'SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW' not in ai_resize,
     "psd d2d surface keeps device-pixel layout at high dpi":
         "g_previewD2dTarget->SetDpi(96.0f, 96.0f);" in PSD,
-    "ai exposes standard view actions": all(token in AI for token in ('L"内容居中"', 'L"适应内容"', 'L"100%"', "ActionSlot::FitArtboard", "ActionSlot::FitArtwork", "ActionSlot::Zoom100")),
-    "both editors name common actions through shared slots": all(token in AI for token in ("ActionSlot::Exit", "ActionSlot::Undo", "ActionSlot::Redo", "ActionSlot::Export")) and all(token in PSD for token in ("ActionSlot::Exit", "ActionSlot::Undo", "ActionSlot::Redo", "ActionSlot::Export")),
-    "ai layout stays compact and keeps common actions reachable": all(token in AI for token in (
-        "const bool compactBottom = availableBottomW < 620",
-        "const int preferredBottomW = compactBottom ? 480 : 640",
-        "editorshell::AiActionStrip(compactBottom)", "ActionSlot::Export",
-        "SetVisible(s.scaleCombo, !compactBottom)",
-        "contextActionY", "SetVisible(s.exportGroupChildrenButton, true)",
-        "SetVisible(s.photoshopButton, true)", "SetVisible(s.status, false)")),
-    "psd 640 layout keeps common actions and hides secondary commands": all(token in PSD for token in (
-        "const bool compactBottom = bottomW < 760", "PsdActionStrip(compactBottom)",
-        "ActionSlot::Export", "actionStrip.exportWidth", "{g_renderToImageButton, 142, !compactBottom}")),
+    "ai exposes standard view actions": all(token in AI for token in ('L"内容居中"', 'L"适应内容"', 'L"100%"', "s->fitViewButton,s->fitArtworkButton,s->zoom100Button")),
+    "both editors keep session actions at bottom of icon rail":
+        "s.undoButton,s.redoButton,s.moreCommandsButton,s.closeButton" in AI and
+        "g_undoButton,g_redoButton,g_moreCommandsButton,g_closeButton" in PSD,
+    "secondary actions remain reachable through native submenus":
+        'reinterpret_cast<UINT_PTR>(file)' in AI and 'reinterpret_cast<UINT_PTR>(view)' in AI and
+        'reinterpret_cast<UINT_PTR>(file)' in PSD and 'g_saveOriginalButton,g_saveButton,g_imageExportButton' in PSD and
+        'g_renderToImageButton,g_containerAdjustButton,g_containerRemoveButton' in PSD,
+    "history is a projection of existing owners in the fixed inspector":
+        'BuildInspectorSplit' in AI and 'DrawHistoryPane' in AI and 's.historyCursor' in AI and
+        'BuildInspectorSplit' in PSD and 'DrawHistoryPane' in PSD and 'g_undoHistory.size()+g_redoHistory.size()+1' in PSD and 'DrawPsdHistoryD2D(hwnd);' in PSD,
+    "both editors animate host rectangle to document fit":
+        'EntryAnimatedRect' in AI and 'EntryAnimatedRect' in PSD and 'EntryAnimatedRect' in THEME,
+    "structured editors paint two sides with a hollow full-height canvas":
+        'editorshell::DrawDockedFrame(dc, rc, s.canvasRect)' in AI and
+        'editorshell::DrawDockedFrame(dc, client, g_canvasRect)' in PSD and
+        's.bottomPanelRect = RECT{};' in AI and 'g_bottomPanelRect = RECT{};' in PSD,
+
 }
 
 failed = [name for name, value in checks.items() if not value]

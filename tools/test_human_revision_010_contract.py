@@ -115,7 +115,7 @@ require('ThumbnailSortSupportsDirection()' in MAIN and 'if (!choice.supportsDire
 # 12. Edit left rail never becomes visible at stale/empty geometry on entry or exit.
 visual_tick = block(MAIN, 'void LayoutEditorToolRailForVisualTick()', 'void PrimeEditorToolRailForEntryAnimation()')
 require('for (HWND control : railControls) SetControlVisibleIfChanged(control, false);' in visual_tick and
-        'if (visible)' in visual_tick and 'for (HWND control : railControls) SetControlVisibleIfChanged(control, true);' in visual_tick,
+        'if (visible)' in visual_tick and 'SetControlVisibleIfChanged(control, fits);' in visual_tick and 'railY + buttonSize <=' in visual_tick,
         'visual tick must hide all rail HWNDs before placing/showing them at final geometry')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 edit_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Edit) {' in toolbar else 'if (editWorkspaceRuntime_.Active()) {'

@@ -52,8 +52,8 @@ require("constexpr UINT kButtonAutoOptimize = 1014;" in MAIN,
 require("case kButtonAutoOptimize:" in MAIN and
         "if (notification == BN_CLICKED) EnterEditWorkspace();" in MAIN,
         "Auto Optimize toolbar command no longer enters EditWorkspace")
-require("void EnterQuickAutoOptimize()" in MAIN and "SelectEditTool(fasticc::EditTool::AutoOptimize)" in MAIN,
-        "Quick-O Auto Optimize no longer enters the current EditWorkspace tool")
+require("QuickAutoOptimize" not in MAIN and "SelectEditTool(fasticc::EditTool::AutoOptimize)" in MAIN,
+        "retired Quick-O mode remains or editor Auto Optimize tool disappeared")
 require("bool EnsureEditorAutoOptimizePlan()" in MAIN and
         "autoState.intent = fasticc::AutoOptimizeIntent{true, 0.80f, 1.0f, 1.0f};" in MAIN,
         "current EditWorkspace Auto Optimize plan/defaults are missing")

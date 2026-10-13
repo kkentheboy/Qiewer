@@ -218,6 +218,7 @@ const char* PointerInteractionOwnerName(PointerInteractionOwner owner) noexcept 
         case PointerInteractionOwner::AdvancedPreviewLight: return "AdvancedPreviewLight";
         case PointerInteractionOwner::AdvancedPreviewPan: return "AdvancedPreviewPan";
         case PointerInteractionOwner::CompareCurtain: return "CompareCurtain";
+        case PointerInteractionOwner::EditorHistoryDivider: return "EditorHistoryDivider";
         case PointerInteractionOwner::EditorAnnotationMove: return "EditorAnnotationMove";
         case PointerInteractionOwner::RedactGesture: return "RedactGesture";
         case PointerInteractionOwner::RedactRightLoop: return "RedactRightLoop";

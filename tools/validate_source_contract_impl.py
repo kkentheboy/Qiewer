@@ -586,8 +586,11 @@ def main() -> int:
         "overwriteOriginal", "rotateAutoSave",
         "staticImageEditorExecutable", "rawEditorExecutable", "psdEditorExecutable", "aiEditorExecutable",
         "editorAutoDetectionCompleted", "autoFit", "autoSaveEdits", "replaceSourceAfterFormatChange", "lastViewedPath",
-        "associationExtensionMask", "kIdAssociationGroupBase", "kAssociationGroupMasks", "文件关联格式",
+        "associationExtensionMask", "kIdAssociationGroupBase", "kAssociationGroupMasks",
         "RegisterOpenWithCurrentExecutable", "OpenWindowsDefaultAppsSettings"), failures)
+    # A compact section title must still preserve file-association commands.
+    if not any(label in settings_cpp for label in ('L"文件关联格式', 'L"文件关联"')):
+        failures.append("settings: missing file-association section title")
 
     main_cpp = (SRC / "main.cpp").read_text(encoding="utf-8")
     edit_session_cpp = (SRC / "edit_session.cpp").read_text(encoding="utf-8")
@@ -1801,7 +1804,9 @@ def main() -> int:
     if (SRC / "compression_quality.cpp").exists() or (SRC / "compression_quality.h").exists():
         failures.append("4.5.19 obsolete compression-quality probing module still exists")
     settings_cpp_4519 = (SRC / "settings.cpp").read_text(encoding="utf-8")
-    if 'L"注册到“打开方式”"' not in settings_cpp_4519 or "AssociationMaskFromGroupChecks" not in settings_cpp_4519:
+    if (not any(label in settings_cpp_4519 for label in
+                ('L"注册到“打开方式”"', 'L"添加到打开方式"')) or
+            "AssociationMaskFromGroupChecks" not in settings_cpp_4519):
         failures.append("4.5.19 immediate file-association action missing")
     core_tests_4519 = (ROOT / "tools" / "tests" / "test_core.cpp").read_text(encoding="utf-8")
     for token in ("BuildAutoOptimizeComponentsResult(source, plan", "combined.luminance->displayPixels.empty()",
@@ -1842,11 +1847,19 @@ def main() -> int:
         failures.append("4.5.21 successful saves still use blocking dialogs")
     if 'case fasticc::kSettingsRequestClearCaches' not in main_cpp or "kSettingsRequestClearCaches" not in settings_h:
         failures.append("4.5.21 immediate cache-clear settings action missing")
-    for token in ('L"JPEG 保存质量"', 'L"保存时默认覆盖，不再询问"', 'L"切换图片时自动保存未保存编辑"',
-                  'L"RAW 有同名成片时优先显示成片"', 'L"注册到“打开方式”"', 'L"移除打开方式"',
+    for token in ('L"JPEG 保存质量"', 'L"移除打开方式"',
                   'L"设置默认应用…"', 'L"清空浏览缓存"'):
         if token not in settings_4521:
             failures.append(f"4.5.21 settings wording/action missing: {token}")
+    # Keep behavior guards and control IDs; compact wording is a presentation change.
+    for command, labels in (
+        ('kIdOverwriteOriginal', ('L"保存时默认覆盖，不再询问"', 'L"保存时直接覆盖原图"')),
+        ('kIdAutoSaveEdits', ('L"切换图片时自动保存未保存编辑"', 'L"切图时自动保存"')),
+        ('kIdPreferRaster', ('L"RAW 有同名成片时优先显示成片"', 'L"优先打开同名成片"')),
+        ('kIdRegister', ('L"注册到“打开方式”"', 'L"添加到打开方式"')),
+    ):
+        if command not in settings_4521 or not any(label in settings_4521 for label in labels):
+            failures.append(f"4.5.21 settings action/label missing: {command}")
     # Toolbar rotation is now an immediate-persistence command whenever the
     # central overwrite-safety policy permits it. Keep the legacy setting field
     # only for config compatibility; it must not remain a user-facing switch or
@@ -2269,7 +2282,8 @@ def main() -> int:
         failures.append("4.5.31 PNG worker command-line entry is missing")
     if "cropOutputFolder" in settings_h or "CropOutputFolder" in settings_cpp or "DefaultCropOutputFolder" in settings_cpp:
         failures.append("retired crop-output-folder setting still remains")
-    if "EditorDisplayName(" not in settings_cpp or "重新检测 Adobe 编辑器" not in settings_cpp:
+    if ("EditorDisplayName(" not in settings_cpp or
+            not any(label in settings_cpp for label in ("重新检测 Adobe 编辑器", "检测编辑器"))):
         failures.append("4.5.31 compact settings editor UI missing")
 
     # 4.5.32 final stability regressions.

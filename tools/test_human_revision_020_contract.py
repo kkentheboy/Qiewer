@@ -34,7 +34,9 @@ assert 'editWorkspacePresentationReady_ = true;' in MAIN
 assert 'WM_SETREDRAW' in MAIN and 'RDW_ALLCHILDREN' in MAIN
 assert '!editWorkspacePresentationReady_' in MAIN[MAIN.index('void DrawEditorWorkspaceChrome()'):MAIN.index('void DrawToolbarSnapshotBitmap', MAIN.index('void DrawEditorWorkspaceChrome()'))]
 assert 'const bool presentationReady = editWorkspacePresentationReady_;' in MAIN
-assert 'show(control, presentationReady);' in MAIN
+assert 'const bool railVisible = presentationReady' in MAIN
+assert 'const bool fits = railVisible && actionY >= railY;' in MAIN
+assert 'show(control, fits);' in MAIN
 assert 'BeginEditWorkspacePresentationBarrier();' in MAIN
 assert 'CommitEditWorkspacePresentationBarrier();' in MAIN
 

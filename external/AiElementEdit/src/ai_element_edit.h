@@ -29,6 +29,7 @@ struct OpenOptions {
     // keeps the artwork stationary while editor chrome is added on top.
     RECT hostImageRect{};
     bool hostImageRectValid = false;
+    bool animateEntry = true;
 };
 
 // Creates the in-client AI element workspace. The source .ai is immutable:
@@ -38,7 +39,7 @@ void Resize(HWND workspace, const RECT& parentClientRect);
 // Updates the exact host-viewer artwork rectangle without changing the editor
 // workspace bounds. The rectangle is in parent-client/workspace coordinates.
 void SetHostImageRect(HWND workspace, const RECT& imageRect);
-bool RequestClose(HWND workspace);
+bool RequestClose(HWND workspace, bool animate = true);
 void ForceClose(HWND workspace);
 bool IsWorkspace(HWND hwnd) noexcept;
 std::uint64_t Generation(HWND workspace) noexcept;
