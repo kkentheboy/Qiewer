@@ -30779,10 +30779,17 @@ void RefreshUiFeedbackTicker() {
             ? ModeGuidanceShortcutLabel(binding) : std::wstring{};
     }
 
+    void HideModeGuidanceHelpControl() {
+        // A hidden toolbar button must not retain keyboard focus when the mode,
+        // user preference or editor rail changes while help is selected.
+        if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);
+        SetControlVisibleIfChanged(modeHelpButton_, false);
+    }
+
     void DrawModeGuidanceOverlay() {
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
         if (!settings_.showModeHelpButton) {
-            SetControlVisibleIfChanged(modeHelpButton_, false);
+            HideModeGuidanceHelpControl();
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30797,7 +30804,7 @@ void RefreshUiFeedbackTicker() {
             ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview ||
             advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive() ||
             (editWorkspaceRuntime_.Active() && !FullEditorVisible())) {
-            SetControlVisibleIfChanged(modeHelpButton_, false);
+            HideModeGuidanceHelpControl();
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30876,7 +30883,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (hint.empty()) {
-            SetControlVisibleIfChanged(modeHelpButton_, false);
+            HideModeGuidanceHelpControl();
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30923,7 +30930,7 @@ void RefreshUiFeedbackTicker() {
         if (FullEditorVisible()) {
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
             if (rail.right <= rail.left || rail.bottom <= rail.top) {
-                SetControlVisibleIfChanged(modeHelpButton_, false);
+                HideModeGuidanceHelpControl();
                 SafeRelease(layout);
                 return;
             }
@@ -30947,7 +30954,7 @@ void RefreshUiFeedbackTicker() {
         } else {
             const D2D1_RECT_F panel = ToolbarPanelRect();
             if (panel.right <= panel.left || panel.bottom <= panel.top) {
-                SetControlVisibleIfChanged(modeHelpButton_, false);
+                HideModeGuidanceHelpControl();
                 SafeRelease(layout);
                 return;
             }
