@@ -754,3 +754,8 @@ Target presentation consumes it through the ordinary entry/eligibility checks.
 ### File-commit shutdown admission (PR67)
 
 ViewerApp file-commit count and close admission now synchronize through `fileCommitAdmissionMutex_`: close sets `shuttingDown_` under this lock; a physical commit activity obtains that lock before registering and refuses new activity after closing begins. Registered activities release their count only after leaving the sensitive scope. The deleted-file Undo worker also registers before potentially publishing restored members. Existing watchdog remains diagnostic and never forcibly kills the host. This does not yet establish every PSD/AI/Split producer's closure boundary, nor replace native >62-second commit/shutdown race and failed-post tests; T06 remains partial pending that evidence.
+
+
+### Ordinary photo recycle close-admission (PR67)
+
+The async deleted-photo worker now registers a `FileCommitActivity` under the same close-admission mutex immediately before `SHFileOperationW`; a shutdown racing with prepared checkpoints cannot admit an uncounted Shell mutation. A denied operation retains the source and does not mark recycling attempted. The existing path-based Shell API remains exposed to third-party path replacement races; this change addresses shutdown admission only and does not establish T05 object-bound/native Explorer restore acceptance.

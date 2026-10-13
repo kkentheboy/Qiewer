@@ -49534,18 +49534,26 @@ void RefreshUiFeedbackTicker() {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                         result->error = L"图片在建立撤销点后发生变化，已取消删除。";
                     } else {
-                        result->recycleAttempted = true;
-                        const bool shellSucceeded = MovePathsToRecycleBinWithOwner(paths, nullptr);
-                        const bool allMoved = std::all_of(paths.begin(), paths.end(),
-                            [](const std::wstring& path) {
-                                return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
-                            });
-                        if (shellSucceeded && allMoved) {
-                            result->success = true;
+                        // The physical Shell operation must join shutdown
+                        // admission atomically, not rely on a prior cancel poll.
+                        FileCommitActivity commitActivity(
+                            activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                        if (!commitActivity.Allowed() || cancelled()) {
+                            result->error = L"关闭中，未启动图片回收；原文件保留。";
                         } else {
-                            result->error = L"无法确认全部图片均已移入回收站。";
-                            PreserveDeleteRecoveryOnPartialRecycle(
-                                result->undoRecord, result->error);
+                            result->recycleAttempted = true;
+                            const bool shellSucceeded = MovePathsToRecycleBinWithOwner(paths, nullptr);
+                            const bool allMoved = std::all_of(paths.begin(), paths.end(),
+                                [](const std::wstring& path) {
+                                    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+                                });
+                            if (shellSucceeded && allMoved) {
+                                result->success = true;
+                            } else {
+                                result->error = L"无法确认全部图片均已移入回收站。";
+                                PreserveDeleteRecoveryOnPartialRecycle(
+                                    result->undoRecord, result->error);
+                            }
                         }
                     }
                     if (cancelled()) {

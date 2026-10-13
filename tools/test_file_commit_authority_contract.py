@@ -52,6 +52,13 @@ assert 'FileCommitTransaction::PublishNew(' in undo
 assert 'snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE' not in undo
 assert '!snapshot.committedIdentity.valid' in undo
 assert 'FileCommitTransaction::DeleteOwnedFile(' in undo
+
+# Ordinary deleted-photo worker must register its Shell commit before closing
+# admission may become true; a mere cancellation poll is insufficient.
+delete_worker = block('bool DeletePhotoAsset(', 'bool MovePathToRecycleBin(')
+assert 'FileCommitActivity commitActivity(' in delete_worker
+assert 'if (!commitActivity.Allowed() || cancelled())' in delete_worker
+assert 'MovePathsToRecycleBinWithOwner(paths, nullptr)' in delete_worker
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
 delete_undo = block('bool UndoLastDeletedAsset() {', 'static void DeleteSnapshotBackup(')
