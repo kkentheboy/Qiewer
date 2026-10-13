@@ -39,6 +39,29 @@ assert 'ReplaceOriginalFile(' in compression
 assert 'MoveFileExW(' not in compression and 'ReplaceFileW(' not in compression
 assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression
 
+# Cross-volume disk Undo must stage in the destination directory before any
+# replacement. A backup must never CopyFile directly into an existing original.
+undo = block('void UndoLastEdit(', 'std::vector<std::wstring> PhotoAssetPaths(')
+assert 'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")' in undo
+assert 'FileCommitTransaction::ReplaceSource(' in undo
+assert 'FileCommitTransaction::PublishNew(' in undo
+assert 'snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE' not in undo
+assert '!snapshot.committedIdentity.valid' in undo
+
+asset_paths = block('std::vector<std::wstring> PhotoAssetPaths(', 'static bool MovePathsToRecycleBinWithOwner(')
+assert 'asset.casePolicy != currentPolicy' in asset_paths
+assert 'asset.displayKey == key' in asset_paths
+assert 'PathCasePolicy::Unknown' in asset_paths
+scan_h = (ROOT / 'src/file_scan.h').read_text(encoding='utf-8-sig')
+scan_cpp = (ROOT / 'src/file_scan.cpp').read_text(encoding='utf-8-sig')
+assert 'LogicalPathKey displayKey;' in scan_h
+assert 'asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);' in scan_cpp
+
+psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
+psd_save = psd[psd.index('void SaveOriginalDocument()'):]
+assert 'PsdSourceStillAtVersion(g_openPath, g_openVersion)' in psd_save
+assert 'REPLACEFILE_WRITE_THROUGH' not in psd_save
+
 # Compression and RecipeSave now use the canonical FileIdentityRecord/SourceRevisionToken.
 for retired in ('CompressionSourceIdentity', 'QueryCompressionSourceIdentity', 'SameCompressionSourceIdentity'):
     assert retired not in MAIN + COMP_H + RECIPE_H, retired
