@@ -312,7 +312,47 @@ bool g_historyRestoreInProgress = false;
 size_t g_pendingTextLayerIndex = 0;
 
 
+struct PsdFileVersion {
+    bool valid = false;
+    DWORD volumeSerial = 0u;
+    std::uint64_t fileId = 0u;
+    std::uint64_t bytes = 0u;
+    FILETIME lastWrite{};
+    LONGLONG changeTime = 0;
+};
+bool ReadPsdFileVersion(const std::wstring& path, PsdFileVersion& out) {
+    out = {};
+    HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    const bool ok = GetFileInformationByHandle(file, &info) != FALSE &&
+        GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+    CloseHandle(file);
+    if (!ok || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    out.valid = true;
+    out.volumeSerial = info.dwVolumeSerialNumber;
+    out.fileId = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32u) | info.nFileIndexLow;
+    out.bytes = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32u) | info.nFileSizeLow;
+    out.lastWrite = info.ftLastWriteTime;
+    out.changeTime = basic.ChangeTime.QuadPart;
+    return out.fileId != 0u;
+}
+bool SamePsdFileVersion(const PsdFileVersion& a, const PsdFileVersion& b) {
+    return a.valid && b.valid && a.volumeSerial == b.volumeSerial &&
+        a.fileId == b.fileId && a.bytes == b.bytes &&
+        CompareFileTime(&a.lastWrite, &b.lastWrite) == 0 &&
+        a.changeTime == b.changeTime;
+}
+bool PsdSourceStillAtVersion(const std::wstring& path, const PsdFileVersion& expected) {
+    PsdFileVersion current{};
+    return ReadPsdFileVersion(path, current) && SamePsdFileVersion(expected, current);
+}
+
 std::wstring g_openPath;
+PsdFileVersion g_openVersion{};
 int g_selectedLayer = -1;
 int g_selectedImageLayer = -1;
 int g_editorMode = 0; // 0 text editor, 1 image editor, 2 read-only PSD layer
@@ -1770,6 +1810,7 @@ struct PsdOpenAsyncResult {
     std::uint64_t revision = 0;
     int layer = -1;
     std::wstring path;
+    PsdFileVersion sourceVersion{};
     std::shared_ptr<ITextDocument> document;
     std::vector<UnifiedLayerRef> unifiedLayers;
     psdtext::RgbRaster preview;
@@ -6532,6 +6573,10 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     result->layer = job.layer;
     result->path = job.path;
     try {
+        PsdFileVersion fileBeforeParse{};
+        if (!ReadPsdFileVersion(job.path, fileBeforeParse)) {
+            throw std::runtime_error("Cannot identify original PSD before parse.");
+        }
         const auto h = [&]() {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdOpen, headerContext);
@@ -6568,6 +6613,10 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdLayerIndex, context);
             result->unifiedLayers = BuildUnifiedLayerRefs(*result->document);
+        }
+        if (!ReadPsdFileVersion(job.path, result->sourceVersion) ||
+            !SamePsdFileVersion(fileBeforeParse, result->sourceVersion)) {
+            throw std::runtime_error("PSD changed while loading. Reopen latest source.");
         }
         if (stale()) {
             markStale();
@@ -6717,6 +6766,7 @@ void OpenPsd(const std::wstring& path) {
     ++g_documentGeneration;
     if (g_documentGeneration == 0) ++g_documentGeneration;
     g_doc.reset();
+    g_openVersion = {};
     ClearDocumentUi();
     g_openPath = path;
     g_psdOpenBusy = true;
@@ -6982,7 +7032,7 @@ void SaveDocument() {
             bool replaced = false;
             if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+                                        REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
             }
             if (!replaced) {
                 replaced = MoveFileExW(temp.c_str(), target.c_str(),
@@ -7010,6 +7060,12 @@ void SaveOriginalDocument() {
     StoreCurrentImageEdits();
     StoreCurrentLayerEdits();
     if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave()) return;
+    if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
+        MessageBoxW(g_hwnd,
+            L"原 PSD 已被其他程序修改或替换。未覆盖外部修改，请使用“保存副本”保留当前编辑。",
+            L"PSD 保存冲突", MB_OK | MB_ICONWARNING);
+        return;
+    }
     const std::filesystem::path target(g_openPath);
     const std::filesystem::path temp = TransactionTempPath(target);
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
@@ -7045,14 +7101,21 @@ void SaveOriginalDocument() {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
-            bool replaced = false;
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
+            // This detects external changes across PSD serialization, but
+            // ReplaceFileW still has no FileID compare-and-swap guarantee.
+            if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
+                throw std::runtime_error("PSD source changed during save; use Save Copy.");
             }
+            bool replaced = ReplaceFileW(
+                target.c_str(), temp.c_str(), nullptr,
+                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
             if (!replaced) {
-                replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+                if (!PsdSourceStillAtVersion(g_openPath, g_openVersion)) {
+                    throw std::runtime_error("PSD source changed before fallback; use Save Copy.");
+                }
+                replaced = MoveFileExW(
+                    temp.c_str(), target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
             }
             if (!replaced) {
                 const DWORD error = GetLastError();
@@ -7062,6 +7125,8 @@ void SaveOriginalDocument() {
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
         NotifyQuickEditSaved(true);
+        // Reject further overwrite saves if the new source lacks a stable version.
+        ReadPsdFileVersion(g_openPath, g_openVersion);
         // Save is a checkpoint, not the end of the edit session. History and
         // the immutable source baseline remain alive so Undo/Redo can cross the
         // save point without re-applying edits to already-flattened pixels.
@@ -8162,8 +8227,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (!PsdSourceStillAtVersion(result->path, result->sourceVersion)) {
+                SetWindowTextW(g_infoLabel, L"PSD 在解析后已被外部修改，请重新打开。");
+                NotifyHostPsdReady(false);
+                EmitPsdMetricsOutcome(
+                    fasticc::PerformanceStage::PsdOpen, metricsContext, L"source_changed");
+                return 0;
+            }
             g_doc = std::move(result->document);
             g_openPath = result->path;
+            g_openVersion = result->sourceVersion;
             g_undoHistory.clear();
             g_redoHistory.clear();
             g_currentRevision = 0;
@@ -8921,6 +8994,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_previewD2dFactory.Reset();
             g_doc.reset();
             g_openPath.clear();
+            g_openVersion = {};
             g_deferShowUntilReady = false;
             g_readyNotified = false;
             g_hostEntryPreviewBgra.clear();
