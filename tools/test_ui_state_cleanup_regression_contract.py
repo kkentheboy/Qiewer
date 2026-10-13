@@ -103,7 +103,7 @@ checks['capture loss clears active temp/split drag state'] = all(token in captur
 ))
 
 # Edit workspace async result must be latest-ticket only and be cancelled by navigation.
-enter_edit = block(MAIN, 'bool EnterEditWorkspace()', 'void HandleEditWorkspacePrepared')
+enter_edit = block(MAIN, 'bool EnterEditWorkspace(bool quickOverlay = false)', 'void HandleEditWorkspacePrepared')
 handle_edit = block(MAIN, 'void HandleEditWorkspacePrepared', 'void LeaveEditWorkspaceNow')
 open_path = block(MAIN, 'void OpenPath(const std::wstring& requestedPath', 'void QueueFolderScan')
 load_current = block(MAIN, 'void LoadCurrent(', 'void Navigate(int direction)')

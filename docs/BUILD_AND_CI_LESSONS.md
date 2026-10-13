@@ -167,3 +167,9 @@
 
 - `QiewerDeferredPreview2DTests` 曾只在工作目录与上两层查找真实 HDR fixture。把候选放在 `out/<task>/final-build` 后，样本存在却触发 `!samplePath.empty()` 断言。
 - CTest 用 `WORKING_DIRECTORY` 明确设为仓库源目录，使真实样本查找独立于构建目录深度；不能复制假样本、跳过断言或把没有执行的解码算成 PASS。
+
+## 已踩坑 16：BAT 的 Git blob 换行与既有属性不一致
+
+- `.gitattributes` 的 `*.bat text eol=crlf` 要求 Git blob 保存 LF，Windows 工作文件使用 CRLF。已提交的 CRLF blob 可在 checkout/刷新文件状态后被 Git 的 clean 转换判为修改，导致正确 SHA 的干净 Runner checkout 仍报 tracked dirty。
+- 已在未改字节的本地 BAT 上刷新时间戳复现：`git ls-files --eol` 显示 `i/crlf w/crlf attr/text eol=crlf`，随后 status 为 modified。仅对具体文件执行 `git add --renormalize -- <file>`，确认 `i/lf w/crlf`，并用忽略行尾差异的 diff 证明命令内容未变。
+- 提交规范化后的 blob，再验证 checkout 清洁和原 CI；不能删除 dirty 检查、忽略 BAT 的真实修改或修改 Runner 系统配置。

@@ -19,6 +19,32 @@
         settings_.uiAnimations = false;
         settings_.confirmDelete = false;
         controlledInputCapture_ = true;
+        // The same native state query guards the GetMessage Escape forwarding
+        // for embedded PSD/AI. Check both the combo and editable child target.
+        HWND escapeComboHost = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
+            20, 40, 200, 180, hwnd_, nullptr, instance_, nullptr);
+        HWND escapeCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | CBS_DROPDOWN, 20, 40, 180, 150,
+            escapeComboHost, nullptr, instance_, nullptr);
+        SendMessageW(escapeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"A"));
+        SendMessageW(escapeCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"B"));
+        SendMessageW(escapeCombo, CB_SETCURSEL, 0, 0);
+        COMBOBOXINFO escapeComboInfo{sizeof(COMBOBOXINFO)};
+        const bool escapeComboReady = escapeCombo && GetComboBoxInfo(escapeCombo, &escapeComboInfo);
+        check(escapeComboReady && !ExpandedNativeComboOwnsEscape(escapeCombo),
+            L"closed native Combo leaves completed Esc to workspace routing");
+        SetFocus(escapeComboInfo.hwndItem);
+        SendMessageW(escapeCombo, CB_SHOWDROPDOWN, TRUE, 0);
+        check(escapeComboReady && ExpandedNativeComboOwnsEscape(escapeCombo) &&
+            ExpandedNativeComboOwnsEscape(escapeComboInfo.hwndItem) &&
+            ExpandedNativeComboOwnsEscape(escapeComboInfo.hwndList),
+            L"expanded native Combo, inner Edit and dropdown list retain Esc ownership");
+        SendMessageW(escapeCombo, WM_KEYDOWN, VK_ESCAPE, 0);
+        check(!ExpandedNativeComboOwnsEscape(escapeCombo) &&
+            SendMessageW(escapeCombo, CB_GETCURSEL, 0, 0) == 0,
+            L"native Combo Esc closes dropdown without changing selection");
+        SetFocus(hwnd_);
+        if (escapeComboHost) DestroyWindow(escapeComboHost);
         const auto key = [&](HWND focus, WPARAM vk, bool control = false, bool shift = false, bool alt = false) {
             BYTE saved[256]{}; GetKeyboardState(saved);
             BYTE state[256]{};
@@ -150,6 +176,7 @@
         folderBrowse_.CancelScanAuthority(); folderBrowse_.SetFolderScanPending(false);
         normal();
         settings_ = fasticc::AppSettings{};
+        settings_.uiAnimations = false;
         settings_.shortcutCopy = fasticc::MakeShortcutBinding(VK_DELETE);
         settings_.uiAnimations = false;
         normalThumbnailSelection_ = {b};
@@ -376,6 +403,92 @@
         HandleSplitKeyRoute('W', false);
         check(controlledInputActions_ == std::vector<std::wstring>{L"Fit", L"Actual"},
             L"Split uses configured Fit/Actual bindings");
+        // Delete is dispatched at the unified HandleKey boundary before the
+        // generic file-delete policy. Keep the native dimension Edit owner in
+        // front of the modal Split owner so its own Delete remains editable.
+        normal();
+        EnsureSplitControls();
+        SetWorkspaceMode(WorkspaceMode::Split);
+        splitPreparing_ = false;
+        splitExporting_ = false;
+        splitSourceImage_ = currentImage_;
+        const auto editKeepsFocusAfterChange = [&](HWND edit, wchar_t digit) {
+            SetWindowTextW(edit, L"");
+            splitControlEditPending_ = false;
+            SetFocus(edit);
+            SendMessageW(edit, WM_CHAR, digit, 1);
+            wchar_t text[4]{};
+            GetWindowTextW(edit, text, static_cast<int>(std::size(text)));
+            return GetFocus() == edit && std::wstring(text, 1u) == std::wstring(1u, digit) &&
+                splitControlEditPending_;
+        };
+        const bool splitRowsKeepFocus = editKeepsFocusAfterChange(splitRowsEdit_, L'3');
+        const bool splitColsKeepFocus = editKeepsFocusAfterChange(splitColsEdit_, L'4');
+        check(splitRowsKeepFocus && splitColsKeepFocus,
+            L"Split row and column Edits keep focus after EN_CHANGE");
+        SetWindowTextW(splitRowsEdit_, L"");
+        SetWindowTextW(splitColsEdit_, L"");
+        splitControlEditPending_ = false;
+
+        const bool priorInputAnimations = settings_.uiAnimations;
+        bool splitToolbarControlsCaptured = false;
+        const bool canExerciseToolbarSnapshot = renderTarget_ && startupControlsVisible_ &&
+            ToolbarAutoHideEligible() && !toolbarSuppressedForLiveWindowResize_ &&
+            !toolbarRevealBlockedUntilZoneExit_ &&
+            toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None;
+        if (canExerciseToolbarSnapshot) {
+            settings_.uiAnimations = true;
+            SetToolbarAutoHideStateImmediate(true, false);
+            SetToolbarAutoHideTarget(false, true);
+            const auto captured = [&](HWND control) {
+                return std::any_of(toolbarAnimationControls_.begin(), toolbarAnimationControls_.end(),
+                    [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
+            };
+            splitToolbarControlsCaptured = captured(splitRowsEdit_) && captured(splitColsEdit_);
+            SetToolbarAutoHideStateImmediate(false, false);
+            settings_.uiAnimations = priorInputAnimations;
+        }
+        check(!canExerciseToolbarSnapshot || splitToolbarControlsCaptured,
+            L"Split EDIT controls are recaptured when a hidden toolbar is revealed");
+
+        fasticc::SplitDetectionResult splitInputTestDetection{};
+        splitInputTestDetection.kind = fasticc::SplitLayoutKind::WideImage;
+        splitInputTestDetection.sourceWidth = currentImage_->width;
+        splitInputTestDetection.sourceHeight = currentImage_->height;
+        splitInputTestDetection.boundaries.push_back(fasticc::SplitBoundary{
+            fasticc::SplitOrientation::Vertical, fasticc::SplitBoundaryType::DirectCut,
+            static_cast<int>(currentImage_->width / 2u), static_cast<int>(currentImage_->width / 2u)});
+        splitSession_.Reset(splitInputTestDetection);
+        splitControlEditPending_ = false;
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+        SetFocus(hwnd_);
+        // Hover deletion revalidates the pointer against the current geometry.
+        // Seed it through the production hover path, not a stale index alone.
+        const auto splitBoundaryPoint = SplitSourceToScreen(
+            static_cast<float>(currentImage_->width / 2u),
+            static_cast<float>(currentImage_->height / 2u));
+        UpdateSplitHover(static_cast<int>(std::lround(splitBoundaryPoint.x)),
+                         static_cast<int>(std::lround(splitBoundaryPoint.y)));
+        check(SplitDeleteBoundaryTarget() == std::optional<std::size_t>(0u),
+            L"Split Delete fixture has a current hovered boundary");
+        HandleKey(VK_DELETE);
+        check(splitSession_.Detection().boundaries.empty() && !splitHoverBoundary_,
+            L"Split Delete reaches hovered-boundary action through HandleKey");
+
+        splitInputTestDetection.boundaries.clear();
+        splitInputTestDetection.boundaries.push_back(fasticc::SplitBoundary{
+            fasticc::SplitOrientation::Vertical, fasticc::SplitBoundaryType::DirectCut,
+            static_cast<int>(currentImage_->width / 2u), static_cast<int>(currentImage_->width / 2u)});
+        splitSession_.Reset(splitInputTestDetection);
+        splitHoverBoundary_ = 0u;
+        SetFocus(splitRowsEdit_);
+        HandleKey(VK_DELETE);
+        check(splitSession_.Detection().boundaries.size() == 1u && !splitHoverBoundary_ &&
+              GetFocus() == splitRowsEdit_,
+            L"Split dimension Edit retains Delete for native text editing");
+        SetFocus(hwnd_);
+        CancelSplitMode();
         controlledInputActions_.clear();
         HandleChromaKeyRoute('0');
         HandleChromaKeyRoute('1');

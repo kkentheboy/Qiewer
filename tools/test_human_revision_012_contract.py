@@ -108,13 +108,13 @@ require('NavigateThumbnailBrowserHistory(false);' in normal_click and
 # Crop top-bar failure from the screenshot: Confirm/Cancel IDs must actually enter owner drawing,
 # use semantic action styling, and child HWNDs must be placed before they are shown.
 draw_button = block(MAIN, 'bool DrawOwnerButton(DRAWITEMSTRUCT* item)', 'void DrawChromaBackgroundButton(')
-require('(id >= kEditorToolAutoOptimize && id <= kEditorCropCancel)' in draw_button,
+require('(id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown)' in draw_button,
         'Edit Crop Confirm/Cancel IDs must be included in owner-draw routing')
 require('id == kEditorCropCancel' in draw_button and 'id == kEditorCropConfirm' in draw_button,
         'Edit Crop Cancel/Confirm must use cancel/confirm action styling')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 option_row = block(toolbar, 'auto placeOptionRow =', 'if (editActiveTool_ == fasticc::EditTool::AutoOptimize)')
-require(option_row.find('place(controls[i].first') < option_row.find('show(controls[i].first, presentationReady);'),
+require(0 <= option_row.find('place(entry.first, ox, oy, width, buttonSize);') < option_row.find('show(entry.first, presentationReady && fits);'),
         'native crop controls must be placed at final geometry before presentation barrier reveals them')
 require('editorCropCancelButton_' in toolbar and 'editorCropConfirmButton_' in toolbar,
         'crop row must contain visible Cancel and Confirm controls')

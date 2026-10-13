@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>
@@ -46,6 +46,7 @@
 #include "operation_gate.h"
 #include "context_popup_layout.h"
 #include "toolbar_layout.h"
+#include "editor_shell_theme.h"
 #include "viewport_geometry.h"
 #include "viewport_interaction_route.h"
 #include "input_route_policy.h"
@@ -114,6 +115,7 @@
 #include "ocr/ocr_controller.h"
 #include "ocr/ocr_overlay.h"
 #include "psd_quick_edit.h"
+#include "psd_text_core.h"
 #include "ai_element_edit.h"
 #include "ai_document_source.h"
 #include "ai_native_pdf_bridge.h"
@@ -310,7 +312,7 @@ constexpr UINT kThumbnailSidebarTransitionDurationMs = 150;
 constexpr UINT kThumbnailSimilarityRerankIntervalMs = 120;
 constexpr std::uint64_t kAutoOptimizeMaximumPixels = 30ull * 1000ull * 1000ull;
 constexpr UINT kEditWorkspaceEnterVisualDurationMs = 200;
-constexpr UINT kEditWorkspaceExitVisualDurationMs = 180;
+constexpr UINT kEditWorkspaceExitVisualDurationMs = qiewer::editorshell::kEntryAnimationDurationMs;
 constexpr std::uint64_t kAiPdfMarkerScanBytes = 8ull * 1024ull * 1024ull;
 constexpr UINT kThumbnailInfoFadeDurationMs = 150;
 constexpr UINT kTemporaryGroupGapAnimationDurationMs = 210;
@@ -557,6 +559,13 @@ constexpr UINT kEditorAnnotationDeleteLast = 1209;
 constexpr UINT kEditorAnnotationMove = 1210;
 constexpr UINT kEditorCropConfirm = 1211;
 constexpr UINT kEditorCropCancel = 1212;
+constexpr UINT kEditorInspector = 1213;
+constexpr UINT kEditorHistory = 1214;
+constexpr UINT kEditorFit = 1215;
+constexpr UINT kEditorActual = 1216;
+constexpr UINT kEditorRecovery = 1217;
+constexpr UINT kEditorInspectorUp = 1218;
+constexpr UINT kEditorInspectorDown = 1219;
 constexpr UINT kPdfPreviousPage = 1220;
 constexpr UINT kPdfNextPage = 1222;
 constexpr UINT kPdfZoomOut = 1223;
@@ -1572,8 +1581,7 @@ enum class WorkspaceMode {
 
 enum class QuickEditAction {
     None,
-    Crop,
-    AutoOptimize
+    Crop
 };
 
 enum class WorkspaceSurface {
@@ -7673,8 +7681,28 @@ public:
             }
         }
 
+        if (ControlledGuiValidationMode() &&
+            GetEnvironmentVariableW(L"QIEWER_TEST_NATIVE_NAVIGATION",nullptr,0u)!=0u) {
+            PostMessageW(hwnd_,kMessageControlledInputRoutingTest,18u,0);
+        }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            // Native child controls retain text/IME handling; completed Escape
+            // follows the workspace's existing dirty-close authority.
+            if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE &&
+                !EditImeComposing(message.hwnd) && !ExpandedNativeComboOwnsEscape(message.hwnd)) {
+                HWND workspace = nullptr;
+                for (HWND candidate : {aiElementEditWindow_, psdQuickEditWindow_}) {
+                    if (candidate && IsWindowEnabled(candidate) && IsChild(candidate, message.hwnd)) {
+                        workspace = candidate;
+                        break;
+                    }
+                }
+                if (workspace) {
+                    SendMessageW(workspace, WM_KEYDOWN, message.wParam, message.lParam);
+                    continue;
+                }
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -8093,6 +8121,34 @@ private:
         const bool composing = ImmGetCompositionStringW(context, GCS_COMPSTR, nullptr, 0u) > 0;
         ImmReleaseContext(edit, context);
         return composing;
+    }
+
+    static bool ExpandedNativeComboOwnsEscape(HWND target) noexcept {
+        // An editable combo can receive the key on its inner EDIT. Preserve
+        // native cancellation before forwarding a completed Esc to the editor.
+        for (HWND control = target; control; control = GetParent(control)) {
+            wchar_t className[32]{};
+            GetClassNameW(control, className, static_cast<int>(std::size(className)));
+            if (_wcsicmp(className, L"ComboBox") == 0) {
+                return SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0;
+            }
+        }
+        // ComboLBox is parented to the desktop on Windows, not the combo.
+        // Match it to the focused native combo instead of guessing its owner.
+        wchar_t targetClass[32]{};
+        GetClassNameW(target, targetClass, static_cast<int>(std::size(targetClass)));
+        if (_wcsicmp(targetClass, L"ComboLBox") == 0) {
+            for (HWND control = GetFocus(); control; control = GetParent(control)) {
+                wchar_t className[32]{};
+                GetClassNameW(control, className, static_cast<int>(std::size(className)));
+                if (_wcsicmp(className, L"ComboBox") == 0) {
+                    COMBOBOXINFO info{sizeof(COMBOBOXINFO)};
+                    return GetComboBoxInfo(control, &info) && info.hwndList == target &&
+                        SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) != 0;
+                }
+            }
+        }
+        return false;
     }
 
     static LRESULT CALLBACK PdfPageEditSubclassProc(
@@ -8547,6 +8603,28 @@ private:
                     if (wParam == 14u) return RunControlledPrefetchHandoffTests();
                     if (wParam == 15u) return RunControlledFormatLoadingTests();
                     if (wParam == 16u) return RunControlledViewObservation();
+                    // The native-navigation startup harness predates the PSD
+                    // entry observer and shares its message number. Only the
+                    // explicitly opted-in startup harness may consume it here.
+                    if (wParam == 18u &&
+                        GetEnvironmentVariableW(L"QIEWER_TEST_NATIVE_NAVIGATION", nullptr, 0u) != 0u) {
+                        const auto started = GetTickCount64();
+                        while ((!currentImage_ || !bitmap_ || !currentImageMatchesSource_ || imageLoad_.IsForegroundActive()) &&
+                               GetTickCount64() - started < 15000u) {
+                            MSG pending{};
+                            while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+                                if (pending.message == WM_QUIT) return -1;
+                                TranslateMessage(&pending); DispatchMessageW(&pending);
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        }
+                        const int failures = GetEnvironmentVariableW(L"QIEWER_TEST_INPUT_ROUTING", nullptr, 0u)
+                            ? static_cast<int>(RunControlledInputRoutingTests())
+                            : GetEnvironmentVariableW(L"QIEWER_TEST_STAGE3", nullptr, 0u)
+                                ? static_cast<int>(RunControlledStage3Tests())
+                                : RunControlledNativeNavigationTests();
+                        PostQuitMessage(failures==0?0:1);return failures;
+                    }
                     // Read-only startup observation for fixed-rate input
                     // correlation when the best-effort log loses a trace line.
                     if (wParam == 17u) return static_cast<LRESULT>(navigationActiveSerial_);
@@ -9249,6 +9327,8 @@ private:
                     monitorProfilePath_ = result->monitorProfilePath;
                 }
                 if (!result->error.empty() || result->path.empty()) {
+                    pendingEditWorkspaceRequestPath_.clear();
+                    quickEditAction_ = QuickEditAction::None;
                     // A failed startup target leaves a blank Qiewer window.  Blank
                     // windows must expose the Open/Settings controls instead of
                     // preserving the pre-hidden image-viewer toolbar state.
@@ -9332,7 +9412,8 @@ private:
 
             case qiewer::psdedit::kMessageQuickEditReady:
                 if (static_cast<std::uint64_t>(wParam) != psdQuickEditGeneration_ ||
-                    !psdQuickEditWindow_ || !qiewer::psdedit::IsWorkspace(psdQuickEditWindow_)) return 0;
+                    !psdQuickEditWindow_ || !qiewer::psdedit::IsWorkspace(psdQuickEditWindow_) ||
+                    qiewer::psdedit::IsClosing(psdQuickEditWindow_)) return 0;
                 psdQuickEditPendingReady_ = false;
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
                 if (lParam == 0) {
@@ -9353,10 +9434,6 @@ private:
                 UpdateToolbarState();
                 SetWindowPos(psdQuickEditWindow_, HWND_TOP, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                if (editorExitButton_ && IsWindow(editorExitButton_)) {
-                    SetWindowPos(editorExitButton_, HWND_TOP, 0, 0, 0, 0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-                }
                 InvalidateRect(psdQuickEditWindow_, nullptr, FALSE);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 SetFocus(psdQuickEditWindow_);
@@ -9376,8 +9453,12 @@ private:
             case qiewer::psdedit::kMessageQuickEditRenderAsImage: {
                 std::unique_ptr<std::wstring> rendered(reinterpret_cast<std::wstring*>(lParam));
                 if (!rendered || rendered->empty()) return 0;
-                pendingPsdRenderedEditPath_ = *rendered;
+                if (!CanReplaceCurrentSource()) return 0;
                 psdQuickEditReloadAfterClose_ = false;
+                // OpenPath resolves asynchronously. Arm the ordinary entry intent
+                // first and let accepted target presentation consume it.
+                pendingEditWorkspaceRequestPath_ = FullPath(*rendered);
+                quickEditAction_ = QuickEditAction::None;
                 OpenPath(*rendered);
                 return 0;
             }
@@ -10053,6 +10134,7 @@ private:
                 if (HandleTemporaryGroupWheel(
                         point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleEditHistoryWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
+                if (HandleEditorInspectorWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (HandleCompareEmptyPickerWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
                 if (ToolbarPanelContainsPoint(point.x, point.y)) return 0;
                 FinishTransientLayoutVisualsForInput();
@@ -10462,6 +10544,7 @@ private:
                 }
                 if (workspaceMode_ == WorkspaceMode::Compare) {
                     UpdateThumbnailChromePointer(x, y);
+                    UpdateCompareActivePaneFromPointer(x, y);
                     const int browserPane = ComparePaneAtPoint(x, y);
                     if (browserPane >= 0 && ComparePaneShowsThumbnailBrowser(browserPane)) {
                         const auto chrome = BuildCompareThumbnailBrowserChromeLayout(browserPane);
@@ -10520,8 +10603,8 @@ private:
             }
 
             case WM_CLOSE:
-                if (AiElementEditActive() && !qiewer::aiedit::RequestClose(aiElementEditWindow_)) return 0;
-                if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_)) return 0;
+                if (AiElementEditActive() && !qiewer::aiedit::RequestClose(aiElementEditWindow_, false)) return 0;
+                if (PsdQuickEditActive() && !qiewer::psdedit::RequestClose(psdQuickEditWindow_, false)) return 0;
                 if (!PrepareActiveWorkspaceForWindowClose()) return 0;
                 if (ToolbarRotationAutoSaveDisplayedSourceMatches() && recipeSave_.PendingCount() > 0u) {
                     // Closing during the exact toolbar-rotation autosave waits
@@ -10670,6 +10753,8 @@ private:
                 redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_,
                 editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_,
                 editorExitButton_, editorSaveButton_, editorSaveCopyButton_, editorUndoButton_, editorRedoButton_,
+                editorInspectorButton_, editorHistoryButton_, editorFitButton_, editorActualButton_,
+                editorRecoveryButton_, editorInspectorUpButton_, editorInspectorDownButton_,
                 editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_,
                 editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_, editorColorShadowsButton_,
                 editorColorTemperatureButton_, editorColorTintButton_, editorColorSaturationButton_, editorColorHueButton_,
@@ -11027,6 +11112,7 @@ private:
 
 
     void EnsureEditorWorkspaceControls() {
+        if (!FullEditorVisible()) return;
         if (editorToolAutoButton_) return;
         editorToolAutoButton_ = CreateOwnerButton(L"自动优化", kEditorToolAutoOptimize, 82);
         editorToolColorButton_ = CreateOwnerButton(L"颜色调整", kEditorToolColor, 82);
@@ -11034,11 +11120,21 @@ private:
         editorToolMaskButton_ = CreateOwnerButton(L"抠像", kEditorToolMask, 82);
         editorToolAnnotationButton_ = CreateOwnerButton(L"批注打码", kEditorToolAnnotation, 82);
 
-        editorExitButton_ = CreateOwnerButton(L"退出", kEditorExit, 54);
+        EnsureEditorExitControl();
         editorSaveButton_ = CreateOwnerButton(L"保存", kEditorSave, 54);
         editorSaveCopyButton_ = CreateOwnerButton(L"保存副本", kEditorSaveCopy, 78);
         editorUndoButton_ = CreateOwnerButton(L"撤回", kEditorUndo, 54);
         editorRedoButton_ = CreateOwnerButton(L"重做", kEditorRedo, 54);
+        editorInspectorButton_ = CreateOwnerButton(L"参数", kEditorInspector, 54);
+        editorHistoryButton_ = CreateOwnerButton(L"历史", kEditorHistory, 54);
+        editorFitButton_ = CreateOwnerButton(L"Fit", kEditorFit, 42);
+        editorActualButton_ = CreateOwnerButton(L"100%", kEditorActual, 48);
+        editorInspectorUpButton_ = CreateOwnerButton(L"▲", kEditorInspectorUp, 38);
+        editorInspectorDownButton_ = CreateOwnerButton(L"▼", kEditorInspectorDown, 38);
+        EnsureEditorRecoveryControl();
+        SetControlTextIfChanged(editorToolAutoButton_, L"优化");
+        SetControlTextIfChanged(editorToolColorButton_, L"色彩");
+        SetControlTextIfChanged(editorToolAnnotationButton_, L"批注");
 
         editorAutoStrengthButton_ = CreateOwnerButton(L"强度 80", kEditorAutoStrength, 76);
         editorAutoLuminanceButton_ = CreateOwnerButton(L"明暗 80", kEditorAutoLuminance, 76);
@@ -11090,7 +11186,7 @@ private:
 
 
     void LayoutEditorToolRailForVisualTick() {
-        if (!editWorkspaceRuntime_.Active()) return;
+        if (!FullEditorVisible()) return;
         EnsureEditorWorkspaceControls();
         const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
         const int buttonSize = Ui(kButtonSize);
@@ -11098,7 +11194,7 @@ private:
         const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));
         int railY = static_cast<int>(std::lround(rail.top + UiF(5.0f)));
         const int railWidth = std::max(
-            Ui(54), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
+            Ui(24), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
         const bool visible = editWorkspacePresentationReady_ && startupControlsVisible_ && !toolbarSuppressedForLiveWindowResize_ &&
             !editWorkspaceExitVisualActive_ && rail.right > rail.left && rail.bottom > rail.top;
         const std::array<HWND, 5> railControls = {editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_,
@@ -11108,10 +11204,11 @@ private:
         for (HWND control : railControls) SetControlVisibleIfChanged(control, false);
         if (visible) {
             for (HWND control : railControls) {
-                MoveControlIfChanged(control, railX, railY, railWidth, buttonSize);
+                const bool fits = railY + buttonSize <= static_cast<int>(rail.bottom);
+                if (fits) MoveControlIfChanged(control, railX, railY, railWidth, buttonSize);
+                SetControlVisibleIfChanged(control, fits);
                 railY += buttonSize + gap;
             }
-            for (HWND control : railControls) SetControlVisibleIfChanged(control, true);
         }
     }
 
@@ -11145,7 +11242,6 @@ private:
 
         operationsButton_ = CreateOwnerButton(L"工具", kButtonOperations, 52);
         autoOptimizeButton_ = CreateOwnerButton(L"编辑", kButtonAutoOptimize, 52);
-        EnsureEditorWorkspaceControls();
 
         // Dedicated AdvancedPreview toolbar controls: created once, shown only
         // while an explicit read-only advanced session is active.
@@ -11248,6 +11344,7 @@ private:
         }
         RECT client{};
         GetClientRect(hwnd_, &client);
+        if (FullEditorVisible()) return EditorRect(CurrentEditorShellLayout().bottom);
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         const auto mode = toolbarSpec.mode;
         const bool chromaMode = mode == fasticc::ToolbarLayoutMode::Chroma;
@@ -11538,13 +11635,20 @@ private:
         const float savedProgress = toolbarAutoHideProgress_;
         toolbarAutoHideProgress_ = 0.0f;
         LayoutToolbarButtons();
-        toolbarAutoHideProgress_ = savedProgress;
-
         const D2D1_RECT_F base = ToolbarPanelBaseRect();
         toolbarAnimationBitmap_ = CreateToolbarSnapshotBitmap(base);
 
         // Hide child HWND controls during animation to prevent any desync or tearing.
-        if (!toolbarAnimationBitmap_) return;
+        if (!toolbarAnimationBitmap_) {
+            toolbarAutoHideProgress_ = savedProgress;
+            return;
+        }
+        // A toolbar that starts hidden has no visible HWNDs for the initial
+        // capture pass. Layout at the base position above reveals the native
+        // controls for the snapshot; capture that final set before hiding it
+        // so the completion pass can repaint every EDIT/button it restores.
+        CaptureToolbarControlsForAnimation();
+        toolbarAutoHideProgress_ = savedProgress;
         for (HWND child = GetWindow(hwnd_, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
             if (!IsWindowVisible(child)) continue;
             RECT rect{};
@@ -12980,7 +13084,7 @@ private:
     void StopUiFeedbackTickerIfIdle() {
         if (!hwnd_) return;
         if (!shuttingDown_.load(std::memory_order_acquire) &&
-            UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
+            UiFeedbackNeedsTicks() && (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_)) {
             return;
         }
         uiFeedbackTicker_.Stop();
@@ -12999,7 +13103,7 @@ void EnsureUiFeedbackTickerRunning() {
             return;
         }
         FinalizeExpiredNavigationFeedback();
-        if (!UiFeedbackNeedsTicks() || !WindowCanAnimateUiFeedback()) {
+        if (!UiFeedbackNeedsTicks() || (!WindowCanAnimateUiFeedback() && !editWorkspaceExitVisualActive_)) {
             StopUiFeedbackTickerIfIdle();
             return;
         }
@@ -13025,7 +13129,7 @@ void EnsureUiFeedbackTickerRunning() {
 void RefreshUiFeedbackTicker() {
         if (!hwnd_) return;
         if (!shuttingDown_.load(std::memory_order_acquire) &&
-            UiFeedbackNeedsTicks() && WindowCanAnimateUiFeedback()) {
+            UiFeedbackNeedsTicks() && (WindowCanAnimateUiFeedback() || editWorkspaceExitVisualActive_)) {
             EnsureUiFeedbackTickerRunning();
         } else {
             StopUiFeedbackTickerIfIdle();
@@ -13138,6 +13242,9 @@ void RefreshUiFeedbackTicker() {
         (void)fromIndex;
         (void)toIndex;
         if (direction == 0) return;
+        // Accepted navigation owns presentation before any title/layout messages
+        // can re-enter the UI. Retire old detail tickets and pending commits now.
+        CancelPendingFullUpgrade();
         compareNavigationFeedbackRoleIndex_ = -1;
         // SLA telemetry has its own input origin. The legacy navigationInputQpc_
         // is cleared after the first painted target, which is too early when a
@@ -17315,6 +17422,9 @@ void RefreshUiFeedbackTicker() {
                 const bool ownedByToolbarSnapshot = !isAdvancedSurface && snapshotAnimating && std::any_of(
                     toolbarAnimationControls_.begin(), toolbarAnimationControls_.end(),
                     [control](const ToolbarAnimationControl& item) { return item.hwnd == control; });
+                if (FullEditorVisible() && GetFocus() == control &&
+                    (ownedByToolbarSnapshot || hideForWindowMoveSize || !startupControlsVisible_ || !layoutVisible || !specVisible))
+                    SetFocus(hwnd_);
                 layoutChanged = SetControlVisibleIfChanged(
                     control, !ownedByToolbarSnapshot && !hideForWindowMoveSize &&
                         startupControlsVisible_ && layoutVisible && specVisible) || layoutChanged;
@@ -17353,6 +17463,8 @@ void RefreshUiFeedbackTicker() {
                 redactExitButton_, redactConfirmButton_, redactFillButton_, redactRectButton_, redactLassoButton_, redactBrushButton_, redactBrushSizeButton_,
                 editorToolAutoButton_, editorToolColorButton_, editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_,
                 editorExitButton_, editorSaveButton_, editorSaveCopyButton_, editorUndoButton_, editorRedoButton_,
+                editorInspectorButton_, editorHistoryButton_, editorFitButton_, editorActualButton_,
+                editorRecoveryButton_, editorInspectorUpButton_, editorInspectorDownButton_,
                 editorAutoStrengthButton_, editorAutoLuminanceButton_, editorAutoColorButton_, editorAutoResetButton_,
                 editorColorExposureButton_, editorColorContrastButton_, editorColorHighlightsButton_, editorColorShadowsButton_,
                 editorColorTemperatureButton_, editorColorTintButton_, editorColorSaturationButton_, editorColorHueButton_,
@@ -17377,15 +17489,27 @@ void RefreshUiFeedbackTicker() {
         // so z-order alone cannot prevent the browsing buttons from painting on
         // top of the editor. Apply the collected hidden state and stop before the
         // normal-image branch can make those controls visible again.
+        if (toolbarMode == fasticc::ToolbarLayoutMode::QuickOverlay) {
+            EnsureEditorRecoveryControl();
+            RECT client{}; GetClientRect(hwnd_, &client);
+            SetControlTextIfChanged(editorRecoveryButton_, L"完整编辑");
+            show(editorRecoveryButton_, editWorkspacePresentationReady_ && !editWorkspaceExitVisualActive_);
+            place(editorRecoveryButton_, client.right - Ui(84), client.top + Ui(14), Ui(70), buttonSize);
+            finishLayout();
+            return;
+        }
         if (toolbarMode == fasticc::ToolbarLayoutMode::QuickEdit) {
-            EnsureEditorWorkspaceControls();
+            const bool hostExitVisible = !ExternalEditorOwnsFooter();
+            if (hostExitVisible) EnsureEditorExitControl();
             const int exitWidth = Ui(54);
             const int edgeInset = Ui(8);
-            show(editorExitButton_, true);
-            place(editorExitButton_, static_cast<int>(std::lround(panel.left)) + edgeInset,
-                rowY, exitWidth, buttonSize);
+            show(editorExitButton_, hostExitVisible);
+            if (hostExitVisible) {
+                place(editorExitButton_, static_cast<int>(std::lround(panel.left)) + edgeInset,
+                    rowY, exitWidth, buttonSize);
+            }
             finishLayout();
-            if (editorExitButton_ && IsWindow(editorExitButton_)) {
+            if (hostExitVisible && editorExitButton_ && IsWindow(editorExitButton_)) {
                 SetWindowPos(editorExitButton_, HWND_TOP, 0, 0, 0, 0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
             }
@@ -17404,7 +17528,8 @@ void RefreshUiFeedbackTicker() {
                 rail.right > rail.left && rail.bottom > rail.top;
             const int railX = static_cast<int>(std::lround(rail.left + UiF(6.0f)));
             int railY = static_cast<int>(std::lround(rail.top + UiF(5.0f)));
-            const int railWidth = std::max(Ui(54), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
+            const int railWidth = std::max(Ui(24), static_cast<int>(std::lround((rail.right - rail.left) - UiF(12.0f))));
+            const int toolButtonSize = Ui(qiewer::editorshell::kToolButtonHeight);
             const std::array<HWND, 5> railControls = {editorToolAutoButton_, editorToolColorButton_,
                 editorToolCropButton_, editorToolMaskButton_, editorToolAnnotationButton_};
             // LayoutToolbarButtons can run during the exit visual.  Do not turn the
@@ -17413,63 +17538,46 @@ void RefreshUiFeedbackTicker() {
             for (HWND control : railControls) show(control, false);
             if (railVisible) {
                 for (HWND control : railControls) {
-                    place(control, railX, railY, railWidth, buttonSize);
-                    railY += buttonSize + gap;
+                    const bool fits = railY + toolButtonSize <= static_cast<int>(rail.bottom);
+                    if (fits) place(control, railX, railY, railWidth, toolButtonSize);
+                    show(control, fits);
+                    railY += toolButtonSize + gap;
                 }
-                for (HWND control : railControls) show(control, true);
             }
 
-            for (HWND control : {editorExitButton_, editorSaveButton_, editorSaveCopyButton_, editorUndoButton_, editorRedoButton_}) show(control, presentationReady);
-            const int exitWidth = Ui(54);
-            const int undoWidth = Ui(54);
-            const int redoWidth = Ui(54);
-            const int saveCopyWidth = Ui(78);
-            const int saveWidth = Ui(54);
-            const int edgeInset = Ui(8);
-            const int exitX = static_cast<int>(std::lround(panel.left)) + edgeInset;
-            place(editorExitButton_, exitX, rowY, exitWidth, buttonSize);
-            // The old centred history group created a large dead-looking gap after Exit.
-            // It was never reserved for another feature; keep Exit/Undo/Redo as one left cluster.
-            int processX = exitX + exitWidth + Ui(16);
-            place(editorUndoButton_, processX, rowY, undoWidth, buttonSize); processX += undoWidth + gap;
-            place(editorRedoButton_, processX, rowY, redoWidth, buttonSize);
-            const int saveGroupWidth = saveCopyWidth + saveWidth + gap;
-            int saveX = static_cast<int>(std::lround(panel.right)) - edgeInset - saveGroupWidth;
-            place(editorSaveCopyButton_, saveX, rowY, saveCopyWidth, buttonSize); saveX += saveCopyWidth + gap;
-            place(editorSaveButton_, saveX, rowY, saveWidth, buttonSize);
+            // Session actions are anchored to the bottom of the same icon rail.
+            const std::array<HWND, 4> actions{editorUndoButton_, editorRedoButton_, editorRecoveryButton_, editorExitButton_};
+            int actionY = static_cast<int>(rail.bottom) - Ui(8) -
+                static_cast<int>(actions.size()) * (toolButtonSize + gap) + gap;
+            SetControlTextIfChanged(editorRecoveryButton_, L"更多");
+            for (HWND control : actions) {
+                const bool fits = railVisible && actionY >= railY;
+                place(control, railX, actionY, railWidth, toolButtonSize);
+                show(control, fits);
+                actionY += toolButtonSize + gap;
+            }
 
             const D2D1_RECT_F optionPanel = EditorOptionPanelRect();
-            const int optionY = static_cast<int>(std::lround(optionPanel.top + UiF(5.0f)));
-            const int optionAvailable = std::max(1, static_cast<int>(std::lround(optionPanel.right - optionPanel.left - UiF(10.0f))));
             auto placeOptionRow = [&](const std::vector<std::pair<HWND, int>>& controls) {
-                if (controls.empty()) return;
-                int desired = 0;
-                for (const auto& entry : controls) desired += Ui(entry.second);
-                desired += gap * static_cast<int>(controls.size() - 1u);
-                const float scale = desired > optionAvailable ? static_cast<float>(optionAvailable) / static_cast<float>(desired) : 1.0f;
-                int actual = 0;
-                std::vector<int> widths;
-                widths.reserve(controls.size());
+                if (!editorInspectorVisible_) return;
+                if (optionPanel.right <= optionPanel.left || optionPanel.bottom <= optionPanel.top) return;
+                const auto content = CurrentEditorShellLayout().inspectorContent;
+                const int ox = static_cast<int>(std::lround(content.left));
+                const int width = std::max(1, static_cast<int>(std::lround(content.right - content.left)));
+                int oy = static_cast<int>(std::lround(content.top + UiF(44.0f)));
                 for (const auto& entry : controls) {
-                    const int width = std::max(Ui(24), static_cast<int>(std::lround(Ui(entry.second) * scale)));
-                    widths.push_back(width);
-                    actual += width;
+                    if (!entry.first) continue;
+                    const bool fits = oy >= optionPanel.top + UiF(44.0f) && oy + buttonSize <= optionPanel.bottom - UiF(8.0f);
+                    place(entry.first, ox, oy, width, buttonSize);
+                    show(entry.first, presentationReady && fits);
+                    oy += Ui(40);
                 }
-                actual += gap * static_cast<int>(controls.size() - 1u);
-                int ox = static_cast<int>(std::lround((optionPanel.left + optionPanel.right - actual) * 0.5f));
-                for (std::size_t i = 0; i < controls.size(); ++i) {
-                    // A null control is an explicit visual group spacer. It participates
-                    // in compression math but does not create another tool/button.
-                    if (controls[i].first) {
-                        if (controls[i].first == cropPixelWidthEdit_ || controls[i].first == cropPixelHeightEdit_) {
-                            place(controls[i].first, ox, optionY, widths[i], buttonSize);
-                        } else {
-                            place(controls[i].first, ox, optionY, widths[i], buttonSize);
-                        }
-                        show(controls[i].first, presentationReady);
-                    }
-                    ox += widths[i] + gap;
-                }
+                const int y = static_cast<int>(optionPanel.top) + Ui(5);
+                const bool navFits = optionPanel.bottom - optionPanel.top >= UiF(80.0f);
+                place(editorInspectorUpButton_, static_cast<int>(optionPanel.right) - Ui(96), y, Ui(38), buttonSize);
+                place(editorInspectorDownButton_, static_cast<int>(optionPanel.right) - Ui(52), y, Ui(38), buttonSize);
+                show(editorInspectorUpButton_, presentationReady && navFits);
+                show(editorInspectorDownButton_, presentationReady && navFits);
             };
 
             if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
@@ -17498,7 +17606,7 @@ void RefreshUiFeedbackTicker() {
                 placeOptionRow(annotation);
             }
             finishLayout();
-            if (presentationReady && editActiveTool_ == fasticc::EditTool::CropTransform) {
+            if (presentationReady && editorInspectorVisible_ && editActiveTool_ == fasticc::EditTool::CropTransform) {
                 // Direct-C creates these child HWNDs before frame zero. Keep the
                 // entire crop row in one z-order cohort after final placement so
                 // a stale sibling HWND cannot cover Confirm/Cancel or an edit box.
@@ -18089,6 +18197,13 @@ void RefreshUiFeedbackTicker() {
             id == kButtonNext || id == kButtonSequenceLoop;
     }
 
+    bool ExternalEditorOwnsFooter() const noexcept {
+        // Keep a host cancel command while the hidden PSD workspace prepares.
+        // Once ready, the native editor owns its footer and protected close path.
+        return AiElementEditActive() ||
+            (PsdQuickEditActive() && !psdQuickEditPendingReady_);
+    }
+
     fasticc::ToolbarPresentationSpec BuildToolbarPresentationSpec() const {
         fasticc::ToolbarPresentationSpec spec;
         spec.hidden = toolbarAutoHideTarget_ >= 0.5f;
@@ -18100,7 +18215,7 @@ void RefreshUiFeedbackTicker() {
         } else if (ocrOverlay_.UsesSplitWorkspace()) {
             spec.mode = fasticc::ToolbarLayoutMode::Ocr;
         } else if (editWorkspaceRuntime_.Active()) {
-            spec.mode = fasticc::ToolbarLayoutMode::Edit;
+            spec.mode = FullEditorVisible() ? fasticc::ToolbarLayoutMode::Edit : fasticc::ToolbarLayoutMode::QuickOverlay;
         } else if (pdfRuntime_.DocumentActive()) {
             spec.mode = pdfRuntime_.PageSelectionActive()
                 ? fasticc::ToolbarLayoutMode::PdfPageSelection
@@ -18135,8 +18250,11 @@ void RefreshUiFeedbackTicker() {
 
         const fasticc::OperationGate operationGate = CurrentOperationGate();
         switch (spec.mode) {
+            case fasticc::ToolbarLayoutMode::QuickOverlay:
+                add(kEditorRecovery, !editWorkspaceRuntime_.SaveBusy());
+                break;
             case fasticc::ToolbarLayoutMode::QuickEdit:
-                add(kEditorExit);
+                if (!ExternalEditorOwnsFooter()) add(kEditorExit);
                 break;
 
             case fasticc::ToolbarLayoutMode::Ocr:
@@ -18157,6 +18275,10 @@ void RefreshUiFeedbackTicker() {
                 add(kEditorSaveCopy, canCommit);
                 add(kEditorUndo, interactive && editWorkspaceRuntime_.Session().CanUndo());
                 add(kEditorRedo, interactive && editWorkspaceRuntime_.Session().CanRedo());
+                add(kEditorInspector, true, editorInspectorVisible_);
+                add(kEditorHistory, interactive, editorHistoryVisible_);
+                add(kEditorFit);
+                add(kEditorActual);
                 if (editActiveTool_ == fasticc::EditTool::AutoOptimize) {
                     add(kEditorAutoReset, interactive && CurrentAutoOptimizeEligible(nullptr));
                 } else if (editActiveTool_ == fasticc::EditTool::ColorAdjustment) {
@@ -19621,6 +19743,33 @@ void RefreshUiFeedbackTicker() {
             case kEditorRedo:
                 if (notification == BN_CLICKED) RedoEditSessionState();
                 return true;
+            case kEditorRecovery:
+                if (notification == BN_CLICKED) { if (FullEditorVisible()) ShowQuickEditorMenu(); else PromoteQuickEditor(); }
+                return true;
+            case kEditorInspector:
+                if (notification == BN_CLICKED && FullEditorVisible()) {
+                    editorInspectorVisible_ = !editorInspectorVisible_;
+                    LayoutToolbarButtons(); UpdateToolbarState(); InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case kEditorHistory:
+                if (notification == BN_CLICKED && FullEditorVisible()) {
+                    editorHistoryVisible_ = !editorHistoryVisible_;
+                    LayoutToolbarButtons(); InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return true;
+            case kEditorFit:
+                if (notification == BN_CLICKED) SetFitMode();
+                return true;
+            case kEditorActual:
+                if (notification == BN_CLICKED) SetActualSize();
+                return true;
+            case kEditorInspectorUp:
+                if (notification == BN_CLICKED) ScrollEditorInspector(-UiF(80.0f));
+                return true;
+            case kEditorInspectorDown:
+                if (notification == BN_CLICKED) ScrollEditorInspector(UiF(80.0f));
+                return true;
             case kEditorAutoReset:
                 if (notification == BN_CLICKED && editWorkspaceRuntime_.Active()) {
                     auto& state = editWorkspaceRuntime_.Session().State().autoOptimize;
@@ -19985,9 +20134,9 @@ void RefreshUiFeedbackTicker() {
             HandleNormalCommand(id, notification);
         }
 
-        if (id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
-            id != kEditChromaConnectivity &&
-            id != kEditSplitRows && id != kEditSplitCols &&
+        if (id != kEditCropWidth && id != kEditCropHeight &&
+            id != kEditSequenceFps && id != kEditSequenceFrame && id != kEditChromaTolerance &&
+            id != kEditChromaConnectivity && id != kEditSplitRows && id != kEditSplitCols &&
             id != kPdfSearch && id != kPdfSearchEdit && id != kPdfSearchGo &&
             id != kThumbnailSearchEdit && id != kThumbnailCustomFilterEdit) {
             SetFocus(hwnd_);
@@ -21599,7 +21748,7 @@ void RefreshUiFeedbackTicker() {
             id == kButtonSplitCancel || id == kButtonSplitConfirm ||
             id == kButtonRedactExit || id == kButtonRedactConfirm || id == kButtonRedactFill || id == kButtonRedactRect ||
             id == kButtonRedactLasso || id == kButtonRedactBrush || id == kButtonRedactBrushSize ||
-            (id >= kEditorToolAutoOptimize && id <= kEditorCropCancel) ||
+            (id >= kEditorToolAutoOptimize && id <= kEditorInspectorDown) ||
             (id >= kPdfPreviousPage && id <= kPdfExportCustom);
         if (!known) return false;
 
@@ -21777,7 +21926,38 @@ void RefreshUiFeedbackTicker() {
         HFONT previousFont = nullptr;
         if (font) previousFont = static_cast<HFONT>(SelectObject(item->hDC, font));
 
-        if (id == kButtonRedactFill) {
+        if (id >= kEditorToolAutoOptimize && id <= kEditorToolAnnotation) {
+            const qiewer::editorshell::ToolGlyph glyphs[] = {
+                qiewer::editorshell::ToolGlyph::Optimize, qiewer::editorshell::ToolGlyph::Color,
+                qiewer::editorshell::ToolGlyph::Crop, qiewer::editorshell::ToolGlyph::Mask,
+                qiewer::editorshell::ToolGlyph::Annotation};
+            RECT icon = rect;
+            const int extent = Ui(qiewer::editorshell::kToolGlyphExtent);
+            icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
+            icon.right = icon.left + extent; icon.bottom = icon.top + extent;
+            qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyphs[id - kEditorToolAutoOptimize]);
+        } else if (FullEditorVisible() && (id == kEditorUndo || id == kEditorRedo || id == kEditorRecovery || id == kEditorExit)) {
+            using qiewer::editorshell::ToolGlyph;
+            const auto glyph = id == kEditorUndo ? ToolGlyph::Undo : id == kEditorRedo ? ToolGlyph::Redo :
+                id == kEditorExit ? ToolGlyph::Exit : ToolGlyph::Menu;
+            RECT icon = rect; const int extent = Ui(qiewer::editorshell::kToolGlyphExtent);
+            icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
+            icon.right = icon.left + extent; icon.bottom = icon.top + extent;
+            qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyph);
+        } else if (FullEditorVisible() &&
+            ((id >= kEditorAutoStrength && id <= kEditorAutoColor) ||
+             (id >= kEditorColorExposure && id <= kEditorColorLightness))) {
+            // Preserve the existing scrub button and checkpoint handlers while
+            // presenting a readable parameter label and a separate value.
+            const std::wstring captionText(caption);
+            const auto separator = captionText.find_last_of(L' ');
+            RECT label = rect; label.left += Ui(10); label.right -= Ui(76);
+            RECT value = rect; value.left = std::max(value.left, value.right - Ui(70)); value.right -= Ui(10);
+            const std::wstring name = captionText.substr(0, separator);
+            const std::wstring number = separator == std::wstring::npos ? L"" : captionText.substr(separator + 1);
+            DrawTextW(item->hDC, name.c_str(), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DrawTextW(item->hDC, number.c_str(), -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        } else if (id == kButtonRedactFill) {
             RECT swatch = rect;
             swatch.left += Ui(7);
             swatch.top += Ui(6);
@@ -23076,6 +23256,19 @@ void RefreshUiFeedbackTicker() {
             }
         }
         return std::nullopt;
+    }
+
+    bool UpdateCompareActivePaneFromPointer(int x, int y) {
+        if (!IsCompareVisualMode() || fasticc::IsPointerInteractionActive(pointerInteractionOwner_)) return false;
+        const int pane = ComparePaneAtPoint(x, y);
+        if (pane < 0 || pane == compareSession_.ActivePane()) return false;
+        const int previous = compareSession_.ActivePane();
+        // Session remains the sole pane authority. Hover is an input target,
+        // never a click, focus transfer, role promotion or document mutation.
+        compareSession_.SetActivePane(pane);
+        InvalidateComparePane(previous); InvalidateComparePane(pane);
+        UpdateToolbarState();
+        return true;
     }
 
     int ComparePaneAtPoint(int x, int y) const {
@@ -30116,14 +30309,69 @@ void RefreshUiFeedbackTicker() {
     }
 
     void DrawEditorWorkspaceChrome() {
-        if (!renderTarget_ || !editWorkspaceRuntime_.Active() || !editWorkspacePresentationReady_ ||
+        if (!renderTarget_ || !FullEditorVisible() || !editWorkspacePresentationReady_ ||
             toolbarSuppressedForLiveWindowResize_) return;
-        DrawSharedPanelChrome(EditorToolRailAnimatedRect(), fasticc::UiPanelChromeVariant::Workspace);
-        if (editActiveTool_ != fasticc::EditTool::None) {
-            DrawSharedPanelChrome(EditorOptionPanelRect(), fasticc::UiPanelChromeVariant::Workspace);
+        const auto shell = CurrentEditorShellLayout();
+        // One continuous frame around the image opening, with no floating
+        // surfaces, outer margins or individual rounded panel corners.
+        ID2D1SolidColorBrush* frameBrush = GetCachedSolidColorBrush(D2D1::ColorF(246.0f / 255.0f, 246.0f / 255.0f, 246.0f / 255.0f));
+        ID2D1SolidColorBrush* edgeBrush = GetCachedSolidColorBrush(D2D1::ColorF(205.0f / 255.0f, 205.0f / 255.0f, 205.0f / 255.0f));
+        if (frameBrush) {
+            for (const auto& side : {shell.rail, shell.inspector, shell.bottom})
+                renderTarget_->FillRectangle(EditorRect(side), frameBrush);
+        }
+        const auto opening = EditorRect(shell.safeCanvas);
+        if (edgeBrush) {
+            renderTarget_->DrawLine(D2D1::Point2F(opening.left, opening.top), D2D1::Point2F(opening.left, opening.bottom), edgeBrush);
+            renderTarget_->DrawLine(D2D1::Point2F(opening.right, opening.top), D2D1::Point2F(opening.right, opening.bottom), edgeBrush);
+
+        }
+        SafeRelease(edgeBrush);
+        SafeRelease(frameBrush);
+        if (timelineTextFormat_) {
+            const auto inspector = EditorRect(shell.inspector);
+            const wchar_t* title = L"工具参数";
+            switch (editActiveTool_) {
+                case fasticc::EditTool::AutoOptimize: title = L"自动优化"; break;
+                case fasticc::EditTool::ColorAdjustment: title = L"颜色调整"; break;
+                case fasticc::EditTool::CropTransform: title = L"裁剪与变换"; break;
+                case fasticc::EditTool::Mask: title = L"抠像"; break;
+                case fasticc::EditTool::Annotation: title = L"批注打码"; break;
+                default: break;
+            }
+            auto textBrush = GetCachedSolidColorBrush(D2D1::ColorF(42.0f / 255.0f, 42.0f / 255.0f, 42.0f / 255.0f));
+            const auto alignment = timelineTextFormat_->GetTextAlignment();
+            const auto paragraph = timelineTextFormat_->GetParagraphAlignment();
+            timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (textBrush) {
+                renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), timelineTextFormat_,
+                    D2D1::RectF(inspector.left + UiF(14), inspector.top + UiF(4), inspector.right - UiF(96), inspector.top + UiF(40)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                if (editActiveTool_ == fasticc::EditTool::None || !editorInspectorVisible_) {
+                    const wchar_t* hint = L"选择左侧工具以显示参数";
+                    renderTarget_->DrawTextW(hint, static_cast<UINT32>(wcslen(hint)), timelineTextFormat_,
+                        D2D1::RectF(inspector.left + UiF(14), inspector.top + UiF(54), inspector.right - UiF(14), inspector.top + UiF(90)), textBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+            timelineTextFormat_->SetTextAlignment(alignment);
+            timelineTextFormat_->SetParagraphAlignment(paragraph);
+            SafeRelease(textBrush);
         }
         const D2D1_RECT_F panel = EditorHistoryPanelRect();
-        DrawSharedPanelChrome(panel, fasticc::UiPanelChromeVariant::Workspace);
+        const auto header = EditorRect(shell.historyHeader);
+        const auto divider = EditorRect(shell.historyDivider);
+        auto historyEdge = GetCachedSolidColorBrush(D2D1::ColorF(0.75f, 0.75f, 0.75f));
+        auto historyText = GetCachedSolidColorBrush(D2D1::ColorF(0.16f, 0.18f, 0.22f));
+        if (historyEdge) {
+            renderTarget_->FillRectangle(D2D1::RectF(divider.left + UiF(12),divider.top + UiF(2),
+                divider.right - UiF(12),divider.top + UiF(4)),historyEdge);
+        }
+        if (timelineTextFormat_ && historyText) {
+            const wchar_t* caption = editorHistoryVisible_ ? L"历史记录  ▾" : L"历史记录  ▸";
+            renderTarget_->DrawTextW(caption, static_cast<UINT32>(wcslen(caption)), timelineTextFormat_, header,
+                historyText, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        SafeRelease(historyEdge); SafeRelease(historyText);
         if (!timelineTextFormat_ || panel.right <= panel.left || panel.bottom <= panel.top) return;
 
         const auto history = editWorkspaceRuntime_.Session().History();
@@ -30198,6 +30446,7 @@ void RefreshUiFeedbackTicker() {
             PsdQuickEditActive() || AiElementEditActive() || ocrOverlay_.UsesSplitWorkspace()) {
             return;
         }
+        if (FullEditorVisible() && editWorkspacePresentationReady_) return;
         const auto toolbarSpec = BuildToolbarPresentationSpec();
         if (toolbarSpec.hidden && !toolbarAutoHideAnimating_ &&
             toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None) {
@@ -31582,7 +31831,6 @@ void RefreshUiFeedbackTicker() {
             case Action::ToggleFileDetails: ToggleDetailsPresentationFallback(); break;
             case Action::ToggleThumbnailBrowser: ToggleViewportThumbnailBrowserAtCursor(true); break;
             case Action::QuickCrop: EnterQuickCrop(); break;
-            case Action::QuickAutoOptimize: EnterQuickAutoOptimize(); break;
             case Action::Reload: ReloadCurrentFromDisk(); break;
             default: break;
         }
@@ -31605,7 +31853,7 @@ void RefreshUiFeedbackTicker() {
         } else if (context == fasticc::ShortcutContext::Compare) {
             if (action == Action::Fit) {
                 HideToolbarForViewportTransform();
-                ResetCompareTransforms();
+                FitActiveComparePane();
                 InvalidateVisibleComparePanes();
                 return true;
             }
@@ -31822,8 +32070,10 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EscapeActionTarget::QuickEditWorkspace:
                 RequestExitEditWorkspace(); return true;
             case fasticc::EscapeActionTarget::EditQuickCrop:
+                if (!CurrentOperationGate().CanMutateImage().allowed) return true;
                 CancelEditorCrop(); return true;
             case fasticc::EscapeActionTarget::EditTool:
+                if (!CurrentOperationGate().CanMutateImage().allowed) return true;
                 DeactivateEditorTool(EditorToolExitReason::Escape);
                 RefreshEditSessionPreview();
                 LayoutToolbarButtons();
@@ -31878,6 +32128,7 @@ void RefreshUiFeedbackTicker() {
                 return true;
             }
             case fasticc::EnterActionTarget::EditCropConfirm:
+                if (!CurrentOperationGate().CanMutateImage().allowed) return true;
                 ConfirmEditorCrop();
                 return true;
             case fasticc::EnterActionTarget::SplitConfirm:
@@ -32030,7 +32281,7 @@ void RefreshUiFeedbackTicker() {
 
     void HandleEditWorkspaceKeyRoute(WPARAM key, bool control) {
         // A commit-owned disk Undo intent outranks the cosmetic exit-key swallow.
-        // Normal Save and quick C/O now share the same transaction authority.
+        // Normal Save and quick C now share the same transaction authority.
         if (control && key == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000) == 0 &&
             editCommitCoordinator_.Active() &&
             editCommitCoordinator_.ActiveRequest().undoPolicy == fasticc::EditCommitUndoPolicy::InstallDiskBoundary &&
@@ -32100,7 +32351,7 @@ void RefreshUiFeedbackTicker() {
         if (ShortcutMatches(settings_.shortcutFit, key)) {
             if (IsCompareVisualMode()) {
                 HideToolbarForViewportTransform();
-                ResetCompareTransforms();
+                FitActiveComparePane();
                 UpdateColorSampler(colorSamplerLastPoint_.x, colorSamplerLastPoint_.y);
             } else SetFitMode();
             return;
@@ -32263,7 +32514,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (ShortcutMatches(settings_.shortcutFit, key)) {
             HideToolbarForViewportTransform();
-            ResetCompareTransforms();
+            FitActiveComparePane();
             InvalidateVisibleComparePanes();
         } else if (ShortcutMatches(settings_.shortcutActual, key)) {
             ToggleCompareFitAndActual(
@@ -32371,6 +32622,12 @@ void RefreshUiFeedbackTicker() {
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
+        if (routeOwner == fasticc::KeyRouteOwner::CompareMode ||
+            routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) {
+            POINT pointer{};
+            if (GetCursorPos(&pointer) && ScreenToClient(hwnd_, &pointer))
+                UpdateCompareActivePaneFromPointer(pointer.x, pointer.y);
+        }
 
         // Context actions are resolved once at the entry boundary. They never
         // fall through into mode-specific key code and get reinterpreted again.
@@ -32388,6 +32645,8 @@ void RefreshUiFeedbackTicker() {
                 return;
             }
             if (routeOwner == fasticc::KeyRouteOwner::ThumbnailBrowser) {
+                // Thumbnail input owns configured bindings before destructive
+                // selection fallback; Split deletion keeps its resolved owner.
                 HandleThumbnailKey(key);
                 return;
             }
@@ -32474,7 +32733,7 @@ void RefreshUiFeedbackTicker() {
             if (fallback == Action::ToggleFileDetails ||
                 fallback == Action::ToggleThumbnailBrowser ||
                 (routeOwner == fasticc::KeyRouteOwner::NormalMode &&
-                 (fallback == Action::QuickCrop || fallback == Action::QuickAutoOptimize ||
+                 (fallback == Action::QuickCrop ||
                   fallback == Action::Reload || fallback == Action::ColorSampler))) {
                 ExecuteShortcutAction(fallback, key);
                 return;
@@ -33184,13 +33443,23 @@ void RefreshUiFeedbackTicker() {
         if (!pendingExternalEditRequestPath_.empty() && !SamePath(pendingExternalEditRequestPath_, path)) {
             pendingExternalEditRequestPath_.clear();
         }
+        const auto retireRejectedEditEntry = [&]() {
+            if (SamePath(pendingEditWorkspaceRequestPath_, path)) {
+                pendingEditWorkspaceRequestPath_.clear();
+                quickEditAction_ = QuickEditAction::None;
+            }
+        };
         std::wstring replaceReason;
         if (!CanReplaceCurrentSource(&replaceReason)) {
+            retireRejectedEditEntry();
             if (!replaceReason.empty()) ShowToast(replaceReason);
             return;
         }
         if (SequenceActive()) SetSequencePreviewEnabled(false);
-        if (!ConfirmSaveOrDiscardEdits()) return;
+        if (!ConfirmSaveOrDiscardEdits()) {
+            retireRejectedEditEntry();
+            return;
+        }
         currentRawAliasPath_ = rawAliasPath;
         transientSourceDisplayName_.clear();
         transientSourceFileSize_ = 0u;
@@ -34041,12 +34310,15 @@ void RefreshUiFeedbackTicker() {
     void ResetViewForNewImage(bool forceFastBrowseFit = false) {
         ResetOverscrollRuntime(false);
         CancelPendingForegroundPresentation();
+        deferredBrowseViewReset_ = false;
+        deferredBrowseForceFit_ = false;
         // Navigation deliberately leaves the previous GPU bitmap on screen until
         // its replacement is uploadable. If that presentation is an animation,
         // do not reset its transform to Fit in the gap: Fit/zoom/pan become the
         // new-image state and are applied only after DisplayLoadedImage swaps.
         const bool deferOldAnimationPresentation = currentImage_ &&
-            (currentImage_->IsAnimated() || currentImage_->animationSource ||
+            ((navigationAwaitingNewFrame_ && !currentImageMatchesSource_) ||
+             currentImage_->IsAnimated() || currentImage_->animationSource ||
              HasExtension(displayedSourceIdentityPath_, {L".gif"}));
         const bool preserveLockedView = !forceFastBrowseFit && normalViewLockActive_ && currentImage_ &&
             workspaceMode_ == WorkspaceMode::Normal && !SequenceActive();
@@ -34062,6 +34334,11 @@ void RefreshUiFeedbackTicker() {
             0.02f, 64.0f);
         pendingDefaultView_ = forceFastBrowseFit ? false : (preserveLockedView || !preserveZoomMode);
         if (deferOldAnimationPresentation) {
+            // The old bitmap and its transform form one retained presentation.
+            // Apply the new target's default only after its bitmap is uploadable.
+            deferredBrowseViewReset_ = true;
+            deferredBrowseForceFit_ = forceFastBrowseFit;
+            if (forceFastBrowseFit) pendingDefaultView_ = true;
             ++ocrImageGeneration_;
             CancelOcr();
             imageLoad_.ClearRawActualSizeUpgrade();
@@ -34100,6 +34377,32 @@ void RefreshUiFeedbackTicker() {
         // as a small island on a black/gray field while the key is held.
         sequenceSession_.CompleteFrameLoad();
         CancelCropMode(false);
+    }
+
+    void FinalizeDeferredBrowseView() {
+        if (!deferredBrowseViewReset_) return;
+        deferredBrowseViewReset_ = false;
+        const bool lockedView = !deferredBrowseForceFit_ && normalViewLockActive_ &&
+            workspaceMode_ == WorkspaceMode::Normal && !SequenceActive() && !CurrentSourceUsesEmbeddedAnimation();
+        const bool rememberZoom = !deferredBrowseForceFit_ && !lockedView &&
+            settings_.rememberZoomMode && !CurrentSourceUsesEmbeddedAnimation();
+        const bool requestedFit = zoomAnimating_ ? zoomAnimTargetFit_ : fitMode_;
+        const float requestedZoom = zoomAnimating_ && !zoomAnimTargetFit_ ? zoomAnimTargetScale_ : actualZoom_;
+        StopSmoothZoomTicker(); zoomAnimating_ = false; zoomEaseInOut_ = false;
+        StopGifAnimation(); StopSequenceTimer();
+        rotationVisualActive_ = false; normalRectVisualActive_ = false;
+        // ApplyConfiguredInitialView already restored the lock on the new bitmap.
+        if (!lockedView) { panX_ = 0.0f; panY_ = 0.0f; }
+        panning_ = false;
+        if (rememberZoom) {
+            fitMode_ = requestedFit;
+            actualZoom_ = requestedFit ? 1.0f : std::clamp(requestedZoom,0.02f,64.0f);
+            zoomTarget_ = actualZoom_;
+        }
+        if (deferredBrowseForceFit_) {
+            fitMode_ = true; actualZoom_ = 1.0f; zoomTarget_ = actualZoom_;
+        }
+        deferredBrowseForceFit_ = false;
     }
 
     void CancelPendingForegroundPresentation() {
@@ -34376,6 +34679,7 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord& identity,
         bool usedNormalGpuCache,
         const std::shared_ptr<DecodedImage>& baselineOverride = nullptr) {
+        FinalizeDeferredBrowseView();
         const std::wstring displayedPath = CurrentSourcePath();
         // The bitmap commit is the authoritative point where this logical path
         // becomes the current presentation/cache centre. Prefetch handoff may
@@ -34704,6 +35008,7 @@ void RefreshUiFeedbackTicker() {
             ApplyConfiguredInitialView();
             pendingDefaultView_ = false;
         }
+        FinalizeDeferredBrowseView();
 
         const std::wstring displayedPath = CurrentSourcePath();
         const bool firstTargetFrame = navigationAwaitingNewFrame_ &&
@@ -35217,10 +35522,6 @@ void RefreshUiFeedbackTicker() {
             if (!result->integrityWarning.empty()) {
                 ShowToast(result->integrityWarning, 3600u);
             }
-            if (!pendingPsdRenderedEditPath_.empty() && SamePath(pendingPsdRenderedEditPath_, result->path)) {
-                pendingPsdRenderedEditPath_.clear();
-                EnterEditWorkspace();
-            }
         } else {
             if (result->backgroundUpgrade) {
                 if (zoomDetailUpgradeInFlight_ && result->generation == zoomDetailUpgradeGeneration_ &&
@@ -35394,7 +35695,7 @@ void RefreshUiFeedbackTicker() {
 
     UINT ForegroundPreviewEdgeForPath(const std::wstring& path) const {
         const UINT regular = ForegroundPreviewEdge();
-        if (OrdinaryRasterViewportPolicy(path) && !HasExtension(path, {L".gif"})) {
+        if ((OrdinaryRasterViewportPolicy(path) || IsRawExtension(path)) && !HasExtension(path, {L".gif"})) {
             return RasterViewportDecodeEdge();
         }
         if (!IsPsdExtension(path)) return regular;
@@ -40979,7 +41280,7 @@ void RefreshUiFeedbackTicker() {
         const RECT client = ImageCanvasRect();
         const D2D1_RECT_F toolbar = ToolbarPanelBaseRect();
         const float scale = static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
-        return fasticc::BuildViewportGeometry(fasticc::ViewportGeometryInput{
+        auto geometry = fasticc::BuildViewportGeometry(fasticc::ViewportGeometryInput{
             fasticc::RectF{static_cast<float>(client.left), static_cast<float>(client.top),
                 static_cast<float>(client.right), static_cast<float>(client.bottom)},
             scale,
@@ -40990,6 +41291,30 @@ void RefreshUiFeedbackTicker() {
             fasticc::SizeF{currentImage_ ? static_cast<float>(currentImage_->width) : 0.0f,
                 currentImage_ ? static_cast<float>(currentImage_->height) : 0.0f},
             actualZoom_, fasticc::PointF{panX_, panY_}});
+        if (editWorkspaceRuntime_.Active() && !FullEditorVisible()) {
+            geometry.overlaySafeViewport = geometry.canvas;
+            geometry.imageViewport = geometry.canvas;
+        }
+        if (FullEditorVisible()) {
+            const auto safe = CurrentEditorShellLayout().safeCanvas;
+            geometry.fitViewport = {safe.left, safe.top, safe.right, safe.bottom};
+            geometry.imageViewport = geometry.fitViewport;
+            geometry.overlaySafeViewport = geometry.fitViewport;
+            if (currentImage_ && currentImage_->width && currentImage_->height) {
+                geometry.fitScale = std::max(0.0001f, std::min(
+                    std::max(1.0f, safe.right - safe.left) / currentImage_->width,
+                    std::max(1.0f, safe.bottom - safe.top) / currentImage_->height));
+                if (fitMode_) {
+                    geometry.scale = geometry.fitScale;
+                    const float w = currentImage_->width * geometry.scale;
+                    const float h = currentImage_->height * geometry.scale;
+                    const float x = (safe.left + safe.right) * 0.5f;
+                    const float y = (safe.top + safe.bottom) * 0.5f;
+                    geometry.destination = {x - w * 0.5f, y - h * 0.5f, x + w * 0.5f, y + h * 0.5f};
+                }
+            }
+        }
+        return geometry;
     }
 
     RECT ImageViewportRect() const {
@@ -42431,7 +42756,9 @@ void RefreshUiFeedbackTicker() {
             CancelPointerInteraction();
         }
         pointerInteractionOwner_ = owner;
-        SetCapture(hwnd_);
+        // Recapturing the same HWND sends WM_CAPTURECHANGED and can cancel the
+        // newly selected gesture. Keep the existing physical capture in that case.
+        if (GetCapture() != hwnd_) SetCapture(hwnd_);
     }
 
     void EndPointerInteraction() noexcept {
@@ -42478,6 +42805,8 @@ void RefreshUiFeedbackTicker() {
             case fasticc::PointerInteractionOwner::CompareCurtain:
                 compareCurtainDragging_ = false;
                 break;
+            case fasticc::PointerInteractionOwner::EditorHistoryDivider:
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW)); break;
             case fasticc::PointerInteractionOwner::EditorAnnotationMove:
                 if (editorAnnotationMoveActive_) CancelEditorAnnotationMove();
                 break;
@@ -42530,6 +42859,13 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         switch (pointerInteractionOwner_) {
+            case fasticc::PointerInteractionOwner::EditorHistoryDivider: {
+                const auto shell = CurrentEditorShellLayout();
+                editorHistoryHeightDip_ = std::max(0.0f,
+                    (shell.inspector.bottom - y) / UiF(1.0f) -
+                    qiewer::editorshell::kHistoryHeaderHeight - qiewer::editorshell::kHistoryDividerHeight);
+                LayoutToolbarButtons(); InvalidateRect(hwnd_, nullptr, FALSE); return true;
+            }
             case fasticc::PointerInteractionOwner::OcrBox: {
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
                     ocrBoxCurrent_ = POINT{x, y};
@@ -42683,6 +43019,9 @@ void RefreshUiFeedbackTicker() {
         const auto owner = pointerInteractionOwner_;
         pointerInteractionOwner_ = fasticc::PointerInteractionOwner::None;
         switch (owner) {
+            case fasticc::PointerInteractionOwner::EditorHistoryDivider:
+                if (GetCapture() == hwnd_) ReleaseCapture();
+                SetCursor(LoadCursorW(nullptr, IDC_ARROW)); return true;
             case fasticc::PointerInteractionOwner::OcrBox: {
                 if (ocrBoxSelectionActive_ && ocrBoxDragging_) {
                     if (GetCapture() == hwnd_) ReleaseCapture();
@@ -44538,14 +44877,13 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    void CancelEditorCrop() {
+    void CancelEditorCrop(bool requestExit = true) {
         if (!editWorkspaceRuntime_.Active() || editActiveTool_ != fasticc::EditTool::CropTransform) return;
-        const bool quickCrop = quickEditAction_ == QuickEditAction::Crop;
+        const bool quickCrop = editorPresentation_ == EditorPresentation::QuickOverlay;
         cropDragMode_ = CropDragMode::None;
         if (GetCapture() == hwnd_) ReleaseCapture();
         RestoreEditorCropOverlayFromState();
         editActiveTool_ = fasticc::EditTool::None;
-        editWorkspacePresentationReady_ = false;
         quickEditAction_ = QuickEditAction::None;
         if (quickCrop) {
             pendingEditWorkspaceRequestPath_.clear();
@@ -44562,7 +44900,11 @@ void RefreshUiFeedbackTicker() {
             UpdateTitle();
             InvalidateImageViewport();
         }
-        if (quickCrop) BeginEditWorkspaceExitAnimation();
+        if (quickCrop && requestExit) RequestExitEditWorkspace();
+        if (quickCrop && requestExit && editWorkspaceRuntime_.Active() && editWorkspaceRuntime_.Session().HasUnsavedChanges()) RefreshEditSessionPreview();
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+        InvalidateImageViewport();
     }
 
     void InitializeEditorMaskTool() {
@@ -44637,7 +44979,7 @@ void RefreshUiFeedbackTicker() {
 
     void CancelEditorTransientAction() {
         if (editActiveTool_ == fasticc::EditTool::CropTransform) {
-            CancelEditorCrop();
+            CancelEditorCrop(false);
         } else if (editActiveTool_ == fasticc::EditTool::Mask) {
             if (HasPendingChromaAction()) CancelPendingChromaAction();
             KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
@@ -44680,20 +45022,24 @@ void RefreshUiFeedbackTicker() {
             }
         }
         const bool keepQuickAction =
-            (quickEditAction_ == QuickEditAction::Crop && tool == fasticc::EditTool::CropTransform) ||
-            (quickEditAction_ == QuickEditAction::AutoOptimize && tool == fasticc::EditTool::AutoOptimize);
+            quickEditAction_ == QuickEditAction::Crop && tool == fasticc::EditTool::CropTransform;
         if (!keepQuickAction) quickEditAction_ = QuickEditAction::None;
         if (!keepQuickAction) BeginToolbarContentTransition();
         const QuickEditAction quickAction = quickEditAction_;
         DeactivateEditorTool(keepQuickAction ? EditorToolExitReason::Save : EditorToolExitReason::UserSwitch);
         quickEditAction_ = quickAction;
         editActiveTool_ = tool;
+        editorInspectorScrollOffset_ = 0.0f;
+        if (FullEditorVisible()) {
+            RECT client{}; GetClientRect(hwnd_, &client);
+            editorInspectorVisible_ = tool != fasticc::EditTool::None;
+        }
         SetHoveredButton(nullptr);
         if (tool == fasticc::EditTool::AutoOptimize) {
             EnsureEditorAutoOptimizePlan();
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         } else if (tool == fasticc::EditTool::CropTransform) {
-            EnsureCustomCropControls();
+            if (FullEditorVisible()) EnsureCustomCropControls();
             cropAspectPreset_ = CropAspectPreset::Free;
             cropAspectLock_ = false;
             SetCursor(LoadCursorW(nullptr, IDC_CROSS));
@@ -44882,7 +45228,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     void TryResumePendingEditWorkspaceRequest() {
-        if (pendingEditWorkspaceRequestPath_.empty() || editWorkspaceRuntime_.Active()) return;
+        if (pendingEditWorkspaceRequestPath_.empty() || editWorkspaceRuntime_.Active() ||
+            folderBrowse_.InitialPathResolvePending()) return;
         const std::wstring current = FullPath(CurrentSourcePath());
         if (current.empty() || !SamePath(current, pendingEditWorkspaceRequestPath_)) {
             pendingEditWorkspaceRequestPath_.clear();
@@ -44892,19 +45239,15 @@ void RefreshUiFeedbackTicker() {
         if (!CurrentOperationGate().CanEnterEdit().allowed) return;
         pendingEditWorkspaceRequestPath_.clear();
         const QuickEditAction requested = quickEditAction_;
-        if (!EnterEditWorkspace()) {
+        if (!EnterEditWorkspace(requested != QuickEditAction::None)) {
             // The pending load completed but another workspace precondition can
-            // still reject entry. Do not leave a one-shot C/O marker armed for
+            // still reject entry. Do not leave a one-shot C marker armed for
             // a later unrelated edit entry.
             quickEditAction_ = QuickEditAction::None;
             return;
         }
         if (requested == QuickEditAction::Crop) {
             SelectEditTool(fasticc::EditTool::CropTransform);
-        } else if (requested == QuickEditAction::AutoOptimize) {
-            if (editActiveTool_ != fasticc::EditTool::AutoOptimize)
-                SelectEditTool(fasticc::EditTool::AutoOptimize);
-            QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize);
         }
     }
 
@@ -44915,12 +45258,7 @@ void RefreshUiFeedbackTicker() {
         const std::wstring source = CurrentSourcePath();
         if (source.empty() || IsPsdExtension(source) || IsAiExtension(source)) return;
         quickEditAction_ = QuickEditAction::Crop;
-        // Quick-C must enter on the same fully-initialized crop surface as an
-        // in-workspace tool switch. Create the crop/editor HWNDs before the first
-        // edit-layout frame so no clipped placeholder geometry can flash.
-        EnsureEditorWorkspaceControls();
-        EnsureCustomCropControls();
-        if (EnterEditWorkspace()) {
+        if (EnterEditWorkspace(true)) {
             SelectEditTool(fasticc::EditTool::CropTransform);
         } else if (pendingEditWorkspaceRequestPath_.empty()) {
             quickEditAction_ = QuickEditAction::None;
@@ -44975,28 +45313,6 @@ void RefreshUiFeedbackTicker() {
         return true;
     }
 
-    void EnterQuickAutoOptimize() {
-        if (CaptureControlledInputAction(L"AutoOptimize")) return;
-        if (editWorkspaceRuntime_.Active() || workspaceMode_ != WorkspaceMode::Normal ||
-            IsCompareVisualMode() || SequenceActive() || CurrentBrowseContentIsModel()) return;
-        std::wstring reason;
-        if (!CurrentAutoOptimizeEligible(&reason)) {
-            ShowToast(reason, 2600u);
-            return;
-        }
-        quickEditAction_ = QuickEditAction::AutoOptimize;
-        if (EnterEditWorkspace()) {
-            if (editActiveTool_ != fasticc::EditTool::AutoOptimize)
-                SelectEditTool(fasticc::EditTool::AutoOptimize);
-            if (!QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize) &&
-                !editWorkspaceRuntime_.Session().HasUnsavedChanges()) {
-                quickEditAction_ = QuickEditAction::None;
-            }
-        } else if (pendingEditWorkspaceRequestPath_.empty()) {
-            quickEditAction_ = QuickEditAction::None;
-        }
-    }
-
     void BeginEditWorkspacePresentationBarrier() {
         ++editWorkspacePresentationEpoch_;
         if (editWorkspacePresentationEpoch_ == 0u) ++editWorkspacePresentationEpoch_;
@@ -45004,27 +45320,34 @@ void RefreshUiFeedbackTicker() {
         // Capture the complete browse toolbar before any editor HWND is exposed.
         // If setup causes a paint, D2D can keep presenting this immutable snapshot
         // rather than a half-built editor surface.
-        CaptureToolbarAnimationSnapshot();
+        if (editorPresentation_ == EditorPresentation::FullEditor) CaptureToolbarAnimationSnapshot();
     }
 
     void CommitEditWorkspacePresentationBarrier() {
         if (!editWorkspaceRuntime_.Active() || editWorkspacePresentationReady_) return;
-        const ULONGLONG editTransitionStart = GetTickCount64();
 
         if (hwnd_ && IsWindow(hwnd_)) SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
         editWorkspacePresentationReady_ = true;
 
-        // The editor starts from a fully hidden toolbar state and all native child
-        // windows already have final text, enabled state and geometry.  Only now do
-        // we allow the shared enter animation to reveal a complete hierarchy.
-        SetToolbarAutoHideStateImmediate(true, false);
-        editWorkspaceEnterVisualActive_ = settings_.uiAnimations;
-        editWorkspaceEnterVisualStartedAt_ = editWorkspaceEnterVisualActive_ ? editTransitionStart : 0u;
-        SetToolbarAutoHideTarget(false, true);
-        if (toolbarAutoHideAnimating_) {
-            toolbarAutoHideStartedAt_ = editTransitionStart;
-            toolbarAutoHideDurationMs_ = kEditWorkspaceEnterVisualDurationMs;
+        if (!FullEditorVisible()) {
+            SetToolbarAutoHideStateImmediate(false, false);
+            editWorkspaceEnterVisualActive_ = false;
+            LayoutToolbarButtons(); UpdateToolbarState(); UpdateTitle();
+            if (hwnd_ && IsWindow(hwnd_)) {
+                SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
+                RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            }
+            return;
         }
+
+        fitMode_ = true; panX_ = 0.0f; panY_ = 0.0f;
+        StartNormalRectVisualAnimation(editWorkspaceEnterSourceRect_, 280u);
+
+        // Docked sides appear together after the existing preparation barrier.
+        // Sliding just the footer would briefly break the continuous frame.
+        SetToolbarAutoHideStateImmediate(false, false);
+        editWorkspaceEnterVisualActive_ = false;
+        editWorkspaceEnterVisualStartedAt_ = 0u;
         LayoutEditorToolRailForVisualTick();
         LayoutToolbarButtons();
         UpdateToolbarState();
@@ -45038,8 +45361,11 @@ void RefreshUiFeedbackTicker() {
         RefreshUiFeedbackTicker();
     }
 
-    bool EnterEditWorkspace() {
-        if (editWorkspaceRuntime_.Active()) return true;
+    bool EnterEditWorkspace(bool quickOverlay = false) {
+        if (editWorkspaceRuntime_.Active()) {
+            if (!quickOverlay && !FullEditorVisible()) return PromoteQuickEditor();
+            return true;
+        }
         if (editWorkspaceRuntime_.PrepareBusy()) return false;
         if (CurrentBrowseContentIsModel()) return false;
         const std::wstring editSource = CurrentSourcePath();
@@ -45083,6 +45409,11 @@ void RefreshUiFeedbackTicker() {
         // Keep the last complete browse presentation visible until every editor
         // surface has final content/geometry.  The barrier is committed only after
         // native child controls and D2D chrome are ready for the same frame.
+        editWorkspaceEnterSourceRect_ = CurrentNormalRectVisual(DestinationRect());
+        editorPresentation_ = quickOverlay ? EditorPresentation::QuickOverlay : EditorPresentation::FullEditor;
+        editorInspectorVisible_ = false;
+        editorHistoryVisible_ = true;
+        editorInspectorScrollOffset_ = 0.0f;
         BeginEditWorkspacePresentationBarrier();
 
         // Edit entry is a UI state transition, not an image reload. Preserve the
@@ -45112,39 +45443,10 @@ void RefreshUiFeedbackTicker() {
         // animation clock before child HWND creation/layout made the left rail
         // appear in staggered holes, especially on direct-C entry.
         EnsureEditorWorkspaceControls();
-        if (quickEditAction_ == QuickEditAction::Crop) EnsureCustomCropControls();
-        const bool quickAutoOptimizeEntry = quickEditAction_ == QuickEditAction::AutoOptimize;
-        if (quickAutoOptimizeEntry) {
-            // Frame zero must already be the complete Auto Optimize surface. Do
-            // not reveal a tool-less left rail and only populate the option row
-            // after synchronous analysis starts.
-            editActiveTool_ = fasticc::EditTool::AutoOptimize;
-            UpdateEditorControlTexts();
-        }
         LayoutToolbarButtons();
         UpdateToolbarState();
 
         CommitEditWorkspacePresentationBarrier();
-        if (quickAutoOptimizeEntry) {
-            // Present one coherent editor frame (rail + option row + footer) before
-            // the one-shot analysis occupies the UI thread. The progress overlay
-            // belongs to that complete frame, never to an isolated rail.
-            BeginOverlayLease(fasticc::OverlayLeaseKind::PsdEditPrepare, 2u, L"正在分析自动优化…");
-            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-            if (!EnsureEditorAutoOptimizePlan()) {
-                editActiveTool_ = fasticc::EditTool::None;
-                quickEditAction_ = QuickEditAction::None;
-                LeaveEditWorkspaceNow();
-                return false;
-            }
-            RefreshEditSessionPreview();
-            UpdateEditorControlTexts();
-            LayoutToolbarButtons();
-            UpdateToolbarState();
-            UpdateTitle();
-            InvalidateRect(hwnd_, nullptr, FALSE);
-        }
-
         // A bounded working proxy is only an optional background upgrade. Until it
         // arrives the editor continues to display and accept input on the frame that
         // was already on screen, eliminating the previous click -> blank/wait gap.
@@ -45285,6 +45587,9 @@ void RefreshUiFeedbackTicker() {
         editActiveTool_ = fasticc::EditTool::None;
         editWorkspacePresentationReady_ = false;
         quickEditAction_ = QuickEditAction::None;
+        editorPresentation_ = EditorPresentation::Browse;
+        editorInspectorVisible_ = false;
+        editorHistoryVisible_ = true;
         // An explicit workspace exit owns the user intent. A deferred entry request
         // from an earlier not-ready frame must never survive and reopen/block the
         // next edit command after returning to browse mode.
@@ -45330,6 +45635,9 @@ void RefreshUiFeedbackTicker() {
 
     void BeginEditWorkspaceExitAnimation() {
         if (!editWorkspaceRuntime_.Active() || editWorkspaceRuntime_.SaveBusy() || editWorkspaceExitVisualActive_) return;
+        if (!FullEditorVisible()) { LeaveEditWorkspaceNow(); return; }
+        CancelEditWorkspacePreparation();
+        const auto editorImageRect = CurrentNormalRectVisual(DestinationRect());
         const ULONGLONG editTransitionStart = GetTickCount64();
         editWorkspaceEnterVisualActive_ = false;
         editWorkspaceEnterVisualStartedAt_ = 0u;
@@ -45360,9 +45668,12 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
-        // Restore the canvas on the click itself. The rail/bottom motion that follows
-        // is cosmetic and must never hold the image or input hostage.
+        // Restore pixels through the existing retained browse-frame authority.
+        // The presentation switches to the browse opening before interpolation,
+        // so the same image rect animation expands back to its original camera.
         RestoreEditBrowseFrameForExit();
+        editorPresentation_ = EditorPresentation::Browse;
+        StartNormalRectVisualAnimation(editorImageRect, kEditWorkspaceExitVisualDurationMs);
         if (!settings_.uiAnimations) {
             LeaveEditWorkspaceNow();
             SetToolbarAutoHideStateImmediate(true, false);
@@ -45402,12 +45713,13 @@ void RefreshUiFeedbackTicker() {
         config.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW | TDF_ALLOW_DIALOG_CANCELLATION;
         config.pszWindowTitle = L"Qiewer";
         config.pszMainInstruction = L"退出编辑工作区？";
-        config.pszContent = L"当前还有未保存修改。";
+        config.pszContent = L"当前有尚未保存的编辑操作。保存后退出，或放弃修改；选择取消可继续编辑。";
         config.cButtons = static_cast<UINT>(std::size(buttons));
         config.pButtons = buttons;
         config.nDefaultButton = kEditSave;
         int selected = kEditCancel;
-        TaskDialogIndirect(&config, &selected, nullptr, nullptr);
+        if (ControlledGuiValidationMode() && controlledEditExitChoice_ != 0) selected = controlledEditExitChoice_;
+        else TaskDialogIndirect(&config, &selected, nullptr, nullptr);
         if (selected == kEditDiscard) BeginEditWorkspaceExitAnimation();
         else if (selected == kEditSave) {
             QueueEditCommit(fasticc::EditCommitRequest::InteractiveSave());
@@ -50560,6 +50872,17 @@ void RefreshUiFeedbackTicker() {
             return;
         }
         PasteClipboardIntoCompareRole(CompareRoleAtPane(pane));
+    }
+
+    void FitActiveComparePane() {
+        CancelCompareDetailUpgradesForInteraction();
+        if (compareSession_.SyncOperations()) {
+            for (int pane=0; pane<ComparePaneCount(); ++pane)
+                compareSession_.ApplyFitActualView(CompareStorageIndexForPane(pane),1.0f,false);
+        } else {
+            const int pane=std::clamp(compareSession_.ActivePane(),0,ComparePaneCount()-1);
+            compareSession_.ApplyFitActualView(CompareStorageIndexForPane(pane),1.0f,false);
+        }
     }
 
     void ResetCompareTransforms() {
@@ -56562,6 +56885,7 @@ void StartCustomCompression() {
         options.path = path;
         options.generation = imageLoad_.CurrentGeneration();
         options.hostImageRectValid = EmbeddedEditorImageRect(options.hostImageRect);
+        options.animateEntry = settings_.uiAnimations;
         // AI editing must never present the single-image/XMP thumbnail as if it
         // were the editable document. The workspace reads Illustrator's PDF
         // compatibility data and paints only that parsed result. While the
@@ -56592,10 +56916,6 @@ void StartCustomCompression() {
         SendMessageW(aiElementEditWindow_, WM_SETREDRAW, TRUE, 0);
         SetWindowPos(aiElementEditWindow_, HWND_TOP, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        if (editorExitButton_ && IsWindow(editorExitButton_)) {
-            SetWindowPos(editorExitButton_, HWND_TOP, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
-        }
         // This is the first visible frame for a hierarchy created hidden.
         // Repaint the workspace and every child control atomically; otherwise
         // WS_CLIPCHILDREN can preserve browse-frame pixels in child rectangles
@@ -56727,11 +57047,51 @@ void StartCustomCompression() {
         options.path = path;
         options.generation = imageLoad_.CurrentGeneration();
         options.hostImageRectValid = EmbeddedEditorImageRect(options.hostImageRect);
+        options.animateEntry = settings_.uiAnimations;
         options.hostPreviewBgra = nullptr;
         options.hostPreviewBytes = 0;
         options.hostPreviewWidth = 0;
         options.hostPreviewHeight = 0;
         options.deferShowUntilReady = true;
+        const auto compositeSourceIdentity = QueryFileIdentity(path, fasticc::FileIdentityQuerySite::DecodeBefore);
+        options.compositePreviewDecoder = [compositeSourceIdentity](const std::wstring& source, std::uint32_t edge,
+                psdtext::RgbRaster& raster, std::string& note, const std::function<bool()>& cancelled) {
+            if (cancelled && cancelled()) return false;
+            const auto before = QueryFileIdentity(source, fasticc::FileIdentityQuerySite::DecodeBefore);
+            if (!before.valid || !SameFileIdentity(compositeSourceIdentity, before)) return false;
+            const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            IWICImagingFactory* factory = nullptr;
+            CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+            std::shared_ptr<DecodedImage> decoded;
+            HRESULT result = E_FAIL;
+            try { if (factory) result = DecodePsdComposite(factory, source, L"", decoded, edge, false, cancelled); }
+            catch (...) { result = E_FAIL; }
+            SafeRelease(factory);
+            ClearWorkerColorContextCache();
+            if (SUCCEEDED(com)) CoUninitialize();
+            if (FAILED(result) || !decoded || (cancelled && cancelled()) ||
+                !SameFileIdentity(before, QueryFileIdentity(source, fasticc::FileIdentityQuerySite::DecodeAfter))) return false;
+            const std::size_t pixels = static_cast<std::size_t>(decoded->width) * decoded->height;
+            if (decoded->srgbPixels.size() != pixels * 4u) return false;
+            raster.width = decoded->width; raster.height = decoded->height;
+            raster.rgb.resize(pixels * 3u); raster.alpha.resize(pixels);
+            bool opaque = true;
+            for (std::size_t p = 0; p < pixels; ++p) {
+                if ((p & 65535u) == 0u && cancelled && cancelled()) return false;
+                const auto* bgra = decoded->srgbPixels.data() + p * 4u;
+                auto* rgb = raster.rgb.data() + p * 3u;
+                const unsigned alpha = bgra[3];
+                // DecodedImage stores premultiplied sRGB; native RGB raster is straight.
+                for (int c = 0; c < 3; ++c)
+                    rgb[c] = alpha ? static_cast<std::uint8_t>(std::min(255u, (unsigned(bgra[2-c])*255u+alpha/2u)/alpha)) : 0u;
+                raster.alpha[p] = static_cast<std::uint8_t>(alpha); opaque = opaque && alpha == 255u;
+            }
+            if (opaque) raster.alpha.clear();
+            note = "host composite preview (sRGB)";
+            fasticc::AppendDiagnosticLog(L"PSD_EDITOR_COMPOSITE", L"ready " + std::to_wstring(raster.width) + L"x" +
+                std::to_wstring(raster.height) + L" source=" + source);
+            return true;
+        };
         psdQuickEditWindow_ = qiewer::psdedit::Open(options);
         if (!psdQuickEditWindow_) {
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PsdEditPrepare);
@@ -58979,7 +59339,8 @@ void StartCustomCompression() {
         // Treating it as presentation activity can strand an already-ready native
         // result behind the separate viewport-settle timer.
         return windowMinimized_ || windowMoveSizeActive_ || liveWindowResizeActive_ ||
-            zoomAnimating_ || panning_;
+            zoomAnimating_ || panning_ || navigationHeldKey_ != 0 ||
+            navigationAwaitingNewFrame_ || navigationState_.fast || HasPendingNavigationSteps();
     }
 
     void CancelPendingFullResolutionCommit() {
@@ -61356,6 +61717,8 @@ private:
     std::size_t explorerSourceAnchorIndex_ = fasticc::kExplorerOrderWindowInvalidIndex;
     bool fitMode_ = true;
     bool pendingDefaultView_ = false;
+    bool deferredBrowseViewReset_ = false;
+    bool deferredBrowseForceFit_ = false;
     float actualZoom_ = 1.0f;
     float zoomTarget_ = 1.0f;
     bool zoomDetailUpgradeInFlight_ = false;
@@ -61654,6 +62017,13 @@ private:
     HWND editorSaveCopyButton_ = nullptr;
     HWND editorUndoButton_ = nullptr;
     HWND editorRedoButton_ = nullptr;
+    HWND editorInspectorButton_ = nullptr;
+    HWND editorHistoryButton_ = nullptr;
+    HWND editorFitButton_ = nullptr;
+    HWND editorActualButton_ = nullptr;
+    HWND editorRecoveryButton_ = nullptr;
+    HWND editorInspectorUpButton_ = nullptr;
+    HWND editorInspectorDownButton_ = nullptr;
     HWND editorAutoStrengthButton_ = nullptr;
     HWND editorAutoLuminanceButton_ = nullptr;
     HWND editorAutoColorButton_ = nullptr;
@@ -61800,6 +62170,14 @@ private:
     bool editBrowseReloadAfterExit_ = false;
     fasticc::EditTool editActiveTool_ = fasticc::EditTool::None;
     QuickEditAction quickEditAction_ = QuickEditAction::None;
+    enum class EditorPresentation { Browse, QuickOverlay, FullEditor };
+    EditorPresentation editorPresentation_ = EditorPresentation::Browse;
+    bool editorInspectorVisible_ = false;
+    bool editorHistoryVisible_ = true;
+    float editorHistoryHeightDip_ = qiewer::editorshell::kHistoryHeight;
+    D2D1_RECT_F editWorkspaceEnterSourceRect_{};
+    int controlledEditExitChoice_ = 0;
+    float editorInspectorScrollOffset_ = 0.0f;
     fasticc::EditCommitCoordinator editCommitCoordinator_{};
     bool editWorkspacePresentationReady_ = false;
     std::uint64_t editWorkspacePresentationEpoch_ = 0u;
@@ -62145,7 +62523,6 @@ private:
     std::uint64_t psdQuickEditGeneration_ = 0;
     bool psdQuickEditReloadAfterClose_ = false;
     bool psdQuickEditPendingReady_ = false;
-    std::wstring pendingPsdRenderedEditPath_;
 
     HWND contextPopupWindow_ = nullptr;
     std::vector<ContextPopupItem> contextPopupItems_;

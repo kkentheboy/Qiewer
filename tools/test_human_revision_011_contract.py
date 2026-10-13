@@ -99,15 +99,15 @@ require('const float cardHeight=infoCardHeight;' in normal_draw and 'DrawThumbna
 require('const float cardHeight=infoCardHeight;' in compare_draw and 'DrawThumbnailInfoFilename' in compare_draw,
         'compare info card must use the same measured-height rule')
 
-# 5. C/O and normal Save share one EditCommitCoordinator authority.
+# 5. C and normal Save share one EditCommitCoordinator authority.
 require('class EditCommitCoordinator' in (ROOT / 'src/edit_commit_coordinator.h').read_text(encoding='utf-8'),
         'central edit commit coordinator missing')
 queue_quick = block(MAIN, 'bool QueueQuickEditSaveAndExit(', 'bool EditCommitMatches(')
 require('QueueEditCommit(fasticc::EditCommitRequest::OneShotOverwrite())' in queue_quick,
-        'quick C/O must submit the common one-shot commit preset')
+        'quick C must submit the common one-shot commit preset')
 require('QueueQuickEditSaveAndExit(QuickEditAction::Crop)' in MAIN and
-        'QueueQuickEditSaveAndExit(QuickEditAction::AutoOptimize)' in MAIN,
-        'both C and O must use the same commit entry')
+        'QuickEditAction::AutoOptimize' not in MAIN,
+        'quick crop must retain the common commit entry without retired Quick-O mode')
 quick_match = block(MAIN, 'bool EditCommitMatches(', 'void TryResumePendingEditWorkspaceRequest()')
 require('editCommitCoordinator_.Matches(' in quick_match,
         'edit completion must match the coordinator ticket/source authority')

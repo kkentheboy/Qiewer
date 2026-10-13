@@ -117,6 +117,27 @@ the Viewer composition root. The service may serialize SDK calls internally,
 but it must not be a process-global hidden singleton or a second edit/session
 authority.
 
+Raster C uses a lightweight ViewerApp presentation over the existing active
+EditWorkspaceRuntime. Full editor promotion changes only presentation and
+preserves the same Session; it cannot bypass commit ownership. Full rail,
+Inspector, History and Fit-safe geometry are pure presentation projections.
+Full Editor uses fixed left/right docks with a full-height central image opening.
+Its shared icon rail contains bottom-aligned Undo/Redo/menu/exit; secondary file
+and view actions use native submenus. Inspector history stays at the bottom with
+collapse and a draggable split; these are UI projections of the existing histories.
+The right side remains reserved when tool content changes. The image transform
+retains the complete client coordinate system, while Fit and UI overlays use
+the central opening. PSD/AI reflow their
+existing child HWND controls and retain their capability-specific owners. The
+ready child owns its rail and close command; ViewerApp projects a cancel
+command only while the hidden PSD workspace prepares. Close confirmation and
+pending edit cleanup remain with the existing native editor. Accepted exit
+reverses the image entry animation while blocking further edits. Native PSD
+initial/exact preview jobs may execute the host existing composite decoder
+through a read-only callback; native session currentness and save ownership
+remain unchanged. Compare hover changes its existing active-pane authority
+without a click, while captured gestures retain their original pane.
+
 PSD and AI adapters can populate normalized `QiewerDocument` shadow/content representations without taking edit/session/save authority. Unsupported objects keep provenance/fallback rather than being silently flattened into a second model.
 
 See `docs/QIEWER_DOCUMENT_MODEL.md`.

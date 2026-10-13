@@ -28,7 +28,7 @@ assert ("canMutateImage = operationGate.CanMutateImage().allowed" in toolbar or 
 assert "operationGate.CanEnterEdit().allowed" in toolbar
 assert "structuredEdit =" not in toolbar
 
-entry = MAIN[MAIN.index("bool EnterEditWorkspace()"):MAIN.index("void HandleEditWorkspacePrepareTerminal(", MAIN.index("bool EnterEditWorkspace()"))]
+entry = MAIN[MAIN.index("bool EnterEditWorkspace(bool quickOverlay = false)"):MAIN.index("void HandleEditWorkspacePrepareTerminal(", MAIN.index("bool EnterEditWorkspace(bool quickOverlay = false)"))]
 assert entry.index("CanEnterEdit()") < entry.index("EnterPsdQuickEdit()")
 assert entry.index("CanEnterEdit()") < entry.index("EnterAiElementEdit()")
 

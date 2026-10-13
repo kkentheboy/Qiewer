@@ -112,8 +112,46 @@ EditWorkspaceRuntime workspace lifecycle + async preview/save coordination
 ViewerApp           UI composition/presentation
 ```
 
-## 4. Raster adapter
+Raster C enters this same active workspace with a lightweight `QuickOverlay`
+presentation. Full editor controls are created only by explicit Full entry or
+promotion. `ViewerApp` owns this discardable presentation choice, Inspector
+scroll and History visibility; none of them replaces Session dirty/history or
+the runtime/save ticket. Promotion reuses the same source, Session and history
+and is rejected while a commit owns the workspace. The retired O shortcut and
+automatic one-shot optimization flow are absent; the Full Auto Optimize tool
+keeps its JPEG/PNG eligibility and common Session/save ownership.
 
+Full Editor presents fixed left/right docks around a full-height central image
+opening. The left rail uses shared icon-only buttons, with Undo/Redo/menu/exit
+anchored at its bottom; file and view actions retain their original command
+handlers in native submenus. There is no full-width footer. The right Inspector remains part of the frame before selection;
+tool selection replaces parameter content rather than changing the opening.
+Controls have internal padding; the docked surfaces have no floating gaps.
+PSD/AI use the same visual frame while retaining their existing state owners.
+History is always present at the bottom of the right dock, including the initial
+state. Its header collapses the list; a captured horizontal divider changes only
+Inspector/history viewport heights. Raster history remains DocumentSession;
+PSD history projects its existing undo/redo snapshots and AI its existing command
+history/cursor. Scroll, collapse, split height and entry animation are discardable
+UI state. The image interpolates from its retained browse rectangle to editor Fit
+with cubic ease-out over 280 ms; native children honor the host animation setting.
+Dirty exit uses the existing raster/PSD save, discard and cancel paths. AI exposes
+selection export rather than source-document save, so Esc/close explains that
+unexported editing operations will be lost and defaults to continuing editing.
+An unconfirmed PSD text draft is retained when Esc opens its close warning.
+When the existing PSD/PSB decoder uses the embedded-thumbnail fallback, the
+Inspector discloses its limited resolution. This is preview provenance, not
+native composite support or an edited/saved document state.
+
+An unconfirmed Quick crop is never checkpointed by Escape. Clean cancellation
+exits normally; an already-dirty Session uses the existing save/discard/cancel
+exit confirmation. Cancelling that exit retains the Quick workspace and prior
+edits. OneShot admission or completion failure retains the same dirty Session
+and Quick presentation, with explicit Full/save/copy/exit recovery commands.
+The transaction-owned Ctrl+Z intent still outranks the mutation gate and may
+install disk Undo after successful publication or fall back once on failure.
+
+## 4. Raster adapter
 Raster edit remains the reference Session behavior. Legacy `DecodedImage`/edit recipe rendering can remain behind adapters while persistent content is represented by `QiewerDocument`. Session-backed quick edits render from the immutable `OriginalPreview` through `RenderEditSession`; a save submits one immutable Session snapshot to the existing full-quality save worker. Do not force ordinary browsing through Document just because edit mode can adapt it.
 
 Recipe cancellation is decided by the existing save runtime before acquiring
@@ -147,7 +185,6 @@ are counted separately from published outputs; if all are blank the source and
 Split session remain intact, without a recycle/jump prompt.
 Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
-
 ## 5. PSD backend boundary
 
 Current Final HEAD has:
@@ -160,6 +197,13 @@ PSD file
 ```
 
 This seam is structural/read-only. Existing PsdQuickEdit model/UI retains production selection/edit/render/save authority. The adapter does not own Undo/Redo, dirty state, save, worker lifetime or UI state.
+
+PsdQuickEdit restores text cancellation and Undo/Redo from its existing document
+snapshots. During snapshot restoration, native text/image form collection is
+suppressed: reselecting and repopulating controls must not write the old form
+values into the restored document. Restoration uses the existing unified-layer
+selection path so the list highlight and Inspector refer to the same layer.
+Normal user edits resume after rehydration.
 
 PhotoshopAPI is not present as an adopted Final HEAD backend. A future backend must enter through `IPsdBackend`, run Shadow/Parity Gate, and switch Save Authority separately.
 
@@ -258,7 +302,6 @@ component API is retired. OpenCV builds use the Restore adapter for rendering;
 the compatibility analyzer remains for intent/provenance. Non-OpenCV builds
 retain their compatibility pixel renderer but report SDK unavailability and
 cannot create successful Restore artifacts.
-
 Importers must prefer:
 
 1. normalized native representation when supported;
@@ -281,3 +324,25 @@ Any new structured format must answer separately:
 - save authority.
 
 If two components can both write selection/Undo/dirty/revision, the design fails architecture review.
+
+Accepted raster exit cancels the existing preparation ticket before restoring
+the retained browse frame and animating its image rectangle. The workspace
+owns the session until that presentation finishes. Native PSD/AI close retains
+its dirty/busy decision, then performs the reverse entry animation with edits
+blocked; application shutdown can request a synchronous confirmed close.
+
+PSD composite preview execution may use a read-only callback to the host
+existing DecodePsdComposite for modes unsupported by the native RGB decoder.
+Initial and exact native jobs capture the callback/path and keep their existing
+generation checks. Preview refresh reuses accepted source pixels; this does not
+change PSD text support, save authority, or silently flatten unsupported edits.
+Explicit render/export uses the native-output helper: visual text mutations
+require the edited document composite, and an unchanged source may use the
+host composite decoder. Embedded thumbnails are not eligible native outputs.
+
+PSD render-to-raster transfers its explicit Full-editor intent to the existing
+pending workspace entry before asynchronous OpenPath resolution. Existing
+resolver pending state prevents entry against the old source. The ordinary
+presentation housekeeping resumes it once current-source pixels are ready,
+including progressive and cached first-frame paths; there is no PSD-specific
+second pending edit authority.

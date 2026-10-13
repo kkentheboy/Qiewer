@@ -388,14 +388,23 @@
         const auto previewBehindSave = BeginOverlayLease(Kind::PreviewQuality, 6u, L"preview survives");
         auto saveCompletion = std::make_unique<RecipeSaveAsyncResult>();
         saveCompletion->sourcePath = L"controlled-completion-accounting";
-        // Queue accounting is the real save-lane operation. No worker is started
-        // and the deliberately unregistered generation prevents a disk/UI commit.
+        const auto completionAuthority = recipeSave_.BeginSubmission(saveCompletion->sourcePath, 906u);
+        saveCompletion->generation = completionAuthority.generation;
+        saveCompletion->recipeRevision = 906u;
+        // Register and retire the fixture request without starting a worker or
+        // claiming a disk save. A duplicate completion still refreshes the
+        // aggregate overlay, but cannot enter the user-facing save failure path.
         recipeSave_.EnqueueLatest(std::move(saveCompletion),
             [](const std::wstring& x, const std::wstring& y) { return SamePath(x, y); });
         UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount(), L"aggregate save");
         check(loadStatusOverlayText_ == L"aggregate save", L"aggregate save takes priority over quality");
-        HandleRecipeSaveReady(recipeSave_.WaitTakeNext().release());
-        check(loadStatusOverlayText_ == L"preview survives", L"real save completion reveals active quality");
+        auto accountedCompletion = recipeSave_.WaitTakeNext();
+        const auto fixtureAccounting = recipeSave_.AccountCompletion(accountedCompletion->sourcePath,
+            accountedCompletion->generation, accountedCompletion->recipeRevision);
+        check(fixtureAccounting.accounted && fixtureAccounting.remaining == 0u,
+            L"fixture completion retires its submitted request");
+        HandleRecipeSaveReady(accountedCompletion.release());
+        check(loadStatusOverlayText_ == L"preview survives", L"duplicate save completion reveals active quality");
         CompleteOverlayLease(previewBehindSave);
         const auto sequenceTerminal = BeginOverlayLease(Kind::PreviewQuality, 7u, L"terminal quality");
         SendMessageW(hwnd_, kMessageRecipePreviewReady, static_cast<WPARAM>(sequenceTerminal.sequence), 0);

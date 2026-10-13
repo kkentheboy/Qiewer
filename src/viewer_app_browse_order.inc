@@ -25,6 +25,7 @@
 
     void QueuePendingNavigationStep(int direction) {
         if (direction == 0) return;
+        CancelPendingFullUpgrade();
         pendingNavigationIntent_.Add(direction, folderBrowse_.CurrentScanGeneration());
     }
 

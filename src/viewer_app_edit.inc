@@ -155,18 +155,128 @@
         UpdateRedactControlText();
     }
 
+    bool FullEditorVisible() const noexcept {
+        return editWorkspaceRuntime_.Active() && editorPresentation_ == EditorPresentation::FullEditor;
+    }
+
+    void EnsureEditorExitControl() {
+        if (!editorExitButton_) editorExitButton_ = CreateOwnerButton(L"退出", kEditorExit, 54);
+    }
+
+    void EnsureEditorRecoveryControl() {
+        if (!editorRecoveryButton_) editorRecoveryButton_ = CreateOwnerButton(L"完整编辑", kEditorRecovery, 70);
+    }
+
+    bool PromoteQuickEditor() {
+        if (!editWorkspaceRuntime_.Active() || editWorkspaceRuntime_.SaveBusy() ||
+            editCommitCoordinator_.Active() || !CurrentOperationGate().CanMutateImage().allowed) return false;
+        // Presentation only: the same source, Session/history and revision survive.
+        const auto enterRect = CurrentNormalRectVisual(DestinationRect());
+        quickEditAction_ = QuickEditAction::None;
+        editorPresentation_ = EditorPresentation::FullEditor;
+        editorInspectorVisible_ = editActiveTool_ != fasticc::EditTool::None;
+        editorInspectorScrollOffset_ = 0.0f;
+        EnsureEditorWorkspaceControls();
+        fitMode_ = true; panX_ = 0.0f; panY_ = 0.0f;
+        StartNormalRectVisualAnimation(enterRect, 280u);
+        LayoutToolbarButtons();
+        UpdateToolbarState();
+        UpdateTitle();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return true;
+    }
+
+    void ShowQuickEditorMenu() {
+        if (!editWorkspaceRuntime_.Active()) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const bool mutate = CurrentOperationGate().CanMutateImage().allowed && !editCommitCoordinator_.Active();
+        const bool commit = CurrentOperationGate().CanCommit().allowed;
+        HMENU file = CreatePopupMenu(), edit = CreatePopupMenu(), view = CreatePopupMenu();
+        if (!file || !edit || !view) {
+            if (file) DestroyMenu(file); if (edit) DestroyMenu(edit); if (view) DestroyMenu(view);
+            DestroyMenu(menu); return;
+        }
+        AppendMenuW(file, MF_STRING | (commit && editWorkspaceRuntime_.Session().HasUnsavedChanges() ? 0 : MF_GRAYED), kEditorSave, L"保存	Ctrl+S");
+        AppendMenuW(file, MF_STRING | (commit ? 0 : MF_GRAYED), kEditorSaveCopy, L"保存副本…");
+        AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(file, MF_STRING | (mutate ? 0 : MF_GRAYED), kEditorExit, L"退出编辑	Esc");
+        AppendMenuW(edit, MF_STRING | (mutate && editWorkspaceRuntime_.Session().CanUndo() ? 0 : MF_GRAYED), kEditorUndo, L"撤回	Ctrl+Z");
+        AppendMenuW(edit, MF_STRING | (mutate && editWorkspaceRuntime_.Session().CanRedo() ? 0 : MF_GRAYED), kEditorRedo, L"重做	Ctrl+Shift+Z");
+        if (!FullEditorVisible()) AppendMenuW(edit, MF_STRING | (mutate ? 0 : MF_GRAYED), kButtonAutoOptimize, L"打开完整编辑");
+        AppendMenuW(view, MF_STRING, kEditorFit, L"适应窗口");
+        AppendMenuW(view, MF_STRING, kEditorActual, L"100%");
+        if (FullEditorVisible()) {
+            AppendMenuW(view, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(view, MF_STRING, kEditorInspector, L"显示/收起参数");
+            AppendMenuW(view, MF_STRING | (editorHistoryVisible_ ? MF_CHECKED : 0), kEditorHistory, L"历史记录");
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(file), L"文件");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(edit), L"编辑");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(view), L"视图");
+        RECT button{}; GetWindowRect(editorRecoveryButton_, &button);
+        const UINT command = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            button.left, button.bottom, hwnd_, nullptr);
+        DestroyMenu(menu);
+        if (command) SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(command, BN_CLICKED), 0);
+    }
+
+    fasticc::EditorShellLayout CurrentEditorShellLayout() const {
+        RECT client{}; GetClientRect(hwnd_, &client);
+        fasticc::EditorShellLayoutInput input{};
+        input.client = {static_cast<float>(client.left), static_cast<float>(client.top),
+            static_cast<float>(client.right), static_cast<float>(client.bottom)};
+        input.uiScale = UiF(1.0f);
+        input.railWidthDip = qiewer::editorshell::kRailWidth;
+        input.inspectorWidthDip = qiewer::editorshell::kInspectorWidth;
+        input.minimumInspectorWidthDip = qiewer::editorshell::kRightPanelMinimumWidth;
+        input.bottomHeightDip = qiewer::editorshell::kBottomPanelHeight;
+        input.marginDip = qiewer::editorshell::kMargin;
+        // Full Editor reserves the right side even before a tool is selected.
+        // Toggling parameter content never changes the central opening.
+        input.inspectorVisible = true;
+        input.historyVisible = true;
+        input.historyCollapsed = !editorHistoryVisible_;
+        input.historyHeightDip = editorHistoryHeightDip_;
+        input.inspectorScrollOffset = editorInspectorScrollOffset_;
+        input.inspectorContentHeightDip = 44.0f + 40.0f * EditorInspectorRowCount();
+        return fasticc::BuildEditorShellLayout(input);
+    }
+
+    float EditorInspectorRowCount() const noexcept {
+        switch (editActiveTool_) {
+            case fasticc::EditTool::AutoOptimize: return 4.0f;
+            case fasticc::EditTool::ColorAdjustment: return 12.0f;
+            case fasticc::EditTool::CropTransform: return 7.0f;
+            case fasticc::EditTool::Mask: return 8.0f;
+            case fasticc::EditTool::Annotation: return 7.0f;
+            default: return 0.0f;
+        }
+    }
+
+    void ScrollEditorInspector(float delta) {
+        if (!FullEditorVisible()) return;
+        const auto panel = EditorOptionPanelRect();
+        const float maximum = std::max(0.0f, UiF(44.0f + 40.0f * EditorInspectorRowCount()) -
+            (panel.bottom - panel.top - UiF(28.0f)));
+        editorInspectorScrollOffset_ = std::clamp(editorInspectorScrollOffset_ + delta, 0.0f, maximum);
+        LayoutToolbarButtons();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    bool HandleEditorInspectorWheel(int x, int y, short delta) {
+        if (!FullEditorVisible() || !IsPointInsideRect(EditorOptionPanelRect(), static_cast<float>(x), static_cast<float>(y))) return false;
+        ScrollEditorInspector(delta > 0 ? -UiF(80.0f) : UiF(80.0f));
+        return true;
+    }
+
+    static D2D1_RECT_F EditorRect(const fasticc::ToolbarRectF& r) noexcept {
+        return D2D1::RectF(r.left, r.top, r.right, r.bottom);
+    }
+
 // PR01_MOVED: EditorToolRailRect
     D2D1_RECT_F EditorToolRailRect() const {
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float width = UiF(94.0f);
-        const float height = UiF(5.0f + 5.0f * static_cast<float>(kButtonSize) + 4.0f * static_cast<float>(kButtonGap) + 5.0f);
-        const float left = static_cast<float>(client.left) + UiF(14.0f);
-        const float viewportTop = static_cast<float>(client.top) + UiF(70.0f);
-        const float viewportBottom = std::max(viewportTop + height,
-            ToolbarPanelBaseRect().top - UiF(12.0f));
-        const float top = std::max(viewportTop, (viewportTop + viewportBottom - height) * 0.5f);
-        return D2D1::RectF(left, top, left + width, top + height);
+        return FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().rail) : D2D1::RectF();
     }
 
 // PR01_MOVED: EditorToolRailAnimatedRect
@@ -195,39 +305,13 @@
 
 // PR01_MOVED: EditorOptionPanelRect
     D2D1_RECT_F EditorOptionPanelRect() const {
-        if (!editWorkspaceRuntime_.Active() || editActiveTool_ == fasticc::EditTool::None) return D2D1::RectF();
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float available = std::max(UiF(120.0f), static_cast<float>(client.right - client.left) - UiF(28.0f));
-        const float width = std::min(UiF(EditorOptionDesiredWidthDip()), available);
-        const float left = std::floor((static_cast<float>(client.left + client.right) - width) * 0.5f);
-        const float top = static_cast<float>(client.top) + UiF(14.0f);
-        return D2D1::RectF(left, top, left + width, top + UiF(44.0f));
+        return FullEditorVisible() ? EditorRect(CurrentEditorShellLayout().inspectorViewport) : D2D1::RectF();
     }
 
 // PR01_MOVED: EditorHistoryPanelRect
     D2D1_RECT_F EditorHistoryPanelRect() const {
-        // Do not reserve a second, empty rail when the editor has not changed
-        // anything yet.  Once a real checkpoint exists the first item is always
-        // the original state, followed by the operations that produced it.
-        if (!editWorkspaceRuntime_.Active() || (!editWorkspaceRuntime_.Session().CanUndo() && !editWorkspaceRuntime_.Session().CanRedo())) {
-            return D2D1::RectF();
-        }
-        RECT client{};
-        GetClientRect(hwnd_, &client);
-        const float right = static_cast<float>(client.right) - UiF(14.0f);
-        const float width = std::min(UiF(220.0f), std::max(UiF(156.0f),
-            static_cast<float>(client.right - client.left) * 0.28f));
-        const auto history = editWorkspaceRuntime_.Session().History();
-        constexpr std::size_t kVisibleRows = 5u;
-        const float height = UiF(12.0f + 30.0f * static_cast<float>(
-            std::min(kVisibleRows, std::max<std::size_t>(1u, history.size()))));
-        const float viewportTop = static_cast<float>(client.top) + UiF(70.0f);
-        const float viewportBottom = std::max(viewportTop + height,
-            ToolbarPanelBaseRect().top - UiF(12.0f));
-        const float top = std::max(viewportTop, (viewportTop + viewportBottom - height) * 0.5f);
-        const float bottom = top + height;
-        return D2D1::RectF(std::max(static_cast<float>(client.left) + UiF(8.0f), right - width), top, right, bottom);
+        if (!FullEditorVisible()) return D2D1::RectF();
+        return EditorRect(CurrentEditorShellLayout().history);
     }
 
 // PR01_MOVED: EditHistoryMaximumScroll
@@ -238,6 +322,17 @@
 
 // PR01_MOVED: HandleEditHistoryClick
     bool HandleEditHistoryClick(int x, int y) {
+        if (!FullEditorVisible()) return false;
+        const auto shell = CurrentEditorShellLayout();
+        if (IsPointInsideRect(EditorRect(shell.historyHeader),static_cast<float>(x),static_cast<float>(y))) {
+            editorHistoryVisible_=!editorHistoryVisible_;
+            LayoutToolbarButtons();InvalidateRect(hwnd_,nullptr,FALSE);return true;
+        }
+        if (IsPointInsideRect(EditorRect(shell.historyDivider),static_cast<float>(x),static_cast<float>(y))) {
+            editorHistoryVisible_=true;
+            BeginPointerInteraction(fasticc::PointerInteractionOwner::EditorHistoryDivider);
+            SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return true;
+        }
         const D2D1_RECT_F panel = EditorHistoryPanelRect();
         if (!IsPointInsideRect(panel, static_cast<float>(x), static_cast<float>(y))) return false;
         const auto history = editWorkspaceRuntime_.Session().History();

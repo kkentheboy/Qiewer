@@ -252,3 +252,9 @@ monitor preparation and cache admission. Preserve oriented source dimensions,
 ICC outcome, cancellation and the separate Native/detail slot. Edge-zero requests
 remain full-resolution, and oversized Native payloads do not become speculative
 Fit cache hits merely because this bounded decode has already run.
+
+The PSD editor host-composite callback uses DecodePsdComposite source ICC/CMYK
+input conversion and consumes its premultiplied sRGB pixels, never monitor
+prepared output. Conversion to native RgbRaster removes premultiplication and
+retains alpha. It supplies merged source preview pixels only and cannot imply
+support for native text mutation in an unsupported document color mode.

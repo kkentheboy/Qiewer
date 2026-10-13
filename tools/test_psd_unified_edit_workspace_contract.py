@@ -33,6 +33,11 @@ checks = {
     'batch table has real thumbnail draw': 'NM_CUSTOMDRAW' in ui and 'CachedLayerThumb(ref)' in ui and 'StretchDIBits' in ui,
     'pending text blocks layer switch': 'g_textEditPending' in ui and 'g_pendingTextLayerIndex' in ui and 'SetFocus(g_textEdit)' in ui,
     'text confirm is one operation': 'ConfirmPendingTextEdit' in ui and 'CommitOperationFromBaseline' in ui,
+    'restoring PSD history cannot write stale native form values back':
+        'if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedLayer < 0 ||' in ui and
+        'if (g_loadingUi || g_historyRestoreInProgress || !g_doc || g_selectedImageLayer < 0 ||' in ui and
+        ui.index('g_historyRestoreInProgress = true;', ui.index('void ReloadWorkspaceAfterSnapshot(')) <
+        ui.index('PopulateLayerList();', ui.index('void ReloadWorkspaceAfterSnapshot(')),
     'text overflow red warning': 'textWouldOverflow' in ui and '超出原框' in ui and '0.92f, 0.18f, 0.16f' in ui,
     'text color metadata persistence': 'setTextColor' in core_h and 'mutateTyShTextColor' in core,
     'text alignment metadata persistence': 'setTextJustification' in core_h and 'mutateTyShTextJustification' in core,
@@ -46,8 +51,23 @@ checks = {
     'operation history survives save': 'g_savedRevision = g_currentRevision' in ui and 'g_undoHistory' in ui and 'g_redoHistory' in ui,
     'batch confirm one undo node': 'CommitOperationFromBaseline(std::move(baseline), L"批量修改")' in ui,
     'preview budgets 1024/1600': 'IMAGE_INTERACTION_SOURCE_MAX_EDGE = 1024' in ui and 'IMAGE_PREVIEW_MAX_EDGE = 1600' in ui,
+    'embedded thumbnail fallback is disclosed in the inspector':
+        'row(g_imagePreviewHint, 40);' in ui and '当前为内嵌缩略图预览，清晰度受限。' in ui,
     'save PSD stays in workspace': 'void SaveOriginalDocument()' in ui and 'DestroyWindow(g_hwnd)' not in ui[ui.find('void SaveOriginalDocument()'):ui.find('void OnFontSelectionChanged()')],
-    'render then normal image edit message': 'kMessageQuickEditRenderAsImage' in api and 'RenderAsImageAndEdit' in ui and 'pendingPsdRenderedEditPath_' in main,
+    'render then normal image edit message': 'kMessageQuickEditRenderAsImage' in api and 'RenderAsImageAndEdit' in ui and 'pendingEditWorkspaceRequestPath_ = FullPath(*rendered);' in main and 'pendingPsdRenderedEditPath_' not in main,
+    'queued ready cannot reveal an accepted closing workspace':
+        'bool IsClosing(HWND workspace) noexcept' in api and
+        'qiewer::psdedit::IsClosing(psdQuickEditWindow_)' in
+        main[main.index('case qiewer::psdedit::kMessageQuickEditReady:'):
+             main.index('case qiewer::psdedit::kMessageQuickEditSaved:')],
+    'native export and render require edited or full source composite':
+        'auto full = NativeImagePreviewBase(note);' in
+        ui[ui.index('void ExportImageModulePreview()'):ui.index('void StoreCurrentImageEdits() {')] and
+        'auto full = NativeImagePreviewBase(note);' in
+        ui[ui.index('void RenderAsImageAndEdit()'):ui.index('std::filesystem::path TransactionTempPath(')] and
+        'LoadPsdEmbeddedThumbnailWic' not in
+        ui[ui.index('std::optional<psdtext::RgbRaster> NativeImagePreviewBase('):
+           ui.index('void ReleasePreviewD2DTarget()')],
     'export PNG JPG TIFF': 'TIFF 图像' in ui and 'GUID_ContainerFormatTiff' in encoder,
 }
 

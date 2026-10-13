@@ -64,6 +64,8 @@ int main() {
     CHECK(FixedShortcutFallback(MakeShortcutBinding('H'), ShortcutContext::Normal) == ShortcutAction::ToggleFileDetails);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('F'), ShortcutContext::Thumbnail) == ShortcutAction::ToggleThumbnailBrowser);
     CHECK(FixedShortcutFallback(MakeShortcutBinding('C'), ShortcutContext::Compare) == ShortcutAction::None);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Normal) == ShortcutAction::None);
+    CHECK(FixedShortcutFallback(MakeShortcutBinding('O'), ShortcutContext::Edit) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding(VK_F11), ShortcutContext::Normal) == ShortcutAction::None);
     CHECK(FixedShortcutFallback(MakeShortcutBinding(VK_F11), ShortcutContext::Thumbnail) == ShortcutAction::None);
     CHECK(ResolveConfiguredShortcut(defaultShortcuts, defaultShortcuts.shortcutFullscreen) == ShortcutAction::Fullscreen);
