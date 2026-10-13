@@ -614,8 +614,10 @@ require('key == VK_F1 && settings_.showModeHelpButton' in main and
         'fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key))' in main,
         'manual guidance has no unbound-F1 keyboard alternative')
 settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHelpNavigationFromScroll(')
-require('state.scrollX' in settings_layout and 'SB_HORZ' in settings_layout and
-        'visibleWidth' in settings_layout and 'maxHorizontal' in settings_layout,
+settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
+                        'void ScrollSettingsHorizontalTo(')
+require('state.scrollX' in settings_layout and 'SB_HORZ' in settings_scroll and
+        'visibleWidth' in settings_scroll and 'maxHorizontal' in settings_scroll,
         'settings narrow-work-area fallback cannot reach offscreen content')
 require('case WM_HSCROLL:' in settings and 'ScrollSettingsHorizontalTo(*state, next);' in settings,
         'settings horizontal fallback does not dispatch scrollbar input')
