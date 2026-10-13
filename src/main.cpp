@@ -233,6 +233,7 @@ constexpr UINT kSequenceToolbarHeight = 94;
 constexpr UINT kSequenceTimelineHeight = 38;
 constexpr UINT kToolbarPanelMargin = 12;
 constexpr UINT kToolbarPanelRadius = 18;
+constexpr UINT kButtonModeGuidanceHelp = 1987;
 constexpr UINT kButtonSize = 34;
 constexpr UINT kButtonGap = 4;
 constexpr int kMinimumWindowWidthDip = 640;
@@ -8225,6 +8226,22 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->originalButtonProc_ : nullptr;
         if (app) {
+            // Stop mouse-press at the actual BUTTON input owner; a keyboard
+            // BN_CLICKED is independent and must not be mistaken for mouse input.
+            if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) &&
+                hwnd != app->modeHelpButton_ &&
+                (app->modeGuidancePopupOpen_ || app->modeGuidancePopupAnimating_)) {
+                app->CloseModeGuidancePopup();
+                return 0;
+            }
+            if (message == WM_KEYDOWN && wParam == VK_TAB &&
+                (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                HWND next = GetNextDlgTabItem(app->hwnd_, hwnd,
+                    (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                SetFocus(next && next != hwnd ? next : app->hwnd_);
+                return 0;
+            }
             const EditorParameterKind editorParameter = app->EditorParameterForControl(hwnd);
             if (editorParameter != EditorParameterKind::None) {
                 if (message == WM_LBUTTONDOWN) { app->BeginEditorParameterScrub(hwnd, GET_X_LPARAM(lParam)); return 0; }
@@ -9619,12 +9636,23 @@ private:
                 break;
 
             case WM_COMMAND:
-                // Native BUTTON children dispatch BN_CLICKED directly to this
-                // parent; they do not traverse HandleLeftButtonDown. Consume the
-                // first click while guidance is open rather than committing a
-                // Save/Confirm/Cancel action under the overlay.
+                if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
+                    reinterpret_cast<HWND>(lParam) == modeHelpButton_ &&
+                    HIWORD(wParam) == BN_CLICKED) {
+                    if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+                        const int hx = static_cast<int>((modeGuidanceTriggerRect_.left +
+                            modeGuidanceTriggerRect_.right) / 2.0f);
+                        const int hy = static_cast<int>((modeGuidanceTriggerRect_.top +
+                            modeGuidanceTriggerRect_.bottom) / 2.0f);
+                        HandleModeGuidanceClick(hx, hy);
+                    }
+                    return 0;
+                }
+                // Fail closed for un-subclassed children, while owned toolbar
+                // buttons handle mouse-down without swallowing keyboard actions.
                 if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
-                    lParam != 0 && HIWORD(wParam) == BN_CLICKED) {
+                    lParam != 0 && HIWORD(wParam) == BN_CLICKED &&
+                    GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr) {
                     CloseModeGuidancePopup();
                     return 0;
                 }
@@ -10755,7 +10783,7 @@ private:
         for (HWND button : buttons_) {
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
-        for (HWND control : {openButton_, previewExitButton_, previewOpenButton_,
+        for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
                 previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
@@ -11245,6 +11273,7 @@ private:
         editControlBrush_ = CreateSolidBrush(RGB(255, 255, 255));
         RecreateToolbarFonts();
 
+        modeHelpButton_ = CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp, 40);
         settingsButton_ = CreateOwnerButton(L"", kButtonSettings);
         sequenceButton_ = CreateOwnerButton(L"", kButtonSequence);
         advancedPreviewButton_ = CreateOwnerButton(L"", kButtonAdvancedPreview);
@@ -21736,7 +21765,7 @@ void RefreshUiFeedbackTicker() {
     bool DrawOwnerButton(DRAWITEMSTRUCT* item) {
         if (!item || !item->hDC) return false;
         const UINT id = item->CtlID;
-        const bool known = id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
+        const bool known = id == kButtonModeGuidanceHelp || id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
             id == kButtonPreviewExit || id == kButtonPreviewOpen ||
             id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe ||
             id == kButtonPreviewToggle360 || id == kButtonPreviewSphere || id == kButtonPreviewPlane || id == kButtonPreviewCube || id == kButtonPreviewCylinder || id == kButtonPreviewPbrControls ||
@@ -22107,6 +22136,8 @@ void RefreshUiFeedbackTicker() {
             DeleteObject(accent);
         }
         if (previousFont) SelectObject(item->hDC, previousFont);
+        if (id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0)
+            DrawFocusRect(item->hDC, &rect);
         return true;
     }
 
@@ -30683,6 +30714,7 @@ void RefreshUiFeedbackTicker() {
     void DrawModeGuidanceOverlay() {
         if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
         if (!settings_.showModeHelpButton) {
+            SetControlVisibleIfChanged(modeHelpButton_, false);
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30697,6 +30729,7 @@ void RefreshUiFeedbackTicker() {
             ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview ||
             advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive() ||
             (editWorkspaceRuntime_.Active() && !FullEditorVisible())) {
+            SetControlVisibleIfChanged(modeHelpButton_, false);
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30745,6 +30778,7 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (hint.empty()) {
+            SetControlVisibleIfChanged(modeHelpButton_, false);
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30791,15 +30825,16 @@ void RefreshUiFeedbackTicker() {
         if (FullEditorVisible()) {
             const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
             if (rail.right <= rail.left || rail.bottom <= rail.top) {
+                SetControlVisibleIfChanged(modeHelpButton_, false);
                 SafeRelease(layout);
                 return;
             }
             const float toolButtonH = UiF(static_cast<float>(qiewer::editorshell::kToolButtonHeight));
             const float btnGap = UiF(static_cast<float>(kButtonGap));
-            const float triggerLeft = rail.left + (rail.right - rail.left - diameter) * 0.5f;
+            const float triggerLeft = rail.left + (rail.right - rail.left - UiF(40.0f)) * 0.5f;
             const float triggerTop = rail.top + UiF(5.0f) + 5.0f * (toolButtonH + btnGap) + UiF(8.0f);
             modeGuidanceTriggerRect_ = D2D1::RectF(
-                triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
+                triggerLeft, triggerTop, triggerLeft + UiF(40.0f), triggerTop + diameter);
             anchor = D2D1::Point2F(rail.right + UiF(8.0f), triggerTop);
             const auto canvas = CurrentEditorShellLayout().safeCanvas;
             const float canvasRight = std::max(anchor.x + UiF(1.0f),
@@ -30814,13 +30849,14 @@ void RefreshUiFeedbackTicker() {
         } else {
             const D2D1_RECT_F panel = ToolbarPanelRect();
             if (panel.right <= panel.left || panel.bottom <= panel.top) {
+                SetControlVisibleIfChanged(modeHelpButton_, false);
                 SafeRelease(layout);
                 return;
             }
             const float triggerLeft = panel.left + UiF(10.0f);
             const float triggerTop = panel.top + (panel.bottom - panel.top - diameter) * 0.5f;
             modeGuidanceTriggerRect_ = D2D1::RectF(
-                triggerLeft, triggerTop, triggerLeft + diameter, triggerTop + diameter);
+                triggerLeft, triggerTop, triggerLeft + UiF(40.0f), triggerTop + diameter);
             anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, modeGuidanceTriggerRect_.top - UiF(6.0f));
             const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.left) + UiF(6.0f),
@@ -30837,6 +30873,21 @@ void RefreshUiFeedbackTicker() {
                 finalPopupRect.top + height * progress)
             : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
                 finalPopupRect.left + width * progress, finalPopupRect.bottom);
+        // Real WS_TABSTOP control: accessible name and Enter/Space activation.
+        if (modeHelpButton_) {
+            MoveControlIfChanged(modeHelpButton_,
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.left)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.top)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.right -
+                    modeGuidanceTriggerRect_.left)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.bottom -
+                    modeGuidanceTriggerRect_.top)));
+            const bool visible = startupControlsVisible_ &&
+                !toolbarSuppressedForLiveWindowResize_ &&
+                (!FullEditorVisible() || (editWorkspacePresentationReady_ &&
+                    !editWorkspaceExitVisualActive_));
+            SetControlVisibleIfChanged(modeHelpButton_, visible);
+        }
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         modeGuidanceRect_ = D2D1::RectF(
             modeGuidanceTriggerRect_.left,
@@ -30850,13 +30901,13 @@ void RefreshUiFeedbackTicker() {
                 : D2D1::ColorF(1.0f, 0.55f, 0.20f, 0.85f));
         ID2D1SolidColorBrush* triggerText = GetCachedSolidColorBrush(
             D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-        if (triggerBackground) renderTarget_->FillEllipse(
+        if (!modeHelpButton_ && triggerBackground) renderTarget_->FillEllipse(
             D2D1::Ellipse(
                 D2D1::Point2F((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f,
                     (modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f),
                 diameter * 0.5f, diameter * 0.5f),
             triggerBackground);
-        if (triggerText) {
+        if (triggerText && !modeHelpButton_) {
             const wchar_t question[] = L"?";
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -32775,6 +32826,12 @@ void RefreshUiFeedbackTicker() {
 
     void HandleKey(WPARAM key) {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (key == VK_TAB && !control && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+            modeHelpButton_ && IsWindowVisible(modeHelpButton_) &&
+            GetFocus() == hwnd_) {
+            SetFocus(modeHelpButton_);
+            return;
+        }
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
@@ -62268,6 +62325,7 @@ private:
     int pbrExportJpegQuality_ = 90;
     HWND sequencePlayButton_ = nullptr;
     HWND sequenceLoopButton_ = nullptr;
+    HWND modeHelpButton_ = nullptr;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
