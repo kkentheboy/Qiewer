@@ -216,6 +216,7 @@ int main() {
         [&](const std::wstring& stagingPath) {
             callbackCalled = true;
             assert(!std::filesystem::exists(callbackSource));
+            assert(std::filesystem::exists(stagingPath + L".journal"));
             WriteBytes(callbackSource, "third-party-during-callback");
             return MoveFileExW(
                 stagingPath.c_str(), callbackDestination.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
@@ -223,6 +224,9 @@ int main() {
     assert(callbackCalled && callbackResult.recycled);
     assert(ReadBytes(callbackSource) == "third-party-during-callback");
     assert(ReadBytes(callbackDestination) == "callback-original");
+    // A confirmed recycle discharges the durable staging intent.
+    // The callback observed it before moving the actual staged object.
+
 
     // A cancelled adapter restores the same object through a non-overwriting
     // handle rename and leaves no staging path behind.
@@ -255,6 +259,8 @@ int main() {
     assert(std::filesystem::exists(occupiedResult.recoveryPath));
     assert(ReadBytes(occupiedSource) == "third-party-claim");
     assert(ReadBytes(occupiedResult.recoveryPath) == "owned-original");
+    assert(std::filesystem::exists(occupiedResult.recoveryPath + L".journal"));
+    std::filesystem::remove(occupiedResult.recoveryPath + L".journal");
     std::filesystem::remove(occupiedResult.recoveryPath);
 
     // A locked source cannot be opened with DELETE while the other handle does
@@ -318,6 +324,7 @@ int main() {
     assert(!unmovedResult.recycled && unmovedResult.recoveryPath.empty());
     assert(ReadBytes(unmovedSource) == "unmoved-original");
     assert(!unmovedStaging.empty() && !std::filesystem::exists(unmovedStaging));
+    assert(!std::filesystem::exists(unmovedStaging + L".journal"));
 
     // A missing source is rejected before the callback and cannot trigger a
     // path-based or destructive fallback.

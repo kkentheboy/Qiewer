@@ -744,3 +744,8 @@ Target presentation consumes it through the ordinary entry/eligibility checks.
 ### PR67 object-bound publication (2026-10-13)
 
 `FileCommitTransaction::ReplaceSource` acquires DELETE handles for the expected original and prepared staged object, flushes a `.qiewer_replace_*.journal` intent before moving the original to `.recovery`, and publishes the staged object with no-overwrite handle rename. A third-party pathname occupant is not overwritten in publish/rollback. The journal records original/recovery/staged paths and the original stable file ID. On rollback conflict or uncertain publication, the original recovery object and journal remain available for diagnosis. This is a durable recovery breadcrumb, not automatic startup crash-journal replay; T02/T03/T05 crash-restart acceptance remains pending. `PublishNew` uses identity-bound no-overwrite handle rename.
+
+
+### Object-bound recycle staging recovery intent (PR67)
+
+`FileCommitTransaction::RecycleSource` now flushes a `.qiewer_recycle_*.staging.journal` record naming the original path, staging path and stable identity BEFORE renaming the real source handle. Callback success only discharges this journal when the exact staged pathname is missing; a different object at that name is an unresolved outcome rather than proof of recycling. A successful no-overwrite rollback removes the record, while an occupied/unknown/failed rollback keeps it alongside the staging object for investigation. These files are recovery responsibilities and MUST NOT be removed by PID or age. The journal is not yet automatically replayed when Qiewer restarts, and native Explorer Restore behavior still requires isolated Windows verification.

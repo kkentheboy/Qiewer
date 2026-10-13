@@ -662,22 +662,57 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
 
     static std::atomic<std::uint64_t> stagingSequence{0u};
     std::wstring stagingPath;
+    std::wstring journalPath;
     FileIdentityRecord stagedIdentity{};
     DWORD renameError = ERROR_SUCCESS;
     bool renamed = false;
+    ScopedFileHandle journal;
+    const auto clearJournal = [&]() {
+        if (journal.value == INVALID_HANDLE_VALUE) return false;
+        FILE_DISPOSITION_INFO dispose{};
+        dispose.DeleteFile = TRUE;
+        return SetFileInformationByHandle(
+            journal.value, FileDispositionInfo, &dispose, sizeof(dispose)) != FALSE;
+    };
     try {
         for (unsigned int attempt = 0u; attempt < 64u; ++attempt) {
             stagingPath = RecycleStagingPath(
                 source, stagingSequence.fetch_add(1u, std::memory_order_relaxed));
-            // Capture the only recovery name before the handle rename. If the
-            // rename or a later diagnostic allocation throws, this path remains
-            // available to the caller without touching another object.
+            journalPath = stagingPath + L".journal";
             result.recoveryPath = stagingPath;
+            // Durable intent MUST precede the source-to-stage rename. An
+            // interrupted process cannot rely on a transient in-memory path.
+            journal.reset(CreateFileW(journalPath.c_str(),
+                GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (journal.value == INVALID_HANDLE_VALUE) {
+                renameError = GetLastError();
+                if (renameError == ERROR_ALREADY_EXISTS || renameError == ERROR_FILE_EXISTS)
+                    continue;
+                break;
+            }
+            const std::wstring intent =
+                L"QIEWER_RECYCLE_V1\r\nsource=" + source +
+                L"\r\nstaging=" + stagingPath +
+                L"\r\nvolume=" + std::to_wstring(openedIdentity.volumeSerialNumber) +
+                L"\r\nfileid=" + std::to_wstring(openedIdentity.fileIndex) + L"\r\n";
+            const std::size_t bytes = intent.size() * sizeof(wchar_t);
+            DWORD written = 0u;
+            if (bytes > (std::numeric_limits<DWORD>::max)() ||
+                !WriteFile(journal.value, intent.data(), static_cast<DWORD>(bytes),
+                    &written, nullptr) || written != bytes ||
+                !FlushFileBuffers(journal.value)) {
+                renameError = GetLastError();
+                if (renameError == ERROR_SUCCESS) renameError = ERROR_WRITE_FAULT;
+                clearJournal();
+                break;
+            }
             if (RenameFileHandleWithoutReplacement(sourceHandle.value, stagingPath, renameError)) {
                 renamed = true;
                 break;
             }
-            result.recoveryPath.clear();
+            clearJournal();
+            journal.reset();
             if (renameError != ERROR_ALREADY_EXISTS && renameError != ERROR_FILE_EXISTS) break;
         }
         if (!renamed) {
@@ -717,6 +752,7 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
         try {
             if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
                 result.recoveryPath.clear();
+                clearJournal();
             }
         } catch (...) {
             result.recoveryPath = stagingPath;
@@ -734,17 +770,17 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
     }
 
     const StagedObjectState stagedState = InspectStagedObject(stagingPath, stagedIdentity);
-    if (stagedState == StagedObjectState::Missing ||
-        (stagedState == StagedObjectState::DifferentObject && callbackSucceeded)) {
+    if (stagedState == StagedObjectState::Missing) {
         result.recoveryPath.clear();
         if (callbackSucceeded) {
             result.recycled = true;
             result.errorCode = ERROR_SUCCESS;
             result.error.clear();
+            clearJournal();
             return result;
         }
         if (result.errorCode == ERROR_SUCCESS) result.errorCode = ERROR_FUNCTION_FAILED;
-        if (result.error.empty()) result.error = L"回收操作未完成，暂存对象已无法恢复。";
+        result.error = L"回收适配器失败且暂存对象已失踪；持久事务记录保留：" + journalPath;
         return result;
     }
 
@@ -771,6 +807,9 @@ FileCommitRecycleResult FileCommitTransaction::RecycleSource(
     }
     if (RecoverStagedObject(source, stagingPath, stagedIdentity, result)) {
         result.recoveryPath.clear();
+        clearJournal();
+    } else {
+        result.error += L"; persistent recovery journal=" + journalPath;
     }
     return result;
 }

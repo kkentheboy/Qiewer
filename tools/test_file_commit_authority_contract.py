@@ -14,6 +14,8 @@ for token in (
     'class FileCommitTransaction', 'CreateUndoCheckpoint(', 'DeleteUndoCheckpoint(',
     'ReplaceSource(', 'PublishNew('):
     assert token in TX_H + TX_CPP, token
+assert 'QIEWER_RECYCLE_V1' in TX_CPP
+assert 'FlushFileBuffers(journal.value)' in TX_CPP
 
 # Feature-level current-source publication must delegate to the physical commit authority.
 def block(start: str, end: str) -> str:
