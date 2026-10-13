@@ -597,28 +597,50 @@ require(button_down.find('if (HandleModeGuidanceClick(x, y)) return 0;') >= 0 an
         button_down.find('HandleModeGuidanceClick(x, y)') < button_down.find('pdfRuntime_.PageSelectionActive()'),
         'FullEditor/PDF native pointer owners can swallow the manual help button')
 wm_command = block(main, '            case WM_COMMAND:', '            case WM_DROPFILES:')
-require('modeGuidancePopupOpen_' in wm_command and 'HIWORD(wParam) == BN_CLICKED' in wm_command and
-        wm_command.find('CloseModeGuidancePopup();') < wm_command.find('HandleCommand('),
-        'native toolbar commands bypass help popup click protection')
+button_subclass = block(main, '    static LRESULT CALLBACK ToolbarButtonWndProc(', '    void SubclassToolbarButton(')
+require('kButtonModeGuidanceHelp' in wm_command and
+        'reinterpret_cast<HWND>(lParam) == modeHelpButton_' in wm_command and
+        'GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner")' in wm_command and
+        'message == WM_LBUTTONDOWN' in button_subclass and
+        'hwnd != app->modeHelpButton_' in button_subclass and
+        'app->CloseModeGuidancePopup();' in button_subclass and
+        button_subclass.find('app->CloseModeGuidancePopup();') <
+        button_subclass.find('const EditorParameterKind editorParameter'),
+        'native toolbar mouse press must dismiss and consume before dangerous native commands')
+require('message == WM_KEYDOWN && wParam == VK_TAB' in button_subclass and
+        'GetNextDlgTabItem(' in button_subclass and
+        'CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp' in main and
+        'DrawFocusRect(item->hDC, &rect)' in main and
+        'SetFocus(modeHelpButton_)' in main,
+        'mode help needs an accessible tab-stop and Enter/Space button owner')
 help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void EnsureUiFeedbackTickerRunning()')
 require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
         'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
         'manual-help open/close animation is still gated by obsolete 60s expiry')
 help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
-require('ModeGuidanceShortcutLabel(settings_.shortcutOpen)' in help_draw and
-        'ModeGuidanceShortcutLabel(settings_.shortcutSave)' in help_draw and
-        'settings_.wheelBehavior' in help_draw,
-        'manual-help texts no longer reflect user-configured shortcuts/wheel')
+require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in help_draw and
+        'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in help_draw and
+        'settings_.wheelBehavior' in help_draw and
+        'ShortcutActionAllowed(action, context)' in main and
+        'FixedShortcutFallback(binding, context)' in main,
+        'manual-help text must project real bindings, action context and fallback policy')
 
 require('key == VK_F1 && settings_.showModeHelpButton' in main and
         'fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key))' in main,
         'manual guidance has no unbound-F1 keyboard alternative')
 settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHelpNavigationFromScroll(')
+settings_measure = block(settings, 'void MeasureSettingsLayout(', 'int ActiveSettingsContentHeightLogical(')
 settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
                         'void ScrollSettingsHorizontalTo(')
-require('state.scrollX' in settings_layout and 'SB_HORZ' in settings_scroll and
-        'visibleWidth' in settings_scroll and 'maxHorizontal' in settings_scroll,
-        'settings narrow-work-area fallback cannot reach offscreen content')
+require('state.narrowLayout = logicalWidth < 900' in settings_measure and
+        'state.measuredCards = state.sectionCards' in settings_measure and
+        'state.measuredControls = state.controls' in settings_measure and
+        'item.x = left + 12' in settings_measure and
+        'nextCardY += card.height + 12' in settings_measure and
+        'for (const ControlPlacement& placement : state.measuredControls)' in settings_layout and
+        'state.measuredCards' in settings and
+        'SB_HORZ' in settings_scroll,
+        'settings must actually reflow all existing HWNDs into one column at narrow DPI viewports')
 require('case WM_HSCROLL:' in settings and 'ScrollSettingsHorizontalTo(*state, next);' in settings,
         'settings horizontal fallback does not dispatch scrollbar input')
 
