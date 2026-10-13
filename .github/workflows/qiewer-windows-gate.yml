@@ -165,6 +165,12 @@ jobs:
         run: |
           cmd.exe /c "cmake --build build --verbose > build\build-output.log 2>&1"
           $buildExit = $LASTEXITCODE
+          if ($buildExit -eq 0) {
+            # Default ALL omits some CTest executables. Build the authoritative
+            # validation aggregate before running the test suite.
+            cmd.exe /c "cmake --build build --target QiewerReleaseValidationTargets --verbose >> build\build-output.log 2>&1"
+            $buildExit = $LASTEXITCODE
+          }
           Get-Content -LiteralPath build\build-output.log
           if ($buildExit -ne 0) { exit $buildExit }
 
