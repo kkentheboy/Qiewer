@@ -225,6 +225,16 @@ Undo removes its generated output only through a DELETE handle matching the
 captured committed identity. These guards do not constitute a crash-recoverable
 journal: after process failure, recovery may still require manual identification.
 
+Deleted-file Undo recovery records now retain an explicit unresolved state.
+History eviction and stale UI cleanup log but do not delete unknown/partially
+restored recovery copies; only a fully verified restoration can consume them.
+
+PDF fallback initialization now runs outside its state mutex, while a
+per-session condition-variable gate serializes successful initialization.
+Same-thread recursive fallback initialization fails closed instead of
+deadlocking. Native concurrent and reentrant PDF tests remain required
+before T09 is considered fully verified.
+
 Safety boundaries still needing native Windows closure: ordinary JPG/RAW
 deletion checks identities but submits pathnames to `SHFileOperationW`, so a
 last-moment path replacement remains possible. The Split object-bound staging

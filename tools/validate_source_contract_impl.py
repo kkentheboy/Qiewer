@@ -2773,6 +2773,12 @@ def main() -> int:
         failures.append("Undo hard-link container is not isolated in a validated sibling directory")
     if "DeleteFileW(sibling.c_str())" in file_commit_4535 or "sequence.fetch_add" not in file_commit_4535:
         failures.append("Undo checkpoint naming can collide and delete an older hard-link backup")
+    pdf_fallback_4535 = (SRC / "pdf_document_worker_proxy.cpp").read_text(encoding="utf-8")
+    for token in ("fallbackCv.wait(lock)", "fallbackOpeningThread",
+                  "lock.unlock();", "PdfDocumentSessionInProcess::Open(path, error, probe)",
+                  "fallbackCv.notify_all()"):
+        if token not in pdf_fallback_4535:
+            failures.append(f"PDF fallback must initialize outside the state mutex: {token}")
     deleted_undo_4535 = extract_function(main_cpp, "bool UndoLastDeletedAsset()")
     if ("CreateHardLinkW(" in deleted_undo_4535 or
         "DeleteFileW(path.c_str())" in deleted_undo_4535 or

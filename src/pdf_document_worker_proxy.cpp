@@ -4,8 +4,10 @@
 #include "pdf_inprocess_backend_abi.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cwctype>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 namespace fasticc {
@@ -26,15 +28,55 @@ struct PdfDocumentSession::Impl {
     std::uint64_t sessionLease = 0u;
     std::shared_ptr<PdfDocumentSessionInProcess> fallback;
     mutable std::mutex fallbackMutex;
+    std::condition_variable fallbackCv;
+    bool fallbackOpening = false;
+    std::thread::id fallbackOpeningThread{};
 
     // Probe-based primary: used internally.
     std::shared_ptr<PdfDocumentSessionInProcess> EnsureFallback(
         std::wstring& error, const PdfCancellationProbe& probe) {
-        std::lock_guard<std::mutex> lock(fallbackMutex);
+        std::unique_lock<std::mutex> lock(fallbackMutex);
+        // Exactly one parser opens the fallback, but expensive work and
+        // cancellation/progress callbacks never execute under this mutex.
+        while (fallbackOpening) {
+            if (fallbackOpeningThread == std::this_thread::get_id()) {
+                error = L"PDF fallback 初始化期间发生重入";
+                return {};
+            }
+            fallbackCv.wait(lock);
+        }
         if (fallback) return fallback;
-        fallback = PdfDocumentSessionInProcess::Open(path, error, probe);
-        if (fallback) pageCount = fallback->PageCount();
-        return fallback;
+        fallbackOpening = true;
+        fallbackOpeningThread = std::this_thread::get_id();
+        lock.unlock();
+
+        std::shared_ptr<PdfDocumentSessionInProcess> candidate;
+        try {
+            candidate = PdfDocumentSessionInProcess::Open(path, error, probe);
+        } catch (...) {
+            lock.lock();
+            fallbackOpening = false;
+            fallbackOpeningThread = {};
+            lock.unlock();
+            fallbackCv.notify_all();
+            throw;
+        }
+
+        // PageCount belongs to the local candidate, not the shared state
+        // lock; backend callbacks must never execute while it is held.
+        const std::uint32_t candidatePageCount = candidate ? candidate->PageCount() : 0u;
+        lock.lock();
+        if (candidate) {
+            fallback = std::move(candidate);
+            pageCount = candidatePageCount;
+            error.clear();
+        }
+        fallbackOpening = false;
+        fallbackOpeningThread = {};
+        const auto selected = fallback;
+        lock.unlock();
+        fallbackCv.notify_all();
+        return selected;
     }
 
     std::shared_ptr<PdfDocumentSessionInProcess> GetFallback() const {

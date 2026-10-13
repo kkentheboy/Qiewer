@@ -62,6 +62,8 @@ delete_cleanup = block('static void DeleteDeletedAssetUndoRecord(', 'void ClearD
 assert 'DeleteOwnedFile(entry.second, owned->second)' in delete_cleanup
 assert 'GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES' not in delete_cleanup
 assert 'record.files.clear()' in delete_cleanup
+assert 'if (record.unresolvedRecovery)' in delete_cleanup
+assert 'record.unresolvedRecovery = true' in MAIN
 
 asset_paths = block('std::vector<std::wstring> PhotoAssetPaths(', 'static bool MovePathsToRecycleBinWithOwner(')
 assert 'asset.casePolicy != currentPolicy' in asset_paths
@@ -105,3 +107,10 @@ print('PASS: File commit authority contract')
 
 # Shutdown may diagnose a blocked worker but must not kill the user's app.
 assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN
+
+# PDF fallback opens its local backend outside the session mutex and prevents
+# a recursive open from acquiring the same in-flight gate.
+pdf_proxy = (ROOT / 'src/pdf_document_worker_proxy.cpp').read_text(encoding='utf-8-sig')
+assert 'fallbackCv.wait(lock)' in pdf_proxy
+assert 'fallbackOpeningThread == std::this_thread::get_id()' in pdf_proxy
+assert 'lock.unlock();\n\n        std::shared_ptr<PdfDocumentSessionInProcess> candidate;' in pdf_proxy

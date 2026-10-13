@@ -1676,6 +1676,7 @@ struct DeletedAssetUndoRecord {
     std::vector<std::pair<std::wstring, std::wstring>> files;
     std::vector<std::pair<std::wstring, FileIdentityRecord>> backupIdentities;
     std::vector<std::pair<std::wstring, FileIdentityRecord>> restoredIdentities;
+    bool unresolvedRecovery = false;
 };
 
 enum class DeleteVisualState : std::uint8_t {
@@ -48446,6 +48447,19 @@ void RefreshUiFeedbackTicker() {
 
 
     static void DeleteDeletedAssetUndoRecord(DeletedAssetUndoRecord& record) {
+        if (record.unresolvedRecovery) {
+            // No UI/history cleanup may discharge an unconfirmed physical
+            // restore or partial Shell recycle obligation.
+            for (const auto& entry : record.files)
+                fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
+                    L"unresolved Undo retained checkpoint=" + entry.second +
+                    L"; original=" + entry.first);
+            record.files.clear();
+            record.backupIdentities.clear();
+            record.restoredIdentities.clear();
+            record.unresolvedRecovery = false;
+            return;
+        }
         for (const auto& entry : record.files) {
             const auto owned = std::find_if(record.backupIdentities.begin(),
                 record.backupIdentities.end(),
@@ -48456,6 +48470,7 @@ void RefreshUiFeedbackTicker() {
         record.files.clear();
         record.backupIdentities.clear();
         record.restoredIdentities.clear();
+        record.unresolvedRecovery = false;
         record.displayPath.clear();
         record.wasCurrentNormalPhoto = false;
         record.actionSequence = 0u;
@@ -48466,6 +48481,7 @@ void RefreshUiFeedbackTicker() {
         // Pathname existence after SHFileOperation cannot prove the original
         // object survived. Unknown/partial results retain all checkpoints.
         if (record.files.empty()) return;
+        record.unresolvedRecovery = true;
         error += L"\n\n回收结果未确认；独立备份已保留供人工恢复：";
         for (const auto& entry : record.files) {
             if (entry.second.empty()) continue;
@@ -48605,6 +48621,7 @@ void RefreshUiFeedbackTicker() {
                             }
                             result->record.restoredIdentities.emplace_back(
                                 entry.first, published.committedIdentity);
+                            result->record.unresolvedRecovery = true;
                         }
                     }
                     result->success = result->error == ERROR_SUCCESS &&
@@ -48679,6 +48696,7 @@ void RefreshUiFeedbackTicker() {
             SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, entry.first.c_str(), nullptr);
             InvalidateCachedPath(entry.first);
         }
+        result->record.unresolvedRecovery = false; // all published IDs verified
         DeleteDeletedAssetUndoRecord(result->record);
         ClearSnapshotDeque(redoStack_);
         std::wstring refreshTarget = result->record.wasCurrentNormalPhoto
