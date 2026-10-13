@@ -557,6 +557,95 @@
         SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
         check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
             L"main-window popup click releases capture after consuming mouse-up");
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+        SendMessageW(hwnd_, WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, MAKELPARAM(40, 40));
+        SendMessageW(hwnd_, WM_RBUTTONUP, MK_LBUTTON, MAKELPARAM(100, 100));
+        check(modeGuidanceConsumedMainMouseDown_ && !modeGuidanceConsumedRightMouseDown_ &&
+            GetCapture() == hwnd_, L"popup retains capture until every consumed mouse button is released");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
+        check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
+            L"popup final mouse release retires shared capture");
+        const auto guidanceDoubleClickRect = DestinationRect();
+        const int guidanceDoubleClickX = static_cast<int>((guidanceDoubleClickRect.left + guidanceDoubleClickRect.right) * 0.5f);
+        const int guidanceDoubleClickY = static_cast<int>((guidanceDoubleClickRect.top + guidanceDoubleClickRect.bottom) * 0.5f);
+        modeGuidancePopupRect_ = D2D1::RectF(guidanceDoubleClickX - 20.0f, guidanceDoubleClickY - 20.0f,
+            guidanceDoubleClickX + 20.0f, guidanceDoubleClickY + 20.0f);
+        suppressViewportDoubleClickUntil_ = 0u;
+        const bool guidanceFitBeforeDoubleClick = fitMode_;
+        SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(guidanceDoubleClickX, guidanceDoubleClickY));
+        check(fitMode_ == guidanceFitBeforeDoubleClick && modeGuidancePopupOpen_,
+            L"popup double-click does not toggle the underlying image view");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(guidanceDoubleClickX, guidanceDoubleClickY));
+        // Place the help over actual image pixels in Redact. A right press must
+        // not start its lasso owner, including when the release leaves the help.
+        SetWorkspaceMode(WorkspaceMode::Redact);
+        const auto guidanceImageRect = DestinationRect();
+        const int guidanceImageX = static_cast<int>((guidanceImageRect.left + guidanceImageRect.right) * 0.5f);
+        const int guidanceImageY = static_cast<int>((guidanceImageRect.top + guidanceImageRect.bottom) * 0.5f);
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidanceTriggerRect_ = D2D1::RectF(-10, -10, -5, -5);
+        modeGuidancePopupRect_ = D2D1::RectF(guidanceImageX - 20.0f, guidanceImageY - 20.0f,
+            guidanceImageX + 20.0f, guidanceImageY + 20.0f);
+        settings_.rightMouseGestures = true;
+        SendMessageW(hwnd_, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(guidanceImageX, guidanceImageY));
+        check(!redactRightLoopTracking_ &&
+            pointerInteractionOwner_ != fasticc::PointerInteractionOwner::RedactRightLoop,
+            L"popup right-click cannot begin a Redact lasso");
+        SendMessageW(hwnd_, WM_RBUTTONUP, 0, MAKELPARAM(guidanceImageX + 40, guidanceImageY + 40));
+        check(!redactRightLoopTracking_ && GetCapture() != hwnd_,
+            L"popup right release outside retires capture without applying Redact");
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        modeGuidanceTriggerRect_ = D2D1::RectF(5, 5, 15, 15);
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = false;
+        key(modeHelpButton_, VK_RETURN);
+        check(modeGuidancePopupOpen_, L"focused native help Enter opens the popup");
+        SendMessageW(modeHelpButton_, WM_KEYDOWN, VK_RETURN, static_cast<LPARAM>(std::uintptr_t{1} << 30u));
+        check(modeGuidancePopupOpen_, L"held Enter cannot repeatedly toggle mode help");
+        key(modeHelpButton_, VK_SPACE);
+        check(!modeGuidancePopupOpen_, L"focused native help Space closes the popup");
+        modeGuidancePopupOpen_ = true;
+        POINT guidanceContextPoint{40, 40};
+        ClientToScreen(hwnd_, &guidanceContextPoint);
+        SendMessageW(hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd_),
+            MAKELPARAM(guidanceContextPoint.x, guidanceContextPoint.y));
+        check(!contextPopupWindow_ || !IsWindowVisible(contextPopupWindow_),
+            L"popup right context menu never opens the underlying image menu");
+        // Use the exact production text projection, then prove its key actions
+        // match the existing Split/Chroma dispatch under the same settings.
+        settings_ = fasticc::AppSettings{};
+        settings_.uiAnimations = false;
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        for (const auto mode : {WorkspaceMode::Split, WorkspaceMode::Chroma}) {
+            SetWorkspaceMode(mode);
+            const auto helpText = BuildModeGuidanceText();
+            check(helpText.find(L"Q 适应") != std::wstring::npos &&
+                helpText.find(L"W 实际大小") != std::wstring::npos &&
+                helpText.find(L"0 适应") == std::wstring::npos &&
+                helpText.find(L"1 实际") == std::wstring::npos,
+                L"Split/Chroma help projects the effective rebound viewport keys");
+        }
+        SetWorkspaceMode(WorkspaceMode::Crop);
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = true;
+        key(hwnd_, VK_ESCAPE);
+        check(IsCropMode(), L"Escape during help closing fade cannot cancel the crop workspace");
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        modeGuidanceScrollMaximum_ = UiF(100.0f);
+        modeGuidanceScrollOffset_ = 0.0f;
+        POINT guidanceWheelPoint{40, 40};
+        ClientToScreen(hwnd_, &guidanceWheelPoint);
+        const float guidanceZoomBeforeWheel = actualZoom_;
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)),
+            MAKELPARAM(guidanceWheelPoint.x, guidanceWheelPoint.y));
+        check(modeGuidanceScrollOffset_ > 0.0f && actualZoom_ == guidanceZoomBeforeWheel,
+            L"overflowing mode help scrolls without changing the image zoom");
         // The fading interval must not allow a new press through to save/edit
         // or image-navigation owners, even though popupOpen is already false.
         modeGuidancePopupOpen_ = false;
@@ -571,6 +660,13 @@
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupRect_ = D2D1::RectF();
         modeGuidanceTriggerRect_ = D2D1::RectF();
+        // Restore the thumbnail owner before the outer harness checks the real
+        // debounce interval; the added mode cases intentionally left that wall.
+        normal();
+        SetWindowTextW(thumbnailSearchEdit_, L"late draft");
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_ &&
+            ThumbnailInputActive(), L"final thumbnail owner and retired draft survive the added mode cases");
         settings_ = originalSettings;
         controlledInputCapture_ = false;
         pdfRuntime_.ExitDocumentSession();

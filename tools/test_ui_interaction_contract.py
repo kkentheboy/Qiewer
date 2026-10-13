@@ -592,6 +592,29 @@ require(file_info_draw >= 0 and toolbar_background_draw >= 0 and
 # PR66 manual-help interaction regression. The real Win32 pointer and native
 # BN_CLICKED paths must both close/consume help before dispatching edit/PDF commands.
 button_down = block(main, '            case WM_LBUTTONDOWN: {', '            case WM_MOUSEMOVE: {')
+# The popup must own a double-click as well as its first single-click.  Keep
+# this check semantic: either the shared guidance router or its popup hit-test
+# may provide the guard, but it must run before any underlying image/editor
+# action and retain the matching mouse-up.
+button_double_click = block(main, '            case WM_LBUTTONDBLCLK: {', '            case WM_GESTURE: {')
+double_click_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    button_double_click)
+double_click_guard_offset = double_click_guard.start() if double_click_guard else -1
+double_click_actions = [
+    offset for offset in (
+        button_double_click.find('ToggleFitAndActual('),
+        button_double_click.find('ToggleCompareFitAndActual('),
+        button_double_click.find('ConfirmCrop('),
+        button_double_click.find('ConfirmEditorCrop('),
+        button_double_click.find('HandleSplitDoubleClick('),
+    ) if offset >= 0
+]
+require(double_click_guard is not None and
+        all(double_click_guard_offset < offset for offset in double_click_actions) and
+        'SetCapture(hwnd_)' in button_double_click and
+        'modeGuidanceConsumedMainMouseDown_' in button_double_click,
+        'manual-help popup double-click can reach the underlying fit/editor action')
 # Match the actual guarded block, not a retired one-line spelling of the same check.
 # Preserve the input ownership contract: claim mouse-down, capture its matching
 # release, then return before any history/editor/PDF pointer handler runs.
@@ -610,6 +633,58 @@ require(guidance_click is not None and
         0 <= guidance_offset < button_down.find('EditorChromeContainsPoint(x, y)') and
         0 <= guidance_offset < button_down.find('pdfRuntime_.PageSelectionActive()'),
         'FullEditor/PDF native pointer owners can swallow the manual help button')
+button_up_start = main.rfind('            case WM_LBUTTONUP: {')
+button_up_end = main.find('            case WM_CAPTURECHANGED: {', button_up_start)
+button_up = main[button_up_start:button_up_end] if button_up_start >= 0 and button_up_end >= 0 else ''
+left_release_guard = button_up.find('modeGuidanceConsumedMainMouseDown_')
+left_release_dispatch = button_up.find('DispatchPointerInteractionUp(')
+require(left_release_guard >= 0 and
+        'ReleaseCapture()' in button_up and
+        (left_release_dispatch < 0 or left_release_guard < left_release_dispatch),
+        'manual-help popup mouse-down does not consume its matching main-window release')
+right_down = block(main, '            case WM_RBUTTONDOWN:', '            case WM_RBUTTONUP:')
+right_up = block(main, '            case WM_RBUTTONUP:', '            case WM_LBUTTONDBLCLK: {')
+right_guidance_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    right_down)
+right_guidance_offset = right_guidance_guard.start() if right_guidance_guard else -1
+right_actions = [
+    offset for offset in (
+        right_down.find('BeginRedactRightLoopGesture('),
+        right_down.find('HandleTemporaryGroupRightButtonDown('),
+        right_down.find('ShowImageContextMenu('),
+    ) if offset >= 0
+]
+require(right_guidance_guard is not None and
+        all(right_guidance_offset < offset for offset in right_actions) and
+        'modeGuidanceConsumedRightMouseDown_' in right_down and
+        'suppressNextContextMenu_' in right_down and
+        'SetCapture(hwnd_)' in right_down,
+        'manual-help popup right-click can start an underlying gesture')
+right_release_guard = right_up.find('modeGuidanceConsumedRightMouseDown_')
+right_release_dispatch = right_up.find('DispatchPointerInteractionRightUp(')
+require(right_release_guard >= 0 and
+        'ReleaseCapture()' in right_up and
+        (right_release_dispatch < 0 or right_release_guard < right_release_dispatch),
+        'manual-help popup right-click does not consume its matching release')
+context_menu = block(main, '            case WM_CONTEXTMENU:', '            case WM_MENUSELECT:')
+context_guidance_guard = re.search(
+    r'(?:HandleModeGuidanceClick|ModeGuidancePopupContainsPoint)\s*\(',
+    context_menu)
+context_guidance_offset = context_guidance_guard.start() if context_guidance_guard else -1
+context_actions = [
+    offset for offset in (
+        context_menu.find('ShowNormalThumbnailBrowserContextMenu('),
+        context_menu.find('ShowSplitBoundaryContextMenu('),
+        context_menu.find('ShowCompareThumbnailBrowserContextMenu('),
+        context_menu.find('ShowComparePaneContextMenu('),
+        context_menu.find('ShowImageContextMenu('),
+    ) if offset >= 0
+]
+require(context_guidance_guard is not None and
+        all(context_guidance_offset < offset for offset in context_actions) and
+        'GetFocus() == modeHelpButton_' in context_menu,
+        'manual-help popup/context-menu path can open an underlying context menu')
 wm_command = block(main, '            case WM_COMMAND:', '            case WM_DROPFILES:')
 button_subclass = block(main, '    static LRESULT CALLBACK ToolbarButtonWndProc(', '    void SubclassToolbarButton(')
 require('kButtonModeGuidanceHelp' in wm_command and
@@ -621,6 +696,15 @@ require('kButtonModeGuidanceHelp' in wm_command and
         button_subclass.find('app->CloseModeGuidancePopup();') <
         button_subclass.find('const EditorParameterKind editorParameter'),
         'native toolbar mouse press must dismiss and consume before dangerous native commands')
+enter_route_start = button_subclass.find('hwnd == app->modeHelpButton_')
+enter_route_end = button_subclass.find('message == WM_LBUTTONDOWN', enter_route_start)
+enter_route = (button_subclass[enter_route_start:enter_route_end]
+               if enter_route_start >= 0 and enter_route_end >= 0 else '')
+require('message == WM_KEYDOWN' in enter_route and
+        'wParam == VK_RETURN' in enter_route and
+        'SendMessageW' in enter_route and
+        'BM_CLICK' in enter_route,
+        'focused native help Enter does not use the button owner BN_CLICKED path')
 require('Owned child keyboard activation is allowed to continue.' in wm_command and
         'GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr' in wm_command and
         wm_command.find('HandleCommand(') > wm_command.find('CloseModeGuidancePopup();'),
@@ -639,10 +723,14 @@ help_ticker = block(main, '    bool UiFeedbackNeedsTicks() const', '    void Ens
 require('settings_.uiAnimations && modeGuidancePopupAnimating_' in help_ticker and
         'guidanceElapsed < kModeGuidanceLifetimeMs' not in help_ticker,
         'manual-help open/close animation is still gated by obsolete 60s expiry')
+help_text = block(main, '    std::wstring BuildModeGuidanceText()', '    void DrawModeGuidanceOverlay()')
 help_draw = block(main, '    void DrawModeGuidanceOverlay()', '    bool EnsureProcessingLogoGeometry()')
-require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in help_draw and
-        'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in help_draw and
-        'settings_.wheelBehavior' in help_draw and
+guidance_text = help_text or help_draw
+viewport_bindings = block(main, '    void AppendModeGuidanceViewportBindings(',
+                         '    std::wstring BuildModeGuidanceText()')
+require('ModeGuidanceBoundAction(fasticc::ShortcutAction::Open' in guidance_text and
+        'ModeGuidanceBoundAction(fasticc::ShortcutAction::Save' in guidance_text and
+        'settings_.wheelBehavior' in guidance_text and
         'ShortcutActionAllowed(action, context)' in main and
         'FixedShortcutFallback(binding, context)' in main,
         'manual-help text must project real bindings, action context and fallback policy')
@@ -676,6 +764,22 @@ require('id == kButtonModeGuidanceHelp' in main and
         'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
+# Split/Chroma must project the configured Fit/Actual bindings at render time;
+# the old fixed 0/1 labels become wrong as soon as the user remaps shortcuts.
+split_help = block(guidance_text, 'else if (IsSplitMode()) {', 'else if (IsChromaMode()) {')
+chroma_help = block(guidance_text, 'else if (IsChromaMode()) {',
+                    'else if (workspaceMode_ == WorkspaceMode::CompressionCompare)')
+for label, region in (('Split', split_help), ('Chroma', chroma_help)):
+    require(region and
+            'AppendModeGuidanceViewportBindings' in region and
+            'ShortcutAction::Fit' in viewport_bindings and
+            'ShortcutAction::Actual' in viewport_bindings and
+            ('ModeGuidanceBoundAction' in viewport_bindings or
+             'ModeGuidanceShortcutLabel' in viewport_bindings or
+             'ResolveConfiguredShortcut' in viewport_bindings),
+            f'{label} guidance does not project the configured Fit/Actual bindings')
+    require('0 适应' not in region and '1 实际' not in region,
+            f'{label} guidance still hard-codes the default 0/1 Fit/Actual labels')
 require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
         'switching settings sections may retain focus in a hidden page')
 toolbar_layout = block(main, '    void LayoutToolbarButtons()', '    static void SetControlEnabledIfChanged(')

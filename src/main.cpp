@@ -8226,6 +8226,11 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->originalButtonProc_ : nullptr;
         if (app) {
+            if (hwnd == app->modeHelpButton_ && message == WM_KEYDOWN && wParam == VK_RETURN) {
+                if ((static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) == 0u)
+                    SendMessageW(hwnd, BM_CLICK, 0, 0);
+                return 0;
+            }
             // Stop mouse-press at the actual BUTTON input owner; a keyboard
             // BN_CLICKED is independent and must not be mistaken for mouse input.
             if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) &&
@@ -8872,6 +8877,16 @@ private:
 
             case WM_CONTEXTMENU: {
                 POINT panelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (panelPoint.x == -1 && panelPoint.y == -1) {
+                    if (GetFocus() == modeHelpButton_) return 0;
+                    GetCursorPos(&panelPoint);
+                }
+                POINT guidancePoint = panelPoint;
+                ScreenToClient(hwnd_, &guidancePoint);
+                if (ModeGuidancePopupContainsPoint(guidancePoint.x, guidancePoint.y)) {
+                    suppressNextContextMenu_ = false;
+                    return 0;
+                }
                 if (panelPoint.x != -1 || panelPoint.y != -1) {
                     ScreenToClient(hwnd_, &panelPoint);
                     if (RunningImagePanelContainsPoint(panelPoint.x, panelPoint.y)) return 0;
@@ -10122,6 +10137,7 @@ private:
                 if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
                     modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
                     IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(point.x), static_cast<float>(point.y))) {
+                    ScrollModeGuidancePopup(GET_WHEEL_DELTA_WPARAM(wParam));
                     return 0;
                 }
                 if (pdfRuntime_.DocumentActive()) {
@@ -10239,6 +10255,7 @@ private:
                     !currentImage_ || !bitmap_) return 0;
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
+                if (ModeGuidancePopupContainsPoint(point.x, point.y)) return 0;
                 if (RunningImagePanelContainsPoint(point.x, point.y)) {
                     HandleRunningImagePanelWheel(point.x, point.y, -GET_WHEEL_DELTA_WPARAM(wParam));
                     return 0;
@@ -10256,6 +10273,12 @@ private:
             }
 
             case WM_RBUTTONDOWN:
+                if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
+                    modeGuidanceConsumedRightMouseDown_ = true;
+                    suppressNextContextMenu_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (ocrBoxSelectionActive_) {
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
@@ -10308,6 +10331,11 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (modeGuidanceConsumedRightMouseDown_) {
+                    modeGuidanceConsumedRightMouseDown_ = false;
+                    if (!modeGuidanceConsumedMainMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
+                    return 0;
+                }
                 if (DispatchPointerInteractionRightUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
@@ -10315,6 +10343,11 @@ private:
                 break;
 
             case WM_LBUTTONDBLCLK: {
+                if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
                 if (GetTickCount64() <= suppressViewportDoubleClickUntil_) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     const int x = GET_X_LPARAM(lParam);
@@ -10504,7 +10537,7 @@ private:
                 // the FullEditor rail, PDF selection and OCR pointer owners.
                 if (HandleModeGuidanceClick(x, y)) {
                     modeGuidanceConsumedMainMouseDown_ = true;
-                    SetCapture(hwnd_); // retain the matching mouse-up after leaving the popup
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_); // retain the matching mouse-up
                     return 0;
                 }
                 if (HandleEditHistoryClick(x, y)) return 0;
@@ -10645,7 +10678,7 @@ private:
             case WM_LBUTTONUP: {
                 if (modeGuidanceConsumedMainMouseDown_) {
                     modeGuidanceConsumedMainMouseDown_ = false;
-                    if (GetCapture() == hwnd_) ReleaseCapture();
+                    if (!modeGuidanceConsumedRightMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
                     return 0; // popup consumed both halves of this pointer click
                 }
                 const int x = GET_X_LPARAM(lParam);
@@ -10664,6 +10697,7 @@ private:
 
             case WM_CAPTURECHANGED: {
                 modeGuidanceConsumedMainMouseDown_ = false;
+                modeGuidanceConsumedRightMouseDown_ = false;
                 CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
                 normalThumbnailSimilarityRerankPending_ = false;
@@ -30671,9 +30705,10 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CloseModeGuidancePopup() {
-        if (!modeGuidancePopupOpen_ && !modeGuidancePopupAnimating_) return;
+        if (!modeGuidancePopupOpen_) return;
+        const float progress = ModeGuidancePopupProgress();
         modeGuidancePopupOpen_ = false;
-        modeGuidancePopupAnimationFrom_ = ModeGuidancePopupProgress();
+        modeGuidancePopupAnimationFrom_ = progress;
         modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
         modeGuidancePopupAnimating_ = settings_.uiAnimations;
         UpdateToolbarAutoHideFromCursor();
@@ -30704,8 +30739,25 @@ void RefreshUiFeedbackTicker() {
         return false;
     }
 
-    bool HandleModeGuidanceClick(int x, int y) {
-        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) || GetCapture() == hwnd_) {
+    bool ModeGuidancePopupContainsPoint(int x, int y) const noexcept {
+        return (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+            modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+            IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y));
+    }
+
+    void ScrollModeGuidancePopup(int delta) {
+        if (modeGuidanceScrollMaximum_ <= 0.0f) return;
+        modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_ -
+            static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * UiF(42.0f),
+            0.0f, modeGuidanceScrollMaximum_);
+        InvalidateImageViewport();
+    }
+
+    bool HandleModeGuidanceClick(int x, int y, bool toggleTrigger = true) {
+        if (GetCapture() == hwnd_ &&
+            (modeGuidanceConsumedMainMouseDown_ || modeGuidanceConsumedRightMouseDown_)) return true;
+        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) ||
+            (GetCapture() && GetCapture() != modeHelpButton_)) {
             return false; // The current drag/capture owner has priority over help.
         }
         if (!settings_.showModeHelpButton) {
@@ -30714,8 +30766,10 @@ void RefreshUiFeedbackTicker() {
         }
         if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left &&
             IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
+            if (!toggleTrigger) return true;
             const float current = ModeGuidancePopupProgress();
             modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
+            if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
             modeGuidancePopupAnimationFrom_ = current;
             modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
             modeGuidancePopupAnimating_ = settings_.uiAnimations;
@@ -30792,10 +30846,110 @@ void RefreshUiFeedbackTicker() {
         // user preference or editor rail changes while help is selected.
         if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);
         SetControlVisibleIfChanged(modeHelpButton_, false);
+        modeGuidanceScrollOffset_ = modeGuidanceScrollMaximum_ = 0.0f;
+    }
+
+    void AppendModeGuidanceViewportBindings(std::wstring& hint) const {
+        const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+            fasticc::ShortcutContext::Edit);
+        const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+            fasticc::ShortcutContext::Edit);
+        if (!fit.empty()) hint += L"\n" + fit + L" 适应";
+        if (!actual.empty()) hint += L"\n" + actual + L" 实际大小";
+    }
+
+    std::wstring BuildModeGuidanceText() const {
+        std::wstring hint;
+        std::wstring title;
+        if (IsCropMode()) {
+            title = L"裁剪";
+            hint = L"鼠标：拖动选区或四角外旋转；Shift 吸附 15°\n键盘：Enter / 框内双击确认；Esc 清除选框或退出";
+        } else if (IsRedactMode()) {
+            title = L"打码";
+            hint = L"鼠标：选框、套索或画笔；画笔滚轮调大小\n右键圈选快速打码\n键盘：Ctrl+Z 撤销；Enter 确认；Esc 退出";
+        } else if (IsSplitMode()) {
+            title = L"分割";
+            hint = L"鼠标：单击加线、拖动调整、右键删线\n键盘：Delete 删线；Ctrl+Z 撤销；+/- 缩放\nEnter 导出；Esc 退出";
+            AppendModeGuidanceViewportBindings(hint);
+        } else if (IsChromaMode()) {
+            title = L"抠像";
+            hint = L"鼠标：单击取色，叠加移除或恢复\n键盘：Ctrl+Z 撤销；+/- 缩放；Enter 应用\nEsc 撤销本次或退出";
+            AppendModeGuidanceViewportBindings(hint);
+        } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
+            // Compression review is deliberately a two-image, non-navigable
+            // comparison. Its only inspection shortcut is the D hold preview.
+            title = L"压缩对比";
+            hint = L"键盘：按住 D 查看差异热力图";
+        } else if (IsCompareVisualMode()) {
+            title = L"对比";
+            hint = L"鼠标：拖拽调整当前窗格\n键盘：按住 D 查看差异\n使用对比工具栏导航和切换原图组";
+            const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                fasticc::ShortcutContext::Compare);
+            const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                fasticc::ShortcutContext::Compare);
+            if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
+            if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+            hint += L"\nEsc 退出对比";
+        } else if (SequenceActive() || IsSequenceWorkspace()) {
+            title = L"序列帧";
+            hint = L"键盘：Space 播放/暂停；Home/End 首/末帧\n工具栏调整 FPS 或打开文件";
+            const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
+                fasticc::ShortcutContext::Sequence);
+            const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
+                fasticc::ShortcutContext::Sequence);
+            if (!previous.empty()) hint += L"\n" + previous + L" 上一帧";
+            if (!next.empty()) hint += L" — " + next + L" 下一帧";
+            hint += L"\n通过序列工具栏的打开按钮选择文件 — Esc 退出";
+        } else if (pdfRuntime_.DocumentActive()) {
+            title = pdfRuntime_.PageSelectionActive() ? L"PDF 选页" : L"PDF 阅读";
+            hint = pdfRuntime_.PageSelectionActive()
+                ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
+                : L"工具栏上一页/下一页 — 查看与搜索 PDF 内容\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+            if (!pdfRuntime_.PageSelectionActive()) {
+                const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                    fasticc::ShortcutContext::Pdf);
+                const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                    fasticc::ShortcutContext::Pdf);
+                if (!fit.empty()) hint += L"\n" + fit + L" 适应窗口";
+                if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+            }
+        } else if (FullEditorVisible()) {
+            title = L"完整编辑";
+            hint = L"鼠标：左侧选工具、右侧调参数；历史面板撤销/重做\n文件菜单保存或保存副本\n键盘：Esc 按编辑状态取消或退出";
+        } else if (workspaceMode_ == WorkspaceMode::Normal) {
+            title = L"浏览";
+            const wchar_t* wheel = settings_.wheelBehavior == 1
+                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
+            hint = std::wstring(L"鼠标：拖拽漫游 / ") + wheel + L"\n键盘：";
+            const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
+                if (!binding.empty()) {
+                    hint += L"\n" + binding + L" " + action;
+                }
+            };
+            const auto context = fasticc::ShortcutContext::Normal;
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous, context), L"上一张");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Next, context), L"下一张");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Open, context), L"打开");
+            if (CurrentOperationGate().CanCommit().allowed)
+                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Save, context), L"保存");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Copy, context), L"复制");
+            append(ModeGuidanceFixedAction(fasticc::MakeShortcutBinding('C'), context,
+                fasticc::ShortcutAction::QuickCrop), L"快速裁剪");
+            hint += L"\n启用右键手势时可从单图进入对比";
+        }
+
+        return hint.empty() ? std::wstring{} : title + L"\n" + hint;
     }
 
     void DrawModeGuidanceOverlay() {
-        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
+        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) {
+            HideModeGuidanceHelpControl();
+            modeGuidanceRect_ = modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
+            return;
+        }
         if (!settings_.showModeHelpButton) {
             HideModeGuidanceHelpControl();
             modeGuidanceRect_ = D2D1::RectF();
@@ -30821,74 +30975,7 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
-        std::wstring hint;
-        if (IsCropMode()) {
-            hint = L"拖动调整范围 — 四角外拖动旋转 — Shift 吸附 15°\nEnter / 双击框内 确认裁剪 — Esc 清除选框 / 退出";
-        } else if (IsRedactMode()) {
-            hint = L"选框 / 套索 / 画笔直接作用于图片 — 滚轮调笔刷大小（画笔工具）\n右键圈套 快速打码/OCR\nCtrl+Z 撤销上一笔 — Enter 确认 — Esc 退出";
-        } else if (IsSplitMode()) {
-            hint = L"单击加线 — 拖动调整 — 右键/Delete 删线\nCtrl+Z 撤销 — 0 适应 — 1 实际 — +/- 缩放\nEnter 导出 — Esc 退出";
-        } else if (IsChromaMode()) {
-            hint = L"单击取色 — 移除/恢复可叠加 — Ctrl+Z 撤销\n0 适应 — 1 实际 — +/- 缩放\nEnter 应用 — Esc 撤销/退出";
-        } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
-            // Compression review is deliberately a two-image, non-navigable
-            // comparison. Its only inspection shortcut is the D hold preview.
-            hint = L"按住 D — 差异热力图";
-        } else if (IsCompareVisualMode()) {
-            hint = L"按住 D 查看差异 — 拖拽调整当前窗格\n使用对比工具栏导航和切换原图组";
-            const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
-                fasticc::ShortcutContext::Compare);
-            const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
-                fasticc::ShortcutContext::Compare);
-            if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
-            if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
-            hint += L"\nEsc 退出对比";
-        } else if (SequenceActive() || IsSequenceWorkspace()) {
-            hint = L"Space 播放/暂停 — Home/End 跳转首/末帧\n工具栏调整 FPS；逐帧快捷键见下方";
-            const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
-                fasticc::ShortcutContext::Sequence);
-            const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
-                fasticc::ShortcutContext::Sequence);
-            if (!previous.empty()) hint += L"\n" + previous + L" 上一帧";
-            if (!next.empty()) hint += L" — " + next + L" 下一帧";
-            hint += L"\n通过序列工具栏的打开按钮选择文件 — Esc 退出";
-        } else if (pdfRuntime_.DocumentActive()) {
-            hint = pdfRuntime_.PageSelectionActive()
-                ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
-                : L"工具栏上一页/下一页 — 查看与搜索 PDF 内容\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
-            if (!pdfRuntime_.PageSelectionActive()) {
-                const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
-                    fasticc::ShortcutContext::Pdf);
-                const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
-                    fasticc::ShortcutContext::Pdf);
-                if (!fit.empty()) hint += L"\n" + fit + L" 适应窗口";
-                if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
-            }
-        } else if (FullEditorVisible()) {
-            hint = L"左侧工具栏切换工具 — 右侧属性栏调整参数\n通过历史面板撤销/重做；使用原生保存/保存副本按钮提交\nEsc 按编辑器当前状态取消或退出";
-        } else if (workspaceMode_ == WorkspaceMode::Normal) {
-            const wchar_t* wheel = settings_.wheelBehavior == 1
-                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
-            hint = std::wstring(L"拖拽漫游 / ") + wheel;
-            const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
-                if (!binding.empty()) {
-                    hint += L"\n" + binding + L" " + action;
-                }
-            };
-            const auto context = fasticc::ShortcutContext::Normal;
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous, context), L"上一张");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Next, context), L"下一张");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Open, context), L"打开");
-            if (CurrentOperationGate().CanCommit().allowed)
-                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Save, context), L"保存");
-            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Copy, context), L"复制");
-            append(ModeGuidanceFixedAction(fasticc::MakeShortcutBinding('C'), context,
-                fasticc::ShortcutAction::QuickCrop), L"快速裁剪");
-            hint += L"\n启用右键手势时可从单图进入对比";
-        }
+        const std::wstring hint = BuildModeGuidanceText();
 
         if (hint.empty()) {
             HideModeGuidanceHelpControl();
@@ -30915,7 +31002,8 @@ void RefreshUiFeedbackTicker() {
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_,
-                std::min(UiF(520.0f), availableWidth), UiF(140.0f), &layout)) || !layout) return;
+                std::max(UiF(1.0f), std::min(UiF(520.0f), availableWidth) - padH * 2.0f),
+                UiF(10000.0f), &layout)) || !layout) return;
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         DWRITE_TEXT_METRICS metrics{};
@@ -30924,12 +31012,15 @@ void RefreshUiFeedbackTicker() {
         const float width = std::min(
             std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
             availableWidth);
+        const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelRect();
+        const float popupBottom = FullEditorVisible()
+            ? static_cast<float>(viewport.bottom) - UiF(6.0f)
+            : std::min(static_cast<float>(viewport.bottom) - UiF(6.0f), panelForHeight.top - UiF(6.0f));
         const float maxPopupHeight = std::max(UiF(28.0f),
-            static_cast<float>(viewport.bottom - viewport.top) - UiF(16.0f));
+            popupBottom - static_cast<float>(viewport.top) - UiF(6.0f));
         const float height = std::min(maxPopupHeight,
             std::max(UiF(28.0f), metrics.height + padV * 2.0f));
         layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
-        layout->SetMaxHeight(std::max(UiF(1.0f), height - padV * 2.0f));
 
         const float diameter = UiF(22.0f);
         D2D1_POINT_2F anchor{};
@@ -30970,7 +31061,7 @@ void RefreshUiFeedbackTicker() {
             const float triggerTop = panel.top + (panel.bottom - panel.top - diameter) * 0.5f;
             modeGuidanceTriggerRect_ = D2D1::RectF(
                 triggerLeft, triggerTop, triggerLeft + UiF(40.0f), triggerTop + diameter);
-            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, modeGuidanceTriggerRect_.top - UiF(6.0f));
+            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, panel.top - UiF(6.0f));
             const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.left) + UiF(6.0f),
                     static_cast<float>(viewport.right) - width - UiF(6.0f)));
@@ -30979,6 +31070,14 @@ void RefreshUiFeedbackTicker() {
             finalPopupRect = D2D1::RectF(left, bottom - height, left + width, bottom);
         }
 
+        // Measure again at the final width. Keep the full layout under the
+        // viewport clip; overflowing content scrolls instead of being discarded.
+        layout->GetMetrics(&metrics);
+        modeGuidanceScrollMaximum_ = std::max(0.0f, metrics.height + padV * 2.0f - height);
+        modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_, 0.0f, modeGuidanceScrollMaximum_);
+        const auto titleEnd = hint.find(L'\n');
+        layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_RANGE{0u, static_cast<UINT32>(titleEnd == std::wstring::npos ? hint.size() : titleEnd)});
         const float progress = ModeGuidancePopupProgress();
         const D2D1_RECT_F rect = FullEditorVisible()
             ? D2D1::RectF(finalPopupRect.left, finalPopupRect.top,
@@ -31052,7 +31151,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (text) {
             renderTarget_->DrawTextLayout(
-                D2D1::Point2F(finalPopupRect.left + padH, finalPopupRect.top + padV),
+                D2D1::Point2F(finalPopupRect.left + padH,
+                    finalPopupRect.top + padV - modeGuidanceScrollOffset_),
                 layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         renderTarget_->PopAxisAlignedClip();
@@ -32261,7 +32361,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
-        ctx.modeGuidancePopupVisible = modeGuidancePopupOpen_;
+        ctx.modeGuidancePopupVisible = modeGuidancePopupOpen_ || modeGuidancePopupAnimating_;
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
         ctx.colorSamplerActive = colorSamplerActive_;
@@ -62441,6 +62541,7 @@ private:
     HWND modeHelpButton_ = nullptr;
     HWND modeHelpConsumedMouseButton_ = nullptr;
     bool modeGuidanceConsumedMainMouseDown_ = false;
+    bool modeGuidanceConsumedRightMouseDown_ = false;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
@@ -62641,6 +62742,8 @@ private:
     D2D1_RECT_F modeGuidanceRect_{};
     D2D1_RECT_F modeGuidanceTriggerRect_{};
     D2D1_RECT_F modeGuidancePopupRect_{};
+    float modeGuidanceScrollOffset_ = 0.0f;
+    float modeGuidanceScrollMaximum_ = 0.0f;
     EditOutputKind editOutputKind_ = EditOutputKind::General;
     std::deque<EditSnapshot> undoStack_;
     std::deque<EditSnapshot> redoStack_;

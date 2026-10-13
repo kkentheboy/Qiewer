@@ -236,6 +236,17 @@ void TestResolveEscapeAction() {
     ctx.cropActive = true;
     ctx.modeGuidancePopupVisible = true;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ModeGuidancePopup);
+    ctx.pdfActive = true;
+    ctx.pdfSearchPanelActive = true;
+    ctx.isTextEntryFocused = true;
+    ctx.isPdfTextEntryFocused = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::PdfSearch);
+    ctx.editImeComposing = true;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ImeCancel);
+    ctx.editImeComposing = false;
+    ctx.isTextEntryFocused = ctx.isPdfTextEntryFocused = false;
+    CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::ModeGuidancePopup);
+    ctx.pdfActive = ctx.pdfSearchPanelActive = false;
     ctx.modeGuidancePopupVisible = false;
     CHECK(fasticc::ResolveEscapeAction(ctx) == fasticc::EscapeActionTarget::CropMode);
     ctx.cropActive = false;

@@ -114,6 +114,25 @@ distinct from human visual acceptance.
   changing the machine clipboard. It uses project-local fixtures/settings and
   closes its own process. This automated evidence does not replace visual review.
 
+Manual mode help remains one discardable ViewerApp presentation. Its native
+button uses the existing command path for keyboard activation; popup clicks,
+double-clicks, right-button gestures/context menus and wheels are consumed before
+image/editor owners, with matching releases and capture-loss cleanup. Existing
+pointer capture, IME and native text cancellation retain priority. A focused PDF
+search/page Edit cancels its search before help; canvas/button Escape closes help
+before cancelling the workspace. Closing animation retains the popup input
+surface until it finishes. Help text reads effective bindings and local tool
+routes; measured overflow scrolls inside the existing popup and cannot execute
+commands or write Session/history/settings state.
+
+Settings reflow uses its existing window owner and measured viewport. Native
+combo dropdowns close before controls move or hide; focus leaves fully hidden
+content for the active section navigation. The six navigation buttons compress
+within the available height above the fixed Save/Cancel footer. The bounded
+`tools/test_pr66_settings_gui.py` exercises these native controls and the help
+preference Save/Cancel path using project-local settings; current-DPI evidence
+does not replace cross-monitor or manual OCR-entry acceptance.
+
 ## Validation timing
 
 `tools/validation_policy.json` remains the machine authority for validation

@@ -101,6 +101,21 @@ constexpr std::array<UINT, 6> kSettingsTabIds = {
     kIdSettingsTabFiles, kIdSettingsTabShortcuts, kIdSettingsTabHelp
 };
 
+int SettingsSectionTabIndex(SettingsSection section) noexcept {
+    // Keep the public semantic section separate from the left-navigation order.
+    // Callers target a section, while this table owns the current presentation
+    // index; reordering the navigation must not silently retarget a deep link.
+    switch (section) {
+    case SettingsSection::General: return kSettingsGeneralTab;
+    case SettingsSection::Viewing: return kSettingsViewingTab;
+    case SettingsSection::EditingOcr: return kSettingsEditingOcrTab;
+    case SettingsSection::FilesSystem: return kSettingsFilesSystemTab;
+    case SettingsSection::Shortcuts: return kSettingsShortcutTab;
+    case SettingsSection::Help: return kSettingsHelpTab;
+    }
+    return kSettingsGeneralTab;
+}
+
 constexpr auto kShortcutMembers = []() constexpr {
     std::array<ShortcutMember, kShortcutDefinitions.size()> members{};
     for (std::size_t index = 0u; index < members.size(); ++index) members[index] = kShortcutDefinitions[index].member;
@@ -740,6 +755,25 @@ int ActiveSettingsContentHeightLogical(const SettingsWindowState& state) {
 
 void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout);
 
+void CloseSettingsComboDropdowns(const SettingsWindowState& state) {
+    for (HWND combo : {state.ocrEngine, state.wheelBehavior}) {
+        if (combo && SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+            // A dropdown list is a native popup owned by the combo.  Finish it
+            // before moving or hiding the parent so it cannot remain over a new
+            // section after a scroll, resize, DPI reflow, or tab switch.
+            SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+        }
+    }
+}
+
+bool SettingsControlHasFocus(HWND control, HWND focused) {
+    if (!control || !focused) return false;
+    for (HWND current = focused; current; current = GetParent(current)) {
+        if (current == control) return true;
+    }
+    return false;
+}
+
 void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = true) {
     MeasureSettingsLayout(state);
     RECT client{};
@@ -756,6 +790,14 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         clientHeightPx - footerHeightPx);
     const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
         (redrawChildren ? 0u : SWP_NOREDRAW);
+    const int contentLeftPx = SettingsContentClipLeftPx(state);
+    const int navigationStride = std::clamp(
+        (logicalClientHeight - 58 - 16 - 8) / static_cast<int>(state.tabs.size()), 1, 44);
+    const int navigationButtonHeight = std::max(1, std::min(38, navigationStride - 2));
+    bool retireHiddenFocus = false;
+
+    CloseSettingsComboDropdowns(state);
+    const HWND focused = GetFocus();
 
     for (const ControlPlacement& placement : state.measuredControls) {
         if (!placement.hwnd) continue;
@@ -787,9 +829,9 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
                 if (iterator != state.tabs.end()) {
                     const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
                     logicalX = 16;
-                    logicalY = 16 + index * 44;
+                    logicalY = 16 + index * navigationStride;
                     logicalWidth = state.navigationWidthLogical - 28;
-                    logicalHeight = 38;
+                    logicalHeight = navigationButtonHeight;
                 }
             }
         } else if (tab == -1) {
@@ -822,9 +864,22 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
         if (tab >= 0) {
             const bool inActiveTab = tab == state.activeTab;
             const bool intersectsContent = yPx + heightPx > topContentPx && yPx < footerTopPx;
-            flags |= inActiveTab && intersectsContent ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+            const bool intersectsViewport = intersectsContent &&
+                xPx + widthPx > contentLeftPx && xPx < clientWidthPx;
+            if (SettingsControlHasFocus(placement.hwnd, focused) &&
+                (!inActiveTab || !intersectsViewport)) {
+                retireHiddenFocus = true;
+            }
+            flags |= inActiveTab && intersectsViewport ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
         }
         SetWindowPos(placement.hwnd, nullptr, xPx, yPx, widthPx, heightPx, flags);
+    }
+
+    if (retireHiddenFocus) {
+        HWND fallback = state.tabs[static_cast<std::size_t>(std::clamp(
+            state.activeTab, 0, static_cast<int>(state.tabs.size()) - 1))];
+        if (!fallback) fallback = state.saveButton ? state.saveButton : state.cancelButton;
+        if (fallback) SetFocus(fallback);
     }
 
     if (redrawChildren) {
@@ -2617,7 +2672,7 @@ SettingsDialogResult ShowSettingsDialog(
     state.ocrFocus = focus;
     state.activeTab = focus != OcrConfigFocus::None
         ? kSettingsEditingOcrTab
-        : std::clamp(static_cast<int>(initialSection), 0, static_cast<int>(kSettingsTabIds.size()) - 1);
+        : SettingsSectionTabIndex(initialSection);
 
     const int desiredWidth = Scale(owner, 912);
     const int desiredHeight = Scale(owner, 700);

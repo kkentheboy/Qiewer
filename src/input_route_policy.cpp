@@ -103,6 +103,10 @@ EscapeActionTarget ResolveEscapeAction(const EscapeContext& ctx) noexcept {
     }
     if (ctx.colorSamplerActive) return EscapeActionTarget::ColorSampler;
     if (ctx.ocrSplitWorkspaceActive) return EscapeActionTarget::OcrWorkspace;
+    // A focused native PDF search/page Edit retains its completed Escape.
+    // With canvas/button focus, help still closes before the PDF workspace.
+    if (ctx.pdfActive && ctx.isPdfTextEntryFocused && ctx.pdfSearchPanelActive)
+        return EscapeActionTarget::PdfSearch;
     if (ctx.modeGuidancePopupVisible) return EscapeActionTarget::ModeGuidancePopup;
 
     if (ctx.pdfActive) {
