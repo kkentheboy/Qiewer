@@ -92,6 +92,12 @@ assert 'PsdVersionFromCommittedIdentity(published.committedIdentity)' in psd_sav
 assert 'ReplaceFileW(' not in psd_save
 assert 'MOVEFILE_REPLACE_EXISTING' not in psd_save
 
+psd_original = psd[psd.index('void SaveOriginalDocument()'):psd.index('void OnFontSelectionChanged()')]
+for psd_operation in (psd_copy, psd_original):
+    assert 'DeleteFileW(temp.c_str())' not in psd_operation
+    assert 'FileCommitTransaction::DeleteOwnedFile(temp.wstring(), ownedIdentity)' in psd_operation
+    assert 'savePhase != fasticc::PerformanceStage::PsdSavePublish' in psd_operation
+
 # Compression and RecipeSave now use the canonical FileIdentityRecord/SourceRevisionToken.
 for retired in ('CompressionSourceIdentity', 'QueryCompressionSourceIdentity', 'SameCompressionSourceIdentity'):
     assert retired not in MAIN + COMP_H + RECIPE_H, retired

@@ -7038,12 +7038,15 @@ void SaveDocument() {
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
+    PsdFileVersion ownedStageVersion{};
     try {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
             g_doc->saveAs(temp.wstring());
         }
+        if (!ReadPsdFileVersion(temp.wstring(), ownedStageVersion))
+            throw std::runtime_error("PSD stage identity unavailable.");
         std::error_code metricsFileSizeError;
         const auto metricsBytes = std::filesystem::file_size(temp, metricsFileSizeError);
         const auto verifyContext = CurrentPsdMetricsContextWithBytes(
@@ -7085,7 +7088,15 @@ void SaveDocument() {
                     L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
-        DeleteFileW(temp.c_str());
+        // Only an actual, verified staging object may be deleted.
+        // Uncertain publication keeps both its recovery record and stage.
+        if (savePhase != fasticc::PerformanceStage::PsdSavePublish &&
+            ownedStageVersion.valid) {
+            const auto ownedIdentity = PsdVersionAsFileIdentity(ownedStageVersion);
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temp.wstring(), ownedIdentity);
+        }
+        fasticc::AppendDiagnosticLog(L"PSD_RECOVERY",
+            L"PSD save did not finish; inspect stage if present: " + temp.wstring());
         MessageBoxW(g_hwnd, (L"保存副本失败：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
@@ -7106,12 +7117,15 @@ void SaveOriginalDocument() {
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
+    PsdFileVersion ownedStageVersion{};
     try {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
             g_doc->saveAs(temp.wstring());
         }
+        if (!ReadPsdFileVersion(temp.wstring(), ownedStageVersion))
+            throw std::runtime_error("PSD stage identity unavailable.");
         std::error_code metricsFileSizeError;
         const auto metricsBytes = std::filesystem::file_size(temp, metricsFileSizeError);
         const auto verifyContext = CurrentPsdMetricsContextWithBytes(
@@ -7128,13 +7142,12 @@ void SaveOriginalDocument() {
             if (verify.width() != g_doc->documentWidth() ||
                 verify.height() != g_doc->documentHeight() ||
                 verify.layerRecordCount() != g_doc->rawLayerCount()) {
-                DeleteFileW(temp.c_str());
                 throw std::runtime_error("Saved PSD structure verification failed.");
             }
         }
-        PsdFileVersion preparedVersion{};
-        if (!ReadPsdFileVersion(temp.wstring(), preparedVersion))
-            throw std::runtime_error("Saved PSD lacks a stable staged File ID.");
+        const PsdFileVersion preparedVersion = ownedStageVersion;
+        if (!PsdSourceStillAtVersion(temp.wstring(), preparedVersion))
+            throw std::runtime_error("PSD stage changed after serialization.");
         savePhase = fasticc::PerformanceStage::PsdSavePublish;
         const auto sourceExpected = PsdVersionAsFileIdentity(g_openVersion);
         const auto stageExpected = PsdVersionAsFileIdentity(preparedVersion);
@@ -7176,7 +7189,15 @@ void SaveOriginalDocument() {
         UpdateDirtyStatus();
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
-        DeleteFileW(temp.c_str());
+        // Only an actual, verified staging object may be deleted.
+        // Uncertain publication keeps both its recovery record and stage.
+        if (savePhase != fasticc::PerformanceStage::PsdSavePublish &&
+            ownedStageVersion.valid) {
+            const auto ownedIdentity = PsdVersionAsFileIdentity(ownedStageVersion);
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temp.wstring(), ownedIdentity);
+        }
+        fasticc::AppendDiagnosticLog(L"PSD_RECOVERY",
+            L"PSD save did not finish; inspect stage if present: " + temp.wstring());
         MessageBoxW(g_hwnd, (L"保存原 PSD 失败或发布结果未确认；磁盘可能已变化，请核对并保留当前编辑：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
     }

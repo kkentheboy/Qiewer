@@ -351,3 +351,8 @@ second pending edit authority.
 ### PSD original-save physical publication (PR67, 2026-10-13)
 
 PsdQuickEdit remains the sole PSD document/session/edit/history owner. Its original-save route adapts the previously captured PSD open-version into the shared low-level FileIdentityRecord, validates the saved staging object, and delegates original publication to FileCommitTransaction::ReplaceSource. The transaction verifies the actual original and staged objects through protected handles, creates a flushed sibling recovery-intent record before displacement, and publishes without overwriting a third-party pathname occupant. Committed PSD version metadata derives from the actual committed object handle, never from reopening the mutable source pathname. A refused or uncertain publication preserves current edits/dirty state. Save Copy delegates to no-overwrite PublishNew. Recovery journal auto-replay, native PSD/PSB reopen/ADS/ACL stress, Explorer restore semantics, and crash-injection remain separate, not-yet-PASS acceptance boundaries.
+
+
+### PSD stage cleanup after errors (PR67, 2026-10-13)
+
+PsdQuickEdit captures the staged PSD file identity after serialization. Preparation failures may only delete a matching staged object via `FileCommitTransaction::DeleteOwnedFile`. A publication failure or uncertain result preserves the stage and recovery evidence; exception cleanup no longer deletes a temporary filename that may belong to a third party. Native crash recovery and PSD/PSB round-trip validation remain separate acceptance work.
