@@ -620,6 +620,13 @@ require('state.scrollX' in settings_layout and 'SB_HORZ' in settings_layout and
 require('case WM_HSCROLL:' in settings and 'ScrollSettingsHorizontalTo(*state, next);' in settings,
         'settings horizontal fallback does not dispatch scrollbar input')
 
+require('(modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)' in main,
+        'closing guidance popup permits click or wheel-through during fade')
+require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
+        'FullEditor guidance is measured without the safe canvas')
+require('SetFocus(state.tabs[static_cast<std::size_t>(nextTab)])' in settings,
+        'switching settings sections may retain focus in a hidden page')
+
 if failures:
     print('UI INTERACTION CONTRACT FAILED')
     for failure in failures:

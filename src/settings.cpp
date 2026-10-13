@@ -841,7 +841,17 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
     // Keep the fixed shell stable. Batch visibility/layout, then repaint only
     // the scrollable page and tab buttons without erasing the fixed chrome.
     SendMessageW(state.hwnd, WM_SETREDRAW, FALSE, 0);
+    // If a hidden content control owned focus, retire it before switching to
+    // the new page; otherwise Tab/IME may still target an invisible child HWND.
+    const HWND focused = GetFocus();
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.hwnd == focused && placement.tab >= 0 && placement.tab != nextTab) {
+            SetFocus(state.tabs[static_cast<std::size_t>(nextTab)]);
+            break;
+        }
+    }
     state.activeTab = nextTab;
+    state.scrollX = 0;
     state.tabVisibilityInitialized = true;
     for (const ControlPlacement& placement : state.controls) {
         if (!placement.hwnd) continue;
@@ -1121,6 +1131,16 @@ void FocusOcrControl(SettingsWindowState& state) {
         const int targetTop = ScaleForSettings(state, 16 + placement.y);
         const int topContent = ScaleForSettings(state, 16);
         ScrollSettingsTo(state, std::max(0, targetTop - topContent - ScaleForSettings(state, 48)));
+        RECT client{};
+        GetClientRect(state.hwnd, &client);
+        const int logicalLeft = ScaleForSettings(state, placement.x);
+        const int contentStart = ScaleForSettings(state, 184);
+        const int contentWidth = std::max(1, static_cast<int>(client.right) -
+            ScaleForSettings(state, 184 + 16));
+        if (logicalLeft - state.scrollX < contentStart ||
+            logicalLeft - state.scrollX >= contentStart + contentWidth) {
+            ScrollSettingsHorizontalTo(state, logicalLeft - contentStart);
+        }
         SetFocus(target);
         SendMessageW(target, EM_SETSEL, 0, -1);
         return;

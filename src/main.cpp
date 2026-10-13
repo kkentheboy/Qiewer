@@ -9623,8 +9623,8 @@ private:
                 // parent; they do not traverse HandleLeftButtonDown. Consume the
                 // first click while guidance is open rather than committing a
                 // Save/Confirm/Cancel action under the overlay.
-                if (modeGuidancePopupOpen_ && lParam != 0 &&
-                    HIWORD(wParam) == BN_CLICKED) {
+                if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+                    lParam != 0 && HIWORD(wParam) == BN_CLICKED) {
                     CloseModeGuidancePopup();
                     return 0;
                 }
@@ -10079,7 +10079,8 @@ private:
                 if (SequenceBufferingInteractionLocked()) return 0;
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
-                if (modeGuidancePopupOpen_ && modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+                if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+                    modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
                     IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(point.x), static_cast<float>(point.y))) {
                     return 0;
                 }
@@ -30639,7 +30640,8 @@ void RefreshUiFeedbackTicker() {
             InvalidateImageViewport();
             return true;
         }
-        if (modeGuidancePopupOpen_ && modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+        if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+            modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
             IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y))) {
             return true;
         }
@@ -30757,8 +30759,13 @@ void RefreshUiFeedbackTicker() {
         const float padH = UiF(11.0f);
         const float padV = UiF(6.0f);
         const float horizontalMargin = UiF(10.0f);
-        const float availableWidth = std::max(UiF(1.0f),
+        const float viewportWidth = std::max(UiF(1.0f),
             static_cast<float>(viewport.right - viewport.left) - horizontalMargin * 2.0f - UiF(26.0f));
+        const float canvasWidth = FullEditorVisible()
+            ? CurrentEditorShellLayout().safeCanvas.right -
+                EditorToolRailAnimatedRect().right - UiF(14.0f)
+            : viewportWidth;
+        const float availableWidth = std::max(UiF(1.0f), std::min(viewportWidth, canvasWidth));
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_,
