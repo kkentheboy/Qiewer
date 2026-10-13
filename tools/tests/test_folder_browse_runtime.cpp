@@ -336,6 +336,36 @@ int main(){
     std::cout << "PRODUCTION_FOLDER_SCAN=PASS CASE_SENSITIVE=" << (caseSensitive ? "PASS" : "NOT_TESTED")
         << " error=" << policyError << '\n';
 
+    // Two RAW formats with one raster stem are ambiguous. Both RAW files
+    // remain independently visible and neither is silently auto-paired.
+    const auto multiRawFolder = fixture / L"multiple-raw";
+    std::filesystem::create_directories(multiRawFolder);
+    const auto multiRaster = multiRawFolder / L"scene.jpg";
+    const auto multiRawArw = multiRawFolder / L"scene.arw";
+    const auto multiRawCr2 = multiRawFolder / L"scene.cr2";
+    { std::ofstream f(multiRaster); f << "jpg"; }
+    { std::ofstream f(multiRawArw); f << "raw"; }
+    { std::ofstream f(multiRawCr2); f << "raw"; }
+    const auto ambiguousFull = fasticc::ScanImageFolder(
+        multiRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+    Check(ambiguousFull.scanSucceeded, "multi RAW folder scan succeeds");
+    const auto rasterAsset = std::find_if(
+        ambiguousFull.assets.begin(), ambiguousFull.assets.end(),
+        [&](const auto& item) { return item.displayPath == multiRaster.wstring(); });
+    Check(rasterAsset != ambiguousFull.assets.end() && rasterAsset->rawPath.empty(),
+        "ambiguous multi RAW stem is never silently paired");
+    for (const auto& rawPath : {multiRawArw.wstring(), multiRawCr2.wstring()}) {
+        Check(std::find(ambiguousFull.files.begin(), ambiguousFull.files.end(), rawPath) !=
+            ambiguousFull.files.end(), "multi RAW member remains visible in full scan");
+    }
+    const auto ambiguousQuick = fasticc::ScanImageFolderNavigationList(
+        multiRaster.wstring(), true, fasticc::BrowseSortMode::NameAscending);
+    Check(ambiguousQuick.scanSucceeded, "fast multi RAW scan succeeds");
+    for (const auto& rawPath : {multiRawArw.wstring(), multiRawCr2.wstring()}) {
+        Check(std::find(ambiguousQuick.files.begin(), ambiguousQuick.files.end(), rawPath) !=
+            ambiguousQuick.files.end(), "multi RAW member remains visible in fast scan");
+    }
+
     const auto initial = runtime.BeginInitialPathAuthority(L"image-A");
     Check(runtime.CanCommitInitialPath(initial), "initial-path ticket should start current");
     const auto initialGeneration = runtime.NextInitialPathGeneration();

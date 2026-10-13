@@ -1614,14 +1614,19 @@ FolderScanSnapshot ScanImageFolderNavigationList(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
-    for (const std::wstring& candidate : all) {
+    rawStems.reserve(all.size());    // A multi-RAW stem is ambiguous; never pick a companion by enumeration order.    rawStems.reserve(all.size());    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;    rawStems.reserve(all.size());    rawCounts.reserve(all.size());    rawStems.reserve(all.size());    for (const std::wstring& candidate : all) {
         if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) {
+            const auto stem = stemKey(candidate);
+            rawStems.insert(stem);
+            ++rawCounts[stem];
+        }
     }
     std::unordered_map<LogicalPathKey, std::wstring> rawByStem;
     rawByStem.reserve(rawStems.size());
     for (const std::wstring& candidate : all) {
-        if (IsRaw(candidate) && rasterStems.count(stemKey(candidate)) != 0u) {
+        if (IsRaw(candidate) && rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) {
             rawByStem.emplace(stemKey(candidate), candidate);
         }
     }
@@ -1635,7 +1640,8 @@ FolderScanSnapshot ScanImageFolderNavigationList(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(stemKey(candidate)) != 0u) continue;
+            rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) continue;
         result.files.push_back(candidate);
     }
     if (std::none_of(result.files.begin(), result.files.end(), [&](const std::wstring& item) {
@@ -1802,14 +1808,18 @@ FolderScanSnapshot ScanImageFolder(
     std::unordered_set<LogicalPathKey> rawStems;
     rasterStems.reserve(all.size());
     rawStems.reserve(all.size());
-    for (const std::wstring& candidate : all) {
+    rawStems.reserve(all.size());    // A multi-RAW stem is ambiguous; never pick a companion by enumeration order.    rawStems.reserve(all.size());    std::unordered_map<LogicalPathKey, std::size_t> rawCounts;    rawStems.reserve(all.size());    rawCounts.reserve(all.size());    rawStems.reserve(all.size());    for (const std::wstring& candidate : all) {
         if (shouldCancel && shouldCancel()) {
             result.cancelled = true;
             result.scanSucceeded = false;
             return result;
         }
         if (IsPreferredRaster(candidate)) rasterStems.insert(stemKey(candidate));
-        else if (IsRaw(candidate)) rawStems.insert(stemKey(candidate));
+        else if (IsRaw(candidate)) {
+            const auto stem = stemKey(candidate);
+            rawStems.insert(stem);
+            ++rawCounts[stem];
+        }
     }
     const auto rasterRank = [](const std::wstring& candidate) {
         const std::wstring extension = ToLower(std::filesystem::path(candidate).extension().wstring());
@@ -1825,14 +1835,14 @@ FolderScanSnapshot ScanImageFolder(
     result.rawRasterCompanionPaths.reserve(std::min(rasterStems.size(), rawStems.size()));
     for (const std::wstring& candidate : all) {
         const LogicalPathKey stem = stemKey(candidate);
-        if (IsPreferredRaster(candidate) && rawStems.count(stem) != 0u) {
+        if (IsPreferredRaster(candidate) && rawStems.count(stem) != 0u && rawCounts.at(stem) == 1u) {
             result.rawRasterCompanionPaths.push_back(candidate);
             const auto existing = bestRasterByStem.find(stem);
             if (existing == bestRasterByStem.end() ||
                 rasterRank(candidate) < rasterRank(existing->second)) {
                 bestRasterByStem[stem] = candidate;
             }
-        } else if (IsRaw(candidate) && rasterStems.count(stem) != 0u) {
+        } else if (IsRaw(candidate) && rasterStems.count(stem) != 0u && rawCounts.at(stem) == 1u) {
             rawByStem.emplace(stem, candidate);
         }
     }
@@ -1846,7 +1856,8 @@ FolderScanSnapshot ScanImageFolder(
             return result;
         }
         if (preferRasterCompanion && sortMode != BrowseSortMode::FollowExplorer && IsRaw(candidate) &&
-            rasterStems.count(stemKey(candidate)) != 0u) {
+            rasterStems.count(stemKey(candidate)) != 0u &&
+            rawCounts.at(stemKey(candidate)) == 1u) {
             continue;
         }
         result.files.push_back(candidate);

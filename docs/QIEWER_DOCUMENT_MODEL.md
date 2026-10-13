@@ -356,3 +356,8 @@ PsdQuickEdit remains the sole PSD document/session/edit/history owner. Its origi
 ### PSD stage cleanup after errors (PR67, 2026-10-13)
 
 PsdQuickEdit captures the staged PSD file identity after serialization. Preparation failures may only delete a matching staged object via `FileCommitTransaction::DeleteOwnedFile`. A publication failure or uncertain result preserves the stage and recovery evidence; exception cleanup no longer deletes a temporary filename that may belong to a third party. Native crash recovery and PSD/PSB round-trip validation remain separate acceptance work.
+
+
+### Ambiguous multi-RAW browse pairing (PR67)
+
+FolderBrowseRuntime continues to own the scan snapshot and CasePolicy. Both provisional and full folder scans now treat multiple RAW files with the same normalized stem as an ambiguous companion set: no RAW is arbitrarily selected from directory enumeration order, both RAWs remain visible when companion preference is enabled, and the raster asset has no automatic rawPath. This prevents an arbitrary candidate from being swept into paired Delete/Undo. A unique stem-to-RAW pairing continues to use the existing case-policy-aware index. The behavior has a controlled native scanner regression; real case-sensitive disk and every deletion entry still require T04 end-to-end evidence.

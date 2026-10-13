@@ -90,6 +90,8 @@ scan_h = (ROOT / 'src/file_scan.h').read_text(encoding='utf-8-sig')
 scan_cpp = (ROOT / 'src/file_scan.cpp').read_text(encoding='utf-8-sig')
 assert 'LogicalPathKey displayKey;' in scan_h
 assert 'asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);' in scan_cpp
+assert scan_cpp.count('rawCounts.at(stemKey(candidate)) == 1u') >= 3
+assert 'rawCounts.at(stem) == 1u' in scan_cpp
 
 psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
 psd_save = psd[psd.index('void SaveOriginalDocument()'):]
