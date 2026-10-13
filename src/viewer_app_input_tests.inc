@@ -527,6 +527,43 @@
         // must be consumed before any Save/Confirm action is generated.
         normalThumbnailBrowserState_.Reset(true);
         SetWorkspaceMode(WorkspaceMode::Normal);
+        settings_.uiAnimations = false;
+        const auto toolbarControlRect = [this](HWND control) {
+            RECT rect{};
+            GetWindowRect(control, &rect);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rect), 2);
+            return rect;
+        };
+        const auto checkBrowseToolbarGeometry = [&](bool withHelp) {
+            settings_.showModeHelpButton = withHelp;
+            LayoutToolbarButtons();
+            const RECT help = toolbarControlRect(modeHelpButton_);
+            const RECT settings = toolbarControlRect(settingsButton_);
+            if (withHelp) {
+                check(help.right + Ui(static_cast<int>(kButtonGap)) == settings.left &&
+                    help.top == settings.top && help.bottom == settings.bottom &&
+                    help.right - help.left == settings.right - settings.left,
+                    L"help is the same-sized toolbar peer immediately left of Settings");
+            }
+            int left = INT_MAX, right = INT_MIN;
+            for (HWND control : {modeHelpButton_, settingsButton_, sequenceButton_, advancedPreviewButton_,
+                    thumbnailListButton_, saveButton_, buttons_[0], buttons_[1], buttons_[2], buttons_[3],
+                    operationsButton_, autoOptimizeButton_}) {
+                if (control == modeHelpButton_ && !withHelp) continue;
+                const RECT rect = toolbarControlRect(control);
+                left = std::min(left, static_cast<int>(rect.left));
+                right = std::max(right, static_cast<int>(rect.right));
+            }
+            const auto panel = ToolbarPanelRect();
+            check(std::fabs((left + right) - (panel.left + panel.right)) <= 1.1f &&
+                left >= panel.left && right <= panel.right,
+                withHelp ? L"visible browse row including help is centered within toolbar"
+                         : L"browse row remains centered when help preference is disabled");
+        };
+        checkBrowseToolbarGeometry(true);
+        checkBrowseToolbarGeometry(false);
+        settings_.showModeHelpButton = true;
+        LayoutToolbarButtons();
         modeGuidancePopupOpen_ = true;
         modeGuidancePopupAnimating_ = false;
         modeHelpConsumedMouseButton_ = nullptr;

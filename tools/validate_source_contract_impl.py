@@ -2721,8 +2721,10 @@ def main() -> int:
     if "kMessageAcquireContextPopupCapture" not in rounded_popup_4536 or \
        "SetCapture(hwnd)" not in popup_proc_4536 or "WM_CAPTURECHANGED" not in popup_proc_4536:
         failures.append("rounded popup is not resilient to transient focus changes")
-    if "const int optimizeStrengthGap = Ui(2)" not in layout_toolbar_4536:
-        failures.append("auto-optimize and strength controls are not using the compact gap")
+    if "rowPlacements" not in layout_toolbar_4536 or "centeredLeft" not in layout_toolbar_4536 or \
+       "place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize)" not in layout_toolbar_4536 or \
+       "optimizeStrengthGap" in layout_toolbar_4536:
+        failures.append("toolbar does not center live controls without a retired strength slot")
     gui_stress_4536 = (ROOT / "tools" / "test_gui_stress.py").read_text(encoding="utf-8")
     if 'class_name.value == "QiewerWindow"' not in gui_stress_4536:
         failures.append("GUI tests can confuse tooltip windows with the Qiewer main window")

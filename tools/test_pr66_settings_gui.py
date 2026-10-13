@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import json
 from pathlib import Path
 import os
 import re
@@ -36,8 +37,11 @@ from test_progressive_draft_delivery import viewer  # noqa: E402
 
 WM_COMMAND = 0x0111
 WM_CLOSE = 0x0010
+WM_GETTEXT = 0x000D
+WM_GETTEXTLENGTH = 0x000E
 WM_VSCROLL = 0x0115
 WM_HSCROLL = 0x0114
+WM_MOUSEWHEEL = 0x020A
 WM_NEXTDLGCTL = 0x0028
 WM_SETREDRAW = 0x000B
 BN_CLICKED = 0
@@ -46,6 +50,7 @@ CB_GETDROPPEDSTATE = 0x0157
 SB_PAGERIGHT = 3
 SB_BOTTOM = 7
 SB_TOP = 6
+SB_LINEUP = 0
 SB_LINEDOWN = 1
 SB_HORZ = 0
 SB_VERT = 1
@@ -56,6 +61,23 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 SMTO_ABORTIFHUNG = 0x0002
 SIF_ALL = 0x0017
+
+# RedrawWindow flags. The scroll measurement deliberately flushes the
+# production invalidation through USER32 before recording a sample. This is
+# synchronous message/update completion evidence; it is not a display refresh
+# rate or an FPS measurement.
+RDW_INVALIDATE = 0x0001
+RDW_ERASE = 0x0004
+RDW_ALLCHILDREN = 0x0080
+RDW_UPDATENOW = 0x0100
+RDW_ERASENOW = 0x0200
+
+DEFAULT_SCROLL_SAMPLES = 12
+MAX_SCROLL_SAMPLES = 32
+HELP_TOPIC_SCAN_LIMIT = 32
+EM_GETSEL = 0x00B0
+EM_LINEFROMCHAR = 0x00C9
+EM_GETFIRSTVISIBLELINE = 0x00CE
 
 RUN_TIMEOUT_SECONDS = 90.0
 WINDOW_TIMEOUT_SECONDS = 10.0
@@ -69,6 +91,14 @@ user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 user32.RedrawWindow.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
 user32.RedrawWindow.restype = wintypes.BOOL
+user32.UpdateWindow.argtypes = [wintypes.HWND]
+user32.UpdateWindow.restype = wintypes.BOOL
+user32.GetUpdateRect.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.BOOL]
+user32.GetUpdateRect.restype = wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageW.restype = ctypes.c_ssize_t
 # Match the viewer's native pixels; a DPI-unaware harness otherwise mixes
 # virtualized GetWindowRect coordinates with GetDpiForWindow's physical DPI.
 if not user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4)):
@@ -174,6 +204,28 @@ def hwnd_string(hwnd: int) -> str:
     return f"0x{int(hwnd):X}"
 
 
+def window_text(hwnd: int) -> str:
+    length = max(0, int(user32.GetWindowTextLengthW(hwnd)))
+    if length == 0:
+        # RichEdit controls do not consistently expose their buffer through
+        # GetWindowTextLengthW across Msftedit versions.  WM_GETTEXT is still
+        # a read-only query on the live child and keeps the fallback EDIT path
+        # equivalent.
+        length = max(0, int(user32.SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0)))
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    if length:
+        copied = user32.SendMessageW(
+            hwnd,
+            WM_GETTEXT,
+            len(buffer),
+            ctypes.cast(buffer, ctypes.c_void_p).value,
+        )
+        if copied >= 0:
+            return buffer.value
+    user32.GetWindowTextW(hwnd, buffer, len(buffer))
+    return buffer.value
+
+
 def class_name(hwnd: int) -> str:
     value = ctypes.create_unicode_buffer(128)
     user32.GetClassNameW(hwnd, value, len(value))
@@ -237,6 +289,51 @@ def enumerate_direct_children(parent: int) -> list[int]:
         return True
 
     user32.EnumChildWindows(parent, callback, 0)
+    return found
+
+
+def find_help_text_control(settings: int) -> int:
+    """Find the runtime help editor without copying its source layout."""
+    children = enumerate_direct_children(settings)
+    rich_edit = [
+        hwnd for hwnd in children
+        if class_name(hwnd).lower() in {"richedit50w", "richedit20w"}
+    ]
+    if len(rich_edit) == 1:
+        return rich_edit[0]
+    # Msftedit.dll is optional.  The fallback EDIT control is distinguished
+    # from the short settings fields by its runtime text length and geometry.
+    fallback = [
+        hwnd for hwnd in children
+        if class_name(hwnd).lower() == "edit" and
+        int(user32.GetWindowTextLengthW(hwnd)) > 400
+    ]
+    if len(fallback) == 1:
+        return fallback[0]
+    details = ", ".join(
+        f"{hwnd_string(hwnd)}/{class_name(hwnd)}/{user32.GetWindowTextLengthW(hwnd)}"
+        for hwnd in children
+        if class_name(hwnd).lower() in {"richedit50w", "richedit20w", "edit"}
+    )
+    raise AssertionError(f"could not identify one runtime help text control: {details}")
+
+
+def help_topic_controls(settings: int, ids: dict[str, int]) -> list[int]:
+    """Discover contiguous topic buttons from the live dialog IDs."""
+    found: list[int] = []
+    for offset in range(HELP_TOPIC_SCAN_LIMIT):
+        hwnd = int(user32.GetDlgItem(settings, ids["help_nav_base"] + offset) or 0)
+        if not hwnd or not user32.IsWindow(hwnd):
+            break
+        if class_name(hwnd).lower() != "button":
+            raise AssertionError(
+                f"help topic ID {ids['help_nav_base'] + offset} is not a Button"
+            )
+        if not window_text(hwnd).strip():
+            raise AssertionError(f"help topic ID {ids['help_nav_base'] + offset} is blank")
+        found.append(hwnd)
+    if len(found) < 2:
+        raise AssertionError(f"expected at least two runtime help topic buttons, got {len(found)}")
     return found
 
 
@@ -370,9 +467,12 @@ def switch_state(hwnd: int) -> int:
 
 
 def capture_settings(settings: int, path: Path) -> None:
-    # Drain the invalidation caused by scroll/reflow before capturing native
-    # children; HWND geometry assertions alone do not prove they have painted.
-    user32.RedrawWindow(settings, None, None, 0x0001 | 0x0004 | 0x0080 | 0x0100)
+    # A screenshot needs a complete fresh frame, including covered native
+    # children. Keep this capture-only invalidation outside scroll timings.
+    flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASENOW
+    if not user32.RedrawWindow(settings, None, None, flags):
+        raise AssertionError(f"Screenshot RedrawWindow failed for {hwnd_string(settings)}")
+    flush_settings_frame(settings)
     time.sleep(0.2)
     ImageGrab.grab(window=settings).save(path)
 
@@ -497,6 +597,348 @@ def scroll_info(hwnd: int, bar: int) -> SCROLLINFO:
     info.fMask = SIF_ALL
     user32.GetScrollInfo(hwnd, bar, ctypes.byref(info))
     return info
+
+
+def flush_settings_frame(settings: int, children: tuple[int, ...] = ()) -> float:
+    """Force the real Settings paint path and return synchronous flush time.
+
+    The returned interval starts after a caller has sent a production input
+    message and ends after USER32 has synchronously processed invalidated
+    parent/child paints.  It deliberately does not claim to measure monitor
+    presentation, compositor cadence, or user-visible FPS.
+    """
+    started = time.perf_counter_ns()
+    # The production scroll handlers already invalidate only their dirty
+    # content rectangle.  Do not invalidate/erase the whole dialog here: that
+    # synthetic work would dominate the timing and hide a before/after change.
+    flags = RDW_ALLCHILDREN | RDW_UPDATENOW
+    if not user32.RedrawWindow(settings, None, None, flags):
+        raise AssertionError(f"RedrawWindow failed for {hwnd_string(settings)}")
+    # RedrawWindow with RDW_UPDATENOW flushes the parent and all descendants,
+    # while UpdateWindow makes the completion intent explicit for the native
+    # help editor and gives us a stable boundary for the timing sample.
+    user32.UpdateWindow(settings)
+    for child in children:
+        if child and user32.IsWindow(child):
+            user32.UpdateWindow(child)
+    if user32.GetUpdateRect(settings, None, False):
+        raise AssertionError("Settings still has a pending update after synchronous paint flush")
+    elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000.0
+    if elapsed_ms < 0.0:
+        raise AssertionError("negative Settings paint interval")
+    return elapsed_ms
+
+
+def percentile_ms(samples: list[float], percentile: float) -> float:
+    if not samples:
+        raise AssertionError("missing scroll timing samples")
+    ordered = sorted(samples)
+    rank = max(0, min(len(ordered) - 1, int((percentile / 100.0) * len(ordered) + 0.999999) - 1))
+    return ordered[rank]
+
+
+def wheel_wparam(delta: int) -> int:
+    return (delta & 0xFFFF) << 16
+
+
+def send_scroll_sample(settings: int, message: int, wparam: int,
+                       help_text: int = 0) -> float:
+    # SendMessageTimeout executes the production WndProc on the Settings UI
+    # thread.  A direct state/geometry helper would not exercise this path.
+    started = time.perf_counter_ns()
+    send_message_timeout(settings, message, wparam, 0, 3000)
+    flush_settings_frame(settings, (help_text,) if help_text else ())
+    return (time.perf_counter_ns() - started) / 1_000_000.0
+
+
+def run_scroll_measurement(settings: int, artifact_root: Path, process, deadline: float,
+                           sample_count: int = DEFAULT_SCROLL_SAMPLES) -> dict[str, object]:
+    """Measure bounded production Settings scroll messages and paint flushes."""
+    sample_count = max(3, min(MAX_SCROLL_SAMPLES, int(sample_count)))
+    info = scroll_info(settings, SB_VERT)
+    estimated_maximum = max(0, int(info.nMax - max(1, int(info.nPage)) + 1))
+    # Ask the production handler for its actual clamped bottom position.  This
+    # avoids turning the last sample into a no-op when a platform reports a
+    # slightly different SCROLLINFO page convention.
+    send_message_timeout(settings, WM_VSCROLL, SB_BOTTOM, 0, 3000)
+    flush_settings_frame(settings)
+    maximum = int(scroll_info(settings, SB_VERT).nPos)
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 3000)
+    flush_settings_frame(settings)
+    if maximum <= 0:
+        raise AssertionError(
+            "bounded Settings scroll measurement has no vertical range at the controlled size"
+        )
+
+    channels: dict[str, list[float]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
+    positions: dict[str, list[tuple[int, int]]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
+    # Start each channel at the same production scroll position.  A line/page
+    # command is intentionally sent through the window message route; the
+    # resulting position is observed only to prove that a real scroll occurred.
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 3000)
+    flush_settings_frame(settings)
+    direction_down = True
+    for _ in range(sample_count):
+        if time.monotonic() >= deadline:
+            raise AssertionError("Settings scroll measurement exceeded suite timeout")
+        before = int(scroll_info(settings, SB_VERT).nPos)
+        if direction_down and before >= maximum:
+            direction_down = False
+        elif not direction_down and before <= 0:
+            direction_down = True
+        command = SB_LINEDOWN if direction_down else SB_LINEUP
+        channels["WM_VSCROLL"].append(send_scroll_sample(settings, WM_VSCROLL, command))
+        after = int(scroll_info(settings, SB_VERT).nPos)
+        positions["WM_VSCROLL"].append((before, after))
+        if after == before:
+            raise AssertionError(f"WM_VSCROLL sample did not move content at {before}")
+        if process.poll() is not None:
+            raise AssertionError(
+                f"Qiewer exited during WM_VSCROLL measurement: {process.returncode}"
+            )
+
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 3000)
+    flush_settings_frame(settings)
+    direction_down = True
+    for _ in range(sample_count):
+        if time.monotonic() >= deadline:
+            raise AssertionError("Settings wheel measurement exceeded suite timeout")
+        before = int(scroll_info(settings, SB_VERT).nPos)
+        if direction_down and before >= maximum:
+            direction_down = False
+        elif not direction_down and before <= 0:
+            direction_down = True
+        delta = -120 if direction_down else 120
+        channels["WM_MOUSEWHEEL"].append(
+            send_scroll_sample(settings, WM_MOUSEWHEEL, wheel_wparam(delta))
+        )
+        after = int(scroll_info(settings, SB_VERT).nPos)
+        positions["WM_MOUSEWHEEL"].append((before, after))
+        if after == before:
+            raise AssertionError(f"WM_MOUSEWHEEL sample did not move content at {before}")
+        if process.poll() is not None:
+            raise AssertionError(
+                f"Qiewer exited during WM_MOUSEWHEEL measurement: {process.returncode}"
+            )
+
+    report: dict[str, object] = {
+        "sample_count": sample_count,
+        "vertical_range": maximum,
+        "scrollinfo_estimated_range": estimated_maximum,
+        "completion_boundary": (
+            "SendMessageTimeout production WM_* handler -> "
+            "RedrawWindow(RDW_UPDATENOW|RDW_ALLCHILDREN) + UpdateWindow"
+        ),
+        "not_display_refresh_rate": True,
+        "moved_samples": {name: len(values) for name, values in positions.items()},
+        "positions": {name: values for name, values in positions.items()},
+        "channels": {},
+    }
+    for name, samples in channels.items():
+        values = {
+            "samples_ms": [round(value, 4) for value in samples],
+            "p50_ms": round(percentile_ms(samples, 50.0), 4),
+            "p95_ms": round(percentile_ms(samples, 95.0), 4),
+            "total_ms": round(sum(samples), 4),
+        }
+        report["channels"][name] = values  # type: ignore[index]
+        print(
+            f"[SCROLL] {name} samples={len(samples)} "
+            f"moved={len(positions[name])} "
+            f"p50={values['p50_ms']:.3f}ms p95={values['p95_ms']:.3f}ms "
+            f"total={values['total_ms']:.3f}ms "
+            "(message→synchronous paint flush; not display FPS)"
+        )
+    output = artifact_root / "settings-scroll-measure.json"
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"[PASS] bounded Settings scroll timing report: {output.relative_to(PROJECT_DIR)}")
+    # Restore top through the same production path so subsequent layout checks
+    # start from a known state and do not depend on test ordering.
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 3000)
+    flush_settings_frame(settings)
+    return report
+
+
+def help_heading_positions(help_text: int, topics: list[int]) -> list[tuple[str, int]]:
+    """Return live topic labels and their runtime body offsets."""
+    text = window_text(help_text)
+    if len(text) < 400:
+        raise AssertionError(f"runtime help body is unexpectedly short ({len(text)} chars)")
+    positions: list[tuple[str, int]] = []
+    search_from = 0
+    for topic in topics:
+        label = window_text(topic).strip()
+        if not label:
+            raise AssertionError("runtime Help topic has no label")
+        # WM_GETTEXT retains the native text order and is sufficient for
+        # ordering checks.  RichEdit's private EM_FINDTEXTW ABI varies between
+        # Msftedit builds, so the harness avoids sending that undocumented
+        # pointer-bearing query to the production child.
+        position = text.find(label, search_from)
+        if position < 0:
+            raise AssertionError(f"help topic {label!r} is missing from runtime body")
+        positions.append((label, position))
+        search_from = position + len(label)
+    return positions
+
+
+def help_selection(help_text: int) -> tuple[int, int]:
+    start = ctypes.c_long()
+    end = ctypes.c_long()
+    send_message_timeout(
+        help_text,
+        EM_GETSEL,
+        ctypes.addressof(start),
+        ctypes.addressof(end),
+        1200,
+    )
+    return int(start.value), int(end.value)
+
+
+def body_ink_ratio(settings: int, body_rect: tuple[int, int, int, int]) -> float:
+    """Estimate painted body text from a post-flush screenshot.
+
+    This is a lightweight visual sanity check: the body region must contain
+    actual dark text pixels after the production paint flush.  It is not an OCR
+    or pixel-baseline contract and does not make monitor/compositor claims.
+    """
+    image = ImageGrab.grab(window=settings).convert("RGB")
+    left, top, right, bottom = body_rect
+    left = max(0, min(image.width, left))
+    top = max(0, min(image.height, top))
+    right = max(left + 1, min(image.width, right))
+    bottom = max(top + 1, min(image.height, bottom))
+    crop = image.crop((left, top, right, bottom))
+    pixels = list(crop.getdata())
+    if not pixels:
+        return 0.0
+    ink = sum(1 for red, green, blue in pixels if max(red, green, blue) < 220)
+    return ink / float(len(pixels))
+
+
+def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process,
+                                     deadline: float) -> dict[str, object]:
+    """Exercise the live Help page geometry, topic jumps, and paint path."""
+    help_tab = direct_child_for_id(settings, ids["help_tab"])
+    post_settings_button(settings, ids["help_tab"], help_tab, process, deadline)
+    wait_until(
+        lambda: bool(user32.IsWindowVisible(help_tab)),
+        "Help tab visibility",
+        timeout=4.0,
+        process=process,
+        deadline=deadline,
+    )
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 3000)
+    help_text = find_help_text_control(settings)
+    topics = help_topic_controls(settings, ids)
+    if not user32.IsWindowVisible(help_text):
+        raise AssertionError("runtime help body is hidden on the Help page")
+
+    # Flush before taking geometry or pixels.  The body rect is the live child
+    # window, so the ratio reflects the current reflow rather than source
+    # constants or an inferred card width.
+    flush_settings_frame(settings, (help_text,))
+    client = client_rect(settings)
+    body = window_rect_in_parent(help_text, settings)
+    topic_rects = [window_rect_in_parent(topic, settings) for topic in topics]
+    dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
+    content_top = max(1, round(12 * dpi / 96))
+    footer_top = max(content_top + round(80 * dpi / 96), client[3] - round(58 * dpi / 96))
+    content_left = min(rect[0] for rect in topic_rects)
+    content_width = max(1, client[2] - body[0])
+    content_height = max(1, footer_top - content_top)
+    body_width = max(0, body[2] - body[0])
+    body_height = max(0, body[3] - body[1])
+    body_area_share = (body_width * body_height) / float(content_width * content_height)
+    body_width_share = body_width / float(content_width)
+    body_height_share = body_height / float(content_height)
+
+    # Topic rows are measured from their actual HWNDs.  They must fit in the
+    # fixed navigation area, have a useful paint height, and avoid excessive
+    # gaps that would steal body space on shorter windows.
+    for index, rect in enumerate(topic_rects):
+        if not user32.IsWindowVisible(topics[index]):
+            raise AssertionError(f"Help topic row {index} is hidden")
+        if rect[0] < 0 or rect[1] < 0 or rect[2] > client[2] or rect[3] > footer_top:
+            raise AssertionError(f"Help topic row {index} leaves fixed navigation viewport: {rect}")
+        if rect[2] <= rect[0] or rect[3] <= rect[1]:
+            raise AssertionError(f"Help topic row {index} has no paint area: {rect}")
+    strides = [topic_rects[i + 1][1] - topic_rects[i][1] for i in range(len(topic_rects) - 1)]
+    gaps = [topic_rects[i + 1][1] - topic_rects[i][3] for i in range(len(topic_rects) - 1)]
+    row_heights = [rect[3] - rect[1] for rect in topic_rects]
+    row_span = max(1, topic_rects[-1][3] - topic_rects[0][1])
+    row_fill = sum(row_heights) / float(row_span)
+    max_stride = max(strides, default=0)
+    max_gap = max(gaps, default=0)
+    compact_stride_limit = max(1, round(48 * dpi / 96))
+    compact_gap_limit = max(1, round(16 * dpi / 96))
+    if max_stride > compact_stride_limit or max_gap > compact_gap_limit or row_fill < 0.65:
+        raise AssertionError(
+            "Help topic rows are not compact enough: "
+            f"max_stride={max_stride} max_gap={max_gap} row_fill={row_fill:.3f}"
+        )
+
+    # The body must own a substantial part of the measured content viewport;
+    # this detects an oversized topic rail while tolerating DPI/reflow changes.
+    if body_width_share < 0.60 or body_height_share < 0.55 or body_area_share < 0.50:
+        raise AssertionError(
+            "Help body viewport is too small: "
+            f"width_share={body_width_share:.3f} height_share={body_height_share:.3f} "
+            f"area_share={body_area_share:.3f} client={client} body={body} "
+            f"content_left={content_left} footer_top={footer_top}"
+        )
+    ink_ratio = body_ink_ratio(settings, body)
+    if ink_ratio < 0.002:
+        raise AssertionError(f"Help body did not paint readable text pixels (ink_ratio={ink_ratio:.5f})")
+
+    positions = help_heading_positions(help_text, topics)
+    first_lines: list[int] = []
+    previous_selection = -1
+    for index, (label, character) in enumerate(positions):
+        topic = topics[index]
+        post_settings_button(settings, ids["help_nav_base"] + index, topic, process, deadline)
+        flush_settings_frame(settings, (help_text,))
+        first_line = int(send_message_timeout(help_text, EM_GETFIRSTVISIBLELINE, 0, 0, 1200))
+        target_line = int(send_message_timeout(help_text, EM_LINEFROMCHAR, character, 0, 1200))
+        selected_start, selected_end = help_selection(help_text)
+        print(
+            f"[HELP] topic={label!r} target_line={target_line} first_line={first_line} "
+            f"selection=({selected_start},{selected_end})"
+        )
+        # The production jump selects the chosen heading after scrolling.  The
+        # exact first visible line is clamped by RichEdit at document ends and
+        # is reported for evidence, while the selection/order check remains
+        # stable across RichEdit line-wrap differences.
+        if selected_end < selected_start or selected_start <= previous_selection:
+            raise AssertionError(
+                f"Help topic switch {label!r} did not reveal its heading: "
+                f"body_order_char={character} selection=({selected_start},{selected_end}) "
+                f"previous_selection={previous_selection}"
+            )
+        previous_selection = selected_start
+        first_lines.append(first_line)
+
+    if len(set(first_lines)) < 2:
+        raise AssertionError("Help topic buttons all landed on one body position")
+    metrics: dict[str, object] = {
+        "topic_count": len(topics),
+        "topic_labels": [window_text(topic).strip() for topic in topics],
+        "topic_max_stride_px": max_stride,
+        "topic_max_gap_px": max_gap,
+        "topic_row_fill": round(row_fill, 4),
+        "body_width_share": round(body_width_share, 4),
+        "body_height_share": round(body_height_share, 4),
+        "body_area_share": round(body_area_share, 4),
+        "body_ink_ratio": round(ink_ratio, 5),
+        "switch_first_visible_lines": first_lines,
+    }
+    print(
+        f"[PASS] Help layout body={body_width_share:.1%}w/{body_height_share:.1%}h "
+        f"{body_area_share:.1%} area, topic_rows={len(topics)} "
+        f"stride≤{max_stride}px gap≤{max_gap}px fill={row_fill:.1%}, "
+        f"painted_ink={ink_ratio:.2%}; topic jumps={first_lines}"
+    )
+    return metrics
 
 
 def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]) -> int:
@@ -659,7 +1101,9 @@ def prepare_fixture(root: Path) -> tuple[Path, Path]:
     return case, image
 
 
-def run(exe: Path, artifact_root: Path) -> int:
+def run(exe: Path, artifact_root: Path,
+        scroll_sample_count: int = DEFAULT_SCROLL_SAMPLES,
+        measurement_only: bool = False) -> int:
     exe = exe.resolve()
     artifact_root = artifact_root.resolve()
     if not artifact_root.is_relative_to(PROJECT_DIR):
@@ -750,7 +1194,30 @@ def run(exe: Path, artifact_root: Path) -> int:
                 direct_child_for_id(settings, ids[key])
             check_footer(settings, ids, "initial")
             check_navigation(settings, ids, process, deadline)
+            if measurement_only:
+                # Keep the before/after measurement path independent from
+                # layout assertions.  The same production size/message/paint
+                # sequence is used by the normal full run below.
+                viewing_tab = direct_child_for_id(settings, ids["viewing_tab"])
+                post_settings_button(settings, ids["viewing_tab"], viewing_tab, process, deadline)
+                resize_settings(settings, 300, 360, process, deadline)
+                run_scroll_measurement(
+                    settings, case, process, deadline, sample_count=scroll_sample_count
+                )
+                print("PASS: bounded PR66 Settings scroll measurement-only run")
+                return 0
+            help_metrics = check_help_layout_and_navigation(settings, ids, process, deadline)
+            (case / "settings-help-layout.json").write_text(
+                json.dumps(help_metrics, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
             capture_settings(settings, case / "settings-navigation.png")
+            topics = help_topic_controls(settings, ids)
+            ocr_topic_index = next(index for index, topic in enumerate(topics)
+                                   if window_text(topic).strip() == "OCR")
+            post_settings_button(settings, ids["help_nav_base"] + ocr_topic_index,
+                                 topics[ocr_topic_index], process, deadline)
+            capture_settings(settings, case / "settings-help-ocr.png")
 
             # Focus a harmless empty OCR SecretKey field while it is visible;
             # the following resize and vertical scroll must return focus to
@@ -808,6 +1275,14 @@ def run(exe: Path, artifact_root: Path) -> int:
             wait_combo_closed(wheel, "wheel after resize", deadline)
             check_footer(settings, ids, "second small client")
             print("[PASS] wheel and OCR combo dropdowns close on section switch and resize")
+
+            # Measure the same bounded production message sequence on every
+            # before/after candidate.  The artifact contains raw samples and
+            # p50/p95/total for both input routes, plus the exact paint-flush
+            # boundary used to obtain them.
+            _scroll_report = run_scroll_measurement(
+                settings, case, process, deadline, sample_count=scroll_sample_count
+            )
 
             # Try the horizontal fallback range when the small client exposes
             # one.  The current one-column layout may legitimately have no
@@ -888,11 +1363,35 @@ def run(exe: Path, artifact_root: Path) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: test_pr66_settings_gui.py <Qiewer.exe> <project-artifact-directory>")
+    if len(sys.argv) < 3:
+        print(
+            "usage: test_pr66_settings_gui.py <Qiewer.exe> <project-artifact-directory> "
+            "[--scroll-cycles N] [--measurement-only]"
+        )
         return 2
     try:
-        return run(Path(sys.argv[1]), Path(sys.argv[2]))
+        sample_count = DEFAULT_SCROLL_SAMPLES
+        measurement_only = False
+        index = 3
+        while index < len(sys.argv):
+            option = sys.argv[index]
+            if option == "--measurement-only":
+                measurement_only = True
+                index += 1
+                continue
+            if option == "--scroll-cycles" and index + 1 < len(sys.argv):
+                sample_count = int(sys.argv[index + 1])
+                if sample_count < 3 or sample_count > MAX_SCROLL_SAMPLES:
+                    raise ValueError(
+                        f"--scroll-cycles must be between 3 and {MAX_SCROLL_SAMPLES}"
+                    )
+                index += 2
+                continue
+            raise ValueError(f"unknown argument: {option}")
+        return run(
+            Path(sys.argv[1]), Path(sys.argv[2]), sample_count,
+            measurement_only=measurement_only,
+        )
     except (AssertionError, OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

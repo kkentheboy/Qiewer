@@ -11331,7 +11331,7 @@ private:
         editControlBrush_ = CreateSolidBrush(RGB(255, 255, 255));
         RecreateToolbarFonts();
 
-        modeHelpButton_ = CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp, 40);
+        modeHelpButton_ = CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp);
         settingsButton_ = CreateOwnerButton(L"", kButtonSettings);
         sequenceButton_ = CreateOwnerButton(L"", kButtonSequence);
         advancedPreviewButton_ = CreateOwnerButton(L"", kButtonAdvancedPreview);
@@ -17506,11 +17506,51 @@ void RefreshUiFeedbackTicker() {
             if (found == desiredVisibility.end()) desiredVisibility.emplace_back(control, visible);
             else found->second = visible;
         };
-        auto place = [&layoutChanged](HWND control, int x, int y, int width, int height) {
+        std::vector<std::pair<HWND, RECT>> rowPlacements;
+        auto place = [&layoutChanged, &rowPlacements, rowY, buttonSize](HWND control, int x, int y, int width, int height) {
             layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
+            if (control && y >= rowY && y + height <= rowY + buttonSize)
+                rowPlacements.emplace_back(control, RECT{x, y, x + width, y + height});
         };
         const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
-        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &toolbarSpec, isAdvancedSurface]() {
+        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &rowPlacements,
+                &toolbarSpec, isAdvancedSurface, panel, rowY, buttonSize, gap, &show]() {
+            // Center the actual visible row, including its help utility. Do not
+            // count retired/inert slots or an independently anchored help icon.
+            const bool toolbarRow = toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickOverlay &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickEdit &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::Ocr && !isAdvancedSurface;
+            const bool helpVisible = toolbarRow && settings_.showModeHelpButton &&
+                !BuildModeGuidanceText().empty();
+            if (toolbarRow) {
+                int left = INT_MAX, right = INT_MIN;
+                for (const auto& [control, rect] : rowPlacements) {
+                    const auto desired = std::find_if(desiredVisibility.begin(), desiredVisibility.end(),
+                        [control](const auto& item) { return item.first == control; });
+                    const auto projected = std::find_if(toolbarSpec.buttons.begin(), toolbarSpec.buttons.end(),
+                        [control](const auto& item) { return item.id == static_cast<unsigned int>(GetDlgCtrlID(control)); });
+                    if (desired == desiredVisibility.end() || !desired->second ||
+                        (projected != toolbarSpec.buttons.end() && !projected->visible)) continue;
+                    left = std::min(left, static_cast<int>(rect.left));
+                    right = std::max(right, static_cast<int>(rect.right));
+                }
+                if (left <= right) {
+                    const int contentLeft = left - (helpVisible ? buttonSize + gap : 0);
+                    const int centeredLeft = static_cast<int>(std::lround(
+                        (panel.left + panel.right - (right - contentLeft)) * 0.5f));
+                    const int shift = centeredLeft - contentLeft;
+                    for (const auto& [control, rect] : rowPlacements)
+                        layoutChanged = MoveControlIfChanged(control, rect.left + shift, rect.top,
+                            rect.right - rect.left, rect.bottom - rect.top) || layoutChanged;
+                    if (helpVisible && modeHelpButton_)
+                        layoutChanged = MoveControlIfChanged(modeHelpButton_, centeredLeft, rowY,
+                            buttonSize, buttonSize) || layoutChanged;
+                }
+                show(modeHelpButton_, helpVisible && left <= right);
+            } else if (toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit) {
+                show(modeHelpButton_, false);
+            }
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
             for (const auto& [control, layoutVisible] : desiredVisibility) {
@@ -17978,11 +18018,8 @@ void RefreshUiFeedbackTicker() {
             show(customCropConfirmButton_, true);
             show(customCropCancelButton_, true);
             if (!customCompressionCrop_) {
-                // Crop owns an early-return toolbar path. Reserve the narrow
-                // gap after help for its Open action, outside the crop controls.
+                // Open belongs to the same centered row as the crop actions.
                 show(openButton_, true);
-                place(openButton_, static_cast<int>(std::lround(panel.left + UiF(56.0f))),
-                    rowY, buttonSize, buttonSize);
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
                         cropPixelHeightEdit_}) show(control, true);
                 SetControlTextIfChanged(customCropConfirmButton_, L"确认裁剪");
@@ -18002,9 +18039,10 @@ void RefreshUiFeedbackTicker() {
                         width = std::max(Ui(34), static_cast<int>(std::floor(width * scale)));
                     }
                 }
-                int rowWidth = rowGaps;
+                int rowWidth = rowGaps + buttonSize + gap;
                 for (const int width : widths) rowWidth += width;
                 int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
+                place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
                 std::size_t wi = 0u;
                 place(customCropCancelButton_, x, rowY, widths[wi], buttonSize); x += widths[wi++] + groupGap;
                 place(cropAspectButton_, x, rowY, widths[wi], buttonSize); x += widths[wi++] + gap;
@@ -18108,11 +18146,9 @@ void RefreshUiFeedbackTicker() {
             if (cropToolbar) show(openButton_, true);
             const int optimizeWidth = Ui(52);
             const int operationWidth = Ui(52);
-            const int optimizeStrengthGap = Ui(2);
-            // Preserve the retired strength-control slot as inert spacing so cleanup cannot shift accepted toolbar geometry.
             const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
                 gap * (cropToolbar ? 7 : 6) + groupGap * 3 + operationWidth +
-                gap + optimizeWidth + optimizeStrengthGap + buttonSize;
+                gap + optimizeWidth;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
@@ -18129,7 +18165,6 @@ void RefreshUiFeedbackTicker() {
             place(operationsButton_, x, rowY, operationWidth, buttonSize);
             x += operationWidth + gap;
             place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize);
-            x += optimizeWidth + optimizeStrengthGap;
         }
         finishLayout();
     }
@@ -22197,7 +22232,17 @@ void RefreshUiFeedbackTicker() {
             DeleteObject(frameBrush);
         } else if (id == kButtonModeGuidanceHelp) {
             // Keep the native BUTTON text as its accessible name while the
-            // owner-drawn icon matches the visible '?' affordance in the plan.
+            // glyph uses the same surface and stroke as its toolbar neighbours.
+            HPEN helpPen = CreatePen(PS_SOLID, std::max(1, Ui(1)), text);
+            HGDIOBJ previousPen = SelectObject(item->hDC, helpPen);
+            HGDIOBJ previousBrush = SelectObject(item->hDC, GetStockObject(NULL_BRUSH));
+            const int cx = (rect.left + rect.right) / 2;
+            const int cy = (rect.top + rect.bottom) / 2;
+            const int radius = Ui(10);
+            Ellipse(item->hDC, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+            SelectObject(item->hDC, previousBrush);
+            SelectObject(item->hDC, previousPen);
+            DeleteObject(helpPen);
             RECT textRect = rect;
             DrawTextW(item->hDC, L"?", 1, &textRect,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -31057,10 +31102,15 @@ void RefreshUiFeedbackTicker() {
                 SafeRelease(layout);
                 return;
             }
-            const float triggerLeft = panel.left + UiF(10.0f);
-            const float triggerTop = panel.top + (panel.bottom - panel.top - diameter) * 0.5f;
+            RECT helpRect{};
+            if (!modeHelpButton_ || !GetWindowRect(modeHelpButton_, &helpRect)) {
+                SafeRelease(layout);
+                return;
+            }
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
             modeGuidanceTriggerRect_ = D2D1::RectF(
-                triggerLeft, triggerTop, triggerLeft + UiF(40.0f), triggerTop + diameter);
+                static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
             anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, panel.top - UiF(6.0f));
             const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
                 std::max(static_cast<float>(viewport.left) + UiF(6.0f),
@@ -31086,7 +31136,7 @@ void RefreshUiFeedbackTicker() {
             : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
                 finalPopupRect.left + width * progress, finalPopupRect.bottom);
         // Real WS_TABSTOP control: accessible name and Enter/Space activation.
-        if (modeHelpButton_) {
+        if (modeHelpButton_ && FullEditorVisible()) {
             MoveControlIfChanged(modeHelpButton_,
                 static_cast<int>(std::lround(modeGuidanceTriggerRect_.left)),
                 static_cast<int>(std::lround(modeGuidanceTriggerRect_.top)),

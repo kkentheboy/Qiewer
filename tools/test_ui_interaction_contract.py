@@ -788,7 +788,7 @@ dedicated_crop = block(toolbar_layout,
     '        if (compareWorkspace) {')
 require('if (!customCompressionCrop_) add(kButtonOpen);' in main and
         'show(openButton_, true);' in dedicated_crop and
-        'place(openButton_, static_cast<int>(std::lround(panel.left + UiF(56.0f)))' in dedicated_crop and
+        'place(openButton_, x, rowY, buttonSize, buttonSize)' in dedicated_crop and
         dedicated_crop.find('show(openButton_, true);') < dedicated_crop.find('finishLayout();') and
         'return;' in dedicated_crop,
         'dedicated Crop returns before shared Normal layout; Open must be reachable there')

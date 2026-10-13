@@ -15,10 +15,10 @@ need('CreateCompatibleBitmap(' in main and 'BitBlt(screenDc' in main, 'context p
 need('InvalidateContextPopupItem(previousHover);' in main and 'InvalidateContextPopupItem(hover);' in main,
      'context popup hover still invalidates the whole popup')
 
-# Retired strength-control slot remains inert geometry so cleanup cannot recenter the accepted toolbar.
-need('Preserve the retired strength-control slot as inert spacing' in main and
-     'optimizeStrengthGap + buttonSize' in main,
-     'retired strength slot no longer preserves normal-toolbar geometry')
+# PR66 centers the live toolbar peers, without reserving the retired strength slot.
+need('rowPlacements' in main and 'centeredLeft' in main and
+     'optimizeStrengthGap' not in main,
+     'normal toolbar still counts an inert retired strength slot')
 need('strengthToggleButton_' not in main and 'place(strengthToggleButton_' not in main,
      'retired strength control returned to the normal toolbar')
 

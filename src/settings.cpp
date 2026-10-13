@@ -370,6 +370,10 @@ struct SettingsWindowState {
     std::vector<SectionCard> measuredCards;
     int navigationWidthLogical = 164;
     bool narrowLayout = false;
+    // The measured descriptors stay valid while the user scrolls.  Keeping
+    // this bit separate from scrollY avoids rebuilding every card and control
+    // for each wheel tick; WM_SIZE/WM_DPICHANGED force a fresh pass.
+    bool layoutDirty = true;
 
     HWND jpegQuality = nullptr;
     HWND quickJpegQuality = nullptr;
@@ -386,6 +390,8 @@ struct SettingsWindowState {
     std::array<HWND, kHelpNavCount> helpNavButtons{};
     HWND helpText = nullptr;
     int activeHelpSection = 0;
+    std::array<LONG, kHelpNavCount> helpSectionOffsets{};
+    bool helpSectionOffsetsReady = false;
     HWND autoLoop = nullptr;
     HWND preferRaster = nullptr;
     HWND overwriteOriginal = nullptr;
@@ -670,6 +676,22 @@ void ApplyHelpTextFormatting(SettingsWindowState& state) {
     InvalidateRect(state.helpText, nullptr, TRUE);
 }
 
+void CacheHelpSectionOffsets(SettingsWindowState& state) {
+    state.helpSectionOffsets.fill(-1);
+    state.helpSectionOffsetsReady = false;
+    const std::wstring text = HelpTextBuffer(state);
+    std::size_t searchFrom = 0u;
+    for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
+        const wchar_t* heading = kHelpSectionHeadings[index];
+        if (!heading) continue;
+        const std::size_t position = text.find(heading, searchFrom);
+        if (position == std::wstring::npos) continue;
+        state.helpSectionOffsets[index] = static_cast<LONG>(position);
+        searchFrom = position + wcslen(heading);
+    }
+    state.helpSectionOffsetsReady = true;
+}
+
 int SettingsNavigationWidthLogical(int clientWidth) {
     return clientWidth < 900 ? std::clamp(clientWidth / 4, 108, 164) : 164;
 }
@@ -690,6 +712,7 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
     state.narrowLayout = logicalWidth < 900;
     state.measuredControls = state.controls;
     state.measuredCards = state.sectionCards;
+    state.layoutDirty = false;
     if (!state.narrowLayout) return;
 
     const int left = state.navigationWidthLogical + 16;
@@ -704,12 +727,60 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
             card.y = nextCardY;
             card.width = cardWidth;
             int cursor = nextCardY + 34;
+            const bool helpCard = tab == kSettingsHelpTab;
+            const int helpButtonGap = 6;
+            const int helpButtonHeight = 28;
+            const int helpInnerWidth = std::max(1, cardWidth - 24);
+            // Four columns fit comfortably at the normal 912-DIP dialog
+            // width.  At very small clients two columns still keep the topic
+            // strip compact without making Chinese labels unreadable; one
+            // column is the final fallback when the card itself is tiny.
+            const int helpColumns = helpCard
+                ? std::clamp((helpInnerWidth + helpButtonGap) / (52 + helpButtonGap), 1, 4)
+                : 1;
+            const int helpRows = helpCard
+                ? (static_cast<int>(kHelpNavCount) + helpColumns - 1) / helpColumns
+                : 0;
+            const int helpButtonWidth = helpCard
+                ? std::max(1, (helpInnerWidth - (helpColumns - 1) * helpButtonGap) / helpColumns)
+                : 0;
+            const int helpNavTop = cursor;
+            const int helpTextTop = helpCard
+                ? helpNavTop + helpRows * (helpButtonHeight + helpButtonGap) + 8
+                : cursor;
+            const int helpTextHeight = helpCard
+                ? std::max(190, logicalHeight - helpTextTop - 16 - 58 - 20)
+                : 0;
             for (std::size_t i = 0; i < state.controls.size(); ++i) {
                 const ControlPlacement& original = state.controls[i];
                 if (original.tab != tab || !original.hwnd ||
                     original.y < originalCard.y ||
                     original.y >= originalCard.y + originalCard.height) continue;
                 ControlPlacement& item = state.measuredControls[i];
+
+                if (helpCard) {
+                    const auto helpButton = std::find(
+                        state.helpNavButtons.begin(), state.helpNavButtons.end(), original.hwnd);
+                    if (helpButton != state.helpNavButtons.end()) {
+                        const int index = static_cast<int>(std::distance(
+                            state.helpNavButtons.begin(), helpButton));
+                        const int column = index % helpColumns;
+                        const int row = index / helpColumns;
+                        item.x = left + 12 + column * (helpButtonWidth + helpButtonGap);
+                        item.y = helpNavTop + row * (helpButtonHeight + helpButtonGap);
+                        item.width = helpButtonWidth;
+                        item.height = helpButtonHeight;
+                        continue;
+                    }
+                    if (original.hwnd == state.helpText) {
+                        item.x = left + 12;
+                        item.y = helpTextTop;
+                        item.width = helpInnerWidth;
+                        item.height = helpTextHeight;
+                        continue;
+                    }
+                }
+
                 item.x = left + 12;
                 item.y = cursor;
                 item.width = std::max(86, cardWidth - 24);
@@ -736,7 +807,11 @@ void MeasureSettingsLayout(SettingsWindowState& state) {
                 // but occupies only one line of card layout while collapsed.
                 cursor += (combo ? 30 : item.height) + 8;
             }
-            card.height = std::max(68, cursor - nextCardY + 8);
+            if (helpCard) {
+                card.height = std::max(68, helpTextTop + helpTextHeight - nextCardY + 8);
+            } else {
+                card.height = std::max(68, cursor - nextCardY + 8);
+            }
             nextCardY += card.height + 12;
         }
     }
@@ -774,8 +849,9 @@ bool SettingsControlHasFocus(HWND control, HWND focused) {
     return false;
 }
 
-void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = true) {
-    MeasureSettingsLayout(state);
+void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = true,
+    bool contentOnly = false) {
+    if (state.layoutDirty) MeasureSettingsLayout(state);
     RECT client{};
     GetClientRect(state.hwnd, &client);
     const int clientWidthPx = std::max<int>(1, static_cast<int>(client.right - client.left));
@@ -801,6 +877,10 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
     for (const ControlPlacement& placement : state.measuredControls) {
         if (!placement.hwnd) continue;
+        // During scrolling the fixed shell and inactive pages are unchanged.
+        // Avoid touching those HWNDs; this also keeps native child redraw work
+        // proportional to the visible page instead of the whole dialog.
+        if (contentOnly && placement.tab != state.activeTab) continue;
         int logicalX = placement.x;
         int logicalY = placement.y;
         int logicalWidth = placement.width;
@@ -846,7 +926,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
             }
         } else if (tab >= 0) {
             logicalY = 16 + placement.y;
-            if (placement.hwnd == state.helpText) {
+            if (placement.hwnd == state.helpText && !state.narrowLayout) {
                 logicalWidth += extraX;
                 logicalHeight += extraY;
             } else if (placement.width >= 400 && placement.hwnd != state.helpText) {
@@ -913,6 +993,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
 void UpdateHelpNavigationFromScroll(SettingsWindowState& state) {
     if (!state.helpText || state.activeTab != kSettingsHelpTab) return;
+    if (!state.helpSectionOffsetsReady) CacheHelpSectionOffsets(state);
     const LONG firstVisualLine = static_cast<LONG>(
         SendMessageW(state.helpText, EM_GETFIRSTVISIBLELINE, 0, 0));
     const LONG firstCharacter = firstVisualLine >= 0
@@ -921,14 +1002,11 @@ void UpdateHelpNavigationFromScroll(SettingsWindowState& state) {
         : 0;
     if (firstCharacter < 0) return;
 
-    const std::wstring text = HelpTextBuffer(state);
     int active = 0;
     for (std::size_t index = 0; index < kHelpSectionHeadings.size(); ++index) {
-        const wchar_t* heading = kHelpSectionHeadings[index];
-        if (!heading) continue;
-        const std::size_t position = text.find(heading);
-        if (position == std::wstring::npos) continue;
-        if (static_cast<LONG>(position) <= firstCharacter + 2) {
+        const LONG position = state.helpSectionOffsets[index];
+        if (position < 0) continue;
+        if (position <= firstCharacter + 2) {
             active = static_cast<int>(index);
         } else {
             break;
@@ -945,14 +1023,10 @@ void UpdateHelpNavigationFromScroll(SettingsWindowState& state) {
 void JumpHelpSection(SettingsWindowState& state, int section) {
     if (!state.helpText) return;
     state.activeHelpSection = std::clamp(section, 0, static_cast<int>(kHelpNavCount) - 1);
-    const wchar_t* heading = kHelpSectionHeadings[static_cast<std::size_t>(state.activeHelpSection)];
-    if (!heading) return;
-
-    const std::wstring richText = HelpTextBuffer(state);
-    const std::size_t found = richText.find(heading);
-    if (found == std::wstring::npos) return;
-
-    const LONG character = static_cast<LONG>(found);
+    if (!state.helpSectionOffsetsReady) CacheHelpSectionOffsets(state);
+    const LONG character = state.helpSectionOffsets[
+        static_cast<std::size_t>(state.activeHelpSection)];
+    if (character < 0) return;
     const LONG targetVisualLine = static_cast<LONG>(SendMessageW(
         state.helpText, EM_LINEFROMCHAR, static_cast<WPARAM>(character), 0));
     const LONG firstLine = static_cast<LONG>(SendMessageW(state.helpText, EM_GETFIRSTVISIBLELINE, 0, 0));
@@ -1014,7 +1088,10 @@ void SetSettingsTab(SettingsWindowState& state, int tab) {
 }
 
 void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true) {
-    MeasureSettingsLayout(state);
+    // A scroll position change does not change measured geometry.  Resize and
+    // DPI paths call this with relayout=true, which deliberately remeasure the
+    // descriptors before laying out the controls.
+    if (relayout || state.layoutDirty) MeasureSettingsLayout(state);
     RECT client{};
     GetClientRect(state.hwnd, &client);
     const int clientHeight = std::max<int>(1, static_cast<int>(client.bottom - client.top));
@@ -1070,7 +1147,7 @@ void ScrollSettingsHorizontalTo(SettingsWindowState& state, int position) {
     if (next == state.scrollX) return;
     state.scrollX = next;
     UpdateSettingsScrollInfo(state, false);
-    LayoutSettingsControls(state, false);
+    LayoutSettingsControls(state, false, true);
     RECT dirty{SettingsContentClipLeftPx(state), 0, client.right, client.bottom};
     RedrawWindow(state.hwnd, &dirty, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
@@ -1091,7 +1168,7 @@ void ScrollSettingsTo(SettingsWindowState& state, int position) {
     state.scrollY = next;
     SendMessageW(state.hwnd, WM_SETREDRAW, FALSE, 0);
     UpdateSettingsScrollInfo(state, false);
-    LayoutSettingsControls(state, false);
+    LayoutSettingsControls(state, false, true);
     SendMessageW(state.hwnd, WM_SETREDRAW, TRUE, 0);
     RECT dirty{SettingsContentClipLeftPx(state), topContent, client.right, contentBottom};
     RedrawWindow(state.hwnd, &dirty, nullptr,
@@ -1204,7 +1281,11 @@ void PaintSettingsCards(SettingsWindowState& state, HDC dc) {
         const int extraX = std::max(0, logicalClientWidth - 912);
         const int extraY = std::max(0, logicalClientHeight - 650);
         const int cardExtraX = section.width >= 600 ? extraX : 0;
-        const int cardExtraY = section.tab == kSettingsHelpTab ? extraY : 0;
+        // Narrow-layout measurement already includes the viewport-sized help
+        // body.  Adding the tall-window extension a second time would leave a
+        // large empty tail below the card and inflate the scroll range.
+        const int cardExtraY = section.tab == kSettingsHelpTab && !state.narrowLayout
+            ? extraY : 0;
         RECT card{
             ScaleForSettings(state, section.x) - state.scrollX,
             ScaleForSettings(state, SettingsCardY(section)) - state.scrollY,
@@ -1961,6 +2042,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             state->helpText = AddControl(*state, helpClass, kHelpText,
                 ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_NOHIDESEL | WS_VSCROLL,
                 WS_EX_STATICEDGE, 348, 40, 520, 474, 0);
+            CacheHelpSectionOffsets(*state);
             if (state->helpText && richEditModule) {
                 ApplyHelpTextFormatting(*state);
                 const LRESULT eventMask = SendMessageW(state->helpText, EM_GETEVENTMASK, 0, 0);
