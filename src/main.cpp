@@ -11027,6 +11027,7 @@ private:
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_INITIAL, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_RESHOW, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
+        AddToolbarTooltip(modeHelpButton_, L"当前模式操作帮助。Tab 聚焦后按 Enter 或 Space 打开。");
         AddToolbarTooltip(settingsButton_, L"设置：显示、缩放、自动保存与外部编辑器选项");
         AddToolbarTooltip(sequenceButton_, sequenceTooltipText_.c_str());
         AddToolbarTooltip(advancedPreviewButton_, advancedPreviewTooltipText_.c_str());
