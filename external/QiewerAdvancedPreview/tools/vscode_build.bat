@@ -113,20 +113,31 @@ call :remove_vscode_build_dir
 exit /b %ERRORLEVEL%
 
 :remove_vscode_build_dir
+set "PREVIEW_CLEAN_DIR=%CD%\%BUILD_DIR%"
+set "PREVIEW_CLEAN_EXE=%CD%\%BUILD_DIR%\ModelPeekHarness.exe"
+set "PREVIEW_PROJECT_ROOT=%CD%"
+rem Resolve and validate the target before even checking whether it exists.
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$root=[IO.Path]::GetFullPath($env:PREVIEW_PROJECT_ROOT); $dir=[IO.Path]::GetFullPath($env:PREVIEW_CLEAN_DIR); if ($dir.Equals($root,[StringComparison]::OrdinalIgnoreCase) -or -not $dir.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing cleanup outside the AdvancedPreview project root.' }"
+set "PREVIEW_PATH_ERROR=%ERRORLEVEL%"
+if not "%PREVIEW_PATH_ERROR%"=="0" (
+  echo [ERROR] Refusing to clean a path outside the AdvancedPreview project root.
+  exit /b %PREVIEW_PATH_ERROR%
+)
 if not exist "%BUILD_DIR%" (
   echo [INFO] %BUILD_DIR% does not exist; nothing to clean.
   exit /b 0
 )
-set "PREVIEW_CLEAN_DIR=%CD%\%BUILD_DIR%"
-set "PREVIEW_CLEAN_EXE=%CD%\%BUILD_DIR%\ModelPeekHarness.exe"
+
 echo [INFO] Removing %PREVIEW_CLEAN_DIR%
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop'; $dir=$env:PREVIEW_CLEAN_DIR; $target=$env:PREVIEW_CLEAN_EXE; " ^
-  "Get-Process -Name ModelPeekHarness -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop } } catch {} }; " ^
-  "Start-Sleep -Milliseconds 100; if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }"
-if errorlevel 1 (
+  "$ErrorActionPreference='Stop'; $root=[IO.Path]::GetFullPath($env:PREVIEW_PROJECT_ROOT); $dir=[IO.Path]::GetFullPath($env:PREVIEW_CLEAN_DIR); $target=[IO.Path]::GetFullPath($env:PREVIEW_CLEAN_EXE); if ($dir.Equals($root,[StringComparison]::OrdinalIgnoreCase) -or -not $dir.StartsWith($root + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing cleanup outside the AdvancedPreview project root.' }; $conflict=$false; " ^
+  "$procs=@(Get-Process -Name ModelPeekHarness -ErrorAction SilentlyContinue); foreach($proc in $procs){ try { $path=$proc.Path } catch { $path='<unavailable>' }; Write-Host ('[INFO] Potential ModelPeekHarness conflict PID=' + $proc.Id + ' PATH=' + $path); if($path -eq '<unavailable>' -or ([IO.Path]::GetFullPath($path) -ieq [IO.Path]::GetFullPath($target))){ $conflict=$true } }; if($conflict){ Write-Host '[ERROR] A potentially conflicting ModelPeekHarness instance is running; no process was terminated.'; exit 23 }; " ^
+  "Start-Sleep -Milliseconds 100; if (Test-Path -LiteralPath $dir) { $entry=Get-Item -LiteralPath $dir -Force -ErrorAction Stop; if (-not $entry.PSIsContainer) { throw 'Cleanup target is not a directory.' }; if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to remove a reparse-point cleanup target.' }; Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }"
+set "PREVIEW_CLEAN_ERROR=%ERRORLEVEL%"
+if not "%PREVIEW_CLEAN_ERROR%"=="0" (
   echo [ERROR] Failed to remove %BUILD_DIR%.
-  exit /b 1
+  exit /b %PREVIEW_CLEAN_ERROR%
 )
 if exist "%BUILD_DIR%" (
   echo [ERROR] %BUILD_DIR% still exists after cleanup.

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 import re
+import shutil
+import subprocess
+import sys
+from generate_installer_registry_cleanup import derive_plan
 from pathlib import Path
 from contract_effective_sources import read_effective_installer
 
 ROOT = Path(__file__).resolve().parents[1]
 CPP = (ROOT/'src/thumbnail_registration.cpp').read_text(encoding='utf-8-sig')
 HDR = (ROOT/'src/thumbnail_registration.h').read_text(encoding='utf-8-sig')
+STATE_HDR = (ROOT/'src/thumbnail_handler_state.h').read_text(encoding='utf-8-sig')
+STATE_CPP = (ROOT/'src/thumbnail_handler_state.cpp').read_text(encoding='utf-8-sig')
 ISS = read_effective_installer(ROOT)
 VERS = (ROOT/'src/thumbnail_provider_versions.h').read_text(encoding='utf-8-sig')
 CMAKE = (ROOT/'CMakeLists.txt').read_text(encoding='utf-8-sig')
@@ -34,10 +40,102 @@ assert 'UsesShellThumbnailProvider' in CPP
 assert 'allSupportedOwnedCount' in HDR and 'allSupportedBindingCount' in HDR
 assert '--thumbnail-takeover-all --no-shell-refresh' in ISS
 assert 'TypeOverlay' not in CPP[CPP.index('bool ForceTakeoverPath'):CPP.index('bool RestoreTakeoverPath')]
+# The Inno model-thumbnail backup schema is private state, but its container
+# can be shared by diagnostics or an interrupted upgrade. Cleanup must remove
+# only the three fields written by the installer and retain unknown values and
+# subkeys.
+model_backup_cleanup = ISS[
+    ISS.index('procedure CleanupModelThumbnailBackupKey'):
+    ISS.index('procedure RestoreLegacyModelTypeOverlay')
+]
+for token in ('RegDeleteValue(HKLM, BackupKey, \'Captured\')',
+              'RegDeleteValue(HKLM, BackupKey, \'HadPrevious\')',
+              'RegDeleteValue(HKLM, BackupKey, \'Previous\')',
+              'RegDeleteValue(HKLM, BackupKey, \'PreviousKind\')',
+              'RegDeleteValue(HKLM, BackupKey, \'PreviousRaw\')'):
+    assert token in model_backup_cleanup, token
+assert 'RegDeleteKeyIncludingSubkeys(HKLM, BackupKey)' not in ISS
+assert 'RegDeleteKeyIfEmpty' not in ISS
+assert 'RunModelThumbnailAction' in ISS
+assert "RunModelThumbnailAction('ModelBind'" in ISS
+assert "RunModelThumbnailAction('ModelRestore'" in ISS
+assert "'ModelBind', 'ModelRestore'" in PS1
+# Restoring a Qiewer-owned handler may remove only its default value. A later
+# named value or subkey makes the registry key shared, so the empty-key prune
+# must leave that content in place.
+cleanup = CPP[CPP.index('bool DeleteRegistryDefaultAndPruneEmptyKey'):CPP.index('std::wstring ActualDefaultProgIdForExtension')]
+for token in (
+    'const std::wstring& expectedOwned',
+    'ReadRawValueFromOpenKey(key, nullptr, current)',
+    'RegistryValueAsString(current, currentText)',
+    '_wcsicmp(currentText.c_str(), expectedOwned.c_str())',
+    'RegDeleteValueW(key, nullptr)',
+    'ReadRawValueFromOpenKey(key, nullptr, after)',
+):
+    assert token in cleanup, token
+assert 'RegDeleteKeyExW(root, keyPath.c_str()' not in cleanup
+assert 'RegQueryInfoKeyW(key' not in cleanup
+for protected_scope in (
+    'bool RestoreTakeoverPath',
+    'bool RemoveGenericImageProgIdThumbnailBindingForCurrentUserIfOwned',
+    'bool RemovePerUserQiewerProgIdThumbnailStateIfOwned',
+):
+    start = CPP.index(protected_scope)
+    end = CPP.find('\n}\n', start)
+    assert end != -1
+    assert 'DeleteRegistryTree(HKEY_CURRENT_USER' not in CPP[start:end], protected_scope
+assert 'DeleteRegistryDefaultAndPruneEmptyKey' in CPP[CPP.index('DeleteCurrentHandler'):CPP.index('ReadBackup')]
+for token in ('ThumbnailRegistryValue', 'ReadCurrentHandlerValue',
+              'WriteCurrentHandlerValue', 'PreviousHandler'):
+    assert token in STATE_HDR or token in CPP, token
+assert 'IsSameRegistryValue' in STATE_CPP
+assert 'RegSetValueExW(key, L"PreviousHandler", 0, previousHandler.type' in CPP
+
+installer_cleanup = PS1[PS1.index('function Remove-QiewerDefaultAndPruneEmptyHandler'):PS1.index('function Ensure-Backup')]
+for token in ('GetValueNames()', 'DoNotExpandEnvironmentNames',
+              '$key.DeleteValue(\'\', $false)', '$ExpectedOwned',
+              'Qiewer-owned handler default could not be removed'):
+    assert token in installer_cleanup, token
+assert 'Remove-Item -LiteralPath $HandlerPath -Force' not in installer_cleanup
+restore_one = PS1[PS1.index('function Restore-OneHandler'):PS1.index('function Restore-Handler')]
+assert 'Remove-QiewerDefaultAndPruneEmptyHandler $HandlerPath' in restore_one
+assert 'Remove-Item -LiteralPath $HandlerPath -Recurse' not in restore_one
+uninstall_generic = PS1[PS1.index('$genericCurrent ='):PS1.index('    Remove-QiewerRasterClassValues $classKey')]
+assert 'Remove-QiewerDefaultAndPruneEmptyHandler $GenericImageHandlerPath' in uninstall_generic
+assert 'Remove-Item -LiteralPath $GenericImageHandlerPath -Recurse' not in uninstall_generic
 assert 'kRasterProvider[] = L"1.25.0"' in VERS
 assert 'VERSION "1.19.0"' in CMAKE
 assert '#define CmykThumbnailProviderVersion "1.25.0"' in ISS
 assert '#define CmykThumbnailCacheRevision "25"' in ISS
 assert "[string]$ProviderVersion = '1.25.0'" in PS1
 assert '[int]$CacheRevision = 25' in PS1
+
+# Execute the production PowerShell restore/class/state helpers against the
+# in-memory registry backend. The harness extracts only function definitions,
+# so no installer/uninstaller body or host registry provider is touched.
+# Derive package cleanup from the production registration table before running
+# its in-memory behavior tests. No second format/ProgID list is maintained.
+plan_output = ROOT / 'out/pr67-continuation/formal-registry-test-plan.json'
+subprocess.run([sys.executable, str(ROOT / 'tools/generate_installer_registry_cleanup.py'),
+                '--output', str(plan_output)], check=True, cwd=ROOT)
+registry_table = ISS.split('[Registry]', 1)[1].split('[Code]', 1)[0]
+assert 'uninsdeletekey' not in registry_table
+assert 'uninsdeletevalue' not in registry_table
+assert 'CleanupFormalRegistryValues' in ISS
+for build_entry in ('build_release_core.bat', 'tools/vscode_build.bat'):
+    build_text = (ROOT / build_entry).read_text(encoding='utf-8-sig')
+    assert build_text.index('generate_installer_registry_cleanup.py') < build_text.index('"%ISCC_EXE%" /Q')
+fake_behavior = ROOT / 'tools/tests/test_shell_restore_behavior.ps1'
+power_shell = shutil.which('pwsh') or shutil.which('powershell')
+assert power_shell, 'PowerShell is required for the fake-registry Shell behavior test'
+behavior = subprocess.run(
+    [power_shell, '-NoProfile', '-NonInteractive', '-File', str(fake_behavior)],
+    cwd=ROOT,
+    capture_output=True,
+    text=True,
+)
+assert behavior.returncode == 0, (
+    'fake-registry Shell behavior test failed:\n' + behavior.stdout + behavior.stderr)
+assert 'SHELL RESTORE BEHAVIOR PASS' in behavior.stdout
+
 print('PASS: exact 64-format Qiewer browse set owns thumbnail routes; retired formats restore only; overlay stays independent')

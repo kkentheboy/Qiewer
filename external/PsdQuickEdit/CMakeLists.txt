@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerPsdQuickEdit STATIC
     ../../src/performance_metrics.cpp
+    ../../src/file_commit_transaction.cpp
+    ../../src/file_identity.cpp
+    ../../src/path_utils.cpp
     src/psd_quick_edit_window.cpp
     src/psd_text_core.cpp
     src/psd_backend.cpp
@@ -46,7 +49,7 @@ target_link_libraries(QiewerPsdQuickEdit PUBLIC
     gdi32
 )
 
-add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp)
+add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdQuickEditTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdQuickEditTests PRIVATE cxx_std_20)
 if(MSVC)
@@ -55,7 +58,7 @@ if(MSVC)
 endif()
 add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests)
 
-add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp)
+add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdBackendBoundaryTests PRIVATE cxx_std_20)
 if(MSVC)

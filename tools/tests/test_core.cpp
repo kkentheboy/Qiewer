@@ -6,6 +6,7 @@
 #include "../../src/auto_optimize.h"
 #include "../../src/save_policy.h"
 #include "../../src/image_scale.h"
+#include "../../src/file_identity.h"
 #include "../../src/jpeg_fast_decoder.h"
 #include "../../src/preview_proxy.h"
 #include "../../src/edit_recipe.h"
@@ -33,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -65,15 +67,45 @@ void Check(bool condition, const char* expression, const char* file, int line) {
 
 #define CHECK(expression) Check(static_cast<bool>(expression), #expression, __FILE__, __LINE__)
 
+fasticc::ThumbnailRegistryValue MakeRegistryStringValue(const std::wstring& value,
+    std::uint32_t type = 1u) {
+    fasticc::ThumbnailRegistryValue result;
+    result.present = true;
+    result.type = type;
+    result.data.resize((value.size() + 1u) * sizeof(wchar_t));
+    std::memcpy(result.data.data(), value.c_str(), result.data.size());
+    return result;
+}
+
+bool RegistryValueToString(const fasticc::ThumbnailRegistryValue& value,
+    std::wstring& text) {
+    text.clear();
+    if (!value.present || (value.type != 1u && value.type != 2u) ||
+        value.data.size() % sizeof(wchar_t) != 0u) return false;
+    text.resize(value.data.size() / sizeof(wchar_t));
+    if (!text.empty()) {
+        std::memcpy(text.data(), value.data.data(), value.data.size());
+        if (text.back() == L'\0') text.pop_back();
+    }
+    return true;
+}
+
 class FakeThumbnailHandlerBackend final : public fasticc::ThumbnailHandlerRegistryBackend {
 public:
+    bool keyPresent = false;
     bool currentPresent = false;
     std::wstring current;
+    fasticc::ThumbnailRegistryValue currentValue;
+    // Model content that may be added below/alongside the default handler by
+    // another owner. Restore must preserve it when Qiewer's default is gone.
+    bool namedValuePresent = false;
+    bool subkeyPresent = false;
     bool machinePresent = false;
     std::wstring machine;
     bool backupPresent = false;
     bool backupHadPrevious = false;
     std::wstring backupPrevious;
+    fasticc::ThumbnailRegistryValue backupPreviousValue;
     bool failReadCurrent = false;
     bool failReadEffective = false;
     bool failWriteCurrent = false;
@@ -81,6 +113,8 @@ public:
     bool failReadBackup = false;
     bool failWriteBackup = false;
     bool failDeleteBackup = false;
+    bool changeBeforeDelete = false;
+    std::wstring changedValue;
     int writeCurrentCount = 0;
     int writeBackupCount = 0;
 
@@ -113,38 +147,76 @@ public:
     bool WriteCurrentHandler(const std::wstring&, const std::wstring& value) override {
         if (failWriteCurrent) return false;
         ++writeCurrentCount;
+        keyPresent = true;
         currentPresent = true;
         current = value;
+        currentValue = MakeRegistryStringValue(value);
         return true;
     }
 
-    bool DeleteCurrentHandler(const std::wstring&) override {
+    fasticc::ThumbnailRegistryReadResult ReadCurrentHandlerValue(
+        const std::wstring&, fasticc::ThumbnailRegistryValue& value) override {
+        if (failReadCurrent) return fasticc::ThumbnailRegistryReadResult::Error;
+        if (!currentPresent) {
+            value = {};
+            return fasticc::ThumbnailRegistryReadResult::Missing;
+        }
+        value = currentValue.present ? currentValue : MakeRegistryStringValue(current);
+        return fasticc::ThumbnailRegistryReadResult::Present;
+    }
+
+    bool WriteCurrentHandlerValue(const std::wstring&,
+        const fasticc::ThumbnailRegistryValue& value) override {
+        if (failWriteCurrent || !value.present) return false;
+        ++writeCurrentCount;
+        keyPresent = true;
+        currentPresent = true;
+        currentValue = value;
+        RegistryValueToString(value, current);
+        return true;
+    }
+
+    bool DeleteCurrentHandler(const std::wstring&,
+        const std::wstring& expectedOwned) override {
         if (failDeleteCurrent) return false;
+        if (changeBeforeDelete) {
+            changeBeforeDelete = false;
+            currentPresent = true;
+            current = changedValue;
+            currentValue = MakeRegistryStringValue(changedValue);
+        }
+        if (!currentPresent || !fasticc::IsSameThumbnailHandler(current, expectedOwned)) return true;
         currentPresent = false;
         current.clear();
+        currentValue = {};
+        if (!namedValuePresent && !subkeyPresent) keyPresent = false;
         return true;
     }
 
     fasticc::ThumbnailRegistryReadResult ReadBackup(
-        const std::wstring&, bool& hadPrevious, std::wstring& previousHandler) override {
+        const std::wstring&, bool& hadPrevious,
+        fasticc::ThumbnailRegistryValue& previousHandler) override {
         if (failReadBackup) return fasticc::ThumbnailRegistryReadResult::Error;
         if (!backupPresent) {
             hadPrevious = false;
-            previousHandler.clear();
+            previousHandler = {};
             return fasticc::ThumbnailRegistryReadResult::Missing;
         }
         hadPrevious = backupHadPrevious;
-        previousHandler = backupPrevious;
+        previousHandler = backupPreviousValue.present
+            ? backupPreviousValue : MakeRegistryStringValue(backupPrevious);
         return fasticc::ThumbnailRegistryReadResult::Present;
     }
 
     bool WriteBackup(const std::wstring&, bool hadPrevious,
-        const std::wstring& previousHandler) override {
+        const fasticc::ThumbnailRegistryValue& previousHandler) override {
         if (failWriteBackup) return false;
         ++writeBackupCount;
         backupPresent = true;
         backupHadPrevious = hadPrevious;
-        backupPrevious = previousHandler;
+        backupPreviousValue = hadPrevious ? previousHandler : fasticc::ThumbnailRegistryValue{};
+        backupPrevious.clear();
+        RegistryValueToString(backupPreviousValue, backupPrevious);
         return true;
     }
 
@@ -153,6 +225,7 @@ public:
         backupPresent = false;
         backupHadPrevious = false;
         backupPrevious.clear();
+        backupPreviousValue = {};
         return true;
     }
 };
@@ -170,6 +243,32 @@ void TestThumbnailHandlerState() {
     CHECK(fasticc::RestoreThumbnailHandler(missing, extension, kQiewer));
     CHECK(!missing.currentPresent && !missing.backupPresent);
 
+    // The handler key may contain later third-party values/subkeys. Simulate
+    // the production registry backend's default-only deletion and ensure the
+    // generic restore verification accepts the surviving shared container.
+    FakeThumbnailHandlerBackend sharedKey;
+    sharedKey.keyPresent = true;
+    sharedKey.currentPresent = true;
+    sharedKey.current = kQiewer;
+    sharedKey.namedValuePresent = true;
+    sharedKey.subkeyPresent = true;
+    CHECK(fasticc::RestoreThumbnailHandler(sharedKey, extension, kQiewer));
+    CHECK(!sharedKey.currentPresent && sharedKey.keyPresent &&
+        sharedKey.namedValuePresent && sharedKey.subkeyPresent);
+    CHECK(fasticc::RestoreThumbnailHandler(sharedKey, extension, kQiewer));
+    CHECK(sharedKey.keyPresent && sharedKey.namedValuePresent && sharedKey.subkeyPresent);
+
+    // The value can change after the state-machine ownership check. The
+    // backend's same-handle expected-value check must leave that takeover in
+    // place, and post-delete verification must surface the failed restore.
+    FakeThumbnailHandlerBackend deleteRace;
+    deleteRace.currentPresent = true;
+    deleteRace.current = kQiewer;
+    deleteRace.changeBeforeDelete = true;
+    deleteRace.changedValue = kAdobe;
+    CHECK(!fasticc::RestoreThumbnailHandler(deleteRace, extension, kQiewer));
+    CHECK(deleteRace.currentPresent && deleteRace.current == kAdobe);
+
     FakeThumbnailHandlerBackend adobe;
     adobe.currentPresent = true;
     adobe.current = kAdobe;
@@ -178,6 +277,30 @@ void TestThumbnailHandlerState() {
         adobe.backupPrevious == kAdobe);
     CHECK(fasticc::RestoreThumbnailHandler(adobe, extension, kQiewer));
     CHECK(adobe.currentPresent && adobe.current == kAdobe && !adobe.backupPresent);
+
+    // A legacy backup may be REG_EXPAND_SZ. Its type and raw UTF-16 payload
+    // must survive the takeover round-trip instead of being coerced to REG_SZ.
+    FakeThumbnailHandlerBackend expandString;
+    expandString.currentPresent = true;
+    expandString.current = kAdobe;
+    expandString.currentValue = MakeRegistryStringValue(kAdobe, 2u);
+    CHECK(fasticc::EnableThumbnailHandler(expandString, extension, kQiewer));
+    CHECK(expandString.backupPreviousValue.present &&
+        expandString.backupPreviousValue.type == 2u);
+    CHECK(fasticc::RestoreThumbnailHandler(expandString, extension, kQiewer));
+    CHECK(expandString.currentValue.present && expandString.currentValue.type == 2u &&
+        expandString.currentValue.data == MakeRegistryStringValue(kAdobe, 2u).data);
+
+    FakeThumbnailHandlerBackend binaryBackup;
+    binaryBackup.currentPresent = true;
+    binaryBackup.current = kQiewer;
+    binaryBackup.backupPresent = true;
+    binaryBackup.backupHadPrevious = true;
+    binaryBackup.backupPreviousValue = {true, 3u, {0u, 0x7fu, 0xffu}};
+    CHECK(fasticc::RestoreThumbnailHandler(binaryBackup, extension, kQiewer));
+    CHECK(binaryBackup.currentValue.present && binaryBackup.currentValue.type == 3u &&
+        binaryBackup.currentValue.data == std::vector<std::uint8_t>({0u, 0x7fu, 0xffu}) &&
+        !binaryBackup.backupPresent);
 
     FakeThumbnailHandlerBackend takeover;
     takeover.currentPresent = true;
@@ -1696,7 +1819,74 @@ void TestFastJpegDecoder() {
     fasticc::FastJpegDecodeResult cancelled;
     CHECK(!fasticc::DecodeJpegFast(path.wstring(), 16u, []() { return true; }, cancelled, &message));
     CHECK(cancelled.cancelled);
+
+    const std::filesystem::path encodePath =
+        path.parent_path() / "fasticc_fast_jpeg_encode_test.jpg";
+    const std::filesystem::path cancelledEncodePath =
+        path.parent_path() / "fasticc_fast_jpeg_encode_cancelled.jpg";
     std::error_code ec;
+    std::filesystem::remove(encodePath, ec);
+    std::filesystem::remove(cancelledEncodePath, ec);
+
+    fasticc::DecodedImage encodeImage;
+    encodeImage.width = 8u;
+    encodeImage.height = 4u;
+    encodeImage.srgbPixels.resize(
+        static_cast<std::size_t>(encodeImage.width) * encodeImage.height * 4u);
+    for (UINT y = 0u; y < encodeImage.height; ++y) {
+        for (UINT x = 0u; x < encodeImage.width; ++x) {
+            const std::size_t offset =
+                (static_cast<std::size_t>(y) * encodeImage.width + x) * 4u;
+            encodeImage.srgbPixels[offset + 0u] = static_cast<BYTE>(x * 9u);
+            encodeImage.srgbPixels[offset + 1u] = static_cast<BYTE>(y * 23u);
+            encodeImage.srgbPixels[offset + 2u] = static_cast<BYTE>(128u);
+            encodeImage.srgbPixels[offset + 3u] = 255u;
+        }
+    }
+    fasticc::FastJpegEncodeOptions encodeOptions;
+    fasticc::FileIdentityRecord stagedIdentity;
+    std::wstring encodeError;
+    CHECK(fasticc::EncodeJpegFast(
+        encodePath.wstring(), encodeImage, encodeOptions, {}, &encodeError, &stagedIdentity));
+    CHECK(encodeError.empty());
+    CHECK(stagedIdentity.valid && stagedIdentity.hasStableFileId);
+    CHECK(std::filesystem::exists(encodePath));
+
+    // The path query is test-only evidence after the creator has closed. The
+    // production publication path receives stagedIdentity directly from the
+    // creator handle rather than re-accepting the path.
+    const fasticc::FileIdentityRecord reopenedIdentity =
+        fasticc::QueryFileIdentity(encodePath.wstring(), false);
+    CHECK(reopenedIdentity.valid && reopenedIdentity.hasStableFileId);
+    CHECK(fasticc::SameFileIdentity(stagedIdentity, reopenedIdentity));
+    std::ifstream encodedOutputStream(encodePath, std::ios::binary);
+    const std::vector<char> outputBeforeCollision(
+        (std::istreambuf_iterator<char>(encodedOutputStream)), std::istreambuf_iterator<char>());
+    CHECK(!outputBeforeCollision.empty());
+
+    // CREATE_NEW must reject a collision without modifying the existing file
+    // or manufacturing an identity for the rejected attempt.
+    fasticc::FileIdentityRecord collisionIdentity;
+    std::wstring collisionError;
+    CHECK(!fasticc::EncodeJpegFast(
+        encodePath.wstring(), encodeImage, encodeOptions, {}, &collisionError,
+        &collisionIdentity));
+    CHECK(!collisionIdentity.valid);
+    std::ifstream collisionOutputStream(encodePath, std::ios::binary);
+    const std::vector<char> outputAfterCollision(
+        (std::istreambuf_iterator<char>(collisionOutputStream)), std::istreambuf_iterator<char>());
+    CHECK(outputAfterCollision == outputBeforeCollision);
+
+    fasticc::FileIdentityRecord cancelledEncodeIdentity;
+    std::wstring cancelledEncodeError;
+    CHECK(!fasticc::EncodeJpegFast(
+        cancelledEncodePath.wstring(), encodeImage, encodeOptions,
+        []() { return true; }, &cancelledEncodeError, &cancelledEncodeIdentity));
+    CHECK(!cancelledEncodeIdentity.valid);
+    CHECK(!std::filesystem::exists(cancelledEncodePath));
+
+    std::filesystem::remove(encodePath, ec);
+    std::filesystem::remove(cancelledEncodePath, ec);
     std::filesystem::remove(path, ec);
 #else
     CHECK(!fasticc::FastJpegDecoderAvailable());

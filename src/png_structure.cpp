@@ -95,11 +95,10 @@ bool ValidIhdr(const std::array<unsigned char, 13>& ihdr) noexcept {
 } // namespace
 
 PngStructureStatus ReadValidatedPngStructure(
-    const std::filesystem::path& path,
+    std::istream& stream,
     PngStructureInfo& info,
     const std::function<bool()>& cancelled) {
     info = {};
-    std::ifstream stream(path, std::ios::binary);
     if (!stream) return PngStructureStatus::IoError;
 
     std::array<unsigned char, 8> signature{};
@@ -219,6 +218,18 @@ PngStructureStatus ReadValidatedPngStructure(
     if (colorType == 3u && !sawPlte) return PngStructureStatus::InvalidOrdering;
     if ((colorType == 0u || colorType == 4u) && sawPlte) return PngStructureStatus::InvalidOrdering;
     return PngStructureStatus::Ok;
+}
+
+PngStructureStatus ReadValidatedPngStructure(
+    const std::filesystem::path& path,
+    PngStructureInfo& info,
+    const std::function<bool()>& cancelled) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        info = {};
+        return PngStructureStatus::IoError;
+    }
+    return ReadValidatedPngStructure(stream, info, cancelled);
 }
 
 } // namespace fasticc

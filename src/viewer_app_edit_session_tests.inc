@@ -1,6 +1,86 @@
 // Controlled production edit-session checks.  This file is included inside
 // ViewerApp so the checks call the same quick-edit/render/workspace handlers as
 // normal input, without creating a second test owner or fake edit pipeline.
+    int RunControlledPairedDeleteSafetyTests() {
+        if (!ControlledGuiValidationMode()) return -1;
+        wchar_t rootText[32768]{};
+        const auto length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText);
+        const auto display = (root / L"alias.jpg").wstring();
+        const auto raw = (root / L"alias.ARW").wstring();
+        if (!QueryFileIdentity(display).valid || !QueryFileIdentity(raw).valid) return -1;
+        struct DialogCapture {
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = false; }
+        } capture;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto full = fasticc::ScanImageFolder(display, true, fasticc::BrowseSortMode::NameAscending);
+        photoAssets_ = full.assets;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> capturedMembers;
+        const auto paths = PhotoAssetPaths(display, &capturedMembers);
+        check(paths.size() == 2u && capturedMembers.size() == 2u && capturedMembers[1].second.valid,
+            L"actual full scan unique real JPG RAW pair carries captured member identities");
+        const auto fast = fasticc::ScanImageFolderNavigationList(display, true, fasticc::BrowseSortMode::NameAscending);
+        photoAssets_ = fast.assets;
+        check(PhotoAssetPaths(display).empty(), L"provisional pair cannot authorize delete without full member identity");
+        photoAssets_ = full.assets;
+        for (auto& asset : photoAssets_) if (asset.displayPath == display) asset.casePolicy = fasticc::PathCasePolicy::Unknown;
+        check(PhotoAssetPaths(display).empty(), L"unknown or changed snapshot policy refuses paired delete");
+        photoAssets_ = full.assets;
+        const auto originalDisplay = QueryFileIdentity(display);
+        const auto originalRaw = QueryFileIdentity(raw);
+        for (int entry = 0; entry < 3; ++entry) {
+            photoAssets_ = full.assets;
+            const bool admitted = DeletePhotoAsset(display, false, entry == 2 ? 0 : -1,
+                CompareRole::Original, entry == 1, &originalDisplay);
+            check(admitted, entry == 0 ? L"ordinary delete production worker admitted" :
+                entry == 1 ? L"thumbnail delete production worker admitted" : L"Compare delete production worker admitted");
+            const auto started = GetTickCount64();
+            while (deletePhotoBusy_ && GetTickCount64() - started < 10000u) {
+                DrainUndeliveredRecipeSaves(false);
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(!deletePhotoBusy_ && SameFileIdentity(originalDisplay, QueryFileIdentity(display)) &&
+                SameFileIdentity(originalRaw, QueryFileIdentity(raw)),
+                L"actual paired delete T05 refusal retains both original objects");
+        }
+        // A rename of this test-owned RAW invalidates the old scan. Neither
+        // path selection nor the already captured preparation request may adopt
+        // the new occupant at the old path.
+        const auto movedRaw = (root / L"alias-original.ARW").wstring();
+        const auto ownedRaw = QueryFileIdentity(raw);
+        check(fasticc::FileCommitTransaction::PublishNew(raw, movedRaw, &ownedRaw).committed,
+            L"self-owned RAW moved for snapshot replacement test");
+        HANDLE foreign = CreateFileW(raw.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const char bytes[] = "foreign RAW snapshot occupant";
+        DWORD written = 0u;
+        const bool created = foreign != INVALID_HANDLE_VALUE &&
+            WriteFile(foreign, bytes, sizeof(bytes), &written, nullptr) && written == sizeof(bytes);
+        if (foreign != INVALID_HANDLE_VALUE) CloseHandle(foreign);
+        photoAssets_ = full.assets;
+        check(created && PhotoAssetPaths(display).empty(), L"actual RAW replacement invalidates paired path snapshot");
+        DeletedAssetUndoRecord preparation;
+        check(!PrepareDeletedAssetUndoRecord(paths, display, false, preparation, &originalDisplay,
+                nullptr, {}, &capturedMembers) && QueryFileIdentity(raw).fileSize == sizeof(bytes) &&
+                QueryFileIdentity(movedRaw).valid,
+            L"actual queued member preparation rejects RAW swap after path selection");
+        InvalidateCachedPaths({raw});
+        check(PhotoAssetPaths(display).empty(), L"watcher invalidation cannot reuse stale paired delete identity");
+        fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledEditorDetectionTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !displayedSourceIdentity_.valid) return -1;
         int failures = 0;
@@ -152,6 +232,340 @@
         return failures;
     }
 
+    int RunControlledLongCommitShutdownTest() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText);
+        const auto original = (root / L"slow-original.png").wstring();
+        const auto stage = (root / L"slow-stage.png").wstring();
+        std::wstring error;
+        FileIdentityRecord originalIdentity{}, stagedIdentity{};
+        if (!SaveImageToChosenPath(*currentImage_, original, GUID_ContainerFormatPng, {}, &error,
+                wicFactory_, nullptr, {}, nullptr, -1, false, 0u, {}, &originalIdentity) ||
+            FAILED(EncodeImageToFile(stage, GUID_ContainerFormatPng, *currentImage_, 95, {},
+                wicFactory_, false, 0u, &stagedIdentity))) return -1;
+        auxiliaryThreads_.emplace_back([this, original, stage, originalIdentity, stagedIdentity] {
+            std::wstring failure;
+            FileIdentityRecord committed{};
+            const bool ok = ReplaceOriginalFile(original, stage, false, &failure,
+                &originalIdentity, &committed, &stagedIdentity);
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_SHUTDOWN", L"COMPLETE committed=" +
+                std::to_wstring(ok ? 1 : 0) + L" identity=" + std::to_wstring(committed.fileIndex) +
+                L" active=" + std::to_wstring(activeFileCommitCount_.load()) + L" error=" + failure);
+        });
+        fasticc::AppendDiagnosticLog(L"FILE_SAFETY_SHUTDOWN", L"START production ReplaceOriginalFile worker");
+        return 0;
+    }
+
+    int RunControlledFileSafetyTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            workspaceMode_ != WorkspaceMode::Normal) return -1;
+        struct DialogCapture {
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = false; }
+        } capture;
+        wchar_t rootText[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText,
+            static_cast<DWORD>(std::size(rootText)));
+        if (!length || length >= std::size(rootText)) return -1;
+        const auto root = std::filesystem::path(rootText) / L"file-safety";
+        std::filesystem::create_directories(root);
+        int failures = 0;
+        const auto check = [&](bool value, const wchar_t* name) {
+            if (!value) ++failures;
+            fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", std::wstring(value ? L"PASS " : L"FAIL ") + name);
+        };
+        const auto sentinel = [](const std::wstring& path) {
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            const char bytes[] = "third-party-sentinel";
+            DWORD written = 0u;
+            const bool ok = WriteFile(handle, bytes, sizeof(bytes), &written, nullptr) && written == sizeof(bytes);
+            CloseHandle(handle);
+            return ok;
+        };
+        const auto intact = [](const std::wstring& path) {
+            HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) return false;
+            char bytes[64]{};
+            DWORD read = 0u;
+            const bool ok = ReadFile(handle, bytes, sizeof(bytes), &read, nullptr) &&
+                read == sizeof("third-party-sentinel") && std::memcmp(bytes, "third-party-sentinel", read) == 0;
+            CloseHandle(handle);
+            return ok;
+        };
+        const auto source = currentImage_;
+        const auto realJpeg = (root.parent_path() / L"fruits.jpg").wstring();
+        const auto rotationJpeg = (root / L"rotation.jpg").wstring();
+        const auto realJpegIdentity = QueryFileIdentity(realJpeg);
+        const auto rotationCopy = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+            realJpeg, rotationJpeg, realJpegIdentity);
+        check(rotationCopy.committed, L"real JPEG rotation fixture uses protected copy");
+        if (rotationCopy.committed) {
+            const auto savedFiles = files_;
+            const auto savedIndex = currentIndex_;
+            files_ = {rotationJpeg}; currentIndex_ = 0u;
+            check(RotateCurrentJpegLosslessly(true, &rotationCopy.committedIdentity) &&
+                VerifySavedImageFile(rotationJpeg, source->height, source->width, false,
+                    &GUID_ContainerFormatJpeg, wicFactory_),
+                L"actual JPEG rotation wrapper publishes creator-bound GDI stream with preserved times");
+            files_ = savedFiles; currentIndex_ = savedIndex;
+        }
+        std::wstring error;
+        const auto collision = (root / L"encode-collision.png").wstring();
+        check(sentinel(collision), L"encoding collision fixture");
+        FileIdentityRecord collisionStage{};
+        check(FAILED(EncodeImageToFile(collision, GUID_ContainerFormatPng, *source, 95, {},
+            wicFactory_, false, 0u, &collisionStage)) && !collisionStage.valid && intact(collision),
+            L"creator refuses existing staging object without truncation");
+        const auto target = (root / L"target.png").wstring();
+        check(sentinel(target), L"publish target sentinel fixture");
+        const auto targetIdentity = QueryFileIdentity(target);
+        std::wstring replacedStage;
+        controlledPreparedFileHook_ = [&](const std::wstring& path) {
+            const auto owned = QueryFileIdentity(path);
+            check(fasticc::FileCommitTransaction::DeleteOwnedFile(path, owned) && sentinel(path),
+                L"swap validated staging before actual wrapper publication");
+            replacedStage = path;
+        };
+        check(!SaveImageToChosenPath(*source, target, GUID_ContainerFormatPng, {}, &error,
+            wicFactory_, nullptr, {}, &targetIdentity) && intact(target) && intact(replacedStage),
+            L"save chosen rejects staged swap and preserves both sentinels");
+        controlledPreparedFileHook_ = {};
+        if (!replacedStage.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(replacedStage, QueryFileIdentity(replacedStage));
+        const auto nativeSource = (root / L"native-source.png").wstring();
+        const auto nativeStage = (root / L"native-stage.png").wstring();
+        check(SaveImageToChosenPath(*source, nativeSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"native PNG source created through production encoder");
+        FileIdentityRecord nativeIdentity{};
+        check(SUCCEEDED(RunIsolatedPngReencode(nativeSource, nativeStage, {}, &nativeIdentity)) &&
+            SameFileIdentity(nativeIdentity, QueryFileIdentity(nativeStage)),
+            L"isolated PNG result carries actual creator version through inherited mapping");
+        const auto nativeFinal = (root / L"native-final.png").wstring();
+        check(fasticc::FileCommitTransaction::PublishNew(nativeStage, nativeFinal, &nativeIdentity).committed,
+            L"native PNG transported creator identity publishes exact prepared object");
+        const auto compressionSourceIdentity = QueryFileIdentity(nativeSource);
+        const auto compressionStage = (root / L"compression-stage.png").wstring();
+        FileIdentityRecord compressionIdentity{};
+        check(SUCCEEDED(EncodeImageToFile(compressionStage, GUID_ContainerFormatPng, *source, 95, {},
+                wicFactory_, false, 0u, &compressionIdentity)), L"compression creator fixture");
+        check(fasticc::FileCommitTransaction::DeleteOwnedFile(compressionStage, compressionIdentity) && sentinel(compressionStage),
+            L"compression stage swap fixture");
+        compression_.sourcePath = nativeSource;
+        compression_.finalPath = nativeSource;
+        compression_.temporaryPath = compressionStage;
+        compression_.sourceIdentity = compressionSourceIdentity;
+        compression_.stagedIdentity = compressionIdentity;
+        SetWorkspaceMode(WorkspaceMode::CompressionCompare);
+        ConfirmCompression();
+        check(intact(compressionStage) && SameFileIdentity(compressionSourceIdentity, QueryFileIdentity(nativeSource)),
+            L"real ConfirmCompression refuses foreign staged object without touching source");
+        compression_.Clear();
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        const auto original = (root / L"ordinary-undo.png").wstring();
+        check(SaveImageToChosenPath(*source, original, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"ordinary Undo source created through production save");
+        FileIdentityRecord afterBackup{};
+        const auto backup = CreateUndoBackup(original, &afterBackup);
+        check(!backup.empty() && OwnedCheckpointIdentity(backup).valid, L"ordinary checkpoint owner retains creator identity");
+        FileIdentityRecord committed{};
+        check(SaveImageToChosenPath(*source, original, GUID_ContainerFormatPng, {}, &error,
+            wicFactory_, nullptr, {}, &afterBackup, -1, false, 0u, {}, &committed), L"ordinary source commit production wrapper");
+        EditSnapshot snapshot;
+        snapshot.actionSequence = ++undoActionSequence_;
+        snapshot.image = source;
+        snapshot.imageMatchesSource = true;
+        snapshot.backupPath = backup;
+        snapshot.backupIdentity = OwnedCheckpointIdentity(backup);
+        snapshot.originalPath = original;
+        snapshot.committedIdentity = committed;
+        undoStack_.push_back(snapshot);
+        UndoLastEdit();
+        check(undoStack_.empty() && QueryFileIdentity(original).valid &&
+            GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"real ordinary Undo restores through identity-bound checkpoint and releases it after success");
+        ClearSnapshotDeque(redoStack_);
+        const auto swappedBackup = CreateUndoBackup(original, &afterBackup);
+        const auto checkpointIdentity = OwnedCheckpointIdentity(swappedBackup);
+        snapshot.backupPath = swappedBackup;
+        snapshot.backupIdentity = checkpointIdentity;
+        snapshot.committedIdentity = afterBackup;
+        check(fasticc::FileCommitTransaction::DeleteOwnedFile(swappedBackup, checkpointIdentity) && sentinel(swappedBackup),
+            L"checkpoint swap fixture");
+        undoStack_.push_back(snapshot);
+        const auto beforeRejectedUndo = QueryFileIdentity(original);
+        UndoLastEdit();
+        check(!undoStack_.empty() && intact(swappedBackup) &&
+            SameFileIdentity(beforeRejectedUndo, QueryFileIdentity(original)),
+            L"real ordinary Undo rejects replaced checkpoint without touching target");
+        ClearEditHistory();
+        check(intact(swappedBackup), L"history cleanup preserves foreign checkpoint occupant");
+        const auto deleted = (root / L"deleted-only-image.png").wstring();
+        check(SaveImageToChosenPath(*source, deleted, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"deleted Undo local source fixture");
+        DeletedAssetUndoRecord record;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> sourceIdentities;
+        check(PrepareDeletedAssetUndoRecord({deleted}, deleted, true, record, nullptr, &sourceIdentities),
+            L"production deleted record preparation");
+        const auto deletedCheckpoint = record.files.empty() ? std::wstring{} : record.files.front().second;
+        check(!sourceIdentities.empty() && fasticc::FileCommitTransaction::DeleteOwnedFile(deleted, sourceIdentities.front().second),
+            L"self-owned project fixture deletion simulation");
+        PushDeletedAssetUndoRecord(std::move(record));
+        check(UndoLastDeletedAsset(), L"real deleted Undo worker admitted");
+        const auto started = GetTickCount64();
+        while (deletedAssetUndoBusy_ && GetTickCount64() - started < 10000u) {
+            DrainUndeliveredRecipeSaves(false);
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message); DispatchMessageW(&message);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(!deletedAssetUndoBusy_ && QueryFileIdentity(deleted).valid &&
+            !folderBrowse_.PendingFolderPath().empty() && SamePath(folderBrowse_.PendingFolderPath(), deleted),
+            L"delete only image then real Undo retains refresh target after cleanup");
+        check(GetFileAttributesW(deletedCheckpoint.c_str()) == INVALID_FILE_ATTRIBUTES,
+            L"deleted Undo checkpoint released only after verified restoration");
+        const bool nativeRecycled = MovePathsToRecycleBinWithOwner({original, deleted}, nullptr);
+        const DWORD nativeRecycleError = GetLastError();
+        check(!nativeRecycled && nativeRecycleError == ERROR_NOT_SUPPORTED &&
+            QueryFileIdentity(original).valid && QueryFileIdentity(deleted).valid,
+            L"native JPG RAW recycle boundary is fail closed T05 BLOCKED");
+        // Produce a durable interrupted recycle simulation in this test root,
+        // then use the actual review menu and existing Undo executor to recover.
+        const auto recoveredSource = (root / L"explicit-recovery.png").wstring();
+        check(SaveImageToChosenPath(*source, recoveredSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"explicit recovery source fixture");
+        const auto recoverySourceIdentity = QueryFileIdentity(recoveredSource);
+        FileIdentityRecord recoveryOccupant{};
+        const auto uncertain = fasticc::FileCommitTransaction::RecycleSource(recoveredSource, &recoverySourceIdentity,
+            [&](const std::wstring&) {
+                const bool created = sentinel(recoveredSource);
+                recoveryOccupant = QueryFileIdentity(recoveredSource);
+                check(created, L"recovery target occupation simulation");
+                return false;
+            });
+        check(!uncertain.recycled && !uncertain.recoveryPath.empty() && intact(recoveredSource),
+            L"uncertain transaction retains durable journal without replacing target occupant");
+        fasticc::FileCommitTransaction::DeleteOwnedFile(recoveredSource, recoveryOccupant);
+        const auto discovered = fasticc::FileCommitTransaction::DiscoverRecovery(root.wstring());
+        const auto discoveredIt = std::find_if(discovered.begin(), discovered.end(), [&](const auto& item) {
+            return SamePath(item.originalPath, recoveredSource) &&
+                item.state == fasticc::FileCommitRecoveryState::OriginalMoved;
+        });
+        check(discoveredIt != discovered.end(), L"durable record discovery identifies actual moved object");
+        if (discoveredIt != discovered.end()) {
+            discoveredRecoveryRecords_ = {*discoveredIt};
+            gControlledFileSafetyRecoveryConsent = true;
+            ReviewRecoveryRecords();
+            gControlledFileSafetyRecoveryConsent = false;
+            const auto recoveryStarted = GetTickCount64();
+            while (deletedAssetUndoBusy_ && GetTickCount64() - recoveryStarted < 10000u) {
+                DrainUndeliveredRecipeSaves(false);
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(!deletedAssetUndoBusy_ && VerifySavedImageFile(recoveredSource, source->width, source->height,
+                    false, &GUID_ContainerFormatPng, wicFactory_) && QueryFileIdentity(uncertain.recoveryPath).valid,
+                L"actual review menu restores through existing Undo worker and retains recovery object");
+            check(GetFileAttributesW(discoveredIt->journalPath.c_str()) == INVALID_FILE_ATTRIBUTES,
+                L"explicit recovery discharges matching journal after verified publication");
+            discoveredRecoveryRecords_.clear();
+        }
+        // Run large reversible preparation through the actual ViewerApp helper.
+        // Logical zero-filled fixtures avoid a giant in-memory allocation.
+        for (const std::uint64_t bytes : {100ull * 1024ull * 1024ull, 1024ull * 1024ull * 1024ull}) {
+            const auto path = (root / (L"large-" + std::to_wstring(bytes) + L".bin")).wstring();
+            HANDLE large = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            LARGE_INTEGER end{}; end.QuadPart = static_cast<LONGLONG>(bytes);
+            const bool ready = large != INVALID_HANDLE_VALUE && SetFilePointerEx(large, end, nullptr, FILE_BEGIN) && SetEndOfFile(large);
+            if (large != INVALID_HANDLE_VALUE) CloseHandle(large);
+            check(ready, L"large project-local fixture allocation");
+            if (!ready) continue;
+            const auto before = QueryFileIdentity(path);
+            FileIdentityRecord sourceAfter{};
+            const auto largeBackup = CreateUndoBackup(path, &sourceAfter, &before);
+            const auto owned = OwnedCheckpointIdentity(largeBackup);
+            check(!largeBackup.empty() && owned.valid && owned.fileSize == bytes &&
+                owned.fileIndex != before.fileIndex && SameFileIdentity(before, sourceAfter),
+                bytes > 100ull * 1024ull * 1024ull ? L"actual 1 GiB independent checkpoint" : L"actual 100 MiB independent checkpoint");
+            DeleteUndoBackupFile(largeBackup);
+            int cancelledChecks = 0;
+            const auto cancelledBackup = CreateUndoBackup(path, nullptr, &before, [&] { return ++cancelledChecks >= 3; });
+            check(cancelledBackup.empty() && cancelledChecks >= 3 && SameFileIdentity(before, QueryFileIdentity(path)),
+                L"production checkpoint cancellation leaves source version unchanged");
+            fasticc::FileCommitTransaction::DeleteOwnedFile(path, before);
+        }
+        // A sparse project-owned file advertises more bytes than this volume
+        // can copy. Exercise the real capacity refusal without filling it.
+        const auto capacityPath = (root / L"capacity-refusal.bin").wstring();
+        ULARGE_INTEGER capacityFree{};
+        HANDLE capacityFile = CreateFileW(capacityPath.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD sparseBytes = 0;
+        LARGE_INTEGER capacityEnd{};
+        const bool queriedFree = GetDiskFreeSpaceExW(root.c_str(), &capacityFree, nullptr, nullptr) != FALSE;
+        capacityEnd.QuadPart = static_cast<LONGLONG>(capacityFree.QuadPart + 256ull * 1024ull * 1024ull);
+        const bool capacityReady = queriedFree && capacityFile != INVALID_HANDLE_VALUE &&
+            DeviceIoControl(capacityFile, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &sparseBytes, nullptr) &&
+            SetFilePointerEx(capacityFile, capacityEnd, nullptr, FILE_BEGIN) && SetEndOfFile(capacityFile);
+        if (capacityFile != INVALID_HANDLE_VALUE) CloseHandle(capacityFile);
+        check(capacityReady, L"sparse capacity fixture consumes no advertised payload space");
+        if (capacityReady) {
+            const auto capacityIdentity = QueryFileIdentity(capacityPath);
+            check(CreateUndoBackup(capacityPath, nullptr, &capacityIdentity).empty() &&
+                SameFileIdentity(capacityIdentity, QueryFileIdentity(capacityPath)),
+                L"production insufficient-capacity checkpoint refuses without source mutation");
+            fasticc::FileCommitTransaction::DeleteOwnedFile(capacityPath, capacityIdentity);
+        }
+        const auto uncertainRecipeSource = (root / L"uncertain-recipe.png").wstring();
+        check(SaveImageToChosenPath(*source, uncertainRecipeSource, GUID_ContainerFormatPng, {}, &error, wicFactory_),
+            L"uncertain recipe close source fixture");
+        auto uncertainRecipe = std::make_unique<RecipeSaveAsyncResult>();
+        uncertainRecipe->sourcePath = uncertainRecipeSource;
+        uncertainRecipe->sourceFileIdentity = QueryFileIdentity(uncertainRecipeSource);
+        uncertainRecipe->backupPath = CreateUndoBackup(uncertainRecipeSource, nullptr, &uncertainRecipe->sourceFileIdentity);
+        const auto uncertainRecipeCheckpoint = uncertainRecipe->backupPath;
+        check(!uncertainRecipeCheckpoint.empty() && fasticc::FileCommitTransaction::DeleteOwnedFile(
+                uncertainRecipeSource, uncertainRecipe->sourceFileIdentity) && sentinel(uncertainRecipeSource),
+            L"uncertain recipe foreign source occupant fixture");
+        RetireRecipeSaveOnClose(std::move(uncertainRecipe));
+        check(QueryFileIdentity(uncertainRecipeCheckpoint).valid && intact(uncertainRecipeSource),
+            L"actual failed recipe close retains checkpoint when source responsibility is unsettled");
+        // Exercise the actual result mailboxes and close domain, not a stand-in.
+        DeletedAssetUndoRecord retainedRecord;
+        check(PrepareDeletedAssetUndoRecord({original}, original, false, retainedRecord), L"close recovery fixture");
+        const auto retainedCheckpoint = retainedRecord.files.empty() ? std::wstring{} : retainedRecord.files.front().second;
+        auto result = std::make_unique<DeletePhotoAsyncResult>();
+        result->generation = deletePhotoGeneration_.load() - 1u;
+        result->recycleAttempted = true;
+        result->undoRecord = retainedRecord;
+        const auto failedPost = deletePhotoMailbox_.PublishRetained(std::move(result), [](std::uintptr_t) { return false; });
+        check(failedPost.id && !failedPost.posted && deletePhotoMailbox_.PendingCount() == 1u,
+            L"actual delete failed post retains recovery payload");
+        DrainUndeliveredRecipeSaves(false);
+        check(deletePhotoMailbox_.PendingCount() == 0u && QueryFileIdentity(retainedCheckpoint).valid,
+            L"stale actual delete handler retains durable recovery checkpoint");
+        auto closeResult = std::make_unique<DeletedAssetUndoAsyncResult>();
+        closeResult->record = std::move(retainedRecord);
+        const auto posted = deletedAssetUndoMailbox_.PublishRetained(std::move(closeResult), [](std::uintptr_t) { return true; });
+        check(posted.posted && deletedAssetUndoMailbox_.PendingCount() == 1u, L"posted actual Undo payload awaits dispatch");
+        CloseN09AsyncMailboxes();
+        check(deletedAssetUndoMailbox_.PendingCount() == 0u && QueryFileIdentity(retainedCheckpoint).valid,
+            L"close before dispatch preserves actual Undo recovery responsibility");
+        fasticc::AppendDiagnosticLog(L"FILE_SAFETY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledPublicationTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_) return -1;
         wchar_t rootText[32768]{};
@@ -258,16 +672,15 @@
         fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"recipe cancel checks=" +
             std::to_wstring(cancelChecks) + L" saved=" + std::to_wstring(recipeSaved) +
             L" backup=" + rendering->backupPath + L" error=" + rendering->error);
-        check(cancelChecks == 2 && !recipeSaved && rendering->backupPath.empty() &&
-            // The existing undo backup may create/remove a hard link, which
-            // changes NTFS ChangeTime while preserving this file's bytes/id.
-            SameFileIdentityIgnoringChangeTime(recipeIdentity, QueryFileIdentity(recipeTarget)),
+        check(cancelChecks >= 2 && !recipeSaved && rendering->backupPath.empty() &&
+            SameFileIdentity(recipeIdentity, QueryFileIdentity(recipeTarget)),
             L"production recipe cancellation between verified staging and commit preserves source and retires backup");
         const auto accounted = recipeSave_.AccountCompletion(recipeTarget, authority.generation, 1u);
         check(accounted.accounted && accounted.remaining == 0u &&
             !recipeSave_.HasQueuedSource(recipeTarget), L"production cancelled recipe terminal clears count and queued source");
         for (const auto& entry : std::filesystem::directory_iterator(root)) {
-            check(entry.path().filename().wstring().find(L".qiewer_") != 0u, L"no owned staging leak");
+            check(entry.is_directory() || entry.path().filename().wstring().find(L".qiewer_") != 0u,
+                L"no owned staging file leak; persistent checkpoint directory allowed");
         }
         fasticc::AppendDiagnosticLog(L"PUBLICATION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
         return failures;

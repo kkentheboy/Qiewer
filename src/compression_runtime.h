@@ -16,6 +16,7 @@ struct CompressionTransaction {
     std::wstring finalPath;
     std::uint64_t sourceBytes = 0u;
     FileIdentityRecord sourceIdentity{};
+    FileIdentityRecord stagedIdentity{};
     std::uint64_t candidateBytes = 0u;
     int jpegQuality = 0;
     int pngQuality = 0;

@@ -19,7 +19,7 @@ from test_progressive_draft_delivery import viewer, wait_for
 
 
 CONTROLLED_TEST_MESSAGE = 0x8000 + 77
-STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd"}
+STRUCTURED_CASES = {18: "psd", 19: "ai", 21: "psd", 25: "psd"}
 STRUCTURED_EXTENSIONS = {
     "psd": {".psd", ".psb"},
     "ai": {".ai"},
@@ -460,16 +460,19 @@ def main() -> int:
         13: "PREFETCH_ALIAS_TEST",
         14: "PREFETCH_HANDOFF_TEST",
         22: "SPLIT_PRODUCTION_TEST",
+        23: "FILE_SAFETY_TEST",
+        24: "FILE_SAFETY_SHUTDOWN",
+        26: "RAW_PAIR_SAFETY_TEST",
     }
-    structured_case = case in (18, 19, 20, 21)
+    structured_case = case in (18, 19, 20, 21, 25)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14 and 18-21")
+        print(f"NOT RUN case={case} reason=supported cases are 8-14, 18-26")
         return 2
-    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21):
+    if args.sample is not None and case not in (13, 14, 18, 19, 20, 21, 25, 26):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")
         return 2
     sample_path = Path(args.sample).expanduser().resolve() if args.sample is not None else None
-    if case in (13, 18, 19, 20, 21) and sample_path is None:
+    if case in (13, 18, 19, 20, 21, 25, 26) and sample_path is None:
         print(f"NOT RUN case={case} reason=an explicit real sample is required")
         return 3
     if sample_path is not None and not sample_path.is_file():
@@ -493,7 +496,7 @@ def main() -> int:
     elif case == 8:
         fixture_sources = {"fruits.jpg": "fruits.jpg", "basketball1.png": "basketball1.png"}
         fixtures = tuple(fixture_sources)
-    elif case == 13:
+    elif case in (13, 26):
         fixture_sources = {"fruits.jpg": "fruits.jpg", "alias.jpg": "aloeL.jpg", "replacement.jpg": "aloeR.jpg"}
         fixtures = ("fruits.jpg",)
     elif case == 12:
@@ -530,7 +533,7 @@ def main() -> int:
                 # path makes a real A→B→A interruption available to the UI test.
                 shutil.copyfile(handoff_sample, run / "fruits.jpg")
                 shutil.copyfile(handoff_sample, run / "foldback.jpg")
-            raw_source = sample_path if case == 13 else None
+            raw_source = sample_path if case in (13, 26) else None
             if raw_source:
                 shutil.copyfile(raw_source, run / "alias.ARW")
             source = run / name
@@ -558,8 +561,44 @@ def main() -> int:
         os.environ["TEMP"] = str(run)
         os.environ["TMP"] = str(run)
         log = run / "Logs/Qiewer.log"
+        commit_event = None
+        if case == 24:
+            gui.kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            gui.kernel32.CreateEventW.restype = wintypes.HANDLE
+            name = f"Local\\QiewerPr67SlowCommit-{os.getpid()}-{time.monotonic_ns()}"
+            commit_event = gui.kernel32.CreateEventW(None, True, False, name)
+            if not commit_event: raise ctypes.WinError()
+            os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT"] = name
+            os.environ["QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS"] = "65000"
         with viewer(exe, source) as (process, hwnd):
             time.sleep(2)
+            if case == 24:
+                result = gui.ULONG_PTR()
+                if not gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, case, 0,
+                        gui.SMTO_ABORTIFHUNG, 10000, ctypes.byref(result)) or result.value:
+                    raise AssertionError("long production commit could not start")
+                if gui.kernel32.WaitForSingleObject(commit_event, 15000) != 0:
+                    raise AssertionError("actual original-moved journal event was not signalled")
+                close_started = time.monotonic()
+                if not gui.user32.PostMessageW(hwnd, gui.WM_CLOSE, 0, 0): raise ctypes.WinError()
+                # Observe beyond the previous 62 second termination window. The
+                # original process handle remains owned by this bounded test.
+                time.sleep(63)
+                if process.poll() is not None:
+                    raise AssertionError(f"Viewer exited during dangerous commit after {time.monotonic()-close_started:.2f}s")
+                process.wait(timeout=30)
+                text = log.read_text(encoding="utf-8", errors="replace")
+                if process.returncode != 0 or "COMPLETE committed=1" not in text or "active=0" not in text:
+                    raise AssertionError("long commit/close did not finish safely: " + text[-6000:])
+                if not (run / "slow-original.png").is_file() or (run / "slow-stage.png").exists():
+                    raise AssertionError("production commit did not publish complete source")
+                from PIL import Image
+                with Image.open(run / "slow-original.png") as image: image.load()
+                gui.kernel32.CloseHandle(commit_event)
+                os.environ.pop("QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_EVENT", None)
+                os.environ.pop("QIEWER_TEST_REPLACE_AFTER_ORIGINAL_MOVED_DELAY_MS", None)
+                print(f"PASS case=24 actual source displacement + WM_CLOSE + 63s alive; normal exit {time.monotonic()-close_started:.2f}s")
+                continue
             if structured_case:
                 with _structured_metrics_sampler(process, hwnd, structured_kind) as metrics_state:
                     entry_case = 18 if structured_kind == "psd" else 19
@@ -568,6 +607,18 @@ def main() -> int:
                     entry_observation = _observe_structured(
                         process, log, structured_kind, STRUCTURED_OBSERVE_SECONDS,
                         metrics_state, entry_start_index)
+                    if case == 25:
+                        result = gui.ULONG_PTR()
+                        if not entry_request["sent"] or entry_request["return_code"] != 0:
+                            raise AssertionError("PSD production entry failed before save sequence")
+                        ok = gui.user32.SendMessageTimeoutW(hwnd, CONTROLLED_TEST_MESSAGE, 25, 0,
+                            gui.SMTO_ABORTIFHUNG, 120000, ctypes.byref(result))
+                        text = _read_log(log)
+                        evidence = [line for line in text.splitlines() if "controlled_save_sequence_complete" in line]
+                        if not ok or result.value or not any("failures=0" in line and "exit_saved_closed=1" in line for line in evidence):
+                            raise AssertionError(f"PSD actual save sequence failed result={result.value}: " + "\n".join(evidence))
+                        print(f"PASS case=25 actual Ctrl+S twice, save-copy/source/alias refusal, external conflict, reopen and exit-save; copy={source}")
+                        continue
                     sequence_request = sequence_observation = None
                     if case == 21:
                         sequence_start_index = len(metrics_state["samples"])
@@ -631,7 +682,7 @@ def main() -> int:
 
             result = gui.ULONG_PTR()
             started = time.monotonic()
-            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22) else 30000
+            message_timeout_ms = 60000 if case in (11, 12, 13, 14, 22, 23, 26) else 30000
 
             def execute():
                 if not gui.user32.SendMessageTimeoutW(
@@ -668,7 +719,7 @@ def main() -> int:
                     if not any(f"[{tag}]" in line and "PASS " in line and
                                assertion in line for line in text.splitlines()):
                         raise AssertionError(f"real Native fixture did not exercise: {assertion}")
-            tested_sample = "alias.ARW+alias.jpg" if case == 13 else name
+            tested_sample = "alias.ARW+alias.jpg" if case in (13, 26) else name
             print(f"PASS case={case} real_sample={tested_sample} elapsed={time.monotonic() - started:.3f}s")
         print(f"PASS test-created Viewer exited; artifacts={run}")
     return structured_status

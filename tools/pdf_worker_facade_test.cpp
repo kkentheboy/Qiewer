@@ -590,6 +590,96 @@ bool TestPdfInProcessTimeoutAndReset(const std::filesystem::path& path) {
     std::wcout << L"PASS: PDF in-process timeout/reset/reopen; timeoutMs=" << elapsed << L"\n";
     return true;
 }
+
+bool TestPdfFallbackWaitingCancellation(const std::filesystem::path& path) {
+    ScopedEnvironment controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironment delay(L"QIEWER_PDF_TEST_FALLBACK_OPEN_DELAY_MS", L"1500");
+    ScopedEnvironment worker(L"QIEWER_PDF_WORKER", nullptr);
+    const std::wstring eventName =
+        L"Local\\QiewerPdfFallbackOpenStarted_" +
+        std::to_wstring(GetCurrentProcessId());
+    ScopedEnvironment eventEnvironment(
+        L"QIEWER_PDF_TEST_FALLBACK_OPEN_STARTED_EVENT", eventName.c_str());
+    if (!controlled.ok() || !delay.ok() || !worker.ok() || !eventEnvironment.ok()) return false;
+
+    HANDLE started = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+    if (!started) return false;
+
+    std::wstring error;
+    auto session = fasticc::PdfDocumentSession::Open(path.wstring(), error);
+    if (!session) {
+        CloseHandle(started);
+        return false;
+    }
+    const std::uint32_t initialPageCount = session->PageCount();
+    if (initialPageCount == 0u ||
+        !SetEnvironmentVariableW(L"QIEWER_PDF_WORKER", L"0")) {
+        CloseHandle(started);
+        return false;
+    }
+
+    std::atomic<bool> openerOk{false};
+    std::atomic<bool> waiterOk{false};
+    std::atomic<bool> waiterCancel{false};
+    std::atomic<std::uint32_t> waiterPolls{0u};
+    std::atomic<long long> waiterElapsedMs{-1};
+    fasticc::PdfPageDescriptor openerDescriptor;
+    fasticc::PdfPageDescriptor waiterDescriptor;
+    std::wstring openerError;
+    std::wstring waiterError;
+
+    std::thread opener([&]() {
+        openerOk.store(session->PageDescriptor(
+            0u, openerDescriptor, openerError,
+            fasticc::PdfCancellationProbe{}, true), std::memory_order_release);
+    });
+    const DWORD openSignal = WaitForSingleObject(started, 5000u);
+    if (openSignal != WAIT_OBJECT_0) {
+        if (opener.joinable()) opener.join();
+        CloseHandle(started);
+        return false;
+    }
+
+    const auto waiterStarted = std::chrono::steady_clock::now();
+    std::thread waiter([&]() {
+        const fasticc::PdfCancellationProbe probe([&]() {
+            // PageCount intentionally re-enters the session while the probe
+            // is running. EnsureFallback must invoke it outside fallbackMutex.
+            (void)session->PageCount();
+            waiterPolls.fetch_add(1u, std::memory_order_relaxed);
+            return waiterCancel.load(std::memory_order_relaxed);
+        });
+        waiterOk.store(session->PageDescriptor(
+            0u, waiterDescriptor, waiterError, probe, true), std::memory_order_release);
+        waiterElapsedMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - waiterStarted).count(),
+            std::memory_order_release);
+    });
+
+    const auto pollDeadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(750);
+    while (waiterPolls.load(std::memory_order_relaxed) == 0u &&
+        std::chrono::steady_clock::now() < pollDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    waiterCancel.store(true, std::memory_order_release);
+    if (waiter.joinable()) waiter.join();
+    if (opener.joinable()) opener.join();
+    const auto waiterElapsed = waiterElapsedMs.load(std::memory_order_acquire);
+    CloseHandle(started);
+
+    const bool passed = waiterPolls.load(std::memory_order_relaxed) != 0u &&
+        !waiterOk.load(std::memory_order_acquire) &&
+        waiterDescriptor.widthDip == 0.0f &&
+        waiterError.find(L"取消") != std::wstring::npos &&
+        openerOk.load(std::memory_order_acquire) && openerDescriptor.Valid() &&
+        session->PageCount() == initialPageCount && waiterElapsed < 1000;
+    if (passed) {
+        std::wcout << L"PASS: PDF fallback waiter cancellation/probe re-entry; elapsed="
+                   << waiterElapsed << L"ms\n";
+    }
+    return passed;
+}
 }
 int wmain(int argc, wchar_t** argv) {
     const auto artifacts=std::filesystem::current_path()/L"test_artifacts"/L"pdf_facade";
@@ -612,6 +702,8 @@ int wmain(int argc, wchar_t** argv) {
         return Fail(L"B5 PDF short-return reuse failed");
     if (!TestFreshWorkerOpenAndLateRelease(artifacts/L"qiewer_pdf_replaced.pdf"))
         return Fail(L"PDF worker fresh open / release failed");
+    if (!TestPdfFallbackWaitingCancellation(navigation))
+        return Fail(L"PDF fallback waiting cancellation failed");
     const auto lifecycle = artifacts / L"qiewer_pdf_lifecycle.pdf";
     if (!WriteFixture(lifecycle, 96u, 1200u, 900u) ||
         !TestPdfCancellationLifecycle(lifecycle, artifacts, false) ||

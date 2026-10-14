@@ -2389,6 +2389,54 @@ HRESULT SetStringValue(HKEY root, const wchar_t* subkey, const wchar_t* name,
     return written == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(written);
 }
 
+HRESULT DeleteStringValueIfOwned(HKEY root, const wchar_t* subkey, const wchar_t* name,
+                                 const std::wstring& expected,
+                                 bool* matched = nullptr, bool removeValue = true) noexcept {
+    if (matched) *matched = false;
+    if (expected.empty()) return S_OK;
+    HKEY key = nullptr;
+    const LSTATUS opened = RegOpenKeyExW(root, subkey, 0u,
+        KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    if (opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND) return S_OK;
+    if (opened != ERROR_SUCCESS) return HRESULT_FROM_WIN32(opened);
+
+    DWORD type = 0u;
+    DWORD bytes = 0u;
+    LSTATUS status = RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes);
+    if (status == ERROR_FILE_NOT_FOUND) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+    if (status != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        bytes == 0u || bytes % sizeof(wchar_t) != 0u) {
+        RegCloseKey(key);
+        return status == ERROR_SUCCESS ? S_OK : HRESULT_FROM_WIN32(status);
+    }
+    std::vector<wchar_t> value(bytes / sizeof(wchar_t), L'\0');
+    status = RegQueryValueExW(key, name, nullptr, &type,
+        reinterpret_cast<LPBYTE>(value.data()), &bytes);
+    if (status != ERROR_SUCCESS) {
+        RegCloseKey(key);
+        return HRESULT_FROM_WIN32(status);
+    }
+    if (value.empty() || value.back() != L'\0' ||
+        _wcsicmp(value.data(), expected.c_str()) != 0) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+
+    if (matched) *matched = true;
+    if (!removeValue) {
+        RegCloseKey(key);
+        return S_OK;
+    }
+
+    const LSTATUS deleted = RegDeleteValueW(key, name);
+    RegCloseKey(key);
+    if (deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND) return S_OK;
+    return HRESULT_FROM_WIN32(deleted);
+}
+
 HRESULT RegisterClass() noexcept {
     const std::wstring path = ModulePath();
     if (path.empty()) return HRESULT_FROM_WIN32(GetLastError());
@@ -2404,9 +2452,27 @@ HRESULT RegisterClass() noexcept {
 }
 
 HRESULT UnregisterClass() noexcept {
-    const LSTATUS status = RegDeleteTreeW(HKEY_CURRENT_USER, kClassKey);
-    return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND
-        ? S_OK : HRESULT_FROM_WIN32(status);
+    const std::wstring modulePath = ModulePath();
+    if (modulePath.empty()) return S_OK;
+    const std::wstring inproc = std::wstring(kClassKey) + L"\\InprocServer32";
+    bool moduleOwned = false;
+    HRESULT current = DeleteStringValueIfOwned(HKEY_CURRENT_USER, inproc.c_str(), nullptr,
+        modulePath, &moduleOwned, false);
+    if (FAILED(current) || !moduleOwned) return current;
+
+    HRESULT result = DeleteStringValueIfOwned(HKEY_CURRENT_USER, kClassKey, nullptr,
+        L"Qiewer Color Managed Raster Thumbnail Provider");
+    current = DeleteStringValueIfOwned(HKEY_CURRENT_USER, inproc.c_str(), L"ThreadingModel",
+        L"Apartment");
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    current = DeleteStringValueIfOwned(HKEY_CURRENT_USER, kClassKey, L"Version", kVersion);
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    if (FAILED(result)) return result;
+    // Keep the module default as the final known Qiewer field removed.
+    current = DeleteStringValueIfOwned(HKEY_CURRENT_USER, inproc.c_str(), nullptr,
+        modulePath);
+    if (SUCCEEDED(result) && FAILED(current)) result = current;
+    return result;
 }
 
 class Provider final : public IThumbnailProvider, public IInitializeWithStream, public IInitializeWithFile {

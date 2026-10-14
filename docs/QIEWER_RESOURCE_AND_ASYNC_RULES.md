@@ -221,6 +221,51 @@ before refreshing presentation. A newly created lease remains local until the
 refresh returns and the owner confirms the request/drain is still active;
 reentrant completion must not resurrect a retired lease or replace a newer one.
 
+Disk-backed Undo now creates an independent physical copy under a source
+read lease that denies concurrent writable/delete handles; it never uses a
+hard link as a recovery checkpoint. On restoration from any volume, the
+checkpoint is copied to a new sibling staging path, checked, and published
+through the file-commit authority. Failure retains the original pathname
+and the checkpoint; a missing committed source identity blocks restoration
+into an existing destination.
+
+Deleted-file Ctrl+Z uses independent, handle-copied checkpoints and publishes
+each recovered member by a no-overwrite rename of its staged file object. It
+never hardlinks a recovered file to its checkpoint or path-deletes already
+restored members during a later failure. Partially restored members retain
+their committed File IDs for in-process retry; if a result is stale or
+undeliverable, remaining checkpoints are retained and paths logged. Conversion
+Undo removes its generated output only through a DELETE handle matching the
+captured committed identity. These guards do not constitute a crash-recoverable
+journal: after process failure, recovery may still require manual identification.
+
+Deleted-file Undo recovery records now retain an explicit unresolved state.
+History eviction and stale UI cleanup log but do not delete unknown/partially
+restored recovery copies; only a fully verified restoration can consume them.
+
+PDF fallback initialization now runs outside its state mutex, while a
+per-session condition-variable gate serializes successful initialization.
+Same-thread recursive fallback initialization fails closed instead of
+deadlocking. Native concurrent and reentrant PDF tests remain required
+before T09 is considered fully verified.
+
+Safety boundaries still needing native Windows closure: ordinary JPG/RAW
+deletion checks identities but submits pathnames to `SHFileOperationW`, so a
+last-moment path replacement remains possible. The Split object-bound staging
+path protects against that replacement but gives Shell a staging pathname,
+which is not the original Recycle Bin restore location. Neither route may be
+reported as fully race-free and native-Restore-correct until the two properties
+are demonstrated together. The shutdown watchdog no longer forcibly terminates the host after its
+diagnostic deadline: I/O that remains blocked may delay program exit.
+Atomic new-transaction admission and durable crash journals still require
+separate implementation before shutdown is considered fully safe.
+
+PSD Save Copy publishes only a new name and rejects existing targets (including
+source aliases). PSD Ctrl+S now rejects adopting a post-publication pathname
+whose File ID does not match the staged PSD. The current PSD in-place
+ReplaceFileW/fallback publication still lacks an expected-File-ID CAS and needs
+a separate recoverable publication protocol and production race tests.
+
 Publication captures committed file identity from the owned staging file's
 open handle, rather than adopting a later file at the destination path.
 Recipe undo boundaries retain that identity. If another writer replaced the
@@ -708,3 +753,79 @@ Render-to-raster uses the ordinary deferred editor-entry intent. The existing
 initial-path resolver pending state prevents old-frame housekeeping from
 consuming it; accepted resolve failure or target-open rejection retires it.
 Target presentation consumes it through the ordinary entry/eligibility checks.
+
+
+### File publication, recovery and close responsibility (PR67)
+
+Ordinary disk history and deleted-asset Undo remain owned by ViewerApp's existing
+history records; raster Session/recipe/workspace, PSD and AI retain their existing
+business owners. FileCommitTransaction performs physical execution only. The
+creating codec carries the actual prepared object identity through verification
+and publication. ReplaceOriginalFile, SaveImageToChosenPath and ConfirmCompression
+must not authorize a fresh object by querying its mutable temporary pathname.
+Failed preparation/cancellation cleans only a matching owned stage. Uncertain
+publication preserves its recovery path and diagnostic, including a successful
+publication whose recovery cleanup did not finish.
+
+CreateUndoCheckpoint copies the same protected source handle to an independent
+object and flushes a versioned mapping before returning success. Ordinary
+EditSnapshot and DeletedAssetUndoRecord retain the checkpoint's creator identity.
+Both Undo paths validate that version through the protected restore handle.
+History eviction, navigation and close retain unfulfilled recovery objects rather
+than deleting the last copy by pathname, age, process id or memory budget.
+Failed Recipe completion may release a checkpoint only when the source still
+matches its captured version. Deleted-asset record retirement releases its
+checkpoints only after every restored target matches its committed identity;
+partial preparation, uncertain failure and history eviction retain the maps.
+DeleteUndoCheckpoint requires the captured checkpoint identity and validates the
+mapping through the same protected mapping handle.
+
+Replace/recycle journals identify original, prepared and recovery objects and
+transaction phases. Each phase appends and flushes a complete framed record;
+discovery uses the last complete frame after an interrupted append and checks
+the actual original/prepared/recovery objects before classifying the phase.
+ReplaceSource refuses readonly originals, multiple hardlinks, non-default ADS,
+reparse objects, and owner/DACL differences before moving any original object.
+Independent checkpoint/recovery copies apply the same metadata checks before
+copying bytes; unsupported ADS, readonly sources, EFS, multiple links or inherited
+owner/DACL differences refuse safely and retain the source. This avoids presenting
+a default-stream-only or less protected copy as a complete checkpoint. Native EFS
+acceptance requires its own authorized environment and is not implied by these
+refusal checks. Time-preserving publication refreshes the same staged handle's
+version after SetFileTime so its journal describes the actual prepared object.
+Codec stream adapters borrow the exact creator handle for writes and native
+pixel verification; they own no Session or publication decision.
+DiscoverRecovery is a bounded read-only scan of the entered
+directory, its direct .qiewer_undo child and the existing fallback Undo location;
+it follows no reparse directory and does not replay mutations. The current folder
+scan ticket/generation controls presentation of these descriptions. ViewerApp's
+existing operation menu exposes original location, recovery path and diagnostics.
+Explicit recovery uses the existing deleted-Undo executor and close domain;
+RestoreRecoveredCheckpoint revalidates the exact protected record and object
+version before copying to an absent destination without overwrite. Legacy,
+malformed, unknown, mismatched or occupied records retain diagnostics and files.
+This is application file-copy recovery, not Explorer native Restore.
+
+FileCommitActivity registers dangerous raster save/compression/delete/Undo phases
+under fileCommitAdmissionMutex_, the same synchronization domain that closes
+admission. A registered operation retains its count until sensitive execution
+finishes. Shutdown watchdog deadlines remain diagnostic and never authorize
+termination of the host. Delete and deleted-Undo results use UiPayloadMailbox:
+failed posts remain owned, stale results retain physical recovery obligations,
+and CloseAndTake drains posted-but-undispatched payloads before owner teardown.
+Late producers rejected by a closed mailbox preserve their durable recovery
+records. No transport id creates request or generation authority.
+
+The native recycle adapter currently fails closed with T05 BLOCKED before any
+Shell mutation, per the explicitly selected product boundary. Ordinary, thumbnail,
+Compare, Split and conversion/compression source cleanup retain source files.
+Empty or incomplete member lists also fail. Project-local callback simulations
+exercise exact-object staging and partial/uncertain outcomes; they do not establish
+native recycle naming/location/Restore behavior. That boundary needs isolated
+system verification before native submission can be enabled.
+
+PDF fallback initialization retains its existing per-session mutex/opener state.
+Waiting callers check their own cancellation on bounded wakeups, invoking probes
+outside the mutex so PageCount re-entry cannot deadlock. Open/render/progress work
+remains outside the state lock; successful fallback/pageCount publication stays
+synchronized and failure permits retry.

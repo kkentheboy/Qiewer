@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import sys
 
+import subprocess
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CMAKE = ROOT / "CMakeLists.txt"
@@ -54,6 +56,8 @@ def main() -> int:
         for target in missing:
             print(f"  {target}")
         return 1
+    subprocess.run([sys.executable, str(ROOT / "tools/test_release_cleanup_safety_contract.py")],
+                   check=True, cwd=ROOT)
     print("RELEASE VALIDATION TARGET COVERAGE: PASS")
     return 0
 

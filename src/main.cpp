@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <winioctl.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>
@@ -24,6 +25,7 @@
 #pragma comment(lib, "imm32.lib")
 
 #include "settings.h"
+#include "file_handle_stream.h"
 #include "thumbnail_input_policy.h"
 #include "path_utils.h"
 #include "image_format_policy.h"
@@ -608,6 +610,7 @@ constexpr UINT kContextActualSize = 1106;
 constexpr UINT kContextFitToWindow = 1107;
 constexpr UINT kContextLastSessionImage = 1108;
 constexpr UINT kContextRefreshFolder = 1109;
+constexpr UINT kContextRecoveryRecords = 1140;
 constexpr UINT kContextFlipHorizontal = 1110;
 constexpr UINT kContextFlipVertical = 1111;
 constexpr UINT kContextCopyImage = 1112;
@@ -813,7 +816,17 @@ constexpr size_t kRawFastTailScanBytes = 12u * 1024u * 1024u;
 constexpr int kMinimumSequenceFps = 1;
 constexpr int kMaximumSequenceFps = 240;
 
+bool ControlledGuiValidationMode() noexcept;
+thread_local bool gControlledFileSafetyDialogCapture = false;
+thread_local bool gControlledFileSafetyRecoveryConsent = false;
+
 int ShowCenteredMessageBox(HWND owner, LPCWSTR text, LPCWSTR caption, UINT type) {
+    if (gControlledFileSafetyDialogCapture && ControlledGuiValidationMode()) {
+        fasticc::AppendDiagnosticLog(L"FILE_SAFETY_DIALOG", text ? text : L"");
+        if (gControlledFileSafetyRecoveryConsent && caption &&
+            wcscmp(caption, L"Qiewer 文件恢复") == 0 && (type & MB_TYPEMASK) == MB_YESNO) return IDYES;
+        return (type & MB_TYPEMASK) == MB_OK ? IDOK : IDCANCEL;
+    }
     return fasticc::ShowCenteredMessageBox(owner, text, caption, type);
 }
 
@@ -980,6 +993,7 @@ struct FolderScanAsyncResult {
     bool thumbnailRecursiveSearch = false;
     std::wstring thumbnailSearchQuery;
     fasticc::FolderScanSnapshot snapshot;
+    std::vector<fasticc::FileCommitRecoveryRecord> recoveryRecords;
     std::vector<std::wstring> thumbnailDirectories;
     std::vector<ThumbnailFolderTreeLevel> thumbnailTreeLevels;
     // Derived indexes are built on the scan worker so a very large directory
@@ -1302,6 +1316,7 @@ struct CompressionAsyncResult {
     std::shared_ptr<DecodedImage> preview;
     std::uint64_t sourceBytes = 0u;
     FileIdentityRecord sourceIdentity{};
+    FileIdentityRecord stagedIdentity{};
     std::uint64_t compressedBytes = 0u;
     int jpegQuality = 0;
     int pngQuality = 0;
@@ -1664,6 +1679,7 @@ struct EditSnapshot {
     std::shared_ptr<DecodedImage> recipeSource;
     fasticc::EditRecipe recipe;
     std::wstring backupPath;
+    FileIdentityRecord backupIdentity{};
     std::wstring originalPath;
     std::wstring replacementPath;
     bool removeReplacementOnUndo = false;
@@ -1677,9 +1693,12 @@ struct DeletedAssetUndoRecord {
     std::uint64_t actionSequence = 0u;
     std::wstring displayPath;
     bool wasCurrentNormalPhoto = false;
-    // original path -> private undo checkpoint. Checkpoints are hard links on
-    // supporting local filesystems and bounded copies otherwise.
+    // Original path -> independent checkpoint.
     std::vector<std::pair<std::wstring, std::wstring>> files;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> backupIdentities;
+    std::vector<std::pair<std::wstring, FileIdentityRecord>> restoredIdentities;
+    bool unresolvedRecovery = false;
+    std::optional<fasticc::FileCommitRecoveryRecord> discoveredRecovery;
 };
 
 enum class DeleteVisualState : std::uint8_t {
@@ -1742,6 +1761,7 @@ struct DeletePhotoAsyncResult {
     std::uint64_t generation = 0u;
     bool success = false;
     bool fromComparePane = false;
+    bool recycleAttempted = false;
     int comparePane = -1;
     CompareRole compareRole = CompareRole::Original;
     std::wstring displayPath;
@@ -1921,17 +1941,24 @@ bool QueryFileQuickFingerprint(const std::wstring& path, std::uint64_t& fingerpr
 
 class FileCommitActivity final {
 public:
-    explicit FileCommitActivity(std::atomic<unsigned int>& counter) noexcept
+    FileCommitActivity(std::atomic<unsigned int>& counter,
+        std::atomic_bool& closing, std::mutex& admission) noexcept
         : counter_(counter) {
+        // New commits and closing admission share one synchronization domain.
+        std::lock_guard<std::mutex> lock(admission);
+        if (closing.load(std::memory_order_acquire)) return;
         counter_.fetch_add(1u, std::memory_order_acq_rel);
+        allowed_ = true;
     }
     ~FileCommitActivity() {
-        counter_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (allowed_) counter_.fetch_sub(1u, std::memory_order_acq_rel);
     }
+    bool Allowed() const noexcept { return allowed_; }
     FileCommitActivity(const FileCommitActivity&) = delete;
     FileCommitActivity& operator=(const FileCommitActivity&) = delete;
 private:
     std::atomic<unsigned int>& counter_;
+    bool allowed_ = false;
 };
 
 
@@ -5106,115 +5133,66 @@ bool StripAllJpegIccBlocks(const std::vector<BYTE>& bytes, std::vector<BYTE>& sa
 }
 
 
-bool StripAllJpegIccBlocksFileInPlace(const std::wstring& path) {
-    std::ifstream input(std::filesystem::path(path), std::ios::binary);
-    if (!input) return false;
-    BYTE soi[2]{};
-    input.read(reinterpret_cast<char*>(soi), 2);
-    if (!input || soi[0] != 0xFF || soi[1] != 0xD8) return false;
-
-    const std::filesystem::path temp = std::filesystem::path(path).parent_path() /
-        (L".qiewer_iccstrip_" + CreateUniqueTempToken() + L".tmp");
-    std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-    if (!output) return false;
-    output.write(reinterpret_cast<const char*>(soi), 2);
-    bool removed = false;
-    bool valid = true;
-
-    const auto copyRemaining = [&]() {
-        std::vector<char> buffer(1024u * 1024u);
-        while (input) {
-            input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-            const std::streamsize got = input.gcount();
-            if (got > 0) output.write(buffer.data(), got);
-        }
-        return input.eof() && output.good();
+bool StripAllJpegIccBlocksFileInPlace(const std::wstring& path,
+    const FileIdentityRecord* expected = nullptr, FileIdentityRecord* finished = nullptr) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    struct CloseFile {
+        HANDLE file; FileIdentityRecord* finished;
+        ~CloseFile() { if (finished) *finished = fasticc::QueryFileHandleIdentity(file); CloseHandle(file); }
+    } owned{file, finished};
+    const auto identity = fasticc::QueryFileHandleIdentity(file);
+    if (!identity.valid || !identity.hasStableFileId ||
+        (expected && !SameFileIdentity(*expected, identity))) return false;
+    const auto readAt = [&](std::uint64_t offset, void* bytes, DWORD count) {
+        LARGE_INTEGER position{}; position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD actual = 0u;
+        return SetFilePointerEx(file, position, nullptr, FILE_BEGIN) &&
+            ReadFile(file, bytes, count, &actual, nullptr) && actual == count;
     };
-
-    while (valid && input) {
-        int first = input.get();
-        if (first == EOF) break;
-        if (first != 0xFF) { valid = false; break; }
-        std::vector<BYTE> prefix;
-        prefix.push_back(0xFF);
-        int marker = input.get();
-        while (marker == 0xFF) {
-            prefix.push_back(0xFF);
-            marker = input.get();
-        }
-        if (marker == EOF || marker == 0x00) { valid = false; break; }
-        prefix.push_back(static_cast<BYTE>(marker));
-
-        const bool standalone = marker == 0xD8 || marker == 0xD9 || marker == 0x01 ||
-            (marker >= 0xD0 && marker <= 0xD7);
-        if (standalone) {
-            output.write(reinterpret_cast<const char*>(prefix.data()),
-                static_cast<std::streamsize>(prefix.size()));
-            if (marker == 0xD9) break;
-            continue;
-        }
-
-        BYTE lengthBytes[2]{};
-        input.read(reinterpret_cast<char*>(lengthBytes), 2);
-        if (!input) { valid = false; break; }
-        const unsigned int segmentLength =
-            (static_cast<unsigned int>(lengthBytes[0]) << 8u) |
-            static_cast<unsigned int>(lengthBytes[1]);
-        if (segmentLength < 2u) { valid = false; break; }
-        const std::size_t payloadLength = segmentLength - 2u;
-        std::vector<BYTE> payload;
-        try { payload.resize(payloadLength); }
-        catch (...) { valid = false; break; }
-        if (payloadLength > 0u) {
-            input.read(reinterpret_cast<char*>(payload.data()),
-                static_cast<std::streamsize>(payload.size()));
-            if (!input) { valid = false; break; }
-        }
-
-        constexpr char kIccTag[] = "ICC_PROFILE\0";
-        const bool icc = marker == 0xE2 && payload.size() >= sizeof(kIccTag) - 1u &&
-            std::memcmp(payload.data(), kIccTag, sizeof(kIccTag) - 1u) == 0;
-        if (icc) {
-            removed = true;
-        } else {
-            output.write(reinterpret_cast<const char*>(prefix.data()),
-                static_cast<std::streamsize>(prefix.size()));
-            output.write(reinterpret_cast<const char*>(lengthBytes), 2);
-            if (!payload.empty()) {
-                output.write(reinterpret_cast<const char*>(payload.data()),
-                    static_cast<std::streamsize>(payload.size()));
-            }
-        }
-
-        if (marker == 0xDA) {
-            // After Start Of Scan marker bytes may contain 0xFF escapes/restart
-            // markers; they are opaque compressed data and must be streamed verbatim.
-            valid = copyRemaining();
-            break;
+    BYTE signature[2]{};
+    if (identity.fileSize < 2u || !readAt(0u, signature, 2u) || signature[0] != 0xff || signature[1] != 0xd8) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keep{{0u, 2u}};
+    std::uint64_t position = 2u;
+    bool removed = false, complete = false;
+    while (position < identity.fileSize) {
+        const auto begin = position;
+        BYTE marker = 0u;
+        if (!readAt(position++, &marker, 1u) || marker != 0xff) return false;
+        do { if (position >= identity.fileSize || !readAt(position++, &marker, 1u)) return false; } while (marker == 0xff);
+        if (marker == 0xda || marker == 0xd9) { keep.emplace_back(begin, identity.fileSize - begin); complete = true; break; }
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { keep.emplace_back(begin, position-begin); continue; }
+        BYTE length[2]{};
+        if (identity.fileSize-position < 2u || !readAt(position, length, 2u)) return false;
+        const std::uint64_t segment = (static_cast<unsigned>(length[0]) << 8u) | length[1];
+        if (segment < 2u || segment > identity.fileSize-position) return false;
+        BYTE tag[12]{};
+        const bool icc = marker == 0xe2 && segment >= sizeof(tag)+2u &&
+            readAt(position+2u, tag, sizeof(tag)) && std::memcmp(tag, "ICC_PROFILE\0", sizeof(tag)) == 0;
+        if (icc) removed = true; else keep.emplace_back(begin, position+segment-begin);
+        position += segment;
+    }
+    if (!complete) return false;
+    if (!removed) return true;
+    // Validate all segment boundaries before mutating this disposable exact
+    // stage. Compact forward through a bounded buffer; never rename a pathname.
+    std::vector<BYTE> buffer(1024u * 1024u);
+    std::uint64_t output = 0u;
+    for (const auto& range : keep) {
+        std::uint64_t consumed = 0u;
+        while (consumed < range.second) {
+            const auto count = static_cast<DWORD>(std::min<std::uint64_t>(buffer.size(), range.second-consumed));
+            if (!readAt(range.first+consumed, buffer.data(), count)) return false;
+            LARGE_INTEGER destination{}; destination.QuadPart = static_cast<LONGLONG>(output);
+            DWORD written = 0u;
+            if (!SetFilePointerEx(file, destination, nullptr, FILE_BEGIN) ||
+                !WriteFile(file, buffer.data(), count, &written, nullptr) || written != count) return false;
+            output += count; consumed += count;
         }
     }
-
-    output.flush();
-    valid = valid && output.good();
-    output.close();
-    input.close();
-    if (!valid) {
-        std::error_code error;
-        std::filesystem::remove(temp, error);
-        return false;
-    }
-    if (!removed) {
-        std::error_code error;
-        std::filesystem::remove(temp, error);
-        return true;
-    }
-    if (!MoveFileExW(temp.c_str(), path.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        std::error_code error;
-        std::filesystem::remove(temp, error);
-        return false;
-    }
-    return true;
+    LARGE_INTEGER end{}; end.QuadPart = static_cast<LONGLONG>(output);
+    return SetFilePointerEx(file, end, nullptr, FILE_BEGIN) && SetEndOfFile(file) && FlushFileBuffers(file);
 }
 
 bool BuildJpegWithoutIccFile(
@@ -5226,10 +5204,12 @@ bool BuildJpegWithoutIccFile(
     if (error || tempRoot.empty()) return false;
     const std::filesystem::path candidate = tempRoot /
         (L"qiewer_noicc_" + CreateUniqueTempToken() + L".jpg");
-    DeleteFileW(candidate.c_str());
-    if (!CopyFileW(path.c_str(), candidate.c_str(), FALSE)) return false;
-    if (!StripAllJpegIccBlocksFileInPlace(candidate.wstring())) {
-        DeleteFileW(candidate.c_str());
+    const auto sourceIdentity = QueryFileIdentity(path);
+    const auto copied = fasticc::FileCommitTransaction::RestoreCheckpointNew(path, candidate.wstring(), sourceIdentity);
+    if (!copied.committed) return false;
+    auto candidateIdentity = copied.committedIdentity;
+    if (!StripAllJpegIccBlocksFileInPlace(candidate.wstring(), &candidateIdentity, &candidateIdentity)) {
+        fasticc::FileCommitTransaction::DeleteOwnedFile(candidate.wstring(), candidateIdentity);
         return false;
     }
     sanitizedPath = candidate.wstring();
@@ -7072,7 +7052,10 @@ std::wstring BuildUniqueEditedPath(
 class ViewerApp {
 public:
     static int RunQuickCompressionCommandLine(const std::wstring& sourcePath);
-    static int RunPngCompressionWorker(const std::wstring& sourcePath, const std::wstring& outputPath);
+    static int RunPngCompressionWorker(
+        const std::wstring& sourcePath,
+        const std::wstring& outputPath,
+        std::uintptr_t resultMappingHandle = 0u);
     static int RunCustomPngBatchWorker(
         const std::wstring& rawPath,
         const std::wstring& outputPath,
@@ -7135,7 +7118,10 @@ public:
         ShutdownResourceBudgetOwners();
         progressiveDraftMailbox_.Close();
         explorerOrderMailbox_.Close();
-        shuttingDown_.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_);
+            shuttingDown_.store(true, std::memory_order_release);
+        }
         StopOwnerCompletionTimer();
         CloseN09AsyncMailboxes();
         if (aiElementEditWindow_ && IsWindow(aiElementEditWindow_)) {
@@ -7220,11 +7206,10 @@ public:
         splitDetectionMailbox_.Close();
         splitExportMailbox_.Close();
         if (!compressionPendingTemporaryPath_.empty()) {
-            DeleteFileW(compressionPendingTemporaryPath_.c_str());
             compressionPendingTemporaryPath_.clear();
         }
         if (!compression_.temporaryPath.empty()) {
-            DeleteFileW(compression_.temporaryPath.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(compression_.temporaryPath, compression_.stagedIdentity);
             compression_.temporaryPath.clear();
         }
         // The proxy can own an in-process Windows.Data.Pdf fallback.  Its
@@ -8635,6 +8620,11 @@ private:
                     if (wParam == 9u) return RunControlledEditorDetectionTests();
                     if (wParam == 10u) return RunControlledAsyncTerminalTests();
                     if (wParam == 22u) return RunControlledSplitTests();
+                    if (wParam == 23u) return RunControlledFileSafetyTests();
+                    if (wParam == 26u) return RunControlledPairedDeleteSafetyTests();
+                    if (wParam == 24u) return RunControlledLongCommitShutdownTest();
+                    if (wParam == 25u) return PsdQuickEditActive()
+                        ? qiewer::psdedit::RunControlledSaveSequence(psdQuickEditWindow_) : -1;
                     if (wParam == 11u) return RunControlledRestoreProductionTests();
                     if (wParam == 12u) return RunControlledSequenceQualityTests();
                     if (wParam == 13u) return RunControlledPrefetchAliasTests();
@@ -8804,10 +8794,12 @@ private:
                 }
                 return 0;
             case kMessageDeletePhotoReady:
-                HandleDeletePhotoReady(reinterpret_cast<DeletePhotoAsyncResult*>(lParam));
+                if (auto result = deletePhotoMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
+                    HandleDeletePhotoReady(result.release());
                 return 0;
             case kMessageDeletedAssetUndoReady:
-                HandleDeletedAssetUndoReady(reinterpret_cast<DeletedAssetUndoAsyncResult*>(lParam));
+                if (auto result = deletedAssetUndoMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
+                    HandleDeletedAssetUndoReady(result.release());
                 return 0;
             case kMessageExternalEditWatchReady:
                 if (auto result = externalEditWatchMailbox_.Take(static_cast<std::uintptr_t>(lParam))) {
@@ -10828,7 +10820,10 @@ private:
                     RememberCurrentPathForNextSession();
                     ClearTemporaryGroupOnFinalCloseIfNeeded();
                 }
-                shuttingDown_.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_);
+                    shuttingDown_.store(true, std::memory_order_release);
+                }
                 restorePreviewMailbox_.Close();
                 progressiveDraftMailbox_.Close();
                 explorerOrderMailbox_.Close();
@@ -20271,6 +20266,9 @@ void RefreshUiFeedbackTicker() {
                 return true;
             case kContextLastSessionImage:
                 OpenLastSessionImage();
+                return true;
+            case kContextRecoveryRecords:
+                ReviewRecoveryRecords();
                 return true;
             case kContextRefreshFolder:
                 RefreshCurrentFolder();
@@ -34273,6 +34271,14 @@ void RefreshUiFeedbackTicker() {
             }
             return;
         }
+        if (!result->thumbnailRecursiveSearch) {
+            discoveredRecoveryRecords_ = std::move(result->recoveryRecords);
+            for (const auto& record : discoveredRecoveryRecords_)
+                fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", record.originalPath + L" -> " +
+                    record.recoveryPath + L"; " + record.diagnostic);
+            if (!discoveredRecoveryRecords_.empty())
+                ShowToast(L"发现恢复记录，可在操作菜单中“检查恢复记录”；恢复文件保留。", 8000u);
+        }
         // Ingest only the current scan result; paint/cache lookup never probes files.
         for (const auto& item : result->normalizedFingerprints)
             folderBrowse_.UpsertFolderFingerprint(item.first, item.second);
@@ -35886,13 +35892,25 @@ void RefreshUiFeedbackTicker() {
     }
 
     void CloseN09AsyncMailboxes() {
+        auto deleted = deletePhotoMailbox_.CloseAndTake();
+        for (auto& entry : deleted) if (entry.second) {
+            std::wstring diagnostic;
+            if (entry.second->recycleAttempted)
+                PreserveDeleteRecoveryOnPartialRecycle(entry.second->undoRecord, diagnostic);
+            else DeleteDeletedAssetUndoRecord(entry.second->undoRecord);
+        }
+        auto restored = deletedAssetUndoMailbox_.CloseAndTake();
+        for (auto& entry : restored) if (entry.second) {
+            std::wstring diagnostic;
+            PreserveDeleteRecoveryOnPartialRecycle(entry.second->record, diagnostic);
+        }
         // Stop accepting first, then reclaim any result whose posted message
         // will never be dispatched. Compression/WebP payloads own staging
         // paths, so their cleanup must happen before the map is destroyed.
         auto compression = compressionMailbox_.CloseAndTake();
         for (auto& entry : compression) {
             if (entry.second && !entry.second->temporaryPath.empty()) {
-                DeleteFileW(entry.second->temporaryPath.c_str());
+                fasticc::FileCommitTransaction::DeleteOwnedFile(entry.second->temporaryPath, entry.second->stagedIdentity);
             }
         }
         auto webp = externalEditPrepareMailbox_.CloseAndTake();
@@ -46694,10 +46712,14 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& metadataSource = {},
         IWICImagingFactory* factory = nullptr,
         bool preservePngColorSemantics = false,
-        unsigned int densityDpi = 0u) {
+        unsigned int densityDpi = 0u,
+        FileIdentityRecord* encodedIdentity = nullptr) {
+        if (encodedIdentity) *encodedIdentity = {};
         if (!factory) {
             return E_FAIL;
         }
+        IStream* fileStream = nullptr;
+        HANDLE identityHandle = INVALID_HANDLE_VALUE;
         IWICStream* stream = nullptr;
         IWICBitmapEncoder* encoder = nullptr;
         IWICBitmapFrameEncode* frame = nullptr;
@@ -46730,7 +46752,18 @@ void RefreshUiFeedbackTicker() {
 
         HRESULT hr = factory->CreateStream(&stream);
         if (SUCCEEDED(hr)) {
-            hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+            hr = SHCreateStreamOnFileEx(path.c_str(),
+                STGM_READWRITE | STGM_SHARE_DENY_WRITE | STGM_FAILIFTHERE,
+                FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &fileStream);
+            if (SUCCEEDED(hr)) {
+                // Acquire while the creating stream pins the name. This handle
+                // follows the same object after releasing encoder write access.
+                identityHandle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (identityHandle == INVALID_HANDLE_VALUE) hr = HRESULT_FROM_WIN32(GetLastError());
+            }
+            if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(fileStream);
         }
         if (SUCCEEDED(hr)) {
             hr = factory->CreateEncoder(container, nullptr, &encoder);
@@ -46916,12 +46949,21 @@ void RefreshUiFeedbackTicker() {
             hr = encoder->Commit();
         }
 
+        if (SUCCEEDED(hr)) hr = fileStream->Commit(STGC_DEFAULT);
+        SafeRelease(frame);
+        SafeRelease(encoder);
+        SafeRelease(stream);
+        SafeRelease(fileStream);
+
         // WIC block copying can retain JPEG APP2 ICC chunks even when the query
         // writer cannot address them. Since the encoded pixels above are sRGB,
         // remove those chunks after commit without touching EXIF/XMP/IPTC or the
         // compressed scan. An untagged JPEG is interpreted as sRGB by Windows.
+        FileIdentityRecord stripIdentity{};
+        if (identityHandle != INVALID_HANDLE_VALUE)
+            stripIdentity = fasticc::QueryFileHandleIdentity(identityHandle);
         if (SUCCEEDED(hr) && IsEqualGUID(container, GUID_ContainerFormatJpeg) &&
-            !StripAllJpegIccBlocksFileInPlace(path)) {
+            !StripAllJpegIccBlocksFileInPlace(path, &stripIdentity)) {
             hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         }
 
@@ -46937,6 +46979,11 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(frame);
         SafeRelease(encoder);
         SafeRelease(stream);
+        if (identityHandle != INVALID_HANDLE_VALUE) {
+            const FileIdentityRecord owned = fasticc::QueryFileHandleIdentity(identityHandle);
+            if (encodedIdentity) *encodedIdentity = owned;
+            CloseHandle(identityHandle);
+        }
         return hr;
     }
 
@@ -46955,12 +47002,23 @@ void RefreshUiFeedbackTicker() {
         bool preserveTimes,
         std::wstring* errorMessage = nullptr,
         const FileIdentityRecord* expectedIdentity = nullptr,
-        FileIdentityRecord* committedIdentity = nullptr) {
-        FileCommitActivity commitActivity(activeFileCommitCount_);
+        FileIdentityRecord* committedIdentity = nullptr,
+        const FileIdentityRecord* expectedStaged = nullptr) {
+        if (!expectedStaged || !expectedStaged->valid || !expectedStaged->hasStableFileId) {
+            if (errorMessage) *errorMessage = L"缺少编码创建者的暂存身份，未覆盖源文件。";
+            return false;
+        }
+        FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+        if (!commitActivity.Allowed()) {
+            if (errorMessage) *errorMessage = L"关闭中，禁止开始新的原件提交。";
+            return false;
+        }
         const fasticc::FileCommitPublishResult result =
             fasticc::FileCommitTransaction::ReplaceSource(
-                original, temporary, expectedIdentity, preserveTimes);
+                original, temporary, expectedIdentity, preserveTimes, expectedStaged);
         if (!result.committed) {
+            if (result.recoveryPath.empty() && expectedStaged)
+                fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, *expectedStaged);
             if (errorMessage) {
                 *errorMessage = result.error;
             } else {
@@ -46969,6 +47027,10 @@ void RefreshUiFeedbackTicker() {
                 ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
             }
             return false;
+        }
+        if (!result.error.empty() || !result.recoveryPath.empty()) {
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", result.error + L" " + result.recoveryPath);
+            if (errorMessage) *errorMessage = result.error + L" " + result.recoveryPath;
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, original.c_str(), nullptr);
         if (committedIdentity) *committedIdentity = result.committedIdentity;
@@ -46994,16 +47056,16 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".tmp");
-        DeleteFileW(temporary.c_str());
+        FileIdentityRecord stagedIdentity{};
         const HRESULT hr = EncodeImageToFile(
             temporary,
             container,
             image,
             std::clamp(saveSettings.cropJpegQuality, 60, 100),
             ignoredBrokenIcc ? std::wstring{} : original,
-            factoryOverride);
+            factoryOverride, false, 0u, &stagedIdentity);
         if (FAILED(hr)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[192]{};
             swprintf_s(message, L"编码临时文件失败：0x%08X", static_cast<unsigned>(hr));
             if (errorMessage) *errorMessage = message;
@@ -47011,23 +47073,25 @@ void RefreshUiFeedbackTicker() {
         }
         if (!VerifySavedImageFile(
                 temporary, image.width, image.height, HasMeaningfulAlpha(image), &container, factoryOverride)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"临时保存文件重新解码校验失败，原文件未被替换。";
             return false;
         }
+        if (ControlledGuiValidationMode() && controlledPreparedFileHook_)
+            controlledPreparedFileHook_(temporary);
         if (shouldCancel && shouldCancel()) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存任务已被更新版本替代。";
             return false;
         }
         if (beginCommit && !beginCommit()) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存请求在提交前已取消。";
             return false;
         }
         return ReplaceOriginalFile(
             original, temporary, fasticc::policy::kPreserveFileTimesOnRotate,
-            errorMessage, expectedIdentity, committedIdentity);
+            errorMessage, expectedIdentity, committedIdentity, &stagedIdentity);
     }
 
     bool SaveImageOverOriginal(
@@ -47047,29 +47111,29 @@ void RefreshUiFeedbackTicker() {
             return false;
         }
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".tmp");
-        DeleteFileW(temporary.c_str());
+        FileIdentityRecord stagedIdentity{};
         const HRESULT hr = EncodeImageToFile(
             temporary,
             container,
             image,
             std::clamp(settings_.cropJpegQuality, 60, 100),
-            currentImage_ && currentImage_->ignoredBrokenIcc ? std::wstring{} : original);
+            currentImage_ && currentImage_->ignoredBrokenIcc ? std::wstring{} : original, wicFactory_, false, 0u, &stagedIdentity);
         if (FAILED(hr)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[160]{};
             swprintf_s(message, L"保存失败：0x%08X", static_cast<unsigned>(hr));
             ShowCenteredMessageBox(hwnd_, message, L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
         }
         if (!VerifySavedImageFile(temporary, image.width, image.height, HasMeaningfulAlpha(image), &container)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             ShowCenteredMessageBox(hwnd_, L"临时保存文件校验失败，原文件未被替换。",
                 L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
         }
         return ReplaceOriginalFile(
             original, temporary, fasticc::policy::kPreserveFileTimesOnRotate,
-            nullptr, expectedIdentity);
+            nullptr, expectedIdentity, nullptr, &stagedIdentity);
     }
 
     bool RotateCurrentJpegLosslessly(
@@ -47081,14 +47145,15 @@ void RefreshUiFeedbackTicker() {
         }
         const std::wstring original = files_[currentIndex_];
         const std::wstring temporary = BuildSiblingTemporaryPath(original, L".jpg");
-        const HRESULT hr = fasticc::RotateJpegLosslessly(original, temporary, clockwise);
+        FileIdentityRecord stagedIdentity{};
+        const HRESULT hr = fasticc::RotateJpegLosslessly(original, temporary, clockwise, &stagedIdentity);
         if (hr != S_OK) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             return false;
         }
         if (currentImage_ && currentImage_->ignoredBrokenIcc &&
-            !StripAllJpegIccBlocksFileInPlace(temporary)) {
-            DeleteFileW(temporary.c_str());
+            !StripAllJpegIccBlocksFileInPlace(temporary, &stagedIdentity, &stagedIdentity)) {
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             return false;
         }
         return ReplaceOriginalFile(
@@ -47096,7 +47161,7 @@ void RefreshUiFeedbackTicker() {
             temporary,
             fasticc::policy::kPreserveFileTimesOnRotate,
             nullptr,
-            expectedIdentity);
+            expectedIdentity, nullptr, &stagedIdentity);
     }
 
     void ApplyEditedImage(
@@ -48298,33 +48363,95 @@ void RefreshUiFeedbackTicker() {
         return {};
     }
 
-    static void DeleteUndoBackupFile(const std::wstring& backup) {
-        fasticc::FileCommitTransaction::DeleteUndoCheckpoint(backup);
+    FileIdentityRecord OwnedCheckpointIdentity(const std::wstring& backup) {
+        std::lock_guard<std::mutex> lock(checkpointIdentityMutex_);
+        const auto found = checkpointIdentities_.find(backup);
+        return found == checkpointIdentities_.end() ? FileIdentityRecord{} : found->second;
+    }
+
+    void DeleteUndoBackupFile(const std::wstring& backup) {
+        const auto owned = OwnedCheckpointIdentity(backup);
+        if (fasticc::FileCommitTransaction::DeleteUndoCheckpoint(backup, owned)) {
+            std::lock_guard<std::mutex> lock(checkpointIdentityMutex_);
+            checkpointIdentities_.erase(backup);
+        }
     }
 
     std::wstring CreateUndoBackup(
         const std::wstring& source,
         FileIdentityRecord* sourceIdentityAfterBackup = nullptr,
-        const FileIdentityRecord* expectedIdentityBeforeBackup = nullptr) {
+        const FileIdentityRecord* expectedIdentityBeforeBackup = nullptr,
+        const std::function<bool()>& shouldCancel = {}) {
         if (sourceIdentityAfterBackup) *sourceIdentityAfterBackup = {};
         const std::filesystem::path fallbackRoot =
             std::filesystem::path(fasticc::SettingsFilePath()).parent_path() / L"Undo";
         const fasticc::FileCommitBackupResult result =
             fasticc::FileCommitTransaction::CreateUndoCheckpoint(
-                source, fallbackRoot.wstring(), expectedIdentityBeforeBackup);
+                source, fallbackRoot.wstring(), expectedIdentityBeforeBackup, shouldCancel);
+        if (!result.Succeeded()) {
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", result.error + L" checkpoint=" +
+                result.backupPath + L" mapping=" + result.mappingPath);
+            return {};
+        }
         if (sourceIdentityAfterBackup) *sourceIdentityAfterBackup = result.sourceIdentity;
+        if (result.Succeeded()) {
+            std::lock_guard<std::mutex> lock(checkpointIdentityMutex_);
+            checkpointIdentities_[result.backupPath] = result.checkpointIdentity;
+        }
         return result.backupPath;
     }
 
+
     static void DeleteDeletedAssetUndoRecord(DeletedAssetUndoRecord& record) {
-        for (auto& entry : record.files) {
-            if (!entry.second.empty()) DeleteUndoBackupFile(entry.second);
-            entry.second.clear();
+        const bool confirmedRestored = !record.files.empty() &&
+            std::all_of(record.files.begin(), record.files.end(), [&](const auto& entry) {
+                const auto restored = std::find_if(record.restoredIdentities.begin(), record.restoredIdentities.end(),
+                    [&](const auto& item) { return item.first == entry.first; });
+                return restored != record.restoredIdentities.end() &&
+                    SameFileIdentity(restored->second, QueryFileIdentity(entry.first));
+            });
+        if (record.unresolvedRecovery || !confirmedRestored) {
+            // No UI/history cleanup may discharge an unconfirmed physical
+            // restore or partial Shell recycle obligation.
+            for (const auto& entry : record.files)
+                fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
+                    L"unresolved Undo retained checkpoint=" + entry.second +
+                    L"; original=" + entry.first);
+            record.files.clear();
+            record.backupIdentities.clear();
+            record.restoredIdentities.clear();
+            record.unresolvedRecovery = false;
+            return;
+        }
+        for (const auto& entry : record.files) {
+            const auto owned = std::find_if(record.backupIdentities.begin(),
+                record.backupIdentities.end(),
+                [&](const auto& item) { return item.first == entry.second; });
+            if (owned != record.backupIdentities.end())
+                fasticc::FileCommitTransaction::DeleteUndoCheckpoint(entry.second, owned->second);
         }
         record.files.clear();
+        record.backupIdentities.clear();
+        record.restoredIdentities.clear();
+        record.unresolvedRecovery = false;
         record.displayPath.clear();
         record.wasCurrentNormalPhoto = false;
         record.actionSequence = 0u;
+    }
+
+    static void PreserveDeleteRecoveryOnPartialRecycle(
+        DeletedAssetUndoRecord& record, std::wstring& error) {
+        // Pathname existence after SHFileOperation cannot prove the original
+        // object survived. Unknown/partial results retain all checkpoints.
+        if (record.files.empty()) return;
+        record.unresolvedRecovery = true;
+        error += L"\n\n回收结果未确认；独立备份已保留供人工恢复：";
+        for (const auto& entry : record.files) {
+            if (entry.second.empty()) continue;
+            error += L"\n" + entry.second;
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
+                L"original=" + entry.first + L"; checkpoint=" + entry.second);
+        }
     }
 
     void ClearDeletedAssetUndoHistory() {
@@ -48340,21 +48467,44 @@ void RefreshUiFeedbackTicker() {
         bool wasCurrentNormalPhoto,
         DeletedAssetUndoRecord& record,
         const FileIdentityRecord* expectedDisplayIdentity = nullptr,
-        std::vector<std::pair<std::wstring, FileIdentityRecord>>* identitiesAfterBackup = nullptr) {
+        std::vector<std::pair<std::wstring, FileIdentityRecord>>* identitiesAfterBackup = nullptr,
+        const std::function<bool()>& shouldCancel = {},
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>* capturedMembers = nullptr) {
         record = {};
         record.displayPath = displayPath;
         record.wasCurrentNormalPhoto = wasCurrentNormalPhoto;
         record.files.reserve(paths.size());
         for (const std::wstring& original : paths) {
-            if (original.empty() || GetFileAttributesW(original.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            if (original.empty() || GetFileAttributesW(original.c_str()) == INVALID_FILE_ATTRIBUTES ||
+                (shouldCancel && shouldCancel())) {
+                DeleteDeletedAssetUndoRecord(record);
+                return false;
+            }
+            const FileIdentityRecord* expected = expectedDisplayIdentity && SamePath(original, displayPath)
+                ? expectedDisplayIdentity : nullptr;
+            if (capturedMembers) {
+                const auto member = std::find_if(capturedMembers->begin(), capturedMembers->end(),
+                    [&](const auto& item) { return SamePath(item.first, original); });
+                if (member == capturedMembers->end() || !member->second.valid ||
+                    (expected && !SameFileIdentity(*expected, member->second))) {
+                    DeleteDeletedAssetUndoRecord(record);
+                    return false;
+                }
+                expected = &member->second;
+            }
             FileIdentityRecord afterBackup{};
-            const std::wstring backup = CreateUndoBackup(original, &afterBackup,
-                expectedDisplayIdentity && SamePath(original, displayPath) ? expectedDisplayIdentity : nullptr);
+            const std::wstring backup = CreateUndoBackup(original, &afterBackup, expected, shouldCancel);
             if (backup.empty()) {
                 DeleteDeletedAssetUndoRecord(record);
                 return false;
             }
             record.files.emplace_back(original, backup);
+            const FileIdentityRecord backupIdentity = OwnedCheckpointIdentity(backup);
+            if (!backupIdentity.valid || !backupIdentity.hasStableFileId) {
+                DeleteDeletedAssetUndoRecord(record);
+                return false;
+            }
+            record.backupIdentities.emplace_back(backup, backupIdentity);
             if (identitiesAfterBackup) identitiesAfterBackup->emplace_back(original, afterBackup);
         }
         if (record.files.empty()) {
@@ -48379,6 +48529,8 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool UndoLastDeletedAsset() {
+        while (auto result = deletedAssetUndoMailbox_.TakeOldest())
+            HandleDeletedAssetUndoReady(result.release());
         if (deletedAssetUndoBusy_ || deletedAssetUndoStack_.empty()) return false;
         DeletedAssetUndoRecord record = std::move(deletedAssetUndoStack_.back());
         deletedAssetUndoStack_.pop_back();
@@ -48395,15 +48547,23 @@ void RefreshUiFeedbackTicker() {
                     result->record = std::move(*pendingRecord);
                     fasticc::PrepareCurrentThreadCrashDiagnostics();
                     fasticc::ScopedTaskPriority priority(fasticc::TaskPriority::Background);
+                    FileCommitActivity commitActivity(
+                        activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
                     auto cancelled = [this, generation]() {
                         return shuttingDown_.load(std::memory_order_acquire) ||
                             deletedAssetUndoGeneration_.load(std::memory_order_acquire) != generation;
                     };
-                    if (cancelled()) {
-                        DeleteDeletedAssetUndoRecord(result->record);
-                        return;
-                    }
+                    if (!commitActivity.Allowed() || cancelled()) result->error = ERROR_CANCELLED;
                     for (const auto& entry : result->record.files) {
+                        if (result->error != ERROR_SUCCESS) break;
+                        const auto done = std::find_if(result->record.restoredIdentities.begin(),
+                            result->record.restoredIdentities.end(),
+                            [&](const auto& item) { return item.first == entry.first; });
+                        if (done != result->record.restoredIdentities.end()) {
+                            if (!SameFileIdentity(done->second, QueryFileIdentity(entry.first)))
+                                result->error = ERROR_INVALID_DATA;
+                            continue;
+                        }
                         if (entry.first.empty() || entry.second.empty() ||
                             GetFileAttributesW(entry.second.c_str()) == INVALID_FILE_ATTRIBUTES) {
                             result->error = ERROR_FILE_NOT_FOUND;
@@ -48421,48 +48581,53 @@ void RefreshUiFeedbackTicker() {
                             break;
                         }
                         if (cancelled()) {
-                            DeleteDeletedAssetUndoRecord(result->record);
-                            return;
+                            result->error = ERROR_CANCELLED;
+                            break;
                         }
                     }
-                    std::vector<std::wstring> restored;
                     if (result->error == ERROR_SUCCESS) {
-                        restored.reserve(result->record.files.size());
                         for (const auto& entry : result->record.files) {
+                            const auto done = std::find_if(result->record.restoredIdentities.begin(),
+                                result->record.restoredIdentities.end(),
+                                [&](const auto& item) { return item.first == entry.first; });
+                            if (done != result->record.restoredIdentities.end()) continue;
                             if (cancelled()) {
-                                for (const auto& path : restored) DeleteFileW(path.c_str());
-                                DeleteDeletedAssetUndoRecord(result->record);
-                                return;
-                            }
-                            bool ok = CreateHardLinkW(
-                                entry.first.c_str(), entry.second.c_str(), nullptr) != FALSE;
-                            if (!ok) {
-                                ok = CopyFileW(
-                                    entry.second.c_str(), entry.first.c_str(), TRUE) != FALSE;
-                            }
-                            if (!ok) {
-                                result->error = GetLastError();
+                                result->error = ERROR_CANCELLED;
                                 break;
                             }
-                            restored.push_back(entry.first);
+                            const auto owned = std::find_if(result->record.backupIdentities.begin(),
+                                result->record.backupIdentities.end(),
+                                [&](const auto& item) { return item.first == entry.second; });
+                            if (owned == result->record.backupIdentities.end()) {
+                                result->error = ERROR_INVALID_DATA;
+                                break;
+                            }
+                            const auto published = result->record.discoveredRecovery
+                                ? fasticc::FileCommitTransaction::RestoreRecoveredCheckpoint(
+                                    *result->record.discoveredRecovery, owned->second)
+                                : fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                                    entry.second, entry.first, owned->second);
+                            if (!published.committed || !published.committedIdentity.valid ||
+                                !published.committedIdentity.hasStableFileId) {
+                                result->error = published.errorCode != ERROR_SUCCESS
+                                    ? published.errorCode : ERROR_GEN_FAILURE;
+                                break;
+                            }
+                            result->record.restoredIdentities.emplace_back(
+                                entry.first, published.committedIdentity);
+                            result->record.unresolvedRecovery = true;
                         }
                     }
-                    if (restored.size() != result->record.files.size()) {
-                        for (const auto& path : restored) DeleteFileW(path.c_str());
-                    } else {
-                        result->success = true;
-                    }
-                    if (cancelled()) {
-                        DeleteDeletedAssetUndoRecord(result->record);
-                        return;
-                    }
+                    result->success = result->error == ERROR_SUCCESS &&
+                        result->record.restoredIdentities.size() == result->record.files.size();
+                    // Partial success retains all checkpoints; no path-based rollback.
                     const HWND owner = hwnd_;
-                    if (owner && IsWindow(owner) && PostMessageW(
-                            owner, kMessageDeletedAssetUndoReady, 0,
-                            reinterpret_cast<LPARAM>(result.get()))) {
-                        result.release();
-                    } else {
-                        DeleteDeletedAssetUndoRecord(result->record);
+                    const auto publication = deletedAssetUndoMailbox_.PublishRetained(std::move(result),
+                        [owner](std::uintptr_t id) { return owner && PostMessageW(
+                            owner, kMessageDeletedAssetUndoReady, 0, static_cast<LPARAM>(id)); });
+                    if (publication.id == 0u && result) {
+                        std::wstring diagnostic;
+                        PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
                     }
                 });
         } catch (...) {
@@ -48474,6 +48639,7 @@ void RefreshUiFeedbackTicker() {
             ShowToast(L"无法启动删除撤销任务");
             return false;
         }
+        ArmOwnerCompletionTimer();
         UpdateToolbarState();
         InvalidateImageViewport();
         return true;
@@ -48483,12 +48649,23 @@ void RefreshUiFeedbackTicker() {
         std::unique_ptr<DeletedAssetUndoAsyncResult> result(rawResult);
         if (!result) return;
         if (result->generation != deletedAssetUndoGeneration_.load()) {
-            DeleteDeletedAssetUndoRecord(result->record);
+            std::wstring diagnostic;
+            PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic);
             return;
         }
         deletedAssetUndoBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UndoRestore, result->generation);
+        if (result->success) {
+            for (const auto& item : result->record.restoredIdentities) {
+                if (!SameFileIdentity(item.second, QueryFileIdentity(item.first))) {
+                    result->success = false;
+                    result->error = ERROR_INVALID_DATA;
+                    break;
+                }
+            }
+        }
         if (!result->success) {
+            const bool partial = !result->record.restoredIdentities.empty();
             deletedAssetUndoStack_.push_back(std::move(result->record));
             if (!shuttingDown_.load()) {
                 std::wstring message;
@@ -48502,7 +48679,8 @@ void RefreshUiFeedbackTicker() {
                     message = L"无法恢复删除的文件，撤销已取消。错误代码：" +
                         std::to_wstring(static_cast<unsigned long>(result->error));
                 }
-                ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
+                if (partial) message += L"\n部分成员已恢复，剩余备份保留供重试。";
+                ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONWARNING);
             }
             UpdateToolbarState();
             InvalidateImageViewport();
@@ -48511,13 +48689,19 @@ void RefreshUiFeedbackTicker() {
         for (const auto& entry : result->record.files) {
             SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, entry.first.c_str(), nullptr);
             InvalidateCachedPath(entry.first);
-            DeleteUndoBackupFile(entry.second);
         }
-        result->record.files.clear();
-        ClearSnapshotDeque(redoStack_);
         std::wstring refreshTarget = result->record.wasCurrentNormalPhoto
             ? result->record.displayPath : CurrentSourcePath();
         if (refreshTarget.empty()) refreshTarget = result->record.displayPath;
+        result->record.unresolvedRecovery = false; // all published IDs verified
+        if (result->record.discoveredRecovery) {
+            // Explicit restart recovery keeps its independent evidence; only
+            // the validated transaction may discharge its mapping/journal.
+            result->record.files.clear();
+            result->record.backupIdentities.clear();
+        }
+        DeleteDeletedAssetUndoRecord(result->record);
+        ClearSnapshotDeque(redoStack_);
         if (!refreshTarget.empty()) {
             folderBrowse_.SetPendingFolderPath(refreshTarget);
             folderBrowse_.SetFolderRefreshInProgress(true);
@@ -48530,9 +48714,11 @@ void RefreshUiFeedbackTicker() {
         InvalidateImageViewport();
     }
 
-    static void DeleteSnapshotBackup(EditSnapshot& snapshot) {
+    void DeleteSnapshotBackup(EditSnapshot& snapshot) {
         if (!snapshot.backupPath.empty()) {
-            DeleteUndoBackupFile(snapshot.backupPath);
+            // History eviction/navigation/close cannot discharge a physical
+            // recovery responsibility. Discovery retains its durable mapping.
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", L"checkpoint retained=" + snapshot.backupPath);
             snapshot.backupPath.clear();
             snapshot.originalPath.clear();
         }
@@ -48665,6 +48851,7 @@ void RefreshUiFeedbackTicker() {
         }
         DeleteSnapshotBackup(undoStack_.back());
         undoStack_.back().backupPath = backup;
+        undoStack_.back().backupIdentity = OwnedCheckpointIdentity(backup);
         undoStack_.back().originalPath = original;
         undoStack_.back().committedIdentity = QueryFileIdentity(original);
         undoStack_.back().hasCommittedFingerprint = QueryFileQuickFingerprint(
@@ -48731,6 +48918,7 @@ void RefreshUiFeedbackTicker() {
             target->backupPath.clear();
         } else {
             target->backupPath = backup;
+            target->backupIdentity = OwnedCheckpointIdentity(backup);
         }
         target->originalPath = original;
         target->replacementPath = replacement;
@@ -48855,9 +49043,21 @@ void RefreshUiFeedbackTicker() {
             !snapshot.replacementPath.empty() && !snapshot.originalPath.empty();
         std::wstring restoredDiskPath;
         if (hasBackup || hasReplacement) {
-            FileCommitActivity commitActivity(activeFileCommitCount_);
+            FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+            if (!commitActivity.Allowed()) {
+                undoStack_.push_back(std::move(snapshot));
+                return;
+            }
             const std::wstring guardPath = hasReplacement
                 ? snapshot.replacementPath : snapshot.originalPath;
+            if (hasBackup && !snapshot.originalRemovedByCommit &&
+                !snapshot.committedIdentity.valid) {
+                undoStack_.push_back(std::move(snapshot));
+                ShowCenteredMessageBox(
+                    hwnd_, L"缺少原文件提交版本身份，无法安全覆盖恢复；撤销备份已保留。",
+                    L"Qiewer", MB_OK | MB_ICONWARNING);
+                return;
+            }
             bool externalChange = snapshot.committedIdentity.valid &&
                 !SameFileIdentity(snapshot.committedIdentity, QueryFileIdentity(
                     guardPath, fasticc::FileIdentityQuerySite::WriteBoundary));
@@ -48887,22 +49087,37 @@ void RefreshUiFeedbackTicker() {
             const bool restoreBackup = hasBackup &&
                 (!hasReplacement || snapshot.originalRemovedByCommit);
             if (restoreBackup) {
-                // Consume the backup by atomic replacement when possible. If format
-                // conversion removed the old source, MoveFileEx restores the hard-link
-                // checkpoint into the original pathname instead.
-                restored = ReplaceFileW(
-                    snapshot.originalPath.c_str(), snapshot.backupPath.c_str(), nullptr,
-                    REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != FALSE;
-                if (!restored) {
-                    restored = MoveFileExW(
-                        snapshot.backupPath.c_str(), snapshot.originalPath.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+                // Always restore through a fresh sibling file on the destination
+                // volume. Never let a cross-volume fallback truncate the existing
+                // original. The checkpoint is retained until the publish succeeds.
+                const std::wstring restoreStage =
+                    BuildSiblingTemporaryPath(snapshot.originalPath, L".undo");
+                // RestoreCheckpointNew copies the actual checkpoint HANDLE;
+                // reopening backupPath through CopyFileW reintroduced a path
+                // race even while another handle appeared protected.
+                const fasticc::FileCommitPublishResult prepared =
+                    fasticc::FileCommitTransaction::RestoreCheckpointNew(
+                        snapshot.backupPath, restoreStage, snapshot.backupIdentity);
+                restored = prepared.committed &&
+                    prepared.committedIdentity.valid &&
+                    prepared.committedIdentity.hasStableFileId;
+                DWORD error = prepared.errorCode;
+                if (restored) {
+                    const fasticc::FileCommitPublishResult published =
+                        snapshot.originalRemovedByCommit
+                            ? fasticc::FileCommitTransaction::PublishNew(
+                                restoreStage, snapshot.originalPath, &prepared.committedIdentity)
+                            : fasticc::FileCommitTransaction::ReplaceSource(
+                                snapshot.originalPath, restoreStage,
+                                &snapshot.committedIdentity, false, &prepared.committedIdentity);
+                    restored = published.committed;
+                    if (!restored) {
+                        error = published.errorCode != ERROR_SUCCESS
+                            ? published.errorCode : ERROR_GEN_FAILURE;
+                    }
                 }
-                if (!restored) {
-                    // Cross-volume backup fallback.
-                    restored = CopyFileW(
-                        snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE) != FALSE;
-                }
+                if (!restored) SetLastError(error);
+
             } else if (!hasReplacement &&
                 GetFileAttributesW(snapshot.originalPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
                 restored = false;
@@ -48923,7 +49138,8 @@ void RefreshUiFeedbackTicker() {
             bool replacementRemoved = true;
             if (hasReplacement && !SamePath(snapshot.replacementPath, snapshot.originalPath) &&
                 GetFileAttributesW(snapshot.replacementPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replacementRemoved = DeleteFileW(snapshot.replacementPath.c_str()) != FALSE;
+                replacementRemoved = fasticc::FileCommitTransaction::DeleteOwnedFile(
+                    snapshot.replacementPath, snapshot.committedIdentity);
             }
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, snapshot.originalPath.c_str(), nullptr);
             if (hasReplacement && replacementRemoved) {
@@ -48947,6 +49163,7 @@ void RefreshUiFeedbackTicker() {
             redo.dirty = true;
             redo.imageMatchesSource = false;
             restoredDiskPath = snapshot.originalPath;
+            DeleteUndoBackupFile(snapshot.backupPath);
             DeleteSnapshotBackup(snapshot);
             if (!replacementRemoved) {
                 ShowToast(L"原文件已恢复，但转换后的文件正被占用，未能删除");
@@ -49074,13 +49291,46 @@ void RefreshUiFeedbackTicker() {
         return SUCCEEDED(hr) && width > 0 && height > 0;
     }
 
-    std::vector<std::wstring> PhotoAssetPaths(const std::wstring& displayPath) const {
+    std::vector<std::wstring> PhotoAssetPaths(const std::wstring& displayPath,
+        std::vector<std::pair<std::wstring, FileIdentityRecord>>* capturedMembers = nullptr) const {
         std::vector<std::wstring> paths;
+        if (capturedMembers) capturedMembers->clear();
         if (displayPath.empty()) return paths;
         paths.push_back(displayPath);
+        if (capturedMembers) capturedMembers->emplace_back(displayPath, QueryFileIdentity(displayPath));
+        // Deletion must use the exact path equivalence that paired this asset
+        // during scanning. If the directory policy changed or is unknown,
+        // never guess which RAW companion the user authorized deleting.
+        const auto directory = std::filesystem::path(displayPath).parent_path();
+        const auto currentPolicy = fasticc::QueryFolderPathCasePolicy(directory.wstring());
+        if (currentPolicy == fasticc::PathCasePolicy::Unknown) {
+            for (const auto& asset : photoAssets_) {
+                if (asset.displayPath == displayPath && !asset.rawPath.empty() &&
+                    asset.rawPath != displayPath) return {};
+            }
+            return paths;
+        }
+        const auto key = fasticc::MakeLogicalPathKey(
+            displayPath, fasticc::FullPath(L"."), currentPolicy);
+        if (key.empty()) return paths;
         for (const auto& asset : photoAssets_) {
-            if (!SamePath(asset.displayPath, displayPath)) continue;
-            if (!asset.rawPath.empty() && !SamePath(asset.rawPath, displayPath)) paths.push_back(asset.rawPath);
+            if (asset.displayPath == displayPath && !asset.rawPath.empty() && asset.rawPath != displayPath &&
+                asset.casePolicy != currentPolicy) return {};
+            if (asset.casePolicy != currentPolicy || !(asset.displayKey == key)) continue;
+            if (!asset.rawPath.empty()) {
+                const auto rawKey = fasticc::MakeLogicalPathKey(
+                    asset.rawPath, fasticc::FullPath(L"."), currentPolicy);
+                if (!rawKey.empty() && !(rawKey == key)) {
+                    if (!asset.displayIdentity.valid || !asset.rawIdentity.valid ||
+                        !SameFileIdentity(asset.displayIdentity, QueryFileIdentity(displayPath)) ||
+                        !SameFileIdentity(asset.rawIdentity, QueryFileIdentity(asset.rawPath))) return {};
+                    paths.push_back(asset.rawPath);
+                    if (capturedMembers) {
+                        capturedMembers->front().second = asset.displayIdentity;
+                        capturedMembers->emplace_back(asset.rawPath, asset.rawIdentity);
+                    }
+                }
+            }
             break;
         }
         return paths;
@@ -49089,22 +49339,27 @@ void RefreshUiFeedbackTicker() {
     static bool MovePathsToRecycleBinWithOwner(
         const std::vector<std::wstring>& paths,
         HWND owner) {
+        // A missing member is not a completed recycle operation.
+        // Never silently submit only a subset to Shell and report success.
+        if (paths.empty()) return false;
         std::vector<wchar_t> from;
         for (const auto& path : paths) {
-            if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+                return false;
             from.insert(from.end(), path.begin(), path.end());
             from.push_back(L'\0');
         }
-        if (from.empty()) return true;
+        if (from.empty()) return false;
         from.push_back(L'\0');
-        SHFILEOPSTRUCTW operation{};
-        operation.hwnd = owner;
-        operation.wFunc = FO_DELETE;
-        operation.pFrom = from.data();
-        operation.fFlags = static_cast<FILEOP_FLAGS>(
-            FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
-        const int result = SHFileOperationW(&operation);
-        return result == 0 && !operation.fAnyOperationsAborted;
+        (void)owner;
+        // User-authorized T05 decision: Shell path APIs have no expected File
+        // ID/version submission, and staging does not promise native Restore
+        // names/locations. Refuse before any mutation until that boundary is
+        // validated; neither private trash nor permanent deletion is a fallback.
+        SetLastError(ERROR_NOT_SUPPORTED);
+        fasticc::AppendDiagnosticLog(L"FILE_RECOVERY",
+            L"T05 BLOCKED: native recycle refused; all source files retained.");
+        return false;
     }
 
     bool MovePathsToRecycleBin(const std::vector<std::wstring>& paths) {
@@ -49216,7 +49471,12 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (deletingCurrentNormalPhoto) CancelOcr();
-        const std::vector<std::wstring> paths = PhotoAssetPaths(displayPath);
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> capturedMembers;
+        const std::vector<std::wstring> paths = PhotoAssetPaths(displayPath, &capturedMembers);
+        if (paths.empty()) {
+            ShowToast(L"照片配对快照已过时或身份未确认，已取消删除");
+            return false;
+        }
         if (confirm && settings_.confirmDelete) {
             std::wstring message = paths.size() > 1u
                 ? L"确定将当前 JPG/RAW 照片一起移入回收站吗？\n\n"
@@ -49227,8 +49487,8 @@ void RefreshUiFeedbackTicker() {
 
         // Deletion participates in Ctrl+Z, but all potentially slow filesystem
         // work (checkpoint copies and Shell recycle-bin calls) lives off the UI
-        // thread. Local NTFS hard links are still effectively instant; exFAT, RAW
-        // and network files no longer freeze the window while a full copy is made.
+        // thread. Independent checkpoint copies keep slow RAW/network preparation
+        // off the window thread; no hardlink shortcut changes recovery ownership.
         const std::wstring neighbor = ExistingNeighborForPath(displayPath);
         int deleteDirection = 1;
         if (!neighbor.empty()) {
@@ -49251,7 +49511,7 @@ void RefreshUiFeedbackTicker() {
         ReapAuxiliaryThreads();
         try {
             auxiliaryThreads_.emplace_back(
-                [this, generation, paths, displayPath, neighbor, deleteDirection,
+                [this, generation, paths, capturedMembers, displayPath, neighbor, deleteDirection,
                  deletingCurrentNormalPhoto, fromComparePane, comparePane, compareRole,
                  fromThumbnailSelection, thumbnailDirectory, thumbnailNeighbor, thumbnailCandidateRevision,
                  deletionIdentity]() mutable {
@@ -49279,7 +49539,7 @@ void RefreshUiFeedbackTicker() {
                     std::vector<std::pair<std::wstring, FileIdentityRecord>> identitiesAfterBackup;
                     if (!PrepareDeletedAssetUndoRecord(
                             paths, displayPath, deletingCurrentNormalPhoto, result->undoRecord,
-                            deletionIdentity.valid ? &deletionIdentity : nullptr, &identitiesAfterBackup)) {
+                            deletionIdentity.valid ? &deletionIdentity : nullptr, &identitiesAfterBackup, cancelled, &capturedMembers)) {
                         result->error = L"无法创建删除撤销点，因此没有删除图片。";
                     } else if (cancelled()) {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
@@ -49289,25 +49549,45 @@ void RefreshUiFeedbackTicker() {
                                 QueryFileIdentity(entry.first)); })) {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                         result->error = L"图片在建立撤销点后发生变化，已取消删除。";
-                    } else if (!MovePathsToRecycleBinWithOwner(paths, nullptr)) {
-                        DeleteDeletedAssetUndoRecord(result->undoRecord);
-                        result->error = L"无法将所选图片移入回收站。";
                     } else {
-                        result->success = true;
+                        // The physical Shell operation must join shutdown
+                        // admission atomically, not rely on a prior cancel poll.
+                        FileCommitActivity commitActivity(
+                            activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                        if (!commitActivity.Allowed() || cancelled()) {
+                            result->error = L"关闭中，未启动图片回收；原文件保留。";
+                        } else {
+                            result->recycleAttempted = true;
+                            const bool shellSucceeded = MovePathsToRecycleBinWithOwner(paths, nullptr);
+                            const bool allMoved = std::all_of(paths.begin(), paths.end(),
+                                [](const std::wstring& path) {
+                                    return GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES;
+                                });
+                            if (shellSucceeded && allMoved) {
+                                result->success = true;
+                            } else {
+                                result->error = L"T05 BLOCKED：原生回收的对象安全及还原语义尚未验证，未回收源文件；文件和撤销备份保留。";
+                                PreserveDeleteRecoveryOnPartialRecycle(
+                                    result->undoRecord, result->error);
+                            }
+                        }
                     }
                     if (cancelled()) {
-                        // The file may already be in the recycle bin. Once this
-                        // Qiewer lifetime is closing/stale there is no in-process
-                        // Ctrl+Z consumer, so never leak the private checkpoint.
-                        DeleteDeletedAssetUndoRecord(result->undoRecord);
+                        // Cancellation after Shell may be a partial success. Never
+                        // destroy the only remaining independent recovery copies.
+                        std::wstring recoveryDiagnostic;
+                        PreserveDeleteRecoveryOnPartialRecycle(
+                            result->undoRecord, recoveryDiagnostic);
                         return;
                     }
                     const HWND owner = hwnd_;
-                    if (owner && IsWindow(owner) && PostMessageW(
-                            owner, kMessageDeletePhotoReady, 0,
-                            reinterpret_cast<LPARAM>(result.get()))) {
-                        result.release();
-                    } else {
+                    const auto publication = deletePhotoMailbox_.PublishRetained(std::move(result),
+                        [owner](std::uintptr_t id) { return owner && PostMessageW(
+                            owner, kMessageDeletePhotoReady, 0, static_cast<LPARAM>(id)); });
+                    if (publication.id == 0u && result && result->recycleAttempted) {
+                        std::wstring diagnostic;
+                        PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                    } else if (publication.id == 0u && result) {
                         DeleteDeletedAssetUndoRecord(result->undoRecord);
                     }
                 });
@@ -49320,20 +49600,29 @@ void RefreshUiFeedbackTicker() {
         if (deletingCurrentNormalPhoto) BeginDeleteAcceptedPulse(displayPath);
         UpdateToolbarState();
         InvalidateImageViewport();
+        ArmOwnerCompletionTimer();
         return true;
     }
 
     void HandleDeletePhotoReady(DeletePhotoAsyncResult* rawResult) {
         std::unique_ptr<DeletePhotoAsyncResult> result(rawResult);
         if (!result || result->generation != deletePhotoGeneration_.load()) {
-            if (result) DeleteDeletedAssetUndoRecord(result->undoRecord);
+            if (result) {
+                if (result->recycleAttempted) {
+                    std::wstring diagnostic;
+                    PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                } else DeleteDeletedAssetUndoRecord(result->undoRecord);
+            }
             return;
         }
         deletePhotoBusy_ = false;
         CancelOverlayLeasesOfKindWithRequestId(fasticc::OverlayLeaseKind::UserSaveAction, result->generation);
         if (!result->success) {
             if (result->deletingCurrentNormalPhoto) ResetDeleteVisualState();
-            DeleteDeletedAssetUndoRecord(result->undoRecord);
+            if (result->recycleAttempted)
+                PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, result->error);
+            else
+                DeleteDeletedAssetUndoRecord(result->undoRecord);
             if (!shuttingDown_.load()) {
                 ShowCenteredMessageBox(
                     hwnd_, result->error.empty() ? L"删除失败。" : result->error.c_str(),
@@ -49426,13 +49715,13 @@ void RefreshUiFeedbackTicker() {
         // BuildUniqueEditedPath is only a naming hint; another process may create
         // that name before our encode finishes, so never DeleteFileW(path).
         const std::wstring temporary = BuildSiblingTemporaryPath(path, L".save");
-        DeleteFileW(temporary.c_str());
+        FileIdentityRecord stagedIdentity{};
         const HRESULT hr = EncodeImageToFile(
             temporary, container, image,
             jpegQualityOverride >= 0 ? jpegQualityOverride : saveSettings.cropJpegQuality,
-            metadataSource, factoryOverride, preservePngColorSemantics, densityDpi);
+            metadataSource, factoryOverride, preservePngColorSemantics, densityDpi, &stagedIdentity);
         if (FAILED(hr)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             wchar_t message[192]{};
             swprintf_s(message, L"保存失败：0x%08X", static_cast<unsigned>(hr));
             if (errorMessage) *errorMessage = message;
@@ -49444,33 +49733,45 @@ void RefreshUiFeedbackTicker() {
         if (!VerifySavedImageFile(
                 temporary, image.width, image.height, expectSavedAlpha,
                 &container, factoryOverride)) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存文件重新解码校验失败，原文件未做任何处理。";
             else ShowCenteredMessageBox(hwnd_, L"保存文件校验失败，原文件未做任何处理。",
                 L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
         }
+        if (ControlledGuiValidationMode() && controlledPreparedFileHook_)
+            controlledPreparedFileHook_(temporary);
         if (shouldCancel && shouldCancel()) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存任务已被更新版本替代。";
             return false;
         }
 
         if (beginCommit && !beginCommit()) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             if (errorMessage) *errorMessage = L"保存请求在提交前已取消。";
             return false;
         }
-        FileCommitActivity commitActivity(activeFileCommitCount_);
+        FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+        if (!commitActivity.Allowed()) {
+            if (errorMessage) *errorMessage = L"关闭中，禁止新写盘提交。";
+            return false;
+        }
         const fasticc::FileCommitPublishResult publish = replacementIdentity
-            ? fasticc::FileCommitTransaction::ReplaceSource( path, temporary, replacementIdentity, false)
-            : fasticc::FileCommitTransaction::PublishNew(temporary, path);
+            ? fasticc::FileCommitTransaction::ReplaceSource(path, temporary, replacementIdentity, false, &stagedIdentity)
+            : fasticc::FileCommitTransaction::PublishNew(temporary, path, &stagedIdentity);
         if (!publish.committed) {
+            if (publish.recoveryPath.empty())
+                fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             const std::wstring message = publish.error.empty()
                 ? L"无法发布保存文件。" : publish.error;
             if (errorMessage) *errorMessage = message;
             else ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer", MB_OK | MB_ICONERROR);
             return false;
+        }
+        if (!publish.error.empty() || !publish.recoveryPath.empty()) {
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", publish.error + L" " + publish.recoveryPath);
+            if (errorMessage) *errorMessage = publish.error + L" " + publish.recoveryPath;
         }
         SHChangeNotify(replacementIdentity ? SHCNE_UPDATEITEM : SHCNE_CREATE,
             SHCNF_PATHW, path.c_str(), nullptr);
@@ -49640,7 +49941,7 @@ void RefreshUiFeedbackTicker() {
                         if (result->diskSaved && !result->backupPath.empty()) {
                             fasticc::AppendDiagnosticLog(L"RECIPE_COMMITTED_CHECKPOINT",
                                 L"undelivered source=" + result->sourcePath + L" backup=" + result->backupPath);
-                        } else if (!result->backupPath.empty()) DeleteUndoBackupFile(result->backupPath);
+                        } else if (!result->backupPath.empty()) RetireUncommittedRecipeCheckpoint(*result);
                     }
                 }
             }
@@ -49662,6 +49963,20 @@ void RefreshUiFeedbackTicker() {
         DrainUndeliveredRecipeSaves(true);
     }
 
+    void RetireUncommittedRecipeCheckpoint(RecipeSaveAsyncResult& result) {
+        if (result.backupPath.empty()) return;
+        // Only an unchanged source proves that failed preparation/commit has
+        // left no recovery obligation. An uncertain source keeps its durable map.
+        if (SameFileIdentity(result.sourceFileIdentity, QueryFileIdentity(result.sourcePath))) {
+            DeleteUndoBackupFile(result.backupPath);
+            result.backupPath.clear();
+        } else {
+            result.warning = L"恢复备份保留在：" + result.backupPath;
+            fasticc::AppendDiagnosticLog(L"FILE_RECOVERY", L"unsettled recipe source=" +
+                result.sourcePath + L" checkpoint=" + result.backupPath);
+        }
+    }
+
     void RetireRecipeSaveOnClose(std::unique_ptr<RecipeSaveAsyncResult> result) {
         if (!result) return;
         recipeSave_.AccountCompletion(result->sourcePath, result->generation,
@@ -49670,7 +49985,7 @@ void RefreshUiFeedbackTicker() {
         if (result->diskSaved && !result->backupPath.empty()) {
             fasticc::AppendDiagnosticLog(L"RECIPE_COMMITTED_CHECKPOINT",
                 L"closing source=" + result->sourcePath + L" backup=" + result->backupPath);
-        } else if (!result->backupPath.empty()) DeleteUndoBackupFile(result->backupPath);
+        } else if (!result->backupPath.empty()) RetireUncommittedRecipeCheckpoint(*result);
     }
 
     void DrainUndeliveredRecipeSaves(bool closing) {
@@ -49682,6 +49997,18 @@ void RefreshUiFeedbackTicker() {
             if (const auto drain = recipeSave_.TakeDrainPostActionIfDrained(recipeSave_.PendingCount()))
                 RetirePostCommitActionAuthority(drain->authority);
             if (!closing) UpdateAggregateRecipeSaveOverlay(recipeSave_.PendingCount());
+        }
+        while (auto result = deletePhotoMailbox_.TakeOldest()) {
+            if (!closing) HandleDeletePhotoReady(result.release());
+            else {
+                std::wstring diagnostic;
+                if (result->recycleAttempted) PreserveDeleteRecoveryOnPartialRecycle(result->undoRecord, diagnostic);
+                else DeleteDeletedAssetUndoRecord(result->undoRecord);
+            }
+        }
+        while (auto result = deletedAssetUndoMailbox_.TakeOldest()) {
+            if (!closing) HandleDeletedAssetUndoReady(result.release());
+            else { std::wstring diagnostic; PreserveDeleteRecoveryOnPartialRecycle(result->record, diagnostic); }
         }
         while (auto result = recipeSaveMailbox_.TakeOldest()) {
             if (closing) RetireRecipeSaveOnClose(std::move(result));
@@ -49995,14 +50322,13 @@ void RefreshUiFeedbackTicker() {
         if (decision.overwriteSource) {
             FileIdentityRecord backupIdentity{};
             result.backupPath = CreateUndoBackup(
-                source, &backupIdentity, &expectedFileIdentity);
+                source, &backupIdentity, &expectedFileIdentity, shouldCancel);
             if (result.backupPath.empty()) {
                 result.error = L"无法建立覆盖保存的撤销备份；为避免保存后无法撤销，本次保存已取消。";
                 return false;
             }
             if (!backupIdentity.valid) {
-                DeleteUndoBackupFile(result.backupPath);
-                result.backupPath.clear();
+                RetireUncommittedRecipeCheckpoint(result);
                 result.error = L"原文件在建立撤销备份后发生变化，本次保存已取消。";
                 return false;
             }
@@ -50015,8 +50341,7 @@ void RefreshUiFeedbackTicker() {
             if (saved) {
                 outputPath = source;
             } else {
-                DeleteUndoBackupFile(result.backupPath);
-                result.backupPath.clear();
+                RetireUncommittedRecipeCheckpoint(result);
             }
         } else {
             std::filesystem::path folder = std::filesystem::path(source).parent_path();
@@ -50047,7 +50372,7 @@ void RefreshUiFeedbackTicker() {
             if (destructiveConversion) {
                 FileIdentityRecord backupIdentity{};
                 result.backupPath = CreateUndoBackup(
-                    source, &backupIdentity, &expectedFileIdentity);
+                    source, &backupIdentity, &expectedFileIdentity, shouldCancel);
                 if (result.backupPath.empty()) {
                     // The new PNG/JPEG may still be exported, but without a safe
                     // checkpoint the original source is never recycled.
@@ -50067,21 +50392,20 @@ void RefreshUiFeedbackTicker() {
                         source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
                     result.warning = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
-                    FileCommitActivity commitActivity(activeFileCommitCount_);
-                    if (MovePathToRecycleBin(source)) {
+                    FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                    if (commitActivity.Allowed() && MovePathToRecycleBin(source)) {
                         result.sourceRecycledAfterConversion = true;
                         SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
                     } else {
-                        result.warning = L"格式转换成功，但原文件未移到回收站";
+                        result.warning = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
                     }
                 }
                 if (!result.sourceRecycledAfterConversion && result.warning.empty()) {
-                    result.warning = L"格式转换成功，但原文件未移到回收站";
+                    result.warning = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
                 }
             }
             if (!saved && !result.backupPath.empty()) {
-                DeleteUndoBackupFile(result.backupPath);
-                result.backupPath.clear();
+                RetireUncommittedRecipeCheckpoint(result);
             }
         }
         if (commitStarted) recipeSave_.CompleteCommit(source, result.generation, result.recipeRevision, saved);
@@ -50131,8 +50455,7 @@ void RefreshUiFeedbackTicker() {
                 if (!result->outputPath.empty()) InvalidateCachedPath(result->outputPath);
                 PreserveCommittedRecipeCheckpoint(*result);
             } else if (!result->backupPath.empty()) {
-                DeleteUndoBackupFile(result->backupPath);
-                result->backupPath.clear();
+                RetireUncommittedRecipeCheckpoint(*result);
             }
             UpdateTitle();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -50905,14 +51228,14 @@ void RefreshUiFeedbackTicker() {
                     sourceChangedAfterSave = true;
                     saveStatusWarning_ = L"新文件已保存，但原文件随后发生变化，因此未移入回收站";
                 } else {
-                    FileCommitActivity commitActivity(activeFileCommitCount_);
-                    sourceRecycled = MovePathToRecycleBin(source);
+                    FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+                    sourceRecycled = commitActivity.Allowed() && MovePathToRecycleBin(source);
                 }
                 if (sourceRecycled) {
                     SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW, source.c_str(), nullptr);
                     InvalidateCachedPath(source);
                 } else if (!sourceChangedAfterSave) {
-                    saveStatusWarning_ = L"格式转换成功，但原文件未移到回收站";
+                    saveStatusWarning_ = L"格式转换成功；T05 BLOCKED：原生回收尚未验证，原文件保留";
                     if (notifyUser) {
                         ShowCenteredMessageBox(
                             hwnd_,
@@ -53668,12 +53991,105 @@ void RefreshUiFeedbackTicker() {
         return info.valid;
     }
 
+    // This wire record is deliberately POD.  The isolated PNG worker returns
+    // the identity it read from its CREATE_NEW creator handle through an
+    // inherited mapping; a FileIdentityRecord cannot cross that boundary
+    // because it owns std::wstring state.
+    struct PngWorkerIdentityWire {
+        std::uint64_t fileSize = 0u;
+        FILETIME lastWrite{};
+        DWORD volumeSerialNumber = 0u;
+        std::uint64_t fileIndex = 0u;
+        std::int64_t changeTime = 0;
+        std::uint32_t hasStableFileId = 0u;
+        std::uint32_t hasChangeTime = 0u;
+        std::uint32_t valid = 0u;
+    };
+
+    struct PngWorkerResultMapping {
+        std::uint32_t magic = 0u;
+        std::uint32_t version = 0u;
+        volatile LONG completed = 0;
+        LONG result = static_cast<LONG>(E_FAIL);
+        PngWorkerIdentityWire outputIdentity{};
+    };
+
+    static constexpr std::uint32_t kPngWorkerResultMappingMagic = 0x504E4757u; // PNGW
+    static constexpr std::uint32_t kPngWorkerResultMappingVersion = 1u;
+
+    static PngWorkerIdentityWire ToPngWorkerIdentityWire(
+        const FileIdentityRecord& identity) noexcept {
+        PngWorkerIdentityWire wire{};
+        wire.fileSize = identity.fileSize;
+        wire.lastWrite = identity.lastWrite;
+        wire.volumeSerialNumber = identity.volumeSerialNumber;
+        wire.fileIndex = identity.fileIndex;
+        wire.changeTime = identity.changeTime;
+        wire.hasStableFileId = identity.hasStableFileId ? 1u : 0u;
+        wire.hasChangeTime = identity.hasChangeTime ? 1u : 0u;
+        wire.valid = identity.valid ? 1u : 0u;
+        return wire;
+    }
+
+    static FileIdentityRecord FromPngWorkerIdentityWire(
+        const PngWorkerIdentityWire& wire) noexcept {
+        FileIdentityRecord identity{};
+        identity.fileSize = wire.fileSize;
+        identity.lastWrite = wire.lastWrite;
+        identity.volumeSerialNumber = wire.volumeSerialNumber;
+        identity.fileIndex = wire.fileIndex;
+        identity.changeTime = wire.changeTime;
+        identity.hasStableFileId = wire.hasStableFileId != 0u;
+        identity.hasChangeTime = wire.hasChangeTime != 0u;
+        identity.valid = wire.valid != 0u;
+        return identity;
+    }
+
     static bool CopyFileRange(
-        std::ifstream& input,
-        std::ofstream& output,
+        HANDLE input,
+        HANDLE output,
         std::uint64_t offset,
         std::uint64_t bytes,
         const std::function<bool()>& cancelled) {
+        if (input == INVALID_HANDLE_VALUE || input == nullptr ||
+            output == INVALID_HANDLE_VALUE || output == nullptr) return false;
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        if (!SetFilePointerEx(input, position, nullptr, FILE_BEGIN)) return false;
+        std::vector<char> buffer;
+        try {
+            buffer.resize(1024u * 1024u);
+        } catch (...) {
+            return false;
+        }
+        while (bytes > 0u) {
+            if (cancelled && cancelled()) return false;
+            const DWORD request = static_cast<DWORD>((std::min)(
+                bytes, static_cast<std::uint64_t>(buffer.size())));
+            DWORD actual = 0u;
+            if (!ReadFile(input, buffer.data(), request, &actual, nullptr) ||
+                actual != request) return false;
+            std::size_t writtenTotal = 0u;
+            while (writtenTotal < actual) {
+                if (cancelled && cancelled()) return false;
+                const DWORD writeRequest = static_cast<DWORD>(actual - writtenTotal);
+                DWORD written = 0u;
+                if (!WriteFile(output, buffer.data() + writtenTotal, writeRequest,
+                        &written, nullptr) || written == 0u) return false;
+                writtenTotal += written;
+            }
+            bytes -= actual;
+        }
+        return true;
+    }
+
+    static bool CopyFileRange(
+        std::ifstream& input,
+        HANDLE output,
+        std::uint64_t offset,
+        std::uint64_t bytes,
+        const std::function<bool()>& cancelled) {
+        if (output == INVALID_HANDLE_VALUE || output == nullptr) return false;
         input.clear();
         input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!input) return false;
@@ -53689,8 +54105,15 @@ void RefreshUiFeedbackTicker() {
                 std::min<std::uint64_t>(bytes, buffer.size()));
             input.read(buffer.data(), static_cast<std::streamsize>(count));
             if (input.gcount() != static_cast<std::streamsize>(count)) return false;
-            output.write(buffer.data(), static_cast<std::streamsize>(count));
-            if (!output) return false;
+            std::size_t writtenTotal = 0u;
+            while (writtenTotal < count) {
+                if (cancelled && cancelled()) return false;
+                const DWORD request = static_cast<DWORD>(count - writtenTotal);
+                DWORD written = 0u;
+                if (!WriteFile(output, buffer.data() + writtenTotal, request, &written, nullptr) ||
+                    written == 0u) return false;
+                writtenTotal += written;
+            }
             bytes -= count;
         }
         return true;
@@ -53713,12 +54136,21 @@ void RefreshUiFeedbackTicker() {
     static HRESULT SplicePngIdatPreservingChunks(
         const std::wstring& sourcePath,
         const fasticc::PngStructureInfo& sourceStructure,
-        const std::wstring& candidatePath,
-        const std::wstring& outputPath,
+        HANDLE candidate,
+        HANDLE output,
         const std::function<bool()>& cancelled) {
+        if (candidate == INVALID_HANDLE_VALUE || candidate == nullptr) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+        }
+        LARGE_INTEGER beginning{};
+        if (!SetFilePointerEx(candidate, beginning, nullptr, FILE_BEGIN)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
         fasticc::PngStructureInfo candidateStructure;
+        fasticc::FileHandleInputStreamBuf candidateBuffer(candidate);
+        std::istream candidateStream(&candidateBuffer);
         const auto candidateStatus = fasticc::ReadValidatedPngStructure(
-            std::filesystem::path(candidatePath), candidateStructure, cancelled);
+            candidateStream, candidateStructure, cancelled);
         if (candidateStatus != fasticc::PngStructureStatus::Ok) {
             return PngStructureStatusToHresult(candidateStatus);
         }
@@ -53733,9 +54165,12 @@ void RefreshUiFeedbackTicker() {
         if (candidateIdat.empty()) return WINCODEC_ERR_BADIMAGE;
 
         std::ifstream source(std::filesystem::path(sourcePath), std::ios::binary);
-        std::ifstream candidate(std::filesystem::path(candidatePath), std::ios::binary);
-        std::ofstream output(std::filesystem::path(outputPath), std::ios::binary | std::ios::trunc);
-        if (!source || !candidate || !output) return HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+        if (!source || output == INVALID_HANDLE_VALUE || output == nullptr)
+            return HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+        if (!SetFilePointerEx(output, beginning, nullptr, FILE_BEGIN) ||
+            !SetEndOfFile(output)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
         if (!CopyFileRange(source, output, 0u, 8u, cancelled)) return E_FAIL;
 
         bool insertedIdat = false;
@@ -53755,8 +54190,7 @@ void RefreshUiFeedbackTicker() {
             const std::uint64_t total = static_cast<std::uint64_t>(chunk.length) + 12u;
             if (!CopyFileRange(source, output, chunk.offset, total, cancelled)) return E_FAIL;
         }
-        output.flush();
-        if (!output || !insertedIdat) return E_FAIL;
+        if (!insertedIdat || !FlushFileBuffers(output)) return E_FAIL;
         return S_OK;
     }
 
@@ -53764,7 +54198,9 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& sourcePath,
         const std::wstring& outputPath,
         IWICImagingFactory* factory,
-        const std::function<bool()>& cancelled) {
+        const std::function<bool()>& cancelled,
+        FileIdentityRecord* outIdentity = nullptr) {
+        if (outIdentity) *outIdentity = {};
         if (!factory || sourcePath.empty() || outputPath.empty()) return E_INVALIDARG;
         fasticc::PngStructureInfo sourceStructure;
         const auto sourceStructureStatus = fasticc::ReadValidatedPngStructure(
@@ -53774,12 +54210,37 @@ void RefreshUiFeedbackTicker() {
         }
         if (sourceStructure.animated) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const std::wstring stagingPath = outputPath + L".wicstage";
-        DeleteFileW(stagingPath.c_str());
-        DeleteFileW(outputPath.c_str());
+        auto abandonCreatedFile = [](HANDLE& file) noexcept {
+            if (file == INVALID_HANDLE_VALUE) return;
+            FILE_DISPOSITION_INFO disposition{};
+            disposition.DeleteFile = TRUE;
+            SetFileInformationByHandle(
+                file, FileDispositionInfo, &disposition, sizeof(disposition));
+            CloseHandle(file);
+            file = INVALID_HANDLE_VALUE;
+        };
+
+        // Both the staging object and the final output are owned by their
+        // creator handles.  CREATE_NEW makes a pre-existing pathname a hard
+        // collision instead of something this worker may overwrite.
+        HANDLE stagingCreator = CreateFileW(
+            stagingPath.c_str(),
+            GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (stagingCreator == INVALID_HANDLE_VALUE)
+            return HRESULT_FROM_WIN32(GetLastError());
+        const FileIdentityRecord stagingIdentity =
+            fasticc::QueryFileHandleIdentity(stagingCreator);
+        if (!stagingIdentity.valid || !stagingIdentity.hasStableFileId) {
+            abandonCreatedFile(stagingCreator);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
 
         IWICBitmapDecoder* decoder = nullptr;
         IWICBitmapFrameDecode* sourceFrame = nullptr;
         IWICStream* stream = nullptr;
+        IStream* stagingFileStream = nullptr;
         IWICBitmapEncoder* encoder = nullptr;
         IWICBitmapFrameEncode* outputFrame = nullptr;
         IPropertyBag2* properties = nullptr;
@@ -53796,7 +54257,11 @@ void RefreshUiFeedbackTicker() {
         if (SUCCEEDED(hr) && (width == 0u || height == 0u)) hr = WINCODEC_ERR_BADIMAGE;
         if (SUCCEEDED(hr) && cancelled && cancelled()) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
         if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-        if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(stagingPath.c_str(), GENERIC_WRITE);
+        if (SUCCEEDED(hr)) {
+            stagingFileStream = new (std::nothrow) fasticc::FileHandleStream(stagingCreator);
+            if (!stagingFileStream) hr = E_OUTOFMEMORY;
+        }
+        if (SUCCEEDED(hr)) hr = stream->InitializeFromIStream(stagingFileStream);
         if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
         if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
         if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&outputFrame, &properties);
@@ -53895,20 +54360,10 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(outputFrame);
         SafeRelease(encoder);
         SafeRelease(stream);
+        SafeRelease(stagingFileStream);
         SafeRelease(sourceFrame);
         SafeRelease(decoder);
 
-        if (SUCCEEDED(hr)) {
-            // WIC is used only as an IDAT compressor. Before transplanting its
-            // compressed stream, prove that the native pixel format/palette and
-            // samples are identical. Then preserve the source PNG structure and
-            // every non-IDAT chunk exactly, including chunks after IDAT.
-            if (!VerifyPngNativePixelsExact(sourcePath, stagingPath, factory, cancelled)) {
-                hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-            } else {
-                hr = SplicePngIdatPreservingChunks(sourcePath, sourceStructure, stagingPath, outputPath, cancelled);
-            }
-        }
         // Windows WIC can decode PNG color type 4 (grayscale + alpha), but its
         // PNG encoder cannot preserve that native sample model on every Windows
         // build. Converting it to BGRA would change IHDR and make several
@@ -53916,16 +54371,87 @@ void RefreshUiFeedbackTicker() {
         // already passed Qiewer's strict structure/CRC validation, so use an
         // exact copy as the lossless no-savings result instead of rejecting a
         // valid image or silently changing its pixels/metadata.
-        if (hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT && sourceStructure.ihdr[9] == 4u) {
-            DeleteFileW(outputPath.c_str());
-            if (CopyFileW(sourcePath.c_str(), outputPath.c_str(), FALSE)) {
-                hr = S_OK;
-            } else {
+        const bool grayAlphaFallback =
+            sourceStructure.ihdr[9] == 4u &&
+            (SUCCEEDED(hr) || hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
+        HANDLE outputCreator = INVALID_HANDLE_VALUE;
+        if (SUCCEEDED(hr) || grayAlphaFallback) {
+            outputCreator = CreateFileW(
+                outputPath.c_str(),
+                GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (outputCreator == INVALID_HANDLE_VALUE) {
                 hr = HRESULT_FROM_WIN32(GetLastError());
+            } else {
+                const FileIdentityRecord createdIdentity =
+                    fasticc::QueryFileHandleIdentity(outputCreator);
+                if (!createdIdentity.valid || !createdIdentity.hasStableFileId) {
+                    hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                } else if (grayAlphaFallback) {
+                    std::ifstream source(std::filesystem::path(sourcePath), std::ios::binary);
+                    source.seekg(0, std::ios::end);
+                    const std::streamoff sourceSize = source.tellg();
+                    if (!source || sourceSize <= 0) {
+                        hr = HRESULT_FROM_WIN32(ERROR_OPEN_FAILED);
+                    } else {
+                        LARGE_INTEGER beginning{};
+                        const bool positioned =
+                            SetFilePointerEx(outputCreator, beginning, nullptr, FILE_BEGIN) &&
+                            SetEndOfFile(outputCreator);
+                        const bool copied = positioned && CopyFileRange(
+                            source, outputCreator, 0u,
+                            static_cast<std::uint64_t>(sourceSize), cancelled);
+                        if (!copied) {
+                            hr = (cancelled && cancelled())
+                                ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : E_FAIL;
+                        } else if (!FlushFileBuffers(outputCreator)) {
+                            hr = HRESULT_FROM_WIN32(GetLastError());
+                        } else {
+                            hr = S_OK;
+                        }
+                    }
+                } else {
+                    // WIC is used only as an IDAT compressor. Before
+                    // transplanting its compressed stream, prove that the
+                    // native pixel format/palette and samples are identical.
+                    // Then preserve the source PNG structure and every
+                    // non-IDAT chunk exactly, including chunks after IDAT.
+                    if (!VerifyPngNativePixelsExact(sourcePath, stagingPath, factory, cancelled, stagingCreator)) {
+                        hr = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+                    } else {
+                        hr = SplicePngIdatPreservingChunks(
+                            sourcePath, sourceStructure, stagingCreator, outputCreator, cancelled);
+                    }
+                }
             }
         }
-        DeleteFileW(stagingPath.c_str());
-        if (FAILED(hr)) DeleteFileW(outputPath.c_str());
+
+        if (SUCCEEDED(hr) && outputCreator != INVALID_HANDLE_VALUE) {
+            if (!FlushFileBuffers(outputCreator)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+            } else {
+                const FileIdentityRecord committed =
+                    fasticc::QueryFileHandleIdentity(outputCreator);
+                if (!committed.valid || !committed.hasStableFileId || committed.fileSize == 0u) {
+                    hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                } else if (outIdentity) {
+                    *outIdentity = committed;
+                }
+            }
+        }
+        if (outputCreator != INVALID_HANDLE_VALUE) {
+            if (FAILED(hr)) abandonCreatedFile(outputCreator);
+            else {
+                CloseHandle(outputCreator);
+                outputCreator = INVALID_HANDLE_VALUE;
+            }
+        }
+        // The WIC staging object is always owned and retired through its
+        // creator handle.  Never delete its pathname after that handle's
+        // identity has gone out of scope.
+        abandonCreatedFile(stagingCreator);
+        if (FAILED(hr) && outIdentity) *outIdentity = {};
         return hr;
     }
 
@@ -53933,7 +54459,8 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& sourcePath,
         const std::wstring& candidatePath,
         IWICImagingFactory* factory,
-        const std::function<bool()>& cancelled) {
+        const std::function<bool()>& cancelled,
+        HANDLE candidateOwnedHandle = INVALID_HANDLE_VALUE) {
         if (!factory) return false;
         IWICBitmapDecoder* sourceDecoder = nullptr;
         IWICBitmapDecoder* candidateDecoder = nullptr;
@@ -53948,9 +54475,20 @@ void RefreshUiFeedbackTicker() {
         HRESULT hr = factory->CreateDecoderFromFilename(
             sourcePath.c_str(), nullptr, GENERIC_READ,
             WICDecodeMetadataCacheOnLoad, &sourceDecoder);
-        if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(
-            candidatePath.c_str(), nullptr, GENERIC_READ,
-            WICDecodeMetadataCacheOnLoad, &candidateDecoder);
+        IStream* candidateStream = nullptr;
+        if (SUCCEEDED(hr) && candidateOwnedHandle != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER beginning{};
+            if (!SetFilePointerEx(candidateOwnedHandle, beginning, nullptr, FILE_BEGIN)) {
+                hr = HRESULT_FROM_WIN32(GetLastError());
+            } else {
+                candidateStream = new (std::nothrow) fasticc::FileHandleStream(candidateOwnedHandle);
+                hr = candidateStream ? factory->CreateDecoderFromStream(candidateStream, nullptr,
+                    WICDecodeMetadataCacheOnLoad, &candidateDecoder) : E_OUTOFMEMORY;
+            }
+        } else if (SUCCEEDED(hr)) {
+            hr = factory->CreateDecoderFromFilename(candidatePath.c_str(), nullptr, GENERIC_READ,
+                WICDecodeMetadataCacheOnLoad, &candidateDecoder);
+        }
         if (SUCCEEDED(hr)) hr = sourceDecoder->GetFrame(0, &sourceFrame);
         if (SUCCEEDED(hr)) hr = candidateDecoder->GetFrame(0, &candidateFrame);
 
@@ -54034,6 +54572,7 @@ void RefreshUiFeedbackTicker() {
         SafeRelease(candidateFrame);
         SafeRelease(sourceFrame);
         SafeRelease(candidateDecoder);
+        SafeRelease(candidateStream);
         SafeRelease(sourceDecoder);
         return exact;
     }
@@ -54142,19 +54681,21 @@ void RefreshUiFeedbackTicker() {
         const std::function<bool()>& cancelled,
         fasticc::PngPerceptualStats* stats,
         std::uint64_t* fileBytes,
-        unsigned int densityDpi = 0u) {
+        unsigned int densityDpi = 0u,
+        FileIdentityRecord* stagedIdentity = nullptr) {
+        if (stagedIdentity) *stagedIdentity = {};
+        FileIdentityRecord ownedIdentity{};
         if (!factory || outputPath.empty() || source.width == 0u || source.height == 0u) return false;
         if (cancelled && cancelled()) return false;
         DecodedImage quantized;
         fasticc::PngPerceptualStats localStats;
         if (!fasticc::ApplyPngPerceptualQuantization(
                 source, quality, quantized, &localStats)) return false;
-        DeleteFileW(outputPath.c_str());
         const HRESULT hr = EncodeImageToFile(
             outputPath, GUID_ContainerFormatPng, quantized, 100,
-            metadataSource, factory, false, densityDpi);
+            metadataSource, factory, false, densityDpi, &ownedIdentity);
         if (FAILED(hr) || (cancelled && cancelled())) {
-            DeleteFileW(outputPath.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(outputPath, ownedIdentity);
             return false;
         }
         const GUID expected = GUID_ContainerFormatPng;
@@ -54164,14 +54705,15 @@ void RefreshUiFeedbackTicker() {
             !VerifyPngAlphaExact(outputPath, quantized, factory, cancelled) ||
             (std::clamp(quality, 1, 100) == 100 &&
              !VerifyPngPixelsExact(outputPath, quantized, factory, cancelled))) {
-            DeleteFileW(outputPath.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(outputPath, ownedIdentity);
             return false;
         }
-        const FileIdentityRecord identity = QueryFileIdentity(outputPath);
+        const FileIdentityRecord identity = ownedIdentity;
         if (!identity.valid || identity.fileSize == 0u) {
-            DeleteFileW(outputPath.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(outputPath, ownedIdentity);
             return false;
         }
+        if (stagedIdentity) *stagedIdentity = ownedIdentity;
         if (stats) *stats = localStats;
         if (fileBytes) *fileBytes = identity.fileSize;
         return true;
@@ -54205,30 +54747,91 @@ void RefreshUiFeedbackTicker() {
     static HRESULT RunIsolatedPngReencode(
         const std::wstring& sourcePath,
         const std::wstring& outputPath,
-        const std::function<bool()>& cancelled) {
+        const std::function<bool()>& cancelled,
+        FileIdentityRecord* outIdentity = nullptr) {
+        if (outIdentity) *outIdentity = {};
         const std::wstring executable = CurrentExecutablePathForWorker();
         if (executable.empty()) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 
-        const std::wstring stagingPath = outputPath + L".wicstage";
-        DeleteFileW(outputPath.c_str());
-        DeleteFileW(stagingPath.c_str());
+        SECURITY_ATTRIBUTES mappingSecurity{};
+        mappingSecurity.nLength = sizeof(mappingSecurity);
+        mappingSecurity.bInheritHandle = TRUE;
+        HANDLE resultMappingHandle = CreateFileMappingW(
+            INVALID_HANDLE_VALUE, &mappingSecurity, PAGE_READWRITE, 0u,
+            static_cast<DWORD>(sizeof(PngWorkerResultMapping)), nullptr);
+        if (!resultMappingHandle) return HRESULT_FROM_WIN32(GetLastError());
+        auto* resultMapping = static_cast<PngWorkerResultMapping*>(MapViewOfFile(
+            resultMappingHandle, FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u,
+            sizeof(PngWorkerResultMapping)));
+        if (!resultMapping) {
+            const HRESULT mapError = HRESULT_FROM_WIN32(GetLastError());
+            CloseHandle(resultMappingHandle);
+            return mapError;
+        }
+        *resultMapping = PngWorkerResultMapping{};
+        resultMapping->magic = kPngWorkerResultMappingMagic;
+        resultMapping->version = kPngWorkerResultMappingVersion;
 
         std::wstring commandLine =
             QuoteWorkerArgument(executable) +
             L" --qiewer-png-worker " +
             QuoteWorkerArgument(sourcePath) + L" " +
-            QuoteWorkerArgument(outputPath);
+            QuoteWorkerArgument(outputPath) + L" " +
+            std::to_wstring(reinterpret_cast<std::uintptr_t>(resultMappingHandle));
         std::vector<wchar_t> mutableCommand(commandLine.begin(), commandLine.end());
         mutableCommand.push_back(L'\0');
 
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
+        SIZE_T attributeBytes = 0u;
+        InitializeProcThreadAttributeList(nullptr, 1u, 0u, &attributeBytes);
+        if (attributeBytes == 0u) {
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(resultMappingHandle);
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        std::vector<std::uint8_t> attributeStorage;
+        try {
+            attributeStorage.resize(attributeBytes);
+        } catch (...) {
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(resultMappingHandle);
+            return E_OUTOFMEMORY;
+        }
+        auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
+        if (!InitializeProcThreadAttributeList(attributes, 1u, 0u, &attributeBytes)) {
+            const HRESULT attributeError = HRESULT_FROM_WIN32(GetLastError());
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(resultMappingHandle);
+            return attributeError;
+        }
+        struct AttributeGuard final {
+            LPPROC_THREAD_ATTRIBUTE_LIST value = nullptr;
+            ~AttributeGuard() { if (value) DeleteProcThreadAttributeList(value); }
+        } attributeGuard{attributes};
+        // Deliberately inherit only the result mapping.  The child opens all
+        // input/output paths itself and receives no parent file or process
+        // handle that could become an accidental authority.
+        HANDLE inheritedHandles[] = {resultMappingHandle};
+        if (!UpdateProcThreadAttribute(
+                attributes, 0u, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                inheritedHandles, sizeof(inheritedHandles), nullptr, nullptr)) {
+            const HRESULT attributeError = HRESULT_FROM_WIN32(GetLastError());
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(resultMappingHandle);
+            return attributeError;
+        }
+
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.lpAttributeList = attributes;
         PROCESS_INFORMATION process{};
         if (!CreateProcessW(
-                executable.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                nullptr, nullptr, &startup, &process)) {
-            return HRESULT_FROM_WIN32(GetLastError());
+                executable.c_str(), mutableCommand.data(), nullptr, nullptr, TRUE,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                nullptr, nullptr, &startup.StartupInfo, &process)) {
+            const HRESULT processError = HRESULT_FROM_WIN32(GetLastError());
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(resultMappingHandle);
+            return processError;
         }
 
         HRESULT result = E_FAIL;
@@ -54265,10 +54868,35 @@ void RefreshUiFeedbackTicker() {
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
 
-        if (FAILED(result)) {
-            DeleteFileW(outputPath.c_str());
-            DeleteFileW(stagingPath.c_str());
+        if (SUCCEEDED(result)) {
+            const bool mappingComplete =
+                resultMapping->magic == kPngWorkerResultMappingMagic &&
+                resultMapping->version == kPngWorkerResultMappingVersion &&
+                resultMapping->completed != 0;
+            if (!mappingComplete) {
+                result = E_FAIL;
+            } else {
+                result = static_cast<HRESULT>(resultMapping->result);
+            }
         }
+        if (SUCCEEDED(result)) {
+            const FileIdentityRecord identity =
+                FromPngWorkerIdentityWire(resultMapping->outputIdentity);
+            if (!identity.valid || !identity.hasStableFileId || identity.fileSize == 0u) {
+                result = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            } else if (outIdentity) {
+                *outIdentity = identity;
+            }
+        }
+        if (FAILED(result) && outIdentity && outIdentity->valid) {
+            // Only an identity already returned by the creator handle can
+            // authorize cleanup after the child has exited.  Unknown paths
+            // are intentionally left untouched for diagnosis.
+            fasticc::FileCommitTransaction::DeleteOwnedFile(outputPath, *outIdentity);
+            *outIdentity = {};
+        }
+        UnmapViewOfFile(resultMapping);
+        CloseHandle(resultMappingHandle);
         return result;
     }
 
@@ -54605,6 +55233,7 @@ void StartCustomCompression() {
                                         std::uint64_t bytes = 0u;
                                         double visualDamage = std::numeric_limits<double>::infinity();
                                         std::wstring path;
+                                        FileIdentityRecord identity{};
                                     };
 
                                     const auto referenceProxy =
@@ -54615,7 +55244,8 @@ void StartCustomCompression() {
                                         candidate.path = temporary + (chroma444 ? L".444.jpg" : L".420.jpg");
 
                                         const auto encodeAtQuality = [&](int quality) -> std::uint64_t {
-                                            DeleteFileW(candidate.path.c_str());
+                                            fasticc::FileCommitTransaction::DeleteOwnedFile(candidate.path, candidate.identity);
+                                            candidate.identity = {};
                                             fasticc::FastJpegEncodeOptions options;
                                             options.quality = quality;
                                             options.progressive = true;
@@ -54627,11 +55257,10 @@ void StartCustomCompression() {
                                             std::wstring encodeError;
                                             if (!fasticc::EncodeJpegFast(
                                                     candidate.path, *working, options,
-                                                    cancelled, &encodeError)) {
+                                                    cancelled, &encodeError, &candidate.identity)) {
                                                 return 0u;
                                             }
-                                            const FileIdentityRecord file =
-                                                QueryFileIdentity(candidate.path);
+                                            const FileIdentityRecord file = candidate.identity;
                                             if (!file.valid || file.fileSize == 0u) return 0u;
                                             candidate.worked = true;
                                             encoderWorkedThisStep = true;
@@ -54729,18 +55358,18 @@ void StartCustomCompression() {
                                     const JpegSearchCandidate best =
                                         chooseBetter(candidate444, candidate420);
                                     if (best.fitted) {
-                                        DeleteFileW(temporary.c_str());
-                                        if (MoveFileExW(best.path.c_str(), temporary.c_str(),
-                                                MOVEFILE_REPLACE_EXISTING |
-                                                MOVEFILE_WRITE_THROUGH)) {
+                                        const auto published = fasticc::FileCommitTransaction::PublishNew(
+                                            best.path, temporary, &best.identity);
+                                        if (published.committed) {
+                                            result->stagedIdentity = published.committedIdentity;
                                             encoded = true;
                                             selectedQuality = best.quality;
                                             selectedVisualDamage = best.visualDamage;
                                             result->compressedBytes = best.bytes;
                                         }
                                     }
-                                    DeleteFileW(candidate444.path.c_str());
-                                    DeleteFileW(candidate420.path.c_str());
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(candidate444.path, candidate444.identity);
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(candidate420.path, candidate420.identity);
                                 } else {
                                     const unsigned int density =
                                         spec.unit == fasticc::CustomCompressionUnit::Centimeters && currentDpi > 0.0
@@ -54748,31 +55377,33 @@ void StartCustomCompression() {
                                                 std::llround(currentDpi), 1ll, 65535ll))
                                             : 0u;
                                     const std::wstring candidatePath = temporary + L".truecolor.png";
+                                    FileIdentityRecord candidateIdentity{};
                                     const bool nativeQ100Eligible = sourceIsPng && density == 0u &&
                                         targetWidth == sourceDimensions.first &&
                                         targetHeight == sourceDimensions.second;
                                     const auto encodePngAtQuality = [&](int quality) -> std::uint64_t {
-                                        DeleteFileW(candidatePath.c_str());
+                                        fasticc::FileCommitTransaction::DeleteOwnedFile(candidatePath, candidateIdentity);
+                                        candidateIdentity = {};
                                         if (quality == 100 && nativeQ100Eligible) {
                                             const HRESULT nativeHr = RunIsolatedPngReencode(
-                                                sourcePath, candidatePath, cancelled);
+                                                sourcePath, candidatePath, cancelled, &candidateIdentity);
                                             if (SUCCEEDED(nativeHr) &&
                                                 VerifyPngNativePixelsExact(
                                                     sourcePath, candidatePath, factory, cancelled)) {
-                                                const FileIdentityRecord nativeIdentity =
-                                                    QueryFileIdentity(candidatePath);
+                                                const FileIdentityRecord nativeIdentity = candidateIdentity;
                                                 if (nativeIdentity.valid && nativeIdentity.fileSize > 0u) {
                                                     encoderWorkedThisStep = true;
                                                     return nativeIdentity.fileSize;
                                                 }
                                             }
-                                            DeleteFileW(candidatePath.c_str());
+                                            fasticc::FileCommitTransaction::DeleteOwnedFile(candidatePath, candidateIdentity);
+                                        candidateIdentity = {};
                                         }
                                         fasticc::PngPerceptualStats stats;
                                         std::uint64_t bytes = 0u;
                                         if (!EncodePerceptualPngCandidate(
                                                 candidatePath, *working, quality, L"", factory, cancelled,
-                                                &stats, &bytes, density)) {
+                                                &stats, &bytes, density, &candidateIdentity)) {
                                             return 0u;
                                         }
                                         encoderWorkedThisStep = true;
@@ -54829,17 +55460,11 @@ void StartCustomCompression() {
                                         bestPngBytes = encodePngAtQuality(bestPngQuality);
                                         if (bestPngBytes > 0u &&
                                             (maximumBytes == 0u || bestPngBytes <= pngSearchMaximumBytes)) {
-                                            DeleteFileW(temporary.c_str());
-                                            BOOL committed = MoveFileExW(
-                                                candidatePath.c_str(), temporary.c_str(),
-                                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-                                            if (!committed && CopyFileW(
-                                                    candidatePath.c_str(), temporary.c_str(), FALSE)) {
-                                                DeleteFileW(candidatePath.c_str());
-                                                committed = TRUE;
-                                            }
-                                            const FileIdentityRecord finalIdentity = committed
-                                                ? QueryFileIdentity(temporary) : FileIdentityRecord{};
+                                            const auto published = fasticc::FileCommitTransaction::PublishNew(
+                                                candidatePath, temporary, &candidateIdentity);
+                                            const bool committed = published.committed;
+                                            const FileIdentityRecord finalIdentity = published.committedIdentity;
+                                            if (committed) result->stagedIdentity = finalIdentity;
                                             if (committed && finalIdentity.valid && finalIdentity.fileSize > 0u &&
                                                 (maximumBytes == 0u || finalIdentity.fileSize <= pngSearchMaximumBytes)) {
                                                 encoded = true;
@@ -54851,7 +55476,8 @@ void StartCustomCompression() {
                                             result->error = L"PNG Truecolor 候选最终提交失败，原文件未修改。";
                                         }
                                     }
-                                    DeleteFileW(candidatePath.c_str());
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(candidatePath, candidateIdentity);
+                                        candidateIdentity = {};
                                     if (!encoded && !cancelled() && maximumBytes > 0u && sourceBytes > 0u &&
                                         maximumBytes >= sourceBytes && targetWidth == sourceDimensions.first &&
                                         targetHeight == sourceDimensions.second && result->error.empty()) {
@@ -55000,7 +55626,7 @@ void StartCustomCompression() {
                     result->error = L"原文件在压缩过程中发生变化，本次结果已取消。";
                 }
                 if (!rawPath.empty()) DeleteFileW(rawPath.c_str());
-                if (!result->error.empty() || result->noSavings || cancelled()) DeleteFileW(temporary.c_str());
+                if (!result->error.empty() || result->noSavings || cancelled()) fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                 ClearWorkerColorContextCache();
                 SafeRelease(factory);
                 if (SUCCEEDED(com)) CoUninitialize();
@@ -55011,7 +55637,7 @@ void StartCustomCompression() {
                     });
                 if (!publication.posted) {
                     if (publication.id == 0u && result) {
-                        if (!result->temporaryPath.empty()) DeleteFileW(result->temporaryPath.c_str());
+                        if (!result->temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
                         result.reset();
                     }
                     if (!SignalUiTerminalMessage(
@@ -55024,7 +55650,7 @@ void StartCustomCompression() {
                 }
                 } catch (...) {
                     if (result && !result->temporaryPath.empty()) {
-                        DeleteFileW(result->temporaryPath.c_str());
+                        fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
                     }
                     if (!shuttingDown_.load(std::memory_order_acquire) &&
                         compressionGeneration_.load(std::memory_order_acquire) == generation) {
@@ -55040,7 +55666,6 @@ void StartCustomCompression() {
             ++compressionGeneration_;
             compression_.Clear();
             if (!compressionPendingTemporaryPath_.empty()) {
-                DeleteFileW(compressionPendingTemporaryPath_.c_str());
                 compressionPendingTemporaryPath_.clear();
             }
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
@@ -55217,9 +55842,9 @@ void StartCustomCompression() {
 
                         if (result->error.empty() && encodeSource && !cancelled()) {
                             if (png) {
-                                DeleteFileW(temporary.c_str());
+                                fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                                 if (quickPngQuality == 100 && sourceIsPng) {
-                                    hr = RunIsolatedPngReencode(sourcePath, temporary, cancelled);
+                                    hr = RunIsolatedPngReencode(sourcePath, temporary, cancelled, &result->stagedIdentity);
                                     if (FAILED(hr)) {
                                         if (hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT)) {
                                             result->error = L"PNG 无损压缩超时，原文件未修改。";
@@ -55242,7 +55867,7 @@ void StartCustomCompression() {
                                     std::uint64_t pngBytes = 0u;
                                     if (!EncodePerceptualPngCandidate(
                                             temporary, *encodeSource, quickPngQuality, sourcePath, factory,
-                                            cancelled, &pngStats, &pngBytes)) {
+                                            cancelled, &pngStats, &pngBytes, 0u, &result->stagedIdentity)) {
                                         if (cancelled()) result->error = L"操作已取消。";
                                         else result->error = L"PNG 感知压缩失败，原文件未修改。";
                                     } else {
@@ -55252,7 +55877,7 @@ void StartCustomCompression() {
                                 result->jpegQuality = 0;
                                 result->pngQuality = quickPngQuality;
                             } else {
-                                DeleteFileW(temporary.c_str());
+                                fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                                 fasticc::FastJpegEncodeOptions options;
                                 options.quality = quickJpegQuality;
                                 options.progressive = true;
@@ -55261,14 +55886,14 @@ void StartCustomCompression() {
                                 options.metadataSource = sourcePath;
                                 std::wstring encodeError;
                                 bool ok = fasticc::EncodeJpegFast(
-                                    temporary, *encodeSource, options, cancelled, &encodeError);
+                                    temporary, *encodeSource, options, cancelled, &encodeError, &result->stagedIdentity);
                                 if (!ok && !cancelled()) {
                                     hr = EncodeImageToFile(temporary, GUID_ContainerFormatJpeg, *encodeSource,
-                                        quickJpegQuality, sourcePath, factory);
+                                        quickJpegQuality, sourcePath, factory, false, 0u, &result->stagedIdentity);
                                     ok = SUCCEEDED(hr);
                                 }
                                 if (!ok) {
-                                    DeleteFileW(temporary.c_str());
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                                     result->error = encodeError.empty()
                                         ? (L"JPEG 质量 " + std::to_wstring(quickJpegQuality) + L" 压缩失败。")
                                         : encodeError;
@@ -55291,10 +55916,10 @@ void StartCustomCompression() {
                                     // to reopen even though encoding itself reported success.
                                     // Retry through the existing WIC writer, then apply the same
                                     // decode/container/dimension validation before accepting it.
-                                    DeleteFileW(temporary.c_str());
+                                    fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                                     hr = EncodeImageToFile(
                                         temporary, GUID_ContainerFormatJpeg, *encodeSource,
-                                        quickJpegQuality, sourcePath, factory);
+                                        quickJpegQuality, sourcePath, factory, false, 0u, &result->stagedIdentity);
                                     savedFileValid = SUCCEEDED(hr) && VerifySavedImageFile(
                                         temporary, expectedWidth, expectedHeight,
                                         false, &expected, factory);
@@ -55408,7 +56033,7 @@ void StartCustomCompression() {
                         !SameFileIdentity(identity, QueryFileIdentity(sourcePath))) {
                         result->error = L"原文件在压缩过程中发生变化，本次结果已取消。";
                     }
-                    if (!result->error.empty() || result->noSavings || cancelled()) DeleteFileW(temporary.c_str());
+                    if (!result->error.empty() || result->noSavings || cancelled()) fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, result->stagedIdentity);
                     ClearWorkerColorContextCache();
                     SafeRelease(factory);
                     if (SUCCEEDED(com)) CoUninitialize();
@@ -55419,7 +56044,7 @@ void StartCustomCompression() {
                         });
                     if (!publication.posted) {
                         if (publication.id == 0u && result) {
-                            if (!result->temporaryPath.empty()) DeleteFileW(result->temporaryPath.c_str());
+                            if (!result->temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
                             result.reset();
                         }
                         if (!SignalUiTerminalMessage(
@@ -55432,7 +56057,7 @@ void StartCustomCompression() {
                     }
                     } catch (...) {
                         if (result && !result->temporaryPath.empty()) {
-                            DeleteFileW(result->temporaryPath.c_str());
+                            fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
                         }
                         if (!shuttingDown_.load(std::memory_order_acquire) &&
                             compressionGeneration_.load(std::memory_order_acquire) == generation) {
@@ -55448,7 +56073,6 @@ void StartCustomCompression() {
             ++compressionGeneration_;
             compression_.Clear();
             if (!compressionPendingTemporaryPath_.empty()) {
-                DeleteFileW(compressionPendingTemporaryPath_.c_str());
                 compressionPendingTemporaryPath_.clear();
             }
             CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
@@ -55466,11 +56090,10 @@ void StartCustomCompression() {
         const bool sourceUnchanged =
             SameFileIdentity(result->sourceIdentity, QueryFileIdentity(result->sourcePath));
         if (!currentGeneration || !currentSource || !sourceUnchanged) {
-            if (!result->temporaryPath.empty()) DeleteFileW(result->temporaryPath.c_str());
+            if (!result->temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
             if (currentGeneration) {
                 if (!compressionPendingTemporaryPath_.empty()) {
-                    DeleteFileW(compressionPendingTemporaryPath_.c_str());
-                    compressionPendingTemporaryPath_.clear();
+                        compressionPendingTemporaryPath_.clear();
                 }
                 compression_.Clear();
                 CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
@@ -55508,7 +56131,7 @@ void StartCustomCompression() {
             return;
         }
         if (!result->error.empty() || !result->sourcePreview || !result->preview) {
-            if (!result->temporaryPath.empty()) DeleteFileW(result->temporaryPath.c_str());
+            if (!result->temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(result->temporaryPath, result->stagedIdentity);
             compression_.Clear();
             compressionPendingTemporaryPath_.clear();
             if (workspaceMode_ == WorkspaceMode::CompressionCompare) ExitCompressionCompareTransition();
@@ -55522,6 +56145,7 @@ void StartCustomCompression() {
         compression_.temporaryPath = result->temporaryPath;
         compression_.sourceBytes = result->sourceBytes;
         compression_.sourceIdentity = result->sourceIdentity;
+        compression_.stagedIdentity = result->stagedIdentity;
         compression_.candidateBytes = result->compressedBytes;
         compression_.jpegQuality = result->jpegQuality;
         compression_.pngQuality = result->pngQuality;
@@ -55570,7 +56194,6 @@ void StartCustomCompression() {
         if (generation != compressionGeneration_.load()) return;
         compressionTerminalFallbackGeneration_.compare_exchange_strong(generation, 0u);
         if (!compressionPendingTemporaryPath_.empty()) {
-            DeleteFileW(compressionPendingTemporaryPath_.c_str());
             compressionPendingTemporaryPath_.clear();
         }
         compression_.Clear();
@@ -55584,10 +56207,9 @@ void StartCustomCompression() {
         ++compressionGeneration_;
         CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::UserExportAction);
         if (!compressionPendingTemporaryPath_.empty()) {
-            DeleteFileW(compressionPendingTemporaryPath_.c_str());
             compressionPendingTemporaryPath_.clear();
         }
-        if (!compression_.temporaryPath.empty()) DeleteFileW(compression_.temporaryPath.c_str());
+        if (!compression_.temporaryPath.empty()) fasticc::FileCommitTransaction::DeleteOwnedFile(compression_.temporaryPath, compression_.stagedIdentity);
         compression_.Clear();
         ExitCompressionCompareTransition();
     }
@@ -55598,8 +56220,9 @@ void StartCustomCompression() {
         const std::wstring source = compression_.sourcePath;
         const std::wstring temporary = compression_.temporaryPath;
         const std::wstring finalPath = compression_.finalPath;
+        const FileIdentityRecord stagedIdentity = compression_.stagedIdentity;
         if (!SameFileIdentity(compression_.sourceIdentity, QueryFileIdentity(source))) {
-            DeleteFileW(temporary.c_str());
+            fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             compression_.Clear();
             ClearComparePanes();
             SetWorkspaceMode(WorkspaceMode::Normal);
@@ -55636,11 +56259,12 @@ void StartCustomCompression() {
         std::wstring error;
         if (SamePath(source, finalPath)) {
             committed = ReplaceOriginalFile(
-                source, temporary, false, &error, &backupIdentity);
+                source, temporary, false, &error, &backupIdentity, nullptr, &stagedIdentity);
         } else {
-            FileCommitActivity commitActivity(activeFileCommitCount_);
-            const fasticc::FileCommitPublishResult publish =
-                fasticc::FileCommitTransaction::PublishNew(temporary, finalPath);
+            FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_);
+            const fasticc::FileCommitPublishResult publish = commitActivity.Allowed()
+                ? fasticc::FileCommitTransaction::PublishNew(temporary, finalPath, &stagedIdentity)
+                : fasticc::FileCommitPublishResult{};
             if (!publish.committed) {
                 error = publish.error;
             } else {
@@ -55651,7 +56275,7 @@ void StartCustomCompression() {
                 if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source))) {
                     error = L"压缩文件已生成，但原文件随后发生变化；两份文件均已保留。";
                 } else if (!MovePathToRecycleBin(source)) {
-                    error = L"压缩文件已生成，但原文件无法移入回收站；两份文件均已保留。";
+                    error = L"压缩文件已生成；T05 BLOCKED：原生回收尚未验证，两份文件均已保留。";
                 } else {
                     sourceRemovedByCommit = true;
                 }
@@ -55883,7 +56507,9 @@ void StartCustomCompression() {
     }
 
     bool OwnerCompletionTransportActive() const noexcept {
-        return splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
+        return deletePhotoBusy_ || deletedAssetUndoBusy_ ||
+            deletePhotoMailbox_.PendingCount() != 0u || deletedAssetUndoMailbox_.PendingCount() != 0u ||
+            splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
             splitPreparing_ || splitExporting_ ||
             splitDetectionTerminal_.load(std::memory_order_acquire) != 0u ||
             splitExportTerminal_.load(std::memory_order_acquire) != 0u ||
@@ -56781,6 +57407,36 @@ void StartCustomCompression() {
         return true;
     }
 
+    void ReviewRecoveryRecords() {
+        if (shuttingDown_.load() || deletedAssetUndoBusy_ || deletePhotoBusy_) return;
+        if (discoveredRecoveryRecords_.empty()) { ShowToast(L"当前没有恢复记录"); return; }
+        // Discovery is read-only. User intent selects a record; the existing
+        // deleted-Undo owner/executor performs the identity-bound copy.
+        for (const auto& record : discoveredRecoveryRecords_) {
+            const bool eligible = !record.legacy && record.recoveryIdentity.valid &&
+                (record.state == fasticc::FileCommitRecoveryState::Prepared ||
+                 record.state == fasticc::FileCommitRecoveryState::OriginalMoved) &&
+                GetFileAttributesW(record.originalPath.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+            const std::wstring message = L"原位置：" + record.originalPath +
+                L"\n恢复文件：" + record.recoveryPath + L"\n" + record.diagnostic +
+                (eligible ? L"\n\n是否无覆盖恢复到原位置？恢复副本会保留。" :
+                 L"\n\n当前记录无法安全恢复或原位置已占用；未覆盖或删除任何文件。");
+            const int choice = ShowCenteredMessageBox(hwnd_, message.c_str(), L"Qiewer 文件恢复",
+                eligible ? MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION : MB_OK | MB_ICONINFORMATION);
+            if (!eligible || choice != IDYES) continue;
+            DeletedAssetUndoRecord undo;
+            undo.displayPath = record.originalPath;
+            undo.wasCurrentNormalPhoto = true;
+            undo.files.emplace_back(record.originalPath, record.recoveryPath);
+            undo.backupIdentities.emplace_back(record.recoveryPath, record.recoveryIdentity);
+            undo.discoveredRecovery = record;
+            PushDeletedAssetUndoRecord(std::move(undo));
+            UndoLastDeletedAsset();
+            return;
+        }
+    }
+
     void ShowOperationsMenu() {
         if (!operationsButton_ || workspaceMode_ != WorkspaceMode::Normal) return;
         std::vector<ContextPopupItem> items;
@@ -56797,6 +57453,8 @@ void StartCustomCompression() {
         add(kOperationCustomCompress, L"自定义压缩");
         items.push_back(ContextPopupItem{0u, L"", false, true});
         add(kOperationOcr, L"文字识别");
+        if (!discoveredRecoveryRecords_.empty())
+            items.push_back(ContextPopupItem{kContextRecoveryRecords, L"检查恢复记录", true, false});
         RECT button{};
         GetWindowRect(operationsButton_, &button);
         ShowRoundedContextPopup(std::move(items), button.left, button.top, true, true);
@@ -59307,6 +59965,13 @@ void StartCustomCompression() {
                             return ticket.cancellation.IsCancelled() || shuttingDown_.load() ||
                                 folderBrowse_.CurrentScanGeneration() != generation;
                         });
+                    if (result->snapshot.scanSucceeded && !request.thumbnailRecursiveSearch) {
+                        result->recoveryRecords = fasticc::FileCommitTransaction::DiscoverRecovery(
+                            std::filesystem::path(request.path).parent_path().wstring());
+                        const auto fallback = fasticc::FileCommitTransaction::DiscoverRecovery(
+                            (std::filesystem::path(fasticc::SettingsFilePath()).parent_path() / L"Undo").wstring());
+                        result->recoveryRecords.insert(result->recoveryRecords.end(), fallback.begin(), fallback.end());
+                    }
                     if (result->snapshot.scanSucceeded) {
                         if (request.thumbnailOnly && !request.thumbnailRecursiveSearch) {
                             try {
@@ -59503,7 +60168,7 @@ void StartCustomCompression() {
 
                 bool loggedCommitWait = false;
                 // Never force-kill in the middle of an atomic file publication, but
-                // a broken filesystem must not make shutdown wait forever either.
+                // the following deadlines are diagnostic intervals, never authority to kill.
                 const auto commitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
                 while (!gViewerShutdownCompleted.load(std::memory_order_acquire) &&
                        activeFileCommitCount_.load(std::memory_order_acquire) > 0u &&
@@ -59528,9 +60193,8 @@ void StartCustomCompression() {
                 if (gViewerShutdownCompleted.load(std::memory_order_acquire)) return;
 
                 // Once no file transaction is active, allow a final bounded grace
-                // period for worker joins/COM teardown. A forced fallback exits with
-                // a non-zero status so automated GUI tests can never report it as a
-                // successful normal close.
+                // period for worker joins/COM teardown before emitting a stalled-close
+                // diagnostic. Outstanding file/recovery responsibility is retained.
                 {
                     std::unique_lock<std::mutex> waitLock(shutdownWatchdogMutex_);
                     if (shutdownWatchdogCondition_.wait_for(
@@ -59541,11 +60205,15 @@ void StartCustomCompression() {
                 if (!gViewerShutdownCompleted.load(std::memory_order_acquire)) {
                     fasticc::AppendDiagnosticLog(
                         L"SHUTDOWN",
-                        L"watchdog terminating process after safe-boundary timeout; phase=" +
+                        L"watchdog observed stalled shutdown without forced exit; phase=" +
                             std::to_wstring(shutdownPhase_.load(std::memory_order_acquire)) +
                             L"; activeFileCommits=" +
                             std::to_wstring(activeFileCommitCount_.load(std::memory_order_acquire)));
-                    TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
+                    // This is the user's application, not an owned worker.
+                    // Never terminate it while a file/recovery operation may
+                    // still be outstanding. A stalled close remains diagnosable
+                    // instead of risking truncation of the only source object.
+                    return;
                 }
             });
         } catch (...) {
@@ -62018,6 +62686,12 @@ private:
     CompareRole edgeCompareCommitFadeRole_ = CompareRole::Compare1;
 
 
+    std::function<void(const std::wstring&)> controlledPreparedFileHook_;
+    std::vector<fasticc::FileCommitRecoveryRecord> discoveredRecoveryRecords_;
+    std::mutex checkpointIdentityMutex_;
+    std::unordered_map<std::wstring, FileIdentityRecord> checkpointIdentities_;
+    fasticc::UiPayloadMailbox<DeletePhotoAsyncResult> deletePhotoMailbox_;
+    fasticc::UiPayloadMailbox<DeletedAssetUndoAsyncResult> deletedAssetUndoMailbox_;
     fasticc::UiPayloadMailbox<ExplorerOrderAsyncResult> explorerOrderMailbox_;
     fasticc::UiPayloadMailbox<ClipboardAsyncResult> clipboardMailbox_;
     fasticc::UiPayloadMailbox<ClipboardPasteAsyncResult> clipboardPasteMailbox_;
@@ -62659,6 +63333,7 @@ private:
     std::atomic_bool shutdownWatchdogArmed_{false};
     std::atomic<unsigned int> shutdownPhase_{0u};
     std::atomic<unsigned int> activeFileCommitCount_{0u};
+    std::mutex fileCommitAdmissionMutex_;
     std::thread shutdownWatchdogThread_;
     std::mutex shutdownWatchdogMutex_;
     std::condition_variable shutdownWatchdogCondition_;
@@ -63016,28 +63691,66 @@ int ViewerApp::RunQuickCompressionCommandLine(const std::wstring& sourcePath) {
 
 int ViewerApp::RunPngCompressionWorker(
     const std::wstring& sourcePath,
-    const std::wstring& outputPath) {
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
-        return static_cast<int>(static_cast<unsigned int>(com));
-    }
-
-    IWICImagingFactory* factory = nullptr;
-    HRESULT hr = CoCreateInstance(
-        CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-        IID_PPV_ARGS(&factory));
-    if (SUCCEEDED(hr) && factory) {
-        try {
-            hr = ReencodePngNativeLossless(
-                sourcePath, outputPath, factory, {});
-        } catch (const std::bad_alloc&) {
-            hr = E_OUTOFMEMORY;
-        } catch (...) {
-            hr = E_FAIL;
+    const std::wstring& outputPath,
+    std::uintptr_t resultMappingHandle) {
+    HANDLE mappingHandle = resultMappingHandle == 0u
+        ? INVALID_HANDLE_VALUE : reinterpret_cast<HANDLE>(resultMappingHandle);
+    PngWorkerResultMapping* resultMapping = nullptr;
+    if (mappingHandle != INVALID_HANDLE_VALUE) {
+        resultMapping = static_cast<PngWorkerResultMapping*>(MapViewOfFile(
+            mappingHandle, FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u,
+            sizeof(PngWorkerResultMapping)));
+        if (!resultMapping) {
+            const HRESULT mappingError = HRESULT_FROM_WIN32(GetLastError());
+            CloseHandle(mappingHandle);
+            return static_cast<int>(static_cast<unsigned int>(mappingError));
+        }
+        if (resultMapping->magic != kPngWorkerResultMappingMagic ||
+            resultMapping->version != kPngWorkerResultMappingVersion) {
+            const HRESULT mappingError = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            UnmapViewOfFile(resultMapping);
+            CloseHandle(mappingHandle);
+            return static_cast<int>(static_cast<unsigned int>(mappingError));
         }
     }
-    SafeRelease(factory);
-    if (SUCCEEDED(com)) CoUninitialize();
+
+    auto publishResult = [&](HRESULT result, const FileIdentityRecord& identity) noexcept {
+        if (!resultMapping) return;
+        resultMapping->outputIdentity = SUCCEEDED(result)
+            ? ToPngWorkerIdentityWire(identity) : PngWorkerIdentityWire{};
+        resultMapping->result = static_cast<LONG>(result);
+        // InterlockedExchange is the release edge for the POD result.  The
+        // parent waits for process exit before reading the mapping.
+        InterlockedExchange(&resultMapping->completed, 1L);
+    };
+
+    HRESULT hr = E_FAIL;
+    FileIdentityRecord outputIdentity{};
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (FAILED(com) && com != RPC_E_CHANGED_MODE) {
+        hr = com;
+    } else {
+        IWICImagingFactory* factory = nullptr;
+        hr = CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(hr) && factory) {
+            try {
+                hr = ReencodePngNativeLossless(
+                    sourcePath, outputPath, factory, {}, &outputIdentity);
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            } catch (...) {
+                hr = E_FAIL;
+            }
+        }
+        SafeRelease(factory);
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+
+    publishResult(hr, outputIdentity);
+    if (resultMapping) UnmapViewOfFile(resultMapping);
+    if (mappingHandle != INVALID_HANDLE_VALUE) CloseHandle(mappingHandle);
     return static_cast<int>(static_cast<unsigned int>(hr));
 }
 
@@ -63102,14 +63815,27 @@ int ViewerApp::RunCustomPngBatchWorker(
     }
 
     const std::wstring resultPath = outputPath + L".qresult";
-    DeleteFileW(resultPath.c_str());
-    DeleteFileW(outputPath.c_str());
+    const auto abandonCreatedFile = [](HANDLE& file) noexcept {
+        if (file == INVALID_HANDLE_VALUE || file == nullptr) return;
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        SetFileInformationByHandle(
+            file, FileDispositionInfo, &disposition, sizeof(disposition));
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+    };
     bool encoderWorked = false;
     bool fitted = false;
     UINT bestColors = 0u;
     std::uint64_t bestBytes = 0u;
     double bestDamage = std::numeric_limits<double>::infinity();
     bool bestDamageMeasured = false;
+    // Keep the selected candidate private until scoring is complete.  The
+    // destination is published once with CREATE_NEW semantics, so a later
+    // quality trial can never replace an existing destination.
+    std::wstring bestCandidatePath;
+    FileIdentityRecord bestCandidateIdentity{};
+    FileIdentityRecord publishedIdentity{};
 
     const std::array<UINT, 13> candidateColors =
         {0u, 256u, 192u, 128u, 96u, 64u, 48u, 32u, 24u, 16u, 8u, 4u, 2u};
@@ -63126,9 +63852,31 @@ int ViewerApp::RunCustomPngBatchWorker(
 
     HRESULT lastEncoderError = S_OK;
     unsigned int lastEncoderStage = 0u;
-    const auto encodeCandidate = [&](UINT colorCount, const std::wstring& candidatePath) -> HRESULT {
-        DeleteFileW(candidatePath.c_str());
+    const auto encodeCandidate = [&](UINT colorCount,
+        const std::wstring& candidatePath,
+        FileIdentityRecord& candidateIdentity) -> HRESULT {
+        candidateIdentity = {};
+        HANDLE candidateCreator = CreateFileW(
+            candidatePath.c_str(),
+            GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (candidateCreator == INVALID_HANDLE_VALUE) {
+            lastEncoderError = HRESULT_FROM_WIN32(GetLastError());
+            lastEncoderStage = 1u;
+            return lastEncoderError;
+        }
+        const FileIdentityRecord createdIdentity =
+            fasticc::QueryFileHandleIdentity(candidateCreator);
+        if (!createdIdentity.valid || !createdIdentity.hasStableFileId) {
+            abandonCreatedFile(candidateCreator);
+            lastEncoderError = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            lastEncoderStage = 1u;
+            return lastEncoderError;
+        }
+
         IWICStream* stream = nullptr;
+        IStream* candidateFileStream = nullptr;
         IWICBitmapEncoder* encoder = nullptr;
         IWICBitmapFrameEncode* frame = nullptr;
         IPropertyBag2* properties = nullptr;
@@ -63143,7 +63891,16 @@ int ViewerApp::RunCustomPngBatchWorker(
         };
 
         runStage(2u, [&]() { return factory->CreateStream(&stream); });
-        runStage(3u, [&]() { return stream->InitializeFromFilename(candidatePath.c_str(), GENERIC_WRITE); });
+        if (SUCCEEDED(candidateHr)) {
+            candidateFileStream = new (std::nothrow) fasticc::FileHandleStream(candidateCreator);
+            if (!candidateFileStream) {
+                candidateStage = 3u;
+                candidateHr = E_OUTOFMEMORY;
+            }
+        }
+        runStage(3u, [&]() {
+            return stream->InitializeFromIStream(candidateFileStream);
+        });
         runStage(4u, [&]() { return factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder); });
         runStage(5u, [&]() { return encoder->Initialize(stream, WICBitmapEncoderNoCache); });
         runStage(6u, [&]() { return encoder->CreateNewFrame(&frame, &properties); });
@@ -63266,10 +64023,26 @@ int ViewerApp::RunCustomPngBatchWorker(
         SafeRelease(frame);
         SafeRelease(encoder);
         SafeRelease(stream);
+        SafeRelease(candidateFileStream);
+        if (SUCCEEDED(candidateHr)) {
+            if (!FlushFileBuffers(candidateCreator)) {
+                candidateHr = HRESULT_FROM_WIN32(GetLastError());
+            } else {
+                candidateIdentity = fasticc::QueryFileHandleIdentity(candidateCreator);
+                if (!candidateIdentity.valid || !candidateIdentity.hasStableFileId ||
+                    candidateIdentity.fileSize == 0u) {
+                    candidateHr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+            }
+        }
         if (FAILED(candidateHr)) {
             lastEncoderError = candidateHr;
             lastEncoderStage = candidateStage;
-            DeleteFileW(candidatePath.c_str());
+            candidateIdentity = {};
+            abandonCreatedFile(candidateCreator);
+        } else {
+            CloseHandle(candidateCreator);
+            candidateCreator = INVALID_HANDLE_VALUE;
         }
         return candidateHr;
     };
@@ -63281,14 +64054,19 @@ int ViewerApp::RunCustomPngBatchWorker(
             if (colors > 0u && colors < minimumPaletteColors) continue;
             const std::wstring candidatePath =
                 outputPath + L".cand" + std::to_wstring(candidateOrdinal++) + L".png";
-            const HRESULT candidateHr = encodeCandidate(colors, candidatePath);
+            FileIdentityRecord candidateIdentity{};
+            const HRESULT candidateHr = encodeCandidate(
+                colors, candidatePath, candidateIdentity);
             if (FAILED(candidateHr)) continue;
             encoderWorked = true;
 
-            const FileIdentityRecord identity = QueryFileIdentity(candidatePath);
-            if (!identity.valid || identity.fileSize == 0u ||
-                (maximumBytes > 0u && identity.fileSize > maximumBytes)) {
-                DeleteFileW(candidatePath.c_str());
+            if (!candidateIdentity.valid || !candidateIdentity.hasStableFileId ||
+                candidateIdentity.fileSize == 0u ||
+                (maximumBytes > 0u && candidateIdentity.fileSize > maximumBytes)) {
+                if (candidateIdentity.valid && candidateIdentity.hasStableFileId) {
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(
+                        candidatePath, candidateIdentity);
+                }
                 continue;
             }
 
@@ -63319,46 +64097,125 @@ int ViewerApp::RunCustomPngBatchWorker(
                 } else if (damageMeasured) {
                     better = damage < bestDamage - 1e-8 ||
                         (std::fabs(damage - bestDamage) <= 1e-8 &&
-                         identity.fileSize < bestBytes);
+                         candidateIdentity.fileSize < bestBytes);
                 }
             }
             if (better) {
-                if (MoveFileExW(candidatePath.c_str(), outputPath.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    fitted = true;
-                    bestColors = colors;
-                    bestBytes = identity.fileSize;
-                    bestDamage = damage;
-                    bestDamageMeasured = damageMeasured;
+                if (fitted && !bestCandidatePath.empty()) {
+                    fasticc::FileCommitTransaction::DeleteOwnedFile(
+                        bestCandidatePath, bestCandidateIdentity);
                 }
+                bestCandidatePath = candidatePath;
+                bestCandidateIdentity = candidateIdentity;
+                candidateIdentity = {};
+                fitted = true;
+                bestColors = colors;
+                bestBytes = bestCandidateIdentity.fileSize;
+                bestDamage = damage;
+                bestDamageMeasured = damageMeasured;
+            } else {
+                fasticc::FileCommitTransaction::DeleteOwnedFile(
+                    candidatePath, candidateIdentity);
             }
-            DeleteFileW(candidatePath.c_str());
 
             // Truecolor with a zero visual score is already unbeatable.
             if (fitted && bestColors == 0u && bestDamage <= 1e-12) break;
         }
     }
 
-    if (!std::isfinite(bestDamage)) bestDamage = 1000.0;
-    {
-        std::wofstream result(std::filesystem::path(resultPath), std::ios::trunc);
-        if (!result) {
-            hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    if (fitted && !bestCandidatePath.empty()) {
+        const fasticc::FileCommitPublishResult publication =
+            fasticc::FileCommitTransaction::PublishNew(
+                bestCandidatePath, outputPath, &bestCandidateIdentity);
+        if (!publication.committed) {
+            hr = HRESULT_FROM_WIN32(publication.errorCode != 0ul
+                ? publication.errorCode : ERROR_WRITE_FAULT);
+            fasticc::FileCommitTransaction::DeleteOwnedFile(
+                bestCandidatePath, bestCandidateIdentity);
+            fitted = false;
+            bestCandidatePath.clear();
+            bestCandidateIdentity = {};
+            bestColors = 0u;
+            bestBytes = 0u;
+            bestDamage = 1000.0;
+            bestDamageMeasured = false;
         } else {
-            result.precision(17);
-            result << (encoderWorked ? 1 : 0) << L' '
-                   << (fitted ? 1 : 0) << L' '
-                   << bestColors << L' '
-                   << static_cast<unsigned long long>(bestBytes) << L' '
-                   << bestDamage << L' '
-                   << static_cast<unsigned long long>(static_cast<unsigned int>(lastEncoderError)) << L' '
-                   << lastEncoderStage;
-            result.flush();
-            if (!result.good()) hr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+            publishedIdentity = publication.committedIdentity;
+            bestCandidatePath.clear();
+            bestCandidateIdentity = {};
         }
     }
 
-    if (!fitted) DeleteFileW(outputPath.c_str());
+    if (!std::isfinite(bestDamage)) bestDamage = 1000.0;
+    {
+        std::ostringstream result;
+        result.precision(17);
+        result << (encoderWorked ? 1 : 0) << ' '
+               << (fitted ? 1 : 0) << ' '
+               << bestColors << ' '
+               << static_cast<unsigned long long>(bestBytes) << ' '
+               << bestDamage << ' '
+               << static_cast<unsigned long long>(static_cast<unsigned int>(lastEncoderError)) << ' '
+               << lastEncoderStage;
+        const std::string resultText = result.str();
+        // The sidecar is a worker result object as well: CREATE_NEW prevents
+        // a stale or third-party .qresult from being truncated or replaced.
+        HANDLE resultCreator = CreateFileW(
+            resultPath.c_str(),
+            GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (resultCreator == INVALID_HANDLE_VALUE) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        } else {
+            bool wrote = true;
+            DWORD writeError = ERROR_SUCCESS;
+            std::size_t offset = 0u;
+            while (offset < resultText.size()) {
+                const DWORD request = static_cast<DWORD>((std::min)(
+                    resultText.size() - offset,
+                    static_cast<std::size_t>((std::numeric_limits<DWORD>::max)())));
+                DWORD actual = 0u;
+                if (!WriteFile(resultCreator, resultText.data() + offset,
+                        request, &actual, nullptr) || actual == 0u) {
+                    writeError = GetLastError();
+                    wrote = false;
+                    break;
+                }
+                offset += actual;
+            }
+            if (wrote && !FlushFileBuffers(resultCreator)) {
+                writeError = GetLastError();
+                wrote = false;
+            }
+            if (wrote) {
+                const FileIdentityRecord resultIdentity =
+                    fasticc::QueryFileHandleIdentity(resultCreator);
+                if (!resultIdentity.valid || !resultIdentity.hasStableFileId ||
+                    resultIdentity.fileSize == 0u) {
+                    writeError = ERROR_INVALID_DATA;
+                    wrote = false;
+                }
+            }
+            if (!wrote) {
+                hr = HRESULT_FROM_WIN32(
+                    writeError != ERROR_SUCCESS ? writeError : ERROR_WRITE_FAULT);
+                abandonCreatedFile(resultCreator);
+            } else {
+                CloseHandle(resultCreator);
+                resultCreator = INVALID_HANDLE_VALUE;
+            }
+        }
+    }
+
+    if (FAILED(hr) && publishedIdentity.valid && publishedIdentity.hasStableFileId) {
+        fasticc::FileCommitTransaction::DeleteOwnedFile(outputPath, publishedIdentity);
+    }
+    if (!bestCandidatePath.empty() && bestCandidateIdentity.valid &&
+        bestCandidateIdentity.hasStableFileId) {
+        fasticc::FileCommitTransaction::DeleteOwnedFile(
+            bestCandidatePath, bestCandidateIdentity);
+    }
     SafeRelease(factory);
     if (SUCCEEDED(com)) CoUninitialize();
     return static_cast<int>(static_cast<unsigned int>(hr));
@@ -63485,7 +64342,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return result;
     }
     if (argv && argc >= 4 && _wcsicmp(argv[1], L"--qiewer-png-worker") == 0) {
-        const int result = ViewerApp::RunPngCompressionWorker(argv[2], argv[3]);
+        std::uintptr_t resultMappingHandle = 0u;
+        if (argc >= 5) {
+            wchar_t* end = nullptr;
+            const unsigned long long parsed = _wcstoui64(argv[4], &end, 10);
+            if (!end || *end != L'\0' ||
+                parsed > static_cast<unsigned long long>(
+                    (std::numeric_limits<std::uintptr_t>::max)())) {
+                LocalFree(argv);
+                return 2;
+            }
+            resultMappingHandle = static_cast<std::uintptr_t>(parsed);
+        }
+        const int result = ViewerApp::RunPngCompressionWorker(
+            argv[2], argv[3], resultMappingHandle);
         LocalFree(argv);
         return result;
     }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "file_identity.h"
+
 #include <windows.h>
 #include <string>
 
@@ -11,6 +13,7 @@ namespace fasticc {
 HRESULT RotateJpegLosslessly(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,
-    bool clockwise);
+    bool clockwise,
+    FileIdentityRecord* outIdentity = nullptr);
 
 }  // namespace fasticc

@@ -1069,9 +1069,10 @@ def main() -> int:
             "bool sequenceProxy = false",
             "PrefetchInFlightSatisfies",
         ), failures)
-    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp or \
-            "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" not in main_cpp:
-        failures.append("bounded Windows decoder shutdown/cancellation guard is missing")
+    if "CancelSynchronousIo" not in main_cpp or "ArmShutdownWatchdog" not in main_cpp:
+        failures.append("Windows decoder shutdown/cancellation guard is missing")
+    if "TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)" in main_cpp:
+        failures.append("shutdown watchdog must not terminate the application with active file recovery duties")
     if "TerminateProcess(GetCurrentProcess(), 0u)" in main_cpp:
         failures.append("shutdown watchdog can still fake a successful normal exit")
     load_current_4510 = extract_function(main_cpp, "void LoadCurrent(")
@@ -1221,7 +1222,9 @@ def main() -> int:
 
     undo_body = extract_function(main_cpp, "void UndoLastEdit()")
     for token in (
-        "ReplaceFileW(", "MoveFileExW(", "CopyFileW(",
+        'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")',
+        "FileCommitTransaction::ReplaceSource(",
+        "FileCommitTransaction::PublishNew(",
         "undoStack_.push_back(std::move(snapshot))",
         "redo.imageMatchesSource = false"):
         if token not in undo_body:
@@ -1979,9 +1982,9 @@ def main() -> int:
 
     backup_4522 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4522 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
-    for token in ("CreateHardLinkW", "CopyFileW"):
+    for token in ("RestoreCheckpointNew(", "GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ"):
         if token not in file_commit_4522:
-            failures.append(f"reversible delete backup missing from FileCommitTransaction: {token}")
+            failures.append(f"reversible delete independent backup missing from FileCommitTransaction: {token}")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in backup_4522:
         failures.append("reversible delete backup bypasses FileCommitTransaction")
     if "kSynchronousBackupCopyLimit" in file_commit_4522:
@@ -2078,7 +2081,7 @@ def main() -> int:
         if token not in main_cpp:
             failures.append(f"4.5.26 pixel-safe PNG compression missing: {token}")
     for token in ("CompressionTransaction", "compression_.busy = true", "if (compression_.busy) return reject",
-                  "DeleteFileW(result->temporaryPath.c_str())"):
+                  "DeleteOwnedFile(result->temporaryPath, result->stagedIdentity)"):
         if token not in main_cpp:
             failures.append(f"compression transaction guard missing: {token}")
     file_scan_h_4526 = (SRC / "file_scan.h").read_text(encoding="utf-8")
@@ -2350,7 +2353,7 @@ def main() -> int:
                   "ReadValidatedPngStructure"):
         if token not in png_reencode_4534:
             failures.append(f"4.5.34 PNG native reencode safety missing: {token}")
-    for token in ("sourceStructure.ihdr[9] == 4u", "CopyFileW(sourcePath.c_str(), outputPath.c_str(), FALSE)"):
+    for token in ("sourceStructure.ihdr[9] == 4u", "source, outputCreator, 0u,"):
         if token not in png_reencode_4534:
             failures.append(f"GrayAlpha PNG lossless compatibility fallback missing: {token}")
     if "SetResolution(" in png_reencode_4534 or "sourceHasPhysicalResolution" in main_cpp:
@@ -2694,7 +2697,8 @@ def main() -> int:
     save_chosen_4535 = extract_function(main_cpp, "bool SaveImageToChosenPath(")
     if "DeleteFileW(path.c_str())" in save_chosen_4535 or "MOVEFILE_REPLACE_EXISTING" in save_chosen_4535:
         failures.append("4.5.36 save-as-copy can still overwrite/delete a concurrently created destination")
-    if "FileCommitActivity commitActivity(activeFileCommitCount_)" not in save_chosen_4535:
+    if "FileCommitActivity commitActivity(activeFileCommitCount_, shuttingDown_, fileCommitAdmissionMutex_)" not in save_chosen_4535 or \
+            "if (!commitActivity.Allowed())" not in save_chosen_4535:
         failures.append("4.5.36 new-file publish is not visible to shutdown commit protection")
     if ".detach()" in settings_cpp:
         failures.append("4.5.36 settings still contains an untracked detached lifecycle thread")
@@ -2750,15 +2754,24 @@ def main() -> int:
     for token in ("bool ExtractLargestEmbeddedJpeg(", "bool DecodePackBitsRow(", "bool ReadPsdDimensions("):
         if token not in main_cpp:
             failures.append(f"4.5.36 ICC refactor accidentally removed required PSD/RAW helper: {token}")
+    preflight_4535 = (ROOT / "tools" / "check_qiewer_instance_preflight.py").read_text(encoding="utf-8")
+    if "TerminateProcess" in preflight_4535 or "PROCESS_TERMINATE" in preflight_4535:
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
+    if "return 23" not in preflight_4535 or "find_qiewer_processes()" not in preflight_4535:
+        failures.append("build preflight must refuse running instances with a non-zero exit code")
     create_undo_4535 = extract_function(main_cpp, "std::wstring CreateUndoBackup(")
     file_commit_4535 = (ROOT / "src" / "file_commit_transaction.cpp").read_text(encoding="utf-8")
     if "FileCommitTransaction::CreateUndoCheckpoint" not in create_undo_4535:
         failures.append("Undo backup bridge bypasses FileCommitTransaction")
-    if "CreateHardLinkW" not in file_commit_4535 or "siblingRoot / UniqueBackupLeaf()" not in file_commit_4535:
-        failures.append("large-file Undo no longer uses a same-volume hard-link checkpoint")
-    for token in ("SameFileIdentityIgnoringChangeTime", "QueryQuickFingerprint"):
-        if token not in file_commit_4535:
-            failures.append(f"Undo backup transition guard missing from FileCommitTransaction: {token}")
+    checkpoint_4535 = extract_function(file_commit_4535, "FileCommitBackupResult FileCommitTransaction::CreateUndoCheckpoint(")
+    if "CreateHardLinkW" in checkpoint_4535 or "CopyHandleToNewSibling(" not in checkpoint_4535 or "sourceHandle.value, identity, ready" not in checkpoint_4535:
+        failures.append("Undo checkpoint must publish an independent handle-copied object")
+    for token in ("GENERIC_READ | FILE_READ_ATTRIBUTES, FILE_SHARE_READ",
+                  "SameStableFileObject(copyIdentity, identity)",
+                  "SameFileIdentity(identity, sourceAfter)",
+                  "DeleteOwnedFile(ready, copyIdentity)"):
+        if token not in checkpoint_4535:
+            failures.append(f"Undo independent checkpoint invariant missing: {token}")
     if "sourceIdentityAfterBackup" not in create_undo_4535:
         failures.append("Undo backup bridge no longer returns the post-checkpoint source identity")
     if "SetFileAttributesW(sibling.c_str()" in file_commit_4535:
@@ -2767,6 +2780,19 @@ def main() -> int:
         failures.append("Undo hard-link container is not isolated in a validated sibling directory")
     if "DeleteFileW(sibling.c_str())" in file_commit_4535 or "sequence.fetch_add" not in file_commit_4535:
         failures.append("Undo checkpoint naming can collide and delete an older hard-link backup")
+    pdf_fallback_4535 = (SRC / "pdf_document_worker_proxy.cpp").read_text(encoding="utf-8")
+    for token in ("fallbackCv.wait_for(lock, std::chrono::milliseconds(10))", "fallbackOpeningThread",
+                  "lock.unlock();", "PdfDocumentSessionInProcess::Open(path, error, probe)",
+                  "fallbackCv.notify_all()"):
+        if token not in pdf_fallback_4535:
+            failures.append(f"PDF fallback must initialize outside the state mutex: {token}")
+    deleted_undo_4535 = extract_function(main_cpp, "bool UndoLastDeletedAsset()")
+    if ("CreateHardLinkW(" in deleted_undo_4535 or
+        "DeleteFileW(path.c_str())" in deleted_undo_4535 or
+        "FileCommitTransaction::RestoreCheckpointNew(" not in deleted_undo_4535):
+        failures.append("deleted-asset Undo must use independent staged restore without path-only rollback")
+    if "FileCommitTransaction::DeleteOwnedFile(" not in extract_function(main_cpp, "void UndoLastEdit()"):
+        failures.append("ordinary disk Undo replacement cleanup is not identity-bound")
     attach_undo_4535 = extract_function(main_cpp, "void AttachBackupToLatestUndo(")
     if "committedIdentity = QueryFileIdentity(original)" not in attach_undo_4535:
         failures.append("4.5.36 rotation/direct-save disk Undo lacks external-file modification guard")
@@ -2917,13 +2943,12 @@ def main() -> int:
     preflight_4537 = read_text_if_present(ROOT / "tools" / "check_qiewer_instance_preflight.py")
     require_tokens("release single-instance preflight", build_release_4537 + preflight_4537, (
         "check_qiewer_instance_preflight.py",
-        "TEST ENVIRONMENT CONTAMINATED",
         "QueryFullProcessImageNameW",
-        "PROCESS_TERMINATE",
-        "TerminateProcess",
-        "force-closing running Qiewer.exe",
+        "find_qiewer_processes()",
         "return 23",
     ), failures)
+    if "TerminateProcess" in preflight_4537 or "PROCESS_TERMINATE" in preflight_4537:
+        failures.append("build preflight must never terminate unrelated Qiewer processes")
     require_tokens("release Python-gate exit propagation", build_release_4537, (
         "GUI_STRESS_ERROR=%ERRORLEVEL%",
         "ZOOM_STRESS_ERROR=%ERRORLEVEL%",

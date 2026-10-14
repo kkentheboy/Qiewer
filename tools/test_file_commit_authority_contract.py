@@ -14,6 +14,9 @@ for token in (
     'class FileCommitTransaction', 'CreateUndoCheckpoint(', 'DeleteUndoCheckpoint(',
     'ReplaceSource(', 'PublishNew('):
     assert token in TX_H + TX_CPP, token
+assert 'QIEWER_RECYCLE_V1' in TX_CPP
+assert 'FlushFileBuffers(file)' in TX_CPP and 'AppendFlushedJournalFrame(' in TX_CPP
+assert 'ExtractLatestCompleteJournalFrame(' in TX_CPP
 
 # Feature-level current-source publication must delegate to the physical commit authority.
 def block(start: str, end: str) -> str:
@@ -39,6 +42,84 @@ assert 'ReplaceOriginalFile(' in compression
 assert 'MoveFileExW(' not in compression and 'ReplaceFileW(' not in compression
 assert 'SameFileIdentity(backupIdentity, QueryFileIdentity(source))' in compression
 
+# Cross-volume disk Undo must stage in the destination directory before any
+# replacement. A backup must never CopyFile directly into an existing original.
+undo = block('void UndoLastEdit(', 'std::vector<std::wstring> PhotoAssetPaths(')
+assert 'BuildSiblingTemporaryPath(snapshot.originalPath, L".undo")' in undo
+assert 'FileCommitTransaction::RestoreCheckpointNew(' in undo
+assert 'CopyFileW(snapshot.backupPath.c_str(), restoreStage.c_str()' not in undo
+assert 'FileCommitTransaction::ReplaceSource(' in undo
+assert 'FileCommitTransaction::PublishNew(' in undo
+assert 'snapshot.backupPath.c_str(), snapshot.originalPath.c_str(), FALSE' not in undo
+assert '!snapshot.committedIdentity.valid' in undo
+assert 'FileCommitTransaction::DeleteOwnedFile(' in undo
+
+# Ordinary deleted-photo worker must register its Shell commit before closing
+# admission may become true; a mere cancellation poll is insufficient.
+delete_worker = block('bool DeletePhotoAsset(', 'bool MovePathToRecycleBin(')
+assert 'FileCommitActivity commitActivity(' in delete_worker
+assert 'if (!commitActivity.Allowed() || cancelled())' in delete_worker
+assert 'MovePathsToRecycleBinWithOwner(paths, nullptr)' in delete_worker
+# Shell may never claim success for zero files or silently skip a member.
+recycle_adapter = block('static bool MovePathsToRecycleBinWithOwner(', 'bool MovePathsToRecycleBin(')
+assert 'if (paths.empty()) return false;' in recycle_adapter
+assert 'if (from.empty()) return false;' in recycle_adapter
+assert 'GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)' in recycle_adapter
+assert 'return false;' in recycle_adapter
+assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
+
+delete_undo = block('bool UndoLastDeletedAsset() {', 'void DeleteSnapshotBackup(')
+assert 'FileCommitTransaction::RestoreCheckpointNew(' in delete_undo
+assert 'CreateHardLinkW(' not in delete_undo
+assert 'DeleteFileW(path.c_str())' not in delete_undo
+assert 'for (const auto& path : restored) DeleteFileW' not in delete_undo
+assert 'PreserveDeleteRecoveryOnPartialRecycle(result->record' in delete_undo
+assert 'restoredIdentities' in delete_undo
+
+delete_cleanup = block('static void DeleteDeletedAssetUndoRecord(', 'void ClearDeletedAssetUndoHistory()')
+assert 'DeleteUndoCheckpoint(entry.second, owned->second)' in delete_cleanup
+assert 'GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES' not in delete_cleanup
+assert 'record.files.clear()' in delete_cleanup
+assert 'if (record.unresolvedRecovery || !confirmedRestored)' in delete_cleanup
+assert 'SameFileIdentity(restored->second, QueryFileIdentity(entry.first))' in delete_cleanup
+assert 'record.unresolvedRecovery = true' in MAIN
+
+asset_paths = block('std::vector<std::wstring> PhotoAssetPaths(', 'static bool MovePathsToRecycleBinWithOwner(')
+assert 'asset.casePolicy != currentPolicy' in asset_paths
+assert 'asset.displayKey == key' in asset_paths
+assert 'PathCasePolicy::Unknown' in asset_paths
+scan_h = (ROOT / 'src/file_scan.h').read_text(encoding='utf-8-sig')
+scan_cpp = (ROOT / 'src/file_scan.cpp').read_text(encoding='utf-8-sig')
+assert 'LogicalPathKey displayKey;' in scan_h
+assert 'asset.displayKey = MakeLogicalPathKey(display, capturedCwd, casePolicy);' in scan_cpp
+assert scan_cpp.count('rawCounts.at(stemKey(candidate)) == 1u') >= 3
+assert 'rawCounts.at(stem) == 1u' in scan_cpp
+import re
+assert len(re.findall(r'^\s*std::unordered_map<LogicalPathKey, std::size_t> rawCounts;', scan_cpp, re.MULTILINE)) == 2
+
+psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
+psd_save = psd[psd.index('void SaveOriginalDocument()'):psd.index('void OnFontSelectionChanged()')]
+assert 'PsdSourceStillAtVersion(g_openPath, g_openVersion)' in psd_save
+assert 'REPLACEFILE_WRITE_THROUGH' not in psd_save
+
+psd_copy = psd[psd.index('void SaveDocument()'):psd.index('void SaveOriginalDocument()')]
+assert 'ReplaceFileW(' not in psd_copy
+assert 'MOVEFILE_REPLACE_EXISTING' not in psd_copy
+assert 'targetAttributes != INVALID_FILE_ATTRIBUTES' in psd_copy
+assert 'PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion)' in psd_copy
+assert 'FileCommitTransaction::ReplaceSource(' in psd_save
+assert 'PsdVersionFromCommittedIdentity(published.committedIdentity)' in psd_save
+assert 'AppendDiagnosticLog(L"PSD_RECOVERY", failure)' in psd_save
+assert 'PsdSaveMessageBox(g_hwnd, failure.c_str()' in psd_save
+assert 'ReplaceFileW(' not in psd_save
+assert 'MOVEFILE_REPLACE_EXISTING' not in psd_save
+
+psd_original = psd[psd.index('void SaveOriginalDocument()'):psd.index('void OnFontSelectionChanged()')]
+for psd_operation in (psd_copy, psd_original):
+    assert 'DeleteFileW(temp.c_str())' not in psd_operation
+    assert 'FileCommitTransaction::DeleteOwnedFile(temp.wstring(), ownedIdentity)' in psd_operation
+    assert 'savePhase != fasticc::PerformanceStage::PsdSavePublish' in psd_operation
+
 # Compression and RecipeSave now use the canonical FileIdentityRecord/SourceRevisionToken.
 for retired in ('CompressionSourceIdentity', 'QueryCompressionSourceIdentity', 'SameCompressionSourceIdentity'):
     assert retired not in MAIN + COMP_H + RECIPE_H, retired
@@ -58,3 +139,16 @@ assert 'QiewerFileCommitTransactionTests' in CMAKE
 assert 'test_file_commit_authority_contract.py' in CMAKE
 
 print('PASS: File commit authority contract')
+
+# Shutdown may diagnose a blocked worker but must not kill the user's app.
+assert 'TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT)' not in MAIN
+assert 'std::lock_guard<std::mutex> lock(fileCommitAdmissionMutex_)' in MAIN
+assert 'if (!commitActivity.Allowed() || cancelled()) result->error = ERROR_CANCELLED;' in MAIN
+assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source))' in MAIN
+
+# PDF fallback opens its local backend outside the session mutex and prevents
+# a recursive open from acquiring the same in-flight gate.
+pdf_proxy = (ROOT / 'src/pdf_document_worker_proxy.cpp').read_text(encoding='utf-8-sig')
+assert 'fallbackCv.wait_for(lock, std::chrono::milliseconds(10))' in pdf_proxy
+assert 'fallbackOpeningThread == std::this_thread::get_id()' in pdf_proxy
+assert 'lock.unlock();\n\n        std::shared_ptr<PdfDocumentSessionInProcess> candidate;' in pdf_proxy

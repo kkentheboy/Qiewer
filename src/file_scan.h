@@ -13,6 +13,12 @@ namespace fasticc {
 struct PhotoAsset {
     std::wstring displayPath;
     std::wstring rawPath;
+    LogicalPathKey displayKey;
+    PathCasePolicy casePolicy = PathCasePolicy::Unknown;
+    // Derived from the authoritative full-scan fingerprints. Provisional
+    // assets remain readable but cannot authorize paired deletion.
+    FileIdentityRecord displayIdentity;
+    FileIdentityRecord rawIdentity;
 };
 
 struct FolderFileFingerprint {

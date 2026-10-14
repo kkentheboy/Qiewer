@@ -107,3 +107,29 @@ Windows 内置的 Shell Thumbnail 提供者（基于 GDI / WIC 基础实现）�
    - `RefreshOpenExplorerThumbnails` 在遍历打开的资源管理器窗口之外，**必须显式探测并纳入用户桌面目录 (`FOLDERID_Desktop`)**，并以真实桌面图标规格强制执行 `WTS_FORCEEXTRACTION` 刷新。
 3. **版本化与缓存修订递增**：
    - Provider 输出内容（如小标移除、色彩管理演进）变动时，必须同步提升 `CmykThumbnailProviderVersion` 与 `CmykThumbnailCacheRevision`，迫使 Shell 重新向新版本 Provider 请求解码。
+
+
+## 6. Handler 恢复对象保护
+
+缩略图 handler 备份保存值是否存在、原注册表类型及原始数据；历史字符串
+备份保持可读。恢复仍遵守原有 ownership 判定，只改变 Qiewer 仍持有的值。
+共享 handler 容器不能因默认值属于 Qiewer 就递归删除；第三方命名值和子键
+保留，共享空容器也可保留，避免删除与第三方新增内容之间的竞态。
+安装/迁移/关闭接管/卸载使用同一类型与 ownership 约束。无注册表副作用的
+模拟结果不能替代隔离 VM 中的正式安装、升级与重复卸载验收。
+COM class 清理先确认 InprocServer32 仍指向本次 Qiewer 模块，再逐项匹配清理
+本模块写入的字段，DLL 默认值最后解除；第三方 DLL 接管时保留整个 class。
+Class、legacy verb 和私有 backup/state 也保留未知命名值、子键及空容器，
+不能用递归删除释放这些共享内容。无副作用行为测试执行生产 PowerShell
+helper 的原函数体与内存 registry backend；它不执行安装/卸载主体逻辑。
+
+正式安装器的 `[Registry]` 表仍是注册表声明来源；打包时由
+`tools/generate_installer_registry_cleanup.py` 派生逐值卸载数据，安装器调用
+同一 owned-value PowerShell helper，不另维护 ProgID/格式清理列表。
+卸载先保留 command/DropTarget owner，确认仍属于当前安装包后逐值匹配，
+最后解除 owner 值；禁止使用表项的递归卸载 flag 删除共享容器。模型
+handler 的安装、恢复复用同一类型化备份 adapter，历史字符串备份可读。
+
+Capabilities FileAssociations 的已知名称与目标同样从安装器现有
+`RegisterCapability` 调用派生；未知名称即使数据恰好指向 Qiewer 也保留，
+已知名称被第三方接管时也不能删除。安装重配与卸载共用这一逐值实现。

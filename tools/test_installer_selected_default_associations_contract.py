@@ -34,7 +34,7 @@ assert post_install.index("ApplySelectedUserChoiceAssociations") < post_install.
 
 uninstall = ISS[ISS.index("procedure CurUninstallStepChanged"):]
 assert uninstall.index("RestoreUserChoiceAssociations") < uninstall.index(
-    "RegDeleteKeyIncludingSubkeys(HKLM, 'Software\\Qiewer')"
+    "CleanupFormalRegistryValues"
 )
 
 # Apply is now a compatibility alias for one desired-state reconcile authority.

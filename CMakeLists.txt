@@ -204,6 +204,8 @@ if(WIN32)
             tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.cpp
             tools/cmyk_thumbnail_fix/QiewerCmykThumbnail.def
             src/jpeg_fast_decoder.cpp
+            src/file_identity.cpp
+            src/path_utils.cpp
             src/performance_metrics.cpp
         )
         target_compile_features(QiewerCmykThumbnail PRIVATE cxx_std_17)
@@ -893,6 +895,8 @@ if(WIN32)
 endif()
 
 add_executable(QiewerCoreTests    tools/tests/test_core.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
     src/sequence_runtime.cpp
     src/animation_runtime.cpp
     src/apng_runtime.cpp

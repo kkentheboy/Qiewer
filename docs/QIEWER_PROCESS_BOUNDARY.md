@@ -236,3 +236,19 @@ A new worker proposal must specify:
 - shutdown ordering.
 
 If the proposal also moves business authority, it is not a worker-only change and requires a separate architecture decision.
+
+
+### Release preflight artifact scope
+
+`check_qiewer_instance_preflight.py --target <Qiewer.exe>` is a read-only artifact conflict check, not process ownership. A Qiewer executable from an unrelated path must not block compiling or exercising the target artifact. An instance with an inaccessible executable path is conservatively considered a possible conflict and is reported, never terminated. Existing release/GUI scripts pass the exact build executable as `--target`; calling preflight without a target is diagnostic only. No PID, name or path permits termination of user instances. Production file locks and deploy/verify checks remain authoritative for actual artifact modification.
+
+
+PNG compression creator identity (PR67): the existing isolated PNG execution
+worker writes only CREATE_NEW stages and returns the final creator object's
+physical identity through a versioned POD result mapping inherited by that one
+CreateProcess call. STARTUPINFOEX restricts inheritance to that mapping. The parent
+retains the original process handle for cancellation/timeout and validates the
+result before publication; it does not authorize output by querying a pathname.
+An interrupted worker without confirmed output identity leaves unknown artifacts
+for diagnosis instead of path-based cleanup. This transport neither moves
+compression/session ownership nor creates a worker generation authority.

@@ -1191,6 +1191,11 @@
         const FileIdentityRecord& sourceIdentity,
         const fasticc::FileCommitTransaction::RecoverableRecycleCallback& adapter) {
         fasticc::FileCommitRecycleResult failure;
+        if (!adapter) {
+            failure.errorCode = ERROR_NOT_SUPPORTED;
+            failure.error = L"T05 BLOCKED：原生回收尚未验证，原图保留。";
+            return failure;
+        }
         if (!sourceIdentity.valid || !sourceIdentity.hasStableFileId ||
             !SameFileIdentity(sourceIdentity, QueryFileIdentity(sourcePath, false))) {
             failure.error = L"原图已变化或无法确认身份，已保留原图和切片。";
@@ -1293,9 +1298,7 @@
             !SamePath(sourcePath, CurrentSourcePath())) return;
         CancelSplitMode();
         if (action == kSplitDeleteAndJump && !firstOutput.empty()) {
-            const auto recycle = RecycleSplitSource(sourcePath, sourceIdentity, [this](const std::wstring& staged) {
-                return MovePathToRecycleBin(staged);
-            });
+            const auto recycle = RecycleSplitSource(sourcePath, sourceIdentity, {});
             if (!recycle.recycled) {
                 const std::wstring message = L"切割结果已保存，原图回收未完成，不自动跳转。\n" + recycle.error +
                     (recycle.recoveryPath.empty() ? std::wstring{} : L"\n原图恢复路径：" + recycle.recoveryPath);

@@ -74,4 +74,9 @@ std::uint64_t Generation(HWND workspace) noexcept;
 // the workspace's project-local source path before touching editor state.
 LRESULT RunControlledTextEditSequence(HWND workspace);
 
+// Controlled save/close validation seam. Production callers must not invoke
+// this sequence; it rechecks the controlled-test environment and only uses
+// PSD/PSB copies rooted at QIEWER_CONTROLLED_GUI_TEST_ROOT.
+LRESULT RunControlledSaveSequence(HWND workspace);
+
 } // namespace qiewer::psdedit
