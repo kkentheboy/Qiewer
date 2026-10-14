@@ -1108,49 +1108,13 @@ begin
   RestoreOneModelThumbnailBinding('.gltf', GltfProgIdName);
 end;
 
-function IsQiewerCapabilityProgId(const Value: String): Boolean;
-begin
-  Result :=
-    (CompareText(Value, ImageProgIdName) = 0) or
-    (CompareText(Value, PsdProgIdName) = 0) or
-    (CompareText(Value, AiProgIdName) = 0) or
-    (CompareText(Value, PdfProgIdName) = 0) or
-    (CompareText(Value, FbxProgIdName) = 0) or
-    (CompareText(Value, ObjProgIdName) = 0) or
-    (CompareText(Value, StlProgIdName) = 0) or
-    (CompareText(Value, GlbProgIdName) = 0) or
-    (CompareText(Value, GltfProgIdName) = 0) or
-    (CompareText(Value, HdrProgIdName) = 0) or
-    (CompareText(Value, ExrProgIdName) = 0) or
-    (CompareText(Value, PicProgIdName) = 0);
-end;
+function RunFormalRegistryCleanup(const Mode: String): Boolean; forward;
 
 function RemoveQiewerCapabilityFileAssociations: Boolean;
-var
-  Names: TArrayOfString;
-  Index: Integer;
-  Actual: String;
-  CapabilityKey: String;
 begin
-  Result := True;
-  CapabilityKey := 'Software\Qiewer\Capabilities\FileAssociations';
-  if not RegKeyExists(HKLM, CapabilityKey) then exit;
-  if not RegGetValueNames(HKLM, CapabilityKey, Names) then begin
-    Log('[ERROR] Cannot enumerate Qiewer capability values safely; preserving the key.');
-    Result := False;
-    exit;
-  end;
-  for Index := 0 to GetArrayLength(Names) - 1 do begin
-    if RegQueryStringValue(HKLM, CapabilityKey, Names[Index], Actual) and
-       IsQiewerCapabilityProgId(Actual) then begin
-      if not RegDeleteValue(HKLM, CapabilityKey, Names[Index]) then begin
-        Log('[ERROR] Failed to remove owned Qiewer capability value: ' + Names[Index]);
-        Result := False;
-      end;
-    end;
-  end;
-  // Do not remove the key or prune its container. Unknown values/subkeys keep
-  // this shared container available to the writer that owns them.
+  // Names/targets are derived from RegisterCapability calls in this installer.
+  // Unknown names must survive even when their data happens to match Qiewer.
+  Result := RunFormalRegistryCleanup('CapabilitiesCleanup');
 end;
 
 procedure ConfigureSelectedCapabilities;
@@ -1893,18 +1857,14 @@ begin
 end;
 
 
-function CleanupFormalRegistryValues: Boolean;
+function RunFormalRegistryCleanup(const Mode: String): Boolean;
 var
   Parameters: String;
   ResultCode: Integer;
 begin
-  if not RemoveQiewerCapabilityFileAssociations then begin
-    Result := False;
-    exit;
-  end;
   Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
     ExpandConstant('{app}\association\qiewer-shell-user-cleanup.ps1') +
-    '" -Mode FormalCleanup -PlanPath "' +
+    '" -Mode ' + Mode + ' -PlanPath "' +
     ExpandConstant('{app}\association\qiewer-owned-registry-values.json') +
     '" -AppDir "' + ExpandConstant('{app}') +
     '" -ShellProviderFileName "{#ShellProviderFileName}"' +
@@ -1913,6 +1873,11 @@ begin
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := Result and (ResultCode = 0);
+end;
+
+function CleanupFormalRegistryValues: Boolean;
+begin
+  Result := RunFormalRegistryCleanup('FormalCleanup');
 end;
 
 procedure CurUninstallStepChanged(UninstallStep: TUninstallStep);

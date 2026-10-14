@@ -57,7 +57,24 @@ def derive_plan(source: str, version_source: str) -> dict:
             result.extend({'Guard': r, 'Values': [r]} for r in values)
         else:
             result.append({'Guard': guard, 'Values': [r for r in values if r != guard] + [guard]})
-    return {'Groups': result}
+    # Capability names and targets come from the existing production calls,
+    # rather than interpreting every value in this shared container as ours.
+    capabilities = []
+    seen = set()
+    for extension, constant in re.findall(
+            r"RegisterCapability\('([^']+)',\s*(\w+)\)", source):
+        if not constant.endswith('ProgIdName'):
+            raise ValueError('Unsupported capability target: ' + constant)
+        target = definitions[constant.removesuffix('Name')]
+        pair = (extension, target)
+        if pair in seen: continue
+        seen.add(pair)
+        row = {'Subkey': 'Software\\Qiewer\\Capabilities\\FileAssociations',
+               'ValueName': extension, 'ValueData': target}
+        capabilities.append({'Guard': row, 'Values': [row]})
+    if not capabilities:
+        raise ValueError('Installer capability declarations are missing')
+    return {'Groups': result + capabilities, 'Capabilities': capabilities}
 
 
 if __name__ == '__main__':

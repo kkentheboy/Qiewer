@@ -167,7 +167,7 @@ Import-ProductionFunctions $shellCleanup @(
     'Get-DefaultValue', 'Remove-RegistryStringValueIfOwned',
     'Remove-KnownStringValue', 'Test-QiewerShellProviderPath',
     'Remove-QiewerShellClassValues', 'Remove-QiewerCompareVerbValues',
-    'Expand-FormalRegistryValue', 'Remove-FormalRegistryValues',
+    'Expand-FormalRegistryValue', 'Remove-FormalRegistryValues', 'Invoke-FormalRegistryCleanup',
     'Invoke-QiewerShellCleanup')
 
 # The production script declares one identity list with a Legacy flag. The
@@ -740,5 +740,30 @@ Set-FakeValue $path $row.ValueName ([byte[]](0, 1, 255)) ([Microsoft.Win32.Regis
 Remove-FormalRegistryValues ([pscustomobject]@{ Groups = @([pscustomobject]@{ Guard = $row; Values = @($row) }) }) `
     $installDir $shellName $rasterName
 Assert-FakeValue $path $row.ValueName ([Microsoft.Win32.RegistryValueKind]::Binary) ([byte[]](0, 1, 255))
+
+
+# Unknown capability names are not ours merely because their data matches.
+$capabilityPath = 'Registry::HKEY_LOCAL_MACHINE\Software\Qiewer\Capabilities\FileAssociations'
+Reset-FakeRegistry
+foreach ($group in $plan.Capabilities) {
+    $row = $group.Guard
+    Set-FakeValue $capabilityPath $row.ValueName $row.ValueData
+}
+Set-FakeValue $capabilityPath 'ThirdPartyNamedValue' 'Qiewer.Image'
+Set-FakeValue $capabilityPath '.third-party-format' 'Qiewer.Image'
+Ensure-FakeKey ($capabilityPath + '\ThirdPartySubkey')
+# A known name whose value was taken over is also preserved.
+$takenOver = $plan.Capabilities[0].Guard.ValueName
+Set-FakeValue $capabilityPath $takenOver 'ThirdParty.ProgId'
+Invoke-FormalRegistryCleanup $plan 'CapabilitiesCleanup' $installDir $shellName $rasterName
+foreach ($group in $plan.Capabilities) {
+    $name = $group.Guard.ValueName
+    if ($name -eq $takenOver) { continue }
+    Assert-FakeValueMissing $capabilityPath $name
+}
+Assert-FakeValue $capabilityPath $takenOver ([Microsoft.Win32.RegistryValueKind]::String) 'ThirdParty.ProgId'
+Assert-FakeValue $capabilityPath 'ThirdPartyNamedValue' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer.Image'
+Assert-FakeValue $capabilityPath '.third-party-format' ([Microsoft.Win32.RegistryValueKind]::String) 'Qiewer.Image'
+Assert-Condition $global:FakeRegistry.ContainsKey($capabilityPath + '\ThirdPartySubkey') 'capability cleanup removed shared subkey'
 
 Write-Output 'SHELL RESTORE BEHAVIOR PASS (fake registry; production helpers executed)'

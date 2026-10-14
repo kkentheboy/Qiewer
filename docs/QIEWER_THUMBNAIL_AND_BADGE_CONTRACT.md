@@ -129,3 +129,7 @@ helper 的原函数体与内存 registry backend；它不执行安装/卸载主�
 卸载先保留 command/DropTarget owner，确认仍属于当前安装包后逐值匹配，
 最后解除 owner 值；禁止使用表项的递归卸载 flag 删除共享容器。模型
 handler 的安装、恢复复用同一类型化备份 adapter，历史字符串备份可读。
+
+Capabilities FileAssociations 的已知名称与目标同样从安装器现有
+`RegisterCapability` 调用派生；未知名称即使数据恰好指向 Qiewer 也保留，
+已知名称被第三方接管时也不能删除。安装重配与卸载共用这一逐值实现。

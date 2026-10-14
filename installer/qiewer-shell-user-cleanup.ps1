@@ -3,7 +3,7 @@ param(
     # hive. The default remains the original-user shadow cleanup used during
     # install, so a normal invocation never broadens its registry scope.
     [switch]$IncludeMachineClasses,
-    [ValidateSet('UserShadow', 'FormalCleanup')][string]$Mode = 'UserShadow',
+    [ValidateSet('UserShadow', 'FormalCleanup', 'CapabilitiesCleanup')][string]$Mode = 'UserShadow',
     [string]$PlanPath = '', [string]$AppDir = '',
     [string]$ShellProviderFileName = '', [string]$RasterProviderFileName = ''
 )
@@ -233,13 +233,23 @@ function Remove-FormalRegistryValues($Plan, [string]$InstallDir,
     }
 }
 
-if ($Mode -eq 'FormalCleanup') {
+function Invoke-FormalRegistryCleanup($Plan, [string]$CleanupMode,
+    [string]$InstallDir, [string]$ShellName, [string]$RasterName) {
+    if ($CleanupMode -eq 'CapabilitiesCleanup') {
+        $Plan = [pscustomobject]@{ Groups = $Plan.Capabilities }
+    } elseif ($CleanupMode -ne 'FormalCleanup') {
+        throw 'Unsupported formal registry cleanup mode'
+    }
+    Remove-FormalRegistryValues $Plan $InstallDir $ShellName $RasterName
+}
+
+if ($Mode -in @('FormalCleanup', 'CapabilitiesCleanup')) {
     if ([string]::IsNullOrWhiteSpace($AppDir) -or [string]::IsNullOrWhiteSpace($PlanPath) -or
         [string]::IsNullOrWhiteSpace($ShellProviderFileName) -or [string]::IsNullOrWhiteSpace($RasterProviderFileName)) {
         throw 'Formal cleanup requires the installed package registry plan and provider names'
     }
     $plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    Remove-FormalRegistryValues $plan $AppDir $ShellProviderFileName $RasterProviderFileName
+    Invoke-FormalRegistryCleanup $plan $Mode $AppDir $ShellProviderFileName $RasterProviderFileName
     exit 0
 }
 
