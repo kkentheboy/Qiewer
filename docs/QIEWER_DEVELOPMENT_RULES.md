@@ -141,10 +141,29 @@ invalidate derived geometry and reflow an initialized dialog on its UI thread.
 Native dropdown/focus retirement continues
 on that production path. Scroll timing reports include message handling and
 completed native painting; they do not stand in for monitor presentation FPS.
+Native Settings children retire when crossing the fixed header/footer vertically;
+horizontal overflow uses child window regions and the existing horizontal scroll
+range. Resize repaints the final fixed-shell geometry; scroll/page transitions
+retain pending parent paints while batching child moves with SWP_NOREDRAW.
+Fixed backdrops stay above scrolling HWNDs. Native scrollbar geometry and
+hit testing remain USER32-owned; nonclient drawing reads that geometry for a
+visible trough/thumb. Owner-draw hover is transient SettingsWindowState data,
+retired on leave/layout/destruction. The GUI capture path flushes production
+invalidation without forcing a whole-dialog erase, so header remnants remain
+observable in regression evidence.
 The mode-help utility shares the toolbar's button surface and size, immediately
 precedes Settings in browse/Sequence, and participates in centering the actual
 visible row. Overlay painting reads the native trigger rectangle instead of
-independently moving that toolbar control.
+independently moving that toolbar control. Native toolbar and shared editor-rail
+icons use the bundled Lucide geometry, centered in the caller's button rectangle
+with the same two-unit stroke and supersampled GDI path. Text labels, live values,
+color swatches and sliders remain native presentation rather than icon data.
+
+Ordinary browse-wheel input within 180 ms of the preceding event continues one
+gesture around its first anchor. Moving the cursor between those events does not
+reselect the anchor. Retargeting retains the active animation frame clock and
+uses the existing detail debounce; navigation, pan, resize and view/mode changes
+retire gesture state. Other workspaces keep their own existing input policies.
 
 ## Validation timing
 

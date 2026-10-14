@@ -18,7 +18,7 @@ import os
 import re
 import sys
 import time
-from PIL import ImageGrab
+from PIL import ImageGrab, ImageChops
 
 
 if sys.platform != "win32":
@@ -136,6 +136,10 @@ user32.SetWindowPos.argtypes = [
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wintypes.BOOL
 user32.SetActiveWindow.argtypes = [wintypes.HWND]
 user32.SetActiveWindow.restype = wintypes.HWND
 user32.SetFocus.argtypes = [wintypes.HWND]
@@ -180,6 +184,17 @@ class SCROLLINFO(ctypes.Structure):
         ("nPos", ctypes.c_int),
         ("nTrackPos", ctypes.c_int),
     ]
+
+
+class SCROLLBARINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcScrollBar", wintypes.RECT),
+                ("dxyLineButton", ctypes.c_int), ("xyThumbTop", ctypes.c_int),
+                ("xyThumbBottom", ctypes.c_int), ("reserved", ctypes.c_int),
+                ("rgstate", wintypes.DWORD * 6)]
+
+
+user32.GetScrollBarInfo.argtypes = [wintypes.HWND, wintypes.LONG, ctypes.POINTER(SCROLLBARINFO)]
+user32.GetScrollBarInfo.restype = wintypes.BOOL
 
 
 class GUITHREADINFO(ctypes.Structure):
@@ -467,14 +482,57 @@ def switch_state(hwnd: int) -> int:
 
 
 def capture_settings(settings: int, path: Path) -> None:
-    # A screenshot needs a complete fresh frame, including covered native
-    # children. Keep this capture-only invalidation outside scroll timings.
-    flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_ERASENOW
-    if not user32.RedrawWindow(settings, None, None, flags):
-        raise AssertionError(f"Screenshot RedrawWindow failed for {hwnd_string(settings)}")
+    # Capture the production invalidation. A synthetic full invalidation/erase
+    # can hide stale native-child pixels at the fixed header after page switches.
     flush_settings_frame(settings)
     time.sleep(0.2)
     ImageGrab.grab(window=settings).save(path)
+
+
+def check_settings_hover(settings: int, ids: dict[str, int], case: Path) -> None:
+    topics = help_topic_controls(settings, ids)
+    controls = [direct_child_for_id(settings, ids["general_tab"]), topics[-1],
+                direct_child_for_id(settings, ids["cancel"]),
+                direct_child_for_id(settings, ids["save"])]
+    original = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(original)):
+        raise AssertionError("cannot preserve cursor for bounded hover check")
+    neutral = wintypes.POINT(2, 2)
+    user32.ClientToScreen(settings, ctypes.byref(neutral))
+    user32.SetForegroundWindow(settings)
+    try:
+        for index, control in enumerate(controls):
+            button_rect = wintypes.RECT()
+            if not user32.GetWindowRect(control, ctypes.byref(button_rect)):
+                raise AssertionError("hover button geometry unavailable")
+            # Pillow's HWND capture is client-only. Use the same client space,
+            # rather than subtracting the outer window (caption/frame) origin.
+            crop = window_rect_in_parent(control, settings)
+            # Native TrackMouseEvent retires a synthetic hover immediately if
+            # the real cursor is elsewhere. Exercise actual enter/leave within
+            # this owned dialog, without clicking, and restore the cursor below.
+            user32.SetCursorPos(neutral.x, neutral.y)
+            time.sleep(0.08)
+            flush_settings_frame(settings)
+            before = ImageGrab.grab(window=settings).crop(crop)
+            user32.SetCursorPos((button_rect.left + button_rect.right) // 2,
+                                (button_rect.top + button_rect.bottom) // 2)
+            time.sleep(0.08)
+            flush_settings_frame(settings)
+            frame = ImageGrab.grab(window=settings)
+            after = frame.crop(crop)
+            if ImageChops.difference(before.convert("RGB"), after.convert("RGB")).getbbox() is None:
+                raise AssertionError(f"missing painted hover feedback for {window_text(control)}")
+            frame.save(case / f"settings-hover-{index}.png")
+            user32.SetCursorPos(neutral.x, neutral.y)
+            time.sleep(0.08)
+            flush_settings_frame(settings)
+            retired = ImageGrab.grab(window=settings).crop(crop)
+            if ImageChops.difference(after.convert("RGB"), retired.convert("RGB")).getbbox() is None:
+                raise AssertionError(f"hover did not retire for {window_text(control)}")
+    finally:
+        user32.SetCursorPos(original.x, original.y)
+    print("[PASS] native navigation/topic/Cancel/Save hover paints and retires")
 
 
 def post_settings_button(settings: int, control_id: int, control_hwnd: int,
@@ -499,6 +557,31 @@ def check_footer(settings: int, ids: dict[str, int], label: str) -> None:
         rect = window_rect_in_parent(direct_child_for_id(settings, ids[name]), settings)
         if rect[1] < 0 or rect[3] > footer_top:
             raise AssertionError(f"{label}: {name} navigation overlaps fixed footer or leaves the client")
+
+
+def check_fixed_button_paint(settings: int, ids: dict[str, int], case: Path) -> None:
+    """Catch native sibling fragments after the real resize/reflow sequence."""
+    flush_settings_frame(settings)
+    image = ImageGrab.grab(window=settings).convert("RGB")
+    image.save(case / "settings-resize-paint.png")
+    for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab",
+                 "shortcuts_tab", "help_tab", "cancel", "save"):
+        rect = window_rect_in_parent(direct_child_for_id(settings, ids[name]), settings)
+        center = (rect[1] + rect[3]) // 2
+        band = image.crop((max(0, rect[0] + 8), max(0, center - 2),
+                           min(image.width, rect[2] - 4), min(image.height, center + 3)))
+        ink = sum(1 for pixel in band.getdata()
+                  if (min(pixel) > 235 if name == "save" else max(pixel) < 180))
+        if ink < 3:
+            sibling = user32.GetWindow(settings, 5)  # GW_CHILD, top of Z order
+            while sibling:
+                if user32.IsWindowVisible(sibling):
+                    print(f"[PAINT] {hwnd_string(sibling)} {class_name(sibling)} "
+                          f"id={user32.GetDlgCtrlID(sibling)} "
+                          f"rect={window_rect_in_parent(sibling, settings)}")
+                sibling = user32.GetWindow(sibling, 2)  # GW_HWNDNEXT
+            raise AssertionError(f"resize obscured the painted fixed button {name}")
+    print("[PASS] resized navigation and footer captions remain visibly painted")
 
 
 def check_navigation(settings: int, ids: dict[str, int], process, deadline: float) -> None:
@@ -637,6 +720,33 @@ def percentile_ms(samples: list[float], percentile: float) -> float:
     return ordered[rank]
 
 
+def check_visible_scrollbar(settings: int, artifact_root: Path) -> None:
+    bar = SCROLLBARINFO()
+    bar.cbSize = ctypes.sizeof(bar)
+    if not user32.GetScrollBarInfo(settings, -5, ctypes.byref(bar)) or bar.rgstate[0] & 0x8000:
+        raise AssertionError("overflowing Settings has no visible native vertical scrollbar")
+    parent = wintypes.RECT()
+    user32.GetWindowRect(settings, ctypes.byref(parent))
+    flush_settings_frame(settings)
+    # The external scrollbar is nonclient; Pillow's HWND mode omits it.
+    # Capture only this owned window's screen rectangle after normal painting.
+    user32.SetForegroundWindow(settings)
+    time.sleep(0.08)
+    image = ImageGrab.grab(bbox=(parent.left, parent.top, parent.right, parent.bottom),
+                           all_screens=True).convert("RGB")
+    image.save(artifact_root / "settings-visible-scrollbar.png")
+    left = bar.rcScrollBar.left - parent.left
+    right = bar.rcScrollBar.right - parent.left
+    y = bar.rcScrollBar.top - parent.top + (bar.xyThumbTop + bar.xyThumbBottom) // 2
+    if not (0 <= left < right <= image.width and 0 <= y < image.height):
+        raise AssertionError("native scrollbar thumb geometry lies outside captured window")
+    row = [image.getpixel((x, y)) for x in range(left, right)]
+    dark = sum(1 for pixel in row if max(pixel) < 205)
+    if bar.xyThumbBottom <= bar.xyThumbTop or dark < max(2, len(row) // 3):
+        raise AssertionError("Settings scrollbar thumb is too faint or narrow to see")
+    print(f"[PASS] visible native scrollbar: thumb width ink={dark}/{len(row)}")
+
+
 def wheel_wparam(delta: int) -> int:
     return (delta & 0xFFFF) << 16
 
@@ -669,6 +779,7 @@ def run_scroll_measurement(settings: int, artifact_root: Path, process, deadline
         raise AssertionError(
             "bounded Settings scroll measurement has no vertical range at the controlled size"
         )
+    check_visible_scrollbar(settings, artifact_root)
 
     channels: dict[str, list[float]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
     positions: dict[str, list[tuple[int, int]]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
@@ -863,10 +974,12 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
             raise AssertionError(f"Help topic row {index} leaves fixed navigation viewport: {rect}")
         if rect[2] <= rect[0] or rect[3] <= rect[1]:
             raise AssertionError(f"Help topic row {index} has no paint area: {rect}")
-    strides = [topic_rects[i + 1][1] - topic_rects[i][1] for i in range(len(topic_rects) - 1)]
-    gaps = [topic_rects[i + 1][1] - topic_rects[i][3] for i in range(len(topic_rects) - 1)]
-    row_heights = [rect[3] - rect[1] for rect in topic_rects]
-    row_span = max(1, topic_rects[-1][3] - topic_rects[0][1])
+    rows = sorted({rect[1] for rect in topic_rects})
+    row_bottoms = [max(rect[3] for rect in topic_rects if rect[1] == top) for top in rows]
+    strides = [rows[i + 1] - rows[i] for i in range(len(rows) - 1)]
+    gaps = [rows[i + 1] - row_bottoms[i] for i in range(len(rows) - 1)]
+    row_heights = [bottom - top for top, bottom in zip(rows, row_bottoms)]
+    row_span = max(1, row_bottoms[-1] - rows[0])
     row_fill = sum(row_heights) / float(row_span)
     max_stride = max(strides, default=0)
     max_gap = max(gaps, default=0)
@@ -922,6 +1035,7 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
         raise AssertionError("Help topic buttons all landed on one body position")
     metrics: dict[str, object] = {
         "topic_count": len(topics),
+        "topic_row_count": len(rows),
         "topic_labels": [window_text(topic).strip() for topic in topics],
         "topic_max_stride_px": max_stride,
         "topic_max_gap_px": max_gap,
@@ -934,7 +1048,7 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
     }
     print(
         f"[PASS] Help layout body={body_width_share:.1%}w/{body_height_share:.1%}h "
-        f"{body_area_share:.1%} area, topic_rows={len(topics)} "
+        f"{body_area_share:.1%} area, topic_rows={len(rows)} "
         f"stride≤{max_stride}px gap≤{max_gap}px fill={row_fill:.1%}, "
         f"painted_ink={ink_ratio:.2%}; topic jumps={first_lines}"
     )
@@ -973,6 +1087,8 @@ def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]
             continue
         if rect[0] <= 1 and rect[1] >= footer_top - 2:
             continue
+        if cls == "static" and not window_text(hwnd) and rect[1] == 0 and rect[3] <= content_top:
+            continue  # opaque, fixed content-header backdrop
         considered += 1
         fully_outside = (
             rect[2] <= content_left
@@ -980,13 +1096,13 @@ def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]
             or rect[3] <= content_top
             or rect[1] >= footer_top
         )
-        if fully_outside:
+        if fully_outside or rect[1] < content_top or rect[3] > footer_top:
             violations.append((hwnd, cls, rect))
     if violations:
         details = ", ".join(
             f"{hwnd_string(hwnd)}/{cls}={rect}" for hwnd, cls, rect in violations[:4]
         )
-        raise AssertionError(f"visible content control fully outside viewport: {details}")
+        raise AssertionError(f"visible native content crosses the fixed viewport: {details}")
     return considered
 
 
@@ -1207,6 +1323,7 @@ def run(exe: Path, artifact_root: Path,
                 print("PASS: bounded PR66 Settings scroll measurement-only run")
                 return 0
             help_metrics = check_help_layout_and_navigation(settings, ids, process, deadline)
+            check_no_visible_content_outside_viewport(settings, ids)
             (case / "settings-help-layout.json").write_text(
                 json.dumps(help_metrics, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -1218,6 +1335,7 @@ def run(exe: Path, artifact_root: Path,
             post_settings_button(settings, ids["help_nav_base"] + ocr_topic_index,
                                  topics[ocr_topic_index], process, deadline)
             capture_settings(settings, case / "settings-help-ocr.png")
+            check_settings_hover(settings, ids, case)
 
             # Focus a harmless empty OCR SecretKey field while it is visible;
             # the following resize and vertical scroll must return focus to
@@ -1247,6 +1365,7 @@ def run(exe: Path, artifact_root: Path,
                 if rect[1] < client[3] and rect[3] > 0:
                     raise AssertionError("OCR SecretKey remained visible after narrow scroll")
             check_footer(settings, ids, "small client")
+            check_fixed_button_paint(settings, ids, case)
             considered = check_no_visible_content_outside_viewport(settings, ids)
             print(f"[PASS] small-client resize, hidden OCR focus retirement, viewport scan ({considered} children)")
             capture_settings(settings, case / "settings-narrow.png")

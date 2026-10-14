@@ -94,7 +94,9 @@ require('const double activeAspect = ActiveCropAspect();' in main,
         'crop dragging does not use the active preset aspect')
 require('for (int third = 1; third <= 2; ++third)' in main,
         'crop thirds grid is missing')
-require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in main,
+require('cropAspectButton_ = CreateOwnerButton(L"自由"' in main and
+        'case kButtonCropAspectMenu: icon = Icon::ChevronDown;' in main and
+        'DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);' in main,
         'crop aspect selector does not advertise its dropdown interaction')
 toolbar_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 crop_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar_layout else 'if (effectiveMode == WorkspaceMode::Crop)'
@@ -772,7 +774,9 @@ require('const bool fading = modeGuidancePopupAnimating_;' in main and
         'return fading || IsDangerousActionClick(x, y);' in main,
         'closing guidance fade must consume outside pointer presses')
 require('id == kButtonModeGuidanceHelp' in main and
-        'DrawTextW(item->hDC, L"?", 1, &textRect' in main,
+        'case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark;' in main and
+        'DrawToolbarGlyph(item->hDC, id, rect, text, pressed);' in main and
+        'qiewer::lucide::Draw(dc, glyph, icon, color);' in main,
         'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
