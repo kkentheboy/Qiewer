@@ -1,4 +1,4 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
 #include <ole2.h>
@@ -233,6 +233,7 @@ constexpr UINT kSequenceToolbarHeight = 94;
 constexpr UINT kSequenceTimelineHeight = 38;
 constexpr UINT kToolbarPanelMargin = 12;
 constexpr UINT kToolbarPanelRadius = 18;
+constexpr UINT kButtonModeGuidanceHelp = 1987;
 constexpr UINT kButtonSize = 34;
 constexpr UINT kButtonGap = 4;
 constexpr int kMinimumWindowWidthDip = 640;
@@ -332,6 +333,11 @@ enum class ToolbarContentTransitionPhase : std::uint8_t {
 // approaches its native resolution; interaction never waits for the decode.
 constexpr UINT kFastBrowsePreviewEdge = 720;
 constexpr UINT kBrowseBurstWindowMs = 300;
+// A short wheel pause ends one browse zoom gesture.  The group keeps the
+// first wheel location as the transform anchor so high-rate input (and small
+// cursor movement between notches) cannot make the image wobble around a new
+// point on every event.
+constexpr UINT kBrowseWheelZoomGroupGapMs = 180u;
 constexpr UINT kDiscreteTapBurstSettleMs = 95u;
 // Only pathological ultra-large progressive CMYK JPEGs get a longer discrete
 // tap grace period. Ordinary single-click navigation keeps the zero-delay path.
@@ -7254,6 +7260,7 @@ public:
         shutdownPhase_.store(3u, std::memory_order_release); // releasing UI/COM resources
         ClearEditHistory();
         ClearDeletedAssetUndoHistory();
+        ResetBrowseWheelZoomGroup();
         StopSmoothZoomTicker();
         KillTimer(hwnd_, kChromaToleranceDebounceTimerId);
         KillTimer(hwnd_, kEditorParameterPreviewTimerId);
@@ -8225,6 +8232,37 @@ private:
         auto* app = reinterpret_cast<ViewerApp*>(GetPropW(hwnd, L"QiewerOwner"));
         WNDPROC original = app ? app->originalButtonProc_ : nullptr;
         if (app) {
+            if (hwnd == app->modeHelpButton_ && message == WM_KEYDOWN && wParam == VK_RETURN) {
+                if ((static_cast<std::uintptr_t>(lParam) & (std::uintptr_t{1} << 30u)) == 0u)
+                    SendMessageW(hwnd, BM_CLICK, 0, 0);
+                return 0;
+            }
+            // Stop mouse-press at the actual BUTTON input owner; a keyboard
+            // BN_CLICKED is independent and must not be mistaken for mouse input.
+            if ((message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) &&
+                hwnd != app->modeHelpButton_ &&
+                (app->modeGuidancePopupOpen_ || app->modeGuidancePopupAnimating_)) {
+                app->CloseModeGuidancePopup();
+                app->modeHelpConsumedMouseButton_ = hwnd;
+                SetCapture(hwnd); // route the matching mouse-up to the same owner
+                return 0;
+            }
+            if (message == WM_LBUTTONUP && app->modeHelpConsumedMouseButton_ == hwnd) {
+                app->modeHelpConsumedMouseButton_ = nullptr;
+                if (GetCapture() == hwnd) ReleaseCapture();
+                return 0;
+            }
+            if (message == WM_CAPTURECHANGED && app->modeHelpConsumedMouseButton_ == hwnd) {
+                app->modeHelpConsumedMouseButton_ = nullptr;
+            }
+            if (message == WM_KEYDOWN && wParam == VK_TAB &&
+                (GetKeyState(VK_CONTROL) & 0x8000) == 0 &&
+                (GetKeyState(VK_MENU) & 0x8000) == 0) {
+                HWND next = GetNextDlgTabItem(app->hwnd_, hwnd,
+                    (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+                SetFocus(next && next != hwnd ? next : app->hwnd_);
+                return 0;
+            }
             const EditorParameterKind editorParameter = app->EditorParameterForControl(hwnd);
             if (editorParameter != EditorParameterKind::None) {
                 if (message == WM_LBUTTONDOWN) { app->BeginEditorParameterScrub(hwnd, GET_X_LPARAM(lParam)); return 0; }
@@ -8845,6 +8883,16 @@ private:
 
             case WM_CONTEXTMENU: {
                 POINT panelPoint{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                if (panelPoint.x == -1 && panelPoint.y == -1) {
+                    if (GetFocus() == modeHelpButton_) return 0;
+                    GetCursorPos(&panelPoint);
+                }
+                POINT guidancePoint = panelPoint;
+                ScreenToClient(hwnd_, &guidancePoint);
+                if (ModeGuidancePopupContainsPoint(guidancePoint.x, guidancePoint.y)) {
+                    suppressNextContextMenu_ = false;
+                    return 0;
+                }
                 if (panelPoint.x != -1 || panelPoint.y != -1) {
                     ScreenToClient(hwnd_, &panelPoint);
                     if (RunningImagePanelContainsPoint(panelPoint.x, panelPoint.y)) return 0;
@@ -9054,6 +9102,7 @@ private:
             }
 
             case WM_SIZE: {
+                ResetBrowseWheelZoomGroup();
                 const bool liveWindowGesture = windowMoveSizeActive_;
                 if (liveWindowGesture) {
                     MarkFullResolutionViewInteraction();
@@ -9502,6 +9551,7 @@ private:
             case WM_ACTIVATE:
                 if (LOWORD(wParam) == WA_INACTIVE) {
                     fileDetailsToggleKeyDown_ = false;
+                    CloseModeGuidancePopup();
                     const HWND activatedWindow = reinterpret_cast<HWND>(lParam);
                     DWORD activatedProcessId = 0u;
                     if (activatedWindow) GetWindowThreadProcessId(activatedWindow, &activatedProcessId);
@@ -9618,6 +9668,28 @@ private:
                 break;
 
             case WM_COMMAND:
+                if (LOWORD(wParam) == kButtonModeGuidanceHelp &&
+                    reinterpret_cast<HWND>(lParam) == modeHelpButton_ &&
+                    HIWORD(wParam) == BN_CLICKED) {
+                    if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+                        const int hx = static_cast<int>((modeGuidanceTriggerRect_.left +
+                            modeGuidanceTriggerRect_.right) / 2.0f);
+                        const int hy = static_cast<int>((modeGuidanceTriggerRect_.top +
+                            modeGuidanceTriggerRect_.bottom) / 2.0f);
+                        HandleModeGuidanceClick(hx, hy);
+                    }
+                    return 0;
+                }
+                // Fail closed for un-subclassed children, while owned toolbar
+                // buttons handle mouse-down without swallowing keyboard actions.
+                if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+                    lParam != 0 && HIWORD(wParam) == BN_CLICKED) {
+                    CloseModeGuidancePopup();
+                    if (GetPropW(reinterpret_cast<HWND>(lParam), L"QiewerOwner") == nullptr)
+                        return 0;
+                    // Owned child keyboard activation is allowed to continue.
+                    // Its mouse press was already consumed by the subclass.
+                }
                 HandleCommand(
                     LOWORD(wParam),
                     HIWORD(wParam),
@@ -10066,10 +10138,21 @@ private:
                 break;
 
             case WM_MOUSEWHEEL: {
-                if (SequenceBufferingInteractionLocked()) return 0;
+                if (SequenceBufferingInteractionLocked()) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
+                if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+                    modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+                    IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(point.x), static_cast<float>(point.y))) {
+                    ResetBrowseWheelZoomGroup();
+                    ScrollModeGuidancePopup(GET_WHEEL_DELTA_WPARAM(wParam));
+                    return 0;
+                }
                 if (pdfRuntime_.DocumentActive()) {
+                    ResetBrowseWheelZoomGroup();
                     const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                     if (pdfRuntime_.PageSelectionActive()) {
                         pdfRuntime_.SetWheelRemainder(0);
@@ -10108,20 +10191,26 @@ private:
                     return 0;
                 }
                 if (HandleNormalThumbnailBrowserWheel(
-                        point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
+                        point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 if (!advancedPreviewHost_.AdvancedActive() && CurrentBrowseContentIsModel() &&
                     modelStaticPreviewActive_) {
+                    ResetBrowseWheelZoomGroup();
                     ActivateModelRealtimeFromInteraction(
                         std::nullopt, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)));
                     return 0;
                 }
                 if (advancedPreviewHost_.AdvancedActive()) {
+                    ResetBrowseWheelZoomGroup();
                     if (!ToolbarPanelContainsPoint(point.x, point.y)) {
                         advancedPreviewHost_.Zoom(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)));
                     }
                     return 0;
                 }
                 if (advancedPreviewHost_.Browse2DActive()) {
+                    ResetBrowseWheelZoomGroup();
                     const RECT viewport = ImageViewportRect();
                     if (point.x >= viewport.left && point.x < viewport.right &&
                         point.y >= viewport.top && point.y < viewport.bottom &&
@@ -10130,19 +10219,38 @@ private:
                         return 0;
                     }
                 }
-                if (HandleRunningImagePanelWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
+                if (HandleRunningImagePanelWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 if (HandleTemporaryGroupWheel(
-                        point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (HandleEditHistoryWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (HandleEditorInspectorWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (HandleCompareEmptyPickerWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) return 0;
-                if (ToolbarPanelContainsPoint(point.x, point.y)) return 0;
+                        point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
+                if (HandleEditHistoryWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
+                if (HandleEditorInspectorWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
+                if (HandleCompareEmptyPickerWheel(point.x, point.y, GET_WHEEL_DELTA_WPARAM(wParam))) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
+                if (ToolbarPanelContainsPoint(point.x, point.y)) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 FinishTransientLayoutVisualsForInput();
                 const int wheelDelta = GET_WHEEL_DELTA_WPARAM(wParam);
                 const bool ctrlDown =
                     (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 ||
                     (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 if (!IsCompareVisualMode() && !ctrlDown && settings_.wheelBehavior == 1) {
+                    ResetBrowseWheelZoomGroup();
                     normalWheelRemainder_ += wheelDelta;
                     int steps = 0;
                     while (std::abs(normalWheelRemainder_) >= WHEEL_DELTA && steps < 4) {
@@ -10159,6 +10267,7 @@ private:
                     const float viewportHeight = static_cast<float>(viewport.bottom - viewport.top);
                     const float imageHeight = static_cast<float>(currentImage_->height) * actualZoom_;
                     if (imageHeight > viewportHeight + 1.0f) {
+                        ResetBrowseWheelZoomGroup();
                         normalWheelRemainder_ = 0;
                         const float dpiScale =
                             static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
@@ -10172,24 +10281,42 @@ private:
                 }
                 normalWheelRemainder_ = 0;
                 if (IsCompareVisualMode()) ZoomCompare(static_cast<short>(wheelDelta), point);
-                else StartSmoothZoom(static_cast<short>(wheelDelta), point);
+                else StartSmoothZoom(
+                    static_cast<short>(wheelDelta), point,
+                    workspaceMode_ == WorkspaceMode::Normal &&
+                        !pdfRuntime_.DocumentActive() &&
+                        !fasticc::IsPdfDocumentPath(CurrentSourcePath()) &&
+                        !editWorkspaceRuntime_.Active() && !ocrOverlay_.UsesSplitWorkspace() &&
+                        !SequenceActive() && !advancedPreviewHost_.AdvancedActive() &&
+                        !advancedPreviewHost_.Browse2DActive() && !CurrentBrowseContentIsModel());
                 if (colorSamplerActive_) UpdateColorSampler(point.x, point.y);
                 return 0;
             }
 
             case WM_MOUSEHWHEEL: {
-                if (SequenceBufferingInteractionLocked()) return 0;
-                if (pdfRuntime_.DocumentActive() || advancedPreviewHost_.AdvancedActive() ||
-                    advancedPreviewHost_.Browse2DActive() || IsCompareVisualMode() || fitMode_ ||
-                    !currentImage_ || !bitmap_) return 0;
+                if (SequenceBufferingInteractionLocked() || pdfRuntime_.DocumentActive() ||
+                    advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive() ||
+                    IsCompareVisualMode() || fitMode_ || !currentImage_ || !bitmap_) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 ScreenToClient(hwnd_, &point);
+                if (ModeGuidancePopupContainsPoint(point.x, point.y)) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 if (RunningImagePanelContainsPoint(point.x, point.y)) {
+                    ResetBrowseWheelZoomGroup();
                     HandleRunningImagePanelWheel(point.x, point.y, -GET_WHEEL_DELTA_WPARAM(wParam));
                     return 0;
                 }
-                if (ToolbarPanelContainsPoint(point.x, point.y)) return 0;
+                if (ToolbarPanelContainsPoint(point.x, point.y)) {
+                    ResetBrowseWheelZoomGroup();
+                    return 0;
+                }
                 const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                ResetBrowseWheelZoomGroup();
                 const float dpiScale =
                     static_cast<float>(currentDpi_ == 0 ? 96u : currentDpi_) / 96.0f;
                 panX_ -= static_cast<float>(delta) * std::max(0.6f, dpiScale);
@@ -10201,6 +10328,12 @@ private:
             }
 
             case WM_RBUTTONDOWN:
+                if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
+                    modeGuidanceConsumedRightMouseDown_ = true;
+                    suppressNextContextMenu_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (ocrBoxSelectionActive_) {
                     if (pointerInteractionOwner_ == fasticc::PointerInteractionOwner::OcrBox) {
@@ -10253,6 +10386,11 @@ private:
                 break;
 
             case WM_RBUTTONUP:
+                if (modeGuidanceConsumedRightMouseDown_) {
+                    modeGuidanceConsumedRightMouseDown_ = false;
+                    if (!modeGuidanceConsumedMainMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
+                    return 0;
+                }
                 if (DispatchPointerInteractionRightUp(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (RunningImagePanelContainsPoint(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
                 if (pdfRuntime_.DocumentActive() && pdfRuntime_.PageSelectionActive()) return 0;
@@ -10260,6 +10398,11 @@ private:
                 break;
 
             case WM_LBUTTONDBLCLK: {
+                if (HandleModeGuidanceClick(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), false)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_);
+                    return 0;
+                }
                 if (GetTickCount64() <= suppressViewportDoubleClickUntil_) return 0;
                 if (normalThumbnailBrowserState_.visible) {
                     const int x = GET_X_LPARAM(lParam);
@@ -10444,6 +10587,14 @@ private:
             case WM_LBUTTONDOWN: {
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
+                modeGuidanceConsumedMainMouseDown_ = false;
+                // Main-window guidance is a read-only overlay. Route its hit before
+                // the FullEditor rail, PDF selection and OCR pointer owners.
+                if (HandleModeGuidanceClick(x, y)) {
+                    modeGuidanceConsumedMainMouseDown_ = true;
+                    if (GetCapture() != hwnd_) SetCapture(hwnd_); // retain the matching mouse-up
+                    return 0;
+                }
                 if (HandleEditHistoryClick(x, y)) return 0;
                 if (EditorChromeContainsPoint(x, y)) return 0;
                 if (ocrBoxSelectionActive_) {
@@ -10580,6 +10731,11 @@ private:
             }
 
             case WM_LBUTTONUP: {
+                if (modeGuidanceConsumedMainMouseDown_) {
+                    modeGuidanceConsumedMainMouseDown_ = false;
+                    if (!modeGuidanceConsumedRightMouseDown_ && GetCapture() == hwnd_) ReleaseCapture();
+                    return 0; // popup consumed both halves of this pointer click
+                }
                 const int x = GET_X_LPARAM(lParam);
                 const int y = GET_Y_LPARAM(lParam);
                 if (DispatchPointerInteractionUp(x, y)) return 0;
@@ -10595,6 +10751,8 @@ private:
             }
 
             case WM_CAPTURECHANGED: {
+                modeGuidanceConsumedMainMouseDown_ = false;
+                modeGuidanceConsumedRightMouseDown_ = false;
                 CancelPointerInteraction();
                 normalThumbnailPointerDown_ = false;
                 normalThumbnailSimilarityRerankPending_ = false;
@@ -10737,7 +10895,7 @@ private:
         for (HWND button : buttons_) {
             if (button && buttonFont_) SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(buttonFont_), TRUE);
         }
-        for (HWND control : {openButton_, previewExitButton_, previewOpenButton_,
+        for (HWND control : {modeHelpButton_, openButton_, previewExitButton_, previewOpenButton_,
                 previewFitButton_, previewResetButton_, previewEnvironmentButton_, previewWireframeButton_,
                 previewToggle360Button_, previewSphereButton_, previewPlaneButton_, previewCubeButton_, previewCylinderButton_, previewPbrControlsButton_, operationsButton_, compareExitButton_,
                 compareSyncButton_, compareFollowButton_, compareLayoutTwoVerticalButton_, compareLayoutTwoHorizontalButton_,
@@ -10841,7 +10999,7 @@ private:
         if (customCropConfirmButton_) return;
         customCropConfirmButton_ = CreateOwnerButton(L"确认裁剪", kButtonCustomCropConfirm, 78);
         customCropCancelButton_ = CreateOwnerButton(L"取消", kButtonCustomCropCancel, 56);
-        cropAspectButton_ = CreateOwnerButton(L"自由 ▾", kButtonCropAspectMenu, 88);
+        cropAspectButton_ = CreateOwnerButton(L"自由", kButtonCropAspectMenu, 88);
         cropPixelWidthEdit_ = CreateWindowExW(
             0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_CENTER | ES_AUTOHSCROLL | ES_NUMBER,
             0, 0, Ui(54), Ui(24), hwnd_,
@@ -10969,6 +11127,7 @@ private:
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_INITIAL, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_RESHOW, kTooltipHoverDelayMs);
         SendMessageW(tooltipWindow_, TTM_SETDELAYTIME, TTDT_AUTOPOP, 8000);
+        AddToolbarTooltip(modeHelpButton_, L"当前模式操作帮助。Tab 聚焦后按 Enter 或 Space 打开。");
         AddToolbarTooltip(settingsButton_, L"设置：显示、缩放、自动保存与外部编辑器选项");
         AddToolbarTooltip(sequenceButton_, sequenceTooltipText_.c_str());
         AddToolbarTooltip(advancedPreviewButton_, advancedPreviewTooltipText_.c_str());
@@ -11129,8 +11288,8 @@ private:
         editorHistoryButton_ = CreateOwnerButton(L"历史", kEditorHistory, 54);
         editorFitButton_ = CreateOwnerButton(L"Fit", kEditorFit, 42);
         editorActualButton_ = CreateOwnerButton(L"100%", kEditorActual, 48);
-        editorInspectorUpButton_ = CreateOwnerButton(L"▲", kEditorInspectorUp, 38);
-        editorInspectorDownButton_ = CreateOwnerButton(L"▼", kEditorInspectorDown, 38);
+        editorInspectorUpButton_ = CreateOwnerButton(L"向上", kEditorInspectorUp, 38);
+        editorInspectorDownButton_ = CreateOwnerButton(L"向下", kEditorInspectorDown, 38);
         EnsureEditorRecoveryControl();
         SetControlTextIfChanged(editorToolAutoButton_, L"优化");
         SetControlTextIfChanged(editorToolColorButton_, L"色彩");
@@ -11227,6 +11386,7 @@ private:
         editControlBrush_ = CreateSolidBrush(RGB(255, 255, 255));
         RecreateToolbarFonts();
 
+        modeHelpButton_ = CreateOwnerButton(L"帮助", kButtonModeGuidanceHelp);
         settingsButton_ = CreateOwnerButton(L"", kButtonSettings);
         sequenceButton_ = CreateOwnerButton(L"", kButtonSequence);
         advancedPreviewButton_ = CreateOwnerButton(L"", kButtonAdvancedPreview);
@@ -11407,6 +11567,7 @@ private:
             if (GetClassNameW(focus, className, static_cast<int>(std::size(className))) &&
                 _wcsicmp(className, L"Edit") == 0) return true;
         }
+        if (modeGuidancePopupOpen_) return true;
         return contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
     }
 
@@ -11798,6 +11959,11 @@ private:
 
     void UpdateToolbarAutoHideFromCursor() {
         if (toolbarSuppressedForLiveWindowResize_) return;
+        if (modeGuidancePopupOpen_) {
+            CancelToolbarAutoHideIdleTimer();
+            SetToolbarAutoHideTarget(false);
+            return;
+        }
         if (toolbarContentTransitionPhase_ != ToolbarContentTransitionPhase::None) {
             CancelToolbarAutoHideIdleTimer();
             return;
@@ -12982,13 +13148,9 @@ private:
         const bool exportPulse = temporaryGroupExportBusy_ && TemporaryGroupWorkspaceVisible() &&
             temporaryGroupRuntime_.State().open && !temporaryGroupRuntime_.State().collapsed;
         const bool toastAnimating = settings_.uiAnimations && toastActive_ && !toastText_.empty();
-        const ULONGLONG now = GetTickCount64();
-        const ULONGLONG guidanceElapsed = modeGuidanceStartedAt_ == 0u
-            ? kModeGuidanceLifetimeMs
-            : now - modeGuidanceStartedAt_;
-        const bool guidanceVisible = modeGuidanceStartedAt_ != 0u && guidanceElapsed < kModeGuidanceLifetimeMs;
-        const bool guidanceAnimating = settings_.uiAnimations &&
-            guidanceVisible && modeGuidancePopupAnimating_;
+        // Manual guidance no longer expires. Its open/close animation must be
+        // eligible for UI ticks regardless of the former 60s expiry timestamp.
+        const bool guidanceAnimating = settings_.uiAnimations && modeGuidancePopupAnimating_;
         const bool imageInfoAnimating = settings_.uiAnimations && currentImageInfoExpansionAnimating_;
         bool compareThumbnailBrowserWorkPending = false;
         if (workspaceMode_ == WorkspaceMode::Compare) {
@@ -13442,6 +13604,7 @@ void RefreshUiFeedbackTicker() {
     void SnapAllUiMotionToFinal() {
         // Global animation-off transition: every UI motion lands on its semantic
         // final state in one pass. Media playback (GIF/APNG/sequence/3D) is not UI motion.
+        ResetBrowseWheelZoomGroup();
         FinishTransientLayoutVisualsForInput();
         StopTemporaryGroupAnimation();
         StopTemporaryGroupGapAnimation();
@@ -13717,7 +13880,7 @@ void RefreshUiFeedbackTicker() {
             }
         }
         if (modeGuidanceRect_.right > modeGuidanceRect_.left &&
-            modeGuidanceStartedAt_ != 0u && GetTickCount64() - modeGuidanceStartedAt_ < kModeGuidanceLifetimeMs) {
+            (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_)) {
             RECT dirty{
                 static_cast<LONG>(std::floor(modeGuidanceRect_.left - 2.0f)),
                 static_cast<LONG>(std::floor(modeGuidanceRect_.top - 2.0f)),
@@ -17277,6 +17440,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (GetCapture() == hwnd_) ReleaseCapture();
         ResetOverscrollRuntime(false);
+        ResetBrowseWheelZoomGroup();
         ClearCrossWorkspaceHoverState();
         KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
         modeGuidanceStartedAt_ = 0u;
@@ -17399,11 +17563,51 @@ void RefreshUiFeedbackTicker() {
             if (found == desiredVisibility.end()) desiredVisibility.emplace_back(control, visible);
             else found->second = visible;
         };
-        auto place = [&layoutChanged](HWND control, int x, int y, int width, int height) {
+        std::vector<std::pair<HWND, RECT>> rowPlacements;
+        auto place = [&layoutChanged, &rowPlacements, rowY, buttonSize](HWND control, int x, int y, int width, int height) {
             layoutChanged = MoveControlIfChanged(control, x, y, width, height) || layoutChanged;
+            if (control && y >= rowY && y + height <= rowY + buttonSize)
+                rowPlacements.emplace_back(control, RECT{x, y, x + width, y + height});
         };
         const bool isAdvancedSurface = toolbarMode == fasticc::ToolbarLayoutMode::AdvancedPreview;
-        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &toolbarSpec, isAdvancedSurface]() {
+        auto finishLayout = [this, &layoutChanged, &desiredVisibility, &rowPlacements,
+                &toolbarSpec, isAdvancedSurface, panel, rowY, buttonSize, gap, &show]() {
+            // Center the actual visible row, including its help utility. Do not
+            // count retired/inert slots or an independently anchored help icon.
+            const bool toolbarRow = toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickOverlay &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::QuickEdit &&
+                toolbarSpec.mode != fasticc::ToolbarLayoutMode::Ocr && !isAdvancedSurface;
+            const bool helpVisible = toolbarRow && settings_.showModeHelpButton &&
+                !BuildModeGuidanceText().empty();
+            if (toolbarRow) {
+                int left = INT_MAX, right = INT_MIN;
+                for (const auto& [control, rect] : rowPlacements) {
+                    const auto desired = std::find_if(desiredVisibility.begin(), desiredVisibility.end(),
+                        [control](const auto& item) { return item.first == control; });
+                    const auto projected = std::find_if(toolbarSpec.buttons.begin(), toolbarSpec.buttons.end(),
+                        [control](const auto& item) { return item.id == static_cast<unsigned int>(GetDlgCtrlID(control)); });
+                    if (desired == desiredVisibility.end() || !desired->second ||
+                        (projected != toolbarSpec.buttons.end() && !projected->visible)) continue;
+                    left = std::min(left, static_cast<int>(rect.left));
+                    right = std::max(right, static_cast<int>(rect.right));
+                }
+                if (left <= right) {
+                    const int contentLeft = left - (helpVisible ? buttonSize + gap : 0);
+                    const int centeredLeft = static_cast<int>(std::lround(
+                        (panel.left + panel.right - (right - contentLeft)) * 0.5f));
+                    const int shift = centeredLeft - contentLeft;
+                    for (const auto& [control, rect] : rowPlacements)
+                        layoutChanged = MoveControlIfChanged(control, rect.left + shift, rect.top,
+                            rect.right - rect.left, rect.bottom - rect.top) || layoutChanged;
+                    if (helpVisible && modeHelpButton_)
+                        layoutChanged = MoveControlIfChanged(modeHelpButton_, centeredLeft, rowY,
+                            buttonSize, buttonSize) || layoutChanged;
+                }
+                show(modeHelpButton_, helpVisible && left <= right);
+            } else if (toolbarSpec.mode != fasticc::ToolbarLayoutMode::Edit) {
+                show(modeHelpButton_, false);
+            }
             const bool snapshotAnimating = toolbarAutoHideAnimating_ && toolbarAnimationBitmap_ != nullptr;
             const bool hideForWindowMoveSize = toolbarSuppressedForLiveWindowResize_;
             for (const auto& [control, layoutVisible] : desiredVisibility) {
@@ -17685,9 +17889,9 @@ void RefreshUiFeedbackTicker() {
                 const auto bottomWidths = compressedWidths({54, 72, 104, 100, 132}, 40);
                 placeCentered(bottomControls, bottomWidths, rowY);
             } else {
+                SetControlTextIfChanged(pdfPreviousButton_, L"上一页");
+                SetControlTextIfChanged(pdfNextButton_, L"下一页");
                 if (pdfExpanded) {
-                    SetControlTextIfChanged(pdfPreviousButton_, L"‹");
-                    SetControlTextIfChanged(pdfNextButton_, L"›");
                     SetControlTextIfChanged(pdfSearchButton_, L"文本处理");
                     SetControlTextIfChanged(pdfOcrButton_, L"内容识别");
                     SetControlTextIfChanged(pdfExportButton_, L"导出");
@@ -17699,8 +17903,6 @@ void RefreshUiFeedbackTicker() {
                     const auto lowerW = compressedWidths({76, 76, 62}, 36);
                     placeCentered(lower, lowerW, rowY);
                 } else {
-                    SetControlTextIfChanged(pdfPreviousButton_, L"上一页");
-                    SetControlTextIfChanged(pdfNextButton_, L"下一页");
                     SetControlTextIfChanged(pdfSearchButton_, L"文本处理");
                     SetControlTextIfChanged(pdfOcrButton_, L"内容识别");
                     SetControlTextIfChanged(pdfExportButton_, L"导出");
@@ -17871,6 +18073,8 @@ void RefreshUiFeedbackTicker() {
             show(customCropConfirmButton_, true);
             show(customCropCancelButton_, true);
             if (!customCompressionCrop_) {
+                // Open belongs to the same centered row as the crop actions.
+                show(openButton_, true);
                 for (HWND control : {cropAspectButton_, cropPixelWidthEdit_, cropAspectLockButton_,
                         cropPixelHeightEdit_}) show(control, true);
                 SetControlTextIfChanged(customCropConfirmButton_, L"确认裁剪");
@@ -17890,9 +18094,10 @@ void RefreshUiFeedbackTicker() {
                         width = std::max(Ui(34), static_cast<int>(std::floor(width * scale)));
                     }
                 }
-                int rowWidth = rowGaps;
+                int rowWidth = rowGaps + buttonSize + gap;
                 for (const int width : widths) rowWidth += width;
                 int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
+                place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
                 std::size_t wi = 0u;
                 place(customCropCancelButton_, x, rowY, widths[wi], buttonSize); x += widths[wi++] + groupGap;
                 place(cropAspectButton_, x, rowY, widths[wi], buttonSize); x += widths[wi++] + gap;
@@ -17986,20 +18191,26 @@ void RefreshUiFeedbackTicker() {
         }
 
         if (normal) {
-            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, openButton_, thumbnailListButton_, saveButton_,
+            const bool cropToolbar = toolbarMode == fasticc::ToolbarLayoutMode::Crop;
+            for (HWND control : {settingsButton_, sequenceButton_, advancedPreviewButton_, thumbnailListButton_, saveButton_,
                     buttons_[0], buttons_[1], buttons_[2], buttons_[3], operationsButton_, autoOptimizeButton_}) {
                 show(control, true);
             }
+            // Crop reused this browse rail before PR66. Only true Normal drops
+            // the shared Open HWND and slot; Crop retains its original entry.
+            if (cropToolbar) show(openButton_, true);
             const int optimizeWidth = Ui(52);
             const int operationWidth = Ui(52);
-            const int optimizeStrengthGap = Ui(2);
-            // Preserve the retired strength-control slot as inert spacing so cleanup cannot shift accepted toolbar geometry.
-            const int rowWidth = buttonSize * 10 + gap * 7 + groupGap * 3 + operationWidth + gap + optimizeWidth + optimizeStrengthGap + buttonSize;
+            const int rowWidth = buttonSize * (cropToolbar ? 10 : 9) +
+                gap * (cropToolbar ? 7 : 6) + groupGap * 3 + operationWidth +
+                gap + optimizeWidth;
             int x = static_cast<int>(std::lround((panel.left + panel.right - rowWidth) * 0.5f));
             place(settingsButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(sequenceButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(advancedPreviewButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
-            place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+            if (cropToolbar) {
+                place(openButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
+            }
             place(thumbnailListButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + gap;
             place(saveButton_, x, rowY, buttonSize, buttonSize); x += buttonSize + groupGap;
             for (std::size_t index = 0; index < 4; ++index) {
@@ -18009,7 +18220,6 @@ void RefreshUiFeedbackTicker() {
             place(operationsButton_, x, rowY, operationWidth, buttonSize);
             x += operationWidth + gap;
             place(autoOptimizeButton_, x, rowY, optimizeWidth, buttonSize);
-            x += optimizeWidth + optimizeStrengthGap;
         }
         finishLayout();
     }
@@ -18424,6 +18634,9 @@ void RefreshUiFeedbackTicker() {
                 break;
 
             case fasticc::ToolbarLayoutMode::Crop:
+                // Dedicated Crop layout returns before the common browse rail.
+                // Keep Open here (not only in that unreachable shared branch).
+                if (!customCompressionCrop_) add(kButtonOpen);
                 add(kButtonCropAspectMenu, !customCompressionCrop_);
                 add(kButtonCropAspectLock, !customCompressionCrop_, cropAspectLock_);
                 add(kButtonCustomCropCancel);
@@ -18443,7 +18656,6 @@ void RefreshUiFeedbackTicker() {
                     !folderBrowse_.FolderRefreshInProgress() && !clipboardPasteBusy_ &&
                     sequenceSourceReady && !dirty_);
                 add(kButtonAdvancedPreview, advancedPreviewHost_.ButtonState().enabled);
-                add(kButtonOpen, !compression_.busy && !clipboardPasteBusy_);
                 add(kButtonPrevious, normalInteractionReady && canNavigate);
                 add(kButtonNext, normalInteractionReady && canNavigate);
                 add(kButtonRotateLeft, normalInteractionReady && canMutate);
@@ -18685,7 +18897,7 @@ void RefreshUiFeedbackTicker() {
             SetControlEnabledIfChanged(control, cropControlsActive);
         }
         if (cropAspectButton_) {
-            SetControlTextIfChanged(cropAspectButton_, std::wstring(CropAspectPresetName(cropAspectPreset_)) + L" ▾");
+            SetControlTextIfChanged(cropAspectButton_, std::wstring(CropAspectPresetName(cropAspectPreset_)));
         }
         UpdateCropDimensionsDisplay();
         SetControlEnabledIfChanged(redactBrushSizeButton_,
@@ -21409,321 +21621,49 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void DrawToolbarGlyph(HDC dc, UINT id, const RECT& input, COLORREF color, bool pressed) {
+    void DrawToolbarGlyph(HDC dc, UINT id, const RECT& input, COLORREF color, bool /*pressed*/) {
         NavigationUiTrace uiTrace(L"DrawToolbarGlyph", navigationActiveSerial_, imageLoad_.CurrentGeneration(), WM_DRAWITEM, id);
-        RECT rect = input;
-        if (pressed) OffsetRect(&rect, 0, Ui(1));
-        const int cx = (rect.left + rect.right) / 2;
-        const int cy = (rect.top + rect.bottom) / 2;
-
-        // Toolbar painting is synchronous on the window thread.  The decoder
-        // keeps a GDI+ fallback on its worker for images WIC cannot decode, so
-        // this path must not create a GDI+ Graphics object of its own: GDI+
-        // serializes those calls process-wide on the exact cold TIFF/HEIC
-        // sequences that exercise the 150 ms navigation cadence.  Keep the
-        // existing vector geometry, but render the antialiased glyphs into a
-        // small 4x GDI surface and downsample it with HALFTONE.  The surface
-        // starts as a copy of the button so the glyph remains transparent to
-        // the caller and no bitmap cache or rendering owner is introduced.
-        const bool needsSupersample =
-            id == kButtonSettings || id == kButtonSequence || id == kButtonAdvancedPreview ||
-            id == kButtonOpen || id == kButtonThumbnailList || id == kButtonRotateLeft ||
-            id == kButtonRotateRight || id == kButtonSequenceLoop || id == kButtonCropAspectLock;
-        HDC targetDc = dc;
-        HDC supersampledDc = nullptr;
-        HBITMAP supersampledBitmap = nullptr;
-        HGDIOBJ supersampledOldBitmap = nullptr;
-        constexpr int kSupersample = 4;
-        const int targetWidth = rect.right - rect.left;
-        const int targetHeight = rect.bottom - rect.top;
-        if (needsSupersample && targetWidth > 0 && targetHeight > 0 &&
-            targetWidth <= INT_MAX / kSupersample && targetHeight <= INT_MAX / kSupersample) {
-            HDC candidateDc = CreateCompatibleDC(targetDc);
-            HBITMAP candidateBitmap = candidateDc
-                ? CreateCompatibleBitmap(targetDc, targetWidth * kSupersample, targetHeight * kSupersample)
-                : nullptr;
-            if (candidateDc && candidateBitmap) {
-                HGDIOBJ candidateOldBitmap = SelectObject(candidateDc, candidateBitmap);
-                if (candidateOldBitmap && candidateOldBitmap != HGDI_ERROR) {
-                    SetStretchBltMode(candidateDc, HALFTONE);
-                    SetBrushOrgEx(candidateDc, 0, 0, nullptr);
-                    if (StretchBlt(candidateDc, 0, 0, targetWidth * kSupersample,
-                            targetHeight * kSupersample, targetDc, rect.left, rect.top,
-                            targetWidth, targetHeight, SRCCOPY)) {
-                        SetMapMode(candidateDc, MM_ANISOTROPIC);
-                        SetWindowExtEx(candidateDc, targetWidth, targetHeight, nullptr);
-                        SetViewportExtEx(candidateDc, targetWidth * kSupersample,
-                            targetHeight * kSupersample, nullptr);
-                        SetWindowOrgEx(candidateDc, rect.left, rect.top, nullptr);
-                        SetViewportOrgEx(candidateDc, 0, 0, nullptr);
-                        dc = candidateDc;
-                        supersampledDc = candidateDc;
-                        supersampledBitmap = candidateBitmap;
-                        supersampledOldBitmap = candidateOldBitmap;
-                    } else {
-                        SelectObject(candidateDc, candidateOldBitmap);
-                        DeleteObject(candidateBitmap);
-                        DeleteDC(candidateDc);
-                    }
-                } else {
-                    DeleteObject(candidateBitmap);
-                    DeleteDC(candidateDc);
-                }
-            } else {
-                if (candidateBitmap) DeleteObject(candidateBitmap);
-                if (candidateDc) DeleteDC(candidateDc);
-            }
+        using qiewer::lucide::Icon;
+        Icon icon{};
+        switch (id) {
+            case kButtonSettings: icon = Icon::Settings; break;
+            case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark; break;
+            case kButtonSequence: icon = Icon::Video; break;
+            case kButtonAdvancedPreview: icon = Icon::Box; break;
+            case kButtonOpen: icon = Icon::FolderOpen; break;
+            case kButtonThumbnailList: icon = Icon::GalleryHorizontalEnd; break;
+            case kCompareLayoutTwoVertical: icon = Icon::Columns2; break;
+            case kCompareLayoutTwoHorizontal: icon = Icon::Rows2; break;
+            case kCompareLayoutThreeColumns: icon = Icon::Columns3; break;
+            case kCompareLayoutFourGrid: icon = Icon::Grid2x2; break;
+            case kButtonSave: icon = Icon::Save; break;
+            case kButtonAutoOptimize: icon = Icon::WandSparkles; break;
+            case kButtonPrevious: icon = Icon::ChevronLeft; break;
+            case kButtonNext: icon = Icon::ChevronRight; break;
+            case kPdfPreviousPage: icon = Icon::ChevronLeft; break;
+            case kPdfNextPage: icon = Icon::ChevronRight; break;
+            case kButtonRotateLeft: icon = Icon::RotateCcw; break;
+            case kButtonRotateRight: icon = Icon::RotateCw; break;
+            case kButtonSequencePlay: icon = sequenceSession_.Playing() ? Icon::Pause : Icon::Play; break;
+            case kButtonSequenceLoop: icon = Icon::Repeat; break;
+            case kButtonCropAspectMenu: icon = Icon::ChevronDown; break;
+            case kButtonCropAspectLock: icon = cropAspectLock_ ? Icon::LockKeyhole : Icon::LockKeyholeOpen; break;
+            case kButtonRedactFill: icon = Icon::ChevronDown; break;
+            case kEditorInspectorUp: icon = Icon::ChevronUp; break;
+            case kEditorInspectorDown: icon = Icon::ChevronDown; break;
+            default: return;
         }
-
-        HPEN pen = nullptr;
-        if (supersampledDc) {
-            LOGBRUSH penBrush{BS_SOLID, color, 0};
-            pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
-                static_cast<DWORD>(std::max(1, Ui(2) - 1)), &penBrush, 0, nullptr);
-        }
-        if (!pen) pen = CreatePen(PS_SOLID, std::max(1, Ui(2) - 1), color);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-        auto line = [&](int x1, int y1, int x2, int y2) { MoveToEx(dc, x1, y1, nullptr); LineTo(dc, x2, y2); };
-        auto logical = [&](float value) {
-            return static_cast<int>(std::lround(UiF(value)));
-        };
-        auto pixel = [](float value) {
-            return static_cast<int>(std::lround(value));
-        };
-        auto fillPolygon = [&](const POINT* points, int count) {
-            HBRUSH brush = CreateSolidBrush(color);
-            if (!brush) return;
-            HGDIOBJ previous = SelectObject(dc, brush);
-            Polygon(dc, points, count);
-            SelectObject(dc, previous);
-            DeleteObject(brush);
-        };
-        auto drawArc = [&](float centerX, float centerY, float radiusX, float radiusY,
-                           float startDegrees, float sweepDegrees, bool mirrorX = false) {
-            POINT points[65]{};
-            const int count = std::clamp(
-                static_cast<int>(std::ceil(std::abs(sweepDegrees) / 8.0f)) + 1, 2, 65);
-            constexpr float kPi = 3.14159265358979323846f;
-            for (int i = 0; i < count; ++i) {
-                const float fraction = static_cast<float>(i) / static_cast<float>(count - 1);
-                const float angle = (startDegrees + sweepDegrees * fraction) * kPi / 180.0f;
-                const float x = radiusX * std::cos(angle);
-                const float y = radiusY * std::sin(angle);
-                points[i] = POINT{
-                    static_cast<LONG>(std::lround(centerX + (mirrorX ? -x : x))),
-                    static_cast<LONG>(std::lround(centerY + y))};
-            }
-            Polyline(dc, points, count);
-        };
-        const int r = Ui(8);
-        if (id == kButtonSettings) {
-            // Rounded cog based on the supplied reference.  Unlike the old
-            // circle-with-spokes glyph this reads as a settings gear, not a sun.
-            constexpr int pointCount = 24;
-            POINT points[pointCount + 1]{};
-            for (int i = 0; i < pointCount; ++i) {
-                const int phase = i & 3;
-                const float radius = (phase == 1 || phase == 2) ? 9.2f : 7.0f;
-                const float angle = (-90.0f + i * 15.0f) * 3.14159265358979323846f / 180.0f;
-                points[i] = POINT{
-                    static_cast<LONG>(cx + logical(radius * std::cos(angle))),
-                    static_cast<LONG>(cy + logical(radius * std::sin(angle)))};
-            }
-            points[pointCount] = points[0];
-            Polyline(dc, points, pointCount + 1);
-            Ellipse(dc, cx - logical(3.0f), cy - logical(3.0f),
-                cx + logical(3.0f), cy + logical(3.0f));
-        } else if (id == kButtonSequence) {
-            // Video/play symbol for sequence-frame mode.
-            Rectangle(dc, cx - logical(9.0f), cy - logical(6.5f),
-                cx + logical(9.0f), cy + logical(6.5f));
-            const POINT play[3] = {
-                POINT{cx - logical(2.2f), cy - logical(3.6f)},
-                POINT{cx - logical(2.2f), cy + logical(3.6f)},
-                POINT{cx + logical(4.0f), cy}};
-            fillPolygon(play, 3);
-        } else if (id == kButtonAdvancedPreview) {
-            // Spatial/cube glyph for the unified 3D / HDR360 / PBR entry point.
-            const int ux = logical(7.0f);
-            const int uy = logical(4.0f);
-            const int h = logical(7.5f);
-            const POINT top[5] = {
-                POINT{cx, cy - h}, POINT{cx + ux, cy - h + uy},
-                POINT{cx, cy - h + 2 * uy}, POINT{cx - ux, cy - h + uy},
-                POINT{cx, cy - h}};
-            Polyline(dc, top, 5);
-            line(top[1].x, top[1].y, cx + ux, cy + h - uy);
-            line(top[2].x, top[2].y, cx, cy + h);
-            line(top[3].x, top[3].y, cx - ux, cy + h - uy);
-            line(cx - ux, cy + h - uy, cx, cy + h);
-            line(cx, cy + h, cx + ux, cy + h - uy);
-        } else if (id == kButtonOpen) {
-            // High-DPI anti-aliased vector folder. The previous integer GDI
-            // polyline exposed stair-stepping on 4K/high-scaling displays.
-            const POINT folder[7] = {
-                POINT{cx - logical(9.5f), cy - logical(6.0f)},
-                POINT{cx - logical(2.5f), cy - logical(6.0f)},
-                POINT{cx + logical(0.8f), cy - logical(3.1f)},
-                POINT{cx + logical(9.5f), cy - logical(3.1f)},
-                POINT{cx + logical(7.2f), cy + logical(7.0f)},
-                POINT{cx - logical(9.5f), cy + logical(7.0f)},
-                POINT{cx - logical(9.5f), cy - logical(6.0f)}};
-            Polyline(dc, folder, 7);
-        } else if (id == kButtonThumbnailList) {
-            // 4.5.14 list glyph: one central thumbnail flanked by two quiet rails.
-            // It mirrors the user's reference icon and uses the same thin-stroke
-            // rule as every newly introduced toolbar glyph.
-            const int left = cx - logical(6.0f);
-            const int top = cy - logical(6.0f);
-            RoundRect(dc, left, top, left + logical(12.0f), top + logical(12.0f),
-                logical(4.0f), logical(4.0f));
-            line(cx - logical(10.0f), top + logical(1.0f),
-                cx - logical(10.0f), top + logical(11.0f));
-            line(cx + logical(10.0f), top + logical(1.0f),
-                cx + logical(10.0f), top + logical(11.0f));
-        } else if (id == kCompareLayoutTwoVertical || id == kCompareLayoutTwoHorizontal ||
-                   id == kCompareLayoutThreeColumns || id == kCompareLayoutFourGrid) {
-            const int left = cx - Ui(9), top = cy - Ui(7), right = cx + Ui(9), bottom = cy + Ui(7);
-            Rectangle(dc, left, top, right, bottom);
-            if (id == kCompareLayoutTwoVertical) {
-                line(cx, top + Ui(1), cx, bottom - Ui(1));
-            } else if (id == kCompareLayoutTwoHorizontal) {
-                line(left + Ui(1), cy, right - Ui(1), cy);
-            } else if (id == kCompareLayoutThreeColumns) {
-                const int third1 = left + (right - left) / 3;
-                const int third2 = left + (right - left) * 2 / 3;
-                line(third1, top + Ui(1), third1, bottom - Ui(1));
-                line(third2, top + Ui(1), third2, bottom - Ui(1));
-            } else {
-                line(cx, top + Ui(1), cx, bottom - Ui(1));
-                line(left + Ui(1), cy, right - Ui(1), cy);
-            }
-        } else if (id == kButtonSave) {
-            RECT body{cx - Ui(8), cy - Ui(8), cx + Ui(8), cy + Ui(8)};
-            Rectangle(dc, body.left, body.top, body.right, body.bottom);
-            RECT slot{cx - Ui(4), cy - Ui(7), cx + Ui(4), cy - Ui(1)};
-            Rectangle(dc, slot.left, slot.top, slot.right, slot.bottom);
-            RECT label{cx - Ui(5), cy + Ui(2), cx + Ui(5), cy + Ui(6)};
-            Rectangle(dc, label.left, label.top, label.right, label.bottom);
-        } else if (id == kButtonAutoOptimize) {
-            // Compact magic-wand glyph: the primary auto-optimize action is an
-            // icon button, with its name supplied by the tooltip.
-            line(cx - Ui(7), cy + Ui(7), cx + Ui(5), cy - Ui(5));
-            line(cx + Ui(2), cy - Ui(8), cx + Ui(2), cy - Ui(4));
-            line(cx, cy - Ui(6), cx + Ui(4), cy - Ui(6));
-            line(cx + Ui(7), cy - Ui(1), cx + Ui(7), cy + Ui(3));
-            line(cx + Ui(5), cy + Ui(1), cx + Ui(9), cy + Ui(1));
-            line(cx - Ui(8), cy - Ui(3), cx - Ui(8), cy + Ui(1));
-            line(cx - Ui(10), cy - Ui(1), cx - Ui(6), cy - Ui(1));
-        } else if (id == kButtonPrevious || id == kButtonNext) {
-            // Geometry below points opposite to the sign, so Previous uses +1
-            // to render a left chevron and Next uses -1 to render a right one.
-            const int direction = id == kButtonPrevious ? 1 : -1;
-            line(cx + direction * Ui(4), cy - r, cx - direction * Ui(4), cy);
-            line(cx - direction * Ui(4), cy, cx + direction * Ui(4), cy + r);
-        } else if (id == kButtonRotateLeft || id == kButtonRotateRight) {
-            // Render the clockwise path at 4x in GDI and mirror the local x
-            // coordinate for the left action.  This retains the old vector
-            // geometry without entering the process-wide GDI+ lock.
-            const bool mirror = id == kButtonRotateLeft;
-            const float radius = UiF(8.2f);
-            drawArc(static_cast<float>(cx), static_cast<float>(cy), radius, radius,
-                35.0f, 275.0f, mirror);
-            const float angle = -50.0f * 3.14159265358979323846f / 180.0f;
-            const float endpointX = radius * std::cos(angle);
-            const float endpointY = radius * std::sin(angle);
-            const float tangentX = std::cos(angle + 3.14159265358979323846f * 0.5f);
-            const float tangentY = std::sin(angle + 3.14159265358979323846f * 0.5f);
-            const float normalX = -tangentY;
-            const float normalY = tangentX;
-            const float tip = UiF(2.4f);
-            const float back = UiF(4.2f);
-            const float half = UiF(3.1f);
-            const float direction = mirror ? -1.0f : 1.0f;
-            const POINT arrow[3] = {
-                POINT{static_cast<LONG>(std::lround(cx + direction * (endpointX + tangentX * tip))),
-                    static_cast<LONG>(std::lround(cy + endpointY + tangentY * tip))},
-                POINT{static_cast<LONG>(std::lround(cx + direction * (endpointX - tangentX * back + normalX * half))),
-                    static_cast<LONG>(std::lround(cy + endpointY - tangentY * back + normalY * half))},
-                POINT{static_cast<LONG>(std::lround(cx + direction * (endpointX - tangentX * back - normalX * half))),
-                    static_cast<LONG>(std::lround(cy + endpointY - tangentY * back - normalY * half))}};
-            fillPolygon(arrow, 3);
-        } else if (id == kButtonSequencePlay) {
-            if (sequenceSession_.Playing()) {
-                line(cx - Ui(4), cy - r, cx - Ui(4), cy + r);
-                line(cx + Ui(4), cy - r, cx + Ui(4), cy + r);
-            } else {
-                POINT triangle[3] = {
-                    POINT{cx - Ui(5), cy - r}, POINT{cx - Ui(5), cy + r}, POINT{cx + Ui(7), cy}
-                };
-                fillPolygon(triangle, 3);
-            }
-        } else if (id == kButtonSequenceLoop) {
-            drawArc(static_cast<float>(cx), static_cast<float>(cy), UiF(8.0f), UiF(8.0f),
-                -35.0f, 300.0f);
-            const POINT arrow[3] = {
-                POINT{cx + logical(7.8f), cy - logical(4.5f)},
-                POINT{cx + logical(2.0f), cy - logical(5.0f)},
-                POINT{cx + logical(6.0f), cy + logical(0.2f)}};
-            fillPolygon(arrow, 3);
-        } else if (id == kButtonCropAspectLock) {
-            const float bw = UiF(10.0f);
-            const float bh = UiF(7.5f);
-            const float bx = static_cast<float>(cx) - bw * 0.5f;
-            const float by = static_cast<float>(cy) - UiF(1.0f);
-            const float br = UiF(1.5f);
-            RoundRect(dc, pixel(bx), pixel(by), pixel(bx + bw), pixel(by + bh),
-                pixel(br * 2.0f), pixel(br * 2.0f));
-
-            const float sw = UiF(6.0f);
-            const float sh = UiF(5.5f);
-            const float sx = static_cast<float>(cx) - sw * 0.5f;
-            const float sy = by - sh + UiF(1.0f);
-            if (cropAspectLock_) {
-                drawArc(sx + sw * 0.5f, sy + sh, sw * 0.5f, sh, 180.0f, 180.0f);
-                line(pixel(sx), pixel(sy + sh), pixel(sx), pixel(by + UiF(0.5f)));
-                line(pixel(sx + sw), pixel(sy + sh), pixel(sx + sw), pixel(by + UiF(0.5f)));
-            } else {
-                const float offsetX = UiF(2.0f);
-                const float offsetY = UiF(2.5f);
-                drawArc(sx + offsetX + sw * 0.5f, sy - offsetY + sh,
-                    sw * 0.5f, sh, 180.0f, 180.0f);
-                line(pixel(sx + offsetX), pixel(sy + sh - offsetY),
-                    pixel(sx + offsetX), pixel(by - UiF(2.0f)));
-                line(pixel(sx + sw + offsetX), pixel(sy + sh - offsetY),
-                    pixel(sx + sw + offsetX), pixel(by - UiF(1.5f)));
-            }
-        }
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-
-        if (supersampledDc) {
-            SetMapMode(supersampledDc, MM_TEXT);
-            SetWindowOrgEx(supersampledDc, 0, 0, nullptr);
-            SetViewportOrgEx(supersampledDc, 0, 0, nullptr);
-            const int previousStretchMode = GetStretchBltMode(targetDc);
-            POINT previousBrushOrigin{};
-            const BOOL hadBrushOrigin = SetBrushOrgEx(targetDc, 0, 0, &previousBrushOrigin);
-            SetStretchBltMode(targetDc, HALFTONE);
-            StretchBlt(targetDc, rect.left, rect.top, targetWidth, targetHeight,
-                supersampledDc, 0, 0, targetWidth * kSupersample,
-                targetHeight * kSupersample, SRCCOPY);
-            if (hadBrushOrigin) {
-                SetBrushOrgEx(targetDc, previousBrushOrigin.x, previousBrushOrigin.y, nullptr);
-            }
-            if (previousStretchMode > 0) SetStretchBltMode(targetDc, previousStretchMode);
-            SelectObject(supersampledDc, supersampledOldBitmap);
-            DeleteObject(supersampledBitmap);
-            DeleteDC(supersampledDc);
-        }
+        const int extent = std::min<int>({Ui(22), input.right - input.left, input.bottom - input.top});
+        const int left = (input.left + input.right - extent) / 2;
+        const int top = (input.top + input.bottom - extent) / 2;
+        const RECT glyph{left, top, left + extent, top + extent};
+        qiewer::lucide::Draw(dc, glyph, icon, color);
     }
 
     bool DrawOwnerButton(DRAWITEMSTRUCT* item) {
         if (!item || !item->hDC) return false;
         const UINT id = item->CtlID;
-        const bool known = id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
+        const bool known = id == kButtonModeGuidanceHelp || id == kButtonOpen || id == kButtonSave || id == kButtonAdvancedPreview ||
             id == kButtonPreviewExit || id == kButtonPreviewOpen ||
             id == kButtonPreviewFit || id == kButtonPreviewReset || id == kButtonPreviewEnvironment || id == kButtonPreviewWireframe ||
             id == kButtonPreviewToggle360 || id == kButtonPreviewSphere || id == kButtonPreviewPlane || id == kButtonPreviewCube || id == kButtonPreviewCylinder || id == kButtonPreviewPbrControls ||
@@ -21764,6 +21704,12 @@ void RefreshUiFeedbackTicker() {
         const bool enabled = platformEnabled && !softDisabled;
         const bool pressed = enabled && (item->itemState & ODS_SELECTED) != 0;
         const bool hovered = enabled && hoveredButton_ == item->hwndItem;
+        // PDF keeps the full Chinese action name on the HWND for accessibility
+        // in both layouts. The compact two-row layout is identified from the
+        // actual owner-draw width, so painting does not depend on a caption.
+        const bool compactPdfNavigation =
+            (id == kPdfPreviousPage || id == kPdfNextPage) &&
+            rect.right - rect.left <= Ui(40);
         const bool active =
             (id == kButtonSequence && IsSequenceWorkspace()) ||
             (id == kButtonSequencePlay && sequenceSession_.Playing() && SequenceActive()) ||
@@ -21944,6 +21890,13 @@ void RefreshUiFeedbackTicker() {
             icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
             icon.right = icon.left + extent; icon.bottom = icon.top + extent;
             qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyph);
+        } else if (FullEditorVisible() && (id == kEditorInspectorUp || id == kEditorInspectorDown)) {
+            using qiewer::editorshell::ToolGlyph;
+            const auto glyph = id == kEditorInspectorUp ? ToolGlyph::ChevronUp : ToolGlyph::ChevronDown;
+            RECT icon = rect; const int extent = Ui(qiewer::editorshell::kToolGlyphExtent);
+            icon.left = (rect.left + rect.right - extent) / 2; icon.top = (rect.top + rect.bottom - extent) / 2;
+            icon.right = icon.left + extent; icon.bottom = icon.top + extent;
+            qiewer::editorshell::DrawToolGlyph(item->hDC, icon, text, glyph);
         } else if (FullEditorVisible() &&
             ((id >= kEditorAutoStrength && id <= kEditorAutoColor) ||
              (id >= kEditorColorExposure && id <= kEditorColorLightness))) {
@@ -22014,15 +21967,8 @@ void RefreshUiFeedbackTicker() {
                 SelectObject(item->hDC, oldBrush);
                 DeleteObject(innerBrush);
             }
-            const int arrowX = rect.right - Ui(9);
-            const int arrowY = (rect.top + rect.bottom) / 2 + Ui(1);
-            HPEN arrow = CreatePen(PS_SOLID, std::max(1, Ui(1)), text);
-            HGDIOBJ oldPen = SelectObject(item->hDC, arrow);
-            MoveToEx(item->hDC, arrowX - Ui(3), arrowY - Ui(2), nullptr);
-            LineTo(item->hDC, arrowX, arrowY + Ui(2));
-            LineTo(item->hDC, arrowX + Ui(3), arrowY - Ui(2));
-            SelectObject(item->hDC, oldPen);
-            DeleteObject(arrow);
+            RECT arrowRect{rect.right - Ui(17), rect.top, rect.right - Ui(1), rect.bottom};
+            DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
         } else if (id == kButtonRedactBrushSize) {
             const int trackLeft = rect.left + Ui(10);
             const int trackRight = rect.right - Ui(10);
@@ -22073,6 +22019,19 @@ void RefreshUiFeedbackTicker() {
             HBRUSH frameBrush = CreateSolidBrush(hovered ? RGB(197, 137, 78) : RGB(112, 118, 116));
             FrameRect(item->hDC, &swatch, frameBrush);
             DeleteObject(frameBrush);
+        } else if (id == kButtonCropAspectMenu) {
+            const std::wstring aspectCaption(caption);
+            RECT textRect = rect;
+            textRect.right = std::max(textRect.left, textRect.right - Ui(17));
+            DrawTextW(item->hDC, aspectCaption.c_str(), -1, &textRect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            RECT arrowRect{rect.right - Ui(17), rect.top, rect.right - Ui(1), rect.bottom};
+            DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);
+        } else if (compactPdfNavigation) {
+            DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
+        } else if (id == kButtonModeGuidanceHelp) {
+            // Preserve the native accessible name while painting the Lucide icon.
+            DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
         } else if (caption[0] == L'\0') {
             DrawToolbarGlyph(item->hDC, id, rect, text, pressed);
         } else {
@@ -22094,6 +22053,8 @@ void RefreshUiFeedbackTicker() {
             DeleteObject(accent);
         }
         if (previousFont) SelectObject(item->hDC, previousFont);
+        if (id == kButtonModeGuidanceHelp && (item->itemState & ODS_FOCUS) != 0)
+            DrawFocusRect(item->hDC, &rect);
         return true;
     }
 
@@ -30561,16 +30522,27 @@ void RefreshUiFeedbackTicker() {
 
     void ArmModeGuidanceExpiryTimer() {
         KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
-        SetTimer(hwnd_, kModeGuidanceExpiryTimerId, kModeGuidanceLifetimeMs, nullptr);
     }
 
     void ActivateModeGuidance() {
-        modeGuidanceStartedAt_ = GetTickCount64();
+        modeGuidanceStartedAt_ = 1u;
         modeGuidancePopupOpen_ = false;
         modeGuidancePopupAnimating_ = false;
         modeGuidancePopupAnimationFrom_ = 0.0f;
         modeGuidancePopupAnimationStartedAt_ = 0u;
         ArmModeGuidanceExpiryTimer();
+        RefreshUiFeedbackTicker();
+        InvalidateImageViewport();
+    }
+
+    void CloseModeGuidancePopup() {
+        if (!modeGuidancePopupOpen_) return;
+        const float progress = ModeGuidancePopupProgress();
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimationFrom_ = progress;
+        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+        modeGuidancePopupAnimating_ = settings_.uiAnimations;
+        UpdateToolbarAutoHideFromCursor();
         RefreshUiFeedbackTicker();
         InvalidateImageViewport();
     }
@@ -30587,61 +30559,230 @@ void RefreshUiFeedbackTicker() {
             (target - modeGuidancePopupAnimationFrom_) * EaseOutCubic(t);
     }
 
-    bool HandleModeGuidanceClick(int x, int y) {
-        if (modeGuidanceStartedAt_ == 0u ||
-            GetTickCount64() - modeGuidanceStartedAt_ >= kModeGuidanceLifetimeMs ||
-            modeGuidanceTriggerRect_.right <= modeGuidanceTriggerRect_.left ||
-            !IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
-            return false;
+    bool IsDangerousActionClick(int x, int y) const {
+        if (IsCropMode() || IsRedactMode() || IsChromaMode() || IsSplitMode() ||
+            editWorkspaceRuntime_.Active() || (workspaceMode_ == WorkspaceMode::CompressionCompare)) {
+            return true;
         }
-        const float current = ModeGuidancePopupProgress();
-        modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
-        modeGuidancePopupAnimationFrom_ = current;
-        modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
-        modeGuidancePopupAnimating_ = settings_.uiAnimations;
-        RefreshUiFeedbackTicker();
-        InvalidateImageViewport();
-        return true;
+        if (ToolbarPanelContainsPoint(x, y)) {
+            return true;
+        }
+        return false;
     }
 
-    void DrawModeGuidanceOverlay() {
-        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) return;
+    bool ModeGuidancePopupContainsPoint(int x, int y) const noexcept {
+        return (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+            modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+            IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y));
+    }
+
+    void ScrollModeGuidancePopup(int delta) {
+        if (modeGuidanceScrollMaximum_ <= 0.0f) return;
+        modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_ -
+            static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA) * UiF(42.0f),
+            0.0f, modeGuidanceScrollMaximum_);
+        InvalidateImageViewport();
+    }
+
+    bool HandleModeGuidanceClick(int x, int y, bool toggleTrigger = true) {
+        if (GetCapture() == hwnd_ &&
+            (modeGuidanceConsumedMainMouseDown_ || modeGuidanceConsumedRightMouseDown_)) return true;
+        if (fasticc::IsPointerInteractionActive(pointerInteractionOwner_) ||
+            (GetCapture() && GetCapture() != modeHelpButton_)) {
+            return false; // The current drag/capture owner has priority over help.
+        }
+        if (!settings_.showModeHelpButton) {
+            CloseModeGuidancePopup();
+            return false;
+        }
+        if (modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left &&
+            IsPointInsideRect(modeGuidanceTriggerRect_, static_cast<float>(x), static_cast<float>(y))) {
+            if (!toggleTrigger) return true;
+            const float current = ModeGuidancePopupProgress();
+            modeGuidancePopupOpen_ = !modeGuidancePopupOpen_;
+            if (modeGuidancePopupOpen_) modeGuidanceScrollOffset_ = 0.0f;
+            modeGuidancePopupAnimationFrom_ = current;
+            modeGuidancePopupAnimationStartedAt_ = settings_.uiAnimations ? GetTickCount64() : 0u;
+            modeGuidancePopupAnimating_ = settings_.uiAnimations;
+            UpdateToolbarAutoHideFromCursor();
+            RefreshUiFeedbackTicker();
+            InvalidateImageViewport();
+            return true;
+        }
+        if ((modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) &&
+            modeGuidancePopupRect_.right > modeGuidancePopupRect_.left &&
+            IsPointInsideRect(modeGuidancePopupRect_, static_cast<float>(x), static_cast<float>(y))) {
+            return true;
+        }
+        if (modeGuidancePopupOpen_ || modeGuidancePopupAnimating_) {
+            // The closing visual still occupies an input surface. Prevent a
+            // pointer press from reaching Save/Confirm/navigation until that
+            // surface has fully faded and released its input lease.
+            const bool fading = modeGuidancePopupAnimating_;
+            CloseModeGuidancePopup();
+            return fading || IsDangerousActionClick(x, y);
+        }
+        return false;
+    }
+
+    std::wstring ModeGuidanceShortcutLabel(std::uint16_t binding) const {
+        std::wstring label;
+        const std::uint8_t modifiers = fasticc::ShortcutModifiers(binding);
+        if (modifiers & fasticc::kShortcutModifierCtrl) label += L"Ctrl+";
+        if (modifiers & fasticc::kShortcutModifierAlt) label += L"Alt+";
+        if (modifiers & fasticc::kShortcutModifierShift) label += L"Shift+";
+        const std::uint8_t key = fasticc::ShortcutVirtualKey(binding);
+        if (key == VK_DELETE) return label + L"Delete";
+        switch (key) {
+            case VK_LEFT: return label + L"←";
+            case VK_RIGHT: return label + L"→";
+            case VK_UP: return label + L"↑";
+            case VK_DOWN: return label + L"↓";
+            case VK_SPACE: return label + L"Space";
+            case VK_HOME: return label + L"Home";
+            case VK_END: return label + L"End";
+            default: break;
+        }
+        if (key >= VK_F1 && key <= VK_F24) return label + L"F" + std::to_wstring(key - VK_F1 + 1);
+        if ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) {
+            label += static_cast<wchar_t>(key);
+            return label;
+        }
+        return label + L"按键 " + std::to_wstring(key);
+    }
+
+    std::wstring ModeGuidanceBoundAction(
+        fasticc::ShortcutAction action, fasticc::ShortcutContext context) const {
+        if (!fasticc::ShortcutActionAllowed(action, context)) return {};
+        for (const auto& definition : fasticc::kShortcutDefinitions) {
+            if (definition.action != action) continue;
+            const auto binding = settings_.*definition.member;
+            if (fasticc::ResolveConfiguredShortcut(settings_, binding) != action) return {};
+            return ModeGuidanceShortcutLabel(binding);
+        }
+        return {};
+    }
+
+    std::wstring ModeGuidanceFixedAction(
+        std::uint16_t binding, fasticc::ShortcutContext context,
+        fasticc::ShortcutAction action) const {
+        if (fasticc::ResolveConfiguredShortcut(settings_, binding) !=
+            fasticc::ShortcutAction::None) return {};
+        return fasticc::FixedShortcutFallback(binding, context) == action
+            ? ModeGuidanceShortcutLabel(binding) : std::wstring{};
+    }
+
+    void HideModeGuidanceHelpControl() {
+        // A hidden toolbar button must not retain keyboard focus when the mode,
+        // user preference or editor rail changes while help is selected.
+        if (modeHelpButton_ && GetFocus() == modeHelpButton_) SetFocus(hwnd_);
+        SetControlVisibleIfChanged(modeHelpButton_, false);
+        modeGuidanceScrollOffset_ = modeGuidanceScrollMaximum_ = 0.0f;
+    }
+
+    void AppendModeGuidanceViewportBindings(std::wstring& hint) const {
+        const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+            fasticc::ShortcutContext::Edit);
+        const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+            fasticc::ShortcutContext::Edit);
+        if (!fit.empty()) hint += L"\n" + fit + L" 适应";
+        if (!actual.empty()) hint += L"\n" + actual + L" 实际大小";
+    }
+
+    std::wstring BuildModeGuidanceText() const {
         std::wstring hint;
+        std::wstring title;
         if (IsCropMode()) {
-            hint = L"四角外拖动旋转 — Shift 吸附 15°\nEnter / 双击框内 确认裁剪\nCtrl+Z / Esc 清框 — 再按 Esc 退出";
+            title = L"裁剪";
+            hint = L"鼠标：拖动选区或四角外旋转；Shift 吸附 15°\n键盘：Enter / 框内双击确认；Esc 清除选框或退出";
         } else if (IsRedactMode()) {
-            hint = L"拖动批注区域 — 滚轮调笔刷大小（画笔工具）\n右键圈套 快速打码/OCR\nCtrl+Z 撤销上一笔 — Enter 确认 — Esc 退出";
+            title = L"打码";
+            hint = L"鼠标：选框、套索或画笔；画笔滚轮调大小\n右键圈选快速打码\n键盘：Ctrl+Z 撤销；Enter 确认；Esc 退出";
         } else if (IsSplitMode()) {
-            hint = L"单击加线 — 拖动调整 — 右键/Delete 删线\nCtrl+Z 撤销 — 0 适应 — 1 实际 — +/- 缩放\nEnter 导出 — Esc 退出";
+            title = L"分割";
+            hint = L"鼠标：单击加线、拖动调整、右键删线\n键盘：Delete 删线；Ctrl+Z 撤销；+/- 缩放\nEnter 导出；Esc 退出";
+            AppendModeGuidanceViewportBindings(hint);
         } else if (IsChromaMode()) {
-            hint = L"单击取色 — 移除/恢复可叠加 — Ctrl+Z 撤销\n0 适应 — 1 实际 — +/- 缩放\nEnter 应用 — Esc 撤销/退出";
+            title = L"抠像";
+            hint = L"鼠标：单击取色，叠加移除或恢复\n键盘：Ctrl+Z 撤销；+/- 缩放；Enter 应用\nEsc 撤销本次或退出";
+            AppendModeGuidanceViewportBindings(hint);
         } else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {
             // Compression review is deliberately a two-image, non-navigable
             // comparison. Its only inspection shortcut is the D hold preview.
-            hint = L"按住 D — 差异热力图";
+            title = L"压缩对比";
+            hint = L"键盘：按住 D 查看差异热力图";
         } else if (IsCompareVisualMode()) {
-            hint = L"按住 D 差异热力图 — H 隐藏信息 — I 同步取色 — F 文件浏览\n←/→ 切换图片 — Ctrl + ←/→ — 上一张原图组 / 下一张原图组\n0 全适应 — 1 当前实际大小 — +/- 缩放\nCtrl+V 粘贴到光标窗格 — Esc 退出";
-        }
-        if (hint.empty()) {
-            modeGuidanceRect_ = D2D1::RectF();
-            modeGuidanceTriggerRect_ = D2D1::RectF();
-            modeGuidancePopupRect_ = D2D1::RectF();
-            if (modeGuidanceStartedAt_ != 0u) {
-                modeGuidanceStartedAt_ = 0u;
-                modeGuidancePopupOpen_ = false;
-                modeGuidancePopupAnimating_ = false;
-                modeGuidancePopupAnimationStartedAt_ = 0u;
-                KillTimer(hwnd_, kModeGuidanceExpiryTimerId);
+            title = L"对比";
+            hint = L"鼠标：拖拽调整当前窗格\n键盘：按住 D 查看差异\n使用对比工具栏导航和切换原图组";
+            const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                fasticc::ShortcutContext::Compare);
+            const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                fasticc::ShortcutContext::Compare);
+            if (!fit.empty()) hint += L"\n" + fit + L" 适应当前窗格";
+            if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
+            hint += L"\nEsc 退出对比";
+        } else if (SequenceActive() || IsSequenceWorkspace()) {
+            title = L"序列帧";
+            hint = L"键盘：Space 播放/暂停；Home/End 首/末帧\n工具栏调整 FPS 或打开文件";
+            const auto previous = ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous,
+                fasticc::ShortcutContext::Sequence);
+            const auto next = ModeGuidanceBoundAction(fasticc::ShortcutAction::Next,
+                fasticc::ShortcutContext::Sequence);
+            if (!previous.empty()) hint += L"\n" + previous + L" 上一帧";
+            if (!next.empty()) hint += L" — " + next + L" 下一帧";
+            hint += L"\n通过序列工具栏的打开按钮选择文件 — Esc 退出";
+        } else if (pdfRuntime_.DocumentActive()) {
+            title = pdfRuntime_.PageSelectionActive() ? L"PDF 选页" : L"PDF 阅读";
+            hint = pdfRuntime_.PageSelectionActive()
+                ? L"全选 / 全不选 / 反选 — 选中页单独导出或发送 PS\nEnter 确认 — Esc 取消选页"
+                : L"工具栏上一页/下一页 — 查看与搜索 PDF 内容\n文本处理 / 内容识别 — 导出图像 / 发送 PS\nEsc 退出";
+            if (!pdfRuntime_.PageSelectionActive()) {
+                const auto fit = ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit,
+                    fasticc::ShortcutContext::Pdf);
+                const auto actual = ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual,
+                    fasticc::ShortcutContext::Pdf);
+                if (!fit.empty()) hint += L"\n" + fit + L" 适应窗口";
+                if (!actual.empty()) hint += L" — " + actual + L" 实际大小";
             }
-            return;
+        } else if (FullEditorVisible()) {
+            title = L"完整编辑";
+            hint = L"鼠标：左侧选工具、右侧调参数；历史面板撤销/重做\n文件菜单保存或保存副本\n键盘：Esc 按编辑状态取消或退出";
+        } else if (workspaceMode_ == WorkspaceMode::Normal) {
+            title = L"浏览";
+            const wchar_t* wheel = settings_.wheelBehavior == 1
+                ? L"滚轮切换图片" : (settings_.wheelBehavior == 2 ? L"滚轮长图滚动" : L"滚轮缩放");
+            hint = std::wstring(L"鼠标：拖拽漫游 / ") + wheel + L"\n键盘：";
+            const auto append = [&hint](const std::wstring& binding, const wchar_t* action) {
+                if (!binding.empty()) {
+                    hint += L"\n" + binding + L" " + action;
+                }
+            };
+            const auto context = fasticc::ShortcutContext::Normal;
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Previous, context), L"上一张");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Next, context), L"下一张");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fit, context), L"适应窗口");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Actual, context), L"实际大小");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Fullscreen, context), L"全屏");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Open, context), L"打开");
+            if (CurrentOperationGate().CanCommit().allowed)
+                append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Save, context), L"保存");
+            append(ModeGuidanceBoundAction(fasticc::ShortcutAction::Copy, context), L"复制");
+            append(ModeGuidanceFixedAction(fasticc::MakeShortcutBinding('C'), context,
+                fasticc::ShortcutAction::QuickCrop), L"快速裁剪");
+            hint += L"\n启用右键手势时可从单图进入对比";
         }
 
-        if (modeGuidanceStartedAt_ == 0u) {
-            modeGuidanceStartedAt_ = GetTickCount64();
-            ArmModeGuidanceExpiryTimer();
+        return hint.empty() ? std::wstring{} : title + L"\n" + hint;
+    }
+
+    void DrawModeGuidanceOverlay() {
+        if (!renderTarget_ || !timelineTextFormat_ || !dwriteFactory_) {
+            HideModeGuidanceHelpControl();
+            modeGuidanceRect_ = modeGuidanceTriggerRect_ = modeGuidancePopupRect_ = D2D1::RectF();
+            return;
         }
-        const ULONGLONG elapsed = GetTickCount64() - modeGuidanceStartedAt_;
-        if (elapsed >= kModeGuidanceLifetimeMs) {
+        if (!settings_.showModeHelpButton) {
+            HideModeGuidanceHelpControl();
             modeGuidanceRect_ = D2D1::RectF();
             modeGuidanceTriggerRect_ = D2D1::RectF();
             modeGuidancePopupRect_ = D2D1::RectF();
@@ -30650,16 +30791,50 @@ void RefreshUiFeedbackTicker() {
             return;
         }
 
+        // Exclude QuickOverlay, native PSD/AI, AdvancedPreview, and OCR split from manual guidance in round 1
+        if (AiElementEditActive() || PsdQuickEditActive() ||
+            ocrOverlay_.UsesSplitWorkspace() ||
+            ActiveWorkspaceSurface() == WorkspaceSurface::AdvancedPreview ||
+            advancedPreviewHost_.AdvancedActive() || advancedPreviewHost_.Browse2DActive() ||
+            (editWorkspaceRuntime_.Active() && !FullEditorVisible())) {
+            HideModeGuidanceHelpControl();
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            modeGuidancePopupOpen_ = false;
+            modeGuidancePopupAnimating_ = false;
+            return;
+        }
+
+        const std::wstring hint = BuildModeGuidanceText();
+
+        if (hint.empty()) {
+            HideModeGuidanceHelpControl();
+            modeGuidanceRect_ = D2D1::RectF();
+            modeGuidanceTriggerRect_ = D2D1::RectF();
+            modeGuidancePopupRect_ = D2D1::RectF();
+            modeGuidancePopupOpen_ = false;
+            modeGuidancePopupAnimating_ = false;
+            return;
+        }
+
+        modeGuidanceStartedAt_ = 1u;
         const RECT viewport = OverlaySafeViewportRect();
         const float padH = UiF(11.0f);
         const float padV = UiF(6.0f);
         const float horizontalMargin = UiF(10.0f);
-        const float availableWidth = std::max(UiF(1.0f),
+        const float viewportWidth = std::max(UiF(1.0f),
             static_cast<float>(viewport.right - viewport.left) - horizontalMargin * 2.0f - UiF(26.0f));
+        const float canvasWidth = FullEditorVisible()
+            ? CurrentEditorShellLayout().safeCanvas.right -
+                EditorToolRailAnimatedRect().right - UiF(14.0f)
+            : viewportWidth;
+        const float availableWidth = std::max(UiF(1.0f), std::min(viewportWidth, canvasWidth));
         IDWriteTextLayout* layout = nullptr;
         if (FAILED(dwriteFactory_->CreateTextLayout(
                 hint.c_str(), static_cast<UINT32>(hint.size()), timelineTextFormat_,
-                std::min(UiF(520.0f), availableWidth), UiF(140.0f), &layout)) || !layout) return;
+                std::max(UiF(1.0f), std::min(UiF(520.0f), availableWidth) - padH * 2.0f),
+                UiF(10000.0f), &layout)) || !layout) return;
         layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         DWRITE_TEXT_METRICS metrics{};
@@ -30668,42 +30843,119 @@ void RefreshUiFeedbackTicker() {
         const float width = std::min(
             std::max(metrics.width, metrics.widthIncludingTrailingWhitespace) + padH * 2.0f,
             availableWidth);
-        const float height = std::max(UiF(28.0f), metrics.height + padV * 2.0f);
+        const auto panelForHeight = FullEditorVisible() ? D2D1::RectF() : ToolbarPanelRect();
+        const float popupBottom = FullEditorVisible()
+            ? static_cast<float>(viewport.bottom) - UiF(6.0f)
+            : std::min(static_cast<float>(viewport.bottom) - UiF(6.0f), panelForHeight.top - UiF(6.0f));
+        const float maxPopupHeight = std::max(UiF(28.0f),
+            popupBottom - static_cast<float>(viewport.top) - UiF(6.0f));
+        const float height = std::min(maxPopupHeight,
+            std::max(UiF(28.0f), metrics.height + padV * 2.0f));
         layout->SetMaxWidth(std::max(UiF(1.0f), width - padH * 2.0f));
-        layout->SetMaxHeight(std::max(UiF(1.0f), height - padV * 2.0f));
 
         const float diameter = UiF(22.0f);
-        const float triggerLeft = static_cast<float>(viewport.left) + horizontalMargin;
-        const float triggerBottom = static_cast<float>(viewport.bottom) - UiF(10.0f);
-        modeGuidanceTriggerRect_ = D2D1::RectF(
-            triggerLeft, triggerBottom - diameter, triggerLeft + diameter, triggerBottom);
+        D2D1_POINT_2F anchor{};
+        D2D1_RECT_F finalPopupRect{};
 
+        if (FullEditorVisible()) {
+            const D2D1_RECT_F rail = EditorToolRailAnimatedRect();
+            if (rail.right <= rail.left || rail.bottom <= rail.top) {
+                HideModeGuidanceHelpControl();
+                SafeRelease(layout);
+                return;
+            }
+            const float toolButtonH = UiF(static_cast<float>(qiewer::editorshell::kToolButtonHeight));
+            const float btnGap = UiF(static_cast<float>(kButtonGap));
+            const float triggerLeft = rail.left + (rail.right - rail.left - UiF(40.0f)) * 0.5f;
+            const float triggerTop = rail.top + UiF(5.0f) + 5.0f * (toolButtonH + btnGap) + UiF(8.0f);
+            modeGuidanceTriggerRect_ = D2D1::RectF(
+                triggerLeft, triggerTop, triggerLeft + UiF(40.0f), triggerTop + diameter);
+            anchor = D2D1::Point2F(rail.right + UiF(8.0f), triggerTop);
+            const auto canvas = CurrentEditorShellLayout().safeCanvas;
+            const float canvasRight = std::max(anchor.x + UiF(1.0f),
+                std::min(canvas.right, static_cast<float>(viewport.right)) - UiF(6.0f));
+            const float visibleWidth = std::min(width, std::max(UiF(1.0f), canvasRight - anchor.x));
+            const float left = std::min(anchor.x, canvasRight - visibleWidth);
+            const float top = std::clamp(anchor.y, static_cast<float>(viewport.top) + UiF(6.0f),
+                std::max(static_cast<float>(viewport.top) + UiF(6.0f),
+                    static_cast<float>(viewport.bottom) - height - UiF(6.0f)));
+            layout->SetMaxWidth(std::max(UiF(1.0f), visibleWidth - padH * 2.0f));
+            finalPopupRect = D2D1::RectF(left, top, left + visibleWidth, top + height);
+        } else {
+            const D2D1_RECT_F panel = ToolbarPanelRect();
+            if (panel.right <= panel.left || panel.bottom <= panel.top) {
+                HideModeGuidanceHelpControl();
+                SafeRelease(layout);
+                return;
+            }
+            RECT helpRect{};
+            if (!modeHelpButton_ || !GetWindowRect(modeHelpButton_, &helpRect)) {
+                SafeRelease(layout);
+                return;
+            }
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&helpRect), 2);
+            modeGuidanceTriggerRect_ = D2D1::RectF(
+                static_cast<float>(helpRect.left), static_cast<float>(helpRect.top),
+                static_cast<float>(helpRect.right), static_cast<float>(helpRect.bottom));
+            anchor = D2D1::Point2F(modeGuidanceTriggerRect_.left, panel.top - UiF(6.0f));
+            const float left = std::clamp(anchor.x, static_cast<float>(viewport.left) + UiF(6.0f),
+                std::max(static_cast<float>(viewport.left) + UiF(6.0f),
+                    static_cast<float>(viewport.right) - width - UiF(6.0f)));
+            const float bottom = std::max(static_cast<float>(viewport.top) + height + UiF(6.0f),
+                std::min(anchor.y, static_cast<float>(viewport.bottom) - UiF(6.0f)));
+            finalPopupRect = D2D1::RectF(left, bottom - height, left + width, bottom);
+        }
+
+        // Measure again at the final width. Keep the full layout under the
+        // viewport clip; overflowing content scrolls instead of being discarded.
+        layout->GetMetrics(&metrics);
+        modeGuidanceScrollMaximum_ = std::max(0.0f, metrics.height + padV * 2.0f - height);
+        modeGuidanceScrollOffset_ = std::clamp(modeGuidanceScrollOffset_, 0.0f, modeGuidanceScrollMaximum_);
+        const auto titleEnd = hint.find(L'\n');
+        layout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_RANGE{0u, static_cast<UINT32>(titleEnd == std::wstring::npos ? hint.size() : titleEnd)});
         const float progress = ModeGuidancePopupProgress();
-        const D2D1_POINT_2F anchor = D2D1::Point2F(
-            modeGuidanceTriggerRect_.right + UiF(4.0f), modeGuidanceTriggerRect_.top - UiF(4.0f));
-        const D2D1_RECT_F finalPopupRect = D2D1::RectF(
-            anchor.x, anchor.y - height, anchor.x + width, anchor.y);
-        const D2D1_RECT_F rect = D2D1::RectF(
-            anchor.x, anchor.y - height * progress,
-            anchor.x + width * progress, anchor.y);
+        const D2D1_RECT_F rect = FullEditorVisible()
+            ? D2D1::RectF(finalPopupRect.left, finalPopupRect.top,
+                finalPopupRect.left + (finalPopupRect.right - finalPopupRect.left) * progress,
+                finalPopupRect.top + height * progress)
+            : D2D1::RectF(finalPopupRect.left, finalPopupRect.bottom - height * progress,
+                finalPopupRect.left + width * progress, finalPopupRect.bottom);
+        // Real WS_TABSTOP control: accessible name and Enter/Space activation.
+        if (modeHelpButton_ && FullEditorVisible()) {
+            MoveControlIfChanged(modeHelpButton_,
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.left)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.top)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.right -
+                    modeGuidanceTriggerRect_.left)),
+                static_cast<int>(std::lround(modeGuidanceTriggerRect_.bottom -
+                    modeGuidanceTriggerRect_.top)));
+            const bool visible = startupControlsVisible_ &&
+                !toolbarSuppressedForLiveWindowResize_ &&
+                (!FullEditorVisible() || (editWorkspacePresentationReady_ &&
+                    !editWorkspaceExitVisualActive_));
+            SetControlVisibleIfChanged(modeHelpButton_, visible);
+        }
         modeGuidancePopupRect_ = progress > 0.001f ? rect : D2D1::RectF();
         modeGuidanceRect_ = D2D1::RectF(
             modeGuidanceTriggerRect_.left,
             std::min(modeGuidanceTriggerRect_.top, finalPopupRect.top),
             std::max(modeGuidanceTriggerRect_.right, finalPopupRect.right),
-            modeGuidanceTriggerRect_.bottom);
+            std::max(modeGuidanceTriggerRect_.bottom, finalPopupRect.bottom));
 
         ID2D1SolidColorBrush* triggerBackground = GetCachedSolidColorBrush(
-            D2D1::ColorF(1.0f, 0.36f, 0.0f, 1.0f));
+            modeGuidancePopupOpen_
+                ? D2D1::ColorF(0.85f, 0.45f, 0.15f, 1.0f)
+                : D2D1::ColorF(1.0f, 0.55f, 0.20f, 0.85f));
         ID2D1SolidColorBrush* triggerText = GetCachedSolidColorBrush(
             D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
-        if (triggerBackground) renderTarget_->FillEllipse(
+        if (!modeHelpButton_ && triggerBackground) renderTarget_->FillEllipse(
             D2D1::Ellipse(
                 D2D1::Point2F((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f,
                     (modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f),
                 diameter * 0.5f, diameter * 0.5f),
             triggerBackground);
-        if (triggerText) {
+        if (triggerText && !modeHelpButton_) {
             const wchar_t question[] = L"?";
             timelineTextFormat_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             timelineTextFormat_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -30721,7 +30973,7 @@ void RefreshUiFeedbackTicker() {
         ID2D1SolidColorBrush* background = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(0.08f, 0.08f, 0.08f, 1.0f), progress * 0.95f);
         ID2D1SolidColorBrush* border = GetCachedSolidColorBrushWithOpacity(
-            D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), progress * 0.16f);
+            D2D1::ColorF(1.0f, 0.65f, 0.25f, 1.0f), progress * 0.35f);
         ID2D1SolidColorBrush* text = GetCachedSolidColorBrushWithOpacity(
             D2D1::ColorF(0.96f, 0.96f, 0.96f, 1.0f), progress * 0.96f);
         renderTarget_->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -30735,7 +30987,8 @@ void RefreshUiFeedbackTicker() {
         }
         if (text) {
             renderTarget_->DrawTextLayout(
-                D2D1::Point2F(finalPopupRect.left + padH, finalPopupRect.top + padV),
+                D2D1::Point2F(finalPopupRect.left + padH,
+                    finalPopupRect.top + padV - modeGuidanceScrollOffset_),
                 layout, text, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         renderTarget_->PopAxisAlignedClip();
@@ -31944,6 +32197,7 @@ void RefreshUiFeedbackTicker() {
         ctx.isPdfTextEntryFocused = ctx.isTextEntryFocused &&
             (GetFocus() == pdfSearchEdit_ || GetFocus() == pdfPageEdit_);
         ctx.contextPopupVisible = contextPopupWindow_ && IsWindowVisible(contextPopupWindow_);
+        ctx.modeGuidancePopupVisible = modeGuidancePopupOpen_ || modeGuidancePopupAnimating_;
 
         ctx.ocrBoxSelectionActive = ocrBoxSelectionActive_;
         ctx.colorSamplerActive = colorSamplerActive_;
@@ -32035,6 +32289,8 @@ void RefreshUiFeedbackTicker() {
             case fasticc::EscapeActionTarget::ImeCancel: return true;
             case fasticc::EscapeActionTarget::ContextPopup:
                 CloseContextPopup(); return true;
+            case fasticc::EscapeActionTarget::ModeGuidancePopup:
+                CloseModeGuidancePopup(); return true;
             case fasticc::EscapeActionTarget::OcrBoxSelection:
                 if (ocrBoxDragging_) EndPointerInteraction();
                 ocrBoxSelectionActive_ = false;
@@ -32619,9 +32875,27 @@ void RefreshUiFeedbackTicker() {
 
     void HandleKey(WPARAM key) {
         const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (key == VK_TAB && !control && (GetKeyState(VK_MENU) & 0x8000) == 0 &&
+            modeHelpButton_ && IsWindowVisible(modeHelpButton_) &&
+            GetFocus() == hwnd_) {
+            SetFocus(modeHelpButton_);
+            return;
+        }
         const auto routeOwner = fasticc::ResolveKeyRoute(
             BuildCurrentKeyRouteContext(), static_cast<unsigned int>(key), control);
         if (routeOwner == fasticc::KeyRouteOwner::Ignore) return;
+        // F1 opens manual guidance only if the user has not bound F1 to
+        // another action. Text, IME, and context popup routing retain priority.
+        if (key == VK_F1 && settings_.showModeHelpButton &&
+            routeOwner != fasticc::KeyRouteOwner::TextEntry &&
+            routeOwner != fasticc::KeyRouteOwner::ContextPopup &&
+            fasticc::ResolveConfiguredShortcut(settings_, CurrentShortcutBinding(key)) ==
+                fasticc::ShortcutAction::None &&
+            modeGuidanceTriggerRect_.right > modeGuidanceTriggerRect_.left) {
+            const int hx = static_cast<int>((modeGuidanceTriggerRect_.left + modeGuidanceTriggerRect_.right) * 0.5f);
+            const int hy = static_cast<int>((modeGuidanceTriggerRect_.top + modeGuidanceTriggerRect_.bottom) * 0.5f);
+            if (HandleModeGuidanceClick(hx, hy)) return;
+        }
         if (routeOwner == fasticc::KeyRouteOwner::CompareMode ||
             routeOwner == fasticc::KeyRouteOwner::CompressionCompareMode) {
             POINT pointer{};
@@ -32889,10 +33163,18 @@ void RefreshUiFeedbackTicker() {
             hwnd_,
             instance_,
             settings_,
-            focus);
+            focus,
+            focus != fasticc::OcrConfigFocus::None
+                ? fasticc::SettingsSection::EditingOcr
+                : fasticc::SettingsSection::General);
         settingsDialogOpen_ = false;
         SetToolbarAutoHideStateImmediate(restoreToolbarHidden, false);
         ApplyDeferredEditorDetection();
+        if (result.accepted) {
+            if (!settings_.showModeHelpButton) {
+                CloseModeGuidancePopup();
+            }
+        }
         if (!result.accepted && !result.clearMemoryCache) {
             return;
         }
@@ -33541,6 +33823,7 @@ void RefreshUiFeedbackTicker() {
             if (!replaceReason.empty()) ShowToast(replaceReason);
             return;
         }
+        CloseModeGuidancePopup();
         folderBrowse_.SetDirectoryOrderSource(followDirectoryExplorer);
         if (followDirectoryExplorer) folderBrowse_.SetOrderSource(0u);
         CancelEditWorkspacePreparation();
@@ -34309,6 +34592,7 @@ void RefreshUiFeedbackTicker() {
 
     void ResetViewForNewImage(bool forceFastBrowseFit = false) {
         ResetOverscrollRuntime(false);
+        ResetBrowseWheelZoomGroup();
         CancelPendingForegroundPresentation();
         deferredBrowseViewReset_ = false;
         deferredBrowseForceFit_ = false;
@@ -39124,6 +39408,7 @@ void RefreshUiFeedbackTicker() {
         CancelPendingForegroundPresentation();
         CancelEditWorkspacePreparation();
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+        ResetBrowseWheelZoomGroup();
         KillTimer(hwnd_, kBrowseGpuHotRingWarmTimerId);
         KillTimer(hwnd_, kBrowseExpandedPrefetchTimerId);
         CancelPendingFullUpgrade();
@@ -39708,6 +39993,7 @@ void RefreshUiFeedbackTicker() {
         }
         if (!CurrentOperationGate().CanNavigate().allowed) return;
         if (files_.empty() || direction == 0) return;
+        CloseModeGuidancePopup();
         // PDF and 3D are standalone single-file viewers. Folder navigation belongs
         // to the 2D image chain only; standalone viewers are entered explicitly in
         // their own Qiewer windows and never participate in Next/Previous.
@@ -39887,6 +40173,7 @@ void RefreshUiFeedbackTicker() {
             BrowseContentKindForPath(files_[index]) != BrowseContentKind::Image2D) return;
         if (DeferToolbarRotationNavigation(index)) return;
         if (index == currentIndex_) return;
+        CloseModeGuidancePopup();
         const int navigationDirection = index > currentIndex_ ? 1 : -1;
         if (!ConfirmSaveOrDiscardEdits()) return;
         ClearDirectCompareRecall();
@@ -41517,10 +41804,30 @@ void RefreshUiFeedbackTicker() {
         SetTimer(hwnd_, kZoomDetailDebounceTimerId, delayMs, nullptr);
     }
 
-    void StartSmoothZoom(short wheelDelta, POINT anchorScreen) {
+    void ResetBrowseWheelZoomGroup() noexcept {
+        browseWheelZoomGroupActive_ = false;
+        browseWheelZoomGroupLastInputAt_ = 0u;
+    }
+
+    void StartSmoothZoom(short wheelDelta, POINT anchorScreen, bool retainBrowseWheelAnchor = false) {
         if (CaptureControlledInputAction(L"Zoom")) return;
-        if (!currentImage_ || !bitmap_ || wheelDelta == 0) return;
+        if (wheelDelta == 0) return;
+        if (!currentImage_ || !bitmap_) {
+            ResetBrowseWheelZoomGroup();
+            return;
+        }
+        const ULONGLONG now = GetTickCount64();
+        const bool continuingBrowseWheelGroup = retainBrowseWheelAnchor &&
+            browseWheelZoomGroupActive_ && browseWheelZoomGroupLastInputAt_ != 0u &&
+            now >= browseWheelZoomGroupLastInputAt_ &&
+            now - browseWheelZoomGroupLastInputAt_ < kBrowseWheelZoomGroupGapMs;
+        if (!retainBrowseWheelAnchor) ResetBrowseWheelZoomGroup();
+        else {
+            browseWheelZoomGroupActive_ = true;
+            browseWheelZoomGroupLastInputAt_ = now;
+        }
         HideToolbarForViewportTransform();
+        const bool wasSmoothZoomAnimating = zoomAnimating_ && !zoomEaseInOut_;
         zoomEaseInOut_ = false;
         imageLoad_.ClearRawActualSizeUpgrade();
         // Wheel input owns only the transform. Keep an already-sharp raster and
@@ -41530,12 +41837,15 @@ void RefreshUiFeedbackTicker() {
         // retain the current/in-flight quality result, including RAW.
         PauseSpeculativePrefetchForViewportInteraction();
 
-        const RECT viewport = fitMode_ ? ImageFitViewportRect() : ImageCanvasRect();
-        anchorScreen.x = std::clamp(anchorScreen.x, viewport.left, viewport.right);
-        anchorScreen.y = std::clamp(anchorScreen.y, viewport.top, viewport.bottom);
-        const D2D1_POINT_2F anchorImage = ScreenToImagePointForZoom(
-            static_cast<float>(anchorScreen.x),
-            static_cast<float>(anchorScreen.y));
+        D2D1_POINT_2F anchorImage{};
+        if (!continuingBrowseWheelGroup) {
+            const RECT viewport = fitMode_ ? ImageFitViewportRect() : ImageCanvasRect();
+            anchorScreen.x = std::clamp(anchorScreen.x, viewport.left, viewport.right);
+            anchorScreen.y = std::clamp(anchorScreen.y, viewport.top, viewport.bottom);
+            anchorImage = ScreenToImagePointForZoom(
+                static_cast<float>(anchorScreen.x),
+                static_cast<float>(anchorScreen.y));
+        }
         const float currentScale = CurrentScale();
         if (fitMode_) {
             actualZoom_ = currentScale;
@@ -41549,17 +41859,26 @@ void RefreshUiFeedbackTicker() {
         // One wheel notch is about 17% now: roughly 30% stronger than the previous step.
         const float factor = std::pow(1.17f, wheelNotches);
         zoomTarget_ = std::clamp(base * factor, 0.01f, 64.0f);
-        if (zoomAnimating_) {
+        if (zoomAnimating_ || continuingBrowseWheelGroup) {
             ArmZoomDetailDebounce(70u);
         } else {
             RequestZoomDetailForTarget(zoomTarget_);
         }
-        zoomAnchorImage_ = anchorImage;
-        zoomAnchorScreen_ = D2D1::Point2F(
-            static_cast<float>(anchorScreen.x),
-            static_cast<float>(anchorScreen.y));
+        if (!continuingBrowseWheelGroup) {
+            zoomAnchorImage_ = anchorImage;
+            zoomAnchorScreen_ = D2D1::Point2F(
+                static_cast<float>(anchorScreen.x),
+                static_cast<float>(anchorScreen.y));
+        }
+        // Retarget an already running browse-wheel zoom without restarting its
+        // frame clock.  An interrupted ease animation still starts a fresh clock
+        // so its old timing cannot produce a catch-up jump on the first wheel
+        // tick. Other StartSmoothZoom callers retain their existing per-action
+        // clock reset semantics.
+        if (!retainBrowseWheelAnchor || !wasSmoothZoomAnimating || zoomLastQpc_ == 0) {
+            zoomLastQpc_ = fasticc::QueryPerformanceTicks();
+        }
         zoomAnimating_ = true;
-        zoomLastQpc_ = fasticc::QueryPerformanceTicks();
         bool wakeSourceReady = true;
         if (zoomUsingFallbackTimer_) {
             wakeSourceReady = SetTimer(hwnd_, kZoomTimerId, UiAnimationTickMs(), nullptr) != 0u;
@@ -41898,6 +42217,7 @@ void RefreshUiFeedbackTicker() {
         float durationMs = 135.0f) {
         if (!currentImage_ || !bitmap_) return;
         PauseSpeculativePrefetchForViewportInteraction();
+        ResetBrowseWheelZoomGroup();
         StopSmoothZoomTicker();
         if (!settings_.uiAnimations) {
             zoomAnimating_ = false;
@@ -41953,6 +42273,7 @@ void RefreshUiFeedbackTicker() {
 
     void SetFitMode() {
         if (CaptureControlledInputAction(L"Fit")) return;
+        ResetBrowseWheelZoomGroup();
         ResetOverscrollRuntime(false);
         KillTimer(hwnd_, kZoomDetailDebounceTimerId);
         // Fit changes only the view transform. Keep any current/in-flight RAW
@@ -42003,6 +42324,7 @@ void RefreshUiFeedbackTicker() {
         // Toggling Fit/100% is presentation-only. Do not demote or cancel RAW
         // native work; an already-ready/in-flight result is reusable at either view.
         PauseSpeculativePrefetchForViewportInteraction();
+        ResetBrowseWheelZoomGroup();
         StopSmoothZoomTicker();
         zoomAnimating_ = false;
         zoomEaseInOut_ = false;
@@ -43173,7 +43495,6 @@ void RefreshUiFeedbackTicker() {
 
     void HandleLeftButtonDown(int x, int y) {
         SetFocus(hwnd_);
-        if (HandleModeGuidanceClick(x, y)) return;
         if (HandleCurrentImageInfoClick(x, y)) return;
         if (HandleRunningImagePanelLeftButtonDown(x, y)) return;
         if (HandleTemporaryGroupLeftButtonDown(x, y)) return;
@@ -43295,6 +43616,7 @@ void RefreshUiFeedbackTicker() {
             // Panning never invalidates decoded pixels, including RAW Full. Keep
             // the decode/result and only restart the stable presentation window.
             PauseSpeculativePrefetchForViewportInteraction();
+            ResetBrowseWheelZoomGroup();
             StopSmoothZoomTicker();
             zoomAnimating_ = false;
             panning_ = true;
@@ -61759,6 +62081,8 @@ private:
     float zoomAnimTargetPanY_ = 0.0f;
     float zoomAnimDurationMs_ = 145.0f;
     uint64_t zoomAnimStartTimeMs_ = 0u;
+    bool browseWheelZoomGroupActive_ = false;
+    ULONGLONG browseWheelZoomGroupLastInputAt_ = 0u;
     D2D1_POINT_2F zoomAnchorImage_{};
     D2D1_POINT_2F zoomAnchorScreen_{};
     std::int64_t imageReadyQpc_ = 0;
@@ -62090,6 +62414,10 @@ private:
     int pbrExportJpegQuality_ = 90;
     HWND sequencePlayButton_ = nullptr;
     HWND sequenceLoopButton_ = nullptr;
+    HWND modeHelpButton_ = nullptr;
+    HWND modeHelpConsumedMouseButton_ = nullptr;
+    bool modeGuidanceConsumedMainMouseDown_ = false;
+    bool modeGuidanceConsumedRightMouseDown_ = false;
     HWND settingsButton_ = nullptr;
     HWND frameEdit_ = nullptr;
     HWND frameTotalLabel_ = nullptr;
@@ -62290,6 +62618,8 @@ private:
     D2D1_RECT_F modeGuidanceRect_{};
     D2D1_RECT_F modeGuidanceTriggerRect_{};
     D2D1_RECT_F modeGuidancePopupRect_{};
+    float modeGuidanceScrollOffset_ = 0.0f;
+    float modeGuidanceScrollMaximum_ = 0.0f;
     EditOutputKind editOutputKind_ = EditOutputKind::General;
     std::deque<EditSnapshot> undoStack_;
     std::deque<EditSnapshot> redoStack_;

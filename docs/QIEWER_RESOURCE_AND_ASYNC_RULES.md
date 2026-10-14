@@ -5,7 +5,21 @@ native GDI with a short-lived supersampled surface for antialiasing, so image
 workers using the existing GDI+ decoder fallback cannot serialize toolbar
 painting through GDI+. The temporary DC, bitmap, pen and brush remain local to
 the paint call and are released before it returns; this does not introduce a
-cache or change decoder, budget or shutdown ownership.
+cache or change decoder, budget or shutdown ownership. Toolbar and common
+editor-rail glyphs use the checked-in Lucide SVGs compiled into immutable native
+path commands. The presentation adapter rounds coordinates after supersampling;
+the caller still owns DPI, button state and placement. SVG compilation is an
+offline development operation, never paint-time I/O or decoder work.
+
+Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
+by less than 180 ms retain the first image/screen anchor and accumulate the
+existing target scale; retargeting a running wheel animation retains its QPC
+frame clock. A pause starts a new anchor. Navigation, workspace changes, pan,
+resize, Fit/Actual and shutdown retire the group; PDF, Compare and other workspace
+paths keep their existing input semantics. This state neither increments a
+generation nor owns decoded pixels. Detail requests continue through the existing
+70 ms debounce and load/runtime request-currentness checks; superseded, failed
+and shutdown work remains retired by those owners.
 
 Status: **Current**.
 

@@ -56,10 +56,14 @@ assert custom_dialog.index('BeginCompressionCompareTransition(sourcePath, curren
        custom_dialog.index('ShowCustomCompressionDialog'), \
     'custom compression must reserve the original-left/result-right layout before its settings dialog opens'
 
-guidance = section('void DrawModeGuidance', 'void HandleKeyUp')
-compression_hint = guidance[guidance.index('workspaceMode_ == WorkspaceMode::CompressionCompare'):]
-assert 'hint = L"按住 D — 差异热力图";' in compression_hint, 'compression hint must retain only D'
-assert 'I — 同步取色' not in compression_hint.split('} else if (IsCompareVisualMode())', 1)[0], \
+guidance = section('std::wstring BuildModeGuidanceText() const', 'void DrawModeGuidanceOverlay()')
+compression_start = guidance.index('} else if (workspaceMode_ == WorkspaceMode::CompressionCompare) {')
+compression_end = guidance.index('} else if (IsCompareVisualMode())', compression_start)
+compression_hint = guidance[compression_start:compression_end]
+assert 'title = L"压缩对比";' in compression_hint and \
+       'hint = L"键盘：按住 D 查看差异热力图";' in compression_hint, \
+    'compression hint must retain only D'
+assert 'I — 同步取色' not in compression_hint, \
     'compression hint must not offer compare-only sampler guidance'
 
 pan = section('void HandleLeftButtonDown', 'void HandleMouseMove')

@@ -173,3 +173,8 @@
 - `.gitattributes` 的 `*.bat text eol=crlf` 要求 Git blob 保存 LF，Windows 工作文件使用 CRLF。已提交的 CRLF blob 可在 checkout/刷新文件状态后被 Git 的 clean 转换判为修改，导致正确 SHA 的干净 Runner checkout 仍报 tracked dirty。
 - 已在未改字节的本地 BAT 上刷新时间戳复现：`git ls-files --eol` 显示 `i/crlf w/crlf attr/text eol=crlf`，随后 status 为 modified。仅对具体文件执行 `git add --renormalize -- <file>`，确认 `i/lf w/crlf`，并用忽略行尾差异的 diff 证明命令内容未变。
 - 提交规范化后的 blob，再验证 checkout 清洁和原 CI；不能删除 dirty 检查、忽略 BAT 的真实修改或修改 Runner 系统配置。
+
+## 已踩坑 17：全新 CMake cache 未登记条件测试
+
+- 当前顶层使用 `enable_testing()`，部分既有 Python 契约另以 `BUILD_TESTING AND Python3_Interpreter_FOUND` 登记；`enable_testing()` 不会定义 `BUILD_TESTING`。本地 cache 中该值为 ON，而全新 Runner configure 未传该值，导致同一候选本地 Full 156 项、CI 仅 149 项，且 CI 仍为成功。
+- CI 的 Release configure 显式传入 `-DBUILD_TESTING=ON`，与本地完整验证配置一致。比较实际 CTest 名称和日志确认全部既有测试登记；不能只凭 Job 绿色推定条件测试已执行。

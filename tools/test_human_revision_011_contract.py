@@ -144,7 +144,9 @@ require('next.scale = 1.0;' in confirm_crop and 'ReadCropScaleFactor' not in con
         'Direct/Edit Crop must be fixed 1x after Output Scale was removed from the UI')
 
 # Crop top-row first frame: explicit actions, dropdown affordance, panel-coloured native edits, stable z-order.
-require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in MAIN,
+require('cropAspectButton_ = CreateOwnerButton(L"自由"' in MAIN and
+        'case kButtonCropAspectMenu: icon = Icon::ChevronDown;' in MAIN and
+        'DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);' in MAIN,
         'Free crop aspect needs a dropdown affordance')
 require('editorCropConfirmButton_ = CreateOwnerButton(L"确认"' in MAIN and
         'editorCropCancelButton_ = CreateOwnerButton(L"取消"' in MAIN,

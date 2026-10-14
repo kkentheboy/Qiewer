@@ -134,6 +134,198 @@
             }
         }
         normal();
+
+        // Browse wheel zoom is deliberately exercised through the production
+        // WndProc path.  Keep the controlled action sink out of the way for
+        // these viewport-only messages, but retain the existing suite seam and
+        // restore every view-owned fixture before the next input cases.
+        {
+            const bool priorCapture = controlledInputCapture_;
+            const bool priorToolbarAutoHide = settings_.toolbarAutoHideEnabled;
+            const bool priorCurrentMatchesSource = currentImageMatchesSource_;
+            const bool priorFitMode = fitMode_;
+            const float priorActualZoom = actualZoom_;
+            const float priorZoomTarget = zoomTarget_;
+            const float priorPanX = panX_;
+            const float priorPanY = panY_;
+            const D2D1_POINT_2F priorZoomAnchorImage = zoomAnchorImage_;
+            const D2D1_POINT_2F priorZoomAnchorScreen = zoomAnchorScreen_;
+            const RECT canvas = ImageCanvasRect();
+            const bool fixtureReady = currentImage_ && bitmap_ &&
+                canvas.right - canvas.left > 32 && canvas.bottom - canvas.top > 32 &&
+                !zoomAnimating_ && !zoomEaseInOut_;
+            check(fixtureReady, L"browse wheel zoom fixture has a settled canvas");
+            if (fixtureReady) {
+                controlledInputCapture_ = false;
+                settings_.wheelBehavior = 0;
+                settings_.toolbarAutoHideEnabled = false;
+                normalThumbnailBrowserState_.visible = false;
+                normalThumbnailBrowserState_.closing = false;
+                modeGuidancePopupOpen_ = false;
+                modeGuidancePopupAnimating_ = false;
+                modeGuidancePopupRect_ = D2D1::RectF();
+                modeGuidanceTriggerRect_ = D2D1::RectF();
+                fitMode_ = false;
+                actualZoom_ = 1.0f;
+                zoomTarget_ = 1.0f;
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+                currentImageMatchesSource_ = false;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+                KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+                ResetBrowseWheelZoomGroup();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+
+                const int canvasWidth = canvas.right - canvas.left;
+                const int canvasHeight = canvas.bottom - canvas.top;
+                const POINT firstClient{
+                    canvas.left + canvasWidth / 3,
+                    canvas.top + canvasHeight / 3};
+                const POINT secondClient{
+                    canvas.left + (canvasWidth * 2) / 3,
+                    canvas.top + canvasHeight / 3};
+                const POINT timeoutClient{
+                    canvas.left + canvasWidth / 2,
+                    canvas.top + (canvasHeight * 2) / 3};
+                const auto wheelAt = [&](POINT client, short delta) {
+                    POINT screen = client;
+                    ClientToScreen(hwnd_, &screen);
+                    SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                        MAKEWPARAM(0, static_cast<WORD>(delta)),
+                        MAKELPARAM(screen.x, screen.y));
+                };
+
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                const D2D1_POINT_2F firstAnchorImage = zoomAnchorImage_;
+                const D2D1_POINT_2F firstAnchorScreen = zoomAnchorScreen_;
+                const float firstTarget = zoomTarget_;
+                check(browseWheelZoomGroupActive_ &&
+                    static_cast<int>(zoomAnchorScreen_.x) == firstClient.x &&
+                    static_cast<int>(zoomAnchorScreen_.y) == firstClient.y,
+                    L"first browse wheel captures its viewport anchor");
+                check(std::fabs(firstTarget - 1.17f) <= 0.0001f,
+                    L"first browse wheel establishes the expected target");
+
+                // A nonzero sentinel makes an accidental frame-clock restart
+                // observable without waiting for a timer or sleeping in the
+                // controlled suite.
+                const std::int64_t qpcSentinel = 1;
+                zoomLastQpc_ = qpcSentinel;
+                wheelAt(secondClient, static_cast<short>(WHEEL_DELTA));
+                const float secondTarget = firstTarget * 1.17f;
+                check(browseWheelZoomGroupActive_ &&
+                    std::fabs(zoomAnchorImage_.x - firstAnchorImage.x) <= 0.0001f &&
+                    std::fabs(zoomAnchorImage_.y - firstAnchorImage.y) <= 0.0001f &&
+                    std::fabs(zoomAnchorScreen_.x - firstAnchorScreen.x) <= 0.0001f &&
+                    std::fabs(zoomAnchorScreen_.y - firstAnchorScreen.y) <= 0.0001f,
+                    L"same browse wheel group keeps the first anchor");
+                check(std::fabs(zoomTarget_ - secondTarget) <= 0.0001f,
+                    L"same browse wheel group accumulates its target");
+                check(zoomLastQpc_ == qpcSentinel,
+                    L"same browse wheel retarget keeps the smooth frame clock");
+
+                browseWheelZoomGroupLastInputAt_ =
+                    GetTickCount64() > static_cast<ULONGLONG>(kBrowseWheelZoomGroupGapMs)
+                        ? GetTickCount64() - kBrowseWheelZoomGroupGapMs - 1u : 1u;
+                wheelAt(timeoutClient, static_cast<short>(WHEEL_DELTA));
+                const float thirdTarget = secondTarget * 1.17f;
+                check(browseWheelZoomGroupActive_ &&
+                    static_cast<int>(zoomAnchorScreen_.x) == timeoutClient.x &&
+                    static_cast<int>(zoomAnchorScreen_.y) == timeoutClient.y,
+                    L"wheel after the group gap captures a new anchor");
+                check(std::fabs(zoomTarget_ - thirdTarget) <= 0.0001f,
+                    L"new browse wheel group continues target accumulation");
+
+                SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON,
+                    MAKELPARAM(firstClient.x, firstClient.y));
+                check(!browseWheelZoomGroupActive_,
+                    L"viewport pan clears the browse wheel group");
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0,
+                    MAKELPARAM(firstClient.x, firstClient.y));
+
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                check(browseWheelZoomGroupActive_,
+                    L"browse wheel group can be rearmed after pan");
+                SetFitMode();
+                check(!browseWheelZoomGroupActive_,
+                    L"Fit clears the browse wheel group");
+
+                fitMode_ = false;
+                actualZoom_ = 1.0f;
+                zoomTarget_ = 1.0f;
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                check(browseWheelZoomGroupActive_,
+                    L"browse wheel group can be rearmed before resize");
+                RECT client{};
+                GetClientRect(hwnd_, &client);
+                SendMessageW(hwnd_, WM_SIZE, SIZE_RESTORED,
+                    MAKELPARAM(std::max<LONG>(1, client.right - client.left),
+                        std::max<LONG>(1, client.bottom - client.top)));
+                check(!browseWheelZoomGroupActive_,
+                    L"resize clears the browse wheel group");
+
+                normal();
+                normalThumbnailBrowserState_.visible = false;
+                const auto compareRects = ComparePaneRects();
+                const D2D1_RECT_F comparePane = compareRects[1];
+                const bool comparePaneReady = comparePane.right - comparePane.left > 8.0f &&
+                    comparePane.bottom - comparePane.top > 8.0f;
+                check(comparePaneReady, L"Compare wheel fixture has an active pane");
+                if (comparePaneReady) {
+                    compare();
+                    for (auto& state : compareThumbnailBrowserStates_) {
+                        state.visible = false;
+                        state.closing = false;
+                        state.transitionStartedAt = 0u;
+                    }
+                    const std::size_t compareIndex = CompareStorageIndexForPane(1);
+                    const POINT compareClient{
+                        static_cast<LONG>((comparePane.left + comparePane.right) * 0.5f),
+                        static_cast<LONG>((comparePane.top + comparePane.bottom) * 0.5f)};
+                    POINT compareScreen = compareClient;
+                    ClientToScreen(hwnd_, &compareScreen);
+                    const float compareBefore = compareSession_.ZoomFactor()[compareIndex];
+                    const float normalActualBeforeCompare = actualZoom_;
+                    const float normalTargetBeforeCompare = zoomTarget_;
+                    ResetBrowseWheelZoomGroup();
+                    SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                        MAKEWPARAM(0, static_cast<WORD>(WHEEL_DELTA)),
+                        MAKELPARAM(compareScreen.x, compareScreen.y));
+                    check(!browseWheelZoomGroupActive_ &&
+                        compareSession_.ZoomFactor()[compareIndex] > compareBefore &&
+                        std::fabs(actualZoom_ - normalActualBeforeCompare) <= 0.0001f &&
+                        std::fabs(zoomTarget_ - normalTargetBeforeCompare) <= 0.0001f,
+                        L"Compare wheel stays on the Compare zoom owner");
+                }
+            }
+
+            normal();
+            StopSmoothZoomTicker();
+            zoomAnimating_ = false;
+            zoomEaseInOut_ = false;
+            KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+            KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+            ResetBrowseWheelZoomGroup();
+            ResumeSpeculativePrefetchAfterViewportInteraction();
+            fitMode_ = priorFitMode;
+            actualZoom_ = priorActualZoom;
+            zoomTarget_ = priorZoomTarget;
+            panX_ = priorPanX;
+            panY_ = priorPanY;
+            zoomAnchorImage_ = priorZoomAnchorImage;
+            zoomAnchorScreen_ = priorZoomAnchorScreen;
+            currentImageMatchesSource_ = priorCurrentMatchesSource;
+            settings_.toolbarAutoHideEnabled = priorToolbarAutoHide;
+            controlledInputCapture_ = priorCapture;
+        }
         folderBrowse_.ThumbnailFilter().filenameQuery = L".png";
         thumbnailSearchDraftQuery_ = L".png";
         normalThumbnailSortExpanded_ = true;
@@ -522,6 +714,199 @@
         SetWindowTextW(thumbnailSearchEdit_, L"late draft");
         key(thumbnailSearchEdit_, VK_ESCAPE);
         check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_, L"final draft retired before actual timer interval");
+        // PR66: exercise the real owner-draw BUTTON WndProc instead of only
+        // checking WM_COMMAND source strings. A down/up pair under guidance
+        // must be consumed before any Save/Confirm action is generated.
+        normalThumbnailBrowserState_.Reset(true);
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        settings_.uiAnimations = false;
+        // Earlier mode cases may leave a content collapse in progress. The
+        // synchronous input suite does not dispatch its animation timer, so
+        // finish that real transition before asserting the settled geometry.
+        const ULONGLONG geometryDeadline = GetTickCount64() + 500u;
+        while (toolbarAutoHideAnimating_ && GetTickCount64() < geometryDeadline) {
+            Sleep(10);
+            AdvanceToolbarAutoHideAnimation();
+        }
+        check(toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None,
+            L"toolbar content transition settles before native geometry checks");
+        SetToolbarAutoHideStateImmediate(false, false);
+        const auto toolbarControlRect = [this](HWND control) {
+            RECT rect{};
+            GetWindowRect(control, &rect);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rect), 2);
+            return rect;
+        };
+        const auto checkBrowseToolbarGeometry = [&](bool withHelp) {
+            settings_.showModeHelpButton = withHelp;
+            LayoutToolbarButtons();
+            const RECT help = toolbarControlRect(modeHelpButton_);
+            const RECT settings = toolbarControlRect(settingsButton_);
+            if (withHelp) {
+                check(help.right + Ui(static_cast<int>(kButtonGap)) == settings.left &&
+                    help.top == settings.top && help.bottom == settings.bottom &&
+                    help.right - help.left == settings.right - settings.left,
+                    L"help is the same-sized toolbar peer immediately left of Settings");
+            }
+            int left = INT_MAX, right = INT_MIN;
+            for (HWND control : {modeHelpButton_, settingsButton_, sequenceButton_, advancedPreviewButton_,
+                    thumbnailListButton_, saveButton_, buttons_[0], buttons_[1], buttons_[2], buttons_[3],
+                    operationsButton_, autoOptimizeButton_}) {
+                if (control == modeHelpButton_ && !withHelp) continue;
+                const RECT rect = toolbarControlRect(control);
+                left = std::min(left, static_cast<int>(rect.left));
+                right = std::max(right, static_cast<int>(rect.right));
+            }
+            const auto panel = ToolbarPanelRect();
+            check(std::fabs((left + right) - (panel.left + panel.right)) <= 1.1f &&
+                left >= panel.left && right <= panel.right,
+                withHelp ? L"visible browse row including help is centered within toolbar"
+                         : L"browse row remains centered when help preference is disabled");
+        };
+        checkBrowseToolbarGeometry(true);
+        checkBrowseToolbarGeometry(false);
+        settings_.showModeHelpButton = true;
+        LayoutToolbarButtons();
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeHelpConsumedMouseButton_ = nullptr;
+        const bool nativeHelpReady = modeHelpButton_ && IsWindow(modeHelpButton_) &&
+            (GetWindowLongPtrW(modeHelpButton_, GWL_STYLE) & WS_TABSTOP) != 0 &&
+            GetDlgCtrlID(modeHelpButton_) == static_cast<int>(kButtonModeGuidanceHelp);
+        check(nativeHelpReady, L"manual mode help has a real focusable Win32 BUTTON");
+        if (saveButton_ && IsWindow(saveButton_)) {
+            SendMessageW(saveButton_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 4));
+            check(!modeGuidancePopupOpen_ &&
+                modeHelpConsumedMouseButton_ == saveButton_ &&
+                GetCapture() == saveButton_,
+                L"native Save mouse-down closes help and captures its release");
+            SendMessageW(saveButton_, WM_LBUTTONUP, 0, MAKELPARAM(4, 4));
+            check(modeHelpConsumedMouseButton_ == nullptr && GetCapture() != saveButton_,
+                L"native Save mouse-up is consumed and releases capture");
+        }
+        // The D2D popup is owned by the main window. Verify its mouse-up cannot
+        // fall into PDF/edit or image navigation after mouse-down was consumed.
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidanceTriggerRect_ = D2D1::RectF(-10, -10, -5, -5);
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+        check(modeGuidanceConsumedMainMouseDown_ && modeGuidancePopupOpen_ &&
+            GetCapture() == hwnd_,
+            L"main-window popup click captures press without closing interior");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(40, 40));
+        check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
+            L"main-window popup click releases capture after consuming mouse-up");
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+        SendMessageW(hwnd_, WM_RBUTTONDOWN, MK_LBUTTON | MK_RBUTTON, MAKELPARAM(40, 40));
+        SendMessageW(hwnd_, WM_RBUTTONUP, MK_LBUTTON, MAKELPARAM(100, 100));
+        check(modeGuidanceConsumedMainMouseDown_ && !modeGuidanceConsumedRightMouseDown_ &&
+            GetCapture() == hwnd_, L"popup retains capture until every consumed mouse button is released");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(100, 100));
+        check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
+            L"popup final mouse release retires shared capture");
+        const auto guidanceDoubleClickRect = DestinationRect();
+        const int guidanceDoubleClickX = static_cast<int>((guidanceDoubleClickRect.left + guidanceDoubleClickRect.right) * 0.5f);
+        const int guidanceDoubleClickY = static_cast<int>((guidanceDoubleClickRect.top + guidanceDoubleClickRect.bottom) * 0.5f);
+        modeGuidancePopupRect_ = D2D1::RectF(guidanceDoubleClickX - 20.0f, guidanceDoubleClickY - 20.0f,
+            guidanceDoubleClickX + 20.0f, guidanceDoubleClickY + 20.0f);
+        suppressViewportDoubleClickUntil_ = 0u;
+        const bool guidanceFitBeforeDoubleClick = fitMode_;
+        SendMessageW(hwnd_, WM_LBUTTONDBLCLK, MK_LBUTTON, MAKELPARAM(guidanceDoubleClickX, guidanceDoubleClickY));
+        check(fitMode_ == guidanceFitBeforeDoubleClick && modeGuidancePopupOpen_,
+            L"popup double-click does not toggle the underlying image view");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(guidanceDoubleClickX, guidanceDoubleClickY));
+        // Place the help over actual image pixels in Redact. A right press must
+        // not start its lasso owner, including when the release leaves the help.
+        SetWorkspaceMode(WorkspaceMode::Redact);
+        const auto guidanceImageRect = DestinationRect();
+        const int guidanceImageX = static_cast<int>((guidanceImageRect.left + guidanceImageRect.right) * 0.5f);
+        const int guidanceImageY = static_cast<int>((guidanceImageRect.top + guidanceImageRect.bottom) * 0.5f);
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidanceTriggerRect_ = D2D1::RectF(-10, -10, -5, -5);
+        modeGuidancePopupRect_ = D2D1::RectF(guidanceImageX - 20.0f, guidanceImageY - 20.0f,
+            guidanceImageX + 20.0f, guidanceImageY + 20.0f);
+        settings_.rightMouseGestures = true;
+        SendMessageW(hwnd_, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(guidanceImageX, guidanceImageY));
+        check(!redactRightLoopTracking_ &&
+            pointerInteractionOwner_ != fasticc::PointerInteractionOwner::RedactRightLoop,
+            L"popup right-click cannot begin a Redact lasso");
+        SendMessageW(hwnd_, WM_RBUTTONUP, 0, MAKELPARAM(guidanceImageX + 40, guidanceImageY + 40));
+        check(!redactRightLoopTracking_ && GetCapture() != hwnd_,
+            L"popup right release outside retires capture without applying Redact");
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        modeGuidanceTriggerRect_ = D2D1::RectF(5, 5, 15, 15);
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = false;
+        key(modeHelpButton_, VK_RETURN);
+        check(modeGuidancePopupOpen_, L"focused native help Enter opens the popup");
+        SendMessageW(modeHelpButton_, WM_KEYDOWN, VK_RETURN, static_cast<LPARAM>(std::uintptr_t{1} << 30u));
+        check(modeGuidancePopupOpen_, L"held Enter cannot repeatedly toggle mode help");
+        key(modeHelpButton_, VK_SPACE);
+        check(!modeGuidancePopupOpen_, L"focused native help Space closes the popup");
+        modeGuidancePopupOpen_ = true;
+        POINT guidanceContextPoint{40, 40};
+        ClientToScreen(hwnd_, &guidanceContextPoint);
+        SendMessageW(hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(hwnd_),
+            MAKELPARAM(guidanceContextPoint.x, guidanceContextPoint.y));
+        check(!contextPopupWindow_ || !IsWindowVisible(contextPopupWindow_),
+            L"popup right context menu never opens the underlying image menu");
+        // Use the exact production text projection, then prove its key actions
+        // match the existing Split/Chroma dispatch under the same settings.
+        settings_ = fasticc::AppSettings{};
+        settings_.uiAnimations = false;
+        settings_.shortcutFit = fasticc::MakeShortcutBinding('Q');
+        settings_.shortcutActual = fasticc::MakeShortcutBinding('W');
+        for (const auto mode : {WorkspaceMode::Split, WorkspaceMode::Chroma}) {
+            SetWorkspaceMode(mode);
+            const auto helpText = BuildModeGuidanceText();
+            check(helpText.find(L"Q 适应") != std::wstring::npos &&
+                helpText.find(L"W 实际大小") != std::wstring::npos &&
+                helpText.find(L"0 适应") == std::wstring::npos &&
+                helpText.find(L"1 实际") == std::wstring::npos,
+                L"Split/Chroma help projects the effective rebound viewport keys");
+        }
+        SetWorkspaceMode(WorkspaceMode::Crop);
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = true;
+        key(hwnd_, VK_ESCAPE);
+        check(IsCropMode(), L"Escape during help closing fade cannot cancel the crop workspace");
+        SetWorkspaceMode(WorkspaceMode::Normal);
+        modeGuidancePopupOpen_ = true;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidancePopupRect_ = D2D1::RectF(20, 20, 80, 80);
+        modeGuidanceScrollMaximum_ = UiF(100.0f);
+        modeGuidanceScrollOffset_ = 0.0f;
+        POINT guidanceWheelPoint{40, 40};
+        ClientToScreen(hwnd_, &guidanceWheelPoint);
+        const float guidanceZoomBeforeWheel = actualZoom_;
+        SendMessageW(hwnd_, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(-WHEEL_DELTA)),
+            MAKELPARAM(guidanceWheelPoint.x, guidanceWheelPoint.y));
+        check(modeGuidanceScrollOffset_ > 0.0f && actualZoom_ == guidanceZoomBeforeWheel,
+            L"overflowing mode help scrolls without changing the image zoom");
+        // The fading interval must not allow a new press through to save/edit
+        // or image-navigation owners, even though popupOpen is already false.
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = true;
+        SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(120, 120));
+        check(modeGuidanceConsumedMainMouseDown_ && GetCapture() == hwnd_,
+            L"closing help animation still consumes and owns outside pointer press");
+        SendMessageW(hwnd_, WM_LBUTTONUP, 0, MAKELPARAM(120, 120));
+        check(!modeGuidanceConsumedMainMouseDown_ && GetCapture() != hwnd_,
+            L"closing help animation consumes matching outside mouse release");
+        modeGuidancePopupOpen_ = false;
+        modeGuidancePopupAnimating_ = false;
+        modeGuidancePopupRect_ = D2D1::RectF();
+        modeGuidanceTriggerRect_ = D2D1::RectF();
+        // Restore the thumbnail owner before the outer harness checks the real
+        // debounce interval; the added mode cases intentionally left that wall.
+        normal();
+        SetWindowTextW(thumbnailSearchEdit_, L"late draft");
+        key(thumbnailSearchEdit_, VK_ESCAPE);
+        check(thumbnailSearchDraftQuery_.empty() && !thumbnailSearchDebounceArmed_ &&
+            ThumbnailInputActive(), L"final thumbnail owner and retired draft survive the added mode cases");
         settings_ = originalSettings;
         controlledInputCapture_ = false;
         pdfRuntime_.ExitDocumentSession();

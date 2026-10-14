@@ -128,7 +128,9 @@ require('if (editWorkspaceExitVisualActive_)' in block(MAIN, 'void HandleEditWor
 quick_c = block(MAIN, 'void EnterQuickCrop()', 'bool CurrentAutoOptimizeEligible(')
 require('EnterEditWorkspace(true)' in quick_c and 'EnsureEditorWorkspaceControls();' not in quick_c and 'EnsureCustomCropControls();' not in quick_c,
         'Quick C must enter without creating Full editor/crop controls')
-require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in MAIN,
+require('cropAspectButton_ = CreateOwnerButton(L"自由"' in MAIN and
+        'case kButtonCropAspectMenu: icon = Icon::ChevronDown;' in MAIN and
+        'DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);' in MAIN,
         'free-aspect control must visibly advertise dropdown interaction')
 toolbar = block(MAIN, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 quick_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar else 'if (effectiveMode == WorkspaceMode::Crop)'

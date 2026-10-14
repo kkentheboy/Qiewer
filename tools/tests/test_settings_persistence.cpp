@@ -47,7 +47,13 @@ int main() {
     CHECK(parsed.lastSequenceFps == 48 && !parsed.sequenceAutoLoop);
     CHECK(parsed.staticImageEditorExecutable == L"C:\\Old Editor\\editor.exe");
     CHECK(parsed.toolbarAutoHideSeconds == 0.25);
-    CHECK(!parsed.fileDetailsHidden);
+    CHECK(!parsed.fileDetailsHidden && parsed.showModeHelpButton);
+    const AppSettings invalidHelpValue = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\r\nShowModeHelpButton=not-a-number\r\n"));
+    CHECK(invalidHelpValue.showModeHelpButton);
+    const AppSettings disabledHelpValue = DecodeSettingsIni(ParseSettingsIni(
+        L"[Viewing]\r\nShowModeHelpButton=0\r\n"));
+    CHECK(!disabledHelpValue.showModeHelpButton);
 
     const AppSettings defaultShortcuts;
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
@@ -97,13 +103,14 @@ int main() {
     roundTrip.normalWindowWidth = 1440;
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
+    roundTrip.showModeHelpButton = false;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeColorStrength") == std::wstring::npos);
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
-    CHECK(decodedRoundTrip.fileDetailsHidden);
+    CHECK(decodedRoundTrip.fileDetailsHidden && !decodedRoundTrip.showModeHelpButton);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);
     CHECK(bytes.size() == kWindowPlacementRecordSize);
@@ -128,10 +135,15 @@ int main() {
     current.normalWindowWidth = 900;
     current.normalWindowHeight = 700;
     current.normalWindowDpi = 120;
+    current.showModeHelpButton = false;
     const AppSettings merged = MergeSettings(current, &baseline, disk);
     CHECK(merged.lastSequenceFps == 60 && merged.cropJpegQuality == 77);
-    CHECK(merged.fileDetailsHidden);
+    CHECK(merged.fileDetailsHidden && !merged.showModeHelpButton);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
+    AppSettings diskHelpChanged = baseline;
+    diskHelpChanged.showModeHelpButton = false;
+    const AppSettings preservedDiskHelp = MergeSettings(baseline, &baseline, diskHelpChanged);
+    CHECK(!preservedDiskHelp.showModeHelpButton);
 
     AppSettings diskShortcutGroup = baseline;
     AppSettings currentShortcutGroup = baseline;
@@ -194,6 +206,7 @@ int main() {
     persisted.browseSortMode = 4;
     persisted.wheelBehavior = 2;
     persisted.ocrEngine = 1;
+    persisted.showModeHelpButton = false;
     persisted.ocrSecretKey = L"unit-secret-not-plaintext";
     if (!store.Save(persisted)) {
         std::fwprintf(stderr, L"Save initial failed; GetLastError=%lu storeError=%lu cwd=%ls\\n",
@@ -216,6 +229,7 @@ int main() {
     CHECK(loaded.thumbnailFrequentFolders == L"C:\\frequent");
     CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
     CHECK(loaded.browseSortMode == 4 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
+    CHECK(!loaded.showModeHelpButton);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
 
     const auto readDiskValue = [&](const wchar_t* section, const wchar_t* key) {
@@ -231,10 +245,11 @@ int main() {
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFrequentFolders") == L"C:\\frequent");
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
     CHECK(readDiskValue(L"Viewing", L"BrowseSortMode") == L"4");
+    CHECK(readDiskValue(L"Viewing", L"ShowModeHelpButton") == L"0");
     CHECK(readDiskValue(L"Interaction", L"WheelBehavior") == L"2");
     CHECK(readDiskValue(L"OCR", L"Engine") == L"1");
 
-    // A new store must retain the nine fields after an unrelated second save;
+    // A new store must retain the ten fields after an unrelated second save;
     // this exercises the disk merge and the published INI rather than only the
     // EncodeSettingsIni/DecodeSettingsIni memory round-trip.
     AppSettings unrelatedPersistenceEdit = loaded;
@@ -250,6 +265,7 @@ int main() {
     CHECK(afterUnrelatedSave.thumbnailFavoriteFolders == L"C:\\favorite");
     CHECK(afterUnrelatedSave.browseSortMode == 4 && afterUnrelatedSave.wheelBehavior == 2 &&
         afterUnrelatedSave.ocrEngine == 1);
+    CHECK(!afterUnrelatedSave.showModeHelpButton);
 
     AppSettings validShortcutEdit = afterUnrelatedSave;
     validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
@@ -344,6 +360,7 @@ int main() {
     AppSettings secondSettings = second.Load();
     firstSettings.lastSequenceFps = 111;
     firstSettings.browseSortMode = 5;
+    firstSettings.showModeHelpButton = true;
     secondSettings.quickJpegQuality = 77;
     secondSettings.wheelBehavior = 1;
     bool firstSaved = false;
@@ -354,6 +371,7 @@ int main() {
     const AppSettings concurrentSaved = SettingsPersistenceStore(options).Load();
     CHECK(concurrentSaved.lastSequenceFps == 111 && concurrentSaved.quickJpegQuality == 77);
     CHECK(concurrentSaved.browseSortMode == 5 && concurrentSaved.wheelBehavior == 1);
+    CHECK(concurrentSaved.showModeHelpButton);
     CHECK(!concurrentSaved.thumbnailSidebarExpanded && concurrentSaved.thumbnailSidebarWidth == 333);
     CHECK(concurrentSaved.thumbnailSortMode == 5);
     CHECK(concurrentSaved.thumbnailRecentFolders == L"C:\\recent");
@@ -374,6 +392,26 @@ int main() {
     const AppSettings conflictLoaded = SettingsPersistenceStore(options).Load();
     CHECK(conflictLoaded.thumbnailSidebarWidth == 334);
     CHECK(conflictLoaded.browseSortMode == 5 && conflictLoaded.wheelBehavior == 1);
+
+    SettingsPersistenceOptions missingHelpOptions = options;
+    missingHelpOptions.settingsPath = (root / L"missing_show_help.ini").wstring();
+    missingHelpOptions.windowStatePath = (root / L"missing_show_help_window.bin").wstring();
+    missingHelpOptions.mutexName += L".missing-help";
+    missingHelpOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"Viewing", L"AutoFit", L"1",
+        missingHelpOptions.settingsPath.c_str()) != FALSE);
+    const AppSettings missingHelpLoaded = SettingsPersistenceStore(missingHelpOptions).Load();
+    CHECK(missingHelpLoaded.showModeHelpButton);
+
+    SettingsPersistenceOptions invalidHelpOptions = options;
+    invalidHelpOptions.settingsPath = (root / L"invalid_show_help.ini").wstring();
+    invalidHelpOptions.windowStatePath = (root / L"invalid_show_help_window.bin").wstring();
+    invalidHelpOptions.mutexName += L".invalid-help";
+    invalidHelpOptions.migrateLegacySettings = false;
+    CHECK(WritePrivateProfileStringW(L"Viewing", L"ShowModeHelpButton", L"not-a-number",
+        invalidHelpOptions.settingsPath.c_str()) != FALSE);
+    const AppSettings invalidHelpLoaded = SettingsPersistenceStore(invalidHelpOptions).Load();
+    CHECK(invalidHelpLoaded.showModeHelpButton);
 
     const fs::path blocked = root / L"blocked";
     { std::ofstream marker(blocked, std::ios::binary); marker << "x"; }
