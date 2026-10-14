@@ -60,9 +60,9 @@ require("bool EnsureEditorAutoOptimizePlan()" in MAIN and
 for token in ("editorAutoStrengthButton_", "editorAutoLuminanceButton_", "editorAutoColorButton_"):
     require(token in MAIN, f"current EditWorkspace Auto Optimize control missing: {token}")
 
-require("Preserve the retired strength-control slot as inert spacing" in MAIN and
-        "optimizeStrengthGap + buttonSize" in MAIN,
-        "normal toolbar no longer preserves the accepted retired-slot geometry")
+require("rowPlacements" in MAIN and "centeredLeft" in MAIN and
+        "optimizeStrengthGap" not in MAIN,
+        "normal toolbar still depends on retired-slot geometry")
 require("place(strengthToggleButton_" not in MAIN,
         "retired strength HWND is still laid out")
 

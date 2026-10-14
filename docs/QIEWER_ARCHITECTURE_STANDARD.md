@@ -109,7 +109,11 @@ See `docs/QIEWER_RESOURCE_AND_ASYNC_RULES.md`.
 Unsaved quick raster edits use that same session without requiring a visible
 workspace transition. Promotion to the edit workspace preserves source, action
 history and saved-state comparison. Ordinary browse transactions that write the
-source directly retain their existing file-transaction authority. Recipe/preview
+source directly retain their existing file-transaction authority.
+Their checkpoint/recovery records remain with existing ordinary/deleted Undo
+owners; FileCommitTransaction executes and discovers durable physical evidence.
+Explicit recovery reuses the existing deleted-Undo executor, without a global
+recovery Manager or a second writable Session/history authority. Recipe/preview
 pixels are projections and cannot establish a second dirty/history authority.
 
 Restore SDK execution is owned by an explicit `RestoreExecutionService` held by

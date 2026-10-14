@@ -1933,6 +1933,10 @@ FolderScanSnapshot ScanImageFolder(
         }
     }
 
+    std::unordered_map<LogicalPathKey, const FolderFileFingerprint*> fingerprintIndex;
+    fingerprintIndex.reserve(result.fingerprints.size());
+    for (const auto& fingerprint : result.fingerprints)
+        fingerprintIndex.emplace(fingerprint.logicalPathKey, &fingerprint);
     result.assets.reserve(result.files.size());
     for (const std::wstring& display : result.files) {
         PhotoAsset asset;
@@ -1945,6 +1949,13 @@ FolderScanSnapshot ScanImageFolder(
             asset.rawPath = raw->second;
         } else if (IsRaw(display)) {
             asset.rawPath = display;
+        }
+        if (!asset.rawPath.empty() && asset.rawPath != display) {
+            const auto displayFingerprint = fingerprintIndex.find(asset.displayKey);
+            const auto rawKey = MakeLogicalPathKey(asset.rawPath, capturedCwd, casePolicy);
+            const auto rawFingerprint = fingerprintIndex.find(rawKey);
+            if (displayFingerprint != fingerprintIndex.end()) asset.displayIdentity = displayFingerprint->second->identity;
+            if (rawFingerprint != fingerprintIndex.end()) asset.rawIdentity = rawFingerprint->second->identity;
         }
         result.assets.push_back(std::move(asset));
     }

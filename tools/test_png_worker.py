@@ -239,6 +239,39 @@ def main() -> int:
             exe, gray_alpha, root / "gray_alpha8_out.png",
             expect_success=True, expect_identical=True)
 
+        # Existing final/staging objects are foreign to this invocation.
+        for suffix in ("", ".wicstage"):
+            collision = root / ("collision" + ("final" if not suffix else "stage") + ".png")
+            sentinel = Path(str(collision) + suffix)
+            sentinel.write_bytes(b"foreign PNG worker sentinel")
+            completed = subprocess.run([str(exe), "--qiewer-png-worker", str(rgba), str(collision)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45, check=False)
+            if completed.returncode == 0 or sentinel.read_bytes() != b"foreign PNG worker sentinel":
+                raise AssertionError("PNG worker overwrote or removed existing output/staging object")
+            if suffix and collision.exists():
+                raise AssertionError("PNG staging collision unexpectedly published output")
+
+        raw = root / "custom-input.bgra"
+        raw.write_bytes(bytes((32, 96, 180, 255)) * (32 * 24))
+        def custom_batch(output: Path):
+            return subprocess.run([str(exe), "--qiewer-custom-png-batch-worker", str(raw), str(output),
+                "32", "24", "16", "1048576", "96000"], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=45, check=False)
+        custom_output = root / "custom-output.png"
+        custom = custom_batch(custom_output)
+        sidecar = Path(str(custom_output) + ".qresult")
+        if custom.returncode or not custom_output.is_file() or not sidecar.is_file():
+            raise AssertionError(f"custom batch failed to publish its own output/result: {custom.returncode:#x}")
+        if sidecar.read_text().split()[:2] != ["1", "1"]:
+            raise AssertionError("custom batch did not fit the actual encoded candidate")
+        for suffix in ("", ".qresult"):
+            output = root / ("custom-collision-final.png" if not suffix else "custom-collision-result.png")
+            foreign = Path(str(output) + suffix)
+            foreign.write_bytes(b"foreign custom batch sentinel")
+            result = custom_batch(output)
+            if result.returncode == 0 or foreign.read_bytes() != b"foreign custom batch sentinel":
+                raise AssertionError("custom batch overwrote or removed an existing output/result")
+
         # Functional compression check, not just a safety smoke test. This file
         # deliberately uses zlib level 0 and repeated pixels; a working lossless
         # encoder must produce a meaningfully smaller IDAT stream.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "file_identity.h"
 #include "image_types.h"
 
 #include <functional>
@@ -109,6 +110,7 @@ bool EncodeJpegFast(
     const DecodedImage& image,
     const FastJpegEncodeOptions& options,
     const std::function<bool()>& shouldCancel = {},
-    std::wstring* errorMessage = nullptr);
+    std::wstring* errorMessage = nullptr,
+    FileIdentityRecord* outIdentity = nullptr);
 
 }  // namespace fasticc

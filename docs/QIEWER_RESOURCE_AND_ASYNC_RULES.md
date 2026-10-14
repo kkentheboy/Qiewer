@@ -5,7 +5,21 @@ native GDI with a short-lived supersampled surface for antialiasing, so image
 workers using the existing GDI+ decoder fallback cannot serialize toolbar
 painting through GDI+. The temporary DC, bitmap, pen and brush remain local to
 the paint call and are released before it returns; this does not introduce a
-cache or change decoder, budget or shutdown ownership.
+cache or change decoder, budget or shutdown ownership. Toolbar and common
+editor-rail glyphs use the checked-in Lucide SVGs compiled into immutable native
+path commands. The presentation adapter rounds coordinates after supersampling;
+the caller still owns DPI, button state and placement. SVG compilation is an
+offline development operation, never paint-time I/O or decoder work.
+
+Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
+by less than 180 ms retain the first image/screen anchor and accumulate the
+existing target scale; retargeting a running wheel animation retains its QPC
+frame clock. A pause starts a new anchor. Navigation, workspace changes, pan,
+resize, Fit/Actual and shutdown retire the group; PDF, Compare and other workspace
+paths keep their existing input semantics. This state neither increments a
+generation nor owns decoded pixels. Detail requests continue through the existing
+70 ms debounce and load/runtime request-currentness checks; superseded, failed
+and shutdown work remains retired by those owners.
 
 Status: **Current**.
 
@@ -741,26 +755,77 @@ consuming it; accepted resolve failure or target-open rejection retires it.
 Target presentation consumes it through the ordinary entry/eligibility checks.
 
 
-### PR67 object-bound publication (2026-10-13)
+### File publication, recovery and close responsibility (PR67)
 
-`FileCommitTransaction::ReplaceSource` acquires DELETE handles for the expected original and prepared staged object, flushes a `.qiewer_replace_*.journal` intent before moving the original to `.recovery`, and publishes the staged object with no-overwrite handle rename. A third-party pathname occupant is not overwritten in publish/rollback. The journal records original/recovery/staged paths and the original stable file ID. On rollback conflict or uncertain publication, the original recovery object and journal remain available for diagnosis. This is a durable recovery breadcrumb, not automatic startup crash-journal replay; T02/T03/T05 crash-restart acceptance remains pending. `PublishNew` uses identity-bound no-overwrite handle rename.
+Ordinary disk history and deleted-asset Undo remain owned by ViewerApp's existing
+history records; raster Session/recipe/workspace, PSD and AI retain their existing
+business owners. FileCommitTransaction performs physical execution only. The
+creating codec carries the actual prepared object identity through verification
+and publication. ReplaceOriginalFile, SaveImageToChosenPath and ConfirmCompression
+must not authorize a fresh object by querying its mutable temporary pathname.
+Failed preparation/cancellation cleans only a matching owned stage. Uncertain
+publication preserves its recovery path and diagnostic, including a successful
+publication whose recovery cleanup did not finish.
 
+CreateUndoCheckpoint copies the same protected source handle to an independent
+object and flushes a versioned mapping before returning success. Ordinary
+EditSnapshot and DeletedAssetUndoRecord retain the checkpoint's creator identity.
+Both Undo paths validate that version through the protected restore handle.
+History eviction, navigation and close retain unfulfilled recovery objects rather
+than deleting the last copy by pathname, age, process id or memory budget.
+Failed Recipe completion may release a checkpoint only when the source still
+matches its captured version. Deleted-asset record retirement releases its
+checkpoints only after every restored target matches its committed identity;
+partial preparation, uncertain failure and history eviction retain the maps.
+DeleteUndoCheckpoint requires the captured checkpoint identity and validates the
+mapping through the same protected mapping handle.
 
-### Object-bound recycle staging recovery intent (PR67)
+Replace/recycle journals identify original, prepared and recovery objects and
+transaction phases. Each phase appends and flushes a complete framed record;
+discovery uses the last complete frame after an interrupted append and checks
+the actual original/prepared/recovery objects before classifying the phase.
+ReplaceSource refuses readonly originals, multiple hardlinks, non-default ADS,
+reparse objects, and owner/DACL differences before moving any original object.
+Independent checkpoint/recovery copies apply the same metadata checks before
+copying bytes; unsupported ADS, readonly sources, EFS, multiple links or inherited
+owner/DACL differences refuse safely and retain the source. This avoids presenting
+a default-stream-only or less protected copy as a complete checkpoint. Native EFS
+acceptance requires its own authorized environment and is not implied by these
+refusal checks. Time-preserving publication refreshes the same staged handle's
+version after SetFileTime so its journal describes the actual prepared object.
+Codec stream adapters borrow the exact creator handle for writes and native
+pixel verification; they own no Session or publication decision.
+DiscoverRecovery is a bounded read-only scan of the entered
+directory, its direct .qiewer_undo child and the existing fallback Undo location;
+it follows no reparse directory and does not replay mutations. The current folder
+scan ticket/generation controls presentation of these descriptions. ViewerApp's
+existing operation menu exposes original location, recovery path and diagnostics.
+Explicit recovery uses the existing deleted-Undo executor and close domain;
+RestoreRecoveredCheckpoint revalidates the exact protected record and object
+version before copying to an absent destination without overwrite. Legacy,
+malformed, unknown, mismatched or occupied records retain diagnostics and files.
+This is application file-copy recovery, not Explorer native Restore.
 
-`FileCommitTransaction::RecycleSource` now flushes a `.qiewer_recycle_*.staging.journal` record naming the original path, staging path and stable identity BEFORE renaming the real source handle. Callback success only discharges this journal when the exact staged pathname is missing; a different object at that name is an unresolved outcome rather than proof of recycling. A successful no-overwrite rollback removes the record, while an occupied/unknown/failed rollback keeps it alongside the staging object for investigation. These files are recovery responsibilities and MUST NOT be removed by PID or age. The journal is not yet automatically replayed when Qiewer restarts, and native Explorer Restore behavior still requires isolated Windows verification.
+FileCommitActivity registers dangerous raster save/compression/delete/Undo phases
+under fileCommitAdmissionMutex_, the same synchronization domain that closes
+admission. A registered operation retains its count until sensitive execution
+finishes. Shutdown watchdog deadlines remain diagnostic and never authorize
+termination of the host. Delete and deleted-Undo results use UiPayloadMailbox:
+failed posts remain owned, stale results retain physical recovery obligations,
+and CloseAndTake drains posted-but-undispatched payloads before owner teardown.
+Late producers rejected by a closed mailbox preserve their durable recovery
+records. No transport id creates request or generation authority.
 
+The native recycle adapter currently fails closed with T05 BLOCKED before any
+Shell mutation, per the explicitly selected product boundary. Ordinary, thumbnail,
+Compare, Split and conversion/compression source cleanup retain source files.
+Empty or incomplete member lists also fail. Project-local callback simulations
+exercise exact-object staging and partial/uncertain outcomes; they do not establish
+native recycle naming/location/Restore behavior. That boundary needs isolated
+system verification before native submission can be enabled.
 
-### File-commit shutdown admission (PR67)
-
-ViewerApp file-commit count and close admission now synchronize through `fileCommitAdmissionMutex_`: close sets `shuttingDown_` under this lock; a physical commit activity obtains that lock before registering and refuses new activity after closing begins. Registered activities release their count only after leaving the sensitive scope. The deleted-file Undo worker also registers before potentially publishing restored members. Existing watchdog remains diagnostic and never forcibly kills the host. This does not yet establish every PSD/AI/Split producer's closure boundary, nor replace native >62-second commit/shutdown race and failed-post tests; T06 remains partial pending that evidence.
-
-
-### Ordinary photo recycle close-admission (PR67)
-
-The async deleted-photo worker now registers a `FileCommitActivity` under the same close-admission mutex immediately before `SHFileOperationW`; a shutdown racing with prepared checkpoints cannot admit an uncounted Shell mutation. A denied operation retains the source and does not mark recycling attempted. The existing path-based Shell API remains exposed to third-party path replacement races; this change addresses shutdown admission only and does not establish T05 object-bound/native Explorer restore acceptance.
-
-
-### Fail-closed incomplete Shell input list (PR67)
-
-The ordinary native Shell recycling adapter now rejects empty input and any member already missing when the double-NUL path list is assembled; it no longer skips missing members or reports a zero-item operation as a successful deletion. This narrows false-success reporting but still does not make `SHFileOperationW` object-bound between the check and execution. Third-party path occupancy, per-item Shell outcomes and native Explorer Restore require the separate T05 system acceptance.
+PDF fallback initialization retains its existing per-session mutex/opener state.
+Waiting callers check their own cancellation on bounded wakeups, invoking probes
+outside the mutex so PageCount re-entry cannot deadlock. Open/render/progress work
+remains outside the state lock; successful fallback/pageCount publication stays
+synchronized and failure permits retry.

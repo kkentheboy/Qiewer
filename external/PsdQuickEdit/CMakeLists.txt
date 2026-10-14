@@ -49,7 +49,7 @@ target_link_libraries(QiewerPsdQuickEdit PUBLIC
     gdi32
 )
 
-add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp)
+add_executable(QiewerPsdQuickEditTests tests/core_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdQuickEditTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdQuickEditTests PRIVATE cxx_std_20)
 if(MSVC)
@@ -58,7 +58,7 @@ if(MSVC)
 endif()
 add_test(NAME QiewerPsdQuickEditTests COMMAND QiewerPsdQuickEditTests)
 
-add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp)
+add_executable(QiewerPsdBackendBoundaryTests tests/backend_boundary_selftest.cpp ../../src/diagnostics.cpp)
 target_link_libraries(QiewerPsdBackendBoundaryTests PRIVATE QiewerPsdQuickEdit)
 target_compile_features(QiewerPsdBackendBoundaryTests PRIVATE cxx_std_20)
 if(MSVC)

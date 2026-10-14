@@ -9,6 +9,7 @@ void CompressionTransaction::Clear() noexcept {
     finalPath.clear();
     sourceBytes = 0u;
     sourceIdentity = {};
+    stagedIdentity = {};
     candidateBytes = 0u;
     jpegQuality = 0;
     pngQuality = 0;

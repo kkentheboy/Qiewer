@@ -15,7 +15,8 @@ for token in (
     'ReplaceSource(', 'PublishNew('):
     assert token in TX_H + TX_CPP, token
 assert 'QIEWER_RECYCLE_V1' in TX_CPP
-assert 'FlushFileBuffers(journal.value)' in TX_CPP
+assert 'FlushFileBuffers(file)' in TX_CPP and 'AppendFlushedJournalFrame(' in TX_CPP
+assert 'ExtractLatestCompleteJournalFrame(' in TX_CPP
 
 # Feature-level current-source publication must delegate to the physical commit authority.
 def block(start: str, end: str) -> str:
@@ -67,7 +68,7 @@ assert 'GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)' in recycle
 assert 'return false;' in recycle_adapter
 assert 'DeleteFileW(snapshot.replacementPath.c_str())' not in undo
 
-delete_undo = block('bool UndoLastDeletedAsset() {', 'static void DeleteSnapshotBackup(')
+delete_undo = block('bool UndoLastDeletedAsset() {', 'void DeleteSnapshotBackup(')
 assert 'FileCommitTransaction::RestoreCheckpointNew(' in delete_undo
 assert 'CreateHardLinkW(' not in delete_undo
 assert 'DeleteFileW(path.c_str())' not in delete_undo
@@ -76,10 +77,11 @@ assert 'PreserveDeleteRecoveryOnPartialRecycle(result->record' in delete_undo
 assert 'restoredIdentities' in delete_undo
 
 delete_cleanup = block('static void DeleteDeletedAssetUndoRecord(', 'void ClearDeletedAssetUndoHistory()')
-assert 'DeleteOwnedFile(entry.second, owned->second)' in delete_cleanup
+assert 'DeleteUndoCheckpoint(entry.second, owned->second)' in delete_cleanup
 assert 'GetFileAttributesW(entry.first.c_str()) == INVALID_FILE_ATTRIBUTES' not in delete_cleanup
 assert 'record.files.clear()' in delete_cleanup
-assert 'if (record.unresolvedRecovery)' in delete_cleanup
+assert 'if (record.unresolvedRecovery || !confirmedRestored)' in delete_cleanup
+assert 'SameFileIdentity(restored->second, QueryFileIdentity(entry.first))' in delete_cleanup
 assert 'record.unresolvedRecovery = true' in MAIN
 
 asset_paths = block('std::vector<std::wstring> PhotoAssetPaths(', 'static bool MovePathsToRecycleBinWithOwner(')
@@ -96,7 +98,7 @@ import re
 assert len(re.findall(r'^\s*std::unordered_map<LogicalPathKey, std::size_t> rawCounts;', scan_cpp, re.MULTILINE)) == 2
 
 psd = (ROOT / 'external/PsdQuickEdit/src/psd_quick_edit_window.cpp').read_text(encoding='utf-8-sig')
-psd_save = psd[psd.index('void SaveOriginalDocument()'):]
+psd_save = psd[psd.index('void SaveOriginalDocument()'):psd.index('void OnFontSelectionChanged()')]
 assert 'PsdSourceStillAtVersion(g_openPath, g_openVersion)' in psd_save
 assert 'REPLACEFILE_WRITE_THROUGH' not in psd_save
 
@@ -108,7 +110,7 @@ assert 'PsdSourceStillAtVersion(temp.wstring(), ownedStageVersion)' in psd_copy
 assert 'FileCommitTransaction::ReplaceSource(' in psd_save
 assert 'PsdVersionFromCommittedIdentity(published.committedIdentity)' in psd_save
 assert 'AppendDiagnosticLog(L"PSD_RECOVERY", failure)' in psd_save
-assert 'MessageBoxW(g_hwnd, failure.c_str()' in psd_save
+assert 'PsdSaveMessageBox(g_hwnd, failure.c_str()' in psd_save
 assert 'ReplaceFileW(' not in psd_save
 assert 'MOVEFILE_REPLACE_EXISTING' not in psd_save
 
@@ -147,6 +149,6 @@ assert 'if (commitActivity.Allowed() && MovePathToRecycleBin(source))' in MAIN
 # PDF fallback opens its local backend outside the session mutex and prevents
 # a recursive open from acquiring the same in-flight gate.
 pdf_proxy = (ROOT / 'src/pdf_document_worker_proxy.cpp').read_text(encoding='utf-8-sig')
-assert 'fallbackCv.wait(lock)' in pdf_proxy
+assert 'fallbackCv.wait_for(lock, std::chrono::milliseconds(10))' in pdf_proxy
 assert 'fallbackOpeningThread == std::this_thread::get_id()' in pdf_proxy
 assert 'lock.unlock();\n\n        std::shared_ptr<PdfDocumentSessionInProcess> candidate;' in pdf_proxy

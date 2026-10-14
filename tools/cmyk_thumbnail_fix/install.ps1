@@ -21,8 +21,36 @@ if (-not (Test-Path -LiteralPath $DllPath)) {
 }
 
 function Get-DefaultValue([string]$Path) {
+    $record = Get-DefaultRegistryValue $Path
+    if ($null -eq $record) { return $null }
+    return ,$record.Value
+}
+function Get-DefaultRegistryValue([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
-    return (Get-Item -LiteralPath $Path).GetValue("")
+    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    try {
+        if (@($key.GetValueNames()) -notcontains '') { return $null }
+        $kind = $key.GetValueKind('')
+        $value = $key.GetValue('', $null,
+            [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        return [pscustomobject]@{
+            Kind = [Microsoft.Win32.RegistryValueKind]$kind
+            Value = $value
+        }
+    } finally {
+        $key.Close()
+    }
+}
+function Set-DefaultRegistryValue([string]$Path, $Value,
+    [Microsoft.Win32.RegistryValueKind]$Kind) {
+    New-Item -Path $Path -Force | Out-Null
+    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    try {
+        if ($null -eq $Value) { $Value = [byte[]]@() }
+        $key.SetValue('', $Value, $Kind)
+    } finally {
+        $key.Close()
+    }
 }
 function Set-DefaultValue([string]$Path, [string]$Value) {
     New-Item -Path $Path -Force | Out-Null
@@ -31,16 +59,29 @@ function Set-DefaultValue([string]$Path, [string]$Value) {
 function Backup-One([string]$BackupKey, [string]$Prefix, [string]$Path) {
     $hadName = "Had${Prefix}Override"
     $prevName = "Previous${Prefix}Clsid"
-    $state = Get-ItemProperty -LiteralPath $BackupKey -ErrorAction SilentlyContinue
-    if ($null -ne $state -and $null -ne $state.$hadName) { return }
-    if (Test-Path -LiteralPath $Path) {
-        $previous = Get-DefaultValue $Path
-        New-ItemProperty -Path $BackupKey -Name $hadName -Value 1 -PropertyType DWord -Force | Out-Null
-        if ($null -ne $previous) {
-            New-ItemProperty -Path $BackupKey -Name $prevName -Value ([string]$previous) -PropertyType String -Force | Out-Null
+    $kindName = "Previous${Prefix}Kind"
+    $rawName = "Previous${Prefix}Raw"
+    $backup = Get-Item -LiteralPath $BackupKey -ErrorAction Stop
+    try {
+        if (@($backup.GetValueNames()) -contains $hadName) { return }
+        $record = Get-DefaultRegistryValue $Path
+        $hasPrevious = $null -ne $record
+        $backup.SetValue($hadName, [int]$(if ($hasPrevious) { 1 } else { 0 }),
+            [Microsoft.Win32.RegistryValueKind]::DWord)
+        if (-not $hasPrevious) { return }
+        $kind = [Microsoft.Win32.RegistryValueKind]$record.Kind
+        $raw = $record.Value
+        if ($null -eq $raw) { $raw = [byte[]]@() }
+        $backup.SetValue($kindName, [string]$kind,
+            [Microsoft.Win32.RegistryValueKind]::String)
+        $backup.SetValue($rawName, $raw, $kind)
+        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::String -or
+            $kind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+            $backup.SetValue($prevName, [string]$record.Value,
+                [Microsoft.Win32.RegistryValueKind]::String)
         }
-    } else {
-        New-ItemProperty -Path $BackupKey -Name $hadName -Value 0 -PropertyType DWord -Force | Out-Null
+    } finally {
+        $backup.Close()
     }
 }
 

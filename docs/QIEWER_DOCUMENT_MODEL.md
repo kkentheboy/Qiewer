@@ -350,14 +350,27 @@ second pending edit authority.
 
 ### PSD original-save physical publication (PR67, 2026-10-13)
 
-PsdQuickEdit remains the sole PSD document/session/edit/history owner. Its original-save route adapts the previously captured PSD open-version into the shared low-level FileIdentityRecord, validates the saved staging object, and delegates original publication to FileCommitTransaction::ReplaceSource. The transaction verifies the actual original and staged objects through protected handles, creates a flushed sibling recovery-intent record before displacement, and publishes without overwriting a third-party pathname occupant. Committed PSD version metadata derives from the actual committed object handle, never from reopening the mutable source pathname. A refused or uncertain publication preserves current edits/dirty state. Save Copy delegates to no-overwrite PublishNew. Recovery journal auto-replay, native PSD/PSB reopen/ADS/ACL stress, Explorer restore semantics, and crash-injection remain separate, not-yet-PASS acceptance boundaries.
+PsdQuickEdit remains the sole PSD document/session/edit/history owner. Its original-save route adapts the previously captured PSD open-version into the shared low-level FileIdentityRecord, validates the saved staging object, and delegates original publication to FileCommitTransaction::ReplaceSource. The transaction verifies the actual original and staged objects through protected handles, creates a flushed sibling recovery-intent record before displacement, and publishes without overwriting a third-party pathname occupant. Committed PSD version metadata derives from the actual committed object handle, never from reopening the mutable source pathname. A refused or uncertain publication preserves current edits/dirty state. Save Copy delegates to no-overwrite PublishNew. Directory-entered recovery discovery and explicit no-overwrite recovery use the existing file transaction and deleted-Undo executor, as specified in the Resource/Async Authority. Native Explorer Restore and isolated installer acceptance remain separate boundaries.
 
 
 ### PSD stage cleanup after errors (PR67, 2026-10-13)
 
-PsdQuickEdit captures the staged PSD file identity after serialization. Preparation failures may only delete a matching staged object via `FileCommitTransaction::DeleteOwnedFile`. A publication failure or uncertain result preserves the stage and recovery evidence; exception cleanup no longer deletes a temporary filename that may belong to a third party. Native crash recovery and PSD/PSB round-trip validation remain separate acceptance work.
+PsdQuickEdit serializes with CREATE_NEW and obtains the staged PSD identity from the codec creator handle, carrying that identity through verification rather than re-adopting the pathname. Preparation failures may only delete a matching staged object via `FileCommitTransaction::DeleteOwnedFile`. A publication failure or uncertain result preserves the stage and recovery evidence; exception cleanup no longer deletes a temporary filename that may belong to a third party. PSD/PSB production round-trip evidence is recorded separately from static/low-level tests; failed saves preserve memory edits, dirty state and history.
 
 
 ### Ambiguous multi-RAW browse pairing (PR67)
 
-FolderBrowseRuntime continues to own the scan snapshot and CasePolicy. Both provisional and full folder scans now treat multiple RAW files with the same normalized stem as an ambiguous companion set: no RAW is arbitrarily selected from directory enumeration order, both RAWs remain visible when companion preference is enabled, and the raster asset has no automatic rawPath. This prevents an arbitrary candidate from being swept into paired Delete/Undo. A unique stem-to-RAW pairing continues to use the existing case-policy-aware index. The behavior has a controlled native scanner regression; real case-sensitive disk and every deletion entry still require T04 end-to-end evidence.
+FolderBrowseRuntime continues to own the scan snapshot and CasePolicy. Both provisional and full folder scans treat multiple RAW files with the same normalized stem as an ambiguous companion set: no RAW is selected from enumeration order, both RAWs remain visible when companion preference is enabled, and the raster asset has no automatic rawPath. Full-scan PhotoAsset member identities derive from the already captured fingerprints. Provisional assets without those identities cannot authorize paired deletion. PhotoAssetPaths refuses changed policy or either changed member version; DeletePhotoAsset transports these captured identities into the existing checkpoint preparation, which verifies each expected object through its protected source handle. An old scan therefore cannot adopt a replaced RAW between selection and preparation. Controlled production tests use project-local real JPG/RAW copies; unknown filesystem policy and native Explorer Restore are reported separately from logical-policy and refused-delete evidence.
+
+
+Ordinary disk EditSnapshot and deleted-asset Undo records carry the captured
+checkpoint identity/version. The low-level copy protects that expected object;
+a replaced or rewritten checkpoint cannot be restored or cleaned by its name.
+Discarding UI history does not silently delete a surviving unique recovery object.
+The current application recovery menu projects read-only discovered mappings onto
+the existing Undo executor after explicit user intent. It is not a second Session,
+history or persistent-document owner.
+
+PSD/PSB 属性控件的格式化显示不能回写成用户未请求的编辑：原始字号
+显示未变化时保留文档完整精度，实际输入变化才进入原文字编辑路径。
+CMYK 文字像素编辑继续安全拒绝；仅层名编辑使用原层数据保存。

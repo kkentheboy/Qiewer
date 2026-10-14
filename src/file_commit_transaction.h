@@ -3,18 +3,78 @@
 #include "file_identity.h"
 
 #include <functional>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fasticc {
 
 struct FileCommitBackupResult {
     std::wstring backupPath;
+    // Durable mapping for the checkpoint.  The mapping is flushed before a
+    // successful result is returned and is the only recovery authority for a
+    // restart-discovered checkpoint.
+    std::wstring mappingPath;
     FileIdentityRecord sourceIdentity{};
+    // Identity of the independent checkpoint object.  Callers must retain
+    // this identity alongside the path; the path alone is not authority to
+    // restore or delete a checkpoint after a pathname replacement.
+    FileIdentityRecord checkpointIdentity{};
+    FileIdentityRecord mappingIdentity{};
     std::wstring error;
 
     bool Succeeded() const noexcept {
-        return !backupPath.empty() && sourceIdentity.valid;
+        return !backupPath.empty() && !mappingPath.empty() && sourceIdentity.valid &&
+            sourceIdentity.hasStableFileId && checkpointIdentity.valid &&
+            checkpointIdentity.hasStableFileId && mappingIdentity.valid &&
+            mappingIdentity.hasStableFileId;
     }
+};
+
+// Recovery is intentionally a description, not an instruction to replay.  A
+// caller must present the captured identity again to RestoreRecoveredCheckpoint
+// before any object is published.
+enum class FileCommitRecoveryState : std::uint8_t {
+    Unknown = 0,
+    Prepared,
+    OriginalMoved,
+    Published,
+    Recycled,
+    Recovered,
+    TargetOccupied,
+    SourceMissing,
+    IdentityMismatch,
+    Legacy,
+    Malformed,
+};
+
+struct FileCommitRecoveryRecord {
+    std::wstring originalPath;
+    std::wstring recoveryPath;
+    std::wstring preparedPath;
+    std::wstring journalPath;
+    std::wstring mappingPath;
+
+    // `identity` is the identity named by the record for the object whose
+    // recovery is being described.  More specific fields retain each
+    // independently captured identity for callers that need to explain a
+    // phase transition.
+    FileIdentityRecord identity{};
+    FileIdentityRecord originalIdentity{};
+    FileIdentityRecord recoveryIdentity{};
+    FileIdentityRecord preparedIdentity{};
+    FileIdentityRecord checkpointIdentity{};
+    FileIdentityRecord sourceIdentity{};
+    FileIdentityRecord mappingIdentity{};
+    FileIdentityRecord journalIdentity{};
+
+    FileCommitRecoveryState state = FileCommitRecoveryState::Unknown;
+    std::uint32_t version = 0u;
+    std::wstring stage;
+    std::wstring diagnostic;
+    bool hasJournal = false;
+    bool hasMapping = false;
+    bool legacy = false;
 };
 
 struct FileCommitPublishResult {
@@ -41,9 +101,14 @@ public:
     static FileCommitBackupResult CreateUndoCheckpoint(
         const std::wstring& source,
         const std::wstring& fallbackUndoRoot,
-        const FileIdentityRecord* expectedIdentity = nullptr);
+        const FileIdentityRecord* expectedIdentity = nullptr,
+        const std::function<bool()>& shouldCancel = {});
 
-    static void DeleteUndoCheckpoint(const std::wstring& backup) noexcept;
+    // Delete only the checkpoint object represented by expectedCheckpoint.
+    // A path without its captured identity is never sufficient authority.
+    static bool DeleteUndoCheckpoint(
+        const std::wstring& backup,
+        const FileIdentityRecord& expectedCheckpoint) noexcept;
 
     static FileCommitPublishResult ReplaceSource(
         const std::wstring& source,
@@ -62,7 +127,22 @@ public:
     // No source/backup is consumed even when publication fails.
     static FileCommitPublishResult RestoreCheckpointNew(
         const std::wstring& checkpoint,
-        const std::wstring& destination);
+        const std::wstring& destination,
+        const FileIdentityRecord& expectedCheckpoint);
+
+    // Read-only startup inspection.  This scans only `directory` and its
+    // direct .qiewer_undo child; it never replays, deletes, or overwrites.
+    static std::vector<FileCommitRecoveryRecord> DiscoverRecovery(
+        const std::wstring& directory);
+
+    // Explicit, identity-bound recovery of one discovered checkpoint or V2
+    // replace/recycle journal.  The destination must be absent, the protected
+    // record must still describe the same object/version, and only that
+    // record's own mapping/journal is eligible for cleanup.  The recovery
+    // object itself remains available for a separate identity-bound decision.
+    static FileCommitPublishResult RestoreRecoveredCheckpoint(
+        const FileCommitRecoveryRecord& record,
+        const FileIdentityRecord& expectedCheckpoint);
 
     // Delete the actual expected file object while holding a DELETE handle.
     // A pathname occupied by another file is never an authorization to delete.

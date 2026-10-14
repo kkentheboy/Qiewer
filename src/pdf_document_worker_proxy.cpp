@@ -3,9 +3,14 @@
 #include "ipc/pdf_worker_client_win.h"
 #include "pdf_inprocess_backend_abi.h"
 
+#include <Windows.h>
+
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
+#include <cwchar>
 #include <cwctype>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -18,6 +23,51 @@ using fasticc::ipc::pdfworker::PdfWorkerClient;
 
 bool ShouldFallback(CallStatus status) noexcept {
     return status == CallStatus::Disabled || status == CallStatus::TransportFailed;
+}
+
+// The fallback opener is deliberately kept behind the same opt-in controlled
+// test switch as the rest of the facade tests.  It gives the registered
+// facade test a deterministic window in which a second request can exercise
+// cancellation while waiting for the first opener, without changing normal
+// PDF load timing or introducing a production timeout policy.
+bool ControlledPdfTestHooksEnabled() noexcept {
+    wchar_t value[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", value, static_cast<DWORD>(std::size(value)));
+    return length == 1u && value[0] == L'1';
+}
+
+void DelayControlledFallbackOpenForTest() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t configured[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_FALLBACK_OPEN_DELAY_MS", configured,
+        static_cast<DWORD>(std::size(configured)));
+    if (length == 0u || length >= std::size(configured)) return;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(configured, &end, 10);
+    if (end == configured || *end != L'\0' || parsed == 0ul || parsed > 60000ul) return;
+    auto remaining = std::chrono::milliseconds(static_cast<long long>(parsed));
+    while (remaining.count() > 0) {
+        const auto slice = std::min(remaining, std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(slice);
+        remaining -= slice;
+    }
+}
+
+void SignalControlledFallbackOpenStartedForTest() noexcept {
+    if (!ControlledPdfTestHooksEnabled()) return;
+    wchar_t eventName[512]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_FALLBACK_OPEN_STARTED_EVENT", eventName,
+        static_cast<DWORD>(std::size(eventName)));
+    if (length == 0u || length >= std::size(eventName)) return;
+    HANDLE signal = OpenEventW(EVENT_MODIFY_STATE, FALSE, eventName);
+    if (!signal) signal = CreateEventW(nullptr, TRUE, FALSE, eventName);
+    if (signal) {
+        SetEvent(signal);
+        CloseHandle(signal);
+    }
 }
 
 } // namespace
@@ -35,6 +85,13 @@ struct PdfDocumentSession::Impl {
     // Probe-based primary: used internally.
     std::shared_ptr<PdfDocumentSessionInProcess> EnsureFallback(
         std::wstring& error, const PdfCancellationProbe& probe) {
+        // Do not claim the shared opener for a request that is already stale.
+        // The probe is caller-owned and may re-enter this session, so it must
+        // remain outside fallbackMutex just like the expensive open below.
+        if (probe && probe()) {
+            error = L"已取消";
+            return {};
+        }
         std::unique_lock<std::mutex> lock(fallbackMutex);
         // Exactly one parser opens the fallback, but expensive work and
         // cancellation/progress callbacks never execute under this mutex.
@@ -43,7 +100,18 @@ struct PdfDocumentSession::Impl {
                 error = L"PDF fallback 初始化期间发生重入";
                 return {};
             }
-            fallbackCv.wait(lock);
+            fallbackCv.wait_for(lock, std::chrono::milliseconds(10));
+
+            // A waiter must be able to retire independently of the opener.
+            // Release the gate before invoking an arbitrary/re-entrant probe,
+            // then reacquire it before returning or retrying the state check.
+            lock.unlock();
+            const bool cancelled = probe && probe();
+            lock.lock();
+            if (cancelled) {
+                error = L"已取消";
+                return {};
+            }
         }
         if (fallback) return fallback;
         fallbackOpening = true;
@@ -52,6 +120,8 @@ struct PdfDocumentSession::Impl {
 
         std::shared_ptr<PdfDocumentSessionInProcess> candidate;
         try {
+            SignalControlledFallbackOpenStartedForTest();
+            DelayControlledFallbackOpenForTest();
             candidate = PdfDocumentSessionInProcess::Open(path, error, probe);
         } catch (...) {
             lock.lock();

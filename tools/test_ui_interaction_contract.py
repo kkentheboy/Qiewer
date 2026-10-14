@@ -94,7 +94,9 @@ require('const double activeAspect = ActiveCropAspect();' in main,
         'crop dragging does not use the active preset aspect')
 require('for (int third = 1; third <= 2; ++third)' in main,
         'crop thirds grid is missing')
-require('cropAspectButton_ = CreateOwnerButton(L"自由 ▾"' in main,
+require('cropAspectButton_ = CreateOwnerButton(L"自由"' in main and
+        'case kButtonCropAspectMenu: icon = Icon::ChevronDown;' in main and
+        'DrawToolbarGlyph(item->hDC, id, arrowRect, text, pressed);' in main,
         'crop aspect selector does not advertise its dropdown interaction')
 toolbar_layout = block(main, 'void LayoutToolbarButtons()', 'void UpdateToolbarState()')
 crop_start = 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' if 'if (toolbarMode == fasticc::ToolbarLayoutMode::Crop)' in toolbar_layout else 'if (effectiveMode == WorkspaceMode::Crop)'
@@ -742,6 +744,18 @@ settings_layout = block(settings, 'void LayoutSettingsControls(', 'void UpdateHe
 settings_measure = block(settings, 'void MeasureSettingsLayout(', 'int ActiveSettingsContentHeightLogical(')
 settings_scroll = block(settings, 'void UpdateSettingsScrollInfo(SettingsWindowState& state, bool relayout = true)',
                         'void ScrollSettingsHorizontalTo(')
+dynamic_text_layout = block(settings, 'void RefreshSettingsDynamicTextLayout(',
+                            'void RefreshEditorDisplayControls(')
+require('state.layoutDirty = true;' in dynamic_text_layout and
+        'if (!state.tabVisibilityInitialized) return;' in dynamic_text_layout and
+        'UpdateSettingsScrollInfo(state, true);' in dynamic_text_layout,
+        'dynamic wrapped text must invalidate cached geometry and refresh an initialized dialog')
+for start, end in (
+        ('void RefreshEditorDisplayControls(', 'bool ExistingExecutable('),
+        ('void ApplyThumbnailProviderStatus(', 'bool ConsumePendingThumbnailCheck('),
+        ('void StartThumbnailProviderCheck(', 'void PopulateSettingsControls(')):
+    require('RefreshSettingsDynamicTextLayout(state);' in block(settings, start, end),
+            f'{start} leaves async text changes in stale measured layout')
 require('state.narrowLayout = logicalWidth < 900' in settings_measure and
         'state.measuredCards = state.sectionCards' in settings_measure and
         'state.measuredControls = state.controls' in settings_measure and
@@ -760,7 +774,9 @@ require('const bool fading = modeGuidancePopupAnimating_;' in main and
         'return fading || IsDangerousActionClick(x, y);' in main,
         'closing guidance fade must consume outside pointer presses')
 require('id == kButtonModeGuidanceHelp' in main and
-        'DrawTextW(item->hDC, L"?", 1, &textRect' in main,
+        'case kButtonModeGuidanceHelp: icon = Icon::CircleQuestionMark;' in main and
+        'DrawToolbarGlyph(item->hDC, id, rect, text, pressed);' in main and
+        'qiewer::lucide::Draw(dc, glyph, icon, color);' in main,
         'native accessible help control must visibly render the explicit question mark')
 require('CurrentEditorShellLayout().safeCanvas.right' in help_draw,
         'FullEditor guidance is measured without the safe canvas')
@@ -788,7 +804,7 @@ dedicated_crop = block(toolbar_layout,
     '        if (compareWorkspace) {')
 require('if (!customCompressionCrop_) add(kButtonOpen);' in main and
         'show(openButton_, true);' in dedicated_crop and
-        'place(openButton_, static_cast<int>(std::lround(panel.left + UiF(56.0f)))' in dedicated_crop and
+        'place(openButton_, x, rowY, buttonSize, buttonSize)' in dedicated_crop and
         dedicated_crop.find('show(openButton_, true);') < dedicated_crop.find('finishLayout();') and
         'return;' in dedicated_crop,
         'dedicated Crop returns before shared Normal layout; Open must be reachable there')

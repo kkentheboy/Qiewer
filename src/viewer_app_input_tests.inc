@@ -134,6 +134,198 @@
             }
         }
         normal();
+
+        // Browse wheel zoom is deliberately exercised through the production
+        // WndProc path.  Keep the controlled action sink out of the way for
+        // these viewport-only messages, but retain the existing suite seam and
+        // restore every view-owned fixture before the next input cases.
+        {
+            const bool priorCapture = controlledInputCapture_;
+            const bool priorToolbarAutoHide = settings_.toolbarAutoHideEnabled;
+            const bool priorCurrentMatchesSource = currentImageMatchesSource_;
+            const bool priorFitMode = fitMode_;
+            const float priorActualZoom = actualZoom_;
+            const float priorZoomTarget = zoomTarget_;
+            const float priorPanX = panX_;
+            const float priorPanY = panY_;
+            const D2D1_POINT_2F priorZoomAnchorImage = zoomAnchorImage_;
+            const D2D1_POINT_2F priorZoomAnchorScreen = zoomAnchorScreen_;
+            const RECT canvas = ImageCanvasRect();
+            const bool fixtureReady = currentImage_ && bitmap_ &&
+                canvas.right - canvas.left > 32 && canvas.bottom - canvas.top > 32 &&
+                !zoomAnimating_ && !zoomEaseInOut_;
+            check(fixtureReady, L"browse wheel zoom fixture has a settled canvas");
+            if (fixtureReady) {
+                controlledInputCapture_ = false;
+                settings_.wheelBehavior = 0;
+                settings_.toolbarAutoHideEnabled = false;
+                normalThumbnailBrowserState_.visible = false;
+                normalThumbnailBrowserState_.closing = false;
+                modeGuidancePopupOpen_ = false;
+                modeGuidancePopupAnimating_ = false;
+                modeGuidancePopupRect_ = D2D1::RectF();
+                modeGuidanceTriggerRect_ = D2D1::RectF();
+                fitMode_ = false;
+                actualZoom_ = 1.0f;
+                zoomTarget_ = 1.0f;
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+                currentImageMatchesSource_ = false;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+                KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+                ResetBrowseWheelZoomGroup();
+                ResumeSpeculativePrefetchAfterViewportInteraction();
+
+                const int canvasWidth = canvas.right - canvas.left;
+                const int canvasHeight = canvas.bottom - canvas.top;
+                const POINT firstClient{
+                    canvas.left + canvasWidth / 3,
+                    canvas.top + canvasHeight / 3};
+                const POINT secondClient{
+                    canvas.left + (canvasWidth * 2) / 3,
+                    canvas.top + canvasHeight / 3};
+                const POINT timeoutClient{
+                    canvas.left + canvasWidth / 2,
+                    canvas.top + (canvasHeight * 2) / 3};
+                const auto wheelAt = [&](POINT client, short delta) {
+                    POINT screen = client;
+                    ClientToScreen(hwnd_, &screen);
+                    SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                        MAKEWPARAM(0, static_cast<WORD>(delta)),
+                        MAKELPARAM(screen.x, screen.y));
+                };
+
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                const D2D1_POINT_2F firstAnchorImage = zoomAnchorImage_;
+                const D2D1_POINT_2F firstAnchorScreen = zoomAnchorScreen_;
+                const float firstTarget = zoomTarget_;
+                check(browseWheelZoomGroupActive_ &&
+                    static_cast<int>(zoomAnchorScreen_.x) == firstClient.x &&
+                    static_cast<int>(zoomAnchorScreen_.y) == firstClient.y,
+                    L"first browse wheel captures its viewport anchor");
+                check(std::fabs(firstTarget - 1.17f) <= 0.0001f,
+                    L"first browse wheel establishes the expected target");
+
+                // A nonzero sentinel makes an accidental frame-clock restart
+                // observable without waiting for a timer or sleeping in the
+                // controlled suite.
+                const std::int64_t qpcSentinel = 1;
+                zoomLastQpc_ = qpcSentinel;
+                wheelAt(secondClient, static_cast<short>(WHEEL_DELTA));
+                const float secondTarget = firstTarget * 1.17f;
+                check(browseWheelZoomGroupActive_ &&
+                    std::fabs(zoomAnchorImage_.x - firstAnchorImage.x) <= 0.0001f &&
+                    std::fabs(zoomAnchorImage_.y - firstAnchorImage.y) <= 0.0001f &&
+                    std::fabs(zoomAnchorScreen_.x - firstAnchorScreen.x) <= 0.0001f &&
+                    std::fabs(zoomAnchorScreen_.y - firstAnchorScreen.y) <= 0.0001f,
+                    L"same browse wheel group keeps the first anchor");
+                check(std::fabs(zoomTarget_ - secondTarget) <= 0.0001f,
+                    L"same browse wheel group accumulates its target");
+                check(zoomLastQpc_ == qpcSentinel,
+                    L"same browse wheel retarget keeps the smooth frame clock");
+
+                browseWheelZoomGroupLastInputAt_ =
+                    GetTickCount64() > static_cast<ULONGLONG>(kBrowseWheelZoomGroupGapMs)
+                        ? GetTickCount64() - kBrowseWheelZoomGroupGapMs - 1u : 1u;
+                wheelAt(timeoutClient, static_cast<short>(WHEEL_DELTA));
+                const float thirdTarget = secondTarget * 1.17f;
+                check(browseWheelZoomGroupActive_ &&
+                    static_cast<int>(zoomAnchorScreen_.x) == timeoutClient.x &&
+                    static_cast<int>(zoomAnchorScreen_.y) == timeoutClient.y,
+                    L"wheel after the group gap captures a new anchor");
+                check(std::fabs(zoomTarget_ - thirdTarget) <= 0.0001f,
+                    L"new browse wheel group continues target accumulation");
+
+                SendMessageW(hwnd_, WM_LBUTTONDOWN, MK_LBUTTON,
+                    MAKELPARAM(firstClient.x, firstClient.y));
+                check(!browseWheelZoomGroupActive_,
+                    L"viewport pan clears the browse wheel group");
+                SendMessageW(hwnd_, WM_LBUTTONUP, 0,
+                    MAKELPARAM(firstClient.x, firstClient.y));
+
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                check(browseWheelZoomGroupActive_,
+                    L"browse wheel group can be rearmed after pan");
+                SetFitMode();
+                check(!browseWheelZoomGroupActive_,
+                    L"Fit clears the browse wheel group");
+
+                fitMode_ = false;
+                actualZoom_ = 1.0f;
+                zoomTarget_ = 1.0f;
+                panX_ = 0.0f;
+                panY_ = 0.0f;
+                StopSmoothZoomTicker();
+                zoomAnimating_ = false;
+                zoomEaseInOut_ = false;
+                wheelAt(firstClient, static_cast<short>(WHEEL_DELTA));
+                check(browseWheelZoomGroupActive_,
+                    L"browse wheel group can be rearmed before resize");
+                RECT client{};
+                GetClientRect(hwnd_, &client);
+                SendMessageW(hwnd_, WM_SIZE, SIZE_RESTORED,
+                    MAKELPARAM(std::max<LONG>(1, client.right - client.left),
+                        std::max<LONG>(1, client.bottom - client.top)));
+                check(!browseWheelZoomGroupActive_,
+                    L"resize clears the browse wheel group");
+
+                normal();
+                normalThumbnailBrowserState_.visible = false;
+                const auto compareRects = ComparePaneRects();
+                const D2D1_RECT_F comparePane = compareRects[1];
+                const bool comparePaneReady = comparePane.right - comparePane.left > 8.0f &&
+                    comparePane.bottom - comparePane.top > 8.0f;
+                check(comparePaneReady, L"Compare wheel fixture has an active pane");
+                if (comparePaneReady) {
+                    compare();
+                    for (auto& state : compareThumbnailBrowserStates_) {
+                        state.visible = false;
+                        state.closing = false;
+                        state.transitionStartedAt = 0u;
+                    }
+                    const std::size_t compareIndex = CompareStorageIndexForPane(1);
+                    const POINT compareClient{
+                        static_cast<LONG>((comparePane.left + comparePane.right) * 0.5f),
+                        static_cast<LONG>((comparePane.top + comparePane.bottom) * 0.5f)};
+                    POINT compareScreen = compareClient;
+                    ClientToScreen(hwnd_, &compareScreen);
+                    const float compareBefore = compareSession_.ZoomFactor()[compareIndex];
+                    const float normalActualBeforeCompare = actualZoom_;
+                    const float normalTargetBeforeCompare = zoomTarget_;
+                    ResetBrowseWheelZoomGroup();
+                    SendMessageW(hwnd_, WM_MOUSEWHEEL,
+                        MAKEWPARAM(0, static_cast<WORD>(WHEEL_DELTA)),
+                        MAKELPARAM(compareScreen.x, compareScreen.y));
+                    check(!browseWheelZoomGroupActive_ &&
+                        compareSession_.ZoomFactor()[compareIndex] > compareBefore &&
+                        std::fabs(actualZoom_ - normalActualBeforeCompare) <= 0.0001f &&
+                        std::fabs(zoomTarget_ - normalTargetBeforeCompare) <= 0.0001f,
+                        L"Compare wheel stays on the Compare zoom owner");
+                }
+            }
+
+            normal();
+            StopSmoothZoomTicker();
+            zoomAnimating_ = false;
+            zoomEaseInOut_ = false;
+            KillTimer(hwnd_, kZoomDetailDebounceTimerId);
+            KillTimer(hwnd_, kViewportInteractionSettleTimerId);
+            ResetBrowseWheelZoomGroup();
+            ResumeSpeculativePrefetchAfterViewportInteraction();
+            fitMode_ = priorFitMode;
+            actualZoom_ = priorActualZoom;
+            zoomTarget_ = priorZoomTarget;
+            panX_ = priorPanX;
+            panY_ = priorPanY;
+            zoomAnchorImage_ = priorZoomAnchorImage;
+            zoomAnchorScreen_ = priorZoomAnchorScreen;
+            currentImageMatchesSource_ = priorCurrentMatchesSource;
+            settings_.toolbarAutoHideEnabled = priorToolbarAutoHide;
+            controlledInputCapture_ = priorCapture;
+        }
         folderBrowse_.ThumbnailFilter().filenameQuery = L".png";
         thumbnailSearchDraftQuery_ = L".png";
         normalThumbnailSortExpanded_ = true;
@@ -527,6 +719,54 @@
         // must be consumed before any Save/Confirm action is generated.
         normalThumbnailBrowserState_.Reset(true);
         SetWorkspaceMode(WorkspaceMode::Normal);
+        settings_.uiAnimations = false;
+        // Earlier mode cases may leave a content collapse in progress. The
+        // synchronous input suite does not dispatch its animation timer, so
+        // finish that real transition before asserting the settled geometry.
+        const ULONGLONG geometryDeadline = GetTickCount64() + 500u;
+        while (toolbarAutoHideAnimating_ && GetTickCount64() < geometryDeadline) {
+            Sleep(10);
+            AdvanceToolbarAutoHideAnimation();
+        }
+        check(toolbarContentTransitionPhase_ == ToolbarContentTransitionPhase::None,
+            L"toolbar content transition settles before native geometry checks");
+        SetToolbarAutoHideStateImmediate(false, false);
+        const auto toolbarControlRect = [this](HWND control) {
+            RECT rect{};
+            GetWindowRect(control, &rect);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&rect), 2);
+            return rect;
+        };
+        const auto checkBrowseToolbarGeometry = [&](bool withHelp) {
+            settings_.showModeHelpButton = withHelp;
+            LayoutToolbarButtons();
+            const RECT help = toolbarControlRect(modeHelpButton_);
+            const RECT settings = toolbarControlRect(settingsButton_);
+            if (withHelp) {
+                check(help.right + Ui(static_cast<int>(kButtonGap)) == settings.left &&
+                    help.top == settings.top && help.bottom == settings.bottom &&
+                    help.right - help.left == settings.right - settings.left,
+                    L"help is the same-sized toolbar peer immediately left of Settings");
+            }
+            int left = INT_MAX, right = INT_MIN;
+            for (HWND control : {modeHelpButton_, settingsButton_, sequenceButton_, advancedPreviewButton_,
+                    thumbnailListButton_, saveButton_, buttons_[0], buttons_[1], buttons_[2], buttons_[3],
+                    operationsButton_, autoOptimizeButton_}) {
+                if (control == modeHelpButton_ && !withHelp) continue;
+                const RECT rect = toolbarControlRect(control);
+                left = std::min(left, static_cast<int>(rect.left));
+                right = std::max(right, static_cast<int>(rect.right));
+            }
+            const auto panel = ToolbarPanelRect();
+            check(std::fabs((left + right) - (panel.left + panel.right)) <= 1.1f &&
+                left >= panel.left && right <= panel.right,
+                withHelp ? L"visible browse row including help is centered within toolbar"
+                         : L"browse row remains centered when help preference is disabled");
+        };
+        checkBrowseToolbarGeometry(true);
+        checkBrowseToolbarGeometry(false);
+        settings_.showModeHelpButton = true;
+        LayoutToolbarButtons();
         modeGuidancePopupOpen_ = true;
         modeGuidancePopupAnimating_ = false;
         modeHelpConsumedMouseButton_ = nullptr;

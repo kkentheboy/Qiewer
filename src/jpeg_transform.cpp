@@ -1,17 +1,24 @@
 #include "jpeg_transform.h"
+#include "file_handle_stream.h"
 
 // GDI+ declarations use COM stream and property metadata types. With
 // WIN32_LEAN_AND_MEAN those are not pulled in by windows.h, so include them
 // explicitly before gdiplus.h.
 #include <objidl.h>
 #include <propidl.h>
+#include <shlwapi.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <atomic>
+#include <new>
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #pragma comment(lib, "gdiplus.lib")
+#pragma comment(lib, "shlwapi.lib")
 
 namespace fasticc {
 namespace {
@@ -72,46 +79,145 @@ std::uint16_t RotatedOrientation(std::uint16_t orientation, bool clockwise) {
     return clockwise ? clockwiseMap[orientation] : counterClockwiseMap[orientation];
 }
 
+struct CreatedJpegOutput {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+};
+
+bool MarkCreatedJpegForDeletion(HANDLE handle) noexcept {
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    return SetFileInformationByHandle(
+        handle, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+}
+
+bool CreateJpegOutput(
+    const std::wstring& destinationPath,
+    CreatedJpegOutput& output,
+    FileIdentityRecord* identity) noexcept {
+    output.handle = CreateFileW(
+        destinationPath.c_str(),
+        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (output.handle == INVALID_HANDLE_VALUE) return false;
+
+    const FileIdentityRecord created = QueryFileHandleIdentity(output.handle);
+    if (!created.valid || !created.hasStableFileId) {
+        MarkCreatedJpegForDeletion(output.handle);
+        CloseHandle(output.handle);
+        output.handle = INVALID_HANDLE_VALUE;
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+    if (identity) *identity = created;
+    return true;
+}
+
+void AbandonJpegOutput(CreatedJpegOutput& output) noexcept {
+    if (output.handle == INVALID_HANDLE_VALUE) return;
+    MarkCreatedJpegForDeletion(output.handle);
+    CloseHandle(output.handle);
+    output.handle = INVALID_HANDLE_VALUE;
+}
+
+bool CommitJpegOutput(
+    CreatedJpegOutput& output,
+    FileIdentityRecord* identity) noexcept {
+    if (output.handle == INVALID_HANDLE_VALUE) return false;
+    bool valid = FlushFileBuffers(output.handle) != FALSE;
+    FileIdentityRecord committed{};
+    if (valid) {
+        committed = QueryFileHandleIdentity(output.handle);
+        valid = committed.valid && committed.hasStableFileId;
+    }
+    if (valid && identity) *identity = committed;
+    if (!valid) {
+        AbandonJpegOutput(output);
+        return false;
+    }
+    CloseHandle(output.handle);
+    output.handle = INVALID_HANDLE_VALUE;
+    return true;
+}
+
+bool CopySourceToCreatedJpeg(
+    HANDLE source,
+    HANDLE destination,
+    std::uint64_t sourceBytes) noexcept {
+    if (source == INVALID_HANDLE_VALUE || destination == INVALID_HANDLE_VALUE) return false;
+    if (sourceBytes > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())) {
+        return false;
+    }
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(source, zero, nullptr, FILE_BEGIN) ||
+        !SetFilePointerEx(destination, zero, nullptr, FILE_BEGIN)) {
+        return false;
+    }
+    std::array<BYTE, 64u * 1024u> buffer{};
+    std::uint64_t remaining = sourceBytes;
+    while (remaining != 0u) {
+        const DWORD request = static_cast<DWORD>(std::min<std::uint64_t>(
+            remaining, static_cast<std::uint64_t>(buffer.size())));
+        DWORD read = 0u;
+        if (!ReadFile(source, buffer.data(), request, &read, nullptr) || read != request) {
+            return false;
+        }
+        DWORD written = 0u;
+        if (!WriteFile(destination, buffer.data(), read, &written, nullptr) ||
+            written != read) {
+            return false;
+        }
+        remaining -= read;
+    }
+    return FlushFileBuffers(destination) != FALSE;
+}
+
 // Copies the JPEG byte-for-byte and changes only EXIF Orientation. This is the
 // fastest path and preserves ICC, EXIF, GPS, thumbnails and the compressed scan.
 bool CopyAndPatchExifOrientation(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,
-    bool clockwise) {
-    DeleteFileW(destinationPath.c_str());
-    if (!CopyFileW(sourcePath.c_str(), destinationPath.c_str(), FALSE)) {
-        return false;
-    }
+    bool clockwise,
+    FileIdentityRecord* outIdentity) {
+    CreatedJpegOutput output{};
+    if (!CreateJpegOutput(destinationPath, output, nullptr)) return false;
 
-    HANDLE file = CreateFileW(
-        destinationPath.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        0,
+    HANDLE source = CreateFileW(
+        sourcePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
         nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        DeleteFileW(destinationPath.c_str());
+    if (source == INVALID_HANDLE_VALUE) {
+        AbandonJpegOutput(output);
         return false;
     }
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 4 || size.QuadPart > SIZE_MAX) {
-        CloseHandle(file);
-        DeleteFileW(destinationPath.c_str());
+    if (!GetFileSizeEx(source, &size) || size.QuadPart < 4 ||
+        static_cast<ULONGLONG>(size.QuadPart) > static_cast<ULONGLONG>(SIZE_MAX) ||
+        !CopySourceToCreatedJpeg(source, output.handle,
+            static_cast<std::uint64_t>(size.QuadPart))) {
+        CloseHandle(source);
+        AbandonJpegOutput(output);
         return false;
     }
-    HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    CloseHandle(source);
+
+    HANDLE mapping = CreateFileMappingW(output.handle, nullptr, PAGE_READWRITE, 0, 0, nullptr);
     if (!mapping) {
-        CloseHandle(file);
-        DeleteFileW(destinationPath.c_str());
+        AbandonJpegOutput(output);
         return false;
     }
     BYTE* data = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));
     if (!data) {
         CloseHandle(mapping);
-        CloseHandle(file);
-        DeleteFileW(destinationPath.c_str());
+        AbandonJpegOutput(output);
         return false;
     }
 
@@ -167,16 +273,16 @@ bool CopyAndPatchExifOrientation(
     }
 
     if (patched) {
-        FlushViewOfFile(data, 0);
-        FlushFileBuffers(file);
+        patched = FlushViewOfFile(data, 0) != FALSE;
     }
     UnmapViewOfFile(data);
     CloseHandle(mapping);
-    CloseHandle(file);
     if (!patched) {
-        DeleteFileW(destinationPath.c_str());
+        AbandonJpegOutput(output);
+        return false;
     }
-    return patched;
+    if (!CommitJpegOutput(output, outIdentity)) return false;
+    return true;
 }
 
 }  // namespace
@@ -184,8 +290,10 @@ bool CopyAndPatchExifOrientation(
 HRESULT RotateJpegLosslessly(
     const std::wstring& sourcePath,
     const std::wstring& destinationPath,
-    bool clockwise) {
-    if (CopyAndPatchExifOrientation(sourcePath, destinationPath, clockwise)) {
+    bool clockwise,
+    FileIdentityRecord* outIdentity) {
+    if (outIdentity) *outIdentity = {};
+    if (CopyAndPatchExifOrientation(sourcePath, destinationPath, clockwise, outIdentity)) {
         return S_OK;
     }
 
@@ -212,9 +320,25 @@ HRESULT RotateJpegLosslessly(
     parameters.Parameter[0].NumberOfValues = 1;
     parameters.Parameter[0].Value = &transform;
 
-    DeleteFileW(destinationPath.c_str());
-    const Gdiplus::Status status = image.Save(destinationPath.c_str(), &jpegEncoder, &parameters);
-    return status == Gdiplus::Ok ? S_OK : E_FAIL;
+    CreatedJpegOutput output{};
+    if (!CreateJpegOutput(destinationPath, output, nullptr)) return E_FAIL;
+    IStream* stream = new (std::nothrow) FileHandleStream(output.handle);
+    HRESULT streamHr = stream ? S_OK : E_OUTOFMEMORY;
+    if (FAILED(streamHr) || !stream) {
+        AbandonJpegOutput(output);
+        return E_FAIL;
+    }
+    const Gdiplus::Status status = image.Save(stream, &jpegEncoder, &parameters);
+    if (status == Gdiplus::Ok) {
+        streamHr = stream->Commit(STGC_DEFAULT);
+    }
+    stream->Release();
+    if (status != Gdiplus::Ok || FAILED(streamHr) ||
+        !CommitJpegOutput(output, outIdentity)) {
+        AbandonJpegOutput(output);
+        return E_FAIL;
+    }
+    return S_OK;
 }
 
 }  // namespace fasticc

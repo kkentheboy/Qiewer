@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <csetjmp>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,11 @@
 #include <limits>
 #include <thread>
 #include <utility>
+
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #if defined(FASTICC_HAVE_LIBJPEG)
 extern "C" {
@@ -58,6 +64,99 @@ void JpegErrorExit(j_common_ptr common) {
     }
     std::longjmp(manager->jump, 1);
 }
+
+#if defined(_WIN32)
+struct CreatedJpegFile {
+    HANDLE creator = INVALID_HANDLE_VALUE;
+    FILE* stream = nullptr;
+};
+
+bool MarkCreatedJpegFileForDeletion(HANDLE creator) noexcept {
+    if (creator == INVALID_HANDLE_VALUE) return false;
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+    return SetFileInformationByHandle(
+        creator, FileDispositionInfo, &disposition, sizeof(disposition)) != FALSE;
+}
+
+void AbandonCreatedJpegFile(CreatedJpegFile& output) noexcept {
+    if (output.stream) {
+        std::fclose(output.stream);
+        output.stream = nullptr;
+    }
+    if (output.creator != INVALID_HANDLE_VALUE) {
+        MarkCreatedJpegFileForDeletion(output.creator);
+        CloseHandle(output.creator);
+        output.creator = INVALID_HANDLE_VALUE;
+    }
+}
+
+bool CreateCreatedJpegFile(
+    const std::wstring& path,
+    CreatedJpegFile& output) noexcept {
+    output.creator = CreateFileW(
+        path.c_str(),
+        GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (output.creator == INVALID_HANDLE_VALUE) return false;
+
+    const FileIdentityRecord identity = QueryFileHandleIdentity(output.creator);
+    if (!identity.valid || !identity.hasStableFileId) {
+        AbandonCreatedJpegFile(output);
+        SetLastError(ERROR_INVALID_DATA);
+        return false;
+    }
+
+    HANDLE streamHandle = INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(
+            GetCurrentProcess(), output.creator,
+            GetCurrentProcess(), &streamHandle,
+            0u, FALSE, DUPLICATE_SAME_ACCESS)) {
+        AbandonCreatedJpegFile(output);
+        return false;
+    }
+    const int descriptor = _open_osfhandle(
+        reinterpret_cast<intptr_t>(streamHandle), _O_BINARY | _O_RDWR);
+    if (descriptor == -1) {
+        CloseHandle(streamHandle);
+        AbandonCreatedJpegFile(output);
+        return false;
+    }
+    output.stream = _fdopen(descriptor, "wb");
+    if (!output.stream) {
+        _close(descriptor);
+        AbandonCreatedJpegFile(output);
+        return false;
+    }
+    return true;
+}
+
+bool CommitCreatedJpegFile(
+    CreatedJpegFile& output,
+    FileIdentityRecord* identity) noexcept {
+    if (output.creator == INVALID_HANDLE_VALUE || !output.stream) return false;
+    bool valid = std::fclose(output.stream) == 0;
+    output.stream = nullptr;
+    if (valid) valid = FlushFileBuffers(output.creator) != FALSE;
+    FileIdentityRecord committed{};
+    if (valid) {
+        committed = QueryFileHandleIdentity(output.creator);
+        valid = committed.valid && committed.hasStableFileId;
+    }
+    if (valid && identity) *identity = committed;
+    if (!valid) {
+        AbandonCreatedJpegFile(output);
+        return false;
+    }
+    CloseHandle(output.creator);
+    output.creator = INVALID_HANDLE_VALUE;
+    return true;
+}
+#endif
 using JpegTraceClock = std::chrono::steady_clock;
 
 double JpegTraceMilliseconds(JpegTraceClock::time_point started) noexcept {
@@ -1227,9 +1326,12 @@ bool EncodeJpegFast(
     const DecodedImage& image,
     const FastJpegEncodeOptions& options,
     const std::function<bool()>& shouldCancel,
-    std::wstring* errorMessage) {
+    std::wstring* errorMessage,
+    FileIdentityRecord* outIdentity) {
+    if (outIdentity) *outIdentity = {};
 #if !defined(FASTICC_HAVE_LIBJPEG)
     (void)path; (void)image; (void)options; (void)shouldCancel;
+    (void)outIdentity;
     if (errorMessage) *errorMessage = L"libjpeg-turbo/libjpeg 未启用";
     return false;
 #else
@@ -1239,12 +1341,24 @@ bool EncodeJpegFast(
         return false;
     }
 #ifdef _WIN32
-    FILE* file = nullptr;
-    if (_wfopen_s(&file, path.c_str(), L"wb") != 0) file = nullptr;
+    CreatedJpegFile output{};
+    if (!CreateCreatedJpegFile(path, output)) {
+        if (errorMessage) *errorMessage = L"无法以唯一创建方式建立 JPEG 临时文件";
+        return false;
+    }
+    FILE* file = output.stream;
 #else
     FILE* file = std::fopen(std::filesystem::path(path).string().c_str(), "wb");
 #endif
     if (!file) {
+#ifdef _WIN32
+        AbandonCreatedJpegFile(output);
+#else
+        if (file) {
+            std::fclose(file);
+            std::remove(std::filesystem::path(path).string().c_str());
+        }
+#endif
         if (errorMessage) *errorMessage = L"无法创建 JPEG 临时文件";
         return false;
     }
@@ -1262,10 +1376,10 @@ bool EncodeJpegFast(
 #pragma warning(pop)
 #endif
         jpeg_destroy_compress(&info);
-        std::fclose(file);
 #ifdef _WIN32
-        DeleteFileW(path.c_str());
+        AbandonCreatedJpegFile(output);
 #else
+        std::fclose(file);
         std::remove(std::filesystem::path(path).string().c_str());
 #endif
         if (errorMessage) *errorMessage = WidenAscii(errors.message);
@@ -1306,10 +1420,10 @@ bool EncodeJpegFast(
     errors.scratch1 = std::malloc(rgbRowBytes);
     if (!errors.scratch1) {
         jpeg_destroy_compress(&info);
-        std::fclose(file);
 #ifdef _WIN32
-        DeleteFileW(path.c_str());
+        AbandonCreatedJpegFile(output);
 #else
+        std::fclose(file);
         std::remove(std::filesystem::path(path).string().c_str());
 #endif
         if (errorMessage) *errorMessage = L"内存分配失败";
@@ -1323,10 +1437,10 @@ bool EncodeJpegFast(
             errors.scratch1 = nullptr;
             jpeg_abort_compress(&info);
             jpeg_destroy_compress(&info);
-            std::fclose(file);
 #ifdef _WIN32
-            DeleteFileW(path.c_str());
+            AbandonCreatedJpegFile(output);
 #else
+            std::fclose(file);
             std::remove(std::filesystem::path(path).string().c_str());
 #endif
             if (errorMessage) *errorMessage = L"操作已取消";
@@ -1350,7 +1464,14 @@ bool EncodeJpegFast(
     errors.scratch1 = nullptr;
     jpeg_finish_compress(&info);
     jpeg_destroy_compress(&info);
+#ifdef _WIN32
+    if (!CommitCreatedJpegFile(output, outIdentity)) {
+        if (errorMessage) *errorMessage = L"JPEG 输出对象身份或刷新状态无法确认";
+        return false;
+    }
+#else
     std::fclose(file);
+#endif
     return true;
 #endif
 }

@@ -11,6 +11,7 @@ manual_install = (ROOT / "tools" / "cmyk_thumbnail_fix" / "install.ps1").read_te
 manual_uninstall = (ROOT / "tools" / "cmyk_thumbnail_fix" / "uninstall.ps1").read_text(encoding="utf-8")
 installer = read_effective_installer(ROOT)
 integrated = (ROOT / "installer" / "qiewer-cmyk-thumbnail.ps1").read_text(encoding="utf-8")
+shell_cleanup = (ROOT / "installer" / "qiewer-shell-user-cleanup.ps1").read_text(encoding="utf-8")
 main = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
 
 assert 'set(QIEWER_TINYEXR_VERSION "1.0.13")' in cmake
@@ -46,6 +47,8 @@ for ext in (".gif", ".jpg", ".jpeg", ".jpe", ".jfif", ".tif", ".tiff", ".exr", "
     assert ext in manual_install
 assert "Previous${Prefix}Clsid" in manual_install and "Had${Prefix}Override" in manual_install
 assert "Previous${Prefix}Clsid" in manual_uninstall and "Had${Prefix}Override" in manual_uninstall
+assert "Previous${Prefix}Kind" in manual_install and "Previous${Prefix}Raw" in manual_install
+assert "Previous${Prefix}Kind" in manual_uninstall and "Previous${Prefix}Raw" in manual_uninstall
 assert "Stop-Process -Name explorer" not in manual_install and "Stop-Process -Name explorer" not in manual_uninstall
 
 # The provider is part of the normal installer, independent of default-open tasks.
@@ -57,6 +60,8 @@ assert "InstallCmykThumbnailProvider" in installer
 assert "UninstallCmykThumbnailProvider" in installer
 assert "if not InstallCmykThumbnailProvider then Abort;" in installer
 assert "if not UninstallCmykThumbnailProvider then begin" in installer
+assert "RunModelThumbnailAction('ModelBind'" in installer
+assert "RunModelThumbnailAction('ModelRestore'" in installer
 assert "associate_jpg" not in installer[installer.index("function InstallCmykThumbnailProvider"):installer.index("function InstallThumbnailProvider")]
 
 # 4.5.97 owns JPG aliases and TIFF; ordinary TIFF is still delegated by the provider.
@@ -69,10 +74,25 @@ assert '"SystemFileAssociations\\$Ext\\ShellEx\\$ThumbGuid"' in integrated
 assert "Test-RegistrationHealthy" in integrated
 assert "$hadName = 'Had' + $Prefix + 'Override'" in integrated
 assert "$previousName = 'Previous' + $Prefix + 'Clsid'" in integrated
+assert "Previous' + $Prefix + 'Kind" in integrated and "Previous' + $Prefix + 'Raw" in integrated
+assert "DoNotExpandEnvironmentNames" in integrated
 assert "Save-HandlerBackup $backupKey 'Direct'" in integrated
 assert "Save-HandlerBackup $backupKey 'System'" in integrated
 assert "Restore-OneHandler" in integrated and "Restore-Handler" in integrated
+assert "'ModelBind', 'ModelRestore'" in integrated
+assert "function Invoke-ModelBind" in integrated and "function Invoke-ModelRestore" in integrated
+assert "PreviousKind" in integrated and "PreviousRaw" in integrated
+assert "Convert-ModelRegistryPath" in integrated
 assert "Migrate-LegacyPerUserFix" in integrated and "QiewerCmykThumbnailFix" in integrated
+for script in (integrated, manual_uninstall, shell_cleanup):
+    assert "Remove-QiewerDefaultAndPruneEmptyHandler" in script
+    assert "GetValueNames()" in script
+    assert "DoNotExpandEnvironmentNames" in script
+    assert "DeleteValue('', $false)" in script
+assert "Remove-Item -LiteralPath $HandlerPath -Recurse" not in integrated
+assert "Remove-Item -LiteralPath $Path -Recurse" not in manual_uninstall
+assert "Remove-Item -LiteralPath $handlerPath -Recurse" not in shell_cleanup
+assert "Remove-Item -LiteralPath $legacyGenericImageThumb -Recurse" not in shell_cleanup
 assert "HKLM:\\Software\\Classes" in integrated
 assert "CacheRevision" in integrated
 assert "Stop-Process -Name explorer" not in integrated

@@ -2905,7 +2905,9 @@ void CreateControls(WorkspaceState& s) {
         HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             0,0,0,0, s.hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), s.instance, nullptr); SetFont(h, font); return h; };
 
-    s.prevButton = button(kIdPrevPage, L"‹"); s.nextButton = button(kIdNextPage, L"›");
+    // Keep the full action names on the HWND for accessibility. The compact
+    // rail paints the directional glyph through the shared Lucide renderer.
+    s.prevButton = button(kIdPrevPage, L"上一页"); s.nextButton = button(kIdNextPage, L"下一页");
     s.pageLabel = label(kIdPage, L"画板"); s.adjustmentTitle = label(kIdAdjustmentTitle, L"选择 / 移动");
     s.selectToolButton = button(kIdSelectTool, L"选择 / 移动");
     s.colorToolButton = button(kIdColorTool, L"单色修改");
@@ -3014,6 +3016,8 @@ bool DrawOwnerButton(const WorkspaceState& s, DRAWITEMSTRUCT* dis) {
             case kIdRedo: glyph = editorshell::ToolGlyph::Redo; break;
             case kIdMoreCommands: glyph = editorshell::ToolGlyph::Menu; break;
             case kIdClose: glyph = editorshell::ToolGlyph::Exit; break;
+            case kIdPrevPage: glyph = editorshell::ToolGlyph::ChevronLeft; break;
+            case kIdNextPage: glyph = editorshell::ToolGlyph::ChevronRight; break;
             default: drawGlyph = false; break;
         }
         if (drawGlyph) {

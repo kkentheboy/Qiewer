@@ -13,6 +13,12 @@ bool IsSameText(const std::wstring& left, const std::wstring& right) {
     return true;
 }
 
+bool IsSameRegistryValue(const ThumbnailRegistryValue& left,
+    const ThumbnailRegistryValue& right) {
+    return left.present == right.present &&
+        (!left.present || (left.type == right.type && left.data == right.data));
+}
+
 }  // namespace
 
 bool IsSameThumbnailHandler(const std::wstring& left, const std::wstring& right) {
@@ -58,16 +64,21 @@ bool EnableThumbnailHandler(ThumbnailHandlerRegistryBackend& backend,
         }
     }
 
+    ThumbnailRegistryValue previousHandler;
+    if (currentResult == ThumbnailRegistryReadResult::Present) {
+        const ThumbnailRegistryReadResult rawResult =
+            backend.ReadCurrentHandlerValue(extension, previousHandler);
+        if (rawResult != ThumbnailRegistryReadResult::Present) return false;
+    }
+    const ThumbnailRegistryValue capturedPrevious = previousHandler;
     bool hadPrevious = currentResult == ThumbnailRegistryReadResult::Present;
-    std::wstring previousHandler = hadPrevious ? current : std::wstring{};
     bool backupCreated = false;
     const ThumbnailRegistryReadResult backupResult =
         backend.ReadBackup(extension, hadPrevious, previousHandler);
     if (backupResult == ThumbnailRegistryReadResult::Error) return false;
     if (backupResult == ThumbnailRegistryReadResult::Missing) {
         hadPrevious = currentResult == ThumbnailRegistryReadResult::Present;
-        previousHandler = hadPrevious ? current : std::wstring{};
-        if (!backend.WriteBackup(extension, hadPrevious, previousHandler)) return false;
+        if (!backend.WriteBackup(extension, hadPrevious, capturedPrevious)) return false;
         backupCreated = true;
     }
 
@@ -91,22 +102,22 @@ bool RestoreThumbnailHandler(ThumbnailHandlerRegistryBackend& backend,
     }
 
     bool hadPrevious = false;
-    std::wstring previousHandler;
+    ThumbnailRegistryValue previousHandler;
     const ThumbnailRegistryReadResult backupResult =
         backend.ReadBackup(extension, hadPrevious, previousHandler);
     if (backupResult == ThumbnailRegistryReadResult::Error) return false;
 
     const bool restored = hadPrevious
-        ? backend.WriteCurrentHandler(extension, previousHandler)
-        : backend.DeleteCurrentHandler(extension);
+        ? previousHandler.present && backend.WriteCurrentHandlerValue(extension, previousHandler)
+        : backend.DeleteCurrentHandler(extension, qiewerHandler);
     if (!restored) return false;
 
-    std::wstring verified;
+    ThumbnailRegistryValue verified;
     const ThumbnailRegistryReadResult verifiedResult =
-        backend.ReadCurrentHandler(extension, verified);
+        backend.ReadCurrentHandlerValue(extension, verified);
     const bool verifiedOk = hadPrevious
         ? verifiedResult == ThumbnailRegistryReadResult::Present &&
-            IsSameThumbnailHandler(verified, previousHandler)
+            IsSameRegistryValue(verified, previousHandler)
         : verifiedResult == ThumbnailRegistryReadResult::Missing;
     if (!verifiedOk) return false;
 

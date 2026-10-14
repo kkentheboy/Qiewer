@@ -14,6 +14,7 @@ bookkeeping but retains active prefetch ownership until the worker unwinds.
 | State / resource | Current owner | Writer | Readers | Generation authority | Cancel authority | Cache authority | Shutdown owner | Process location |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Viewer composition / Win32 presentation | `ViewerApp` | `ViewerApp` presentation code | capability runtimes/render path | current browse generation is delegated to the owning load/runtime path | ViewerApp coordinates owner shutdown | active D2D presentation resources only, including max-texture tile sets rebuilt from owner-retained CPU pixels; never a business/decode cache | `ViewerApp` | Host |
+| ordinary browse wheel-group anchor / target / animation clock | existing `ViewerApp` view transform | production wheel and transform handlers | existing zoom animation / quality request path | none; load/runtime generation is unchanged | ViewerApp navigation, mode/view changes, pan, resize and close | none | `ViewerApp` | Host |
 | Loading/status presentation leases | `ViewerApp` local `OverlayLeaseManager` | ViewerApp begin/update/exact completion | title/viewport projection | carries existing request id; local sequence owns presentation lifetime only | originating task cancellation through ViewerApp | none | ViewerApp closes admission and clears leases | Host |
 | ordinary foreground/upgrade/prefetch eligibility | `ViewerPipelineRuntime` | `ViewerPipelineRuntime` | load/decode/presentation integration | existing viewer pipeline/load authority | pipeline/load runtime | none | owning ViewerApp/runtime | Host |
 | ordinary image load lifecycle | `ImageLoadRuntime` | `ImageLoadRuntime` methods | ViewerApp/pipeline | `ImageLoadRuntime` | `ImageLoadRuntime` | no separate cache | owning ViewerApp/runtime | Host |
@@ -176,3 +177,22 @@ Resource-pressure clarification:
 4. ResourceBudget reclaim calls the registered owner. The coordinator never directly erases business objects.
 5. Adapters and shadow documents are read-only seams until a later Gate explicitly transfers authority.
 6. If a new state cannot be placed unambiguously in this table, architecture review is required before implementation.
+
+
+Physical file recovery clarification (PR67): ViewerApp's existing ordinary disk
+and deleted-asset histories retain checkpoint identities and recovery obligation.
+The owner-local checkpoint identity map transports creator identity from existing
+save workers into those records; it does not mint a Session or generation.
+FileCommitTransaction creates/copies/publishes and inspects bounded durable
+records only. Folder scan workers return read-only recovery descriptions tagged
+with the existing folder ticket. ViewerApp projects them and explicit recovery
+runs on the existing deleted-Undo worker. Delete/deleted-Undo UiPayloadMailbox
+owns undelivered result transport until exact owner consumption or close drain;
+physical recovery files survive unknown, stale, failed-post and closing results.
+
+Paired delete clarification: full-scan PhotoAsset identities derive from that
+snapshot's existing fingerprints, while provisional assets remain presentation
+only. ViewerApp passes captured members to the existing delete worker;
+checkpoint preparation validates those exact versions on its source handles.
+This transport neither becomes a second browse owner nor re-adopts a current
+RAW pathname after an old snapshot or request has been invalidated.
