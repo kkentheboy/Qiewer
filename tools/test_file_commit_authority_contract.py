@@ -138,6 +138,14 @@ assert 'src/file_commit_transaction.cpp' in CMAKE
 assert 'QiewerFileCommitTransactionTests' in CMAKE
 assert 'test_file_commit_authority_contract.py' in CMAKE
 
+# A COPY_FILE_FAIL_IF_EXISTS rejection may be caused by an unrelated file
+# created after export name selection. Shutdown/cancellation cannot authorize
+# removing that path; CopyFileExW's PROGRESS_CANCEL handles its own partial.
+group_export_copy = block('bool CopyTemporaryGroupFileCancelable(', 'static std::wstring UniqueTemporaryGroupExportPath(')
+assert 'COPY_FILE_FAIL_IF_EXISTS' in group_export_copy
+assert 'DeleteFileW(target.c_str())' not in group_export_copy
+assert 'PROGRESS_CANCEL' in group_export_copy
+
 print('PASS: File commit authority contract')
 
 # Shutdown may diagnose a blocked worker but must not kill the user's app.
