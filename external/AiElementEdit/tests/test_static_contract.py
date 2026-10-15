@@ -53,6 +53,23 @@ check('grid.coordinateBounds' in ui,
       'Hit grid still assumes all object coordinates lie inside the artboard')
 check('RenderIsolatedRegion(pageIndex, normalized, bounds, width, height, 0, 0' in doc,
       'Selection export still clips rendering to the original artboard')
+# Regression: failed AI PNG encodes must never truncate or unlink the chosen output.
+# Both merged and per-element exports call SaveSelectionPng -> SavePng.
+save_png = doc[doc.index('bool AiElementDocument::SavePng'):doc.index('bool AiElementDocument::SaveSelectionPng')]
+check('DeleteFileW(outputPath.c_str())' not in save_png,
+      'AI PNG failure path can still delete the user-selected destination')
+check('InitializeFromFilename(stagePath.c_str(), GENERIC_WRITE)' in save_png and
+      'CREATE_NEW' in save_png and 'FILE_DISPOSITION_INFO' in save_png,
+      'AI PNG encoding lacks a uniquely owned staging file and identity-bound failure cleanup')
+check('sameObject(createdStage, now)' in save_png and
+      'sameObject(originalTarget, currentTarget)' in save_png,
+      'AI PNG stage or pre-existing destination is not identity-checked before commit')
+check('MOVEFILE_WRITE_THROUGH' in save_png and
+      'MOVEFILE_REPLACE_EXISTING' in save_png,
+      'AI PNG successful export no longer publishes the validated staging file')
+check(worker.count('document_->SaveSelectionPng(') >= 3,
+      'AI merged, separate and group-element exports do not share the protected writer')
+
 render_selection = doc[doc.index('bool AiElementDocument::RenderSelection'):doc.index('bool AiElementDocument::SavePng')]
 check('bounds.left / page.widthPoints' not in render_selection and 'bounds.right / page.widthPoints' not in render_selection,
       'Selection export still clamps outside objects through artboard-relative crop math')
