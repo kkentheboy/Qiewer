@@ -1244,6 +1244,8 @@ else()
     target_compile_options(QiewerTemporaryGroupRuntimeTests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_test(NAME QiewerTemporaryGroupRuntimeTests COMMAND QiewerTemporaryGroupRuntimeTests)
+add_test(NAME QiewerTemporaryGroupExportCancelContract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_temporary_group_export_cancel_contract.py")
 
 if(WIN32)
     add_executable(QiewerRecipeSaveRuntimeTests

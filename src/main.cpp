@@ -16521,11 +16521,9 @@ void RefreshUiFeedbackTicker() {
         const BOOL copied = CopyFileExW(
             source.c_str(), target.c_str(), TemporaryGroupCopyProgress,
             &cancellation, nullptr, COPY_FILE_FAIL_IF_EXISTS);
-        if (!copied && shuttingDown_.load(std::memory_order_acquire)) {
-            // PROGRESS_CANCEL normally removes the destination. Delete again as
-            // a defensive cleanup for providers/filesystems with unusual semantics.
-            DeleteFileW(target.c_str());
-        }
+        // PROGRESS_CANCEL makes CopyFileExW remove its own partial destination.
+        // Never unlink `target` after a failed COPY_FILE_FAIL_IF_EXISTS copy:
+        // another process may have created that pathname before the copy began.
         return copied != FALSE;
     }
 
