@@ -16521,11 +16521,12 @@ void RefreshUiFeedbackTicker() {
         const BOOL copied = CopyFileExW(
             source.c_str(), target.c_str(), TemporaryGroupCopyProgress,
             &cancellation, nullptr, COPY_FILE_FAIL_IF_EXISTS);
-        if (!copied && shuttingDown_.load(std::memory_order_acquire)) {
-            // PROGRESS_CANCEL normally removes the destination. Delete again as
-            // a defensive cleanup for providers/filesystems with unusual semantics.
-            DeleteFileW(target.c_str());
-        }
+        // PROGRESS_CANCEL asks CopyFileExW to discard a partial destination.
+        // An unsuccessful COPY_FILE_FAIL_IF_EXISTS copy can also mean another
+        // process created the target after our name selection. A failed copy
+        // plus shutdown is not ownership proof: never unlink target by path.
+        // Any unusual provider-owned partial output needs explicit identity
+        // evidence before a separate cleanup may be attempted.
         return copied != FALSE;
     }
 
