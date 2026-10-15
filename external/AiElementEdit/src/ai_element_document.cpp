@@ -1067,6 +1067,88 @@ bool AiElementDocument::RenderSelection(std::uint32_t pageIndex, const std::vect
 
 bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outputPath, std::wstring& error) {
     if (bitmap.Empty() || outputPath.empty()) { error = L"PNG 导出参数无效"; return false; }
+
+    // Capture the destination before encoding. A new occupant or changed file
+    // must not silently become the target of a previously approved export.
+    const auto inspectFile = [](const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info) {
+        HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        const bool ok = GetFileInformationByHandle(file, &info) != FALSE;
+        CloseHandle(file);
+        return ok;
+    };
+    const auto sameObject = [](const BY_HANDLE_FILE_INFORMATION& a,
+                               const BY_HANDLE_FILE_INFORMATION& b) {
+        return a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+            a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+    };
+    const DWORD initialAttributes = GetFileAttributesW(outputPath.c_str());
+    const bool replaceExisting = initialAttributes != INVALID_FILE_ATTRIBUTES;
+    BY_HANDLE_FILE_INFORMATION originalTarget{};
+    if ((replaceExisting &&
+            ((initialAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u ||
+             !inspectFile(outputPath, originalTarget))) ||
+        (!replaceExisting && GetLastError() != ERROR_FILE_NOT_FOUND &&
+         GetLastError() != ERROR_PATH_NOT_FOUND)) {
+        error = L"无法确认 PNG 导出目标，原文件未修改。";
+        return false;
+    }
+
+    // Reserve a unique sibling with CREATE_NEW; WIC must never open the actual
+    // output until its complete PNG has been encoded and committed.
+    static std::atomic<std::uint64_t> stageSerial{0u};
+    std::wstring stagePath;
+    BY_HANDLE_FILE_INFORMATION createdStage{};
+    for (unsigned attempt = 0u; attempt != 16u; ++attempt) {
+        std::wstring candidate = outputPath + L".qiewer-ai-stage-" +
+            std::to_wstring(GetCurrentProcessId()) + L"-" +
+            std::to_wstring(GetCurrentThreadId()) + L"-" +
+            std::to_wstring(stageSerial.fetch_add(1u, std::memory_order_relaxed));
+        HANDLE file = CreateFileW(candidate.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            const bool known = GetFileInformationByHandle(file, &createdStage) != FALSE;
+            CloseHandle(file);
+            if (!known) {
+                // Unknown ownership is never authority to delete the path.
+                error = L"无法确认 PNG 临时文件身份，导出已取消。";
+                return false;
+            }
+            stagePath = std::move(candidate);
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS && GetLastError() != ERROR_ALREADY_EXISTS) break;
+    }
+    if (stagePath.empty()) {
+        error = L"无法创建 PNG 临时文件，原目标文件未修改。";
+        return false;
+    }
+    const auto openOwnedStage = [&]() {
+        HANDLE file = CreateFileW(stagePath.c_str(), FILE_READ_ATTRIBUTES | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+        BY_HANDLE_FILE_INFORMATION now{};
+        if (!GetFileInformationByHandle(file, &now) ||
+            !sameObject(createdStage, now) ||
+            (now.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            CloseHandle(file);
+            return INVALID_HANDLE_VALUE;
+        }
+        return file;
+    };
+    const auto discardOwnedStage = [&]() {
+        HANDLE file = openOwnedStage();
+        if (file == INVALID_HANDLE_VALUE) return;
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        (void)SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+        CloseHandle(file);
+    };
+
     IWICImagingFactory* factory = nullptr;
     IWICStream* stream = nullptr;
     IWICBitmapEncoder* encoder = nullptr;
@@ -1075,7 +1157,7 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outp
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
         IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(outputPath.c_str(), GENERIC_WRITE);
+    if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(stagePath.c_str(), GENERIC_WRITE);
     if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
     if (SUCCEEDED(hr)) hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
     if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frame, &props);
@@ -1095,9 +1177,32 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outp
     if (stream) stream->Release();
     if (factory) factory->Release();
     if (FAILED(hr)) {
-        DeleteFileW(outputPath.c_str());
+        discardOwnedStage();
         wchar_t code[32]{}; swprintf_s(code, L"0x%08X", static_cast<unsigned>(hr));
-        error = L"PNG 导出失败：" + std::wstring(code);
+        error = L"PNG 导出失败：" + std::wstring(code) + L"；原目标文件未修改。";
+        return false;
+    }
+
+    HANDLE stage = openOwnedStage();
+    if (stage == INVALID_HANDLE_VALUE) {
+        error = L"PNG 临时文件被替换，已拒绝发布；原目标文件未修改。";
+        return false;
+    }
+    CloseHandle(stage);
+    BY_HANDLE_FILE_INFORMATION currentTarget{};
+    if ((replaceExisting && (!inspectFile(outputPath, currentTarget) ||
+                             !sameObject(originalTarget, currentTarget) ||
+                             (currentTarget.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u)) ||
+        (!replaceExisting && GetFileAttributesW(outputPath.c_str()) != INVALID_FILE_ATTRIBUTES)) {
+        discardOwnedStage();
+        error = L"PNG 目标文件在导出过程中发生变化，已取消覆盖。";
+        return false;
+    }
+    const DWORD publishFlags = MOVEFILE_WRITE_THROUGH |
+        (replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0u);
+    if (!MoveFileExW(stagePath.c_str(), outputPath.c_str(), publishFlags)) {
+        discardOwnedStage();
+        error = L"PNG 已编码，但无法提交到导出目标；原文件未修改。";
         return false;
     }
     return true;
