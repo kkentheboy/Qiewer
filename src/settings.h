@@ -154,6 +154,7 @@ struct AppSettings {
     int wheelBehavior = 0;           // 0=Zoom, 1=Previous/Next, 2=Long-image scroll
     bool sequenceAutoLoop = true;
     bool preferRasterCompanion = true;
+    bool rawJpegGroupBrowse = false;
     bool overwriteOriginal = false;
     bool rotateAutoSave = false;
     bool autoFit = true;

@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 from typing import Any, Iterable
 
@@ -31,15 +32,26 @@ from benchmark_direct_ab import (
     parse_perf_summary,
     read_log_delta,
 )
+import navigation_test_input as input_protocol
+from navigation_test_input import (
+    INPUT_MODE_DISCRETE,
+    INPUT_MODE_HELD_MESSAGE,
+    INPUT_MODE_REAL_HELD,
+    INPUT_MODES,
+    KEY_RELEASE_BIT,
+    KEY_REPEAT_BIT,
+    VK_LEFT,
+    VK_RIGHT,
+    WM_KEYDOWN,
+    WM_KEYUP,
+    key_lparam,
+    lparam_flags,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_WAIT_STEPS = 12
 DEFAULT_FIXED_DIRECTIONS = ("forward", "reverse", "forward-repeat")
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-VK_LEFT = 0x25
-VK_RIGHT = 0x27
 WM_APP = 0x8000
 STARTUP_SERIAL_QUERY_MESSAGE = WM_APP + 77
 STARTUP_SERIAL_QUERY_WPARAM = 17
@@ -92,6 +104,50 @@ DECODE_TAGS.add("FOREGROUND_DECODE_RESULT")
 COMMIT_TAGS = {"UPGRADE", "NATIVE_COMMIT"}
 WNDPROC_STAGE = "wndproc"
 GENERATION_PATH_BINDING_TAGS = {"TASK_LIFECYCLE", "FOREGROUND_DECODE_RESULT"}
+# Events that prove that a requested generation became current.  A target
+# visual ACK is deliberately excluded: it is the result being correlated and
+# cannot prove its own generation handoff.  The accepted/request chain plus
+# one of these events is required when WM_KEYUP causes LoadCurrent to reopen
+# the same serial/path at a newer generation.
+HELD_CURRENTNESS_TAGS = {
+    "TASK_LIFECYCLE",
+    "FOREGROUND_DECODE_RESULT",
+    "NAV_FIRST_PRESENT",
+    "NAV_PRESENT",
+    "NAV_PAINT",
+    "VIEWPORT_READY",
+    "NAV_VISUAL_ACK",
+    "NAV_COMMIT",
+    "NATIVE_COMMIT",
+}
+
+
+class _FixedStartupError(RuntimeError):
+    """Internal control flow for producing a fixed-mode startup report."""
+
+
+def _finalize_fixed_process_status(
+    process: subprocess.Popen[Any] | None,
+    graceful: bool,
+    shutdown_method: str,
+) -> tuple[bool, str, int | None]:
+    """Record the fixed runner's exit code and reject abnormal exits.
+
+    ``graceful_shutdown`` predates fixed producer mode and treats an already
+    exited process as a successful shutdown.  Fixed mode must preserve the
+    observed return code and make a non-zero exit fail validity even when the
+    process happened to exit before the WM_CLOSE phase.
+    """
+    if process is None:
+        return graceful, shutdown_method, None
+    returncode = process.poll()
+    if returncode is not None and int(returncode) != 0:
+        return (
+            False,
+            f"{shutdown_method}:abnormal-exit-{int(returncode)}",
+            int(returncode),
+        )
+    return graceful, shutdown_method, int(returncode) if returncode is not None else None
 
 
 if os.name == "nt":
@@ -174,6 +230,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--directions", default=None,
         help="Comma-separated fixed schedule: forward, reverse, forward-repeat, turnaround")
+    parser.add_argument(
+        "--ui-call-tracing", choices=("on", "off"), default="on",
+        help="Fixed-producer nested NAV_UI_CALL tracing (default: on)")
+    parser.add_argument(
+        "--input-mode", choices=INPUT_MODES, default=INPUT_MODE_DISCRETE,
+        help="Input protocol: legacy discrete taps, held window messages, or real foreground input")
+    parser.add_argument(
+        "--hold-ms", type=float, default=180.0,
+        help="Held duration for held-message/real-held modes")
+    parser.add_argument(
+        "--repeat-interval-ms", type=float, default=55.0,
+        help="Explicit repeat interval while a held key remains down")
+    parser.add_argument(
+        "--focus-loss-after-ms", type=float, default=None,
+        help="For real-held mode, move focus to an invocation-owned sink during the hold")
+    parser.add_argument(
+        "--settings-template", type=Path,
+        help="Project-local settings.ini template copied into the new fixed runtime before launch")
     parser.add_argument(
         "--manifest", type=Path,
         help="JSON report/list or newline path list used for the complete denominator")
@@ -296,47 +370,6 @@ def query_startup_serial(
             observation["last_error"] = ctypes.get_last_error()
         observation["reason"] = f"exception:{type(exc).__name__}"
         return observation
-
-
-def _post_key(hwnd: int, key: int, message: int) -> dict[str, Any]:
-    start = qpc_now()
-    error: int | None = None
-    posted = False
-    try:
-        posted = bool(user32.PostMessageW(hwnd, message, key, 0))
-        if not posted:
-            error = ctypes.get_last_error()
-    except OSError as exc:
-        error = int(getattr(exc, "errno", 1) or 1)
-    end = qpc_now()
-    return {
-        "message": message,
-        "key": key,
-        "posted": posted,
-        "error": error,
-        "qpc_start": start,
-        "qpc_end": end,
-    }
-
-
-def post_tap(hwnd: int, key: int, keyup_delay: float = 0.055) -> dict[str, Any]:
-    """Post one independent down/up pair and preserve both raw QPC intervals.
-
-    The legacy wait mode keeps its historical 55ms key-up spacing.  Fixed mode
-    passes zero, so the producer never waits for image readiness or a timer
-    settle callback between the two messages.
-    """
-    down = _post_key(hwnd, key, WM_KEYDOWN)
-    if keyup_delay > 0.0:
-        time.sleep(keyup_delay)
-    up = _post_key(hwnd, key, WM_KEYUP)
-    return {
-        "keydown": down,
-        "keyup": up,
-        "qpc_start": down["qpc_start"],
-        "qpc_end": up["qpc_end"],
-        "posted": bool(down["posted"] and up["posted"]),
-    }
 
 
 def tagged_count(lines: list[str], tag: str) -> int:
@@ -543,6 +576,8 @@ def build_fixed_schedule(
                     "direction_spec": requested,
                     "step": step,
                     "key": VK_RIGHT if sign > 0 else VK_LEFT,
+                    "direction_sign": sign,
+                    "expected_index": current if entries else None,
                     "expected_path": expected_path,
                     "expected_label": expected_label,
                 })
@@ -776,6 +811,22 @@ def _new_measurement_record(plan: dict[str, Any], interval_ms: float) -> dict[st
         **plan,
         "interval_ms": interval_ms,
         "expected_exists": bool(plan.get("expected_path") and Path(plan["expected_path"]).is_file()),
+        "input_mode": INPUT_MODE_DISCRETE,
+        "input_events": [],
+        "posted": False,
+        "down_attempted_count": 0,
+        "down_succeeded_count": 0,
+        "repeat_count": 0,
+        "repeat_attempted_count": 0,
+        "repeat_succeeded_count": 0,
+        "navigation_attempted_count": 1,
+        "navigation_succeeded_count": 0,
+        "injected_event_count": 0,
+        "navigation_event_count": 0,
+        "expected_final_path": plan.get("expected_path"),
+        "injected_final_index": None,
+        "injected_final_path": None,
+        "focus_loss_supported": None,
         "due_qpc": None,
         "keydown_qpc_start": None,
         "keydown_qpc_end": None,
@@ -801,6 +852,20 @@ def _new_measurement_record(plan: dict[str, Any], interval_ms: float) -> dict[st
         "serial": None,
         "accepted_path": None,
         "accepted_generation": None,
+        "accepted_step_count": 0,
+        "accepted_ack_serials": [],
+        "accepted_ack_paths": [],
+        "accepted_final_path": None,
+        "accepted_final_index": None,
+        "last_matching_input_ack": None,
+        "last_matching_target_ack": None,
+        "actual_final_path": None,
+        "actual_final_index": None,
+        "held_ack_identity_issues": [],
+        "held_path_mismatches": [],
+        "held_target_ack_issues": [],
+        "target_generation_proof": None,
+        "held_final_state": None,
         "request_generations": [],
         "ack_association_basis": None,
         "ticket": None,
@@ -864,6 +929,20 @@ def _reset_correlation_fields(record: dict[str, Any]) -> None:
         "accepted_path": None,
         "accepted_generation": None,
         "accepted_direction": None,
+        "accepted_step_count": 0,
+        "accepted_ack_serials": [],
+        "accepted_ack_paths": [],
+        "accepted_final_path": None,
+        "accepted_final_index": None,
+        "last_matching_input_ack": None,
+        "last_matching_target_ack": None,
+        "actual_final_path": None,
+        "actual_final_index": None,
+        "held_ack_identity_issues": [],
+        "held_path_mismatches": [],
+        "held_target_ack_issues": [],
+        "target_generation_proof": None,
+        "held_final_state": None,
         "request_generations": [],
         "ack_association_basis": None,
         "input_path": None,
@@ -900,6 +979,468 @@ def _reset_correlation_fields(record: dict[str, Any]) -> None:
         "send_to_accept_ms": None,
     }
     record.update(defaults)
+
+
+def _ack_snapshot(event: dict[str, Any]) -> dict[str, Any]:
+    """Keep the identity fields needed to audit one accepted input step."""
+    return {
+        "serial": _int_field(event, "serial"),
+        "generation": _int_field(event, "generation"),
+        "direction": _int_field(event, "direction"),
+        "path": _event_path(event),
+        "qpc": _event_qpc(event),
+        "order": event["order"],
+        "source": _event_source(event) or None,
+    }
+
+
+def _ack_identity_matches(
+    event: dict[str, Any],
+    ack: dict[str, Any],
+) -> bool:
+    """Match a target ACK to the accepted serial/path identity.
+
+    ``WM_KEYUP`` can legitimately call ``LoadCurrent`` again for the same
+    navigation serial and path.  That handoff increments the generation, so
+    generation equality is checked by ``_prove_held_target_generation``
+    instead of being treated as the complete identity rule here.
+    """
+    if _int_field(event, "serial") != _int_field(ack, "serial"):
+        return False
+    event_path = _event_path(event)
+    ack_path = _event_path(ack)
+    return bool(event_path and ack_path and _path_key(event_path) == _path_key(ack_path))
+
+
+def _prove_held_target_generation(
+    events: list[dict[str, Any]],
+    input_ack: dict[str, Any],
+    target_ack: dict[str, Any],
+    request_generations: dict[int, dict[str, dict[str, Any]]],
+    next_start_qpc: int | None = None,
+) -> dict[str, Any]:
+    """Prove that a held target ACK belongs to the final current generation.
+
+    A target ACK may be emitted by a generation opened after the last held
+    ``NAV_INPUT_ACK``.  Accept that only when the log contains, in order, the
+    same serial/path ``NAV_TARGET_ACCEPTED``, a matching ``NAV_REQUEST`` for
+    the target generation, and a currentness event for that generation.  A
+    reopened generation additionally needs a same-generation
+    ``TASK_LIFECYCLE`` event before the next held input, so a later target ACK
+    cannot be accepted from a bare ``generation >= input_generation`` guess.
+    A target generation older than the input ACK is always stale, even if a
+    request and result happen to exist for it.
+    """
+    serial = _int_field(input_ack, "serial")
+    input_generation = _int_field(input_ack, "generation")
+    target_serial = _int_field(target_ack, "serial")
+    target_generation = _int_field(target_ack, "generation")
+    input_path = _event_path(input_ack)
+    target_path = _event_path(target_ack)
+    proof: dict[str, Any] = {
+        "valid": False,
+        "reason": None,
+        "generation_relation": None,
+        "serial": serial,
+        "path": target_path,
+        "input_generation": input_generation,
+        "target_generation": target_generation,
+        "target_accepted_order": None,
+        "nav_request_order": None,
+        "settlement_end_order": None,
+        "currentness": None,
+    }
+    if serial is None or target_serial != serial:
+        proof["reason"] = "target-serial-mismatch"
+        return proof
+    if not input_path or not target_path or _path_key(input_path) != _path_key(target_path):
+        proof["reason"] = "target-path-mismatch"
+        return proof
+    if input_generation is None or target_generation is None:
+        proof["reason"] = "target-generation-missing"
+        return proof
+    if target_generation < input_generation:
+        proof["generation_relation"] = "stale-older-generation"
+        proof["reason"] = "target-generation-older-than-input"
+        return proof
+    proof["generation_relation"] = (
+        "same-generation" if target_generation == input_generation
+        else "reopened-generation"
+    )
+
+    input_order = int(input_ack["order"])
+    target_order = int(target_ack["order"])
+    path_key = _path_key(input_path)
+    accepted_events = [
+        event for event in events
+        if event["tag"] == "NAV_TARGET_ACCEPTED"
+        and _int_field(event, "serial") == serial
+        and _path_key(_event_path(event) or "") == path_key
+        and input_order <= int(event["order"])
+        and int(event["order"]) <= target_order
+    ]
+    if not accepted_events:
+        proof["reason"] = "target-accepted-currentness-missing"
+        return proof
+
+    requests = [
+        event for event in events
+        if event["tag"] == "NAV_REQUEST"
+        and _int_field(event, "serial") == serial
+        and _int_field(event, "generation") == target_generation
+        and _path_key(_event_path(event) or "") == path_key
+        and input_order < int(event["order"]) <= target_order
+    ]
+    if not requests:
+        proof["reason"] = "target-generation-request-missing"
+        return proof
+    request = requests[-1]
+    proof["target_accepted_order"] = int(accepted_events[-1]["order"])
+    proof["nav_request_order"] = int(request["order"])
+    if proof["target_accepted_order"] > proof["nav_request_order"]:
+        proof["reason"] = "target-accepted-after-generation-request"
+        return proof
+
+    settlement_end_order = (
+        max((int(event["order"]) for event in events), default=target_order) + 1)
+    if next_start_qpc is not None:
+        later_qpc_orders = [
+            int(event["order"])
+            for event in events
+            if int(event["order"]) > target_order
+            and (_event_qpc(event) is not None and _event_qpc(event) >= int(next_start_qpc))
+        ]
+        if later_qpc_orders:
+            settlement_end_order = min(later_qpc_orders) - 1
+    proof["settlement_end_order"] = settlement_end_order
+    currentness_events: list[dict[str, Any]] = []
+    for event in events:
+        if event["tag"] not in HELD_CURRENTNESS_TAGS:
+            continue
+        order = int(event["order"])
+        if not int(request["order"]) < order <= settlement_end_order:
+            continue
+        if _int_field(event, "generation") != target_generation:
+            continue
+        event_path = _event_path(event)
+        if not event_path or _path_key(event_path) != path_key:
+            continue
+        event_serial = _int_field(event, "serial")
+        if event_serial is not None:
+            if event_serial != serial:
+                continue
+        else:
+            # No-serial worker events are usable only when this generation /
+            # path maps to exactly one request serial.  This mirrors the
+            # strict binding used by the rest of the parser.
+            generation_paths: set[str] = set()
+            bound_serials: set[int] = set()
+            for candidate_serial, paths in request_generations.items():
+                for candidate_path, identity in paths.items():
+                    if target_generation not in identity.get("generations", set()):
+                        continue
+                    generation_paths.add(candidate_path)
+                    if candidate_path == path_key:
+                        bound_serials.add(candidate_serial)
+            if generation_paths != {path_key} or bound_serials != {serial}:
+                continue
+        currentness_events.append(event)
+    if not currentness_events:
+        proof["reason"] = "target-generation-currentness-missing"
+        return proof
+    if target_generation > input_generation:
+        reopened_lifecycle_events = [
+            event for event in currentness_events
+            if event["tag"] == "TASK_LIFECYCLE"
+        ]
+        if not reopened_lifecycle_events:
+            proof["reason"] = "reopened-generation-lifecycle-missing"
+            return proof
+        # Prefer the explicit lifecycle binding in the proof output even if
+        # a later commit/paint event for the same generation is also present.
+        currentness = reopened_lifecycle_events[-1]
+    else:
+        currentness = currentness_events[-1]
+    proof["currentness"] = {
+        "tag": currentness["tag"],
+        "generation": target_generation,
+        "serial": _int_field(currentness, "serial"),
+        "path": _event_path(currentness),
+        "order": int(currentness["order"]),
+        "qpc": _event_qpc(currentness),
+    }
+    proof["valid"] = True
+    proof["reason"] = "target-generation-currentness-proven"
+    return proof
+
+
+def _correlate_held_final_states(
+    records: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    request_generations: dict[int, dict[str, dict[str, Any]]],
+    entries: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Correlate held sequences by accepted ACKs and their final target ACK.
+
+    A held message can produce many ``NAV_INPUT_ACK`` events for one logical
+    schedule item.  The one-tap FIFO join above intentionally rejects that
+    shape, so this path uses the app's accepted ACK serial/generation/path as
+    the step identity, then requires a matching final target visual ACK.  The
+    injected repeat count is retained as diagnostic data but never drives the
+    expected final path.
+    """
+    held_records = sorted(
+        (record for record in records
+         if record.get("keydown_qpc_start") is not None and
+         record.get("input_mode") != INPUT_MODE_DISCRETE),
+        key=lambda record: record["schedule_index"],
+    )
+    if not held_records:
+        return []
+    target_events = [event for event in events if event["tag"] == "NAV_TARGET_VISUAL_ACK"]
+    input_events_by_serial: dict[int, dict[str, Any]] = {}
+    for event in events:
+        if event["tag"] != "NAV_INPUT":
+            continue
+        serial = _int_field(event, "serial")
+        if serial is not None and serial not in input_events_by_serial:
+            input_events_by_serial[serial] = event
+
+    results: list[dict[str, Any]] = []
+    reference_index: int | None = None
+    if entries and held_records and held_records[0].get("expected_index") is not None:
+        reference_index = (int(held_records[0]["expected_index"]) -
+                           int(held_records[0].get("direction_sign", 1))) % len(entries)
+    for record_index, record in enumerate(held_records):
+        result: dict[str, Any] = {
+            "schedule_index": record["schedule_index"],
+            "accepted_step_count": 0,
+            "accepted_ack_serials": [],
+            "last_input_ack": None,
+            "last_target_ack": None,
+            "expected_final_index": None,
+            "expected_final_path": None,
+            "actual_final_index": None,
+            "actual_final_path": None,
+            "path_match": False,
+            "target_ack_match": False,
+            "target_generation_proof": None,
+            "verified": False,
+            "reason": "not-correlated",
+        }
+        record["held_ack_identity_issues"] = []
+        record["held_path_mismatches"] = []
+        record["held_target_ack_issues"] = []
+        record["target_generation_proof"] = None
+        record["accepted_ack_serials"] = []
+        record["accepted_ack_paths"] = []
+        start_qpc = record.get("keydown_qpc_start")
+        next_start_qpc = (
+            held_records[record_index + 1].get("keydown_qpc_start")
+            if record_index + 1 < len(held_records) else None
+        )
+        matching_acks: list[dict[str, Any]] = []
+        seen_serials: set[int] = set()
+        for event in events:
+            if event["tag"] != "NAV_INPUT_ACK":
+                continue
+            qpc = _event_qpc(event)
+            if start_qpc is None or qpc is None or qpc < int(start_qpc):
+                continue
+            if next_start_qpc is not None and qpc >= int(next_start_qpc):
+                continue
+            if not _direction_event_matches(event, int(record["key"])):
+                continue
+            serial = _int_field(event, "serial")
+            generation = _int_field(event, "generation")
+            path = _event_path(event)
+            if serial is None or generation is None or not path:
+                record["held_ack_identity_issues"].append({
+                    "reason": "ack_identity_missing",
+                    "ack": _ack_snapshot(event),
+                })
+                continue
+            identity = request_generations.get(serial, {}).get(_path_key(path))
+            if identity is None or generation not in identity["generations"]:
+                record["held_ack_identity_issues"].append({
+                    "reason": "ack_request_identity_mismatch",
+                    "ack": _ack_snapshot(event),
+                })
+                continue
+            if serial in seen_serials:
+                record["held_ack_identity_issues"].append({
+                    "reason": "duplicate_ack_serial",
+                    "ack": _ack_snapshot(event),
+                })
+                continue
+            input_event = input_events_by_serial.get(serial)
+            if input_event is not None:
+                input_path = _event_path(input_event)
+                if (not _direction_event_matches(input_event, int(record["key"])) or
+                        (input_path and _path_key(input_path) != _path_key(path))):
+                    record["held_ack_identity_issues"].append({
+                        "reason": "ack_input_identity_mismatch",
+                        "ack": _ack_snapshot(event),
+                        "input": _ack_snapshot(input_event),
+                    })
+                    continue
+            seen_serials.add(serial)
+            matching_acks.append(event)
+
+        record["accepted_step_count"] = len(matching_acks)
+        record["accepted_ack_serials"] = [
+            _int_field(event, "serial") for event in matching_acks]
+        record["accepted_ack_paths"] = [_event_path(event) for event in matching_acks]
+        result["accepted_step_count"] = len(matching_acks)
+        result["accepted_ack_serials"] = list(record["accepted_ack_serials"])
+        if matching_acks:
+            first_ack = matching_acks[0]
+            last_ack = matching_acks[-1]
+            record["accepted"] = True
+            record["accepted_qpc"] = _event_qpc(first_ack)
+            record["accepted_elapsed_ms"] = _float_field(first_ack, "elapsedMs")
+            record["serial"] = _int_field(first_ack, "serial")
+            record["accepted_path"] = _event_path(first_ack)
+            record["accepted_generation"] = _int_field(first_ack, "generation")
+            record["accepted_direction"] = _field_value(first_ack["fields"], "direction")
+            record["accepted_final_path"] = _event_path(last_ack)
+            record["last_matching_input_ack"] = _ack_snapshot(last_ack)
+            record["ack_association_basis"] = "held-nav-input-ack-sequence"
+            generations: set[int] = set()
+            for ack in matching_acks:
+                serial = _int_field(ack, "serial")
+                path = _event_path(ack)
+                if serial is None or not path:
+                    continue
+                identity = request_generations.get(serial, {}).get(_path_key(path))
+                if identity:
+                    generations.update(identity["generations"])
+            record["request_generations"] = sorted(generations)
+
+            direction_sign = int(record.get("direction_sign", 1))
+            if entries and reference_index is not None:
+                for offset, ack in enumerate(matching_acks):
+                    reference_index = (reference_index + direction_sign) % len(entries)
+                    expected_index = reference_index
+                    expected_path = entries[expected_index]["path"]
+                    actual_path = _event_path(ack)
+                    if (not actual_path or
+                            _path_key(actual_path) != _path_key(expected_path)):
+                        mismatch = {
+                            "accepted_step": offset + 1,
+                            "serial": _int_field(ack, "serial"),
+                            "expected_index": expected_index,
+                            "expected_path": expected_path,
+                            "actual_path": actual_path,
+                        }
+                        record["held_path_mismatches"].append(mismatch)
+                final_index = reference_index
+                expected_final_path = entries[final_index]["path"]
+                record["expected_final_index"] = final_index
+                record["expected_final_path"] = expected_final_path
+                record["accepted_final_index"] = final_index
+                result["expected_final_index"] = final_index
+                result["expected_final_path"] = expected_final_path
+            else:
+                record["held_ack_identity_issues"].append({
+                    "reason": "manifest_mapping_unavailable",
+                })
+
+            last_ack_snapshot = _ack_snapshot(last_ack)
+            target_candidates = [
+                event for event in target_events
+                if _ack_identity_matches(event, last_ack)
+                and (_event_qpc(event) is None or
+                     _event_qpc(event) >= (_event_qpc(last_ack) or 0))
+                and int(event["order"]) > int(last_ack["order"])
+                and (next_start_qpc is None or
+                     _event_qpc(event) is None or
+                     _event_qpc(event) < int(next_start_qpc))
+                and _event_source(event) not in {"previewcore", "previewcore2d", "preview-core"}
+            ]
+            matching_targets: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for target_candidate in target_candidates:
+                proof = _prove_held_target_generation(
+                    events,
+                    last_ack,
+                    target_candidate,
+                    request_generations,
+                    next_start_qpc,
+                )
+                if proof["valid"]:
+                    matching_targets.append((target_candidate, proof))
+                else:
+                    record["held_target_ack_issues"].append({
+                        "reason": proof["reason"],
+                        "target_ack": _ack_snapshot(target_candidate),
+                        "proof": proof,
+                    })
+            if matching_targets:
+                target_ack, target_generation_proof = matching_targets[-1]
+                target_snapshot = _ack_snapshot(target_ack)
+                record["last_matching_target_ack"] = target_snapshot
+                record["target_generation_proof"] = target_generation_proof
+                record["actual_final_path"] = _event_path(target_ack)
+                record["target_ack_observed"] = True
+                record["target_enddraw_ack_observed"] = True
+                record["target_ack_qpc"] = _event_qpc(target_ack)
+                record["target_elapsed_ms"] = _float_field(target_ack, "elapsedMs")
+                record["target_ack_source"] = _event_source(target_ack) or None
+                if (record["target_ack_qpc"] is not None and
+                        record.get("keydown_qpc_start") is not None):
+                    latency = (
+                        record["target_ack_qpc"] - record["keydown_qpc_start"]
+                    ) * 1000.0 / QPC_FREQUENCY
+                    record["target_latency_ms"] = round(latency, 6)
+                    record["target_enddraw_ack_within_interval"] = (
+                        0.0 <= latency <= record["interval_ms"])
+                result["last_target_ack"] = target_snapshot
+                result["target_generation_proof"] = target_generation_proof
+                result["actual_final_path"] = _event_path(target_ack)
+                actual_index = next(
+                    (index for index, entry in enumerate(entries or [])
+                     if _path_key(entry["path"]) == _path_key(_event_path(target_ack))),
+                    None,
+                )
+                record["actual_final_index"] = actual_index
+                result["actual_final_index"] = actual_index
+                result["target_ack_match"] = True
+            result["last_input_ack"] = last_ack_snapshot
+
+        expected_final_path = result["expected_final_path"]
+        actual_final_path = result["actual_final_path"]
+        result["path_match"] = bool(
+            expected_final_path and actual_final_path and
+            _path_key(expected_final_path) == _path_key(actual_final_path))
+        result["target_ack_match"] = bool(result["target_ack_match"])
+        result["verified"] = bool(
+            record.get("posted") and matching_acks and entries and result["target_ack_match"] and
+            result["path_match"] and not record["held_path_mismatches"] and
+            not record["held_ack_identity_issues"])
+        if not record.get("posted"):
+            result["reason"] = "input-protocol-failed"
+        elif not matching_acks:
+            result["reason"] = "no-matching-nav-input-ack"
+        elif record["held_ack_identity_issues"]:
+            result["reason"] = "held-ack-identity-incomplete"
+        elif record["held_path_mismatches"]:
+            result["reason"] = "accepted-path-sequence-mismatch"
+        elif not result["target_ack_match"]:
+            result["reason"] = (
+                "target-generation-currentness-unproven"
+                if record["held_target_ack_issues"]
+                else "last-target-visual-ack-missing")
+        elif not result["path_match"]:
+            result["reason"] = "final-target-path-mismatch"
+        else:
+            result["reason"] = "accepted-count-and-final-target-match"
+        record["held_final_state"] = result
+        if result["verified"]:
+            record["status"] = "held_final_state_verified"
+        else:
+            record["status"] = "held_final_state_unverified"
+        results.append(result)
+    return results
 
 
 def _direction_event_matches(event: dict[str, Any], key: int) -> bool:
@@ -1120,6 +1661,7 @@ def correlate_navigation_records(
     lines: Iterable[str],
     interval_ms: float,
     startup_serial_observation: dict[str, Any] | None = None,
+    manifest_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Join sender records to app events without fabricating missing identity."""
     for record in records:
@@ -1544,6 +2086,10 @@ def correlate_navigation_records(
                 (record["accepted_qpc"] - record["keydown_qpc_start"]) * 1000.0 / QPC_FREQUENCY, 6)
         else:
             record["send_to_accept_ms"] = None
+    held_final_states = _correlate_held_final_states(
+        records, events, request_generations, manifest_entries)
+    if held_final_states:
+        correlation_basis = "held-nav-input-ack-sequence"
     return {
         "events": events,
         "correlation_basis": correlation_basis,
@@ -1554,6 +2100,7 @@ def correlate_navigation_records(
         "path_decode_diagnostics": path_decode_diagnostics,
         "path_event_diagnostics": path_event_diagnostics,
         "identity_diagnostics": identity_diagnostics,
+        "held_final_states": held_final_states,
         "request_generations": [
             {
                 "serial": serial,
@@ -1597,6 +2144,91 @@ def _summarize_records(records: list[dict[str, Any]], interval_ms: float) -> dic
     }
 
 
+def observe_held_target_ack_frames(
+    records: list[dict[str, Any]],
+    events: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    """Observe target EndDraw ACK cadence inside each successful hold window.
+
+    This is timing evidence only.  It intentionally does not join an ACK to a
+    record's serial/path or participate in final-target validity; that proof
+    remains owned by ``_correlate_held_final_states``.  A window may therefore
+    contain ACKs from an adjacent hold when producer windows overlap, which is
+    reported as observed cadence rather than attributed identity.
+    """
+    target_qpcs = sorted(
+        qpc for event in events
+        if event["tag"] == "NAV_TARGET_VISUAL_ACK"
+        for qpc in [_event_qpc(event)]
+        if qpc is not None
+    )
+    observations: list[dict[str, Any]] = []
+    for record in records:
+        if record.get("input_mode") == INPUT_MODE_DISCRETE or not record.get("posted"):
+            continue
+        start_qpc = record.get("keydown_qpc_start")
+        end_qpc = record.get("keyup_qpc_end")
+        observation: dict[str, Any] = {
+            "schedule_index": record.get("schedule_index"),
+            "window_start_qpc": start_qpc,
+            "window_end_qpc": end_qpc,
+            "window_ms": None,
+            "target_enddraw_ack_count": 0,
+            "first_ack_after_down_ms": None,
+            "max_adjacent_ack_gap_ms": None,
+            "last_ack_before_up_ms": None,
+            "max_window_ack_gap_ms": None,
+            "observed": False,
+            "reason": None,
+        }
+        if not isinstance(start_qpc, int) or not isinstance(end_qpc, int) or end_qpc < start_qpc:
+            observation["reason"] = "invalid-hold-window"
+            observations.append(observation)
+            continue
+        window_qpcs = [qpc for qpc in target_qpcs if start_qpc <= qpc <= end_qpc]
+        observation["observed"] = True
+        observation["window_ms"] = round(
+            (end_qpc - start_qpc) * 1000.0 / QPC_FREQUENCY, 6)
+        observation["target_enddraw_ack_count"] = len(window_qpcs)
+        if window_qpcs:
+            observation["first_ack_after_down_ms"] = round(
+                (window_qpcs[0] - start_qpc) * 1000.0 / QPC_FREQUENCY, 6)
+            observation["last_ack_before_up_ms"] = round(
+                (end_qpc - window_qpcs[-1]) * 1000.0 / QPC_FREQUENCY, 6)
+            window_gaps = [window_qpcs[0] - start_qpc]
+            if len(window_qpcs) > 1:
+                adjacent_gaps = [
+                    window_qpcs[index] - window_qpcs[index - 1]
+                    for index in range(1, len(window_qpcs))
+                ]
+                window_gaps.extend(adjacent_gaps)
+                observation["max_adjacent_ack_gap_ms"] = round(
+                    max(adjacent_gaps) * 1000.0 / QPC_FREQUENCY, 6)
+            window_gaps.append(end_qpc - window_qpcs[-1])
+            observation["max_window_ack_gap_ms"] = round(
+                max(window_gaps) * 1000.0 / QPC_FREQUENCY, 6)
+        else:
+            observation["max_window_ack_gap_ms"] = observation["window_ms"]
+            observation["reason"] = "no-target-enddraw-ack-in-window"
+        observations.append(observation)
+    return {
+        "basis": (
+            "windowed NAV_TARGET_VISUAL_ACK qpc between successful hold keydown "
+            "and keyup; timing observation only, without serial/path attribution"
+        ),
+        "successful_hold_count": len(observations),
+        "eligible_hold_count": len(observations),
+        "observed_hold_count": sum(1 for item in observations if item["observed"]),
+        "total_target_enddraw_ack_count": sum(
+            int(item["target_enddraw_ack_count"]) for item in observations),
+        "observations": observations,
+        "evidence_note": (
+            "This cadence sample does not prove final-target identity, physical-screen "
+            "pixels, or validity; those checks remain separate."
+        ),
+    }
+
+
 def _project_path(path: Path, label: str) -> Path:
     resolved = path.expanduser().resolve()
     try:
@@ -1616,6 +2248,7 @@ def _prepare_fixed_runtime(args: argparse.Namespace) -> dict[str, Any]:
     root.mkdir(parents=True, exist_ok=True)
     run_root = root / "run"
     (run_root / "Logs").mkdir(parents=True, exist_ok=True)
+    _apply_settings_template(getattr(args, "settings_template", None), run_root / "settings.ini")
     log_path = (args.log.expanduser().resolve() if args.log
                 else run_root / "Logs" / "Qiewer.log")
     try:
@@ -1625,9 +2258,11 @@ def _prepare_fixed_runtime(args: argparse.Namespace) -> dict[str, Any]:
     output = (_project_path(args.output, "--output") if args.output
               else root / "navigation-sla.json")
     env = os.environ.copy()
+    ui_call_tracing_env = "1" if args.ui_call_tracing == "on" else "0"
     env.update(
         QIEWER_CONTROLLED_GUI_TEST="1",
         QIEWER_VERBOSE_DIAGNOSTICS="1",
+        QIEWER_NAV_UI_CALL_DIAGNOSTICS=ui_call_tracing_env,
         QIEWER_CONTROLLED_GUI_TEST_ROOT=str(run_root),
         TEMP=str(root),
         TMP=str(root),
@@ -1640,7 +2275,19 @@ def _prepare_fixed_runtime(args: argparse.Namespace) -> dict[str, Any]:
         "log": log_path,
         "output": output,
         "env": env,
+        "ui_call_tracing": args.ui_call_tracing,
+        "ui_call_tracing_env": ui_call_tracing_env,
     }
+
+
+def _apply_settings_template(template: Path | None, destination: Path) -> None:
+    if template is None:
+        return
+    source = _project_path(template, "--settings-template")
+    target = _project_path(destination, "controlled settings path")
+    if not source.is_file():
+        raise SystemExit(f"Settings template does not exist: {source}")
+    target.write_bytes(source.read_bytes())
 
 
 def _write_report(path: Path, report: dict[str, Any]) -> None:
@@ -1653,6 +2300,8 @@ def _write_report(path: Path, report: dict[str, Any]) -> None:
 def _run_legacy(args: argparse.Namespace) -> int:
     if os.name != "nt":
         raise SystemExit("benchmark_navigation_sla.py requires Windows")
+    if args.input_mode != INPUT_MODE_DISCRETE:
+        raise SystemExit("held input modes require fixed producer --interval-ms")
     if args.exe is None or args.start_image is None:
         raise SystemExit("legacy mode requires --exe and --start-image")
     exe = args.exe.expanduser().resolve()
@@ -1709,7 +2358,9 @@ def _run_legacy(args: argparse.Namespace) -> int:
         before_ack = tagged_count(before, "NAV_VISUAL_ACK")
         before_input_ack = tagged_count(before, "NAV_INPUT_ACK")
         before_target_ack = tagged_count(before, "NAV_TARGET_VISUAL_ACK")
-        post_tap(hwnd, key, keyup_delay=0.055)
+        input_protocol.post_tap(
+            hwnd, key, keyup_delay=0.055, clock=qpc_now,
+            user32_obj=input_protocol.USER32)
         step_started = time.perf_counter()
         first_present_seen = False
         target_visual_seen = False
@@ -1804,6 +2455,11 @@ def _run_fixed(args: argparse.Namespace) -> int:
         raise SystemExit("fixed mode requires --exe")
     if args.interval_ms is None or args.interval_ms <= 0:
         raise SystemExit("--interval-ms must be positive")
+    if args.input_mode != INPUT_MODE_DISCRETE and (
+            args.hold_ms <= 0 or args.repeat_interval_ms <= 0):
+        raise SystemExit("held input requires positive --hold-ms and --repeat-interval-ms")
+    if args.focus_loss_after_ms is not None and args.focus_loss_after_ms < 0:
+        raise SystemExit("--focus-loss-after-ms cannot be negative")
     if args.ready_timeout <= 0 or args.step_timeout <= 0 or args.close_timeout <= 0 or args.drain_seconds < 0:
         raise SystemExit("timeouts must be positive and drain time cannot be negative")
     exe = args.exe.expanduser().resolve()
@@ -1846,7 +2502,15 @@ def _run_fixed(args: argparse.Namespace) -> int:
     startup_error: str | None = None
     startup_serial_observation: dict[str, Any] | None = None
     try:
-        process = subprocess.Popen([str(exe), str(start_image)], env=runtime["env"], cwd=str(PROJECT_ROOT))
+        try:
+            process = subprocess.Popen(
+                [str(exe), str(start_image)],
+                env=runtime["env"],
+                cwd=str(PROJECT_ROOT),
+            )
+        except OSError as exc:
+            startup_error = f"process-startup:{type(exc).__name__}:{exc}"
+            raise _FixedStartupError(startup_error) from exc
         deadline = time.perf_counter() + args.ready_timeout
         hwnd = wait_for_window(process.pid, deadline)
         if not hwnd:
@@ -1882,27 +2546,94 @@ def _run_fixed(args: argparse.Namespace) -> int:
                     if process.poll() is not None:
                         record["send_error"] = "process-exited"
                         continue
-                    timing = post_tap(hwnd, int(record["key"]), keyup_delay=0.0)
+                    try:
+                        timing = input_protocol.send_navigation_input(
+                            hwnd,
+                            int(record["key"]),
+                            args.input_mode,
+                            keyup_delay=0.0,
+                            hold_ms=args.hold_ms,
+                            repeat_interval_ms=args.repeat_interval_ms,
+                            focus_loss_after_ms=args.focus_loss_after_ms,
+                            clock=qpc_now,
+                            user32_obj=input_protocol.USER32,
+                        )
+                    except Exception as exc:  # The report must retain the failed occurrence.
+                        record.update({
+                            "input_mode": args.input_mode,
+                            "posted": False,
+                            "send_error": f"input-protocol:{type(exc).__name__}:{exc}",
+                            "input_protocol_error": str(exc),
+                            "send_lateness_ms": round(
+                                (qpc_now() - due) * 1000.0 / QPC_FREQUENCY, 6),
+                        })
+                        continue
                     record.update({
+                        "input_mode": timing["input_mode"],
+                        "input_events": timing["events"],
+                        "down_attempted_count": int(timing.get(
+                            "down_attempted_count", 1)),
+                        "down_succeeded_count": int(timing.get(
+                            "down_succeeded_count", timing["keydown"].get("posted", False))),
+                        "repeat_count": int(timing.get(
+                            "repeat_count", timing.get("repeat_succeeded_count", 0))),
+                        "repeat_attempted_count": int(timing.get(
+                            "repeat_attempted_count", timing.get("repeat_count", 0))),
+                        "repeat_succeeded_count": int(timing.get(
+                            "repeat_succeeded_count", timing.get("repeat_count", 0))),
+                        "navigation_attempted_count": int(timing.get(
+                            "navigation_attempted_count", timing.get("navigation_event_count", 0))),
+                        "navigation_succeeded_count": int(timing.get(
+                            "navigation_succeeded_count", timing.get("navigation_event_count", 0))),
+                        "injected_event_count": int(timing.get(
+                            "injected_event_count", timing.get("navigation_event_count", 0))),
+                        "navigation_event_count": int(timing.get(
+                            "navigation_event_count", timing.get("navigation_succeeded_count", 0))),
+                        "focus_loss_supported": timing.get("focus_loss_supported"),
                         "posted": timing["posted"],
                         "keydown_qpc_start": timing["keydown"]["qpc_start"],
                         "keydown_qpc_end": timing["keydown"]["qpc_end"],
                         "keyup_qpc_start": timing["keyup"]["qpc_start"],
                         "keyup_qpc_end": timing["keyup"]["qpc_end"],
-                        "keydown_post_error": timing["keydown"]["error"],
-                        "keyup_post_error": timing["keyup"]["error"],
-                        "send_error": None if timing["posted"] else "post-message-failed",
+                        "keydown_post_error": timing["keydown"].get("error"),
+                        "keyup_post_error": timing["keyup"].get("error"),
+                        "send_error": None if timing["posted"] else "input-protocol-failed",
                         "send_lateness_ms": round(
                             (timing["keydown"]["qpc_start"] - due) * 1000.0 / QPC_FREQUENCY, 6),
                     })
+                    if entries and record.get("expected_index") is not None:
+                        injected_final_index = (
+                            int(record["expected_index"]) +
+                            int(record.get("direction_sign", 1)) *
+                            max(0, int(timing.get("navigation_succeeded_count",
+                                                timing["navigation_event_count"])) - 1)
+                        ) % len(entries)
+                        record["injected_final_index"] = injected_final_index
+                        record["injected_final_path"] = entries[injected_final_index]["path"]
+                        if args.input_mode == INPUT_MODE_DISCRETE:
+                            record["expected_final_index"] = injected_final_index
+                            record["expected_final_path"] = entries[injected_final_index]["path"]
+                        else:
+                            # Held final state is established after correlation
+                            # from actual NAV_INPUT_ACK count, never injection
+                            # count.  Keep the latter as diagnostic evidence.
+                            record["expected_final_index"] = None
+                            record["expected_final_path"] = None
             if args.drain_seconds:
                 time.sleep(args.drain_seconds)
+    except _FixedStartupError:
+        # Keep going through the common correlation/report path so fixed mode
+        # emits a startup-error JSON and a stable non-zero exit code.
+        pass
     finally:
         if process is not None and process.poll() is None:
             graceful, shutdown_method = graceful_shutdown(process, args.close_timeout)
         elif process is not None:
             graceful = True
             shutdown_method = "already-exited"
+
+    graceful, shutdown_method, process_returncode = _finalize_fixed_process_status(
+        process, graceful, shutdown_method)
 
     all_lines = []
     if process is not None:
@@ -1920,7 +2651,10 @@ def _run_fixed(args: argparse.Namespace) -> int:
         all_lines,
         args.interval_ms,
         startup_serial_observation,
+        entries,
     )
+    held_frame_observation = observe_held_target_ack_frames(
+        flat_records, correlation["events"])
     if startup_error:
         for record in flat_records:
             record["status"] = startup_error
@@ -1939,17 +2673,60 @@ def _run_fixed(args: argparse.Namespace) -> int:
         })
 
     overall = _summarize_records(flat_records, args.interval_ms)
-    validity = "ok" if graceful and not startup_error and len(flat_records) == sum(len(g) for g in groups) else "invalid"
+    all_inputs_posted = all(record.get("posted") for record in flat_records)
+    if args.input_mode == INPUT_MODE_DISCRETE:
+        validity = (
+            "ok" if graceful and process_returncode == 0 and not startup_error
+            and all_inputs_posted
+            and len(flat_records) == sum(len(g) for g in groups)
+            else "invalid"
+        )
+    else:
+        # Held protocols intentionally produce more than one NAV_INPUT per
+        # logical schedule record.  A sent key sequence is not sufficient:
+        # each logical record must have an ACK-derived accepted count and a
+        # matching final target ACK path.
+        held_final_ok = bool(correlation["held_final_states"]) and all(
+            item.get("verified") for item in correlation["held_final_states"])
+        validity = (
+            "ok" if graceful and process_returncode == 0 and not startup_error
+            and all_inputs_posted and held_final_ok
+            else "invalid:held-final-state"
+        )
+    final_record = flat_records[-1] if flat_records else None
+    held_final = (
+        final_record.get("held_final_state") if final_record else None)
     report = {
         "schema": 2,
         "mode": "fixed-producer",
         "executable": str(exe),
         "start_image": str(start_image),
         "pid": process.pid if process is not None else None,
+        "process_returncode": process_returncode,
         "interval_ms": args.interval_ms,
+        "ui_call_tracing": runtime["ui_call_tracing"],
+        "qiewer_nav_ui_call_diagnostics": runtime["ui_call_tracing_env"],
+        "input_protocol": {
+            "mode": args.input_mode,
+            "hold_ms": args.hold_ms if args.input_mode != INPUT_MODE_DISCRETE else None,
+            "repeat_interval_ms": args.repeat_interval_ms if args.input_mode != INPUT_MODE_DISCRETE else None,
+            "focus_loss_after_ms": args.focus_loss_after_ms,
+            "typematic_profile": input_protocol.typematic_profile(),
+            "real_async_key_state_checked": args.input_mode == INPUT_MODE_REAL_HELD,
+            "lparam_zero_is_discrete": True,
+            "held_repeat_bit": KEY_REPEAT_BIT,
+            "held_release_bits": KEY_REPEAT_BIT | KEY_RELEASE_BIT,
+            "send_input_struct_size": input_protocol.EXPECTED_INPUT_SIZE,
+            "visual_acceptance": "not-performed-by-this-tool",
+            "real_key_ownership": (
+                "preexisting async-down state is rejected before SendInput; "
+                "finally releases only an injected key"
+            ),
+        },
         "qpc_frequency": QPC_FREQUENCY,
         "qpc_source": "QueryPerformanceCounter" if os.name == "nt" else "perf_counter_ns-offline",
-        "input_transport": "PostMessageW",
+        "input_transport": (
+            "PostMessageW" if args.input_mode != INPUT_MODE_REAL_HELD else "SendInput"),
         "validity": validity,
         "startup_error": startup_error,
         "shutdown": shutdown_method,
@@ -1966,7 +2743,24 @@ def _run_fixed(args: argparse.Namespace) -> int:
             "excluded_count": len(excluded),
         },
         "directions": direction_specs,
+        "expected_final": {
+            "index": final_record.get("expected_final_index") if final_record else None,
+            "path": final_record.get("expected_final_path") if final_record else None,
+            "actual_index": final_record.get("actual_final_index") if final_record else None,
+            "actual_path": final_record.get("actual_final_path") if final_record else None,
+            "verified": bool(held_final and held_final.get("verified"))
+            if args.input_mode != INPUT_MODE_DISCRETE else None,
+            "basis": (
+                "manifest order plus accepted NAV_INPUT_ACK step count and last "
+                "matching NAV_TARGET_VISUAL_ACK path; not injection count or a "
+                "visual-pixel assertion"
+                if args.input_mode != INPUT_MODE_DISCRETE else
+                "manifest order plus explicit posted/SendInput navigation event count; "
+                "not a visual-pixel assertion"
+            ),
+        },
         "overall": overall,
+        "held_frame_observation": held_frame_observation,
         "correlation": {
             "scope": "whole-schedule",
             "basis": correlation["correlation_basis"],
@@ -1978,6 +2772,7 @@ def _run_fixed(args: argparse.Namespace) -> int:
             "path_decode_diagnostics": correlation["path_decode_diagnostics"],
             "path_event_diagnostics": correlation["path_event_diagnostics"],
             "identity_diagnostics": correlation["identity_diagnostics"],
+            "held_final_states": correlation["held_final_states"],
             "request_generations": correlation["request_generations"],
         },
         "runs": direction_reports,
@@ -1989,23 +2784,149 @@ def _run_fixed(args: argparse.Namespace) -> int:
             "previewcore_is_not_actual_screen": True,
         },
         "note": (
-            "Fixed mode posts independent keydown/keyup messages without readiness waits. "
-            "PostMessageW is a synthetic window-message transport, not hardware SendInput. "
-            "PreviewCore completion is reported separately from parent-window screen evidence; "
-            "manual visual acceptance remains required."
+            ("Fixed mode posts independent keydown/keyup messages without readiness waits. "
+             if args.input_mode == INPUT_MODE_DISCRETE else
+             "Fixed mode records one held input sequence per schedule item; repeats are explicit and "
+             "strict one-tap ACK correlation is not used as the held final-state proof. ")
+            +
+            ("PostMessageW is a synthetic window-message transport, not hardware SendInput. "
+             if args.input_mode != INPUT_MODE_REAL_HELD else
+             "real-held uses foreground SendInput and verifies GetAsyncKeyState while the key is down. ")
+            + "PreviewCore completion is reported separately from parent-window screen evidence; "
+            + "manual visual acceptance remains required."
         ),
     }
     _write_report(runtime["output"], report)
     print(
         f"Fixed navigation SLA: validity={validity} "
         f"target-enddraw-within-interval={overall['target_enddraw_ack_within_interval']}/"
-        f"{overall['planned']} "
+        f"{overall['planned']} ui-call-tracing={runtime['ui_call_tracing']} "
         f"denominator={overall['planned']} excluded-mpo={len(excluded)}"
     )
     return 0 if validity == "ok" else 2
 
 
 def run_parser_self_tests() -> None:
+    with tempfile.TemporaryDirectory(prefix="nav-settings-test-", dir=PROJECT_ROOT / "out") as temporary:
+        test_root = Path(temporary)
+        source = test_root / "template.ini"
+        target = test_root / "runtime.ini"
+        source.write_bytes(b"[General]\nRawJpegGroupBrowse=1\n")
+        _apply_settings_template(source, target)
+        assert target.read_bytes() == source.read_bytes()
+        try:
+            _apply_settings_template(PROJECT_ROOT.parent / "outside-project.ini", target)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("settings template accepted a path outside the project")
+
+    class FakeExitedProcess:
+        def __init__(self, returncode: int | None) -> None:
+            self.returncode = returncode
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+    clean_graceful, clean_method, clean_code = _finalize_fixed_process_status(
+        FakeExitedProcess(0), True, "already-exited")
+    assert clean_graceful and clean_method == "already-exited" and clean_code == 0
+    abnormal_graceful, abnormal_method, abnormal_code = _finalize_fixed_process_status(
+        FakeExitedProcess(0xC0000005), True, "already-exited")
+    assert not abnormal_graceful
+    assert abnormal_code == 0xC0000005
+    assert abnormal_method.endswith("abnormal-exit-3221225477")
+
+    # QV-01 protocol unit checks run without launching the Viewer.  In
+    # particular, lParam=0 must stay the discrete compatibility path, while a
+    # held repeat/release carries the bits consumed by WndProc.
+    input_protocol.assert_input_layout()
+    discrete_flags = lparam_flags(0)
+    assert not discrete_flags["repeat"] and not discrete_flags["release"]
+    held_down = key_lparam(VK_RIGHT)
+    held_repeat = key_lparam(VK_RIGHT, repeat=True)
+    held_up = key_lparam(VK_RIGHT, release=True)
+    assert lparam_flags(held_down) == {
+        "repeat": False, "release": False, "extended": True, "has_scan_code": True}
+    assert lparam_flags(held_repeat)["repeat"] and not lparam_flags(held_repeat)["release"]
+    assert lparam_flags(held_up)["repeat"] and lparam_flags(held_up)["release"]
+    assert held_down != held_repeat != held_up
+
+    class FakeDesktopUser32:
+        def __init__(self) -> None:
+            self.set_calls: list[int] = []
+            self.closed: list[int] = []
+
+        def GetCurrentThreadId(self) -> int:
+            return 77
+
+        def GetThreadDesktop(self, thread_id: int) -> int:
+            assert thread_id == 77
+            return 11
+
+        def OpenInputDesktop(self, *_args: Any) -> int:
+            return 22
+
+        def SetThreadDesktop(self, desktop: int) -> int:
+            self.set_calls.append(int(desktop))
+            return 1
+
+        def CloseDesktop(self, desktop: int) -> int:
+            self.closed.append(int(desktop))
+            return 1
+
+    fake_desktop = FakeDesktopUser32()
+    with input_protocol._input_desktop(fake_desktop):
+        pass
+    assert fake_desktop.set_calls == [22, 11]
+    assert fake_desktop.closed == [22]
+
+    class FakePostUser32:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int, int, int]] = []
+
+        def PostMessageW(self, hwnd: int, message: int, key: int, lparam: int) -> int:
+            self.calls.append((int(hwnd), int(message), int(key), int(lparam)))
+            return 1
+
+        def MapVirtualKeyW(self, key: int, _kind: int) -> int:
+            return {VK_LEFT: 0x4B, VK_RIGHT: 0x4D}.get(int(key), 0)
+
+    global user32
+    saved_user32 = user32
+    try:
+        fake_user32 = FakePostUser32()
+        user32 = fake_user32
+        held_timing = input_protocol.held_message_sequence(
+            0x1234, VK_RIGHT, hold_ms=8.0, repeat_interval_ms=2.0,
+            clock=qpc_now, user32_obj=fake_user32)
+        assert held_timing["posted"]
+        assert held_timing["repeat_count"] >= 2
+        assert held_timing["repeat_attempted_count"] == held_timing["repeat_succeeded_count"]
+        assert held_timing["navigation_attempted_count"] == (
+            held_timing["navigation_succeeded_count"])
+        assert held_timing["injected_event_count"] == held_timing["navigation_succeeded_count"]
+        assert fake_user32.calls[0][3] == input_protocol.signed_lparam(held_down)
+        assert fake_user32.calls[-1][3] == input_protocol.signed_lparam(held_up)
+        assert all(
+            lparam_flags(call[3])["repeat"]
+            for call in fake_user32.calls[1:])
+    finally:
+        user32 = saved_user32
+
+    failed_repeat_counts = input_protocol.held_message_event_counts(
+        {"posted": True},
+        [
+            {"phase": "repeat", "posted": True},
+            {"phase": "repeat", "posted": False},
+        ],
+    )
+    assert failed_repeat_counts["repeat_attempted_count"] == 2
+    assert failed_repeat_counts["repeat_succeeded_count"] == 1
+    assert failed_repeat_counts["navigation_attempted_count"] == 3
+    assert failed_repeat_counts["navigation_succeeded_count"] == 2
+    assert failed_repeat_counts["injected_event_count"] == 2
+
     sender_calls: list[tuple[int, int, int, int, int, int]] = []
 
     def fake_success_sender(hwnd: Any, message: Any, wparam: Any, lparam: Any,
@@ -2139,6 +3060,232 @@ def run_parser_self_tests() -> None:
                for item in correlation["identity_diagnostics"])
     assert records[0]["ui_call_keydown_end_qpc"] == 130
     assert records[0]["ui_call_keydown_duration_ms"] == 30.0
+
+    held_entries = [
+        {"label": "a.jpg", "path": r"C:\held\a.jpg", "exists": True},
+        {"label": "b.jpg", "path": r"C:\held\b.jpg", "exists": True},
+        {"label": "c.jpg", "path": r"C:\held\c.jpg", "exists": True},
+    ]
+    held_plan = {
+        "schedule_index": 1, "direction": "forward", "direction_spec": "forward",
+        "step": 1, "key": VK_RIGHT, "direction_sign": 1, "expected_index": 1,
+        "expected_path": r"C:\held\b.jpg", "expected_label": "b.jpg",
+    }
+    held_record = _new_measurement_record(held_plan, 150.0)
+    held_record.update({
+        "input_mode": INPUT_MODE_REAL_HELD,
+        "posted": True,
+        "expected_exists": True,
+        "keydown_qpc_start": 100,
+        "keyup_qpc_end": 400,
+    })
+    held_lines = [
+        '[NAV_INPUT] serial=10 direction=1 path="C:\\held\\b.jpg"',
+        '[NAV_REQUEST] serial=10 generation=2 path="C:\\held\\b.jpg"',
+        '[NAV_INPUT_ACK] serial=10 generation=2 direction=1 qpc=120 path="C:\\held\\b.jpg"',
+        '[NAV_INPUT] serial=11 direction=1 path="C:\\held\\c.jpg"',
+        '[NAV_REQUEST] serial=11 generation=3 path="C:\\held\\c.jpg"',
+        '[NAV_INPUT_ACK] serial=11 generation=3 direction=1 qpc=220 path="C:\\held\\c.jpg"',
+        '[NAV_INPUT] serial=12 direction=1 path="C:\\held\\a.jpg"',
+        '[NAV_REQUEST] serial=12 generation=4 path="C:\\held\\a.jpg"',
+        '[NAV_INPUT_ACK] serial=12 generation=4 direction=1 qpc=320 path="C:\\held\\a.jpg"',
+        '[NAV_TARGET_ACCEPTED] serial=12 elapsedMs=0 preLoadGeneration=3 path="C:\\held\\a.jpg"',
+        '[NAV_REQUEST] serial=12 generation=4 path="C:\\held\\a.jpg"',
+        '[NAV_FIRST_PRESENT] serial=12 generation=4 qpc=340 source=raster path="C:\\held\\a.jpg"',
+        '[NAV_TARGET_VISUAL_ACK] serial=12 generation=4 qpc=350 source=raster path="C:\\held\\a.jpg"',
+    ]
+    held_result = correlate_navigation_records(
+        [held_record], held_lines, 150.0, None, held_entries)
+    assert held_result["held_final_states"][0]["verified"]
+    assert held_record["accepted_step_count"] == 3
+    assert held_record["expected_final_path"] == r"C:\held\a.jpg"
+    assert held_record["actual_final_path"] == r"C:\held\a.jpg"
+    assert held_record["status"] == "held_final_state_verified"
+    assert held_record["target_generation_proof"]["generation_relation"] == "same-generation"
+    assert held_record["target_generation_proof"]["currentness"]["tag"] == "NAV_FIRST_PRESENT"
+    held_missing_target = _new_measurement_record(held_plan, 150.0)
+    held_missing_target.update({
+        "input_mode": INPUT_MODE_REAL_HELD,
+        "posted": True,
+        "expected_exists": True,
+        "keydown_qpc_start": 100,
+        "keyup_qpc_end": 400,
+    })
+    held_missing_result = correlate_navigation_records(
+        [held_missing_target], held_lines[:-1], 150.0, None, held_entries)
+    assert not held_missing_result["held_final_states"][0]["verified"]
+    assert held_missing_result["held_final_states"][0]["reason"] == (
+        "last-target-visual-ack-missing")
+
+    # Held-frame cadence is a separate observation from final-target proof.
+    # Keep the adjacent ACK maximum for cadence diagnosis, and also include
+    # down->first, adjacent, and last->up gaps so a long hold cannot be
+    # misreported as an inter-frame stall.
+    frame_ms_qpc = max(1, QPC_FREQUENCY // 1000)
+    frame_start_qpc = 100 * QPC_FREQUENCY
+    frame_record = _new_measurement_record(held_plan, 150.0)
+    frame_record.update(
+        input_mode=INPUT_MODE_REAL_HELD,
+        posted=True,
+        keydown_qpc_start=frame_start_qpc,
+        keyup_qpc_end=frame_start_qpc + 500 * frame_ms_qpc,
+    )
+    frame_lines = [
+        f'[NAV_TARGET_VISUAL_ACK] qpc={frame_start_qpc + 30 * frame_ms_qpc} source=raster',
+        f'[NAV_TARGET_VISUAL_ACK] qpc={frame_start_qpc + 90 * frame_ms_qpc} source=raster',
+        f'[NAV_TARGET_VISUAL_ACK] qpc={frame_start_qpc + 210 * frame_ms_qpc} source=raster',
+        f'[NAV_TARGET_VISUAL_ACK] qpc={frame_start_qpc + 250 * frame_ms_qpc} source=raster',
+    ]
+    frame_observation = observe_held_target_ack_frames(
+        [frame_record], parse_navigation_events(frame_lines))
+    frame_item = frame_observation["observations"][0]
+    assert frame_observation["eligible_hold_count"] == 1
+    assert frame_observation["total_target_enddraw_ack_count"] == 4
+    assert frame_item["target_enddraw_ack_count"] == 4
+    assert frame_item["first_ack_after_down_ms"] == 30.0
+    assert frame_item["max_adjacent_ack_gap_ms"] == 120.0
+    assert frame_item["last_ack_before_up_ms"] == 250.0
+    assert frame_item["max_window_ack_gap_ms"] == 250.0
+    empty_frame_observation = observe_held_target_ack_frames(
+        [frame_record], [])
+    assert empty_frame_observation["eligible_hold_count"] == 1
+    assert empty_frame_observation["total_target_enddraw_ack_count"] == 0
+    assert empty_frame_observation["observations"][0]["target_enddraw_ack_count"] == 0
+    assert empty_frame_observation["observations"][0]["reason"] == (
+        "no-target-enddraw-ack-in-window")
+    assert empty_frame_observation["observations"][0]["max_window_ack_gap_ms"] == 500.0
+
+    # Regression for the 2026-10-16 navigation handoff evidence: tightly
+    # spaced ACKs at the start of a 5s hold must not hide a roughly 4.5s tail
+    # with no ACK.  The adjacent cadence remains healthy while the complete
+    # window metric exposes the stall through last->up.
+    tail_record = _new_measurement_record(held_plan, 150.0)
+    tail_start_qpc = 200 * QPC_FREQUENCY
+    tail_record.update(
+        input_mode=INPUT_MODE_REAL_HELD,
+        posted=True,
+        keydown_qpc_start=tail_start_qpc,
+        keyup_qpc_end=tail_start_qpc + 5000 * frame_ms_qpc,
+    )
+    tail_ack_offsets_ms = [30, 73, 116, 159, 202, 245, 288, 331, 374, 417]
+    tail_lines = [
+        f'[NAV_TARGET_VISUAL_ACK] qpc={tail_start_qpc + offset * frame_ms_qpc} source=raster'
+        for offset in tail_ack_offsets_ms
+    ]
+    tail_observation = observe_held_target_ack_frames(
+        [tail_record], parse_navigation_events(tail_lines))
+    tail_item = tail_observation["observations"][0]
+    assert tail_item["target_enddraw_ack_count"] == len(tail_ack_offsets_ms)
+    assert tail_item["max_adjacent_ack_gap_ms"] == 43.0
+    assert tail_item["last_ack_before_up_ms"] == 4583.0
+    assert tail_item["max_window_ack_gap_ms"] == 4583.0
+    assert tail_item["max_window_ack_gap_ms"] > tail_item["max_adjacent_ack_gap_ms"]
+
+    # A schedule occurrence is one held sequence, not one navigation step.
+    # Carry the accepted reference cursor across successive holds and turns.
+    multi_plans = [plan for group in build_fixed_schedule(
+        held_entries, Path(held_entries[0]["path"]), 2, ["turnaround"]) for plan in group]
+    multi_records, multi_lines = [], []
+    cursor, serial = 0, 20
+    for occurrence, (plan, count) in enumerate(zip(multi_plans, (2, 2, 1, 2))):
+        start = 1000 + occurrence * 1000
+        item = _new_measurement_record(plan, 1000.0)
+        item.update(input_mode=INPUT_MODE_REAL_HELD, posted=True,
+                    keydown_qpc_start=start, keyup_qpc_end=start + 500)
+        multi_records.append(item)
+        for step in range(count):
+            serial += 1
+            cursor = (cursor + plan["direction_sign"]) % len(held_entries)
+            path = held_entries[cursor]["path"]
+            generation, qpc = serial + 1, start + 20 + step * 30
+            multi_lines.extend([
+                f'[NAV_INPUT] serial={serial} direction={plan["direction_sign"]} path="{path}"',
+                f'[NAV_REQUEST] serial={serial} generation={generation} path="{path}"',
+                f'[NAV_INPUT_ACK] serial={serial} generation={generation} direction={plan["direction_sign"]} qpc={qpc} path="{path}"',
+            ])
+        multi_lines.extend([
+            f'[NAV_TARGET_ACCEPTED] serial={serial} path="{path}"',
+            f'[NAV_REQUEST] serial={serial} generation={generation} path="{path}"',
+            f'[NAV_PAINT] serial={serial} generation={generation} qpc={start + 600} path="{path}"',
+            f'[NAV_TARGET_VISUAL_ACK] serial={serial} generation={generation} qpc={start + 610} source=raster path="{path}"',
+        ])
+    multi = correlate_navigation_records(multi_records, multi_lines, 1000.0, None, held_entries)
+    assert all(state["verified"] for state in multi["held_final_states"])
+    assert [state["expected_final_index"] for state in multi["held_final_states"]] == [2, 1, 0, 1]
+    multi_records[1]["posted"] = False
+    failed_multi = correlate_navigation_records(multi_records, multi_lines, 1000.0, None, held_entries)
+    assert not failed_multi["held_final_states"][1]["verified"]
+    assert failed_multi["held_final_states"][1]["reason"] == "input-protocol-failed"
+    assert failed_multi["held_final_states"][-1]["expected_final_index"] == 1
+
+    # A WM_KEYUP-triggered LoadCurrent may reopen the same serial/path at a
+    # newer generation.  Accept it only with a new NAV_REQUEST and a
+    # currentness event for that generation.
+    reopened_lines = held_lines[:-1] + [
+        '[NAV_REQUEST] serial=12 generation=5 path="C:\\held\\a.jpg"',
+        '[NAV_TARGET_VISUAL_ACK] serial=12 generation=5 qpc=360 source=raster path="C:\\held\\a.jpg"',
+        '[TASK_LIFECYCLE] kind=foreground event=start generation=5 ticket=7 path="C:\\held\\a.jpg"',
+    ]
+    reopened_record = _new_measurement_record(held_plan, 150.0)
+    reopened_record.update({
+        "input_mode": INPUT_MODE_REAL_HELD,
+        "posted": True,
+        "expected_exists": True,
+        "keydown_qpc_start": 100,
+        "keyup_qpc_end": 400,
+    })
+    reopened_result = correlate_navigation_records(
+        [reopened_record], reopened_lines, 150.0, None, held_entries)
+    assert reopened_result["held_final_states"][0]["verified"]
+    assert reopened_record["target_generation_proof"]["generation_relation"] == (
+        "reopened-generation")
+    assert reopened_record["target_generation_proof"]["target_generation"] == 5
+
+    # A target ACK from an older generation is stale even if the log contains
+    # a request/currentness pair for that older generation.
+    stale_generation_lines = held_lines[:-1] + [
+        '[NAV_REQUEST] serial=12 generation=3 path="C:\\held\\a.jpg"',
+        '[TASK_LIFECYCLE] kind=foreground event=start generation=3 ticket=8 path="C:\\held\\a.jpg"',
+        '[NAV_TARGET_VISUAL_ACK] serial=12 generation=3 qpc=360 source=raster path="C:\\held\\a.jpg"',
+    ]
+    stale_generation_record = _new_measurement_record(held_plan, 150.0)
+    stale_generation_record.update({
+        "input_mode": INPUT_MODE_REAL_HELD,
+        "posted": True,
+        "expected_exists": True,
+        "keydown_qpc_start": 100,
+        "keyup_qpc_end": 400,
+    })
+    stale_generation_result = correlate_navigation_records(
+        [stale_generation_record], stale_generation_lines, 150.0, None, held_entries)
+    assert not stale_generation_result["held_final_states"][0]["verified"]
+    assert stale_generation_result["held_final_states"][0]["reason"] == (
+        "target-generation-currentness-unproven")
+    assert any(
+        item["proof"]["reason"] == "target-generation-older-than-input"
+        for item in stale_generation_record["held_target_ack_issues"])
+
+    # A current generation on a different path is never a final target for
+    # this accepted step, even when its serial and currentness are otherwise
+    # well formed.
+    different_path_lines = held_lines[:-1] + [
+        '[NAV_REQUEST] serial=12 generation=5 path="C:\\held\\c.jpg"',
+        '[TASK_LIFECYCLE] kind=foreground event=start generation=5 ticket=9 path="C:\\held\\c.jpg"',
+        '[NAV_TARGET_VISUAL_ACK] serial=12 generation=5 qpc=360 source=raster path="C:\\held\\c.jpg"',
+    ]
+    different_path_record = _new_measurement_record(held_plan, 150.0)
+    different_path_record.update({
+        "input_mode": INPUT_MODE_REAL_HELD,
+        "posted": True,
+        "expected_exists": True,
+        "keydown_qpc_start": 100,
+        "keyup_qpc_end": 400,
+    })
+    different_path_result = correlate_navigation_records(
+        [different_path_record], different_path_lines, 150.0, None, held_entries)
+    assert not different_path_result["held_final_states"][0]["verified"]
+    assert different_path_result["held_final_states"][0]["reason"] == (
+        "last-target-visual-ack-missing")
 
     def sequence_case(
         ack_specs: list[tuple[int, int, int, str, int]],

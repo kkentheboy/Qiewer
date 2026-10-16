@@ -88,6 +88,7 @@ constexpr UINT kIdSettingsTabFiles = 2038;
 constexpr UINT kIdSettingsTabShortcuts = 2086;
 constexpr UINT kIdSettingsTabHelp = 2039;
 constexpr UINT kIdShowModeHelpButton = 2087;
+constexpr UINT kIdRawJpegGroupBrowse = 2088;
 constexpr UINT kIdShortcutBase = 2200;
 constexpr UINT kIdShortcutReset = 2215;
 constexpr int kSettingsGeneralTab = 0;
@@ -409,6 +410,7 @@ struct SettingsWindowState {
     bool helpSectionOffsetsReady = false;
     HWND autoLoop = nullptr;
     HWND preferRaster = nullptr;
+    HWND rawJpegGroupBrowse = nullptr;
     HWND overwriteOriginal = nullptr;
     HWND staticEditorPath = nullptr;
     HWND rawEditorPath = nullptr;
@@ -1945,6 +1947,7 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     };
     setCheck(state.autoLoop, state.edited.sequenceAutoLoop);
     setCheck(state.preferRaster, state.edited.preferRasterCompanion);
+    setCheck(state.rawJpegGroupBrowse, state.edited.rawJpegGroupBrowse);
     setCheck(state.overwriteOriginal, state.edited.overwriteOriginal);
     setCheck(state.autoFit, state.edited.autoFit);
     setCheck(state.startMaximized, state.edited.startMaximized);
@@ -1981,11 +1984,10 @@ void PopulateSettingsControls(SettingsWindowState& state) {
             (state.edited.associationExtensionMask &
                 AssociationGroupMask(static_cast<AssociationGroup>(index))) != 0);
     }
-    const ThumbnailProviderStatus thumbnailStatus = QueryThumbnailProviderStatus(false);
-    SetControlText(state.thumbnailStatus, ThumbnailProviderStatusText(thumbnailStatus));
-    const std::wstring thumbnailDetail = ThumbnailProviderDetailText(thumbnailStatus);
-    SetControlText(state.thumbnailDetail,
-        thumbnailDetail.empty() ? L"14 种格式的 Thumbnail Handler 均正常" : thumbnailDetail);
+    // The provider query is intentionally owned by StartThumbnailProviderCheck.
+    // Running the same registry walk here blocks the settings owner thread just
+    // before the first paint; the controls already carry the checking state and
+    // the background result will update both fields when it completes.
 }
 
 void ReadSettingsControls(SettingsWindowState& state) {
@@ -2007,6 +2009,7 @@ void ReadSettingsControls(SettingsWindowState& state) {
     };
     state.edited.sequenceAutoLoop = isChecked(state.autoLoop, true);
     state.edited.preferRasterCompanion = isChecked(state.preferRaster, true);
+    state.edited.rawJpegGroupBrowse = isChecked(state.rawJpegGroupBrowse, false);
     state.edited.overwriteOriginal = isChecked(state.overwriteOriginal, true);
     state.edited.showModeHelpButton = isChecked(state.showModeHelpButton, true);
     state.edited.autoFit = isChecked(state.autoFit, true);
@@ -2220,12 +2223,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
 
             // Section 3: 文件与系统 (FilesSystem)
             state->creationTab = kSettingsFilesSystemTab;
-            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 64, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"打开与 RAW", 184, 12, 696, 98, kSettingsFilesSystemTab);
             state->preferRaster = AddSwitchControl(
                 *state, L"RAW 有同名成片时优先显示成片", 200, 38, 330, kIdPreferRaster);
+            state->rawJpegGroupBrowse = AddSwitchControl(
+                *state, L"RAW + JPG 成组浏览", 200, 72, 330, kIdRawJpegGroupBrowse);
 
-            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 88, 696, 96, kSettingsFilesSystemTab);
-            constexpr int kAssociationGroupY = 116;
+            AddSectionCard(*state, L"文件关联格式 — PSD / AI 默认不关联", 184, 122, 696, 96, kSettingsFilesSystemTab);
+            constexpr int kAssociationGroupY = 150;
             constexpr int kAssociationGroupGap = 6;
             constexpr std::array<int, 5> kAssociationGroupWidths{124, 124, 88, 132, 104};
             int associationX = 200;
@@ -2238,27 +2243,27 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 associationX += groupWidth + kAssociationGroupGap;
             }
             HWND registerButton = AddControl(*state, L"BUTTON", L"注册到“打开方式”",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 724, 148, 144, 26, kIdRegister);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 724, 182, 144, 26, kIdRegister);
 
-            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 196, 696, 150, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"资源管理器缩略图 — 与文件关联完全独立", 184, 230, 696, 150, kSettingsFilesSystemTab);
             AddLabel(*state, L"接管范围：PSD / PSB / AI / PDF / GIF / EXR / HDR/PIC / TGA / PXR / IFF / EPS / SVG / JPG / TIFF",
-                200, 220, 668);
+                200, 254, 668);
             state->thumbnailStatus = AddControl(*state, L"STATIC", L"缩略图：正在检查…",
-                SS_LEFT | SS_CENTERIMAGE, 0, 200, 245, 668, 24, kIdThumbnailStatus);
+                SS_LEFT | SS_CENTERIMAGE, 0, 200, 279, 668, 24, kIdThumbnailStatus);
             state->thumbnailDetail = AddControl(*state, L"STATIC", L"",
-                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 270, 668, 24, 0);
+                SS_LEFT | SS_CENTERIMAGE | SS_ENDELLIPSIS, 0, 200, 304, 668, 24, 0);
             AddControl(*state, L"BUTTON", L"重新接管全部缩略图", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 303, 184, 28, kIdThumbnailRepair);
+                0, 200, 337, 184, 28, kIdThumbnailRepair);
             AddControl(*state, L"BUTTON", L"刷新资源管理器", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 396, 303, 126, 28, kIdThumbnailRefresh);
+                0, 396, 337, 126, 28, kIdThumbnailRefresh);
 
-            AddSectionCard(*state, L"系统", 184, 358, 696, 84, kSettingsFilesSystemTab);
+            AddSectionCard(*state, L"系统", 184, 392, 696, 84, kSettingsFilesSystemTab);
             AddControl(*state, L"BUTTON", L"移除打开方式", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 200, 386, 126, 28, kIdUnregister);
+                0, 200, 420, 126, 28, kIdUnregister);
             AddControl(*state, L"BUTTON", L"设置默认应用…", WS_TABSTOP | BS_PUSHBUTTON,
-                0, 338, 386, 142, 28, kIdDefaultApps);
+                0, 338, 420, 142, 28, kIdDefaultApps);
             HWND clearCache = AddControl(*state, L"BUTTON", L"清空浏览缓存",
-                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 386, 138, 28, kIdClearCache);
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 492, 420, 138, 28, kIdClearCache);
 
             // Section 4: 快捷键 (Shortcuts)
             state->creationTab = kSettingsShortcutTab;
@@ -3095,10 +3100,12 @@ SettingsDialogResult ShowSettingsDialog(
 
     EnableWindow(owner, FALSE);
     HWND hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        // Present the native parent/child hierarchy as one buffered frame;
+        // otherwise DWM can observe erased tabs/cards between child paints.
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT | WS_EX_COMPOSITED,
         kSettingsClassName,
         L"Qiewer 设置",
-        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
+        WS_CAPTION | WS_SYSMENU | WS_POPUP | WS_VSCROLL | WS_HSCROLL | WS_CLIPCHILDREN,
         x,
         y,
         width,
@@ -3111,6 +3118,18 @@ SettingsDialogResult ShowSettingsDialog(
         EnableWindow(owner, TRUE);
         return {};
     }
+
+    // Keep the partially-created native children hidden until WM_CREATE has
+    // finished creating, measuring, and positioning the complete shell.
+    // WS_VISIBLE used to expose the white native child surfaces while the UI
+    // thread was still in synchronous initialization, which looked like a
+    // blank/slow first load until the first parent paint completed.
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    // ShowWindow can expose the card background before the owner-drawn row
+    // HWNDs receive their low-priority paints. Complete this one initial frame
+    // together, including every visible child, before entering the modal loop.
+    RedrawWindow(hwnd, nullptr, nullptr,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 
     MSG message{};
     BOOL messageResult = 1;

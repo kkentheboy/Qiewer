@@ -84,6 +84,10 @@ struct FileCommitPublishResult {
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
     FileIdentityRecord committedIdentity{};
+    // Same protected staged object after transaction-owned metadata changes.
+    // Failure cleanup may use this version only when recoveryPath is empty;
+    // a freshly queried mutable pathname is never cleanup authority.
+    FileIdentityRecord retainedStagedIdentity{};
     std::wstring error;
 };
 
@@ -132,6 +136,8 @@ public:
 
     // Read-only startup inspection.  This scans only `directory` and its
     // direct .qiewer_undo child; it never replays, deletes, or overwrites.
+    // An absent optional directory has no records; other access/scan failures
+    // remain diagnostics alongside malformed and genuine recovery artifacts.
     static std::vector<FileCommitRecoveryRecord> DiscoverRecovery(
         const std::wstring& directory);
 

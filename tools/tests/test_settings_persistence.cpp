@@ -56,6 +56,9 @@ int main() {
     CHECK(!disabledHelpValue.showModeHelpButton);
 
     const AppSettings defaultShortcuts;
+    CHECK(!defaultShortcuts.rawJpegGroupBrowse);
+    CHECK(defaultShortcuts.preferRasterCompanion);
+    CHECK(EncodeSettingsIni(defaultShortcuts).Get(L"General", L"RawJpegGroupBrowse") == L"0");
     CHECK(ValidateShortcutSet(defaultShortcuts).valid);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_ESCAPE)) == ShortcutBindingStatus::Reserved);
     CHECK(ValidateShortcutBinding(MakeShortcutBinding(VK_RETURN)) == ShortcutBindingStatus::Reserved);
@@ -104,6 +107,7 @@ int main() {
     roundTrip.normalWindowHeight = 900;
     roundTrip.normalWindowDpi = 144;
     roundTrip.showModeHelpButton = false;
+    roundTrip.rawJpegGroupBrowse = true;
     const auto serialized = SerializeSettingsIni(EncodeSettingsIni(roundTrip));
     CHECK(serialized.find(L"AutoOptimizeStrength") == std::wstring::npos);
     CHECK(serialized.find(L"AutoOptimizeLuminanceStrength") == std::wstring::npos);
@@ -111,6 +115,7 @@ int main() {
     const AppSettings decodedRoundTrip = DecodeSettingsIni(ParseSettingsIni(serialized));
     CHECK(decodedRoundTrip.lastSequenceFps == 144 && decodedRoundTrip.ocrSecretKey == L"plain-pure-test");
     CHECK(decodedRoundTrip.fileDetailsHidden && !decodedRoundTrip.showModeHelpButton);
+    CHECK(decodedRoundTrip.rawJpegGroupBrowse);
 
     const auto bytes = EncodeWindowPlacement(roundTrip);
     CHECK(bytes.size() == kWindowPlacementRecordSize);
@@ -128,6 +133,7 @@ int main() {
     AppSettings current = baseline;
     disk.lastSequenceFps = 60;
     disk.normalWindowWidth = 1700;
+    disk.rawJpegGroupBrowse = true;
     current.cropJpegQuality = 77;
     current.fileDetailsHidden = true;
     current.normalWindowLeft = 111;
@@ -139,7 +145,12 @@ int main() {
     const AppSettings merged = MergeSettings(current, &baseline, disk);
     CHECK(merged.lastSequenceFps == 60 && merged.cropJpegQuality == 77);
     CHECK(merged.fileDetailsHidden && !merged.showModeHelpButton);
+    CHECK(merged.rawJpegGroupBrowse);
     CHECK(merged.normalWindowLeft == 111 && merged.normalWindowWidth == 900);
+    AppSettings localRawGroup = baseline;
+    localRawGroup.rawJpegGroupBrowse = true;
+    const AppSettings localRawGroupWins = MergeSettings(localRawGroup, &baseline, baseline);
+    CHECK(localRawGroupWins.rawJpegGroupBrowse);
     AppSettings diskHelpChanged = baseline;
     diskHelpChanged.showModeHelpButton = false;
     const AppSettings preservedDiskHelp = MergeSettings(baseline, &baseline, diskHelpChanged);
@@ -207,6 +218,8 @@ int main() {
     persisted.wheelBehavior = 2;
     persisted.ocrEngine = 1;
     persisted.showModeHelpButton = false;
+    persisted.preferRasterCompanion = true;
+    persisted.rawJpegGroupBrowse = true;
     persisted.ocrSecretKey = L"unit-secret-not-plaintext";
     if (!store.Save(persisted)) {
         std::fwprintf(stderr, L"Save initial failed; GetLastError=%lu storeError=%lu cwd=%ls\\n",
@@ -230,6 +243,7 @@ int main() {
     CHECK(loaded.thumbnailFavoriteFolders == L"C:\\favorite");
     CHECK(loaded.browseSortMode == 4 && loaded.wheelBehavior == 2 && loaded.ocrEngine == 1);
     CHECK(!loaded.showModeHelpButton);
+    CHECK(loaded.preferRasterCompanion && loaded.rawJpegGroupBrowse);
     CHECK(loaded.ocrSecretKey == L"unit-secret-not-plaintext");
 
     const auto readDiskValue = [&](const wchar_t* section, const wchar_t* key) {
@@ -246,6 +260,8 @@ int main() {
     CHECK(readDiskValue(L"Viewing", L"ThumbnailFavoriteFolders") == L"C:\\favorite");
     CHECK(readDiskValue(L"Viewing", L"BrowseSortMode") == L"4");
     CHECK(readDiskValue(L"Viewing", L"ShowModeHelpButton") == L"0");
+    CHECK(readDiskValue(L"General", L"PreferRasterCompanion") == L"1");
+    CHECK(readDiskValue(L"General", L"RawJpegGroupBrowse") == L"1");
     CHECK(readDiskValue(L"Interaction", L"WheelBehavior") == L"2");
     CHECK(readDiskValue(L"OCR", L"Engine") == L"1");
 
@@ -266,6 +282,7 @@ int main() {
     CHECK(afterUnrelatedSave.browseSortMode == 4 && afterUnrelatedSave.wheelBehavior == 2 &&
         afterUnrelatedSave.ocrEngine == 1);
     CHECK(!afterUnrelatedSave.showModeHelpButton);
+    CHECK(afterUnrelatedSave.preferRasterCompanion && afterUnrelatedSave.rawJpegGroupBrowse);
 
     AppSettings validShortcutEdit = afterUnrelatedSave;
     validShortcutEdit.shortcutOpen = MakeShortcutBinding('H');
@@ -402,6 +419,7 @@ int main() {
         missingHelpOptions.settingsPath.c_str()) != FALSE);
     const AppSettings missingHelpLoaded = SettingsPersistenceStore(missingHelpOptions).Load();
     CHECK(missingHelpLoaded.showModeHelpButton);
+    CHECK(!missingHelpLoaded.rawJpegGroupBrowse && missingHelpLoaded.preferRasterCompanion);
 
     SettingsPersistenceOptions invalidHelpOptions = options;
     invalidHelpOptions.settingsPath = (root / L"invalid_show_help.ini").wstring();

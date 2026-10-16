@@ -1007,7 +1007,8 @@ def main() -> int:
         failures.append("background RAW decode can re-enter isolated vendor fallback")
     raw_cpp_458 = (SRC / "raw_worker.cpp").read_text(encoding="utf-8")
     for token in ("NormalizeRawPreviewEdge", "ParseJpegCandidate", "PreviewDisplayRank",
-                  "BetterPreviewCandidate", "if (!enough()) scan(0u", "ExtractEmbeddedRawPreview"):
+                  "BetterPreviewCandidate", "if (!RawPreviewCancelled(shouldCancel) && !enough())",
+                  "scan(0u, std::min(length, kFastHeadBytes))", "ExtractEmbeddedRawPreview"):
         if token not in raw_cpp_458:
             failures.append(f"RAW preview selection/cache regression: missing {token}")
 

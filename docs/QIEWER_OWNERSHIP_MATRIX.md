@@ -75,6 +75,14 @@ Explorer order clarification:
   cancels the folder authority and stops/joins the executor before member teardown.
   Invalid or closed sources stop extension without rolling back accepted presentation.
 
+RAW/JPEG browse-group membership, physical-index mapping and representatives are
+rebuildable FolderBrowseRuntime projections of the committed full scan. ViewerApp
+adapts that projection to existing navigation and bounded Explorer order; it does
+not own a second directory list. Pending/provisional/truncated or expanded unknown
+inputs invalidate eligibility until complete scan evidence is committed again.
+Settings persistence owns the opt-in preference; navigation/source generation,
+file-operation identity and save/recovery ownership stay with their existing rows.
+
 ## Async lifecycle execution detail
 
 This table is part of the same ownership Authority. It expands executor/request lifecycle details without creating a second ownership matrix.
@@ -82,7 +90,7 @@ This table is part of the same ownership Authority. It expands executor/request 
 | Async area | Begin / request owner | Cancel / supersede owner | Currentness / commit authority | Worker/executor | Shutdown owner |
 | --- | --- | --- | --- | --- | --- |
 | ordinary foreground/upgrade/prefetch | `ImageLoadRuntime` + `ViewerPipelineRuntime` | load/pipeline runtime | `ViewerPipelineRuntime`/current load generation | existing decode lanes | ViewerApp/runtime lifecycle |
-| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated below-normal feedback worker; shared-pool work at `Normal` | `ViewerApp` |
+| rapid-navigation sampled feedback | `ViewerApp` browse-key hold/session | `ViewerApp` invalidates `fastBrowseFeedbackSession_` on settle/leave/shutdown | feedback session + logical target generation/path checked before atomic presentation | dedicated Win32 NORMAL feedback worker; shared-pool work at `Interactive` | `ViewerApp` |
 | Compare pane loads / sequential Native warm-up | `CompareSessionRuntime` / Compare async runtime | Compare runtime | Compare generation/ticket + pane identity; quality intent remains separate from queued/decoding state | shared decode infrastructure, one admitted Native upgrade at a time | Compare runtime/ViewerApp |
 | Sequence load/playback | `SequenceSessionRuntime` | Sequence runtime | Sequence session generation/current frame state | sequence decode/playback workers | Sequence runtime/ViewerApp |
 | PDF document open/page | `PdfSessionRuntime` | `PdfSessionRuntime` tokens/generations | `PdfSessionRuntime` page/document generations + requested page | PDF worker façade / existing async wrapper | PdfSessionRuntime + `PdfWorkerClient` |

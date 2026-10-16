@@ -32,6 +32,7 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 # Reuse the repository's bounded startup/close harness and its viewer context.
 import test_gui_stress as gui  # noqa: E402
+import navigation_test_input as input_protocol  # noqa: E402
 from test_progressive_draft_delivery import viewer  # noqa: E402
 
 
@@ -81,6 +82,9 @@ EM_GETFIRSTVISIBLELINE = 0x00CE
 
 RUN_TIMEOUT_SECONDS = 90.0
 WINDOW_TIMEOUT_SECONDS = 10.0
+FOREGROUND_WAIT_SECONDS = 1.5
+NATURAL_FIRST_FRAME_TIMEOUT_SECONDS = 1.5
+NATURAL_FIRST_FRAME_POLL_SECONDS = 0.02
 
 
 EnumChildProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -120,6 +124,8 @@ user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClientRect.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
 user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.ScreenToClient.restype = wintypes.BOOL
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -136,6 +142,10 @@ user32.SetWindowPos.argtypes = [
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -251,6 +261,103 @@ def window_pid(hwnd: int) -> int:
     process_id = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
     return int(process_id.value)
+
+
+def is_owned_foreground(hwnd: int, expected_pid: int | None = None) -> bool:
+    """Return true only for a visible HWND whose foreground identity is known."""
+    hwnd = int(hwnd or 0)
+    if not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+        return False
+    if expected_pid is not None and window_pid(hwnd) != int(expected_pid):
+        return False
+    return int(user32.GetForegroundWindow() or 0) == hwnd
+
+
+def request_owned_foreground(hwnd: int, expected_pid: int | None = None,
+                             timeout: float = FOREGROUND_WAIT_SECONDS) -> tuple[bool, float]:
+    """Request focus, then report the measured wait for verified foreground ownership."""
+    started_ns = time.perf_counter_ns()
+    hwnd = int(hwnd or 0)
+    target_pid = window_pid(hwnd) if hwnd and user32.IsWindow(hwnd) else 0
+    if (not hwnd or not user32.IsWindow(hwnd) or not target_pid or
+            (expected_pid is not None and target_pid != int(expected_pid))):
+        return False, (time.perf_counter_ns() - started_ns) / 1_000_000.0
+    current_thread = int(kernel32.GetCurrentThreadId())
+    foreground = int(user32.GetForegroundWindow() or 0)
+    foreground_thread = int(user32.GetWindowThreadProcessId(foreground, None) or 0)
+    attached = False
+    try:
+        if foreground_thread and foreground_thread != current_thread:
+            attached = bool(user32.AttachThreadInput(
+                current_thread, foreground_thread, True
+            ))
+        # Recheck the target after attaching so a destroyed/reused HWND cannot
+        # receive the activation request under a stale PID assumption.
+        if (not user32.IsWindow(hwnd) or window_pid(hwnd) != target_pid or
+                (expected_pid is not None and target_pid != int(expected_pid))):
+            return False, (time.perf_counter_ns() - started_ns) / 1_000_000.0
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        end = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if (not user32.IsWindow(hwnd) or window_pid(hwnd) != target_pid or
+                    (expected_pid is not None and target_pid != int(expected_pid))):
+                return False, (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            if is_owned_foreground(hwnd, expected_pid):
+                return True, (time.perf_counter_ns() - started_ns) / 1_000_000.0
+            if time.monotonic() >= end:
+                break
+            time.sleep(FOREGROUND_WAIT_SECONDS / 75.0)
+        return False, (time.perf_counter_ns() - started_ns) / 1_000_000.0
+    finally:
+        if attached:
+            user32.AttachThreadInput(current_thread, foreground_thread, False)
+
+
+def capture_owned_settings(settings: int, expected_pid: int) -> tuple[object | None, str]:
+    """Capture only while the verified Settings HWND owns the foreground.
+
+    The foreground check is repeated after Pillow returns.  A lost-focus image
+    is discarded before any caller can persist or inspect it.
+    """
+    if not is_owned_foreground(settings, expected_pid):
+        return None, "Settings foreground was not verified before capture"
+    foreground_before = int(user32.GetForegroundWindow() or 0)
+    try:
+        # Pillow's window= path reads GetDC(hwnd), which is not the composed
+        # screen and may expose partial GDI backing or return black with
+        # WS_EX_COMPOSITED. Read only this owned window's screen client area.
+        client = wintypes.RECT()
+        origin = wintypes.POINT(0, 0)
+        if not user32.GetClientRect(settings, ctypes.byref(client)) or not user32.ClientToScreen(
+                settings, ctypes.byref(origin)):
+            return None, "could not locate the owned Settings screen client"
+        bbox = (origin.x, origin.y, origin.x + client.right, origin.y + client.bottom)
+        image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+    except OSError as exc:
+        return None, str(exc)
+    foreground_after = int(user32.GetForegroundWindow() or 0)
+    if (foreground_before != int(settings) or foreground_after != int(settings) or
+            not is_owned_foreground(settings, expected_pid)):
+        return None, "Settings lost verified foreground during capture"
+    return image, ""
+
+
+def capture_owned_screen(settings: int, expected_pid: int,
+                         bbox: tuple[int, int, int, int]) -> tuple[object | None, str]:
+    """Capture a non-client rectangle only while the verified Settings window is foreground."""
+    if not is_owned_foreground(settings, expected_pid):
+        return None, "Settings foreground was not verified before screen capture"
+    foreground_before = int(user32.GetForegroundWindow() or 0)
+    try:
+        image = ImageGrab.grab(bbox=bbox, all_screens=True).convert("RGB")
+    except OSError as exc:
+        return None, str(exc)
+    foreground_after = int(user32.GetForegroundWindow() or 0)
+    if (foreground_before != int(settings) or foreground_after != int(settings) or
+            not is_owned_foreground(settings, expected_pid)):
+        return None, "Settings lost verified foreground during screen capture"
+    return image, ""
 
 
 def client_rect(hwnd: int) -> tuple[int, int, int, int]:
@@ -438,6 +545,7 @@ def verified_source_ids() -> dict[str, int]:
         "ocr_secret_id": "kIdOcrSecretId",
         "ocr_secret_key": "kIdOcrSecretKey",
         "show_mode_help": "kIdShowModeHelpButton",
+        "raw_jpeg_group": "kIdRawJpegGroupBrowse",
         "jpeg_quality": "kIdJpegQuality",
         "shortcut_base": "kIdShortcutBase",
         "help_nav_base": "kIdHelpNavBase",
@@ -458,6 +566,39 @@ def verified_source_ids() -> dict[str, int]:
         raise AssertionError(f"duplicate Settings navigation IDs: {nav_ids}")
     if values["wheel_combo"] in nav_ids or values["help_tab"] == values["wheel_combo"]:
         raise AssertionError("Settings navigation and wheel combo IDs collide")
+
+    # Cards are owner-painted and have no HWND.  Extract the current
+    # Files/System declarations and reject missing, malformed, or overlapping
+    # cards without freezing their product copy or exact coordinates here.
+    files_cards = [
+        (
+            match.group("title"),
+            int(match.group("x")),
+            int(match.group("y")),
+            int(match.group("width")),
+            int(match.group("height")),
+        )
+        for match in re.finditer(
+            r'AddSectionCard\(\*state,\s*L"(?P<title>[^"]*)",\s*'
+            r'(?P<x>-?\d+),\s*(?P<y>-?\d+),\s*'
+            r'(?P<width>-?\d+),\s*(?P<height>-?\d+),\s*'
+            r'kSettingsFilesSystemTab\)',
+            settings_source,
+        )
+    ]
+    if len(files_cards) < 2:
+        raise AssertionError(
+            f"Files/System card extraction is empty or incomplete: {files_cards!r}"
+        )
+    for title, x, y, width, height in files_cards:
+        if not title.strip() or x < 0 or y < 0 or width <= 0 or height <= 0:
+            raise AssertionError(f"invalid Files/System card declaration: {files_cards!r}")
+    for index, (_, first_x, first_y, first_width, first_height) in enumerate(files_cards):
+        first_rect = (first_x, first_y, first_x + first_width, first_y + first_height)
+        for _, second_x, second_y, second_width, second_height in files_cards[index + 1:]:
+            second_rect = (second_x, second_y, second_x + second_width, second_y + second_height)
+            if rectangles_overlap(first_rect, second_rect):
+                raise AssertionError(f"Files/System card declarations overlap: {files_cards!r}")
 
     for key in ("settings_command", *names.keys()):
         path, line = lines[key]
@@ -481,15 +622,150 @@ def switch_state(hwnd: int) -> int:
     return int(value or 0)
 
 
-def capture_settings(settings: int, path: Path) -> None:
+def rectangles_overlap(first: tuple[int, int, int, int],
+                       second: tuple[int, int, int, int]) -> bool:
+    return (first[0] < second[2] and second[0] < first[2] and
+            first[1] < second[3] and second[1] < first[3])
+
+
+def check_files_system_layout(settings: int, ids: dict[str, int], process,
+                               deadline: float, label: str,
+                               expected_raw_state: int = 1,
+                               expected_prefer_state: int = 2,
+                               capture_path: Path | None = None) -> None:
+    """Measure the live Files/System page after production reflow.
+
+    Card backgrounds are owner-painted and have no HWND.  Their source
+    declarations are checked in verified_source_ids(); this function checks
+    the real child geometry in both the wide and one-column narrow layouts,
+    including the new row and all currently visible content controls.
+    """
+    files_tab = direct_child_for_id(settings, ids["files_tab"])
+    post_settings_button(settings, ids["files_tab"], files_tab, process, deadline)
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 1200)
+    send_message_timeout(settings, WM_HSCROLL, SB_TOP, 0, 1200)
+    prefer = direct_child_for_id(settings, ids["prefer_raster"])
+    raw_group = direct_child_for_id(settings, ids["raw_jpeg_group"])
+    # At 144 DPI the 520x420 physical-pixel fixture cannot show both wrapped
+    # rows together. Exercise the real vertical scroll and require each row
+    # to become fully visible, rather than treating viewport clipping as loss.
+    try:
+        for row, row_name in ((prefer, "prefer"), (raw_group, "RAW/JPG")):
+            scroll_control_into_view(settings, row, deadline)
+            wait_until(
+                lambda row=row: bool(user32.IsWindowVisible(row)),
+                f"{label} {row_name} control visible after scroll",
+                timeout=4.0,
+                process=process,
+                deadline=deadline,
+            )
+    except AssertionError:
+        if capture_path is not None:
+            capture_settings(settings, capture_path, process.pid)
+        print(f"[LAYOUT] {label} client={client_rect(settings)} prefer={window_rect_in_parent(prefer, settings)} raw={window_rect_in_parent(raw_group, settings)}")
+        raise
+    if switch_state(prefer) != expected_prefer_state:
+        raise AssertionError(
+            f"{label}: preferRasterCompanion state changed: {switch_state(prefer)}"
+        )
+    if switch_state(raw_group) != expected_raw_state:
+        raise AssertionError(
+            f"{label}: rawJpegGroupBrowse state is {switch_state(raw_group)}, "
+            f"expected {expected_raw_state}"
+        )
+
+    prefer_rect = window_rect_in_parent(prefer, settings)
+    raw_rect = window_rect_in_parent(raw_group, settings)
+    if rectangles_overlap(prefer_rect, raw_rect):
+        raise AssertionError(
+            f"{label}: prefer/raw controls overlap: {prefer_rect} vs {raw_rect}"
+        )
+    if raw_rect[1] < prefer_rect[1]:
+        raise AssertionError(
+            f"{label}: RAW/JPG row moved above the existing prefer row: "
+            f"prefer={prefer_rect} raw={raw_rect}"
+        )
+
+    client = client_rect(settings)
+    dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
+    logical_width = round(client[2] * 96 / max(96, dpi))
+    if label.startswith("wide") and logical_width < 900:
+        raise AssertionError(f"{label}: expected wide client, got {logical_width} DIP")
+    if label.startswith("narrow") and logical_width >= 900:
+        raise AssertionError(f"{label}: expected narrow client, got {logical_width} DIP")
+
+    tab_rects = [
+        window_rect_in_parent(direct_child_for_id(settings, ids[name]), settings)
+        for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab",
+                     "shortcuts_tab", "help_tab")
+    ]
+    content_left = max(rect[2] for rect in tab_rects) + max(1, round(18 * dpi / 96))
+    content_top = max(1, round(12 * dpi / 96))
+    footer_top = max(content_top + round(80 * dpi / 96),
+                     client[3] - round(58 * dpi / 96))
+    fixed = {
+        direct_child_for_id(settings, ids[name])
+        for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab",
+                     "shortcuts_tab", "help_tab", "save", "cancel")
+    }
+    visible_content: list[tuple[int, tuple[int, int, int, int], str]] = []
+    for hwnd in enumerate_direct_children(settings):
+        if hwnd in fixed or not user32.IsWindowVisible(hwnd):
+            continue
+        rect = window_rect_in_parent(hwnd, settings)
+        if rect[2] <= rect[0] or rect[3] <= rect[1]:
+            continue
+        cls = class_name(hwnd).lower()
+        if cls.startswith("tooltips"):
+            continue
+        if cls == "static" and rect[2] - rect[0] <= 2 and rect[0] < content_left:
+            continue
+        if (rect[2] <= content_left or rect[0] >= client[2] or
+                rect[3] <= content_top or rect[1] >= footer_top):
+            continue
+        visible_content.append((hwnd, rect, cls))
+
+    for index, (first_hwnd, first_rect, first_class) in enumerate(visible_content):
+        for second_hwnd, second_rect, second_class in visible_content[index + 1:]:
+            # Existing explanatory STATIC rows deliberately have overlapping
+            # padded HWND rectangles (their text does not fill those bounds).
+            # This regression concerns the added row and its existing neighbour,
+            # so compare those controls against every visible content control.
+            # The general viewport/footer checks remain in the original suite.
+            if not ({first_hwnd, second_hwnd} & {prefer, raw_group}):
+                continue
+            if rectangles_overlap(first_rect, second_rect):
+                raise AssertionError(
+                    f"{label}: visible Files/System controls overlap: "
+                    f"{hwnd_string(first_hwnd)}/{first_class}={first_rect} and "
+                    f"{hwnd_string(second_hwnd)}/{second_class}={second_rect}"
+                )
+    if capture_path is not None:
+        capture_settings(settings, capture_path, process.pid)
+    print(
+        f"[PASS] {label} Files/System RAW/JPG layout: "
+        f"client={logical_width} DIP, controls={len(visible_content)}, "
+        f"prefer={prefer_rect}, raw={raw_rect}"
+    )
+
+
+def capture_settings(settings: int, path: Path, expected_pid: int) -> bool:
     # Capture the production invalidation. A synthetic full invalidation/erase
     # can hide stale native-child pixels at the fixed header after page switches.
+    if not is_owned_foreground(settings, expected_pid):
+        print(f"[OBSERVE] {path.name}: unobserved (Settings is not verified foreground)")
+        return False
     flush_settings_frame(settings)
     time.sleep(0.2)
-    ImageGrab.grab(window=settings).save(path)
+    image, error = capture_owned_settings(settings, expected_pid)
+    if image is None:
+        print(f"[OBSERVE] {path.name}: unobserved ({error})")
+        return False
+    image.save(path)
+    return True
 
 
-def check_settings_hover(settings: int, ids: dict[str, int], case: Path) -> None:
+def check_settings_hover(settings: int, ids: dict[str, int], case: Path, process) -> None:
     topics = help_topic_controls(settings, ids)
     controls = [direct_child_for_id(settings, ids["general_tab"]), topics[-1],
                 direct_child_for_id(settings, ids["cancel"]),
@@ -499,7 +775,10 @@ def check_settings_hover(settings: int, ids: dict[str, int], case: Path) -> None
         raise AssertionError("cannot preserve cursor for bounded hover check")
     neutral = wintypes.POINT(2, 2)
     user32.ClientToScreen(settings, ctypes.byref(neutral))
-    user32.SetForegroundWindow(settings)
+    focused, focus_wait_ms = request_owned_foreground(settings, process.pid)
+    if not focused:
+        print(f"[OBSERVE] Settings hover: unobserved (foreground wait={focus_wait_ms:.3f}ms)")
+        return
     try:
         for index, control in enumerate(controls):
             button_rect = wintypes.RECT()
@@ -514,12 +793,19 @@ def check_settings_hover(settings: int, ids: dict[str, int], case: Path) -> None
             user32.SetCursorPos(neutral.x, neutral.y)
             time.sleep(0.08)
             flush_settings_frame(settings)
-            before = ImageGrab.grab(window=settings).crop(crop)
+            before_image, before_error = capture_owned_settings(settings, process.pid)
+            if before_image is None:
+                print(f"[OBSERVE] Settings hover: unobserved ({before_error})")
+                return
+            before = before_image.crop(crop)
             user32.SetCursorPos((button_rect.left + button_rect.right) // 2,
                                 (button_rect.top + button_rect.bottom) // 2)
             time.sleep(0.08)
             flush_settings_frame(settings)
-            frame = ImageGrab.grab(window=settings)
+            frame, frame_error = capture_owned_settings(settings, process.pid)
+            if frame is None:
+                print(f"[OBSERVE] Settings hover: unobserved ({frame_error})")
+                return
             after = frame.crop(crop)
             if ImageChops.difference(before.convert("RGB"), after.convert("RGB")).getbbox() is None:
                 raise AssertionError(f"missing painted hover feedback for {window_text(control)}")
@@ -527,7 +813,11 @@ def check_settings_hover(settings: int, ids: dict[str, int], case: Path) -> None
             user32.SetCursorPos(neutral.x, neutral.y)
             time.sleep(0.08)
             flush_settings_frame(settings)
-            retired = ImageGrab.grab(window=settings).crop(crop)
+            retired_image, retired_error = capture_owned_settings(settings, process.pid)
+            if retired_image is None:
+                print(f"[OBSERVE] Settings hover: unobserved ({retired_error})")
+                return
+            retired = retired_image.crop(crop)
             if ImageChops.difference(after.convert("RGB"), retired.convert("RGB")).getbbox() is None:
                 raise AssertionError(f"hover did not retire for {window_text(control)}")
     finally:
@@ -559,10 +849,13 @@ def check_footer(settings: int, ids: dict[str, int], label: str) -> None:
             raise AssertionError(f"{label}: {name} navigation overlaps fixed footer or leaves the client")
 
 
-def check_fixed_button_paint(settings: int, ids: dict[str, int], case: Path) -> None:
+def check_fixed_button_paint(settings: int, ids: dict[str, int], case: Path, process) -> None:
     """Catch native sibling fragments after the real resize/reflow sequence."""
     flush_settings_frame(settings)
-    image = ImageGrab.grab(window=settings).convert("RGB")
+    image, error = capture_owned_settings(settings, process.pid)
+    if image is None:
+        print(f"[OBSERVE] Settings resize paint: unobserved ({error})")
+        return
     image.save(case / "settings-resize-paint.png")
     for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab",
                  "shortcuts_tab", "help_tab", "cancel", "save"):
@@ -720,7 +1013,7 @@ def percentile_ms(samples: list[float], percentile: float) -> float:
     return ordered[rank]
 
 
-def check_visible_scrollbar(settings: int, artifact_root: Path) -> None:
+def check_visible_scrollbar(settings: int, artifact_root: Path, process) -> None:
     bar = SCROLLBARINFO()
     bar.cbSize = ctypes.sizeof(bar)
     if not user32.GetScrollBarInfo(settings, -5, ctypes.byref(bar)) or bar.rgstate[0] & 0x8000:
@@ -730,10 +1023,19 @@ def check_visible_scrollbar(settings: int, artifact_root: Path) -> None:
     flush_settings_frame(settings)
     # The external scrollbar is nonclient; Pillow's HWND mode omits it.
     # Capture only this owned window's screen rectangle after normal painting.
-    user32.SetForegroundWindow(settings)
+    focused, focus_wait_ms = request_owned_foreground(settings, process.pid)
+    if not focused:
+        print(f"[OBSERVE] Settings scrollbar: unobserved (foreground wait={focus_wait_ms:.3f}ms)")
+        return
     time.sleep(0.08)
-    image = ImageGrab.grab(bbox=(parent.left, parent.top, parent.right, parent.bottom),
-                           all_screens=True).convert("RGB")
+    image, error = capture_owned_screen(
+        settings,
+        process.pid,
+        (parent.left, parent.top, parent.right, parent.bottom),
+    )
+    if image is None:
+        print(f"[OBSERVE] Settings scrollbar: unobserved ({error})")
+        return
     image.save(artifact_root / "settings-visible-scrollbar.png")
     left = bar.rcScrollBar.left - parent.left
     right = bar.rcScrollBar.right - parent.left
@@ -779,7 +1081,7 @@ def run_scroll_measurement(settings: int, artifact_root: Path, process, deadline
         raise AssertionError(
             "bounded Settings scroll measurement has no vertical range at the controlled size"
         )
-    check_visible_scrollbar(settings, artifact_root)
+    check_visible_scrollbar(settings, artifact_root, process)
 
     channels: dict[str, list[float]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
     positions: dict[str, list[tuple[int, int]]] = {"WM_VSCROLL": [], "WM_MOUSEWHEEL": []}
@@ -906,14 +1208,18 @@ def help_selection(help_text: int) -> tuple[int, int]:
     return int(start.value), int(end.value)
 
 
-def body_ink_ratio(settings: int, body_rect: tuple[int, int, int, int]) -> float:
+def body_ink_ratio(settings: int, body_rect: tuple[int, int, int, int],
+                   expected_pid: int) -> float | None:
     """Estimate painted body text from a post-flush screenshot.
 
     This is a lightweight visual sanity check: the body region must contain
     actual dark text pixels after the production paint flush.  It is not an OCR
     or pixel-baseline contract and does not make monitor/compositor claims.
     """
-    image = ImageGrab.grab(window=settings).convert("RGB")
+    image, error = capture_owned_settings(settings, expected_pid)
+    if image is None:
+        print(f"[OBSERVE] Help body pixels: unobserved ({error})")
+        return None
     left, top, right, bottom = body_rect
     left = max(0, min(image.width, left))
     top = max(0, min(image.height, top))
@@ -1000,8 +1306,10 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
             f"area_share={body_area_share:.3f} client={client} body={body} "
             f"content_left={content_left} footer_top={footer_top}"
         )
-    ink_ratio = body_ink_ratio(settings, body)
-    if ink_ratio < 0.002:
+    ink_ratio = body_ink_ratio(settings, body, process.pid)
+    if ink_ratio is None:
+        print("[OBSERVE] Help body ink check marked unobserved")
+    elif ink_ratio < 0.002:
         raise AssertionError(f"Help body did not paint readable text pixels (ink_ratio={ink_ratio:.5f})")
 
     positions = help_heading_positions(help_text, topics)
@@ -1043,14 +1351,15 @@ def check_help_layout_and_navigation(settings: int, ids: dict[str, int], process
         "body_width_share": round(body_width_share, 4),
         "body_height_share": round(body_height_share, 4),
         "body_area_share": round(body_area_share, 4),
-        "body_ink_ratio": round(ink_ratio, 5),
+        "body_ink_ratio": None if ink_ratio is None else round(ink_ratio, 5),
         "switch_first_visible_lines": first_lines,
     }
+    painted_ink = "unobserved" if ink_ratio is None else f"{ink_ratio:.2%}"
     print(
         f"[PASS] Help layout body={body_width_share:.1%}w/{body_height_share:.1%}h "
         f"{body_area_share:.1%} area, topic_rows={len(rows)} "
         f"stride≤{max_stride}px gap≤{max_gap}px fill={row_fill:.1%}, "
-        f"painted_ink={ink_ratio:.2%}; topic jumps={first_lines}"
+        f"painted_ink={painted_ink}; topic jumps={first_lines}"
     )
     return metrics
 
@@ -1159,6 +1468,10 @@ def close_settings(settings: int, ids: dict[str, int], process, deadline: float)
 
 
 def open_settings_dialog(main_hwnd: int, process, ids: dict[str, int], deadline: float) -> int:
+    main_focused, main_focus_wait_ms = request_owned_foreground(main_hwnd, process.pid)
+    if not main_focused:
+        print(f"[OBSERVE] reopened Settings command: main foreground unverified "
+              f"(wait={main_focus_wait_ms:.3f}ms)")
     if not user32.PostMessageW(
         main_hwnd,
         WM_COMMAND,
@@ -1180,11 +1493,131 @@ def open_settings_dialog(main_hwnd: int, process, ids: dict[str, int], deadline:
     settings = matches[0]
     if class_name(settings) != "QiewerSettingsWindow":
         raise AssertionError("reopened Settings HWND class changed")
+    settings_focused, settings_focus_wait_ms = request_owned_foreground(settings, process.pid)
+    if not settings_focused:
+        print(f"[OBSERVE] reopened Settings: foreground unverified "
+              f"(wait={settings_focus_wait_ms:.3f}ms)")
     wait_until(lambda: bool(user32.IsWindowVisible(user32.GetDlgItem(settings, ids["save"]))) and
                bool(user32.IsWindowVisible(user32.GetDlgItem(settings, ids["cancel"]))),
                "reopened Settings controls created", timeout=8.0,
                process=process, deadline=deadline)
     return settings
+
+
+def _natural_frame_ink_ratio(image, rect: tuple[int, int, int, int]) -> float:
+    """Estimate dark pixels in one live control crop without causing a repaint."""
+    left, top, right, bottom = rect
+    left = max(0, min(image.width, left))
+    top = max(0, min(image.height, top))
+    right = max(left + 1, min(image.width, right))
+    bottom = max(top + 1, min(image.height, bottom))
+    crop = image.crop((left, top, right, bottom))
+    pixels = list(crop.getdata())
+    if not pixels:
+        return 0.0
+    ratio = sum(1 for red, green, blue in pixels if max(red, green, blue) < 220) / float(len(pixels))
+    # A solid black/unavailable capture is not text on the light Settings shell.
+    return ratio if ratio < 0.3 else 0.0
+
+
+def observe_natural_first_frame(settings: int, ids: dict[str, int], open_started_ns: int,
+                                artifact_root: Path, process, deadline: float) -> dict[str, object]:
+    """Observe the first naturally painted Settings frame.
+
+    This deliberately takes screen captures without RedrawWindow, UpdateWindow,
+    invalidation, or synthetic input.  A missing ink sample is reported as
+    evidence for manual comparison rather than promoted to a new GUI gate.
+    """
+    controls = {
+        name: direct_child_for_id(settings, ids[name])
+        for name in ("general_tab", "start_maximized", "open_last_session", "ui_animations",
+                     "overwrite_original", "auto_save_edits", "confirm_delete", "replace_source")
+    }
+    rects = {name: window_rect_in_parent(hwnd, settings)
+             for name, hwnd in controls.items()}
+    # Sample every General row's label independently. The gray switch track is
+    # dark enough to satisfy a generic whole-row ink check even when its label
+    # or neighbouring owner-drawn rows have not painted yet.
+    label_rects = {
+        name: (left, top, left + (right - left) // 2, bottom)
+        for name, (left, top, right, bottom) in rects.items()
+    }
+    observation_deadline = min(
+        deadline,
+        time.monotonic() + NATURAL_FIRST_FRAME_TIMEOUT_SECONDS,
+    )
+    first_frame_ms: float | None = None
+    last_ink_ratio = 0.0
+    samples = 0
+    last_image = None
+    capture_error = ""
+    foreground_verified = False
+    first_sample_label_ink = None
+    sample_observations = []
+    while time.monotonic() < observation_deadline:
+        if process.poll() is not None:
+            capture_error = f"Qiewer exited with {process.returncode}"
+            break
+        # ImageGrab is read-only here.  In particular, do not call the normal
+        # flush_settings_frame() helper before this capture.  The helper also
+        # checks foreground ownership after Pillow returns and discards any
+        # sample whose focus changed during capture.
+        image, capture_error = capture_owned_settings(settings, process.pid)
+        if image is None:
+            break
+        foreground_verified = True
+        last_image = image
+        samples += 1
+        label_ink = {name: _natural_frame_ink_ratio(image, rect)
+                     for name, rect in label_rects.items()}
+        last_ink_ratio = min(label_ink.values())
+        if first_sample_label_ink is None:
+            first_sample_label_ink = label_ink
+            image.save(artifact_root / "settings-natural-first-sample.png")
+        elapsed_ms = (time.perf_counter_ns() - open_started_ns) / 1_000_000.0
+        sample_observations.append({
+            "elapsed_ms": round(elapsed_ms, 4),
+            "label_ink_ratios": {name: round(value, 6) for name, value in label_ink.items()},
+        })
+        if last_ink_ratio >= 0.002:
+            first_frame_ms = elapsed_ms
+            break
+        time.sleep(NATURAL_FIRST_FRAME_POLL_SECONDS)
+
+    screenshot_path = artifact_root / "settings-natural-first-frame.png"
+    if last_image is not None:
+        last_image.save(screenshot_path)
+    report: dict[str, object] = {
+        "open_elapsed_ms": round((time.perf_counter_ns() - open_started_ns) / 1_000_000.0, 4),
+        "natural_first_frame_ms": None if first_frame_ms is None else round(first_frame_ms, 4),
+        "natural_first_frame_observed": first_frame_ms is not None,
+        "observation_status": "observed" if foreground_verified else "unobserved",
+        "samples": samples,
+        "last_ink_ratio": round(last_ink_ratio, 6),
+        "foreground_verified": foreground_verified,
+        "control_rects": rects,
+        "label_rects": label_rects,
+        "first_sample_all_labels_painted": first_sample_label_ink is not None and
+            min(first_sample_label_ink.values()) >= 0.002,
+        "sample_observations": sample_observations,
+        "screenshot": str(screenshot_path.relative_to(PROJECT_DIR)) if last_image is not None else None,
+        "capture_error": capture_error,
+        "paint_flush_used": False,
+        "capture_method": "DesktopCompositorScreenClient",
+    }
+    (artifact_root / "settings-natural-first-frame.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[OBSERVE] Settings natural first frame "
+        f"status={'observed' if foreground_verified else 'unobserved'} "
+        f"observed={first_frame_ms is not None} "
+        f"first_ink_ms={report['natural_first_frame_ms']} "
+        f"open_elapsed_ms={report['open_elapsed_ms']} samples={samples} "
+        f"flush_used=False"
+    )
+    return report
 
 
 def report_ocr_direct_entry_pending() -> None:
@@ -1241,6 +1674,16 @@ def run(exe: Path, artifact_root: Path,
         "kIdStartMaximized",
         PROJECT_DIR / "src" / "settings.cpp",
     )[0]
+    settings_source = (PROJECT_DIR / "src" / "settings.cpp").read_text(encoding="utf-8")
+    for name, symbol in (
+        ("open_last_session", "kIdOpenLastSessionOnStartup"),
+        ("ui_animations", "kIdUiAnimations"),
+        ("overwrite_original", "kIdOverwriteOriginal"),
+        ("auto_save_edits", "kIdAutoSaveEdits"),
+        ("confirm_delete", "kIdConfirmDelete"),
+        ("replace_source", "kIdReplaceSourceAfterFormatChange"),
+    ):
+        ids[name] = resolve_const(settings_source, symbol, PROJECT_DIR / "src" / "settings.cpp")[0]
     ids["prefer_raster"] = resolve_const(
         (PROJECT_DIR / "src" / "settings.cpp").read_text(encoding="utf-8"),
         "kIdPreferRaster",
@@ -1262,6 +1705,13 @@ def run(exe: Path, artifact_root: Path,
             # This is the only production command posted by the script.  The
             # ID was parsed from src/main.cpp above, rather than copied from a
             # stale test constant.
+            settings_open_started_ns = time.perf_counter_ns()
+            main_focused, main_focus_wait_ms = request_owned_foreground(main_hwnd, process.pid)
+            if not main_focused:
+                print(
+                    f"[OBSERVE] initial Settings command: main foreground unverified "
+                    f"(wait={main_focus_wait_ms:.3f}ms)"
+                )
             if not user32.PostMessageW(
                 main_hwnd,
                 WM_COMMAND,
@@ -1276,6 +1726,7 @@ def run(exe: Path, artifact_root: Path,
                 process=process,
                 deadline=deadline,
             )
+            settings_window_seen_ns = time.perf_counter_ns()
             owned = enumerate_settings_windows(process.pid)
             print(
                 "[WINDOW] owned Settings HWNDs="
@@ -1292,12 +1743,56 @@ def run(exe: Path, artifact_root: Path,
             settings = matches[0]
             if class_name(settings) != "QiewerSettingsWindow":
                 raise AssertionError("owned Settings HWND class changed")
+            settings_focused, settings_focus_wait_ms = request_owned_foreground(
+                settings, process.pid
+            )
+            if not settings_focused:
+                print(
+                    f"[OBSERVE] initial Settings frame: foreground unverified "
+                    f"(wait={settings_focus_wait_ms:.3f}ms)"
+                )
             actual_dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
             print(f"[INFO] Settings native DPI={actual_dpi}; no cross-monitor DPI simulation")
             wait_until(lambda: bool(user32.IsWindowVisible(user32.GetDlgItem(settings, ids["save"]))) and
                        bool(user32.IsWindowVisible(user32.GetDlgItem(settings, ids["cancel"]))),
                        "Settings controls created", timeout=8.0,
                        process=process, deadline=deadline)
+            settings_controls_ready_ns = time.perf_counter_ns()
+            natural_first_frame = observe_natural_first_frame(
+                settings,
+                ids,
+                settings_open_started_ns,
+                case,
+                process,
+                deadline,
+            )
+            open_timing = {
+                "main_foreground_verified": main_focused,
+                "main_foreground_wait_ms": round(main_focus_wait_ms, 4),
+                "settings_foreground_verified": settings_focused,
+                "settings_foreground_wait_ms": round(settings_focus_wait_ms, 4),
+                "window_seen_ms": round(
+                    (settings_window_seen_ns - settings_open_started_ns) / 1_000_000.0, 4
+                ),
+                "controls_ready_ms": round(
+                    (settings_controls_ready_ns - settings_open_started_ns) / 1_000_000.0, 4
+                ),
+                "natural_first_frame": natural_first_frame,
+            }
+            (case / "settings-open-timing.json").write_text(
+                json.dumps(open_timing, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            print(
+                f"[OBSERVE] Settings open window_seen={open_timing['window_seen_ms']:.3f}ms "
+                f"controls_ready={open_timing['controls_ready_ms']:.3f}ms "
+                f"main_focus_wait={open_timing['main_foreground_wait_ms']:.3f}ms "
+                f"settings_focus_wait={open_timing['settings_foreground_wait_ms']:.3f}ms"
+            )
+            if not natural_first_frame["natural_first_frame_observed"]:
+                raise AssertionError("General row labels did not all paint in the natural observation window")
+            if not natural_first_frame["first_sample_all_labels_painted"]:
+                raise AssertionError("initial owned General frame still contains unpainted row labels")
 
             # Verify all source-declared native children exist, without reading
             # text from the OCR Secret fields or invoking any immediate action.
@@ -1306,6 +1801,7 @@ def run(exe: Path, artifact_root: Path,
                 "shortcuts_tab", "help_tab", "save", "cancel", "wheel_combo",
                 "ocr_combo", "ocr_secret_id", "ocr_secret_key",
                 "show_mode_help", "shortcut_base", "help_nav_base", "start_maximized", "prefer_raster",
+                "raw_jpeg_group",
             ):
                 direct_child_for_id(settings, ids[key])
             check_footer(settings, ids, "initial")
@@ -1322,20 +1818,30 @@ def run(exe: Path, artifact_root: Path,
                 )
                 print("PASS: bounded PR66 Settings scroll measurement-only run")
                 return 0
+            # Force one stable wide sample so the new row is checked before
+            # the existing narrow/reflow measurements below, independent of
+            # the restored size chosen by the native test harness.  SetWindowPos
+            # takes physical pixels while the production reflow threshold is
+            # 900 DIP, so scale the width on high-DPI monitors.
+            wide_width = max(1000, round(940 * actual_dpi / 96))
+            wide_height = max(700, round(700 * actual_dpi / 96))
+            resize_settings(settings, wide_width, wide_height, process, deadline)
+            check_files_system_layout(settings, ids, process, deadline, "wide initial",
+                                      capture_path=case / "settings-files-wide.png")
             help_metrics = check_help_layout_and_navigation(settings, ids, process, deadline)
             check_no_visible_content_outside_viewport(settings, ids)
             (case / "settings-help-layout.json").write_text(
                 json.dumps(help_metrics, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
-            capture_settings(settings, case / "settings-navigation.png")
+            capture_settings(settings, case / "settings-navigation.png", process.pid)
             topics = help_topic_controls(settings, ids)
             ocr_topic_index = next(index for index, topic in enumerate(topics)
                                    if window_text(topic).strip() == "OCR")
             post_settings_button(settings, ids["help_nav_base"] + ocr_topic_index,
                                  topics[ocr_topic_index], process, deadline)
-            capture_settings(settings, case / "settings-help-ocr.png")
-            check_settings_hover(settings, ids, case)
+            capture_settings(settings, case / "settings-help-ocr.png", process.pid)
+            check_settings_hover(settings, ids, case, process)
 
             # Focus a harmless empty OCR SecretKey field while it is visible;
             # the following resize and vertical scroll must return focus to
@@ -1364,11 +1870,13 @@ def run(exe: Path, artifact_root: Path,
                 client = client_rect(settings)
                 if rect[1] < client[3] and rect[3] > 0:
                     raise AssertionError("OCR SecretKey remained visible after narrow scroll")
+            check_files_system_layout(settings, ids, process, deadline, "narrow 520px",
+                                      capture_path=case / "settings-files-narrow.png")
             check_footer(settings, ids, "small client")
-            check_fixed_button_paint(settings, ids, case)
+            check_fixed_button_paint(settings, ids, case, process)
             considered = check_no_visible_content_outside_viewport(settings, ids)
             print(f"[PASS] small-client resize, hidden OCR focus retirement, viewport scan ({considered} children)")
-            capture_settings(settings, case / "settings-narrow.png")
+            capture_settings(settings, case / "settings-narrow.png", process.pid)
 
             # Native combo popups must close before a page switch and before a
             # second resize.  Only wheel/OCR combo messages are sent here.
@@ -1424,32 +1932,77 @@ def run(exe: Path, artifact_root: Path,
             else:
                 print("[PENDING] horizontal fallback range was not exposed at this DPI/size")
 
-            # Prove the newly persisted showModeHelpButton through the real
-            # Settings dialog without touching any system integration action:
-            # toggle the draft, close as Cancel/WM_CLOSE, then save the same
-            # draft to the isolated controlled INI and reopen it.  The profile
-            # API reads only this scalar and never exposes OCR fields.
+            # Prove both draft lifecycles through the real Settings dialog
+            # without touching any system integration action.  The RAW/JPG
+            # switch is intentionally exercised in the same Cancel and Save
+            # cycles as the existing showModeHelpButton assertion so the
+            # bounded 90-second GUI budget does not gain duplicate reopenings.
+            post_settings_button(settings, ids["files_tab"],
+                                 direct_child_for_id(settings, ids["files_tab"]), process, deadline)
+            raw_group = direct_child_for_id(settings, ids["raw_jpeg_group"])
+            prefer = direct_child_for_id(settings, ids["prefer_raster"])
+            if switch_state(raw_group) != 1:
+                raise AssertionError("default RawJpegGroupBrowse is not off")
+            if switch_state(prefer) != 2:
+                raise AssertionError("default preferRasterCompanion changed from enabled")
+            initial_raw_disk = read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse") or "0"
+            initial_prefer_disk = read_ini_value(controlled_root / "settings.ini", "General", "PreferRasterCompanion") or "1"
+            # Startup/window-placement saves may legitimately materialize
+            # missing default keys before this draft lifecycle starts.
+            if initial_raw_disk != "0" or initial_prefer_disk != "1":
+                raise AssertionError(
+                    f"production RAW/companion defaults changed: raw={initial_raw_disk!r} "
+                    f"prefer={initial_prefer_disk!r}"
+                )
+            post_settings_button(settings, ids["raw_jpeg_group"], raw_group, process, deadline)
+            wait_until(lambda: switch_state(raw_group) == 2, "rawJpegGroupBrowse Cancel draft",
+                       timeout=3.0, process=process, deadline=deadline)
+
+            post_settings_button(settings, ids["viewing_tab"],
+                                 direct_child_for_id(settings, ids["viewing_tab"]), process, deadline)
             show_help = direct_child_for_id(settings, ids["show_mode_help"])
             if switch_state(show_help) != 2:
                 raise AssertionError("fixture did not load ShowModeHelpButton=1")
-            initial_disk_value = read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton")
-            if initial_disk_value != "1":
-                raise AssertionError(f"unexpected initial ShowModeHelpButton disk value: {initial_disk_value!r}")
+            initial_help_disk = read_ini_value(
+                controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton")
+            if initial_help_disk != "1":
+                raise AssertionError(f"unexpected initial ShowModeHelpButton disk value: {initial_help_disk!r}")
             post_settings_button(settings, ids["show_mode_help"], show_help, process, deadline)
-            wait_until(lambda: switch_state(show_help) == 1, "showModeHelpButton draft toggle",
+            wait_until(lambda: switch_state(show_help) == 1, "showModeHelpButton Cancel draft",
                        timeout=3.0, process=process, deadline=deadline)
-            close_settings(settings, ids, process, deadline)
+            cancel = direct_child_for_id(settings, ids["cancel"])
+            post_settings_button(settings, ids["cancel"], cancel, process, deadline)
+            wait_until(lambda: not user32.IsWindow(settings), "Settings Cancel close",
+                       timeout=6.0, process=process, deadline=deadline)
             settings = 0
+            if (read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse") or "0") != initial_raw_disk:
+                raise AssertionError("Cancel leaked rawJpegGroupBrowse draft to isolated INI")
+            if read_ini_value(
+                    controlled_root / "settings.ini", "General", "PreferRasterCompanion") != initial_prefer_disk:
+                raise AssertionError("Cancel changed preferRasterCompanion in isolated INI")
             if read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton") != "1":
-                raise AssertionError("Cancel/WM_CLOSE leaked showModeHelpButton draft to disk")
-            print("[PASS] showModeHelpButton Cancel leaves isolated INI unchanged")
+                raise AssertionError("Cancel leaked showModeHelpButton draft to isolated INI")
+            print("[PASS] RAW/JPG and showModeHelpButton Cancel leave isolated INI unchanged")
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
+            resize_settings(settings, 520, 420, process, deadline)
+            check_files_system_layout(settings, ids, process, deadline,
+                                       "narrow after Cancel", expected_raw_state=1,
+                                       expected_prefer_state=2)
             post_settings_button(settings, ids["viewing_tab"],
                                  direct_child_for_id(settings, ids["viewing_tab"]), process, deadline)
             show_help = direct_child_for_id(settings, ids["show_mode_help"])
             if switch_state(show_help) != 2:
                 raise AssertionError("reopened Settings did not load ShowModeHelpButton=1")
+            post_settings_button(settings, ids["files_tab"],
+                                 direct_child_for_id(settings, ids["files_tab"]), process, deadline)
+            raw_group = direct_child_for_id(settings, ids["raw_jpeg_group"])
+            post_settings_button(settings, ids["raw_jpeg_group"], raw_group, process, deadline)
+            wait_until(lambda: switch_state(raw_group) == 2, "rawJpegGroupBrowse Save draft",
+                       timeout=3.0, process=process, deadline=deadline)
+            post_settings_button(settings, ids["viewing_tab"],
+                                 direct_child_for_id(settings, ids["viewing_tab"]), process, deadline)
+            show_help = direct_child_for_id(settings, ids["show_mode_help"])
             post_settings_button(settings, ids["show_mode_help"], show_help, process, deadline)
             wait_until(lambda: switch_state(show_help) == 1, "showModeHelpButton save draft",
                        timeout=3.0, process=process, deadline=deadline)
@@ -1458,20 +2011,34 @@ def run(exe: Path, artifact_root: Path,
             wait_until(lambda: not user32.IsWindow(settings), "Settings Save close",
                        timeout=8.0, process=process, deadline=deadline)
             settings = 0
-            wait_until(lambda: read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton") == "0",
-                       "debounced Settings Save publication", timeout=5.0,
-                       process=process, deadline=deadline)
+            wait_until(
+                lambda: read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton") == "0" and
+                read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse") == "1",
+                "debounced Settings Save publication",
+                timeout=5.0,
+                process=process,
+                deadline=deadline,
+            )
             saved_disk_value = read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton")
-            if saved_disk_value != "0":
-                raise AssertionError(f"Save did not persist ShowModeHelpButton=0: {saved_disk_value!r}")
+            saved_raw_disk = read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse")
+            saved_prefer_disk = read_ini_value(controlled_root / "settings.ini", "General", "PreferRasterCompanion")
+            if saved_disk_value != "0" or saved_raw_disk != "1" or saved_prefer_disk != "1":
+                raise AssertionError(
+                    f"Save did not persist expected values: help={saved_disk_value!r} "
+                    f"raw={saved_raw_disk!r} prefer={saved_prefer_disk!r}"
+                )
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
+            resize_settings(settings, 520, 420, process, deadline)
+            check_files_system_layout(settings, ids, process, deadline,
+                                       "narrow after Save", expected_raw_state=2,
+                                       expected_prefer_state=2)
             post_settings_button(settings, ids["viewing_tab"],
                                  direct_child_for_id(settings, ids["viewing_tab"]), process, deadline)
             show_help = direct_child_for_id(settings, ids["show_mode_help"])
             if switch_state(show_help) != 1:
                 raise AssertionError("reopened Settings did not load saved ShowModeHelpButton=0")
-            print("[PASS] showModeHelpButton Save/Load round-trip in isolated INI")
+            print("[PASS] RAW/JPG and showModeHelpButton Save/Load round-trip in isolated INI")
 
             report_ocr_direct_entry_pending()
             print("PASS: bounded PR66 Settings native shell checks")
@@ -1507,10 +2074,13 @@ def main() -> int:
                 index += 2
                 continue
             raise ValueError(f"unknown argument: {option}")
-        return run(
-            Path(sys.argv[1]), Path(sys.argv[2]), sample_count,
-            measurement_only=measurement_only,
-        )
+        # The screenshot and focus observer must use the same input desktop as
+        # the controlled Viewer; querying another desktop reports no foreground.
+        with input_protocol._input_desktop(input_protocol.USER32):
+            return run(
+                Path(sys.argv[1]), Path(sys.argv[2]), sample_count,
+                measurement_only=measurement_only,
+            )
     except (AssertionError, OSError, ValueError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1

@@ -32,6 +32,15 @@ int main() {
 
     {
         auto state = NormalState();
+        state.currentImageReadyForEditing = false;
+        const OperationGate gate(state);
+        assert(gate.CanPresentEditControls().allowed);
+        assert(!gate.CanMutateImage().allowed);
+        assert(!gate.CanEnterEdit().allowed);
+    }
+
+    {
+        auto state = NormalState();
         state.clipboardPasteBusy = true;
         OperationGate gate(state);
         assert(!gate.CanNavigate().allowed);

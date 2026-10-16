@@ -36,6 +36,10 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::FirstDraw: return L"first_draw";
         case PerformanceStage::ZoomFrameInterval: return L"zoom_frame_interval";
         case PerformanceStage::UiPaint: return L"ui_paint";
+        case PerformanceStage::UiBrushAcquire: return L"ui_brush_acquire";
+        case PerformanceStage::UiToast: return L"ui_toast";
+        case PerformanceStage::UiImageInfo: return L"ui_image_info";
+        case PerformanceStage::UiLucide: return L"ui_lucide";
         case PerformanceStage::GestureTrailPaint: return L"gesture_trail_paint";
         case PerformanceStage::NavigationVisualAck: return L"navigation_visual_ack";
         case PerformanceStage::NavigationFirstTarget: return L"navigation_first_target";
@@ -43,6 +47,12 @@ const wchar_t* StageName(PerformanceStage stage) noexcept {
         case PerformanceStage::NavigationDisplayLatency: return L"navigation_display_latency";
         case PerformanceStage::CompareNavigationDisplayLatency: return L"compare_navigation_display_latency";
         case PerformanceStage::RawPreviewDecode: return L"raw_preview_decode";
+        case PerformanceStage::RawEmbeddedStructured: return L"raw_embedded_structured";
+        case PerformanceStage::RawEmbeddedHeadScan: return L"raw_embedded_head_scan";
+        case PerformanceStage::RawEmbeddedTailScan: return L"raw_embedded_tail_scan";
+        case PerformanceStage::RawEmbeddedFullScan: return L"raw_embedded_full_scan";
+        case PerformanceStage::RawEmbeddedCandidate: return L"raw_embedded_candidate";
+        case PerformanceStage::RawEmbeddedCopy: return L"raw_embedded_copy";
         case PerformanceStage::RawFullDecode: return L"raw_full_decode";
         case PerformanceStage::PsdPreviewDecode: return L"psd_preview_decode";
         case PerformanceStage::AiPreviewDecode: return L"ai_preview_decode";

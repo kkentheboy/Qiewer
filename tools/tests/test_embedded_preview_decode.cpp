@@ -82,6 +82,65 @@ std::vector<BYTE> MakeJpegWithIcc(
     return jpeg;
 }
 
+std::vector<BYTE> MakePbgra(UINT width, UINT height, BYTE value, BYTE alpha = 255u) {
+    std::vector<BYTE> pixels(static_cast<std::size_t>(width) * height * 4u, 0u);
+    for (std::size_t index = 0u; index < pixels.size(); index += 4u) {
+        pixels[index] = value;
+        pixels[index + 1u] = value;
+        pixels[index + 2u] = value;
+        pixels[index + 3u] = alpha;
+    }
+    return pixels;
+}
+
+void PaintBlackRows(std::vector<BYTE>& pixels, UINT width, UINT first, UINT last) {
+    for (UINT y = first; y < last; ++y) {
+        for (UINT x = 0u; x < width; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4u;
+            pixels[offset] = 0u;
+            pixels[offset + 1u] = 0u;
+            pixels[offset + 2u] = 0u;
+            pixels[offset + 3u] = 255u;
+        }
+    }
+}
+
+void PaintBlackColumns(std::vector<BYTE>& pixels, UINT width, UINT height, UINT first, UINT last) {
+    for (UINT y = 0u; y < height; ++y) {
+        for (UINT x = first; x < last; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4u;
+            pixels[offset] = 0u;
+            pixels[offset + 1u] = 0u;
+            pixels[offset + 2u] = 0u;
+            pixels[offset + 3u] = 255u;
+        }
+    }
+}
+
+void PaintTransparentRows(std::vector<BYTE>& pixels, UINT width, UINT first, UINT last) {
+    for (UINT y = first; y < last; ++y) {
+        for (UINT x = 0u; x < width; ++x) {
+            const std::size_t offset = (static_cast<std::size_t>(y) * width + x) * 4u;
+            pixels[offset] = 0u;
+            pixels[offset + 1u] = 0u;
+            pixels[offset + 2u] = 0u;
+            pixels[offset + 3u] = 0u;
+        }
+    }
+}
+
+void CheckNoEmbeddedPreviewCrop(
+    const std::vector<BYTE>& pixels,
+    UINT width,
+    UINT height,
+    UINT sourceWidth,
+    UINT sourceHeight) {
+    const auto crop = fasticc::DetectEmbeddedPreviewCrop(
+        pixels, width, height, sourceWidth, sourceHeight);
+    CHECK(!crop.cropped);
+    CHECK(crop.left == 0u && crop.top == 0u && crop.right == width && crop.bottom == height);
+}
+
 class MemoryStream final : public IStream {
 public:
     explicit MemoryStream(std::vector<BYTE> bytes) : bytes_(std::move(bytes)) {}
@@ -209,6 +268,125 @@ int main() {
     CHECK(stream.position() == 7u);
     CHECK(std::wstring(fasticc::ThumbnailFormatLabel(ThumbnailStreamFormat::Psd)) == L"PSD");
     CHECK(std::wstring(fasticc::ThumbnailFormatLabel(ThumbnailStreamFormat::Ai)) == L"AI");
+
+    // A directionized 4:3 preview with symmetric top/bottom padding should
+    // only lose the rows needed to reach the real 3:2 source ratio.
+    const UINT landscapeWidth = 400u;
+    const UINT landscapeHeight = 300u;
+    auto horizontalBars = MakePbgra(landscapeWidth, landscapeHeight, 96u);
+    PaintBlackRows(horizontalBars, landscapeWidth, 0u, 16u);
+    PaintBlackRows(horizontalBars, landscapeWidth, 283u, landscapeHeight);
+    const auto horizontalCrop = fasticc::DetectEmbeddedPreviewCrop(
+        horizontalBars, landscapeWidth, landscapeHeight, 6000u, 4000u);
+    CHECK(horizontalCrop.cropped);
+    CHECK(horizontalCrop.left == 0u && horizontalCrop.top == 16u);
+    CHECK(horizontalCrop.right == landscapeWidth && horizontalCrop.bottom == 284u);
+    std::vector<BYTE> croppedPixels;
+    UINT croppedWidth = 0u;
+    UINT croppedHeight = 0u;
+    CHECK(fasticc::CropEmbeddedPreviewPbgra(
+        horizontalBars, landscapeWidth, landscapeHeight, horizontalCrop,
+        croppedPixels, croppedWidth, croppedHeight));
+    CHECK(croppedWidth == landscapeWidth && croppedHeight == 268u);
+    CHECK(croppedPixels.size() == static_cast<std::size_t>(croppedWidth) * croppedHeight * 4u);
+    CHECK(croppedPixels[0] == 96u && croppedPixels[1] == 96u && croppedPixels[3] == 255u);
+
+    // The production corpus has 160x120 EXIF previews with exactly seven
+    // opaque black rows on each side.  The measured crop must remove all
+    // fourteen rows instead of leaving one row after source-ratio rounding.
+    auto corpusSizedBars = MakePbgra(160u, 120u, 96u);
+    PaintBlackRows(corpusSizedBars, 160u, 0u, 7u);
+    PaintBlackRows(corpusSizedBars, 160u, 113u, 120u);
+    const auto corpusSizedCrop = fasticc::DetectEmbeddedPreviewCrop(
+        corpusSizedBars, 160u, 120u, 6192u, 4128u);
+    CHECK(corpusSizedCrop.cropped);
+    CHECK(corpusSizedCrop.left == 0u && corpusSizedCrop.top == 7u);
+    CHECK(corpusSizedCrop.right == 160u && corpusSizedCrop.bottom == 113u);
+
+    // EXIF 8 rotates the same camera thumbnail to 120x160 before inspection.
+    // The seven-pixel bars therefore become symmetric left/right bars and the
+    // portrait result must be exactly 106x160.
+    auto corpusPortraitBars = MakePbgra(120u, 160u, 96u);
+    PaintBlackColumns(corpusPortraitBars, 120u, 160u, 0u, 7u);
+    PaintBlackColumns(corpusPortraitBars, 120u, 160u, 113u, 120u);
+    const auto corpusPortraitCrop = fasticc::DetectEmbeddedPreviewCrop(
+        corpusPortraitBars, 120u, 160u, 4128u, 6192u);
+    CHECK(corpusPortraitCrop.cropped);
+    CHECK(corpusPortraitCrop.left == 7u && corpusPortraitCrop.top == 0u);
+    CHECK(corpusPortraitCrop.right == 113u && corpusPortraitCrop.bottom == 160u);
+    UINT portraitCroppedWidth = 0u;
+    UINT portraitCroppedHeight = 0u;
+    CHECK(fasticc::CropEmbeddedPreviewPbgra(
+        corpusPortraitBars, 120u, 160u, corpusPortraitCrop,
+        croppedPixels, portraitCroppedWidth, portraitCroppedHeight));
+    CHECK(portraitCroppedWidth == 106u && portraitCroppedHeight == 160u);
+    CHECK(croppedPixels.size() == static_cast<std::size_t>(106u) * 160u * 4u);
+    CHECK(croppedPixels[0] == 96u && croppedPixels[1] == 96u && croppedPixels[3] == 255u);
+
+    // A wider source ratio requests a symmetric left/right crop; this guards
+    // the side-bar path independently from the top/bottom path.
+    auto verticalBars = MakePbgra(landscapeWidth, landscapeHeight, 96u);
+    PaintBlackColumns(verticalBars, landscapeWidth, landscapeHeight, 0u, 20u);
+    PaintBlackColumns(verticalBars, landscapeWidth, landscapeHeight, 380u, landscapeWidth);
+    const auto verticalCrop = fasticc::DetectEmbeddedPreviewCrop(
+        verticalBars, landscapeWidth, landscapeHeight, 6000u, 5000u);
+    CHECK(verticalCrop.cropped);
+    CHECK(verticalCrop.left == 20u && verticalCrop.top == 0u);
+    CHECK(verticalCrop.right == 380u && verticalCrop.bottom == landscapeHeight);
+
+    // The same top/bottom rule also works for a portrait-oriented thumbnail
+    // after EXIF orientation has already been applied.
+    const UINT portraitWidth = 300u;
+    const UINT portraitHeight = 400u;
+    auto portraitBars = MakePbgra(portraitWidth, portraitHeight, 96u);
+    PaintBlackRows(portraitBars, portraitWidth, 0u, 20u);
+    PaintBlackRows(portraitBars, portraitWidth, 380u, portraitHeight);
+    const auto portraitCrop = fasticc::DetectEmbeddedPreviewCrop(
+        portraitBars, portraitWidth, portraitHeight, 3000u, 3600u);
+    CHECK(portraitCrop.cropped);
+    CHECK(portraitCrop.left == 0u && portraitCrop.top == 20u);
+    CHECK(portraitCrop.right == portraitWidth && portraitCrop.bottom == 380u);
+
+    // A dark or pure-black frame has no readable interior evidence, so a
+    // ratio mismatch alone must not turn it into a crop candidate.
+    CheckNoEmbeddedPreviewCrop(
+        MakePbgra(landscapeWidth, landscapeHeight, 8u),
+        landscapeWidth, landscapeHeight, 6000u, 4000u);
+    CheckNoEmbeddedPreviewCrop(
+        MakePbgra(landscapeWidth, landscapeHeight, 0u),
+        landscapeWidth, landscapeHeight, 6000u, 4000u);
+
+    // Real letterbox pixels whose source dimensions already describe the
+    // complete frame have no aspect mismatch and must be retained.
+    auto realLetterbox = MakePbgra(landscapeWidth, landscapeHeight, 96u);
+    PaintBlackRows(realLetterbox, landscapeWidth, 0u, 16u);
+    PaintBlackRows(realLetterbox, landscapeWidth, 284u, landscapeHeight);
+    CheckNoEmbeddedPreviewCrop(
+        realLetterbox, landscapeWidth, landscapeHeight, 4000u, 3000u);
+
+    // A transparent edge is not evidence of an opaque artificial bar.
+    auto unreadableAlpha = MakePbgra(landscapeWidth, landscapeHeight, 96u);
+    PaintTransparentRows(unreadableAlpha, landscapeWidth, 0u, 16u);
+    PaintTransparentRows(unreadableAlpha, landscapeWidth, 283u, landscapeHeight);
+    CheckNoEmbeddedPreviewCrop(
+        unreadableAlpha, landscapeWidth, landscapeHeight, 6000u, 4000u);
+
+    // The retained-area bound rejects an overly aggressive crop even when
+    // the edge evidence and requested source ratio agree.
+    auto excessiveBars = MakePbgra(landscapeWidth, landscapeHeight, 96u);
+    PaintBlackRows(excessiveBars, landscapeWidth, 0u, 75u);
+    PaintBlackRows(excessiveBars, landscapeWidth, 225u, landscapeHeight);
+    CheckNoEmbeddedPreviewCrop(
+        excessiveBars, landscapeWidth, landscapeHeight, 8000u, 3000u);
+
+    // Invalid rectangles fail closed and do not leave stale output metadata.
+    fasticc::EmbeddedPreviewCropRect invalidCrop;
+    invalidCrop.right = landscapeWidth + 1u;
+    invalidCrop.bottom = landscapeHeight;
+    CHECK(!fasticc::CropEmbeddedPreviewPbgra(
+        horizontalBars, landscapeWidth, landscapeHeight, invalidCrop,
+        croppedPixels, croppedWidth, croppedHeight));
+    CHECK(croppedPixels.empty() && croppedWidth == 0u && croppedHeight == 0u);
 
     std::cout << "embedded preview decode tests passed\n";
     return 0;

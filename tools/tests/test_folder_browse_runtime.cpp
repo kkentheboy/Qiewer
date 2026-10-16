@@ -230,6 +230,118 @@ int main(){
     runtime.SetFolderScanPending(true);
     Check(runtime.PendingFolderPath() == L"folder-A" && runtime.FolderScanPending(), "folder pending state is runtime-owned");
 
+    // The RAW/JPEG browse projection is derived from one committed physical
+    // order.  Keep this pure fixture independent from filesystem enumeration
+    // so non-adjacent members, case policy, and ambiguous cardinality remain
+    // explicit regression coverage.
+    fasticc::FolderBrowseRuntime groupRuntime;
+    const std::vector<std::wstring> groupPaths{
+        L"C:\\qiewer-group\\scene.JPG",             // 0: pair with 4
+        L"C:\\qiewer-group\\orphan.txt",            // 1: singleton
+        L"C:\\qiewer-group\\multi.arw",             // 2: multi-RAW bucket
+        L"C:\\other-qiewer-group\\scene.ARW",       // 3: cross-directory
+        L"C:\\qiewer-group\\scene.ARW",             // 4: non-adjacent pair member
+        L"C:\\qiewer-group\\multi.cr2",             // 5: multi-RAW bucket
+        L"C:\\qiewer-group\\multi.jpg",             // 6: multi-JPEG bucket
+        L"C:\\qiewer-group\\multi.jpeg",            // 7: multi-JPEG bucket
+        L"C:\\qiewer-group\\tail.JPEG",             // 8: pair with 10
+        L"C:\\other-qiewer-group\\tail.arw",        // 9: cross-directory
+        L"C:\\qiewer-group\\tail.arw",              // 10: non-adjacent pair member
+        L"C:\\qiewer-group\\raw-only.arw",          // 11: singleton
+    };
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, false, false);
+    Check(groupRuntime.RawJpegGroupProjectionUsable(), "complete RAW/JPEG projection is usable");
+    Check(groupRuntime.FirstGroupRepresentative() == std::optional<std::size_t>(0u) &&
+        groupRuntime.LastGroupRepresentative() == std::optional<std::size_t>(11u),
+        "group representatives follow first physical positions");
+    Check(groupRuntime.SameGroupIndices(0u) == std::vector<std::size_t>({0u, 4u}) &&
+        groupRuntime.SameGroupIndices(4u) == std::vector<std::size_t>({0u, 4u}),
+        "non-adjacent RAW/JPEG members map to one physical group");
+    Check(groupRuntime.OtherMember(0u) == std::optional<std::size_t>(4u) &&
+        groupRuntime.OtherMember(4u) == std::optional<std::size_t>(0u),
+        "other member returns the opposite physical file index");
+    Check(groupRuntime.SameGroupIndices(2u).size() == 1u &&
+        groupRuntime.SameGroupIndices(5u).size() == 1u &&
+        groupRuntime.SameGroupIndices(6u).size() == 1u &&
+        groupRuntime.SameGroupIndices(7u).size() == 1u,
+        "multiple RAW or JPEG variants remain independent singletons");
+    Check(groupRuntime.SameGroupIndices(3u).size() == 1u &&
+        groupRuntime.SameGroupIndices(9u).size() == 1u,
+        "same-stem members in different directories never pair");
+    Check(!groupRuntime.OtherMember(1u) && !groupRuntime.OtherMember(2u),
+        "singleton group has no other member");
+    Check(groupRuntime.ResolveGroupStep(0u, 1) == std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStep(1u, -1) == std::optional<std::size_t>(0u) &&
+        groupRuntime.ResolveGroupStep(0u, -1) == std::optional<std::size_t>(11u) &&
+        groupRuntime.ResolveGroupStep(11u, 1) == std::optional<std::size_t>(0u) &&
+        groupRuntime.ResolveGroupStep(4u, 0) == std::optional<std::size_t>(4u),
+        "group step resolves representatives with direction wrap");
+    const std::vector<std::size_t> explorerFullOrder{4u, 1u, 0u, 2u, 5u, 6u, 7u, 8u, 3u, 10u, 9u, 11u};
+    Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerFullOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerFullOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(0u, 0, explorerFullOrder) ==
+            std::optional<std::size_t>(4u),
+        "complete Explorer window groups both non-adjacent members by window order");
+    Check(!groupRuntime.ResolveGroupStepInOrder(4u, -1, explorerFullOrder) &&
+        !groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder) &&
+        groupRuntime.ResolveGroupStepInOrder(11u, 1, explorerFullOrder, true) ==
+            std::optional<std::size_t>(4u) &&
+        !groupRuntime.ResolveGroupStepInOrder(99u, 1, explorerFullOrder),
+        "Explorer window edges and an absent current item do not guess without wrap");
+    const std::vector<std::size_t> explorerPartialOrder{4u, 1u, 2u, 5u, 6u, 7u, 8u, 3u, 9u, 11u};
+    Check(groupRuntime.ResolveGroupStepInOrder(4u, 1, explorerPartialOrder) ==
+            std::optional<std::size_t>(1u) &&
+        groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerPartialOrder) ==
+            std::optional<std::size_t>(3u) &&
+        !groupRuntime.ResolveGroupStepInOrder(0u, 1, explorerPartialOrder) &&
+        !groupRuntime.ResolveGroupStepInOrder(10u, 1, explorerPartialOrder),
+        "partial Explorer window keeps a single known member as a singleton");
+    auto explorerReversedOrder = explorerFullOrder;
+    std::reverse(explorerReversedOrder.begin(), explorerReversedOrder.end());
+    Check(groupRuntime.ResolveGroupStepInOrder(8u, 0, explorerReversedOrder) ==
+            std::optional<std::size_t>(10u) &&
+        groupRuntime.ResolveGroupStepInOrder(8u, 1, explorerReversedOrder) ==
+            std::optional<std::size_t>(3u) &&
+        groupRuntime.ResolveGroupStepInOrder(4u, 0, explorerReversedOrder) ==
+            std::optional<std::size_t>(0u),
+        "reversed Explorer order chooses the first member in that order as representative");
+    std::cout << "RAW_JPEG_GROUP_EXPLORER_WINDOW=PASS\n";
+    const std::vector<std::wstring> casePaths{
+        L"C:\\qiewer-case\\Frame.JPG",
+        L"C:\\qiewer-case\\frame.ARW",
+    };
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Sensitive, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u).size() == 1u &&
+        groupRuntime.SameGroupIndices(1u).size() == 1u,
+        "sensitive case policy keeps case-only stems separate");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Insensitive, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u) == std::vector<std::size_t>({0u, 1u}),
+        "insensitive case policy pairs case-only stems");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        casePaths, fasticc::PathCasePolicy::Unknown, true, false, false);
+    Check(groupRuntime.SameGroupIndices(0u).size() == 1u &&
+        groupRuntime.SameGroupIndices(1u).size() == 1u,
+        "unknown case policy never guesses a RAW/JPEG pair");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, false, false, false);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() &&
+        !groupRuntime.FirstGroupRepresentative() && groupRuntime.SameGroupIndices(0u).empty(),
+        "incomplete scan cannot claim a unique group mapping");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, true, false);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() && !groupRuntime.OtherMember(0u),
+        "provisional scan cannot claim a unique group mapping");
+    groupRuntime.RebuildRawJpegGroupProjection(
+        groupPaths, fasticc::PathCasePolicy::Insensitive, true, false, true);
+    Check(!groupRuntime.RawJpegGroupProjectionUsable() && !groupRuntime.LastGroupRepresentative(),
+        "truncated scan cannot claim a unique group mapping");
+    std::cout << "RAW_JPEG_GROUP_PROJECTION=PASS\n";
+
     fasticc::FolderScanRequest request{};
     request.generation = generation;
     request.path = L"folder-A";
