@@ -116,6 +116,13 @@ Explicit recovery reuses the existing deleted-Undo executor, without a global
 recovery Manager or a second writable Session/history authority. Recipe/preview
 pixels are projections and cannot establish a second dirty/history authority.
 
+Export and persistence staging extend the existing file-execution layer.
+Creator handles establish temporary-object ownership; publication and cleanup
+consume that evidence rather than trusting a generated pathname. AI keeps its
+existing export authorization, PDF keeps its session export token, and settings
+keeps its locked merge/DPAPI owner. None of these adapters becomes a Session,
+generation or global transaction owner.
+
 Restore SDK execution is owned by an explicit `RestoreExecutionService` held by
 the Viewer composition root. The service may serialize SDK calls internally,
 but it must not be a process-global hidden singleton or a second edit/session

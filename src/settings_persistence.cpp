@@ -1,6 +1,7 @@
 #include "settings_persistence.h"
 #include "atomic_file_writer.h"
 #include "file_associations.h"
+#include "file_commit_transaction.h"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,106 @@ constexpr std::uint32_t kWindowStateMagic = 0x444E5751u; // "QWND"
 constexpr std::uint32_t kWindowStateVersion = 1u;
 constexpr DWORD kSettingsLoadLockWaitMs = 250u;
 constexpr DWORD kSettingsSaveLockWaitMs = 0u;
+
+// The profile APIs open the temporary path themselves.  Keep this creator
+// handle open to deny delete/rename, but do not request DELETE access on it:
+// profile APIs are allowed to open the same file with their normal read/write
+// sharing contract.  Any cleanup after closing is still identity-bound.
+class SettingsOwnedTemporaryFile final {
+public:
+    SettingsOwnedTemporaryFile() noexcept = default;
+    ~SettingsOwnedTemporaryFile() noexcept { (void)Abandon(); }
+
+    SettingsOwnedTemporaryFile(const SettingsOwnedTemporaryFile&) = delete;
+    SettingsOwnedTemporaryFile& operator=(const SettingsOwnedTemporaryFile&) = delete;
+
+    static bool CreateAt(const std::wstring& path, SettingsOwnedTemporaryFile& result) noexcept {
+        if (!result.path_.empty() || result.handle_ != INVALID_HANDLE_VALUE || path.empty()) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        HANDLE handle = CreateFileW(path.c_str(),
+            GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        const FileIdentityRecord identity = QueryFileHandleIdentity(handle);
+        if (!identity.valid || !identity.hasStableFileId) {
+            const DWORD errorCode = GetLastError() ? GetLastError() : ERROR_INVALID_DATA;
+            CloseHandle(handle);
+            SetLastError(errorCode);
+            return false;
+        }
+        try {
+            result.path_ = path;
+            result.identity_ = identity;
+        } catch (...) {
+            CloseHandle(handle);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        result.handle_ = handle;
+        return true;
+    }
+
+    HANDLE handle() const noexcept { return handle_; }
+
+    bool CaptureIdentity(FileIdentityRecord* captured = nullptr) noexcept {
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return false;
+        }
+        const FileIdentityRecord identity = QueryFileHandleIdentity(handle_);
+        if (!identity.valid || !identity.hasStableFileId) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
+        try {
+            identity_ = identity;
+            if (captured) *captured = identity;
+        } catch (...) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        return true;
+    }
+
+    bool CloseForExternalCommit() noexcept {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (!CloseHandle(handle_)) return false;
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+        externalCommit_ = true;
+        return true;
+    }
+
+    bool Abandon() noexcept {
+        if (externalCommit_ && handle_ == INVALID_HANDLE_VALUE) return true;
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            const FileIdentityRecord current = QueryFileHandleIdentity(handle_);
+            if (current.valid && current.hasStableFileId) {
+                try {
+                    identity_ = current;
+                } catch (...) {
+                    // Keep the creation/final identity already retained.  A
+                    // mismatch below fails closed rather than deleting by path.
+                }
+            }
+            if (!CloseForExternalCommit()) return false;
+        }
+        if (path_.empty() || !identity_.valid || !identity_.hasStableFileId) {
+            SetLastError(ERROR_INVALID_DATA);
+            return false;
+        }
+        return FileCommitTransaction::DeleteOwnedFile(path_, identity_);
+    }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    std::wstring path_;
+    FileIdentityRecord identity_{};
+    bool externalCommit_ = false;
+};
 
 std::wstring NormalizeIniToken(std::wstring_view text) {
     std::wstring result(text);
@@ -620,6 +721,8 @@ AppSettings SettingsPersistenceStore::Load() {
 bool SettingsPersistenceStore::Save(AppSettings& settings) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastError_ = ERROR_SUCCESS;
+    saveCanRetry_ = true;
+    inspectionPath_.clear();
     HANDLE namedMutex = CreateMutexW(nullptr, FALSE, options_.mutexName.c_str());
     if (!namedMutex) { lastError_ = GetLastError(); return false; }
     const DWORD wait = WaitForSingleObject(namedMutex, kSettingsSaveLockWaitMs);
@@ -646,31 +749,48 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
     std::error_code error;
     std::filesystem::create_directories(path.parent_path(), error);
     if (error) { lastError_ = ERROR_PATH_NOT_FOUND; release(); return false; }
+    bool commitAttempted = false;
+    bool commitDiagnostic = false;
     const auto writeOnce = [&]() {
         const std::wstring temporary = (path.parent_path() /
             (L"settings." + std::to_wstring(GetCurrentProcessId()) + L"." +
                 std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(tempSequence_++) + L".ini")).wstring();
-        DeleteFileW(temporary.c_str());
         const bool settingsFileExists = GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+        FileIdentityRecord expectedSettings{};
         if (settingsFileExists) {
-            if (!CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE)) {
-                lastError_ = GetLastError(); return false;
-            }
-        } else {
-            HANDLE empty = CreateFileW(temporary.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (empty == INVALID_HANDLE_VALUE) { lastError_ = GetLastError(); return false; }
-            constexpr std::array<std::uint8_t, 2> utf16LeBom = {0xffu, 0xfeu};
-            DWORD written = 0;
-            const BOOL initialized = WriteFile(empty, utf16LeBom.data(),
-                static_cast<DWORD>(utf16LeBom.size()), &written, nullptr);
-            if (!initialized || written != utf16LeBom.size()) {
-                lastError_ = GetLastError();
-                CloseHandle(empty);
-                DeleteFileW(temporary.c_str());
+            expectedSettings = QueryFileIdentity(
+                options_.settingsPath, FileIdentityQuerySite::WriteBoundary, false);
+            if (!expectedSettings.valid || !expectedSettings.hasStableFileId) {
+                lastError_ = ERROR_INVALID_DATA;
                 return false;
             }
-            CloseHandle(empty);
+        }
+        SettingsOwnedTemporaryFile temporaryFile;
+        // The profile APIs open the path themselves, so keep the creator handle
+        // shared for read/write while denying delete/rename.  The handle still
+        // owns the stage object until the final flushed identity is captured.
+        if (!SettingsOwnedTemporaryFile::CreateAt(temporary, temporaryFile)) {
+            lastError_ = GetLastError();
+            return false;
+        }
+        if (settingsFileExists) {
+            if (!CopyFileW(options_.settingsPath.c_str(), temporary.c_str(), FALSE)) {
+                const DWORD errorCode = GetLastError();
+                (void)temporaryFile.Abandon();
+                lastError_ = errorCode;
+                return false;
+            }
+        } else {
+            constexpr std::array<std::uint8_t, 2> utf16LeBom = {0xffu, 0xfeu};
+            DWORD written = 0;
+            const BOOL initialized = WriteFile(temporaryFile.handle(), utf16LeBom.data(),
+                static_cast<DWORD>(utf16LeBom.size()), &written, nullptr);
+            if (!initialized || written != utf16LeBom.size()) {
+                const DWORD errorCode = GetLastError() ? GetLastError() : ERROR_WRITE_FAULT;
+                (void)temporaryFile.Abandon();
+                lastError_ = errorCode;
+                return false;
+            }
         }
         // EncodeSettingsIni is the single source for the fields owned by this
         // store.  Keep the existing file as the base so keys owned by newer or
@@ -722,27 +842,73 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
         // temporary file is still flushed below with FlushFileBuffers, which is
         // the durability boundary of this atomic writer.
         if (ok) (void)WritePrivateProfileStringW(nullptr, nullptr, nullptr, temporary.c_str());
-        HANDLE file = CreateFileW(temporary.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) { lastError_ = GetLastError(); ok = false; }
-        else {
-            if (!FlushFileBuffers(file)) { lastError_ = GetLastError(); ok = false; }
-            CloseHandle(file);
+        if (ok && !FlushFileBuffers(temporaryFile.handle())) {
+            lastError_ = GetLastError();
+            ok = false;
         }
-        if (!ok) { DeleteFileW(temporary.c_str()); return false; }
-        BOOL committed = FALSE;
-        if (GetFileAttributesW(options_.settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            committed = ReplaceFileW(options_.settingsPath.c_str(), temporary.c_str(), nullptr,
-                REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr);
+        FileIdentityRecord expectedTemporary{};
+        if (ok && !temporaryFile.CaptureIdentity(&expectedTemporary)) {
+            lastError_ = GetLastError();
+            ok = false;
         }
-        if (!committed) committed = MoveFileExW(temporary.c_str(), options_.settingsPath.c_str(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        if (!committed) { lastError_ = GetLastError(); DeleteFileW(temporary.c_str()); }
-        return committed != FALSE;
+        if (!ok) {
+            const DWORD errorCode = lastError_ == ERROR_SUCCESS ? ERROR_WRITE_FAULT : lastError_;
+            (void)temporaryFile.Abandon();
+            lastError_ = errorCode;
+            return false;
+        }
+
+        // FileCommitTransaction reopens the stage only after the creator handle
+        // is closed and verifies expectedTemporary.  This preserves the
+        // existing ReplaceFileW-style target replacement while preventing a
+        // pathname occupant from becoming the published object.
+        if (!temporaryFile.CloseForExternalCommit()) {
+            const DWORD errorCode = GetLastError();
+            (void)FileCommitTransaction::DeleteOwnedFile(temporary, expectedTemporary);
+            lastError_ = errorCode;
+            return false;
+        }
+        commitAttempted = true;
+        const FileCommitPublishResult committed = settingsFileExists
+            ? FileCommitTransaction::ReplaceSource(
+                options_.settingsPath, temporary, &expectedSettings, false, &expectedTemporary)
+            : FileCommitTransaction::PublishNew(
+                temporary, options_.settingsPath, &expectedTemporary);
+        if (!committed.committed && !committed.publicationUnknown && committed.recoveryPath.empty()) {
+            const FileIdentityRecord& cleanupIdentity = committed.retainedStagedIdentity.valid
+                ? committed.retainedStagedIdentity : expectedTemporary;
+            (void)FileCommitTransaction::DeleteOwnedFile(temporary, cleanupIdentity);
+        }
+        if (!committed.committed) {
+            // Once the transaction has been handed the closed stage, a false
+            // result is never an automatic retry. Publication ambiguity uses
+            // the final destination as an inspection path; a durable
+            // transaction failure exposes its recovery object instead.
+            saveCanRetry_ = false;
+            if (committed.publicationUnknown) {
+                inspectionPath_ = committed.committedPath;
+            } else if (!committed.recoveryPath.empty()) {
+                inspectionPath_ = committed.recoveryPath;
+            }
+            lastError_ = committed.errorCode != ERROR_SUCCESS
+                ? committed.errorCode : ERROR_WRITE_FAULT;
+        } else if (!committed.error.empty() || !committed.recoveryPath.empty()) {
+            // A published target with an uncleared recovery object is still a
+            // successful save, but retain a diagnostic through lastError_ so
+            // the caller does not mistake cleanup uncertainty for a clean run.
+            commitDiagnostic = true;
+            lastError_ = committed.errorCode != ERROR_SUCCESS
+                ? committed.errorCode : ERROR_IO_PENDING;
+        }
+        return committed.committed;
     };
     bool saved = writeOnce();
-    if (!saved) { Sleep(10u); saved = writeOnce(); }
-    if (saved) { settings = merged; baseline_ = merged; lastError_ = ERROR_SUCCESS; }
+    if (!saved && !commitAttempted) { Sleep(10u); saved = writeOnce(); }
+    if (saved) {
+        settings = merged;
+        baseline_ = merged;
+        if (!commitDiagnostic) lastError_ = ERROR_SUCCESS;
+    }
     release();
     return saved;
 }

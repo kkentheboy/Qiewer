@@ -1,5 +1,6 @@
 #include "pdf_document.h"
 #include "pdf_text_search.h"
+#include "file_commit_transaction.h"
 #include "ipc/pdf_worker_protocol.h"
 #include "ipc/shared_surface_win.h"
 
@@ -39,6 +40,22 @@ DWORD TestRenderDelayMilliseconds() noexcept {
     wchar_t value[16]{};
     const DWORD length = GetEnvironmentVariableW(
         L"QIEWER_PDF_TEST_RENDER_DELAY_MS", value, static_cast<DWORD>(std::size(value)));
+    if (length == 0u || length >= std::size(value)) return 0u;
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(value, &end, 10);
+    if (end == value || *end != L'\0' || parsed > 60000u) return 0u;
+    return static_cast<DWORD>(parsed);
+#else
+    return 0u;
+#endif
+}
+
+DWORD TestPublishHoldMilliseconds() noexcept {
+#if defined(QIEWER_PDF_WORKER_TEST_HOOKS)
+    if (!ControlledPdfTestHooksEnabled()) return 0u;
+    wchar_t value[16]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_PDF_TEST_PUBLISH_HOLD_MS", value, static_cast<DWORD>(std::size(value)));
     if (length == 0u || length >= std::size(value)) return 0u;
     wchar_t* end = nullptr;
     const unsigned long parsed = std::wcstoul(value, &end, 10);
@@ -323,20 +340,32 @@ private:
             return SendError(header, Status::InvalidPayload, L"PDF worker export path is too long.");
         }
         // The worker never writes the caller's final path while rendering.  A
-        // host cancellation terminates this process, so the request-specific
-        // sibling is the only path that can be left behind for host cleanup.
+        // host cancellation can terminate this process before either layer's
+        // creator identity reaches the host, so the request-specific sibling
+        // is retained as a diagnostic path rather than removed by pathname.
         if (GetFileAttributesW(temporary.c_str()) != INVALID_FILE_ATTRIBUTES) {
             return SendError(header, Status::RenderFailed, L"PDF worker export temporary path already exists.");
         }
-        if (!session->RenderPng(payload.pageIndex, temporary, payload.targetDpi, error, nullptr)) {
-            DeleteFileW(temporary.c_str());
+        // Test-only deterministic delay keeps the export request admitted
+        // while the host exercises its publication-ambiguous timeout path.
+        if (const DWORD delay = TestRenderDelayMilliseconds(); delay != 0u) Sleep(delay);
+        FileIdentityRecord envelopeIdentity{};
+        if (!session->RenderPng(
+                payload.pageIndex, temporary, payload.targetDpi, error, nullptr,
+                &envelopeIdentity)) {
             return SendError(header, Status::RenderFailed, error);
         }
-        if (!MoveFileExW(temporary.c_str(), output.c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(temporary.c_str());
-            return SendError(header, Status::RenderFailed, L"提交 PDF PNG 失败");
+        const FileCommitPublishResult published = FileCommitTransaction::PublishNew(
+            temporary, output, &envelopeIdentity);
+        if (!published.committed) {
+            return SendError(
+                header, Status::RenderFailed,
+                published.error.empty() ? L"提交 PDF PNG 失败" : published.error);
         }
+        // Test-only hold after the final no-overwrite publication and before
+        // the response.  It makes the publication-unknown transport path
+        // deterministic without changing production behavior.
+        if (const DWORD hold = TestPublishHoldMilliseconds(); hold != 0u) Sleep(hold);
         return SendResult(header);
     }
 

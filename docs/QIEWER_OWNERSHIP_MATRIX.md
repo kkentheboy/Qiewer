@@ -55,6 +55,31 @@ Temporary-group store load status controls admission to mutation, while its
 runtime remains the sole owner of the UI projection. Editor detection and its
 pending launch intent remain in the existing ViewerApp integration.
 
+Temporary-group export remains a serialized ViewerApp request, separate from
+the TemporaryGroupRuntime collection state. Its executor uses CopyFileEx with
+COPY_FILE_FAIL_IF_EXISTS and PROGRESS_CANCEL. Copy failure/close never grants
+permission to delete the destination pathname. Completed copies stay published;
+the result partitions requested items into completed, failed and cancelled.
+The existing UiPayloadMailbox and owner-completion timer retain failed-post
+results until consumption; shutdown joins the producer before closing the mailbox.
+
+AI export authorization stays with the existing AiElementEdit UI/session.
+Existing-target confirmation captures a protected object identity before asking
+the user; the worker carries that expected version to ReplaceSource. New outputs
+use PublishNew. The document rejects a source-object alias independently of UI.
+Its existing render generation cancels work before commit; a submitted transaction
+settles without compensating deletion of the published output. PDF/AI Photoshop
+terminal transport uses the existing ViewerApp mailbox/timer; retained temporary
+directories and committed outputs survive stale results, failed posts and close.
+
+AtomicFileWriter's OwnedTemporaryFile is an execution adapter: CREATE_NEW,
+creator-handle I/O, handle-bound cleanup and explicit replace/no-replace rename.
+SettingsPersistenceStore retains its process/named locks, disk merge, unknown
+keys, migration and DPAPI rules. Its profile-API adapter pins a CREATE_NEW object
+without DELETE access while profile APIs write; after capturing the final handle
+identity it closes and hands publication/cleanup to FileCommitTransaction.
+No settings commit is blindly retried after physical submission becomes uncertain.
+
 Explorer order clarification:
 
 - `FolderBrowseRuntime` retains the transient bounded path/key/index window,

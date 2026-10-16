@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 namespace {
@@ -29,6 +30,10 @@ std::string BuildPdf() {
     return pdf;
 }
 bool WriteFixture(const std::filesystem::path& path) { const std::string bytes = BuildPdf(); std::ofstream out(path, std::ios::binary | std::ios::trunc); out.write(bytes.data(), static_cast<std::streamsize>(bytes.size())); return out.good(); }
+std::vector<char> ReadBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::vector<char>(std::istreambuf_iterator<char>(input), {});
+}
 int Fail(const wchar_t* message, const std::wstring& detail = {}) { std::wcerr << L"FAIL: " << message; if (!detail.empty()) std::wcerr << L": " << detail; std::wcerr << L"\n"; return 1; }
 }
 int wmain() {
@@ -52,6 +57,10 @@ int wmain() {
     std::shared_ptr<fasticc::DecodedImage> cachedImage;
     if (client.RenderPreview(fixture.wstring(), 0u, 256u, cachedImage, error, nullptr, 44u) != CallStatus::Success || !cachedImage || cachedImage->srgbPixels != remoteImage->srgbPixels) return Fail(L"worker render-cache replay failed", error);
     if (client.RenderPng(fixture.wstring(), 0u, exportPath.wstring(), 96u, error, nullptr, 45u) != CallStatus::Success || !std::filesystem::exists(exportPath) || std::filesystem::file_size(exportPath) == 0u) return Fail(L"worker PNG export failed", error);
+    const auto exportedBytes = ReadBytes(exportPath);
+    error.clear();
+    if (client.RenderPng(fixture.wstring(), 0u, exportPath.wstring(), 96u, error, nullptr, 45u) == CallStatus::Success ||
+        ReadBytes(exportPath) != exportedBytes) return Fail(L"worker PNG export overwrote existing target", error);
     std::vector<std::wstring> localPages, remoteTextPages;
     if (!fasticc::ExtractPdfTextPages(fixture.wstring(), localPages, error, nullptr)) return Fail(L"local text extraction failed", error);
     if (client.ExtractTextPages(fixture.wstring(), remoteTextPages, error, nullptr, 46u) != CallStatus::Success || remoteTextPages != localPages) return Fail(L"worker text extraction parity failed", error);

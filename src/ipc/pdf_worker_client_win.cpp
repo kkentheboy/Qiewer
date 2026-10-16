@@ -43,12 +43,29 @@ ULONGLONG ResponseTimeoutMilliseconds() noexcept {
     return static_cast<ULONGLONG>(parsed);
 }
 
-void CleanupPdfExportTemporaries(const std::wstring& envelopePath) noexcept {
-    // Both names are derived from this request's unique worker envelope.  Do
-    // not scan the output directory or delete the caller's final path.
-    const std::wstring innerPath = envelopePath + kPdfWorkerExportInnerSuffix;
-    DeleteFileW(innerPath.c_str());
-    DeleteFileW(envelopePath.c_str());
+void PreservePdfExportTemporaryDiagnostic(
+    const std::wstring& outputPath, const std::wstring& envelopePath,
+    std::wstring& error, bool publicationUnknown) noexcept {
+    // A terminated worker does not provide the creator identity for either
+    // stage.  The request-derived names are useful diagnostics only; deleting
+    // by path could remove a later occupant after a process-id/request-id
+    // reuse or a pathname race.  The worker deletes the inner stage through
+    // its still-open creator handle on ordinary cancellation/error paths.  If
+    // the host had to terminate it, retain both unknown objects for diagnosis.
+    try {
+        if (!error.empty()) error += L"；";
+        if (publicationUnknown) {
+            error += L"本页提交结果未确认，请检查最终路径：";
+            error += outputPath;
+            error += L"；";
+        }
+        error += L"PDF worker 暂存对象身份未确认，暂存路径已保留（如存在）：";
+        error += envelopePath;
+        error += L"；";
+        error += envelopePath + kPdfWorkerExportInnerSuffix;
+    } catch (...) {
+        // Diagnostics must never turn a transport failure into an exception.
+    }
 }
 
 std::wstring WorkerPath() {
@@ -624,26 +641,37 @@ CallStatus PdfWorkerClient::RenderPngLocked(
         error = L"PDF worker export temporary path is too long.";
         return CallStatus::OperationFailed;
     }
+    // Keep a cancellation observed before admission on the ordinary
+    // pre-admission path.  Once header/payload writes begin, the result may
+    // be publication-ambiguous and the send-failure branch records the final
+    // path for inspection.
+    if (probe && probe()) {
+        error = L"已取消";
+        return CallStatus::Cancelled;
+    }
     if (!SendHeaderLocked(MessageType::RenderPng, generation, static_cast<std::uint32_t>(bytes64), id, error, probe) ||
         !WriteExact(commandWrite_.Get(), &payload, sizeof(payload), error, probe) ||
         !WriteExact(commandWrite_.Get(), path.data(), static_cast<DWORD>(path.size() * sizeof(wchar_t)), error, probe) ||
         !WriteExact(commandWrite_.Get(), outputPath.data(), static_cast<DWORD>(outputPath.size() * sizeof(wchar_t)), error, probe)) {
         const bool cancelled = error == L"已取消";
         // A partial envelope leaves the worker's command stream unusable. Stop
-        // that worker before removing its exact request-owned paths; otherwise
-        // it can still create or rename a sibling after cleanup returns.
+        // that worker before recording the possible stage paths; otherwise it
+        // can still create or rename a sibling after the request is reported.
         ResetWorkerLocked();
-        CleanupPdfExportTemporaries(temporaryPath);
+        PreservePdfExportTemporaryDiagnostic(outputPath, temporaryPath, error, true);
         return cancelled ? CallStatus::Cancelled : CallStatus::TransportFailed;
     }
     const CallStatus status = ReadResultLocked(id, generation, probe, error);
     if (status != CallStatus::Success) {
         // ReadExact resets for cancellation/timeout; explicit reset here also
-        // covers a broken pipe before the retry macro gets control. A normal
-        // backend operation error keeps the healthy worker/cache alive.
+        // covers a broken pipe. A normal backend operation error keeps the
+        // healthy worker/cache alive, while the unverified paths remain only
+        // as diagnostics.
         if (status == CallStatus::Cancelled || status == CallStatus::TransportFailed)
             ResetWorkerLocked();
-        CleanupPdfExportTemporaries(temporaryPath);
+        PreservePdfExportTemporaryDiagnostic(
+            outputPath, temporaryPath, error,
+            status == CallStatus::Cancelled || status == CallStatus::TransportFailed);
     }
     return status;
 }
@@ -932,7 +960,17 @@ CallStatus PdfWorkerClient::RenderPng(
     std::uint32_t targetDpi, std::wstring& error, const PdfCancellationProbe& probe,
     std::uint64_t generation) {
     std::lock_guard<std::mutex> lock(ioMutex_);
-    QIEWER_PDF_RETRY_CALL(RenderPngLocked(path, pageIndex, outputPath, targetDpi, error, probe, generation));
+    // A lost export response is publication-ambiguous.  Do not replay a file
+    // request automatically; the proxy treats TransportFailed as terminal for
+    // export and preserves any unknown worker stages for diagnosis.
+    error.clear();
+    const CallStatus status = RenderPngLocked(
+        path, pageIndex, outputPath, targetDpi, error, probe, generation);
+    if (status == CallStatus::TransportFailed) {
+        AppendWorkerExitDiagnosticLocked(error);
+        ResetWorkerLocked();
+    }
+    return status;
 }
 
 CallStatus PdfWorkerClient::RenderPng(

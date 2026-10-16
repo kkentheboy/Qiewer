@@ -3046,6 +3046,14 @@ bool SaveSettings(const AppSettings& settings) {
     return SaveSettings(mutableSettings);
 }
 
+bool SettingsSaveCanRetry() noexcept {
+    return ApplicationSettingsStore().saveCanRetry();
+}
+
+std::wstring SettingsSaveInspectionPath() {
+    return ApplicationSettingsStore().inspectionPath();
+}
+
 bool SaveWindowPlacementState(const AppSettings& settings) {
     return ApplicationSettingsStore().SaveWindowPlacement(settings);
 }

@@ -20,6 +20,7 @@ worker_h = read('src/ai_element_worker.h')
 worker = read('src/ai_element_worker.cpp')
 ui = read('src/ai_element_edit_window.cpp')
 native = read('src/ai_native_pdf_bridge.cpp')
+core_selftest = read('tests/core_selftest.cpp')
 
 check('AiRectF artboardBounds{};' in model, 'AiPageSnapshot does not preserve real artboard bounds')
 for token in ['FPDFPage_GetMediaBox','FPDFPage_SetMediaBox','FPDFPage_GetCropBox','FPDFPage_SetCropBox']:
@@ -121,6 +122,56 @@ check('needNativeRecovery = !doc->HasPageObjects();' in doc and 'BuildNativeIllu
       'Empty PDF-compatible AI pages are not recovered from native Illustrator data')
 check('AiRectF initialArtworkBounds{};' in model and 'page->initialArtworkBounds' in ui,
       'Recovered outside-artboard artwork cannot drive the first viewport')
+
+# File publication safety: keep these checks in the existing AI contract
+# entry rather than creating a second gate for the same production path.
+check('FileHandleStream' in doc and 'InitializeFromIStream(fileStream)' in doc,
+      'AI PNG export does not use the owned creator HANDLE stream')
+check('InitializeFromFilename' not in doc,
+      'AI PNG export still lets WIC reopen a mutable pathname')
+check('DeleteFileW(outputPath.c_str())' not in doc,
+      'AI PNG export still deletes a final pathname after failure')
+check('CREATE_NEW' in doc and 'QueryFileHandleIdentity(creator.value)' in doc and
+      'FlushFileBuffers(creator.value)' in doc,
+      'AI PNG export lacks creator identity and durable flush checks')
+check('FileCommitTransaction::PublishNew' in doc and
+      'FileCommitTransaction::ReplaceSource' in doc,
+      'AI PNG export does not use identity-bound publication paths')
+check('source_.path' in doc and 'SamePhysicalFileObject(sourceIdentity' in doc,
+      'AI PNG production API does not reject replacement of the source object')
+check('RetainOwnedStageIfPresent' in doc and 'RetainUnknownStage' in doc and
+      'GetFileAttributesW' in doc and 'retainedStageIdentityUnknown' in doc_h,
+      'AI export failure does not retain only verified or explicitly unknown stage diagnostics')
+check('OFN_OVERWRITEPROMPT' not in ui and 'expectedIdentity' in ui and
+      '覆盖当前已核验的目标对象' in ui,
+      'AI overwrite authorization is still only a common-dialog pathname prompt')
+check('FILE_SHARE_READ, nullptr, OPEN_EXISTING' in ui,
+      'AI overwrite authorization must deny writes while the selected target is confirmed')
+check('SamePhysicalFileObject' in ui and 'volumeSerialNumber' in ui and 'fileIndex' in ui,
+      'AI UI source-alias protection must compare the physical file object')
+prepare_photoshop = worker[worker.index('void AiElementWorker::PreparePhotoshop'):
+                             worker.index('void AiElementWorker::PostOpen')]
+check('remove_all' not in prepare_photoshop,
+      'Photoshop export still recursively removes an unknown output directory')
+check('remove_all' not in worker,
+      'AI worker still recursively removes an unverified Photoshop directory')
+check('IsPublishCollision' in worker and 'attempt != 3u' in worker,
+      'AI separate/Photoshop export has no bounded re-encode collision retry')
+check('cancelGeneration' in doc_h and 'RenderCancelled(cancelGeneration' in doc and
+      '&renderGeneration_' in worker,
+      'AI export has no render-generation cancellation probe before publication')
+check('publication.error' in doc and 'warning' in worker_h and
+      '已交给 Photoshop 启动链' in ui,
+      'AI committed-with-warning result is not carried to the UI')
+check('PublishRetained' in worker and 'static_cast<LPARAM>(id)' in worker and
+      '->Take(id)' in ui and '->TakeOldest()' in ui and
+      'delete reinterpret_cast<detail::AiExportResult*' not in ui,
+      'AI export completion still uses an owning raw-pointer message transport')
+check('BuildSyntheticAiPdf' in core_selftest and
+      'synthetic regression PDF-compatible AI' in core_selftest and
+      'FindExplicitRealAiSample' in core_selftest and
+      'real sample' in core_selftest,
+      'AI export behavior coverage must execute a synthetic fixture and report optional real-sample status')
 if errors:
     print('AiElementEdit static P0 contract: FAILED')
     for e in errors:

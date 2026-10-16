@@ -20,6 +20,33 @@
 
 namespace {
 
+class ScopedEnvironmentVariable {
+public:
+    ScopedEnvironmentVariable(const wchar_t* name, const wchar_t* value) : name_(name) {
+        const DWORD required = GetEnvironmentVariableW(name_.c_str(), nullptr, 0u);
+        if (required > 0u) {
+            std::vector<wchar_t> buffer(required, L'\0');
+            const DWORD copied = GetEnvironmentVariableW(
+                name_.c_str(), buffer.data(), required);
+            if (copied > 0u && copied < required) {
+                previous_.assign(buffer.data(), copied);
+                hadPrevious_ = true;
+            }
+        }
+        assert(SetEnvironmentVariableW(name_.c_str(), value) != FALSE);
+    }
+
+    ~ScopedEnvironmentVariable() {
+        SetEnvironmentVariableW(
+            name_.c_str(), hadPrevious_ ? previous_.c_str() : nullptr);
+    }
+
+private:
+    std::wstring name_;
+    std::wstring previous_;
+    bool hadPrevious_ = false;
+};
+
 struct OwnerDaclSnapshot {
     std::vector<BYTE> bytes;
 };
@@ -1265,6 +1292,24 @@ int RunTransactionParentTest() {
     assert(fasticc::SameFileIdentity(published.committedIdentity,
         fasticc::QueryFileIdentity(destination.wstring())));
     assert(ReadBytes(destination) == "published");
+
+    // A successful physical rename followed by failed confirmation is neither
+    // an absent output nor permission to clean/replay its final pathname.
+    const auto unknownStage = root / L"unknown-stage.bin";
+    const auto unknownDestination = root / L"unknown-published.bin";
+    WriteBytes(unknownStage, "publication-completed");
+    const auto unknownStageIdentity = fasticc::QueryFileIdentity(unknownStage.wstring(), false);
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable failure(L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", L"1");
+        const auto unknown = fasticc::FileCommitTransaction::PublishNew(
+            unknownStage.wstring(), unknownDestination.wstring(), &unknownStageIdentity);
+        assert(!unknown.committed && unknown.publicationUnknown);
+        assert(unknown.committedPath == unknownDestination.wstring());
+        assert(unknown.recoveryPath.empty() && !unknown.committedIdentity.valid);
+        assert(!std::filesystem::exists(unknownStage));
+        assert(ReadBytes(unknownDestination) == "publication-completed");
+    }
 
     // A prepared-file token must reject a pathname replaced just before
     // publication, even when its replacement also contains plausible bytes.

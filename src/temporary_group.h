@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -8,6 +9,12 @@
 #include <vector>
 
 namespace fasticc {
+
+// Execution only. CopyFileEx owns partial-copy cleanup on PROGRESS_CANCEL;
+// failure never authorizes a second deletion of the mutable destination path.
+bool CopyTemporaryGroupFileCancelable(
+    const std::wstring& source, const std::wstring& target,
+    const std::atomic_bool& cancelled) noexcept;
 
 constexpr std::size_t kTemporaryGroupMaximumItems = 12u;
 

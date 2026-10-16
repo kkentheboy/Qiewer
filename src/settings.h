@@ -410,6 +410,12 @@ std::wstring SettingsFilePath();
 AppSettings LoadSettings();
 bool SaveSettings(AppSettings& settings);
 bool SaveSettings(const AppSettings& settings);
+// The most recent failed settings save may be queued again only when its
+// failure occurred before physical publication was submitted.
+bool SettingsSaveCanRetry() noexcept;
+// Final destination or durable recovery object to inspect after an ambiguous
+// or recovery-bearing save failure. Empty means no inspection path exists.
+std::wstring SettingsSaveInspectionPath();
 // Fast, independent persistence for the last real normal-window rectangle.
 // This deliberately bypasses the heavier merged settings writer so window
 // move/resize never waits on DPAPI/INI merge/cross-process settings retries.

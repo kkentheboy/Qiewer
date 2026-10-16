@@ -1,5 +1,6 @@
 #include "pdf_document.h"
 
+#include "file_identity.h"
 #include "ipc/pdf_worker_client_win.h"
 #include "pdf_inprocess_backend_abi.h"
 
@@ -23,6 +24,16 @@ using fasticc::ipc::pdfworker::PdfWorkerClient;
 
 bool ShouldFallback(CallStatus status) noexcept {
     return status == CallStatus::Disabled || status == CallStatus::TransportFailed;
+}
+
+// An export has an external side effect.  Once its worker request has been
+// admitted, TransportFailed means that publication may have happened without
+// a response reaching the host.  Re-running the same output through the
+// in-process backend would create a second submission with no proof that the
+// first one did not commit.  Only a worker that was disabled before admission
+// is safe to route through the fallback backend.
+bool ShouldFallbackExport(CallStatus status) noexcept {
+    return status == CallStatus::Disabled;
 }
 
 // The fallback opener is deliberately kept behind the same opt-in controlled
@@ -388,21 +399,33 @@ bool PdfDocumentSession::RenderPreviewBatch(
 bool PdfDocumentSession::RenderPng(
     std::uint32_t pageIndex, const std::wstring& outputPath,
     std::uint32_t targetDpi, std::wstring& error,
-    const PdfCancellationProbe& probe) {
+    const PdfCancellationProbe& probe, FileIdentityRecord* committedIdentity) {
+    if (committedIdentity) *committedIdentity = {};
     error.clear();
     if (!impl_ || pageIndex >= impl_->GetPageCount()) {
         error = L"PDF 页码无效";
         return false;
     }
     if (auto fallback = impl_->GetFallback()) {
-        return fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
+        return fallback->RenderPng(
+            pageIndex, outputPath, targetDpi, error, probe, committedIdentity);
+    }
+    // Only the concrete backend can supply creator evidence. Reject this
+    // unsupported request before starting a remote side effect, rather than
+    // reporting failure after a successfully published file.
+    if (committedIdentity) {
+        error = L"远程 PDF 导出不支持返回提交对象身份，未执行导出";
+        return false;
     }
     const CallStatus remote = PdfWorkerClient::Shared().RenderPng(
         impl_->path, pageIndex, outputPath, targetDpi, error, probe, 0u);
-    if (remote == CallStatus::Success) return true;
-    if (!ShouldFallback(remote)) return false;
+    if (remote == CallStatus::Success) {
+        return true;
+    }
+    if (!ShouldFallbackExport(remote)) return false;
     auto fallback = impl_->EnsureFallback(error, probe);
-    return fallback && fallback->RenderPng(pageIndex, outputPath, targetDpi, error, probe);
+    return fallback && fallback->RenderPng(
+        pageIndex, outputPath, targetDpi, error, probe, committedIdentity);
 }
 
 // Atomic adapter
@@ -446,7 +469,7 @@ bool PdfDocumentSession::RenderPagesPng(
             if (progress) progress(i + 1u, total);
             continue;
         }
-        if (!ShouldFallback(remote)) return false;
+        if (!ShouldFallbackExport(remote)) return false;
 
         auto fallback = impl_->EnsureFallback(error, probe);
         if (!fallback) return false;

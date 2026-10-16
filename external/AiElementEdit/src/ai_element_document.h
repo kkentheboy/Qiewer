@@ -5,6 +5,7 @@
 #include "ai_neutral_model.h"
 #include "ai_pdfium_runtime.h"
 
+#include "../../../src/file_identity.h"
 #include "../../../src/qiewer_document.h"
 
 #include <atomic>
@@ -18,6 +19,28 @@
 namespace qiewer::aiedit::detail {
 
 class AiRetainedScene;
+
+// The UI owns the authorization decision for an export target.  A target
+// without an expected identity is a new-file publication; a target with an
+// expected identity is an explicit, identity-bound replacement.  The worker
+// carries this value to the document but never creates a fresh authorization
+// from a mutable pathname.
+struct AiExportTarget {
+    std::wstring destination;
+    fasticc::FileIdentityRecord expectedIdentity{};
+    bool allowReplace = false;
+};
+
+struct AiExportFileResult {
+    bool committed = false;
+    unsigned long errorCode = 0ul;
+    std::wstring committedPath;
+    std::wstring retainedStagePath;
+    bool retainedStageIdentityUnknown = false;
+    std::wstring recoveryPath;
+    std::wstring warning;
+    fasticc::FileIdentityRecord committedIdentity{};
+};
 
 class AiElementDocument final {
 public:
@@ -49,6 +72,10 @@ public:
         std::uint64_t expectedGeneration = 0);
     bool RenderSelection(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
         std::uint32_t dpi, bool transparent, AiBitmap& out, AiRectF* selectionBounds, std::wstring& error);
+    bool SaveSelectionPng(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
+        std::uint32_t dpi, const AiExportTarget& target, AiExportFileResult* result,
+        std::wstring& error, const std::atomic<std::uint64_t>* cancelGeneration = nullptr,
+        std::uint64_t expectedGeneration = 0);
     bool SaveSelectionPng(std::uint32_t pageIndex, const std::vector<std::uint64_t>& ids,
         std::uint32_t dpi, const std::wstring& outputPath, std::wstring& error);
 
@@ -149,7 +176,10 @@ private:
     static void CompositeOver(AiBitmap& dst, const AiBitmap& src);
     static bool CropToBounds(const AiBitmap& full, float pageWidth, float pageHeight, const AiRectF& bounds,
         AiBitmap& cropped);
-    static bool SavePng(const AiBitmap& bitmap, const std::wstring& outputPath, std::wstring& error);
+    bool SavePng(const AiBitmap& bitmap, const AiExportTarget& target,
+        AiExportFileResult* result, std::wstring& error,
+        const std::atomic<std::uint64_t>* cancelGeneration = nullptr,
+        std::uint64_t expectedGeneration = 0);
     AiRectF VisibleWorkspaceBounds(std::uint32_t pageIndex) const;
     void EnsureNeutralShadow() const noexcept;
     void EnsureRetainedScene() const noexcept;

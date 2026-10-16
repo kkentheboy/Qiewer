@@ -1,3 +1,4 @@
+#include "atomic_file_writer.h"
 #include "settings_persistence.h"
 
 #include <filesystem>
@@ -182,6 +183,91 @@ int main() {
     fs::remove_all(root, error);
     fs::create_directories(root, error);
     CHECK(!error);
+
+    // CREATE_NEW ownership must never remove or overwrite an object that
+    // happens to occupy the candidate stage pathname.
+    const fs::path occupiedStage = root / L"owned-stage-occupied.tmp";
+    {
+        std::ofstream occupied(occupiedStage, std::ios::binary);
+        occupied << "foreign-stage";
+    }
+    OwnedTemporaryFile rejectedStage;
+    CHECK(!OwnedTemporaryFile::CreateAt(
+        occupiedStage.wstring(), FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, rejectedStage));
+    std::string occupiedBytes;
+    {
+        std::ifstream occupied(occupiedStage, std::ios::binary);
+        occupiedBytes.assign(std::istreambuf_iterator<char>(occupied), std::istreambuf_iterator<char>());
+    }
+    CHECK(occupiedBytes == "foreign-stage");
+    const FileIdentityRecord occupiedIdentity = QueryFileIdentity(occupiedStage.wstring(), false);
+    {
+        OwnedTemporaryFile conflictStage;
+        const fs::path conflictPath = root / L"owned-conflict-stage.tmp";
+        CHECK(OwnedTemporaryFile::CreateAt(conflictPath.wstring(),
+            FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, conflictStage));
+        CHECK(!conflictStage.RenameTo(occupiedStage.wstring(), false));
+        CHECK(SameFileIdentity(occupiedIdentity, QueryFileIdentity(occupiedStage.wstring(), false)));
+        CHECK(conflictStage.Abandon());
+        CHECK(!fs::exists(conflictPath));
+    }
+    AtomicWriteOptions noReplace;
+    noReplace.moveFlags = 0u;
+    CHECK(!WriteFileAtomically(occupiedStage.wstring(), std::string_view("not-authorized"), noReplace));
+    CHECK(SameFileIdentity(occupiedIdentity, QueryFileIdentity(occupiedStage.wstring(), false)));
+
+    const fs::path ownedStagePath = root / L"owned-stage.tmp";
+    const fs::path ownedPublishedPath = root / L"owned-published.tmp";
+    OwnedTemporaryFile ownedStage;
+    CHECK(OwnedTemporaryFile::CreateAt(
+        ownedStagePath.wstring(), FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, ownedStage));
+    constexpr char ownedPayload[] = "handle-owned-stage";
+    DWORD ownedWritten = 0u;
+    CHECK(WriteFile(ownedStage.handle(), ownedPayload,
+        static_cast<DWORD>(sizeof(ownedPayload) - 1u), &ownedWritten, nullptr) != FALSE);
+    CHECK(ownedWritten == sizeof(ownedPayload) - 1u);
+    CHECK(FlushFileBuffers(ownedStage.handle()) != FALSE);
+    FileIdentityRecord ownedIdentity;
+    CHECK(ownedStage.CaptureIdentity(&ownedIdentity));
+    FileIdentityRecord publishedIdentity;
+    CHECK(ownedStage.RenameTo(ownedPublishedPath.wstring(), true, &publishedIdentity));
+    CHECK(SameFileIdentityIgnoringChangeTime(ownedIdentity, publishedIdentity));
+    CHECK(ownedStage.CloseForExternalCommit());
+    std::string publishedBytes;
+    {
+        std::ifstream published(ownedPublishedPath, std::ios::binary);
+        publishedBytes.assign(std::istreambuf_iterator<char>(published), std::istreambuf_iterator<char>());
+    }
+    CHECK(publishedBytes == ownedPayload);
+
+    const fs::path relativePublishedPath =
+        fs::path(L"settings_persistence_store_test") / L"owned-relative-published.tmp";
+    OwnedTemporaryFile relativeStage;
+    CHECK(OwnedTemporaryFile::CreateAt(
+        (root / L"owned-relative-stage.tmp").wstring(),
+        FILE_SHARE_READ, FILE_ATTRIBUTE_NORMAL, relativeStage));
+    CHECK(relativeStage.RenameTo(relativePublishedPath.wstring(), true));
+    CHECK(relativeStage.CloseForExternalCommit());
+    CHECK(fs::exists(root / L"owned-relative-published.tmp"));
+
+    const fs::path atomicReplacementPath = root / L"atomic-replacement.bin";
+    constexpr char oldAtomicPayload[] = "old-atomic-value";
+    constexpr char newAtomicPayload[] = "new-atomic-value";
+    CHECK(WriteFileBytes(atomicReplacementPath.wstring(), oldAtomicPayload,
+        sizeof(oldAtomicPayload) - 1u));
+    AtomicWriteOptions atomicOptions;
+    atomicOptions.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    atomicOptions.flushFileBuffers = true;
+    CHECK(WriteFileAtomically(atomicReplacementPath.wstring(), newAtomicPayload,
+        sizeof(newAtomicPayload) - 1u, atomicOptions));
+    std::string atomicReplacementBytes;
+    {
+        std::ifstream replacement(atomicReplacementPath, std::ios::binary);
+        atomicReplacementBytes.assign(
+            std::istreambuf_iterator<char>(replacement), std::istreambuf_iterator<char>());
+    }
+    CHECK(atomicReplacementBytes == newAtomicPayload);
+
     SettingsPersistenceOptions options;
     options.settingsPath = (root / L"settings.ini").wstring();
     options.windowStatePath = (root / L"window_state.bin").wstring();
@@ -465,6 +551,29 @@ int main() {
     std::ifstream migratedFile(root / L"migrated.ini", std::ios::binary);
     const std::string migratedText((std::istreambuf_iterator<char>(migratedFile)), std::istreambuf_iterator<char>());
     CHECK(migratedText.find("legacy-plaintext") == std::string::npos);
+
+    SettingsPersistenceOptions unknownOptions = options;
+    unknownOptions.settingsPath = (root / L"unknown-settings.ini").wstring();
+    unknownOptions.windowStatePath = (root / L"unknown-window.bin").wstring();
+    unknownOptions.mutexName += L".publication-unknown";
+    unknownOptions.migrateLegacySettings = false;
+    SettingsPersistenceStore unknownStore(unknownOptions);
+    AppSettings unknownSettings;
+    unknownSettings.lastSequenceFps = 73;
+    {
+        ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+        ScopedEnvironmentVariable failure(L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", L"1");
+        CHECK(!unknownStore.Save(unknownSettings));
+        CHECK(!unknownStore.saveCanRetry());
+        CHECK(unknownStore.inspectionPath() == unknownOptions.settingsPath);
+        CHECK(fs::is_regular_file(unknownOptions.settingsPath));
+        CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 73);
+    }
+    // Stopping an automatic replay does not prohibit a later intentional save.
+    unknownSettings.lastSequenceFps = 74;
+    CHECK(unknownStore.Save(unknownSettings));
+    CHECK(unknownStore.inspectionPath().empty());
+    CHECK(SettingsPersistenceStore(unknownOptions).Load().lastSequenceFps == 74);
 
     fs::remove_all(root, error);
     return 0;
