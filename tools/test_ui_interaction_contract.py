@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import sys
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / 'src/main.cpp').read_text(encoding='utf-8')
@@ -817,6 +818,12 @@ require('if (modeGuidancePopupOpen_) {' in block(main,
         'CancelToolbarAutoHideIdleTimer();' in block(main,
         '    void UpdateToolbarAutoHideFromCursor()', '    struct ToolbarAnimationControl'),
         'mode help popup cannot hold the normal auto-hide chrome visible')
+
+helper_result = subprocess.run(
+    [sys.executable, str(ROOT / 'tools/test_navigation_ribbon_cleanup.py'), '--self-test'],
+    cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20)
+require(helper_result.returncode == 0,
+        'navigation ribbon pixel helpers failed: ' + helper_result.stdout + helper_result.stderr)
 
 if failures:
     print('UI INTERACTION CONTRACT FAILED')

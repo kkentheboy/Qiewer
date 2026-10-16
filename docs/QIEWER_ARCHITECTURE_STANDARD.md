@@ -169,6 +169,15 @@ pathological progressive-CMYK JPEG deferral remain separate policies.
 
 See `docs/QIEWER_PROCESS_BOUNDARY.md`.
 
+RAW/JPEG group browsing is an opt-in projection owned by FolderBrowseRuntime.
+It changes target selection in the existing ordinary navigation path, not file,
+generation, cache, edit or transaction ownership. The old companion preference
+and its default remain independent. Complete scan evidence establishes group
+eligibility; a bounded Explorer view can group only members whose order is known
+within that view. Member selection opens the real source through the existing
+load path. Current-member operations retain source identity and transaction/
+recovery checks, including the native-recycle T05 refusal.
+
 ## 8. Color authority and fast-path protection
 
 The only allowed color direction is:

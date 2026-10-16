@@ -10,7 +10,15 @@
 namespace qiewer::lucide {
 #include "../../third_party/lucide_icons/paths.inc"
 
-inline bool Stroke(HDC dc, const RECT& rect, Icon icon, COLORREF color) noexcept {
+// Keep the toolbar glyphs a touch lighter than the stock Lucide 2.0-unit
+// stroke. The 4x backing surface preserves the fractional change at normal
+// DPI, while the fallback path rounds through the same value. Other surfaces
+// can explicitly retain the stock width through kDefaultStrokeWidth.
+constexpr float kDefaultStrokeWidth = 2.0f;
+constexpr float kToolbarStrokeWidth = 1.8f;
+
+inline bool Stroke(HDC dc, const RECT& rect, Icon icon, COLORREF color,
+    float strokeWidth) noexcept {
     const Path path = GetPath(icon);
     const float size = static_cast<float>(std::min(rect.right - rect.left, rect.bottom - rect.top));
     if (!dc || size <= 0 || !path.commands) return false;
@@ -22,9 +30,10 @@ inline bool Stroke(HDC dc, const RECT& rect, Icon icon, COLORREF color) noexcept
             static_cast<LONG>(std::lround(top + y * scale))};
     };
     LOGBRUSH brush{BS_SOLID, color, 0};
+    const LONG penWidth = std::max(1L, std::lround(strokeWidth * scale));
     HPEN pen = ExtCreatePen(PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
-        static_cast<DWORD>(std::max(1L, std::lround(2.0f * scale))), &brush, 0, nullptr);
-    if (!pen) pen = CreatePen(PS_SOLID, std::max(1L, std::lround(2.0f * scale)), color);
+        static_cast<DWORD>(penWidth), &brush, 0, nullptr);
+    if (!pen) pen = CreatePen(PS_SOLID, penWidth, color);
     if (!pen) return false;
     const int saved = SaveDC(dc);
     const HGDIOBJ oldPen = SelectObject(dc, pen);
@@ -69,7 +78,12 @@ inline bool Stroke(HDC dc, const RECT& rect, Icon icon, COLORREF color) noexcept
     return ok;
 }
 
-inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color) noexcept {
+inline bool Stroke(HDC dc, const RECT& rect, Icon icon, COLORREF color) noexcept {
+    return Stroke(dc, rect, icon, color, kToolbarStrokeWidth);
+}
+
+inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color,
+    float strokeWidth = kToolbarStrokeWidth) noexcept {
     const int w = rect.right - rect.left, h = rect.bottom - rect.top;
     if (!target || w <= 0 || h <= 0 || w > INT_MAX / 4 || h > INT_MAX / 4) return;
     // Native GDI stays independent of decoder-worker GDI+ serialization. Round
@@ -85,7 +99,10 @@ inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color) noexce
     bool painted = false;
     if (selected && StretchBlt(dc, 0, 0, w * 4, h * 4, target, rect.left, rect.top, w, h, SRCCOPY)) {
         RECT highResolution{0, 0, w * 4, h * 4};
-        if (Stroke(dc, highResolution, icon, color)) {
+        const bool stroked = strokeWidth == kToolbarStrokeWidth
+            ? Stroke(dc, highResolution, icon, color)
+            : Stroke(dc, highResolution, icon, color, strokeWidth);
+        if (stroked) {
             const int oldMode = SetStretchBltMode(target, HALFTONE);
             POINT oldOrigin{};
             const BOOL hasOrigin = SetBrushOrgEx(target, 0, 0, &oldOrigin);
@@ -99,6 +116,9 @@ inline void Draw(HDC target, const RECT& rect, Icon icon, COLORREF color) noexce
     if (dc) DeleteDC(dc);
     // Allocation/transfer failure uses exactly the same vector, with no cached
     // state or alternative icon geometry to maintain.
-    if (!painted) Stroke(target, rect, icon, color);
+    if (!painted) {
+        if (strokeWidth == kToolbarStrokeWidth) Stroke(target, rect, icon, color);
+        else Stroke(target, rect, icon, color, strokeWidth);
+    }
 }
 }

@@ -113,7 +113,10 @@ ViewerApp           UI composition/presentation
 ```
 
 Raster C enters this same active workspace with a lightweight `QuickOverlay`
-presentation. Full editor controls are created only by explicit Full entry or
+presentation, without a separate top-right Full Editor promotion button. Quick
+crop shows a small, backed `快速裁切中` hint at the top of the safe viewport;
+the hint derives only from the active Quick crop presentation and retires on exit.
+Quick crop retains the existing commit, cancel and exit handlers. Full editor controls are created only by explicit Full entry or
 promotion. `ViewerApp` owns this discardable presentation choice, Inspector
 scroll and History visibility; none of them replaces Session dirty/history or
 the runtime/save ticket. Promotion reuses the same source, Session and history

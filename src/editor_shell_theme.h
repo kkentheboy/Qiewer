@@ -151,7 +151,9 @@ inline void DrawToolGlyph(HDC target, const RECT& rect, COLORREF color, ToolGlyp
     const int left = (rect.left + rect.right - extent) / 2;
     const int top = (rect.top + rect.bottom - extent) / 2;
     const RECT iconRect{left, top, left + extent, top + extent};
-    qiewer::lucide::Draw(target, iconRect, icon, color);
+    // The external editor shell keeps the stock Lucide stroke; the main
+    // viewer toolbar uses the slightly lighter default Draw overload.
+    qiewer::lucide::Draw(target, iconRect, icon, color, qiewer::lucide::kDefaultStrokeWidth);
 }
 
 struct ButtonVisual {

@@ -95,8 +95,8 @@ if not ("ExtractEmbeddedJpegToBytes(source, embeddedPreview, edge, {}, &embedded
     raise SystemExit("FAIL RAW preview worker must use embedded JPEG then clean LibRaw/WIC without Shell fallback")
 
 for snippet, label in (
-    ("ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate)", "structured IFD JPEG candidate validation"),
-    ("ParseJpegCandidate(bytes, length, position, available, candidate)", "scanned JPEG candidate validation"),
+    ("ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate, shouldCancel)", "structured IFD JPEG candidate validation"),
+    ("ParseJpegCandidate(bytes, length, position, available, candidate, shouldCancel)", "scanned JPEG candidate validation"),
 ):
     if snippet not in worker:
         raise SystemExit(f"FAIL missing {label}")

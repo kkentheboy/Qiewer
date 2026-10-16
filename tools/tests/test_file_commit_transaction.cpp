@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cwchar>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -219,6 +220,51 @@ int RunTransactionParentTest() {
         (L"qiewer_file_commit_test_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
          std::to_wstring(GetTickCount64()));
     std::filesystem::create_directories(root);
+
+    // A first launch has no fallback Undo directory. Absence is an empty
+    // recovery set, not a malformed record that produces a startup warning.
+    const auto absentRecovery = root / L"not-created" / L"Undo";
+    if (!fasticc::FileCommitTransaction::DiscoverRecovery(absentRecovery.wstring()).empty()) {
+        std::fputs("FAIL: absent optional recovery directory produced a record\n", stderr);
+        return 1;
+    }
+    assert(!std::filesystem::exists(absentRecovery));
+    assert(fasticc::FileCommitTransaction::DiscoverRecovery(root.wstring()).empty());
+    const auto nonDirectoryRecovery = root / L"not-a-recovery-directory.bin";
+    WriteBytes(nonDirectoryRecovery, "preserve");
+    const auto nonDirectoryRecords =
+        fasticc::FileCommitTransaction::DiscoverRecovery(nonDirectoryRecovery.wstring());
+    assert(!nonDirectoryRecords.empty());
+    assert(nonDirectoryRecords.front().state == fasticc::FileCommitRecoveryState::Malformed);
+    assert(ReadBytes(nonDirectoryRecovery) == "preserve");
+
+    // Ordinary photo/file counts must not exhaust the recovery-artifact limit
+    // or stop discovery before a real journal in the same large folder.
+    const auto largeFolder = root / L"large-photo-folder";
+    std::filesystem::create_directories(largeFolder);
+    for (unsigned i = 0u; i < 1100u; ++i)
+        WriteBytes(largeFolder / (L"photo-" + std::to_wstring(i) + L".jpg"), "ordinary");
+    if (!fasticc::FileCommitTransaction::DiscoverRecovery(largeFolder.wstring()).empty()) {
+        std::fputs("FAIL: ordinary files exhausted recovery-artifact budget\n", stderr);
+        return 1;
+    }
+    const auto largeJournal = largeFolder / L"retained.journal";
+    WriteBytes(largeJournal, "unknown retained record");
+    const auto largeRecords = fasticc::FileCommitTransaction::DiscoverRecovery(largeFolder.wstring());
+    assert(largeRecords.size() == 1u && largeRecords.front().journalPath == largeJournal.wstring());
+    assert(ReadBytes(largeJournal) == "unknown retained record");
+    const auto largeUndo = largeFolder / L".qiewer_undo";
+    std::filesystem::create_directories(largeUndo);
+    WriteBytes(largeUndo / L"child.journal", "unknown child record");
+    assert(fasticc::FileCommitTransaction::DiscoverRecovery(largeFolder.wstring()).size() == 2u);
+    const auto overflowFolder = root / L"recovery-overflow";
+    std::filesystem::create_directories(overflowFolder);
+    for (unsigned i = 0u; i < 1100u; ++i)
+        WriteBytes(overflowFolder / (std::to_wstring(i) + L".journal"), "retained");
+    const auto overflowRecords = fasticc::FileCommitTransaction::DiscoverRecovery(overflowFolder.wstring());
+    assert(overflowRecords.size() < 1100u && std::any_of(overflowRecords.begin(), overflowRecords.end(),
+        [](const auto& record) { return record.diagnostic.find(L"条目超过上限") != std::wstring::npos; }));
+    assert(std::filesystem::exists(overflowFolder / L"1099.journal"));
 
     const std::filesystem::path source = root / L"source.bin";
     const std::filesystem::path fallbackUndo = root / L"undo";
@@ -1050,6 +1096,120 @@ int RunTransactionParentTest() {
     assert(DeleteFileW(adsPath.c_str()) != FALSE);
     assert(DeleteFileW(adsSource.c_str()) != FALSE);
     assert(DeleteFileW(adsStage.c_str()) != FALSE);
+
+    // Downloaded JPEGs carry Mark-of-the-Web. Preserve its exact opaque bytes
+    // through checkpoint, edited replacement and no-overwrite restoration.
+    for (const auto& zoneBytes : std::vector<std::string>{
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://chatgpt.com/\r\n",
+            std::string{}, std::string("zone\0binary\xff", 12),
+            std::string(1024u * 1024u, 'z')}) {
+        const auto zoneSource = root / L"zone-source.bin";
+        const auto zoneStage = root / L"zone-stage.bin";
+        const auto zoneRestore = root / L"zone-restore.bin";
+        WriteBytes(zoneSource, "download-original");
+        WriteBytes(zoneSource.wstring() + L":Zone.Identifier", zoneBytes);
+        WriteBytes(zoneStage, "download-cropped");
+        const auto zoneIdentity = fasticc::QueryFileIdentity(zoneSource.wstring());
+        const auto zoneMetadata = CaptureOwnerAndDacl(zoneSource);
+        const auto zoneBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+            zoneSource.wstring(), fallbackUndo.wstring(), &zoneIdentity);
+        assert(zoneBackup.Succeeded());
+        assert(ReadBytes(zoneBackup.backupPath) == "download-original");
+        assert(ReadBytes(zoneBackup.backupPath + L":Zone.Identifier") == zoneBytes);
+        const auto zoneStageIdentity = fasticc::QueryFileIdentity(zoneStage.wstring());
+        const auto zoneReplace = fasticc::FileCommitTransaction::ReplaceSource(
+            zoneSource.wstring(), zoneStage.wstring(), &zoneIdentity, true, &zoneStageIdentity);
+        assert(zoneReplace.committed);
+        assert(fasticc::SameFileIdentity(zoneReplace.committedIdentity,
+            fasticc::QueryFileIdentity(zoneSource.wstring())));
+        assert(ReadBytes(zoneSource) == "download-cropped");
+        assert(ReadBytes(zoneSource.wstring() + L":Zone.Identifier") == zoneBytes);
+        assert(CaptureOwnerAndDacl(zoneSource).bytes == zoneMetadata.bytes);
+        const auto restoredZone = fasticc::FileCommitTransaction::RestoreCheckpointNew(
+            zoneBackup.backupPath, zoneRestore.wstring(), zoneBackup.checkpointIdentity);
+        assert(restoredZone.committed);
+        assert(fasticc::SameFileIdentity(restoredZone.committedIdentity,
+            fasticc::QueryFileIdentity(zoneRestore.wstring())));
+        assert(ReadBytes(zoneRestore) == "download-original");
+        assert(ReadBytes(zoneRestore.wstring() + L":Zone.Identifier") == zoneBytes);
+        assert(fasticc::FileCommitTransaction::DeleteUndoCheckpoint(
+            zoneBackup.backupPath, zoneBackup.checkpointIdentity));
+        assert(DeleteFileW(zoneSource.c_str()));
+        assert(DeleteFileW(zoneRestore.c_str()));
+    }
+    const auto heldZoneSource = root / L"held-zone-source.bin";
+    WriteBytes(heldZoneSource, "download");
+    WriteBytes(heldZoneSource.wstring() + L":Zone.Identifier", "zone");
+    HANDLE zoneWriter = CreateFileW((heldZoneSource.wstring() + L":Zone.Identifier").c_str(),
+        GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, 0, nullptr);
+    assert(zoneWriter != INVALID_HANDLE_VALUE);
+    const auto heldZoneBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        heldZoneSource.wstring(), fallbackUndo.wstring());
+    assert(!heldZoneBackup.Succeeded());
+    assert(ReadBytes(heldZoneSource) == "download");
+    assert(ReadBytes(heldZoneSource.wstring() + L":Zone.Identifier") == "zone");
+    assert(CloseHandle(zoneWriter));
+    assert(DeleteFileW(heldZoneSource.c_str()));
+    // Fail after provenance preparation by denying new files in this owned
+    // parent (the existing children retain write access). Cleanup must use
+    // the metadata-updated handle identity returned by the transaction.
+    const auto deniedParent = root / L"zone-journal-denied";
+    std::filesystem::create_directories(deniedParent);
+    const auto deniedSource = deniedParent / L"source.bin";
+    const auto deniedStage = deniedParent / L"stage.bin";
+    WriteBytes(deniedSource, "original");
+    WriteBytes(deniedSource.wstring() + L":Zone.Identifier", "zone");
+    WriteBytes(deniedStage, "prepared");
+    PSECURITY_DESCRIPTOR deniedDescriptor = nullptr;
+    assert(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:P(D;;0x2;;;WD)(A;OICI;FA;;;WD)", SDDL_REVISION_1, &deniedDescriptor, nullptr));
+    BOOL deniedPresent = FALSE, deniedDefaulted = FALSE;
+    PACL deniedDacl = nullptr;
+    assert(GetSecurityDescriptorDacl(deniedDescriptor, &deniedPresent, &deniedDacl, &deniedDefaulted));
+    assert(SetNamedSecurityInfoW(const_cast<LPWSTR>(deniedParent.c_str()), SE_FILE_OBJECT,
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        nullptr, nullptr, deniedDacl, nullptr) == ERROR_SUCCESS);
+    LocalFree(deniedDescriptor);
+    const auto deniedSourceIdentity = fasticc::QueryFileIdentity(deniedSource.wstring());
+    const auto deniedStageIdentity = fasticc::QueryFileIdentity(deniedStage.wstring());
+    const auto deniedReplace = fasticc::FileCommitTransaction::ReplaceSource(
+        deniedSource.wstring(), deniedStage.wstring(), &deniedSourceIdentity, false, &deniedStageIdentity);
+    assert(!deniedReplace.committed && deniedReplace.errorCode == ERROR_ACCESS_DENIED);
+    assert(deniedReplace.recoveryPath.empty());
+    assert(ReadBytes(deniedSource) == "original");
+    assert(ReadBytes(deniedStage.wstring() + L":Zone.Identifier") == "zone");
+    assert(deniedReplace.retainedStagedIdentity.valid);
+    assert(fasticc::FileCommitTransaction::DeleteOwnedFile(
+        deniedStage.wstring(), deniedReplace.retainedStagedIdentity));
+    assert(DeleteFileW(deniedSource.c_str()));
+    // Oversized provenance and mixed unknown ADS still refuse before moving
+    // either file. A conflicting prepared provenance must never be overwritten.
+    for (unsigned variant = 0; variant < 3u; ++variant) {
+        const auto zoneSource = root / L"zone-refused-source.bin";
+        const auto zoneStage = root / L"zone-refused-stage.bin";
+        WriteBytes(zoneSource, "protected-original");
+        WriteBytes(zoneStage, "prepared-output");
+        WriteBytes(zoneSource.wstring() + L":Zone.Identifier",
+            variant == 0u ? std::string(1024u * 1024u + 1u, 'z') : "source-zone");
+        if (variant == 1u) WriteBytes(zoneSource.wstring() + L":unknown", "opaque");
+        if (variant == 2u) WriteBytes(zoneStage.wstring() + L":Zone.Identifier", "other-zone");
+        const auto identity = fasticc::QueryFileIdentity(zoneSource.wstring());
+        if (variant != 2u) {
+            const auto refusedBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+                zoneSource.wstring(), fallbackUndo.wstring(), &identity);
+            assert(!refusedBackup.Succeeded());
+            assert(refusedBackup.backupPath.empty() && refusedBackup.mappingPath.empty());
+        }
+        const auto refusedReplace = fasticc::FileCommitTransaction::ReplaceSource(
+            zoneSource.wstring(), zoneStage.wstring(), &identity, false);
+        assert(!refusedReplace.committed);
+        assert(ReadBytes(zoneSource) == "protected-original");
+        assert(ReadBytes(zoneStage) == "prepared-output");
+        if (variant == 2u) assert(ReadBytes(zoneStage.wstring() + L":Zone.Identifier") == "other-zone");
+        assert(DeleteFileW(zoneSource.c_str()));
+        assert(DeleteFileW(zoneStage.c_str()));
+    }
 
     // A readonly checkpoint is conservatively unsupported by the byte-copy
     // path.  Preserve the source bytes and descriptor and expose the refusal

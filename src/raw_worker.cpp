@@ -1,6 +1,7 @@
 #include "raw_worker.h"
 #include "atomic_file_writer.h"
 #include "diagnostics.h"
+#include "performance_metrics.h"
 #include "raw_core/raw_core_libraw_adapter.h"
 #include "raw_orientation.h"
 #include "raw_white_balance.h"
@@ -44,6 +45,11 @@ constexpr std::size_t kMaximumPreviewBytes = 128u * 1024u * 1024u;
 constexpr std::size_t kMaximumFullRawBytes = 768u * 1024u * 1024u;
 constexpr std::size_t kFastHeadBytes = 48u * 1024u * 1024u;
 constexpr std::size_t kFastTailBytes = 16u * 1024u * 1024u;
+
+bool RawPreviewCancelled(const std::function<bool()>& shouldCancel) noexcept {
+    try { return shouldCancel && shouldCancel(); }
+    catch (...) { return true; }
+}
 
 std::wstring QuoteArgument(const std::wstring& value) {
     std::wstring quoted = L"\"";
@@ -316,8 +322,11 @@ bool ParseJpegCandidate(
     std::size_t length,
     std::size_t offset,
     std::size_t maximumLength,
-    EmbeddedPreviewCandidate& candidate) noexcept {
+    EmbeddedPreviewCandidate& candidate,
+    const std::function<bool()>& shouldCancel = {}) noexcept {
+    ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedCandidate);
     candidate = {};
+    if (RawPreviewCancelled(shouldCancel)) return false;
     if (!bytes || offset > length || maximumLength < 4u || maximumLength > length - offset) return false;
     const BYTE* jpeg = bytes + offset;
     const std::size_t end = maximumLength;
@@ -327,15 +336,23 @@ bool ParseJpegCandidate(
     std::size_t position = 2u;
     BYTE pendingMarker = 0u;
     bool havePendingMarker = false;
+    std::size_t nextCancelPosition = 0u;
 
     while (position < end) {
+        if (RawPreviewCancelled(shouldCancel)) return false;
         BYTE marker = 0u;
         if (havePendingMarker) {
             marker = pendingMarker;
             havePendingMarker = false;
         } else {
             if (position >= end || jpeg[position] != 0xFF) return false;
-            while (position < end && jpeg[position] == 0xFF) ++position;
+            while (position < end && jpeg[position] == 0xFF) {
+                if (position >= nextCancelPosition) {
+                    if (RawPreviewCancelled(shouldCancel)) return false;
+                    nextCancelPosition = position + 64u * 1024u;
+                }
+                ++position;
+            }
             if (position >= end) return false;
             marker = jpeg[position++];
         }
@@ -378,8 +395,22 @@ bool ParseJpegCandidate(
         // inner FFD9 can never terminate the outer preview by accident.
         position += segmentLength;
         while (position < end) {
-            if (jpeg[position++] != 0xFF) continue;
-            while (position < end && jpeg[position] == 0xFF) ++position;
+            if (RawPreviewCancelled(shouldCancel)) return false;
+            const auto chunk = std::min<std::size_t>(end - position, 64u * 1024u);
+            const auto found = static_cast<const BYTE*>(std::memchr(jpeg + position, 0xff, chunk));
+            if (!found) {
+                position += chunk;
+                continue;
+            }
+            position = static_cast<std::size_t>(found - jpeg) + 1u;
+            nextCancelPosition = position + 64u * 1024u;
+            while (position < end && jpeg[position] == 0xFF) {
+                if (position >= nextCancelPosition) {
+                    if (RawPreviewCancelled(shouldCancel)) return false;
+                    nextCancelPosition = position + 64u * 1024u;
+                }
+                ++position;
+            }
             if (position >= end) return false;
             const BYTE entropyMarker = jpeg[position++];
             if (entropyMarker == 0x00 || (entropyMarker >= 0xD0 && entropyMarker <= 0xD7)) {
@@ -501,7 +532,8 @@ void ParseTiffPreviewCandidates(
     std::size_t length,
     std::size_t tiffBase,
     std::vector<EmbeddedPreviewCandidate>& candidates,
-    UINT* containerOrientation) {
+    UINT* containerOrientation,
+    const std::function<bool()>& shouldCancel) {
     if (!bytes || tiffBase > length || length - tiffBase < 8u) return;
     const bool littleEndian = bytes[tiffBase] == 'I' && bytes[tiffBase + 1] == 'I';
     const bool bigEndian = bytes[tiffBase] == 'M' && bytes[tiffBase + 1] == 'M';
@@ -515,6 +547,7 @@ void ParseTiffPreviewCandidates(
     pending.push_back(firstIfd);
     std::vector<std::uint32_t> visited;
     while (!pending.empty() && visited.size() < 64u) {
+        if (RawPreviewCancelled(shouldCancel)) return;
         const std::uint32_t relativeIfd = pending.back();
         pending.pop_back();
         if (relativeIfd == 0 || std::find(visited.begin(), visited.end(), relativeIfd) != visited.end()) continue;
@@ -530,6 +563,7 @@ void ParseTiffPreviewCandidates(
         std::uint32_t jpegOffset = 0;
         std::uint32_t jpegLength = 0;
         for (std::size_t index = 0; index < entryCount; ++index) {
+            if ((index & 63u) == 0u && RawPreviewCancelled(shouldCancel)) return;
             const std::size_t entry = entriesStart + index * 12u;
             std::uint16_t tag = 0;
             std::uint16_t type = 0;
@@ -568,7 +602,7 @@ void ParseTiffPreviewCandidates(
             if (absolute <= length && candidateLength <= length - absolute &&
                 candidateLength >= 2u && bytes[absolute] == 0xFF && bytes[absolute + 1] == 0xD8) {
                 EmbeddedPreviewCandidate candidate{};
-                if (ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate)) {
+                if (ParseJpegCandidate(bytes, length, absolute, candidateLength, candidate, shouldCancel)) {
                     // TIFF tags define the authoritative allocation. Keep that
                     // bounded length even if trailing padding follows the EOI.
                     candidate.length = std::min(candidate.length, candidateLength);
@@ -590,16 +624,18 @@ bool FindStructuredEmbeddedPreview(
     std::size_t length,
     UINT requestedEdge,
     EmbeddedPreviewCandidate& best,
-    UINT* containerOrientation) {
+    UINT* containerOrientation,
+    const std::function<bool()>& shouldCancel) {
     if (!bytes || length < 8u) return false;
     std::vector<EmbeddedPreviewCandidate> candidates;
     const std::size_t headerSearch = std::min<std::size_t>(length, 1024u * 1024u);
     for (std::size_t offset = 0; offset + 8u <= headerSearch; ++offset) {
+        if ((offset & 4095u) == 0u && RawPreviewCancelled(shouldCancel)) return false;
         const bool tiffHeader =
             ((bytes[offset] == 'I' && bytes[offset + 1] == 'I' && bytes[offset + 2] == 42 && bytes[offset + 3] == 0) ||
              (bytes[offset] == 'M' && bytes[offset + 1] == 'M' && bytes[offset + 2] == 0 && bytes[offset + 3] == 42));
         if (!tiffHeader) continue;
-        ParseTiffPreviewCandidates(bytes, length, offset, candidates, containerOrientation);
+        ParseTiffPreviewCandidates(bytes, length, offset, candidates, containerOrientation, shouldCancel);
         offset += 3u;
     }
     for (const auto& candidate : candidates) {
@@ -618,7 +654,7 @@ bool ExtractEmbeddedJpegToBytes(
     output.clear();
     if (actualEdge) *actualEdge = 0u;
     if (containerOrientation) *containerOrientation = 0u;
-    if (shouldCancel && shouldCancel()) return false;
+    if (RawPreviewCancelled(shouldCancel)) return false;
     requestedEdge = requestedEdge == 0u ? 0u : NormalizeRawPreviewEdge(requestedEdge);
     HANDLE file = CreateFileW(
         source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -643,8 +679,21 @@ bool ExtractEmbeddedJpegToBytes(
     }
 
     const std::size_t length = static_cast<std::size_t>(fileSize.QuadPart);
+    struct MappedPreviewScope {
+        const BYTE* bytes;
+        HANDLE mapping;
+        HANDLE file;
+        ~MappedPreviewScope() {
+            UnmapViewOfFile(bytes);
+            CloseHandle(mapping);
+            CloseHandle(file);
+        }
+    } mappedPreview{bytes, mapping, file};
     EmbeddedPreviewCandidate best{};
-    FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best, containerOrientation);
+    {
+        ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedStructured);
+        FindStructuredEmbeddedPreview(bytes, length, requestedEdge, best, containerOrientation, shouldCancel);
+    }
 
     auto enough = [&]() noexcept {
         return requestedEdge != 0u && PreviewDisplayRank(best) >= 3 &&
@@ -655,7 +704,7 @@ bool ExtractEmbeddedJpegToBytes(
         end = std::min(end, length);
         std::size_t position = begin;
         while (position + 1u < end) {
-            if (shouldCancel && shouldCancel()) return;
+            if (RawPreviewCancelled(shouldCancel)) return;
             const std::size_t remaining = end - position - 1u;
             // Bound each SOI search chunk so superseded RAW navigation can stop
             // after at most ~1 MiB of additional demand-paged scanning.
@@ -676,7 +725,7 @@ bool ExtractEmbeddedJpegToBytes(
                 length - position, kMaximumPreviewBytes);
             EmbeddedPreviewCandidate candidate{};
             if (available >= 32u * 1024u &&
-                ParseJpegCandidate(bytes, length, position, available, candidate)) {
+                ParseJpegCandidate(bytes, length, position, available, candidate, shouldCancel)) {
                 if (candidate.length >= 32u * 1024u &&
                     BetterPreviewCandidate(candidate, best, requestedEdge)) {
                     best = candidate;
@@ -693,24 +742,37 @@ bool ExtractEmbeddedJpegToBytes(
     // Only a full-colour structured preview that already satisfies the viewport
     // is authoritative enough to skip the bounded scan. A grayscale DNG preview
     // must not suppress a larger RGB JPEG found later in the container.
-    if (!enough()) scan(0u, std::min(length, kFastHeadBytes));
-    if (!enough() && length > kFastHeadBytes) {
+    if (!RawPreviewCancelled(shouldCancel) && !enough()) {
+        ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedHeadScan);
+        scan(0u, std::min(length, kFastHeadBytes));
+    }
+    if (!RawPreviewCancelled(shouldCancel) && !enough() && length > kFastHeadBytes) {
+        ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedTailScan);
         scan(length > kFastTailBytes ? length - kFastTailBytes : 0u, length);
     }
-    if ((!best.length || !enough()) && length <= 512u * 1024u * 1024u) {
+    if (!RawPreviewCancelled(shouldCancel) && (!best.length || !enough()) && length <= 512u * 1024u * 1024u) {
+        ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedFullScan);
         // Memory mapping is demand-paged. A full scan is reserved for files
         // whose structured/fast scans did not provide a sufficiently large preview.
         scan(0u, length);
     }
 
     bool copied = false;
-    if (!(shouldCancel && shouldCancel()) && best.length > 0u &&
+    if (!RawPreviewCancelled(shouldCancel) && best.length > 0u &&
         best.offset <= length && best.length <= length - best.offset) {
         try {
-            output.assign(bytes + best.offset, bytes + best.offset + best.length);
-            if (actualEdge) *actualEdge = CandidateEdge(best);
-            copied = true;
-            if (fasticc::VerboseDiagnosticsEnabled()) {
+            ScopedPerformanceStage timing(PerformanceStage::RawEmbeddedCopy);
+            output.resize(best.length);
+            std::size_t copiedBytes = 0u;
+            while (copiedBytes < best.length && !RawPreviewCancelled(shouldCancel)) {
+                const auto chunk = std::min<std::size_t>(best.length - copiedBytes, 1024u * 1024u);
+                std::memcpy(output.data() + copiedBytes, bytes + best.offset + copiedBytes, chunk);
+                copiedBytes += chunk;
+            }
+            copied = copiedBytes == best.length && !RawPreviewCancelled(shouldCancel);
+            if (copied && actualEdge) *actualEdge = CandidateEdge(best);
+            if (!copied) output.clear();
+            if (copied && fasticc::VerboseDiagnosticsEnabled()) {
                 fasticc::AppendDiagnosticLogVerbose(
                     L"RAW_CANDIDATE",
                     L"selected " + std::to_wstring(best.width) + L"x" +
@@ -727,12 +789,14 @@ bool ExtractEmbeddedJpegToBytes(
                     L" bytes=" + std::to_wstring(best.length) + L" path=" + source);
             }
         } catch (...) {
+            copied = false;
             output.clear();
         }
     }
-    UnmapViewOfFile(bytes);
-    CloseHandle(mapping);
-    CloseHandle(file);
+    if (!copied) {
+        if (actualEdge) *actualEdge = 0u;
+        if (containerOrientation) *containerOrientation = 0u;
+    }
     return copied;
 }
 

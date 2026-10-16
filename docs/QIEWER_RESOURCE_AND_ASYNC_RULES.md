@@ -11,6 +11,25 @@ path commands. The presentation adapter rounds coordinates after supersampling;
 the caller still owns DPI, button state and placement. SVG compilation is an
 offline development operation, never paint-time I/O or decoder work.
 
+Settings creates and lays out its native shell while the top-level window is
+hidden, then shows the initialized modal window and synchronously completes its
+initial parent/visible-child paint before entering the modal loop. Showing only
+the cards must not leave owner-drawn rows waiting behind other UI messages.
+The Settings HWND uses Windows descendant double buffering so erasure and
+owner-drawn tab/card/row updates do not expose an intermediate partial shell.
+This is OS presentation backing, not another application cache or state owner.
+Provider status is projected
+from the existing asynchronous check; ordinary control population must not
+repeat its registry/provider walk synchronously before first paint. Detection,
+cancellation and dialog teardown remain with the existing Settings owner.
+
+Ordinary toolbar state refresh projects visibility, enabled and checked state.
+When an immediate hidden/shown projection is already settled, it does not repeat
+native-child layout. Startup and actual mode/geometry transitions retain their
+explicit layout paths; command eligibility and source-currentness checks still
+run on each refresh. Verbose NavigationUiTrace samples distinguish toolbar,
+bitmap commit and title work from background image execution.
+
 Ordinary browse-wheel zoom is ViewerApp transform presentation. Inputs separated
 by less than 180 ms retain the first image/screen anchor and accumulate the
 existing target scale; retargeting a running wheel animation retains its QPC
@@ -22,6 +41,52 @@ generation nor owns decoded pixels. Detail requests continue through the existin
 and shutdown work remains retired by those owners.
 
 Status: **Current**.
+
+FileCommitTransaction recovery discovery treats an absent optional Undo directory
+as an empty record set. It preserves diagnostics for access/I/O failures, invalid
+directory types, and malformed or genuine recovery artifacts. Viewer notification
+still follows discovered records; absence alone must not manufacture a startup
+recovery alert. Discovery remains read-only and cannot delete recovery evidence.
+The existing 1024-entry budget counts recovery-artifact candidates, shared across
+the entered directory and its direct Undo child, rather than ordinary photos.
+Filtered journal/map enumeration retains the budget and diagnostics for a real
+overflow; its search handles are closed with FindClose. Large photo folders alone
+must neither manufacture a record nor hide recovery artifacts past a photo cutoff.
+
+The persistent navigation metadata ribbon keeps its phase as ViewerApp-only
+presentation state. It integrates monotonic elapsed time at the current travel
+period instead of recomputing an epoch modulo a changing period. Cadence updates
+first consume elapsed time at the old period; paint catch-up is capped at 250 ms.
+Key release samples and freezes phase while the existing opacity/expansion fades;
+a new motion epoch resets it. Discrete passes still progress once from 0 to 1.
+Expiry and animation-off retirement clear the presentation phase/HUD width state
+and request one complete retained-surface repaint. The last fixed HUD rectangle
+cannot define cleanup coverage when the band has moved or changed width.
+Window deactivation retires this ribbon presentation immediately because key-up
+may go to another HWND; clearing the held key alone must not leave a persistent
+ribbon with an unset release timestamp and unbounded opacity. Normal key-up
+continues to use the existing release fade. Presentation retirement does not
+clear the outstanding exact-target request or its awaiting-new-frame state.
+An outstanding frame also cannot postpone visual expiry and its final repaint;
+request completion and ribbon visibility have independent retirement conditions.
+An active ribbon remains tick-eligible until explicit expiry retirement requests
+the complete cleanup paint. A separate opacity sample cannot stop the ticker
+between its finalizer and refresh and strand the last faint retained frame.
+This state cannot change image generation, target identity or commit eligibility.
+RAW embedded-preview timing uses the existing PerformanceMetrics for structured
+lookup, head/tail/full scan, JPEG candidate parsing and copying. Those counters
+observe execution only and do not decide cancellation, cache or quality policy.
+Structured TIFF traversal and JPEG marker/entropy traversal share the caller's
+cancellation predicate; entropy searches cover at most 64 KiB per cooperative
+check and preview copying checks between 1 MiB chunks. Cancellation clears
+partial bytes and output metadata. These are execution checkpoints, not hard
+wall-clock bounds on demand paging, and do not lower final preview quality.
+Verbose FAST_FEEDBACK_WORK observes generation/session, queue/execution time and
+supersede-to-retirement time without affecting eligibility. Controlled production
+case 27 exercises real Sony preview bytes/orientation, structured-candidate
+cancellation, retry, and oriented WIC EXIF cropping. Its project-local adversarial
+fixture complements the real source sample; the test does not assert monitor
+visibility or reference colour acceptance.
 
 Structured PSD/AI phase diagnostics extend the existing `PerformanceMetrics`
 and `ScopedPerformanceStage`. Their optional event sink is installed by the
@@ -38,6 +103,31 @@ Case 21 uses the PSD owner's existing selection, text-input, confirm, cancel and
 Undo/Redo handlers on a project-local sample copy and checks restoration of the
 original text. It neither saves the source nor asserts screen-visible frames.
 Missing real assets remain unexecuted acceptance items.
+
+RAW/JPEG group browsing defaults off independently of the retained companion
+preference. The complete physical scan remains in the existing folder owner;
+group mode requests that scan without hiding the RAW member. Only one RAW and
+one JPEG with the same directory/stem under the captured PathCasePolicy form a
+group; ambiguous or unknown-policy items remain independent. The projection
+stores indices only and never retains decoded pixels. Group order/representative
+follows first occurrence in the committed sequence. Explorer grouping needs both
+members in its verified bounded window; an unknown window position is not a
+global ordering claim. Prev/Next, replay and boundaries select physical targets
+through the normal save/currentness/load path. Member switching cannot use the
+companion alias/viewport-JPEG shortcut to masquerade as a RAW source. Mode changes
+rescan through the existing authority and preserve the actual current member.
+Changing this setting in Sequence records only a derived folder-projection
+refresh request; after returning to Normal, the existing folder owner rebuilds
+that projection using the current setting (including the legacy companion
+projection when the flag is OFF). It does not replace or change the
+SequenceSession frame catalog/content.
+In this opt-in view, current-member operations use its full-scan identity only;
+the existing old-mode paired confirmation and native-recycle refusal remain.
+
+Opt-in `QIEWER_PROFILE_UI_RESOURCES` plus verbose UI timings observe brush acquisition, metadata HUD, Toast and the
+shared Lucide draw call. These diagnostic scopes are absent when verbose logging
+is disabled. They identify candidates for measurement and do not themselves
+establish user-visible frame improvement or change resource ownership.
 
 ## 1. ResourceBudgetCoordinator is a coordinator, not a cache
 
@@ -87,6 +177,27 @@ cannot commit while navigation awaits a target, a browse key is held, a fast bur
 is active or a folder-order navigation step remains pending. The retained old
 bitmap keeps its Fit/zoom/pan until the target bitmap is uploadable; view reset is
 finalized only at its atomic swap, including cooperative and progressive delivery.
+Normal toolbar rotation and editor affordances project the existing
+CanPresentEditControls policy while a complete old frame is retained. Their
+handlers still require CanMutateImage/CanEnterEdit and matching current-source
+pixels. This avoids native child enable/repaint churn on every navigation
+preparation/commit without granting mutation authority to stale pixels. Settled
+toolbar visibility refreshes do not repeat the same immediate native-child layout.
+During held navigation, the existing coalesced UI feedback tick services an
+already-invalid parent frame with UpdateWindow after advancing feedback. This
+prevents low-priority WM_PAINT starvation under continuous key repeats. The
+tick forces a paint only while the current input lacks its visual ACK or a
+ready target lacks its target ACK. Once EndDraw consumes that ACK, ambient
+ribbon ticks leave native input room to run. A queued key cannot indefinitely
+defer the current target paint, and ticks without a new input/ready target do
+not repeatedly force vsynced paints ahead of native input.
+Target readiness uses the same actual raster/source identity predicate as the
+EndDraw ACK; a permitted recent FastView sample for another logical target
+cannot make ambient ticks repeatedly force that sample's paint.
+With UI animation disabled, a held target awaiting its visual ACK still wakes
+the same ticker for presentation, without enabling the ribbon.
+existing tick interval/coalescing remains the pacing authority; navigation
+handlers do not paint each input, and decoding/currentness checks are unchanged.
 RAW bounded foreground requests use the actual Fit viewport decode edge. A fixed
 2560 edge must not strand a 4K ARW below ViewportReady and thus prevent the shared
 idle Native admission from ever reaching the existing isolated full decoder.
@@ -364,6 +475,18 @@ The normal HWND D2D target may retain prior contents for efficient local UI inva
 Navigation/first-draw telemetry must not mark a new image as displayed until the expected presentation epoch has completed that full paint. This prevents a retained old region plus a newly painted region from being treated as a valid committed frame.
 
 When the thumbnail browser close animation finalizes from the UI ticker, the same state handoff must refresh native toolbar enablement. Invalidating the image viewport is optional for a caller that already schedules a paint; restoring the controls is not.
+Successful atomic detail/native replacement also invokes that same readiness
+handoff, so a selected RAW can finish closing while the animation ticker is
+suspended for an inactive window. It does not bypass pending-target/upgrade checks.
+
+The grid-to-canvas closing transition may retain a selected thumbnail only when
+its existing thumbnail provenance says the pixels are clean. Explorer-cache
+pixels marked alreadyBadged stay valid for the grid, but neither the frozen
+transition bitmap nor its live cache fallback may magnify them into the main
+canvas. Without a clean selected proxy, the transition retains the previous
+complete canvas (or the existing waiting background) until the normal target
+decoder commits. This does not strip/reconstruct image pixels, alter Provider
+badge output, or confer RAW preview authority on a Shell thumbnail.
 
 ## 6.3 Diagnostic-only lifecycle/resource telemetry
 
@@ -784,8 +907,22 @@ Replace/recycle journals identify original, prepared and recovery objects and
 transaction phases. Each phase appends and flushes a complete framed record;
 discovery uses the last complete frame after an interrupted append and checks
 the actual original/prepared/recovery objects before classifying the phase.
-ReplaceSource refuses readonly originals, multiple hardlinks, non-default ADS,
+ReplaceSource refuses readonly originals, multiple hardlinks, unsupported ADS,
 reparse objects, and owner/DACL differences before moving any original object.
+The only supported named stream is `Zone.Identifier` (at most 1 MiB, ordinary
+stream attributes only), retained
+as opaque bytes in checkpoints, edited replacements and restored copies. The
+existing transaction pins its source stream against writers, binds a located
+stream handle to the protected base object's file id before I/O, and copies
+through BackupRead/BackupWrite without security processing or elevated privileges.
+It flushes the staged named stream and verifies exact bytes and stream presence
+before publication; absent, empty and nonempty provenance remain distinct.
+Unknown/mixed streams, oversized provenance, conflicting staged provenance and
+unavailable stream protection fail closed. The staged identity is refreshed
+after metadata preparation before journaling. A failed replacement returns the
+same protected stage's updated identity for ordinary caller cleanup, without
+adopting a fresh pathname occupant or deleting an uncertain recovery object.
+No Session/History owner changes.
 Independent checkpoint/recovery copies apply the same metadata checks before
 copying bytes; unsupported ADS, readonly sources, EFS, multiple links or inherited
 owner/DACL differences refuse safely and retain the source. This avoids presenting
@@ -795,6 +932,11 @@ refusal checks. Time-preserving publication refreshes the same staged handle's
 version after SetFileTime so its journal describes the actual prepared object.
 Codec stream adapters borrow the exact creator handle for writes and native
 pixel verification; they own no Session or publication decision.
+WIC JPEG encoding releases output metadata interfaces as well as the output
+frame/encoder/stream before exact-object ICC normalization reopens the stage.
+Metadata aliases retain the frame stream and otherwise keep its deny-write share
+alive. The creator identity handle remains pinned, normalization still fails
+closed, and source publication/Undo checks retain their existing owner.
 DiscoverRecovery is a bounded read-only scan of the entered
 directory, its direct .qiewer_undo child and the existing fallback Undo location;
 it follows no reparse directory and does not replay mutations. The current folder

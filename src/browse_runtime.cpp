@@ -57,6 +57,62 @@ BrowseNavigationState AdvanceBrowseNavigation(
     return state;
 }
 
+NavigationRibbonPhaseState StartNavigationRibbonPhase(
+    std::uint64_t nowMs) noexcept {
+    NavigationRibbonPhaseState state{};
+    state.lastUpdateMs = nowMs;
+    state.hasLastUpdate = true;
+    return state;
+}
+
+NavigationRibbonPhaseState AdvanceNavigationRibbonPhase(
+    NavigationRibbonPhaseState state,
+    std::uint64_t nowMs,
+    float travelMs,
+    std::uint64_t maxDeltaMs) noexcept {
+    if (!state.hasLastUpdate) {
+        state.lastUpdateMs = nowMs;
+        state.hasLastUpdate = true;
+        return state;
+    }
+
+    const std::uint64_t elapsedMs = nowMs >= state.lastUpdateMs
+        ? nowMs - state.lastUpdateMs : 0u;
+    // Always consume the sample, including a long pause or clock rollback, so
+    // one blocked paint cannot be replayed repeatedly on later frames.
+    state.lastUpdateMs = nowMs;
+    if (elapsedMs == 0u || maxDeltaMs == 0u ||
+        !std::isfinite(travelMs) || travelMs <= 0.0f) {
+        return state;
+    }
+
+    const std::uint64_t boundedDeltaMs = std::min(elapsedMs, maxDeltaMs);
+    double phase = std::isfinite(state.phase) ? state.phase : 0.0;
+    phase -= std::floor(phase);
+    phase += static_cast<double>(boundedDeltaMs) /
+        static_cast<double>(travelMs);
+    phase -= std::floor(phase);
+    if (phase < 0.0) phase += 1.0;
+    state.phase = phase;
+    return state;
+}
+
+float CalculateNavigationRibbonOneShotPhase(
+    std::uint64_t elapsedMs,
+    float travelMs) noexcept {
+    if (!std::isfinite(travelMs) || travelMs <= 0.0f) return 1.0f;
+    return std::clamp(
+        static_cast<float>(static_cast<double>(elapsedMs) /
+            static_cast<double>(travelMs)),
+        0.0f, 1.0f);
+}
+
+float ApplyNavigationRibbonDirection(float phase, int direction) noexcept {
+    if (!std::isfinite(phase)) phase = 0.0f;
+    phase = std::clamp(phase, 0.0f, 1.0f);
+    return direction < 0 ? 1.0f - phase : phase;
+}
+
 std::size_t WrapBrowseIndex(
     std::size_t currentIndex,
     std::size_t itemCount,
