@@ -80,6 +80,8 @@ constexpr UINT_PTR kTimerHiResPreview = 2101;
 constexpr UINT_PTR kTimerColorApply = 2102;
 constexpr UINT_PTR kTimerTreeFilter = 2103;
 constexpr UINT_PTR kTimerLogoLoading = 2104;
+constexpr UINT_PTR kTimerExportCompletion = 2107;
+constexpr UINT kExportCompletionTimerMs = 100;
 
 // Keep Win32 RECT/LONG arithmetic out of STL template deduction. MSVC treats
 // RECT members as LONG while most UI dimensions are int; mixing them in
@@ -254,6 +256,7 @@ struct WorkspaceState {
     ULONGLONG loadingVectorOpenedAt = 0u;
     bool indexingElements = true;
     bool busy = false;
+    bool exportCompletionTimerArmed = false;
     bool syncingControls = false;
     bool syncingTreeSelection = false;
     bool treeFilterActive = false;
@@ -378,11 +381,27 @@ struct WorkspaceState {
     std::size_t historyCursor = 0;
     std::optional<AiElementAdjustment> adjustmentDragStart;
     std::uint64_t adjustmentDragId = 0;
+    std::shared_ptr<detail::AiExportMailbox> exportMailbox =
+        std::make_shared<detail::AiExportMailbox>();
     std::unique_ptr<detail::AiElementWorker> worker;
 };
 
 WorkspaceState* State(HWND hwnd) {
     return reinterpret_cast<WorkspaceState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+}
+
+void StopExportCompletionTimer(WorkspaceState& s) noexcept {
+    if (s.hwnd) KillTimer(s.hwnd, kTimerExportCompletion);
+    s.exportCompletionTimerArmed = false;
+}
+
+bool ArmExportCompletionTimer(WorkspaceState& s) noexcept {
+    if (s.exportCompletionTimerArmed) return true;
+    if (s.closing || !s.hwnd || !IsWindow(s.hwnd) || !s.exportMailbox) return false;
+    if (!SetTimer(s.hwnd, kTimerExportCompletion, kExportCompletionTimerMs, nullptr))
+        return false;
+    s.exportCompletionTimerArmed = true;
+    return true;
 }
 
 void Layout(WorkspaceState& s);
@@ -2550,7 +2569,53 @@ std::uint32_t ExportDpi(const WorkspaceState& s) {
     return index == 2 ? 288u : (index == 1 ? 144u : 72u);
 }
 
-std::optional<std::wstring> SavePngPath(HWND owner, const std::wstring& sourcePath) {
+struct ScopedTargetHandle final {
+    HANDLE value = INVALID_HANDLE_VALUE;
+    ScopedTargetHandle() = default;
+    explicit ScopedTargetHandle(HANDLE handle) noexcept : value(handle) {}
+    ScopedTargetHandle(const ScopedTargetHandle&) = delete;
+    ScopedTargetHandle& operator=(const ScopedTargetHandle&) = delete;
+    ~ScopedTargetHandle() {
+        if (value != INVALID_HANDLE_VALUE && value != nullptr) CloseHandle(value);
+    }
+};
+
+bool CaptureProtectedFileIdentity(
+    const std::wstring& path, fasticc::FileIdentityRecord& identity, DWORD& error,
+    ScopedTargetHandle* retainedHandle = nullptr) {
+    identity = {};
+    error = ERROR_SUCCESS;
+    ScopedTargetHandle file(CreateFileW(
+        path.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    identity = fasticc::QueryFileHandleIdentity(file.value);
+    if (!identity.valid || !identity.hasStableFileId) {
+        error = ERROR_INVALID_DATA;
+        identity = {};
+        return false;
+    }
+    if (retainedHandle) {
+        retainedHandle->value = file.value;
+        file.value = INVALID_HANDLE_VALUE;
+    }
+    return true;
+}
+
+bool SamePhysicalFileObject(
+    const fasticc::FileIdentityRecord& left,
+    const fasticc::FileIdentityRecord& right) noexcept {
+    return left.valid && right.valid && left.hasStableFileId && right.hasStableFileId &&
+        left.volumeSerialNumber == right.volumeSerialNumber &&
+        left.fileIndex == right.fileIndex;
+}
+
+std::optional<detail::AiExportTarget> SavePngPath(
+    HWND owner, const std::wstring& sourcePath) {
     std::vector<wchar_t> buffer(32768, L'\0');
     std::wstring initial = (std::filesystem::path(sourcePath).parent_path() /
         (std::filesystem::path(sourcePath).stem().wstring() + L"_元素.png")).wstring();
@@ -2558,10 +2623,50 @@ std::optional<std::wstring> SavePngPath(HWND owner, const std::wstring& sourcePa
     OPENFILENAMEW ofn{}; ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = owner;
     ofn.lpstrFile = buffer.data(); ofn.nMaxFile = static_cast<DWORD>(buffer.size());
     ofn.lpstrFilter = L"PNG 图片 (*.png)\0*.png\0\0"; ofn.lpstrDefExt = L"png";
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    // The common dialog's overwrite prompt has no object identity.  Capture
+    // and briefly protect the selected object below, then ask the explicit
+    // confirmation that travels with its expected identity to the worker.
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     ofn.lpstrTitle = L"导出 AI 元素";
     if (!GetSaveFileNameW(&ofn)) return std::nullopt;
-    return std::wstring(buffer.data());
+
+    detail::AiExportTarget target;
+    target.destination = std::wstring(buffer.data());
+    ScopedTargetHandle protectedTarget;
+    fasticc::FileIdentityRecord existingIdentity;
+    DWORD existingError = ERROR_SUCCESS;
+    if (!CaptureProtectedFileIdentity(
+        target.destination, existingIdentity, existingError, &protectedTarget)) {
+        if (existingError == ERROR_FILE_NOT_FOUND || existingError == ERROR_PATH_NOT_FOUND) {
+            // No object was present at authorization time.  PublishNew will
+            // refuse a later occupant rather than silently replacing it.
+            return target;
+        }
+        MessageBoxW(owner, L"无法确认导出目标的对象身份，已取消导出。",
+            L"导出 AI 元素", MB_OK | MB_ICONWARNING);
+        return std::nullopt;
+    }
+
+    fasticc::FileIdentityRecord sourceIdentity;
+    DWORD sourceError = ERROR_SUCCESS;
+    if (!CaptureProtectedFileIdentity(sourcePath, sourceIdentity, sourceError)) {
+        MessageBoxW(owner, L"无法确认 AI 源文件身份，已取消覆盖。",
+            L"导出 AI 元素", MB_OK | MB_ICONWARNING);
+        return std::nullopt;
+    }
+    if (SamePhysicalFileObject(sourceIdentity, existingIdentity)) {
+        MessageBoxW(owner, L"导出目标与当前 AI 源文件是同一个文件，已拒绝覆盖。",
+            L"导出 AI 元素", MB_OK | MB_ICONWARNING);
+        return std::nullopt;
+    }
+
+    const std::wstring prompt = L"目标文件已存在：\n\n" + target.destination +
+        L"\n\n确认覆盖当前已核验的目标对象吗？";
+    if (MessageBoxW(owner, prompt.c_str(), L"覆盖导出目标",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return std::nullopt;
+    target.expectedIdentity = existingIdentity;
+    target.allowReplace = true;
+    return target;
 }
 
 std::optional<std::wstring> ChooseFolder(HWND owner) {
@@ -2586,13 +2691,21 @@ void BeginExportIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
         if (choice == IDCANCEL) return;
         if (choice == IDNO) {
             auto folder = ChooseFolder(s.hwnd); if (!folder) return;
+            if (!ArmExportCompletionTimer(s)) {
+                SetStatus(s, L"无法建立导出结果回收定时器，已取消导出");
+                return;
+            }
             s.busy = true; SetStatus(s, L"正在分别导出元素…"); UpdateButtons(s);
             s.worker->ExportSeparate(s.pageIndex, std::move(ids), dpi, *folder); return;
         }
     }
-    auto path = SavePngPath(s.hwnd, s.path); if (!path) return;
+    auto target = SavePngPath(s.hwnd, s.path); if (!target) return;
+    if (!ArmExportCompletionTimer(s)) {
+        SetStatus(s, L"无法建立导出结果回收定时器，已取消导出");
+        return;
+    }
     s.busy = true; SetStatus(s, L"正在导出透明 PNG…"); UpdateButtons(s);
-    s.worker->ExportMerged(s.pageIndex, std::move(ids), dpi, *path);
+    s.worker->ExportMerged(s.pageIndex, std::move(ids), dpi, std::move(*target));
 }
 
 void BeginExport(WorkspaceState& s) {
@@ -2611,6 +2724,10 @@ void BeginExportGroupChildren(WorkspaceState& s) {
     }
     auto folder = ChooseFolder(s.hwnd);
     if (!folder) return;
+    if (!ArmExportCompletionTimer(s)) {
+        SetStatus(s, L"无法建立导出结果回收定时器，已取消导出");
+        return;
+    }
     s.busy = true;
     SetStatus(s, L"正在分别导出组内子元素…");
     UpdateButtons(s);
@@ -2620,6 +2737,10 @@ void BeginExportGroupChildren(WorkspaceState& s) {
 void BeginPhotoshop(WorkspaceState& s) {
     FlushPendingColorEdit(s);
     if (!s.worker || s.selection.empty() || s.busy) return;
+    if (!ArmExportCompletionTimer(s)) {
+        SetStatus(s, L"无法建立导出结果回收定时器，已取消发送");
+        return;
+    }
     s.busy = true; SetStatus(s, L"正在准备 300 DPI 元素并发送 Photoshop…"); UpdateButtons(s);
     s.worker->PreparePhotoshop(s.pageIndex, s.selection, 300u);
 }
@@ -2750,6 +2871,28 @@ void ToggleTreeVisibility(WorkspaceState& s, HTREEITEM item) {
     RequestPreview(s);
 }
 
+detail::AiExportMailbox::Id ExportResultId(LPARAM value) noexcept {
+    return static_cast<detail::AiExportMailbox::Id>(static_cast<std::uintptr_t>(value));
+}
+
+void DiagnoseClosedExportResult(const detail::AiExportResult& result) noexcept {
+    try {
+        std::wstring context = AiMetricContext(result.sessionGeneration, L"closed_export");
+        context += L" temp=" + result.tempDirectory;
+        for (const auto& path : result.paths) context += L" path=" + path;
+        for (const auto& path : result.retainedPaths) context += L" retained=" + path;
+        if (!result.error.empty()) context += L" error=" + result.error;
+        if (!result.warning.empty()) context += L" warning=" + result.warning;
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::AiResultReceive, context, L"closed_transport");
+    } catch (...) {
+    }
+}
+
+void DiscardClosedExportResult(std::unique_ptr<detail::AiExportResult> result) noexcept {
+    if (result) DiagnoseClosedExportResult(*result);
+}
+
 void DiscardWorkerResult(UINT message, LPARAM lParam) noexcept {
     switch (message) {
         case detail::kMessageAiOpenReady:
@@ -2757,9 +2900,6 @@ void DiscardWorkerResult(UINT message, LPARAM lParam) noexcept {
             break;
         case detail::kMessageAiPreviewReady:
             delete reinterpret_cast<detail::AiPreviewResult*>(lParam);
-            break;
-        case detail::kMessageAiExportReady:
-            delete reinterpret_cast<detail::AiExportResult*>(lParam);
             break;
         case detail::kMessageAiIndexReady:
             delete reinterpret_cast<detail::AiIndexResult*>(lParam);
@@ -2774,21 +2914,103 @@ void DiscardWorkerResult(UINT message, LPARAM lParam) noexcept {
 
 void DrainPostedWorkerResults(HWND hwnd) {
     MSG msg{};
+    auto* state = State(hwnd);
     while (PeekMessageW(&msg, hwnd, detail::kMessageAiOpenReady, detail::kMessageAiTransformReady, PM_REMOVE)) {
-        DiscardWorkerResult(msg.message, msg.lParam);
+        if (msg.message == detail::kMessageAiExportReady) {
+            auto result = state && state->exportMailbox
+                ? state->exportMailbox->Take(ExportResultId(msg.lParam)) : nullptr;
+            DiscardClosedExportResult(std::move(result));
+        } else {
+            DiscardWorkerResult(msg.message, msg.lParam);
+        }
+    }
+}
+
+void CloseAiExportTransport(WorkspaceState& s) noexcept {
+    StopExportCompletionTimer(s);
+    if (!s.exportMailbox) return;
+    try {
+        auto retained = s.exportMailbox->CloseAndTake();
+        for (auto& entry : retained) DiscardClosedExportResult(std::move(entry.second));
+    } catch (...) {
     }
 }
 
 void StopWorkerForClose(WorkspaceState& s) {
     auto worker = std::move(s.worker);
-    if (!worker) return;
-    // Detach under the worker's post mutex before draining the UI queue. This
-    // makes the queued-pointer ownership boundary explicit: after this point
-    // no result can target the closing HWND, while already-posted results are
-    // reclaimed on the UI thread.
-    worker->DetachTarget();
-    DrainPostedWorkerResults(s.hwnd);
-    std::thread([worker = std::move(worker)]() mutable { worker->Stop(); }).detach();
+    if (worker) {
+        // Detach under the worker's post mutex before draining the UI queue. This
+        // makes the scalar transport ownership boundary explicit: after this
+        // point no result can target the closing HWND, while already-posted
+        // results are reclaimed from the mailbox on the UI thread.
+        worker->DetachTarget();
+    }
+    if (s.hwnd) DrainPostedWorkerResults(s.hwnd);
+    CloseAiExportTransport(s);
+    if (worker) std::thread([worker = std::move(worker)]() mutable { worker->Stop(); }).detach();
+}
+
+void HandleAiExportPayload(
+    WorkspaceState& s, std::unique_ptr<detail::AiExportResult> result) {
+    StopExportCompletionTimer(s);
+    const std::uint64_t resultSession = result ? result->sessionGeneration : s.generation;
+    const std::wstring receiveContext = AiMetricContextAppend(
+        AiMetricContext(resultSession, L"receive_export"), s.generation);
+    fasticc::ScopedPerformanceStage receiveTiming(
+        fasticc::PerformanceStage::AiResultReceive, receiveContext);
+    if (!result) {
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+        s.busy = false;
+        SetStatus(s, L"导出结果消息无效；已完成文件保留，请检查目标文件夹");
+        UpdateButtons(s);
+        return;
+    }
+    if (result->sessionGeneration != s.generation) {
+        fasticc::PerformanceMetrics::Global().EmitEvent(
+            fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
+        s.busy = false;
+        UpdateButtons(s);
+        return;
+    }
+    fasticc::PerformanceMetrics::Global().EmitEvent(
+        fasticc::PerformanceStage::AiResultReceive, receiveContext,
+        result->error.empty() ? L"success" : L"failure");
+    s.busy = false;
+    UpdateButtons(s);
+    if (!result->error.empty()) {
+        std::wstring status = result->error;
+        if (!result->paths.empty()) {
+            status += L" · 已保留已发布文件 " +
+                std::to_wstring(result->paths.size()) + L" 个";
+        }
+        if (!result->warning.empty()) status += L" · " + result->warning;
+        SetStatus(s, status);
+        return;
+    }
+    if (result->photoshop) {
+        auto request = std::make_unique<PhotoshopSendRequest>();
+        request->generation = s.generation; request->sourcePath = s.path;
+        request->tempDirectory = std::move(result->tempDirectory);
+        request->paths = std::move(result->paths);
+        if (!request->paths.empty() && PostMessageW(s.parent, kMessageAiSendToPhotoshop,
+            static_cast<WPARAM>(s.generation), reinterpret_cast<LPARAM>(request.get()))) {
+            request.release();
+            SetStatus(s, result->warning.empty()
+                ? L"已交给 Photoshop 启动链"
+                : L"已交给 Photoshop 启动链 · " + result->warning);
+        } else {
+            std::wstring status = L"无法发送到 Photoshop；暂存目录已保留：" +
+                request->tempDirectory;
+            if (!result->warning.empty()) status += L" · " + result->warning;
+            SetStatus(s, status);
+        }
+    } else {
+        std::wstring status = L"已导出 " +
+            std::to_wstring(result->paths.size()) + L" 个文件";
+        if (!result->warning.empty()) status += L" · " + result->warning;
+        SetStatus(s, status);
+    }
 }
 
 void SetHoveredOwnerDrawButton(WorkspaceState& s, HWND button) noexcept;
@@ -3097,7 +3319,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                        message == detail::kMessageAiExportReady ||
                        message == detail::kMessageAiIndexReady ||
                        message == detail::kMessageAiTransformReady)) {
-        DiscardWorkerResult(message, lParam);
+        if (message == detail::kMessageAiExportReady) {
+            auto result = s->exportMailbox
+                ? s->exportMailbox->Take(ExportResultId(lParam)) : nullptr;
+            DiscardClosedExportResult(std::move(result));
+        } else {
+            DiscardWorkerResult(message, lParam);
+        }
         return 0;
     }
     if (s->closing && message != WM_PAINT && message != WM_ERASEBKGND &&
@@ -3112,7 +3340,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             RecreateUiFont(*s);
             CreateControls(*s); Layout(*s);
             try {
-                s->worker = std::make_unique<detail::AiElementWorker>(hwnd, s->generation);
+                s->worker = std::make_unique<detail::AiElementWorker>(
+                    hwnd, s->generation, s->exportMailbox);
                 s->worker->Open(s->path, InitialPreviewEdge(*s));
                 SetTimer(hwnd, kTimerLogoLoading, 60, nullptr);
             } catch (...) {
@@ -3142,6 +3371,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     return 0;
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kTimerExportCompletion) {
+                if (s->worker && s->worker->ConsumeExportTerminalFallback()) {
+                    HandleAiExportPayload(*s, nullptr);
+                    return 0;
+                }
+                if (s->exportMailbox) {
+                    if (auto result = s->exportMailbox->TakeOldest()) {
+                        HandleAiExportPayload(*s, std::move(result));
+                    }
+                }
                 return 0;
             }
             if (s->closing) return 0;
@@ -3730,38 +3971,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case detail::kMessageAiExportReady: {
-            std::unique_ptr<detail::AiExportResult> result(reinterpret_cast<detail::AiExportResult*>(lParam));
-            const std::uint64_t resultSession = result ? result->sessionGeneration : s->generation;
-            const std::wstring receiveContext = AiMetricContextAppend(
-                AiMetricContext(resultSession, L"receive_export"), s->generation);
-            fasticc::ScopedPerformanceStage receiveTiming(
-                fasticc::PerformanceStage::AiResultReceive, receiveContext);
+            const auto id = ExportResultId(lParam);
+            if (id == 0u) {
+                HandleAiExportPayload(*s, nullptr);
+                return 0;
+            }
+            auto result = s->exportMailbox ? s->exportMailbox->Take(id) : nullptr;
             if (!result) {
                 fasticc::PerformanceMetrics::Global().EmitEvent(
-                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_null");
+                    fasticc::PerformanceStage::AiResultReceive,
+                    AiMetricContext(s->generation, L"receive_export"), L"discard_duplicate");
                 return 0;
             }
-            if (result->sessionGeneration != s->generation) {
-                fasticc::PerformanceMetrics::Global().EmitEvent(
-                    fasticc::PerformanceStage::AiResultReceive, receiveContext, L"discard_stale");
-                return 0;
-            }
-            fasticc::PerformanceMetrics::Global().EmitEvent(
-                fasticc::PerformanceStage::AiResultReceive, receiveContext,
-                result->error.empty() ? L"success" : L"failure");
-            s->busy = false; UpdateButtons(*s);
-            if (!result->error.empty()) { SetStatus(*s, result->error); return 0; }
-            if (result->photoshop) {
-                auto request = std::make_unique<PhotoshopSendRequest>();
-                request->generation = s->generation; request->sourcePath = s->path;
-                request->tempDirectory = std::move(result->tempDirectory); request->paths = std::move(result->paths);
-                if (!request->paths.empty() && PostMessageW(s->parent, kMessageAiSendToPhotoshop,
-                    static_cast<WPARAM>(s->generation), reinterpret_cast<LPARAM>(request.get()))) {
-                    request.release(); SetStatus(*s, L"已交给 Photoshop 启动链");
-                } else SetStatus(*s, L"无法发送到 Photoshop");
-            } else {
-                SetStatus(*s, L"已导出 " + std::to_wstring(result->paths.size()) + L" 个文件");
-            }
+            HandleAiExportPayload(*s, std::move(result));
             return 0;
         }
         case detail::kMessageAiTransformReady: {

@@ -79,13 +79,22 @@ struct FileCommitRecoveryRecord {
 
 struct FileCommitPublishResult {
     bool committed = false;
+    // The no-overwrite rename succeeded, but the post-rename handle identity
+    // could not be confirmed. The destination is therefore already occupied
+    // by this publication, while the caller must not treat the result as a
+    // clean success or retry it automatically.
+    bool publicationUnknown = false;
     // Durable recovery object when the publication or cleanup was uncertain.
+    // A post-rename identity ambiguity is represented by publicationUnknown
+    // and committedPath instead; the final destination is never a recovery
+    // cleanup path.
     std::wstring recoveryPath;
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
     FileIdentityRecord committedIdentity{};
     // Same protected staged object after transaction-owned metadata changes.
-    // Failure cleanup may use this version only when recoveryPath is empty;
+    // Failure cleanup may use this version only when recoveryPath is empty
+    // and publicationUnknown is false;
     // a freshly queried mutable pathname is never cleanup authority.
     FileIdentityRecord retainedStagedIdentity{};
     std::wstring error;

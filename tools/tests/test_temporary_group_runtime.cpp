@@ -225,6 +225,32 @@ int main() {
         merged.state.paths == std::vector<std::wstring>{L"second", L"third"},
         "successive instance mutations must not discard each other");
 
+    // Reproduce failed copy + shutdown with a competing destination. A failed
+    // no-overwrite copy never grants cleanup authority over that destination.
+    const fs::path copySource = storeRoot / L"export-source.bin";
+    const fs::path occupied = storeRoot / L"export-occupied.bin";
+    const fs::path copied = storeRoot / L"export-success.bin";
+    { std::ofstream file(copySource, std::ios::binary); file << "source"; }
+    { std::ofstream file(occupied, std::ios::binary); file << "competitor"; }
+    const auto readBytes = [](const fs::path& path) {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+    const auto occupiedIdentity = fasticc::QueryFileIdentity(occupied.wstring(), false);
+    std::atomic_bool cancelled{true};
+    Check(!fasticc::CopyTemporaryGroupFileCancelable(copySource.wstring(), occupied.wstring(), cancelled),
+        "shutdown copy to occupied destination must fail");
+    Check(readBytes(occupied) == "competitor" && fasticc::SameFileIdentity(occupiedIdentity,
+        fasticc::QueryFileIdentity(occupied.wstring(), false)), "failed shutdown copy must preserve competitor object");
+    cancelled.store(false);
+    Check(fasticc::CopyTemporaryGroupFileCancelable(copySource.wstring(), copied.wstring(), cancelled),
+        "normal copy must succeed");
+    cancelled.store(true);
+    Check(readBytes(copied) == "source", "later cancellation must retain completed output");
+    const fs::path cancelledTarget = storeRoot / L"export-cancelled.bin";
+    Check(!fasticc::CopyTemporaryGroupFileCancelable(copySource.wstring(), cancelledTarget.wstring(), cancelled),
+        "progress cancellation must stop copy");
+    Check(!fs::exists(cancelledTarget), "CopyFileEx must remove its own cancelled partial copy");
     fs::remove_all(storeRoot, error);
 
     std::cout << "PASS: temporary group runtime behavior\n";

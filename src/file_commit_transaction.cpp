@@ -585,6 +585,23 @@ bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
     return true;
 }
 
+bool ControlledGuiTestEnabled() noexcept {
+    wchar_t controlled[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_CONTROLLED_GUI_TEST", controlled,
+        static_cast<DWORD>(std::size(controlled)));
+    return length == 1u && controlled[0] == L'1';
+}
+
+bool FailPublishNewPostIdentityForControlledTest() noexcept {
+    if (!ControlledGuiTestEnabled()) return false;
+    wchar_t enabled[8]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"QIEWER_TEST_PUBLISH_NEW_POST_IDENTITY_FAILURE", enabled,
+        static_cast<DWORD>(std::size(enabled)));
+    return length == 1u && enabled[0] == L'1';
+}
+
 // Controlled production-route evidence may hold the commit after the original
 // object has been moved, so a close request can be observed while the durable
 // journal and the transaction lease are both live.  This seam is inert unless
@@ -592,12 +609,7 @@ bool ValidateReplaceMetadata(HANDLE original, HANDLE staged, DWORD& error) {
 // external test before the worker starts.  It is deliberately bounded so an
 // environment value cannot turn a normal commit into an unbounded wait.
 void DelayAfterOriginalMovedForControlledTest() noexcept {
-    wchar_t controlled[8]{};
-    const DWORD controlledLength = GetEnvironmentVariableW(
-        L"QIEWER_CONTROLLED_GUI_TEST", controlled,
-        static_cast<DWORD>(std::size(controlled)));
-    if (controlledLength == 0u || controlledLength >= std::size(controlled) ||
-        controlled[0] != L'1') return;
+    if (!ControlledGuiTestEnabled()) return;
 
     wchar_t eventName[256]{};
     const DWORD eventLength = GetEnvironmentVariableW(
@@ -2331,10 +2343,22 @@ FileCommitPublishResult FileCommitTransaction::PublishNew(
         result.error = Win32ErrorText(L"目标无法无覆盖发布：", error);
         return result;
     }
+    // The destination has become the published name as soon as the handle
+    // rename succeeds. Preserve it before the confirmation query so callers
+    // can explain where to inspect an ambiguous result without treating it as
+    // a recovery object or cleanup authority.
+    result.committedPath = destination;
+    if (FailPublishNewPostIdentityForControlledTest()) {
+        result.publicationUnknown = true;
+        result.errorCode = ERROR_INVALID_DATA;
+        result.error = L"发布操作已经返回，但提交对象身份未确认；最终路径：" + destination;
+        return result;
+    }
     const FileIdentityRecord committed = QueryFileHandleIdentity(stage.value);
     if (!SameStableFileObject(before, committed)) {
+        result.publicationUnknown = true;
         result.errorCode = ERROR_INVALID_DATA;
-        result.error = L"发布操作已经返回，但提交对象身份未确认；不得按路径回滚。";
+        result.error = L"发布操作已经返回，但提交对象身份未确认；最终路径：" + destination;
         return result;
     }
     result.committed = true;

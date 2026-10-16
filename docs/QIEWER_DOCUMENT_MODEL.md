@@ -141,6 +141,13 @@ with cubic ease-out over 280 ms; native children honor the host animation settin
 Dirty exit uses the existing raster/PSD save, discard and cancel paths. AI exposes
 selection export rather than source-document save, so Esc/close explains that
 unexported editing operations will be lost and defaults to continuing editing.
+AI PNG export encodes through a CREATE_NEW creator-handle stream and verifies
+that same staged object before publication. New outputs cannot overwrite an
+occupant. Explicit replacement carries the target identity captured before user
+confirmation into the existing FileCommitTransaction metadata/recovery protocol;
+the current AI source object and its aliases are never replacement targets.
+Successful items stay published on a later error/cancellation, and retained
+stage/recovery paths remain diagnostics of the existing AI owner.
 An unconfirmed PSD text draft is retained when Esc opens its close warning.
 When the existing PSD/PSB decoder uses the embedded-thumbnail fallback, the
 Inspector discloses its limited resolution. This is preview provenance, not

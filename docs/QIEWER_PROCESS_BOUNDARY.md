@@ -144,17 +144,24 @@ latency. OCR uses the local engine and cancels during PDF preparation.
 The PNG Stage 3 entry has no PDF branch. The standalone facade test remains the
 executing, timeout, reset and cleanup evidence for both backends.
 
-PDF PNG export is a two-step transaction in both backends. The in-process
-backend writes the rendered stream to a request-owned sibling created with
-`CREATE_NEW`, flushes it, and publishes it with `MoveFileExW` only after the
-complete stream is present. The worker receives a request-specific envelope
-sibling, uses a deterministic inner sibling for the same backend transaction,
-then moves the completed envelope to the caller's final path. On cancellation,
-timeout, crash, render failure or shutdown the host deletes only those two
-request-derived siblings after transport reset; it never deletes or truncates
-the existing final file. A successful multi-page export may retain already
-committed earlier pages while the cancelled request's later page remains
-untouched.
+PDF PNG export creates its inner sibling with `CREATE_NEW`, writes and flushes
+through that creator handle, and captures the completed object's identity before
+closing it. `FileCommitTransaction::PublishNew` verifies that identity and
+publishes without replacing a destination. The worker carries the actual inner
+publication identity into the second envelope-to-final `PublishNew`; a fresh
+query of the envelope pathname cannot authorize that second commit.
+Normal backend failure cleans through the held creator handle. After worker
+termination the host lacks creator evidence and retains unknown siblings with
+diagnostics; a request-derived name alone cannot authorize deletion.
+
+Export transport failure is publication-ambiguous, so neither the client retry
+macro nor the proxy's in-process fallback replays that file request. A disabled
+worker may still select the in-process backend before export admission.
+The user export caller chooses new names, submits pages individually and retains
+the actual successful paths/counts. Candidate selection is only a naming hint;
+the transaction refuses a concurrent occupant. Already committed pages survive
+cancellation, stale UI completion and close. Photoshop outputs also retain
+unknown objects rather than recursively cleaning a directory by name or age.
 
 ## 7. AI PDFium is a separate boundary
 
@@ -193,9 +200,9 @@ On pipe break/worker exit:
 - a later request may recreate the worker;
 - old results remain unable to commit because Host generation/path/page checks still apply.
 
-The same rule applies to export files: transport failure is a failed request,
-not permission to publish a partial raster. The host cleanup path is keyed by
-the request envelope and never scans or wildcard-deletes the output directory.
+The same rule applies to export files: transport failure may hide a completed
+publication and does not authorize replay or pathname rollback. The request
+envelope is diagnostic context, never ownership evidence for host cleanup.
 
 ## 10. Shutdown
 

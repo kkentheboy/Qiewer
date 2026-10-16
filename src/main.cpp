@@ -1527,6 +1527,7 @@ struct TemporaryGroupExportAsyncResult {
     std::size_t requested = 0u;
     std::size_t exported = 0u;
     std::size_t failed = 0u;
+    std::size_t cancelled = 0u;
     std::wstring destination;
 };
 
@@ -7344,6 +7345,9 @@ public:
         DrainEditorDetectionCompletions(true);
         splitDetectionMailbox_.Close();
         splitExportMailbox_.Close();
+        temporaryGroupExportMailbox_.Close();
+        pdfExportMailbox_.Close();
+        aiPhotoshopMailbox_.Close();
         if (!compressionPendingTemporaryPath_.empty()) {
             compressionPendingTemporaryPath_.clear();
         }
@@ -8923,8 +8927,8 @@ private:
                 if (auto result = splitExportMailbox_.Take(static_cast<std::uintptr_t>(lParam))) HandleSplitExportReady(result.release());
                 return 0;
             case kMessageTemporaryGroupExportReady:
-                HandleTemporaryGroupExportReady(
-                    reinterpret_cast<TemporaryGroupExportAsyncResult*>(lParam));
+                if (auto result = temporaryGroupExportMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
+                    HandleTemporaryGroupExportReady(result.release());
                 return 0;
             case kMessageCompressionReady:
                 if (auto result = compressionMailbox_.Take(static_cast<std::uintptr_t>(lParam))) {
@@ -8963,7 +8967,10 @@ private:
                     reinterpret_cast<fasticc::AdvancedPreviewHost::Completion*>(lParam));
                 return 0;
             case kMessagePdfReady:
-                HandlePdfReady(reinterpret_cast<PdfAsyncResult*>(lParam), wParam != 0u);
+                if (wParam == 2u) {
+                    if (auto result = pdfExportMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
+                        HandlePdfReady(result.release());
+                } else HandlePdfReady(reinterpret_cast<PdfAsyncResult*>(lParam), wParam != 0u);
                 return 0;
             case kMessageEditWorkspacePrepared:
                 HandleEditWorkspacePrepared(reinterpret_cast<EditWorkspacePreparedResult*>(lParam));
@@ -9584,7 +9591,8 @@ private:
                 return 0;
 
             case kMessageAiPhotoshopReady:
-                HandleAiPhotoshopReady(reinterpret_cast<AiPhotoshopAsyncResult*>(lParam));
+                if (auto result = aiPhotoshopMailbox_.Take(static_cast<std::uintptr_t>(lParam)))
+                    HandleAiPhotoshopReady(result.release());
                 return 0;
 
             case qiewer::aiedit::kMessageAiEditClosed:
@@ -13167,6 +13175,13 @@ private:
         }
         settingsSavePending_ = false;
         if (!fasticc::SaveSettings(settings_)) {
+            if (!fasticc::SettingsSaveCanRetry()) {
+                const std::wstring inspection = fasticc::SettingsSaveInspectionPath();
+                ShowToast(inspection.empty()
+                    ? L"设置保存失败，已停止本次自动重试，请检查：" + fasticc::SettingsFilePath()
+                    : L"设置提交结果待检查，已停止自动重试：" + inspection, 3600u);
+                return;
+            }
             // Cross-process contention must never stall the UI. SaveSettings uses
             // a zero-wait named mutex; retry after a quiet interval instead.
             settingsSavePending_ = true;
@@ -16752,33 +16767,6 @@ void RefreshUiFeedbackTicker() {
         return !folder.empty();
     }
 
-    struct TemporaryGroupCopyCancellation {
-        const std::atomic_bool* shuttingDown = nullptr;
-    };
-
-    static DWORD CALLBACK TemporaryGroupCopyProgress(
-        LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
-        DWORD, DWORD, HANDLE, HANDLE, LPVOID context) noexcept {
-        const auto* cancellation = static_cast<const TemporaryGroupCopyCancellation*>(context);
-        return cancellation && cancellation->shuttingDown &&
-            cancellation->shuttingDown->load(std::memory_order_acquire)
-            ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
-    }
-
-    bool CopyTemporaryGroupFileCancelable(
-        const std::wstring& source, const std::wstring& target) const noexcept {
-        TemporaryGroupCopyCancellation cancellation{&shuttingDown_};
-        const BOOL copied = CopyFileExW(
-            source.c_str(), target.c_str(), TemporaryGroupCopyProgress,
-            &cancellation, nullptr, COPY_FILE_FAIL_IF_EXISTS);
-        if (!copied && shuttingDown_.load(std::memory_order_acquire)) {
-            // PROGRESS_CANCEL normally removes the destination. Delete again as
-            // a defensive cleanup for providers/filesystems with unusual semantics.
-            DeleteFileW(target.c_str());
-        }
-        return copied != FALSE;
-    }
-
     static std::wstring UniqueTemporaryGroupExportPath(
         const std::wstring& destinationFolder,
         const std::wstring& sourcePath) {
@@ -16806,6 +16794,10 @@ void RefreshUiFeedbackTicker() {
         }
         std::wstring destination;
         if (!PickTemporaryGroupExportFolder(destination)) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动收藏夹导出结果通知");
+            return;
+        }
         const std::vector<std::wstring> paths = temporaryGroupRuntime_.State().paths;
         ReapAuxiliaryThreads();
         temporaryGroupExportBusy_ = true;
@@ -16829,18 +16821,21 @@ void RefreshUiFeedbackTicker() {
                         ++result->failed;
                         continue;
                     }
-                    if (!CopyTemporaryGroupFileCancelable(source, target)) {
+                    if (!fasticc::CopyTemporaryGroupFileCancelable(source, target, shuttingDown_)) {
                         if (shuttingDown_.load(std::memory_order_acquire)) break;
                         ++result->failed;
                     } else {
                         ++result->exported;
                     }
                 }
-                if (PostMessageW(
-                        hwnd_, kMessageTemporaryGroupExportReady, 0,
-                        reinterpret_cast<LPARAM>(result.get()))) {
-                    result.release();
-                }
+                result->cancelled = result->requested - result->exported - result->failed;
+                const auto publication = temporaryGroupExportMailbox_.PublishRetained(std::move(result),
+                    [this](std::uintptr_t id) {
+                        return PostMessageW(hwnd_, kMessageTemporaryGroupExportReady, 0,
+                            static_cast<LPARAM>(id)) != FALSE;
+                    });
+                if (publication.id == 0u)
+                    temporaryGroupExportTerminalFailure_.store(true, std::memory_order_release);
             });
         } catch (...) {
             temporaryGroupExportBusy_ = false;
@@ -16852,7 +16847,11 @@ void RefreshUiFeedbackTicker() {
         std::unique_ptr<TemporaryGroupExportAsyncResult> result(rawResult);
         temporaryGroupExportBusy_ = false;
         if (!result) return;
-        if (result->failed == 0u) {
+        if (result->cancelled != 0u) {
+            ShowToast(L"已导出 " + std::to_wstring(result->exported) + L" 张，" +
+                std::to_wstring(result->failed) + L" 张失败，" +
+                std::to_wstring(result->cancelled) + L" 张取消", 2600u);
+        } else if (result->failed == 0u) {
             ShowActionToast(L"已导出 " + std::to_wstring(result->exported) + L" 张");
         } else {
             ShowToast(
@@ -38702,23 +38701,12 @@ void RefreshUiFeedbackTicker() {
         LayoutToolbarButtons(); UpdateToolbarState(); InvalidateImageViewport();
     }
 
-    void CleanupOldPdfPhotoshopTempDirectories(const std::filesystem::path& root) const {
-        std::error_code ec;
-        if (!std::filesystem::exists(root, ec)) return;
-        const auto now = std::filesystem::file_time_type::clock::now();
-        for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) continue;
-            const auto stamp = it->last_write_time(ec);
-            if (ec) { ec.clear(); continue; }
-            if (now - stamp > std::chrono::hours(24)) {
-                std::error_code removeError;
-                std::filesystem::remove_all(it->path(), removeError);
-            }
-        }
-    }
-
     void SendPdfPagesToPhotoshop(std::vector<std::uint32_t> selected) {
         if (!pdfRuntime_.DocumentActive() || !pdfRuntime_.PageSelectionActive() || pdfRuntime_.PhotoshopBusy() || !pdfRuntime_.Session() || selected.empty()) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 PDF 发送结果通知");
+            return;
+        }
         std::wstring photoshop = settings_.staticImageEditorExecutable;
         if (!IsPhotoshopExecutable(photoshop) || GetFileAttributesW(photoshop.c_str()) == INVALID_FILE_ATTRIBUTES) photoshop.clear();
         const std::wstring path = pdfRuntime_.Document().path;
@@ -38738,6 +38726,7 @@ void RefreshUiFeedbackTicker() {
         pdfRuntime_.SetPhotoshopCompleted(0u); pdfRuntime_.SetPhotoshopTotal(selected.size());
         BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, operationGeneration, L"正在准备发送 0 / " + std::to_wstring(selected.size()) + L" 页…");
         ReapAuxiliaryThreads();
+        pdfFileActionsInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
             auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, selected,
                     photoshop, session, cancel]() mutable {
@@ -38761,7 +38750,6 @@ void RefreshUiFeedbackTicker() {
                     const DWORD n = GetTempPathW(static_cast<DWORD>(temp.size()), temp.data());
                     std::filesystem::path root = n > 0 && n < temp.size() ? std::filesystem::path(temp.data()) : std::filesystem::temp_directory_path();
                     root /= L"Qiewer"; root /= L"PdfPhotoshop";
-                    CleanupOldPdfPhotoshopTempDirectories(root);
                     directory = root / CreateUniqueTempToken();
                     result->tempDirectory = directory.wstring();
                     std::error_code ec; std::filesystem::create_directories(directory, ec);
@@ -38801,19 +38789,24 @@ void RefreshUiFeedbackTicker() {
                         }
                     }
                 }
-                // If Photoshop never received a file there is no reason to retain
-                // the high-resolution temporary directory. Successful launches are
-                // cleaned by the next run after a 24-hour grace period.
-                if (result->outputPaths.empty() && !result->tempDirectory.empty()) {
-                    std::error_code ec; std::filesystem::remove_all(result->tempDirectory, ec);
+                // A directory name/age is not ownership evidence. A worker can
+                // terminate without returning its creator identity; retain these
+                // files rather than recursively deleting unknown objects.
+                if (!result->tempDirectory.empty()) {
+                    fasticc::AppendDiagnosticLogVerbose(L"PDF_EXPORT_RETAINED", result->tempDirectory);
+                    if (!result->error.empty() || result->cancelled)
+                        result->error += L"；暂存保留供检查：" + result->tempDirectory;
                 }
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::PhotoshopSend, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0,
-                                reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
+                    [this](std::uintptr_t id) {
+                        return PostMessageW(hwnd_, kMessagePdfReady, 2u, static_cast<LPARAM>(id)) != FALSE;
+                    });
+                if (publication.id == 0u)
+                    pdfPhotoshopTerminalFailure_.store(operationGeneration, std::memory_order_release);
+                pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
+            pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             pdfRuntime_.SetPhotoshopBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         UpdateToolbarState(); InvalidateImageViewport();
@@ -38871,6 +38864,10 @@ void RefreshUiFeedbackTicker() {
         if (!pdfRuntime_.DocumentActive() || pdfRuntime_.ExportBusy() || !pdfRuntime_.Session() || pages.empty()) return;
         std::wstring targetFolder;
         if (!PickPdfExportFolder(targetFolder)) return;
+        if (!ArmOwnerCompletionTimer()) {
+            ShowToast(L"无法启动 PDF 导出结果通知");
+            return;
+        }
 
         const std::wstring path = pdfRuntime_.Document().path;
         const std::wstring stem = std::filesystem::path(path).stem().wstring();
@@ -38895,9 +38892,10 @@ void RefreshUiFeedbackTicker() {
         BeginOverlayLease(fasticc::OverlayLeaseKind::PdfAction, operationGeneration, L"正在导出 PDF 图片 0 / " + std::to_wstring(pages.size()) + L" 页…");
 
         ReapAuxiliaryThreads();
+        pdfFileActionsInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
             auxiliaryThreads_.emplace_back([this, generation, operationGeneration, ticket, path, pages,
-                    subfolder, stem, session, cancel]() mutable {
+                    subfolder, session, cancel]() mutable {
                 fasticc::PrepareCurrentThreadCrashDiagnostics();
                 auto result = std::make_unique<PdfAsyncResult>();
                 result->kind = fasticc::PdfAsyncKind::ExportPages;
@@ -38909,46 +38907,53 @@ void RefreshUiFeedbackTicker() {
                 if (cancel && cancel->load(std::memory_order_relaxed)) {
                     result->cancelled = true;
                 } else {
-                    std::vector<std::pair<std::uint32_t, std::wstring>> jobs;
-                    jobs.reserve(pages.size());
+                    result->total = pages.size();
+                    result->outputPaths.reserve(pages.size());
                     for (const auto page : pages) {
-                        const std::wstring filename = stem + L"_" + std::to_wstring(page + 1u) + L".png";
-                        jobs.emplace_back(page, (subfolder / filename).wstring());
-                    }
-                    std::wstring error;
-                    const bool rendered = session && session->RenderPagesPng(jobs, 300u, error, cancel.get(),
-                        [this, generation, operationGeneration, ticket, path](std::size_t completed, std::size_t total) {
-                            if (shuttingDown_.load()) return;
+                        if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                        const std::wstring suffix = L"_" + std::to_wstring(page + 1u);
+                        // Naming is a hint only; both backends enforce no-overwrite
+                        // at the actual commit, including a competitor arriving now.
+                        std::wstring output = BuildUniqueEditedPath(subfolder.wstring(), path,
+                            suffix.c_str(), L".png");
+                        std::wstring error;
+                        if (!session || !session->RenderPng(page, output, 300u, error, cancel.get())) {
+                            result->error = L"第 " + std::to_wstring(page + 1u) + L" 页（" + output + L"）：" +
+                                (error.empty() ? L"导出 PDF 页面失败。" : error);
+                            break;
+                        }
+                        result->outputPaths.push_back(std::move(output));
+                        result->completed = result->outputPaths.size();
+                        if (!shuttingDown_.load()) {
                             auto progress = std::make_unique<PdfAsyncResult>();
                             progress->kind = fasticc::PdfAsyncKind::ExportPages;
                             progress->generation = generation;
                             progress->ticket = ticket;
                             progress->operationGeneration = operationGeneration;
                             progress->path = path;
-                            progress->completed = completed;
-                            progress->total = total;
+                            progress->completed = result->completed;
+                            progress->total = result->total;
                             if (pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::ExportPages, ticket, [this, &progress]() {
                                         return hwnd_ && IsWindow(hwnd_) && PostMessageW(
                                             hwnd_, kMessagePdfReady, 1u,
                                             reinterpret_cast<LPARAM>(progress.get()));
                                     })) progress.release();
-                        });
-                    if (!rendered) {
-                        result->error = error.empty() ? L"导出 PDF 页面失败。" : error;
-                    } else {
-                        for (const auto& job : jobs) {
-                            result->outputPaths.push_back(job.second);
                         }
                     }
                 }
                 if (cancel && cancel->load(std::memory_order_relaxed)) result->cancelled = true;
-                if (!shuttingDown_.load() && pdfRuntime_.Async().DeliverIfCurrent(fasticc::PdfAsyncKind::ExportPages, ticket, [this, &result]() {
-                            return hwnd_ && IsWindow(hwnd_) && PostMessageW(
-                                hwnd_, kMessagePdfReady, 0,
-                                reinterpret_cast<LPARAM>(result.get()));
-                        })) result.release();
+                for (const auto& output : result->outputPaths)
+                    fasticc::AppendDiagnosticLogVerbose(L"PDF_EXPORT_COMMITTED", output);
+                const auto publication = pdfExportMailbox_.PublishRetained(std::move(result),
+                    [this](std::uintptr_t id) {
+                        return PostMessageW(hwnd_, kMessagePdfReady, 2u, static_cast<LPARAM>(id)) != FALSE;
+                    });
+                if (publication.id == 0u)
+                    pdfExportTerminalFailure_.store(operationGeneration, std::memory_order_release);
+                pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
+            pdfFileActionsInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             pdfRuntime_.SetExportBusy(false); CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
         }
         UpdateToolbarState(); InvalidateImageViewport();
@@ -39284,9 +39289,12 @@ void RefreshUiFeedbackTicker() {
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
-                if (result->cancelled) ShowToast(L"已取消发送 PDF 页面");
-                else if (!result->error.empty()) ShowToast(result->error, 2400u);
-                else ShowToast(L"已发送 " + std::to_wstring(result->outputPaths.size()) + L" 页到 Photoshop", 2200u);
+                {
+                    std::wstring message = L"已发送 " + std::to_wstring(result->outputPaths.size()) + L" 页到 Photoshop";
+                    if (result->cancelled) message += L"，已停止后续发送";
+                    if (!result->error.empty()) message += L"；" + result->error;
+                    ShowToast(message, 3600u);
+                }
                 UpdateToolbarState(); InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::ExportPages:
                 if (result->operationGeneration != pdfRuntime_.ExportGeneration()) return;
@@ -39294,9 +39302,13 @@ void RefreshUiFeedbackTicker() {
                 if (pdfRuntime_.PageSelectionActive()) {
                     ExitPdfPageSelectionImmediate();
                 }
-                if (result->cancelled) ShowToast(L"已取消导出 PDF 图片");
-                else if (!result->error.empty()) ShowToast(result->error, 2400u);
-                else ShowToast(L"已导出 " + std::to_wstring(result->outputPaths.size()) + L" 张图片到文件夹", 2600u);
+                {
+                    std::wstring message = L"已确认导出 " + std::to_wstring(result->outputPaths.size()) + L" 张图片";
+                    if (result->cancelled) message += L"，已停止后续导出";
+                    if (!result->error.empty()) message += L"；" + result->error;
+                    if (!result->outputPaths.empty()) message += L"；最后输出：" + result->outputPaths.back();
+                    ShowToast(message, 3600u);
+                }
                 UpdateToolbarState(); InvalidateImageViewport(); return;
             case fasticc::PdfAsyncKind::TextSearch: {
                 if (!result->searchQuery.empty()) {
@@ -56944,7 +56956,11 @@ void StartCustomCompression() {
     }
 
     bool OwnerCompletionTransportActive() const noexcept {
-        return deletePhotoBusy_ || deletedAssetUndoBusy_ ||
+        return temporaryGroupExportBusy_ || temporaryGroupExportMailbox_.PendingCount() != 0u ||
+            pdfRuntime_.ExportBusy() || pdfRuntime_.PhotoshopBusy() || pdfExportMailbox_.PendingCount() != 0u ||
+            pdfFileActionsInFlight_.load(std::memory_order_acquire) != 0u ||
+            aiPhotoshopMailbox_.PendingCount() != 0u || aiPhotoshopInFlight_.load(std::memory_order_acquire) != 0u ||
+            deletePhotoBusy_ || deletedAssetUndoBusy_ ||
             deletePhotoMailbox_.PendingCount() != 0u || deletedAssetUndoMailbox_.PendingCount() != 0u ||
             splitDetectionRequest_ != 0u || splitExportRequest_ != 0u ||
             splitPreparing_ || splitExporting_ ||
@@ -56986,6 +57002,29 @@ void StartCustomCompression() {
         }
         DrainSplitCompletions(false);
         DrainEditorDetectionCompletions(false);
+        while (auto result = temporaryGroupExportMailbox_.TakeOldest())
+            HandleTemporaryGroupExportReady(result.release());
+        if (temporaryGroupExportTerminalFailure_.exchange(false, std::memory_order_acq_rel)) {
+            temporaryGroupExportBusy_ = false;
+            ShowToast(L"收藏夹导出结果无法投递；已完成文件保留，请检查目标文件夹", 3600u);
+        }
+        while (auto result = pdfExportMailbox_.TakeOldest()) HandlePdfReady(result.release());
+        const auto failedPdfExport = pdfExportTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedPdfExport != 0u && failedPdfExport == pdfRuntime_.ExportGeneration()) {
+            pdfRuntime_.SetExportBusy(false);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+            ShowToast(L"PDF 导出结果无法投递；已完成文件保留，请检查目标文件夹", 3600u);
+        }
+        const auto failedPdfPhotoshop = pdfPhotoshopTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedPdfPhotoshop != 0u && failedPdfPhotoshop == pdfRuntime_.PhotoshopGeneration()) {
+            pdfRuntime_.SetPhotoshopBusy(false);
+            CancelOverlayLeasesOfKind(fasticc::OverlayLeaseKind::PdfAction);
+            ShowToast(L"PDF 发送结果无法投递；暂存文件保留供检查", 3600u);
+        }
+        while (auto result = aiPhotoshopMailbox_.TakeOldest()) HandleAiPhotoshopReady(result.release());
+        const auto failedAiPhotoshop = aiPhotoshopTerminalFailure_.exchange(0u, std::memory_order_acq_rel);
+        if (failedAiPhotoshop != 0u && failedAiPhotoshop == aiElementEditGeneration_)
+            ShowToast(L"AI 发送结果无法投递；暂存文件保留供检查", 3600u);
         if (!OwnerCompletionTransportActive()) StopOwnerCompletionTimer();
     }
 
@@ -58346,14 +58385,13 @@ void StartCustomCompression() {
     void HandleAiPhotoshopSend(qiewer::aiedit::PhotoshopSendRequest* rawRequest) {
         std::unique_ptr<qiewer::aiedit::PhotoshopSendRequest> request(rawRequest);
         if (!request) return;
-        const auto cleanup = [](const std::wstring& directory) {
+        const auto retainTemporaryDirectory = [](const std::wstring& directory) {
             if (directory.empty()) return;
-            std::error_code ec;
-            std::filesystem::remove_all(std::filesystem::path(directory), ec);
+            fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", directory);
         };
         if (request->generation != aiElementEditGeneration_ || request->paths.empty() ||
             shuttingDown_.load(std::memory_order_acquire)) {
-            cleanup(request->tempDirectory);
+            retainTemporaryDirectory(request->tempDirectory);
             return;
         }
         std::wstring photoshop = settings_.staticImageEditorExecutable;
@@ -58362,8 +58400,14 @@ void StartCustomCompression() {
         const std::uint64_t generation = request->generation;
         const std::wstring sourcePath = request->sourcePath;
         const std::wstring tempDirectory = request->tempDirectory;
+        if (!ArmOwnerCompletionTimer()) {
+            retainTemporaryDirectory(tempDirectory);
+            ShowToast(L"无法启动 Photoshop 结果通知；暂存保留：" + tempDirectory);
+            return;
+        }
         std::vector<std::wstring> paths = std::move(request->paths);
         ReapAuxiliaryThreads();
+        aiPhotoshopInFlight_.fetch_add(1u, std::memory_order_acq_rel);
         try {
             auxiliaryThreads_.emplace_back([this, generation, sourcePath, tempDirectory,
                     paths = std::move(paths), photoshop = std::move(photoshop)]() mutable {
@@ -58388,17 +58432,22 @@ void StartCustomCompression() {
                         result->launchedPaths.push_back(path);
                     }
                 }
-                if (result->launchedPaths.empty() && !result->tempDirectory.empty()) {
-                    std::error_code ec;
-                    std::filesystem::remove_all(std::filesystem::path(result->tempDirectory), ec);
-                    result->tempDirectory.clear();
+                if (!result->tempDirectory.empty()) {
+                    fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", result->tempDirectory);
+                    if (!result->error.empty())
+                        result->error += L"；暂存保留供检查：" + result->tempDirectory;
                 }
-                if (!shuttingDown_.load() && PostMessageW(hwnd_, kMessageAiPhotoshopReady, 0,
-                        reinterpret_cast<LPARAM>(result.get()))) result.release();
+                const auto publication = aiPhotoshopMailbox_.PublishRetained(std::move(result), [this](std::uintptr_t id) {
+                    return PostMessageW(hwnd_, kMessageAiPhotoshopReady, 0, static_cast<LPARAM>(id)) != FALSE;
+                });
+                if (publication.id == 0u)
+                    aiPhotoshopTerminalFailure_.store(generation, std::memory_order_release);
+                aiPhotoshopInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
             });
         } catch (...) {
-            cleanup(tempDirectory);
-            ShowToast(L"无法启动 Photoshop 发送任务");
+            aiPhotoshopInFlight_.fetch_sub(1u, std::memory_order_acq_rel);
+            retainTemporaryDirectory(tempDirectory);
+            ShowToast(L"无法启动 Photoshop 发送任务；暂存保留：" + tempDirectory);
         }
     }
 
@@ -58407,13 +58456,12 @@ void StartCustomCompression() {
         if (!result) return;
         if (result->generation != aiElementEditGeneration_) {
             if (result->launchedPaths.empty() && !result->tempDirectory.empty()) {
-                std::error_code ec;
-                std::filesystem::remove_all(std::filesystem::path(result->tempDirectory), ec);
+                fasticc::AppendDiagnosticLogVerbose(L"AI_EXPORT_RETAINED", result->tempDirectory);
             }
             return;
         }
         if (!result->error.empty()) {
-            ShowToast(result->error, 2200u);
+            ShowToast(L"已发送 " + std::to_wstring(result->launchedPaths.size()) + L" 个 AI 元素；" + result->error, 3600u);
             return;
         }
         ShowToast(L"已发送 " + std::to_wstring(result->launchedPaths.size()) + L" 个 AI 元素到 Photoshop");
@@ -63164,6 +63212,15 @@ private:
     fasticc::UiPayloadMailbox<ClipboardPasteAsyncResult> clipboardPasteMailbox_;
     fasticc::UiPayloadMailbox<CompressionAsyncResult> compressionMailbox_;
     fasticc::UiPayloadMailbox<EditorDetectionAsyncResult> editorDetectionMailbox_;
+    fasticc::UiPayloadMailbox<TemporaryGroupExportAsyncResult> temporaryGroupExportMailbox_;
+    fasticc::UiPayloadMailbox<PdfAsyncResult> pdfExportMailbox_;
+    std::atomic<std::uint64_t> pdfExportTerminalFailure_{0u};
+    std::atomic<std::uint64_t> pdfPhotoshopTerminalFailure_{0u};
+    std::atomic<unsigned> pdfFileActionsInFlight_{0u};
+    fasticc::UiPayloadMailbox<AiPhotoshopAsyncResult> aiPhotoshopMailbox_;
+    std::atomic<unsigned> aiPhotoshopInFlight_{0u};
+    std::atomic<std::uint64_t> aiPhotoshopTerminalFailure_{0u};
+    std::atomic_bool temporaryGroupExportTerminalFailure_{false};
     fasticc::UiPayloadMailbox<ExternalEditPrepareAsyncResult> externalEditPrepareMailbox_;
     fasticc::UiPayloadMailbox<ExternalEditWatchAsyncResult> externalEditWatchMailbox_;
     std::atomic<std::uint64_t> clipboardTerminalFallbackGeneration_{0u};

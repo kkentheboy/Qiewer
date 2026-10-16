@@ -12,6 +12,8 @@
 
 namespace fasticc {
 
+struct FileIdentityRecord;
+
 struct PdfPageDescriptor {
     float widthDip = 0.0f;
     float heightDip = 0.0f;
@@ -102,7 +104,10 @@ public:
 
     bool RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
         std::uint32_t targetDpi, std::wstring& error,
-        const PdfCancellationProbe& probe);
+        const PdfCancellationProbe& probe,
+        // Concrete worker backends use this to bind the outer envelope to
+        // the object actually published; a remote proxy cannot return it.
+        FileIdentityRecord* committedIdentity = nullptr);
     bool RenderPng(std::uint32_t pageIndex, const std::wstring& outputPath,
         std::uint32_t targetDpi, std::wstring& error,
         const std::atomic<bool>* cancel = nullptr);

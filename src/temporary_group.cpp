@@ -16,6 +16,19 @@
 #include <vector>
 
 namespace fasticc {
+
+bool CopyTemporaryGroupFileCancelable(
+    const std::wstring& source, const std::wstring& target,
+    const std::atomic_bool& cancelled) noexcept {
+    const auto progress = [](LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER,
+        DWORD, DWORD, HANDLE, HANDLE, LPVOID context) noexcept -> DWORD {
+        const auto* flag = static_cast<const std::atomic_bool*>(context);
+        return flag->load(std::memory_order_acquire) ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+    };
+    return CopyFileExW(source.c_str(), target.c_str(), progress,
+        const_cast<std::atomic_bool*>(&cancelled), nullptr, COPY_FILE_FAIL_IF_EXISTS) != FALSE;
+}
+
 namespace {
 
 constexpr wchar_t kTemporaryGroupMutexName[] = L"Local\\Qiewer.TemporaryGroupStore.v1";

@@ -547,14 +547,18 @@ reset it. The next accepted request can relaunch the worker, while a disabled or
 transport-failed request follows the existing in-process fallback. Cancellation
 is terminal for the original request and cannot become a new generation.
 
-PNG export has an owner-local commit boundary. Each backend writes to a
-request-specific sibling with `CREATE_NEW`, flushes the complete PNG, and then
-publishes it with an atomic replace. The worker uses a request envelope plus a
-known inner sibling so host cleanup after cancellation, timeout or process
-termination can remove exactly this request's files. Cleanup never scans the
-directory and never removes the caller's existing final path. A multi-page
-export may keep pages that committed before cancellation; the current page's
-final file is unchanged when its transaction does not complete.
+PNG export has an owner-local commit boundary. Each backend writes a sibling
+through its `CREATE_NEW` creator handle, flushes it and passes the completed
+handle identity to `FileCommitTransaction::PublishNew`. Both inner publication
+and worker envelope publication refuse existing destinations. Ordinary failure
+cleans only a held creator object; after worker termination the host retains
+unknown siblings and records diagnostics. Request names are not deletion
+authority. Export transport failures are not automatically retried or rerouted
+through fallback, because a lost response can follow a successful publication.
+User export selects a new candidate per page and records each committed output;
+earlier pages remain after conflict/cancellation. The existing ViewerApp mailbox
+and completion timer retain terminal user-export results across failed posts,
+with PdfSessionRuntime ticket/generation checks at consumption.
 
 The production gallery thumbnail and PDF-page OCR callers enter through the
 same `ViewerApp` seams used by their asynchronous handlers. Those seams copy
@@ -569,12 +573,13 @@ queues an uncached, large-edge gallery request and leaves it active while the
 real Viewer window receives `WM_CLOSE`; the close path must cancel and join it.
 
 `tools/pdf_worker_facade_test.cpp` exercises this lifecycle against both the
-worker and in-process backends: real thumbnail-batch cancellation, single-page
+worker and in-process backends: thumbnail-batch cancellation, single-page
 OCR preview cancellation, a queued export cancellation while another export is
-active, final-file preservation and successful replacement, shutdown/recovery,
+active, final-file preservation, no-overwrite conflict and fresh publication, shutdown/recovery,
 worker crash/reopen, and a shortened response-timeout/reset/reopen path. It
 also cancels after the first request-owned PNG temporary file write is signalled,
-then checks final-file preservation and exact temporary cleanup. It records
+then checks final-file preservation, creator-owned in-process cleanup and
+unknown worker-stage retention. It records
 cancellation return latency and host thread counts as evidence; those counters
 remain diagnostic and are not a scheduling or validation gate.
 
@@ -932,6 +937,11 @@ refusal checks. Time-preserving publication refreshes the same staged handle's
 version after SetFileTime so its journal describes the actual prepared object.
 Codec stream adapters borrow the exact creator handle for writes and native
 pixel verification; they own no Session or publication decision.
+PublishNew records the final destination as soon as its handle rename succeeds.
+If subsequent identity confirmation fails, publicationUnknown remains distinct
+from an uncommitted failure: the destination is inspection context, never cleanup
+or recovery authority. Settings' existing store exposes this terminal diagnostic
+to ViewerApp so its debounce loop does not replay an uncertain physical write.
 WIC JPEG encoding releases output metadata interfaces as well as the output
 frame/encoder/stream before exact-object ICC normalization reopens the stage.
 Metadata aliases retain the frame stream and otherwise keep its deny-write share

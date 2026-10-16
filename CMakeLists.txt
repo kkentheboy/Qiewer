@@ -978,6 +978,9 @@ add_executable(QiewerSettingsPersistenceTests
     src/settings_persistence.cpp
     src/file_associations.cpp
     src/atomic_file_writer.cpp
+    src/file_commit_transaction.cpp
+    src/file_identity.cpp
+    src/path_utils.cpp
 )
 target_compile_features(QiewerSettingsPersistenceTests PRIVATE cxx_std_17)
 target_include_directories(QiewerSettingsPersistenceTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

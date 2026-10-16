@@ -2,7 +2,6 @@
 #include "../../../src/performance_metrics.h"
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <filesystem>
 #include <objbase.h>
 #include <system_error>
@@ -21,6 +20,46 @@ std::filesystem::path UniquePngPath(const std::filesystem::path& directory, cons
         candidate = directory / (stem + L" (" + std::to_wstring(suffix) + L").png");
     }
     return candidate;
+}
+
+bool IsPublishCollision(unsigned long errorCode) noexcept {
+    return errorCode == ERROR_FILE_EXISTS || errorCode == ERROR_ALREADY_EXISTS;
+}
+
+void AppendExportArtifactDiagnostics(
+    const AiExportFileResult& artifact, AiExportResult& result) {
+    if (!artifact.retainedStagePath.empty())
+        result.retainedPaths.push_back(artifact.retainedStagePath);
+    if (!artifact.recoveryPath.empty())
+        result.retainedPaths.push_back(artifact.recoveryPath);
+    if (artifact.retainedStageIdentityUnknown) {
+        if (!result.warning.empty()) result.warning += L" · ";
+        result.warning += L"暂存路径对象身份无法确认，仅保留路径供诊断";
+    }
+}
+
+void AppendExportArtifactWarning(
+    const AiExportFileResult& artifact, AiExportResult& result) {
+    if (artifact.warning.empty()) return;
+    if (!result.warning.empty()) result.warning += L" · ";
+    result.warning += artifact.warning;
+}
+
+void AppendRetainedPathsToError(AiExportResult& result) {
+    if (result.retainedPaths.empty()) return;
+    std::wstring& message = result.error.empty() ? result.warning : result.error;
+    if (!message.empty()) message += L" · ";
+    message += L"已保留暂存/恢复对象：";
+    for (std::size_t i = 0; i < result.retainedPaths.size(); ++i) {
+        if (i != 0u) message += L"；";
+        message += result.retainedPaths[i];
+    }
+}
+
+AiExportTarget NewExportTarget(const std::filesystem::path& path) {
+    AiExportTarget target;
+    target.destination = path.wstring();
+    return target;
 }
 
 std::size_t AiSnapshotElementCount(const AiDocumentSnapshot& snapshot) noexcept {
@@ -70,8 +109,10 @@ std::wstring AiMetricContext(std::uint64_t sessionGeneration, const wchar_t* pha
 }
 }
 
-AiElementWorker::AiElementWorker(HWND target, std::uint64_t sessionGeneration)
-    : target_(target), sessionGeneration_(sessionGeneration), thread_([this]{ ThreadMain(); }) {}
+AiElementWorker::AiElementWorker(HWND target, std::uint64_t sessionGeneration,
+    std::shared_ptr<AiExportMailbox> exportMailbox)
+    : target_(target), sessionGeneration_(sessionGeneration),
+      exportMailbox_(std::move(exportMailbox)), thread_([this]{ ThreadMain(); }) {}
 
 AiElementWorker::~AiElementWorker() { Stop(); }
 
@@ -317,24 +358,38 @@ std::uint64_t AiElementWorker::RequestPreview(std::uint32_t pageIndex, const AiR
 }
 
 void AiElementWorker::ExportMerged(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-    std::uint32_t dpi, std::wstring outputPath) {
-    ++renderGeneration_;
+    std::uint32_t dpi, AiExportTarget target) {
+    const std::uint64_t generation = ++renderGeneration_;
     CancelQueuedPreviews();
-    Enqueue([this, pageIndex, ids = std::move(ids), dpi, outputPath = std::move(outputPath)]() mutable {
+    Enqueue([this, pageIndex, ids = std::move(ids), dpi, generation,
+        target = std::move(target)]() mutable {
         auto result = std::make_unique<AiExportResult>();
         result->sessionGeneration = sessionGeneration_;
         if (!document_) result->error = L"AI 元素文档尚未准备好";
-        else if (document_->SaveSelectionPng(pageIndex, ids, dpi, outputPath, result->error))
-            result->paths.push_back(outputPath);
+        else if (generation != renderGeneration_.load(std::memory_order_acquire))
+            result->error = L"AI PNG 导出已取消";
+        else {
+            AiExportFileResult artifact;
+            if (document_->SaveSelectionPng(pageIndex, ids, dpi, target, &artifact, result->error,
+                &renderGeneration_, generation)) {
+                result->paths.push_back(artifact.committedPath.empty()
+                    ? target.destination : artifact.committedPath);
+                AppendExportArtifactWarning(artifact, *result);
+            } else {
+                AppendExportArtifactDiagnostics(artifact, *result);
+            }
+        }
+        AppendRetainedPathsToError(*result);
         PostExport(std::move(result));
     });
 }
 
 void AiElementWorker::ExportSeparate(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
     std::uint32_t dpi, std::wstring outputDirectory) {
-    ++renderGeneration_;
+    const std::uint64_t generation = ++renderGeneration_;
     CancelQueuedPreviews();
-    Enqueue([this, pageIndex, ids = std::move(ids), dpi, outputDirectory = std::move(outputDirectory)]() mutable {
+    Enqueue([this, pageIndex, ids = std::move(ids), dpi, generation,
+        outputDirectory = std::move(outputDirectory)]() mutable {
         auto result = std::make_unique<AiExportResult>();
         result->sessionGeneration = sessionGeneration_;
         if (!document_) {
@@ -348,24 +403,45 @@ void AiElementWorker::ExportSeparate(std::uint32_t pageIndex, std::vector<std::u
             PostExport(std::move(result)); return;
         }
         for (const auto id : ids) {
-            const std::filesystem::path out = UniquePngPath(
-                std::filesystem::path(outputDirectory), ElementFileStem(pageIndex, id));
-            std::wstring error;
-            if (!document_->SaveSelectionPng(pageIndex, {id}, dpi, out.wstring(), error)) {
-                result->error = error.empty() ? L"AI 元素批量导出失败" : error;
+            if (generation != renderGeneration_.load(std::memory_order_acquire)) {
+                result->error = L"AI 元素导出已取消";
                 break;
             }
-            result->paths.push_back(out.wstring());
+            bool committed = false;
+            std::wstring lastError;
+            for (unsigned int attempt = 0u; attempt != 3u && !committed; ++attempt) {
+                const std::filesystem::path out = UniquePngPath(
+                    std::filesystem::path(outputDirectory), ElementFileStem(pageIndex, id));
+                std::wstring error;
+                AiExportFileResult artifact;
+                if (document_->SaveSelectionPng(
+                    pageIndex, {id}, dpi, NewExportTarget(out), &artifact, error,
+                    &renderGeneration_, generation)) {
+                    result->paths.push_back(artifact.committedPath.empty()
+                        ? out.wstring() : artifact.committedPath);
+                    AppendExportArtifactWarning(artifact, *result);
+                    committed = true;
+                    break;
+                }
+                AppendExportArtifactDiagnostics(artifact, *result);
+                lastError = error;
+                if (!IsPublishCollision(artifact.errorCode)) break;
+            }
+            if (!committed) {
+                result->error = lastError.empty() ? L"AI 元素批量导出失败" : lastError;
+                break;
+            }
         }
+        AppendRetainedPathsToError(*result);
         PostExport(std::move(result));
     });
 }
 
 void AiElementWorker::PreparePhotoshop(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
     std::uint32_t dpi) {
-    ++renderGeneration_;
+    const std::uint64_t generation = ++renderGeneration_;
     CancelQueuedPreviews();
-    Enqueue([this, pageIndex, ids = std::move(ids), dpi]() mutable {
+    Enqueue([this, pageIndex, ids = std::move(ids), dpi, generation]() mutable {
         auto result = std::make_unique<AiExportResult>();
         result->sessionGeneration = sessionGeneration_;
         result->photoshop = true;
@@ -373,29 +449,54 @@ void AiElementWorker::PreparePhotoshop(std::uint32_t pageIndex, std::vector<std:
             result->error = L"AI 元素文档尚未准备好";
             PostExport(std::move(result)); return;
         }
+        if (generation != renderGeneration_.load(std::memory_order_acquire)) {
+            result->error = L"AI 元素发送 Photoshop 前已取消";
+            PostExport(std::move(result)); return;
+        }
         const auto directory = MakePhotoshopTempDirectory();
         result->tempDirectory = directory.wstring();
         std::error_code ec;
         std::filesystem::create_directories(directory, ec);
         if (ec) {
-            result->error = L"无法创建 Photoshop 临时目录";
+            result->error = L"无法创建 Photoshop 临时目录 · Photoshop 暂存目录已保留：" +
+                result->tempDirectory;
             PostExport(std::move(result)); return;
         }
         for (const auto id : ids) {
-            const auto out = UniquePngPath(directory, ElementFileStem(pageIndex, id));
-            std::wstring error;
-            if (!document_->SaveSelectionPng(pageIndex, {id}, dpi, out.wstring(), error)) {
-                result->error = error.empty() ? L"AI 元素发送 Photoshop 前渲染失败" : error;
+            if (generation != renderGeneration_.load(std::memory_order_acquire)) {
+                result->error = L"AI 元素发送 Photoshop 前已取消";
                 break;
             }
-            result->paths.push_back(out.wstring());
+            bool committed = false;
+            std::wstring lastError;
+            for (unsigned int attempt = 0u; attempt != 3u && !committed; ++attempt) {
+                const auto out = UniquePngPath(directory, ElementFileStem(pageIndex, id));
+                std::wstring error;
+                AiExportFileResult artifact;
+                if (document_->SaveSelectionPng(
+                    pageIndex, {id}, dpi, NewExportTarget(out), &artifact, error,
+                    &renderGeneration_, generation)) {
+                    result->paths.push_back(artifact.committedPath.empty()
+                        ? out.wstring() : artifact.committedPath);
+                    AppendExportArtifactWarning(artifact, *result);
+                    committed = true;
+                    break;
+                }
+                AppendExportArtifactDiagnostics(artifact, *result);
+                lastError = error;
+                if (!IsPublishCollision(artifact.errorCode)) break;
+            }
+            if (!committed) {
+                result->error = lastError.empty()
+                    ? L"AI 元素发送 Photoshop 前渲染失败" : lastError;
+                break;
+            }
         }
-        if (!result->error.empty() || result->paths.empty()) {
-            std::error_code removeError;
-            std::filesystem::remove_all(directory, removeError);
-            result->paths.clear();
-            result->tempDirectory.clear();
-        }
+        if (result->paths.empty() && result->error.empty())
+            result->error = L"AI 元素发送 Photoshop 前没有可发布的 PNG";
+        AppendRetainedPathsToError(*result);
+        if (!result->error.empty() && !result->tempDirectory.empty())
+            result->error += L" · Photoshop 暂存目录已保留：" + result->tempDirectory;
         PostExport(std::move(result));
     });
 }
@@ -460,16 +561,30 @@ void AiElementWorker::PostExport(std::unique_ptr<AiExportResult> result) {
     {
         fasticc::ScopedPerformanceStage timing(
             fasticc::PerformanceStage::AiResultPost, context);
-        if (result) {
-            bool posted = false;
-            {
+        if (result && exportMailbox_) {
+            const auto publication = exportMailbox_->PublishRetained(std::move(result), [this](
+                std::uintptr_t id) {
                 std::lock_guard<std::mutex> lock(postMutex_);
                 const HWND target = target_.load(std::memory_order_acquire);
-                posted = target && IsWindow(target) && PostMessageW(target, kMessageAiExportReady, 0,
-                    reinterpret_cast<LPARAM>(result.get())) != FALSE;
-                if (posted) result.release();
+                return target && IsWindow(target) && PostMessageW(
+                    target, kMessageAiExportReady, 0, static_cast<LPARAM>(id)) != FALSE;
+            });
+            if (publication.id == 0u) {
+                // A closed or exhausted mailbox cannot retain a payload.  Try
+                // one scalar terminal notification so the live UI can release
+                // its busy state; a closing UI has already closed the mailbox
+                // and will simply discard this scalar.
+                std::lock_guard<std::mutex> lock(postMutex_);
+                const HWND target = target_.load(std::memory_order_acquire);
+                const bool posted = target && IsWindow(target) && PostMessageW(
+                    target, kMessageAiExportReady, 0, 0) != FALSE;
+                if (!posted) exportTerminalFallback_.store(true, std::memory_order_release);
+                outcome = posted ? L"failed_terminal" : L"failed";
+            } else {
+                outcome = publication.posted ? L"success" : L"retained";
             }
-            outcome = posted ? L"success" : L"failed";
+        } else if (result) {
+            outcome = L"failed";
         }
     }
     fasticc::PerformanceMetrics::Global().EmitEvent(
@@ -553,16 +668,9 @@ std::wstring AiElementWorker::ElementFileStem(std::uint32_t pageIndex, std::uint
 void AiElementWorker::CleanupOldTempDirectories(const std::filesystem::path& root) {
     std::error_code ec;
     if (!std::filesystem::exists(root, ec)) return;
-    const auto now = std::filesystem::file_time_type::clock::now();
-    for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_directory(ec)) continue;
-        const auto stamp = it->last_write_time(ec);
-        if (ec) { ec.clear(); continue; }
-        if (now - stamp > std::chrono::hours(24)) {
-            std::error_code removeError;
-            std::filesystem::remove_all(it->path(), removeError);
-        }
-    }
+    // These directories predate the current operation and have no captured
+    // ownership identity. Preserve them for diagnosis instead of deleting by
+    // pathname, including recursively deleting an unknown subtree.
 }
 
 std::filesystem::path AiElementWorker::MakePhotoshopTempDirectory() {
