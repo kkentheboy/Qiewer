@@ -971,6 +971,30 @@ records. No transport id creates request or generation authority.
 The native recycle adapter currently fails closed with T05 BLOCKED before any
 Shell mutation, per the explicitly selected product boundary. Ordinary, thumbnail,
 Compare, Split and conversion/compression source cleanup retain source files.
+OperationGate exposes that capability before DeletePhotoAsset handles editing,
+OCR, checkpoints or task admission. Unavailable deletion changes presentation
+only. Save post-actions carry the captured source/member versions; completion
+never rescans or adopts a copy as the source. Only a trusted in-place transaction
+identity may update the primary member. Before delete execution, the existing
+post-action authority, submission token, originating view generation and member
+versions must remain current. Stale or undelivered results retain committed
+output/recovery obligations and cannot retire a newer action.
+An accepted legacy in-place completion may carry its continuation across exactly
+one owner-issued reload after verifying the prior generation, live source,
+revision, active action and committed identity. Navigation or any additional
+generation change still retires it. Synchronous saves use that same source token
+and post-action authority, retiring on failure and binding thumbnail presentation
+before physical save. Explicit controlled-test callbacks observe validated member
+sets at the post-action boundary; they never enable the native Shell adapter.
+Conversion and
+compression do not attempt known-unavailable source recycling. In-place saves
+still need source checkpoints; retained-source conversions use the existing
+replacement-only Undo without preparing a pure-recycle checkpoint.
+If a retained-source output is locked during replacement-only Undo, the existing
+history keeps that output's identity and removal obligation for retry. Decoder
+commit authority is cancelled before removal; a failed removal cannot consume
+the snapshot or change the retained source. Each retry revalidates the same
+committed output identity before deletion.
 Empty or incomplete member lists also fail. Project-local callback simulations
 exercise exact-object staging and partial/uncertain outcomes; they do not establish
 native recycle naming/location/Restore behavior. That boundary needs isolated

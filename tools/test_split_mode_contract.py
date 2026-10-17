@@ -5,6 +5,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 main = (ROOT / "src/main.cpp").read_text(encoding="utf-8")
 ui = (ROOT / "src/split_ui.inc").read_text(encoding="utf-8")
+operation_gate = (ROOT / "src/operation_gate.h").read_text(encoding="utf-8")
 split_session = (ROOT / "src/split_session.cpp").read_text(encoding="utf-8")
 cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 browse = (ROOT / "src/browse_runtime.cpp").read_text(encoding="utf-8")
@@ -46,12 +47,25 @@ need("DetectForcedGridSplit(view, forcedRows, forcedCols)" in ui,
 need("DetectLongImageSplit(view)" in ui, "long-image re-detection is not wired")
 need("DetectWideImageSplit(view)" in ui, "wide-image re-detection is not wired")
 confirm_export = section(ui, "void ConfirmSplitExport()", "void HandleSplitExportReady(")
+split_completion = ui[ui.index("void HandleSplitExportReady("):]
 preview_rects = section(split_session, "std::vector<SplitRect> SplitSession::PreviewRects() const", "std::vector<SplitRect> SplitSession::ExportRects(")
 export_rects = section(split_session, "std::vector<SplitRect> SplitSession::ExportRects(", "void SplitSession::Normalize(")
 build_rects = section(split_session, "std::vector<SplitRect> BuildSplitRects(", "void SplitSession::Reset(")
 need("splitSession_.PreviewRects()" in confirm_export and "splitSession_.ExportRects(1)" in confirm_export and
      "ResolveLongExportBoundaries(" not in confirm_export,
      "ConfirmSplitExport must export the already-confirmed session geometry without hidden reinterpretation")
+need("OperationGate::NativeRecycleAvailable()" in split_completion and
+     "kSplitKeepSourceAndJump" in split_completion and
+     'L"保留原图并打开第一张切片"' in split_completion and
+     'L"保留原图并停留"' in split_completion,
+     "Split completion must expose only actions that preserve the source when native recycle is unavailable")
+need("NativeRecycleUnavailableReason()" in split_completion and
+     "RecycleSplitSource(sourcePath, sourceIdentity, {})" in split_completion and
+     "if (!adapter)" in ui,
+     "Split must explain the unavailable capability while retaining the adapter-backed simulation seam")
+need("NativeRecycleAvailable" in operation_gate and
+     "NativeRecycleUnavailableReason" in operation_gate,
+     "OperationGate does not declare the shared native recycle capability")
 need("detection_.boundaries, 0" in preview_rects and
      "detection_.boundaries, safetyInset" in export_rects and
      "const int inset = std::max(0, safetyInset);" in build_rects and

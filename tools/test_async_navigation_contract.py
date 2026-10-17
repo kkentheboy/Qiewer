@@ -1077,7 +1077,7 @@ else:
     need('RollbackLatestUndoSnapshotIfImage(rotateUndoImage)' in rotate and
          'if (queued && authority.generation != 0u)' in rotate,
          'failed queued rotation does not roll back its direct-disk transaction')
-save_ready_start = main.find('void HandleRecipeSaveReadyResult(RecipeSaveAsyncResult* rawResult, bool delivered)')
+save_ready_start = main.find('void HandleRecipeSaveReadyResult(')
 save_ready_end = main.find('bool CurrentSaveCanOverwrite(', save_ready_start)
 if save_ready_start < 0 or save_ready_end < 0:
     failures.append('HandleRecipeSaveReady missing for rotation failure contract')

@@ -4,6 +4,84 @@
 
 namespace fasticc {
 
+namespace {
+
+using DeleteSourceMember = std::pair<std::wstring, FileIdentityRecord>;
+
+bool ValidateDeleteSourceMembers(
+    const std::vector<DeleteSourceMember>& members,
+    const std::wstring& sourcePath,
+    const FileIdentityRecord* expectedSourceIdentity) {
+    if (members.empty() || sourcePath.empty()) return false;
+    if (members.front().first.empty() ||
+        !SamePath(members.front().first, sourcePath) ||
+        !members.front().second.valid) {
+        return false;
+    }
+    if (expectedSourceIdentity &&
+        (!expectedSourceIdentity->valid ||
+         !SameFileIdentity(members.front().second, *expectedSourceIdentity))) {
+        return false;
+    }
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        if (members[i].first.empty() || !members[i].second.valid) return false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (SamePath(members[i].first, members[j].first)) return false;
+        }
+    }
+    return true;
+}
+
+DeleteSourcePostActionResolution ResolveDeleteSourcePostActionImpl(
+    const EditCommitPostAction& action,
+    const std::wstring& sourcePath,
+    const std::wstring& outputPath,
+    const FileIdentityRecord* expectedSourceIdentity,
+    const FileIdentityRecord* committedIdentity) {
+    DeleteSourcePostActionResolution resolved;
+    if (action.kind != EditCommitPostActionKind::DeleteSource ||
+        action.sourceViewGeneration == 0u || sourcePath.empty()) {
+        return resolved;
+    }
+    if (!action.path.empty() && !SamePath(action.path, sourcePath)) return resolved;
+    if (!ValidateDeleteSourceMembers(
+            action.deleteSourceMembers, sourcePath, expectedSourceIdentity)) {
+        return resolved;
+    }
+
+    resolved.members = action.deleteSourceMembers;
+    // A source save that published in place may replace the physical File ID.
+    // Only the transaction-returned identity may authorize that one member. A
+    // copy output is deliberately ignored, even when its identity is valid.
+    if (!outputPath.empty() && SamePath(outputPath, sourcePath)) {
+        if (!committedIdentity || !committedIdentity->valid) {
+            resolved.members.clear();
+            return resolved;
+        }
+        resolved.members.front().second = *committedIdentity;
+        resolved.usedCommittedIdentity = true;
+    }
+    resolved.valid = true;
+    return resolved;
+}
+
+} // namespace
+
+DeleteSourcePostActionResolution ResolveDeleteSourcePostAction(
+    const EditCommitPostAction& action,
+    const SourceRevisionToken& originalSource,
+    const std::wstring& sourcePath,
+    const std::wstring& outputPath,
+    const FileIdentityRecord* committedIdentity) {
+    if (!originalSource.Valid() ||
+        originalSource.sourcePath.empty() || sourcePath.empty() ||
+        !SamePath(originalSource.sourcePath, sourcePath)) {
+        return {};
+    }
+    return ResolveDeleteSourcePostActionImpl(
+        action, sourcePath, outputPath, &originalSource.sourceIdentity, committedIdentity);
+}
+
 std::uint64_t CommitPostActionAuthority::Begin() noexcept {
     ++nextId_;
     if (nextId_ == 0u) ++nextId_;

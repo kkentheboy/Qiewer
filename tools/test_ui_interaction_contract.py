@@ -13,6 +13,8 @@ edit_centering = (ROOT / 'src/edit_control_centering.h').read_text(encoding='utf
 settings = (ROOT / 'src/settings.cpp').read_text(encoding='utf-8')
 compare_session = (ROOT / 'src/compare_session_runtime.h').read_text(encoding='utf-8')
 operation_gate = (ROOT / 'src/operation_gate.cpp').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.cpp').exists() else ''
+operation_gate_h = (ROOT / 'src/operation_gate.h').read_text(encoding='utf-8') if (ROOT / 'src/operation_gate.h').exists() else ''
+tooltip_catalog = (ROOT / 'src/tooltip_catalog.cpp').read_text(encoding='utf-8')
 
 failures = []
 def require(condition, message):
@@ -157,6 +159,23 @@ require('CurrentOperationGate().CanDelete().allowed' in main and
         'state_.recipeSaveBusy' in operation_gate and
         'state_.fileCommitBusy' in operation_gate,
         'destructive Delete hotkey is not protected by the shared async-source OperationGate')
+
+# Native recycle is one capability projection. Settings keeps the historical
+# value visible but disables the control, while its tooltip reads the same
+# reason source used by other UI surfaces.
+require('#include "operation_gate.h"' in settings and
+        'OperationGate::NativeRecycleAvailable()' in settings and
+        'SetWindowTextW(state.replaceSourceAfterFormatChange' in settings and
+        'L"格式转换后回收原文件"' in settings and
+        'L"格式转换后回收原文件（当前不可用，原文件保留）"' in settings and
+        'EnableWindow(state.replaceSourceAfterFormatChange' in settings,
+        'Settings does not label, disable, and retain the unavailable native-recycle preference')
+require('#include "operation_gate.h"' in tooltip_catalog and
+        'OperationGate::NativeRecycleUnavailableReason()' in tooltip_catalog,
+        'Settings recycle tooltip does not use the shared native-recycle capability reason')
+require('NativeRecycleAvailable' in operation_gate_h and
+        'NativeRecycleUnavailableReason' in operation_gate_h,
+        'OperationGate native-recycle capability declaration is missing')
 
 # Visual-state semantics: no retired Selection destructive toolbar action remains.
 require('const bool dangerAction = false;' in main,

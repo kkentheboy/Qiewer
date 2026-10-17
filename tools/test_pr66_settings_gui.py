@@ -120,6 +120,8 @@ user32.GetDlgCtrlID.argtypes = [wintypes.HWND]
 user32.GetDlgCtrlID.restype = ctypes.c_int
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+user32.IsWindowEnabled.restype = wintypes.BOOL
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetWindowRect.restype = wintypes.BOOL
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -620,6 +622,30 @@ def direct_child_for_id(parent: int, control_id: int) -> int:
 def switch_state(hwnd: int) -> int:
     value = user32.GetPropW(hwnd, "Qiewer.SettingsSwitchState")
     return int(value or 0)
+
+
+def check_replace_source_unavailable(settings: int, ids: dict[str, int], process,
+                                     deadline: float, label: str) -> None:
+    """Check the retained preference on the General page without invoking it."""
+    general_tab = direct_child_for_id(settings, ids["general_tab"])
+    post_settings_button(settings, ids["general_tab"], general_tab, process, deadline)
+    replace_source = direct_child_for_id(settings, ids["replace_source"])
+    scroll_control_into_view(settings, replace_source, deadline)
+    wait_until(
+        lambda: bool(user32.IsWindowVisible(replace_source)),
+        f"{label} replace-source visibility",
+        timeout=3.0,
+        process=process,
+        deadline=deadline,
+    )
+    if user32.IsWindowEnabled(replace_source):
+        raise AssertionError(f"{label} replace-source switch is enabled while native recycle is unavailable")
+    text = window_text(replace_source).strip()
+    if "当前不可用" not in text or "原文件保留" not in text:
+        raise AssertionError(f"{label} replace-source label is inaccurate: {text!r}")
+    if switch_state(replace_source) != 2:
+        raise AssertionError(f"{label} retained replace-source preference is not checked")
+    send_message_timeout(settings, WM_VSCROLL, SB_TOP, 0, 1200)
 
 
 def rectangles_overlap(first: tuple[int, int, int, int],
@@ -1643,6 +1669,7 @@ def prepare_fixture(root: Path) -> tuple[Path, Path]:
     # project-local settings file.
     (controlled_root / "settings.ini").write_text(
         "[Viewing]\r\nShowModeHelpButton=1\r\n"
+        "[Editing]\r\nReplaceSourceAfterFormatChange=1\r\n"
         "[OCR]\r\nEngine=1\r\nSecretId=\r\nSecretKey=\r\n"
         "[Window]\r\nStartMaximized=0\r\n",
         encoding="ascii",
@@ -1793,6 +1820,12 @@ def run(exe: Path, artifact_root: Path,
                 raise AssertionError("General row labels did not all paint in the natural observation window")
             if not natural_first_frame["first_sample_all_labels_painted"]:
                 raise AssertionError("initial owned General frame still contains unpainted row labels")
+            initial_replace_disk = read_ini_value(
+                controlled_root / "settings.ini", "Editing", "ReplaceSourceAfterFormatChange")
+            if initial_replace_disk != "1":
+                raise AssertionError(
+                    f"fixture did not load ReplaceSourceAfterFormatChange=1: {initial_replace_disk!r}")
+            check_replace_source_unavailable(settings, ids, process, deadline, "initial")
 
             # Verify all source-declared native children exist, without reading
             # text from the OCR Secret fields or invoking any immediate action.
@@ -1982,9 +2015,13 @@ def run(exe: Path, artifact_root: Path,
                 raise AssertionError("Cancel changed preferRasterCompanion in isolated INI")
             if read_ini_value(controlled_root / "settings.ini", "Viewing", "ShowModeHelpButton") != "1":
                 raise AssertionError("Cancel leaked showModeHelpButton draft to isolated INI")
-            print("[PASS] RAW/JPG and showModeHelpButton Cancel leave isolated INI unchanged")
+            if read_ini_value(
+                    controlled_root / "settings.ini", "Editing", "ReplaceSourceAfterFormatChange") != initial_replace_disk:
+                raise AssertionError("Cancel changed retained ReplaceSourceAfterFormatChange in isolated INI")
+            print("[PASS] RAW/JPG, showModeHelpButton, and retained replace-source Cancel leave isolated INI unchanged")
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
+            check_replace_source_unavailable(settings, ids, process, deadline, "after Cancel")
             resize_settings(settings, 520, 420, process, deadline)
             check_files_system_layout(settings, ids, process, deadline,
                                        "narrow after Cancel", expected_raw_state=1,
@@ -2027,8 +2064,14 @@ def run(exe: Path, artifact_root: Path,
                     f"Save did not persist expected values: help={saved_disk_value!r} "
                     f"raw={saved_raw_disk!r} prefer={saved_prefer_disk!r}"
                 )
+            saved_replace_disk = read_ini_value(
+                controlled_root / "settings.ini", "Editing", "ReplaceSourceAfterFormatChange")
+            if saved_replace_disk != initial_replace_disk:
+                raise AssertionError(
+                    f"Save changed retained ReplaceSourceAfterFormatChange: {saved_replace_disk!r}")
 
             settings = open_settings_dialog(main_hwnd, process, ids, deadline)
+            check_replace_source_unavailable(settings, ids, process, deadline, "after Save")
             resize_settings(settings, 520, 420, process, deadline)
             check_files_system_layout(settings, ids, process, deadline,
                                        "narrow after Save", expected_raw_state=2,

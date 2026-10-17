@@ -204,6 +204,15 @@ Resource-pressure clarification:
 
 ## Rules
 
+OperationGate is the single read-only native-recycle capability policy, including
+its unavailable reason. It owns no mutable request or Session state. ViewerApp
+projects it into settings, Split and command presentation. EditCommitPostAction
+carries the requested source member set and originating view generation; it is
+transport within the existing save/post-action owners, not a second authority.
+Copy publication never replaces those source identities; in-place publication
+transfers only the transaction-returned primary identity. All members are checked
+again before the existing delete preparation, without rescanning companions.
+
 1. Only the Current owner/writer may mutate the state in its row.
 2. A Worker owns execution-local parser/render/cache state only; it never becomes the Session owner.
 3. `GenerationTag` is data. It does not grant permission to increment/invalidate a generation.

@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <winioctl.h>
 #include <windowsx.h>
 #include <objidl.h>
@@ -8771,6 +8771,7 @@ private:
                     if (wParam == 30u) return RunControlledJpegCropEncodingTests();
                     if (wParam == 31u) return RunControlledJpegCropEncodingTests(true);
                     if (wParam == 32u) return RunControlledThumbnailTransitionBadgeTests(static_cast<unsigned>(lParam));
+                    if (wParam == 33u) return RunControlledPostActionIdentityTests();
                     if (wParam == 24u) return RunControlledLongCommitShutdownTest();
                     if (wParam == 25u) return PsdQuickEditActive()
                         ? qiewer::psdedit::RunControlledSaveSequence(psdQuickEditWindow_) : -1;
@@ -18617,6 +18618,7 @@ void RefreshUiFeedbackTicker() {
             case Block::EditCommitBusy: return L"已有编辑提交正在进行";
             case Block::EditorTransientAction: return L"请先确认或取消当前工具操作";
             case Block::DeleteBusy: return L"正在删除当前图片，请稍候";
+            case Block::NativeRecycleUnavailable: return fasticc::OperationGate::NativeRecycleUnavailableReason();
             case Block::DeletedUndoBusy: return L"正在恢复删除内容，请稍候";
             case Block::ExternalEditPrepareBusy: return L"正在准备外部编辑文件，请稍候";
             case Block::CloseDrainPending: return L"正在等待后台保存完成并退出，请稍候";
@@ -25687,6 +25689,8 @@ void RefreshUiFeedbackTicker() {
                     pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
                         target->path, ThumbnailCommittedDirectory(), target->neighbor, normalThumbnailCandidateRevision_};
                     if (!DeletePhotoAsset(target->path, true, -1, CompareRole::Original, true)) pendingThumbnailDeletePresentation_.reset();
+                } else if (target) {
+                    ShowToast(OperationGateReason(CurrentOperationGate().CanDelete().block));
                 }
             }
             return true;
@@ -32583,7 +32587,9 @@ void RefreshUiFeedbackTicker() {
 
         ctx.normalActive = (workspaceMode_ == WorkspaceMode::Normal);
         ctx.normalHasValidSource = !CurrentSourcePath().empty();
-        ctx.normalCanDelete = CurrentOperationGate().CanDelete().allowed;
+        const auto deleteDecision = CurrentOperationGate().CanDelete();
+        ctx.normalCanDelete = deleteDecision.allowed ||
+            deleteDecision.block == fasticc::OperationGateBlock::NativeRecycleUnavailable;
 
         ctx.isCompareVisual = IsCompareVisualMode();
         ctx.isChroma = IsChromaMode();
@@ -32733,6 +32739,8 @@ void RefreshUiFeedbackTicker() {
                     if (!DeletePhotoAsset(thumbTarget->path, true, -1, CompareRole::Original, true)) {
                         pendingThumbnailDeletePresentation_.reset();
                     }
+                } else if (thumbTarget) {
+                    ShowToast(OperationGateReason(CurrentOperationGate().CanDelete().block));
                 }
                 return;
             }
@@ -47486,6 +47494,7 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord* expectedIdentity = nullptr,
         const std::function<bool()>& beginCommit = {},
         FileIdentityRecord* committedIdentity = nullptr) {
+        if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (original.empty()) return false;
         GUID container{};
@@ -47534,7 +47543,8 @@ void RefreshUiFeedbackTicker() {
 
     bool SaveImageOverOriginal(
         const DecodedImage& image,
-        const FileIdentityRecord* expectedIdentity = nullptr) {
+        const FileIdentityRecord* expectedIdentity = nullptr,
+        FileIdentityRecord* committedIdentity = nullptr) {
         if (files_.empty() || currentIndex_ >= files_.size()) {
             return false;
         }
@@ -47571,7 +47581,7 @@ void RefreshUiFeedbackTicker() {
         }
         return ReplaceOriginalFile(
             original, temporary, fasticc::policy::kPreserveFileTimesOnRotate,
-            nullptr, expectedIdentity, nullptr, &stagedIdentity);
+            nullptr, expectedIdentity, committedIdentity, &stagedIdentity);
     }
 
     bool RotateCurrentJpegLosslessly(
@@ -49576,8 +49586,17 @@ void RefreshUiFeedbackTicker() {
             bool replacementRemoved = true;
             if (hasReplacement && !SamePath(snapshot.replacementPath, snapshot.originalPath) &&
                 GetFileAttributesW(snapshot.replacementPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                InvalidateForegroundCommitAuthorityForDiskUndo();
                 replacementRemoved = fasticc::FileCommitTransaction::DeleteOwnedFile(
                     snapshot.replacementPath, snapshot.committedIdentity);
+            }
+            if (!replacementRemoved && !restoreBackup) {
+                // Retained-source Undo has no other disk effect. Keep its exact
+                // output ownership until deletion really succeeds, so a busy
+                // decoder or third-party handle cannot consume the only retry.
+                undoStack_.push_back(std::move(snapshot));
+                ShowToast(L"生成文件暂时被占用，撤销未完成；原文件和撤销记录已保留，请稍后重试");
+                return;
             }
             SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, snapshot.originalPath.c_str(), nullptr);
             if (hasReplacement && replacementRemoved) {
@@ -49835,7 +49854,15 @@ void RefreshUiFeedbackTicker() {
         int comparePane = -1,
         CompareRole compareRole = CompareRole::Original,
         bool fromThumbnailSelection = false,
-        const FileIdentityRecord* expectedIdentity = nullptr) {
+        const FileIdentityRecord* expectedIdentity = nullptr,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>* requestedMembers = nullptr) {
+        // Product capability is checked before dirty/tool/OCR/Undo handling.
+        // A refusal owns presentation only, never a save or delete request.
+        if (!fasticc::OperationGate::NativeRecycleAvailable()) {
+            pendingThumbnailDeletePresentation_.reset();
+            ShowToast(fasticc::OperationGate::NativeRecycleUnavailableReason());
+            return false;
+        }
         if (expectedIdentity && (!expectedIdentity->valid ||
             !SameFileIdentity(*expectedIdentity, QueryFileIdentity(displayPath)))) {
             ShowToast(L"文件已被其他程序替换，已取消保存后的删除");
@@ -49844,6 +49871,35 @@ void RefreshUiFeedbackTicker() {
         const FileIdentityRecord deletionIdentity = expectedIdentity ? *expectedIdentity : FileIdentityRecord{};
         if (displayPath.empty()) {
             pendingThumbnailDeletePresentation_.reset();
+            return false;
+        }
+        // Delete uses the same OperationGate as menu/button/keyboard entry. The
+        // gate owns all async publication/load conditions that can make source
+        // destruction unsafe; no input surface may maintain a private copy.
+        const fasticc::OperationGateDecision deleteGate = CurrentOperationGate().CanDelete();
+        if (!deleteGate.allowed) {
+            pendingThumbnailDeletePresentation_.reset();
+            ShowToast(OperationGateReason(deleteGate.block));
+            return false;
+        }
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> capturedMembers;
+        std::vector<std::wstring> paths;
+        if (requestedMembers) {
+            capturedMembers = *requestedMembers;
+            for (const auto& member : capturedMembers) {
+                if (!member.second.valid || !SameFileIdentity(member.second, QueryFileIdentity(member.first))) {
+                    ShowToast(L"源文件集合已发生变化，已取消保存后的删除");
+                    return false;
+                }
+                paths.push_back(member.first);
+            }
+            if (std::none_of(paths.begin(), paths.end(), [&](const auto& member) {
+                    return SamePath(member, displayPath); })) return false;
+        } else {
+            paths = PhotoAssetPaths(displayPath, &capturedMembers);
+        }
+        if (paths.empty()) {
+            ShowToast(L"照片配对快照已过时或身份未确认，已取消删除");
             return false;
         }
         const bool presentationMatches = pendingThumbnailDeletePresentation_ &&
@@ -49864,7 +49920,7 @@ void RefreshUiFeedbackTicker() {
                 if (IsCompareVisualMode()) ToggleCompareMode();
                 const fasticc::ViewerSaveRequest saveRequest{
                     false, MakePostCommitAction(
-                        fasticc::EditCommitPostActionKind::DeleteSource, displayPath)};
+                        fasticc::EditCommitPostActionKind::DeleteSource, displayPath, -1, &capturedMembers)};
                 if (!SaveCurrentEdits(saveRequest)) {
                     pendingThumbnailDeletePresentation_.reset();
                     return false;
@@ -49885,7 +49941,7 @@ void RefreshUiFeedbackTicker() {
                 if (IsCompareVisualMode()) ToggleCompareMode();
                 const fasticc::ViewerSaveRequest saveRequest{
                     true, MakePostCommitAction(
-                        fasticc::EditCommitPostActionKind::DeleteSource, displayPath)};
+                        fasticc::EditCommitPostActionKind::DeleteSource, displayPath, -1, &capturedMembers)};
                 if (!SaveCurrentEdits(saveRequest)) {
                     pendingThumbnailDeletePresentation_.reset();
                     return false;
@@ -49896,15 +49952,6 @@ void RefreshUiFeedbackTicker() {
             if (choice == IDNO) {
                 dirty_ = false;
             }
-        }
-        // Delete uses the same OperationGate as menu/button/keyboard entry. The
-        // gate owns all async publication/load conditions that can make source
-        // destruction unsafe; no input surface may maintain a private copy.
-        const fasticc::OperationGateDecision deleteGate = CurrentOperationGate().CanDelete();
-        if (!deleteGate.allowed) {
-            pendingThumbnailDeletePresentation_.reset();
-            ShowToast(OperationGateReason(deleteGate.block));
-            return false;
         }
         const auto thumbnailTarget = fromThumbnailSelection ? ThumbnailInputDeleteTarget() : std::nullopt;
         const auto presentation = (fromThumbnailSelection && presentationMatches)
@@ -49919,12 +49966,6 @@ void RefreshUiFeedbackTicker() {
             return true;
         }
         if (deletingCurrentNormalPhoto) CancelOcr();
-        std::vector<std::pair<std::wstring, FileIdentityRecord>> capturedMembers;
-        const std::vector<std::wstring> paths = PhotoAssetPaths(displayPath, &capturedMembers);
-        if (paths.empty()) {
-            ShowToast(L"照片配对快照已过时或身份未确认，已取消删除");
-            return false;
-        }
         if (confirm && settings_.confirmDelete) {
             std::wstring message = paths.size() > 1u
                 ? L"确定将当前 JPG/RAW 照片一起移入回收站吗？\n\n"
@@ -50156,6 +50197,7 @@ void RefreshUiFeedbackTicker() {
         unsigned int densityDpi = 0u,
         const std::function<bool()>& beginCommit = {},
         FileIdentityRecord* committedIdentity = nullptr) {
+        if (!factoryOverride) factoryOverride = wicFactory_;
         const fasticc::AppSettings& saveSettings = settingsOverride ? *settingsOverride : settings_;
         if (path.empty()) return false;
 
@@ -50818,7 +50860,7 @@ void RefreshUiFeedbackTicker() {
                 ? source : std::wstring{};
             const bool destructiveConversion = decision.formatConversion &&
                 result.overwriteRequested && saveSettings.replaceSourceAfterFormatChange;
-            if (destructiveConversion) {
+            if (destructiveConversion && fasticc::OperationGate::NativeRecycleAvailable()) {
                 FileIdentityRecord backupIdentity{};
                 result.backupPath = CreateUndoBackup(
                     source, &backupIdentity, &expectedFileIdentity, shouldCancel);
@@ -50834,8 +50876,13 @@ void RefreshUiFeedbackTicker() {
                 saveImage, outputPath, container, metadataSource, &result.error,
                 factoryOverride, &saveSettings, shouldCancel, nullptr, -1, false, 0u, beginCommit,
                 &result.committedIdentity);
+            if (saved && destructiveConversion && !fasticc::OperationGate::NativeRecycleAvailable()) {
+                result.warning = L"新文件已保存，原文件已保留：" + outputPath + L"\n" +
+                    fasticc::OperationGate::NativeRecycleUnavailableReason();
+            }
             if (saved && decision.formatConversion && result.overwriteRequested &&
                 saveSettings.replaceSourceAfterFormatChange && !result.backupPath.empty() &&
+                fasticc::OperationGate::NativeRecycleAvailable() &&
                 !(shouldCancel && shouldCancel())) {
                 if (!SameFileIdentity(expectedFileIdentity, QueryFileIdentity(
                         source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
@@ -50877,7 +50924,8 @@ void RefreshUiFeedbackTicker() {
         }
     }
 
-    void HandleRecipeSaveReadyResult(RecipeSaveAsyncResult* rawResult, bool delivered) {
+    void HandleRecipeSaveReadyResult(RecipeSaveAsyncResult* rawResult, bool delivered,
+        const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>& controlledDelete = {}) {
         std::unique_ptr<RecipeSaveAsyncResult> result(rawResult);
         if (!result) return;
         const fasticc::RecipeSaveCompletionAccounting completion = recipeSave_.AccountCompletion(
@@ -50894,6 +50942,16 @@ void RefreshUiFeedbackTicker() {
         if (!delivered || !isLatestForSource || !committedFileMatches) {
             if (postAction && postCommitActionAuthority_.Matches(postAction->authority))
                 CancelPostCommitActionAuthority();
+            postAction.reset();
+        }
+        if (postAction && postAction->action.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
+            (postAction->action.sourceViewGeneration == 0u ||
+             postAction->action.sourceViewGeneration != imageLoad_.CurrentGeneration() ||
+             !SamePath(CurrentSourcePath(), result->sourcePath) ||
+             (result->editSessionSave
+                ? editWorkspaceRuntime_.Session().Revision() != result->recipeRevision
+                : editWorkspaceRuntime_.Recipe().revision != result->recipeRevision))) {
+            RetirePostCommitActionAuthority(postAction->authority);
             postAction.reset();
         }
         // A superseded request may already have acquired commit ownership. Its
@@ -51055,7 +51113,8 @@ void RefreshUiFeedbackTicker() {
 
             PreserveCommittedRecipeCheckpoint(*result);
             if (result->notifyUser && !output.empty()) {
-                ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+                if (result->warning.empty()) ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+                else ShowActionToast(result->warning);
             }
             UpdateEditorControlTexts();
             UpdateToolbarState();
@@ -51089,7 +51148,7 @@ void RefreshUiFeedbackTicker() {
                     ExecutePostCommitActionIfCurrent(
                         postAction->action, postAction->authority, result->sourceToken,
                         result->generation, result->recipeRevision, result->sourcePath, output,
-                        &result->committedIdentity);
+                        &result->committedIdentity, controlledDelete);
                 } else {
                     RetirePostCommitActionAuthority(postAction->authority);
                 }
@@ -51103,6 +51162,19 @@ void RefreshUiFeedbackTicker() {
         const bool stillCurrentSource = SamePath(CurrentSourcePath(), result->sourcePath) &&
             (!toolbarPendingResult || toolbarPendingDisplayed);
         const bool convertedPath = !output.empty() && !SamePath(output, result->sourcePath);
+        const auto reloadSavedSource = [&]() {
+            const auto before = imageLoad_.CurrentGeneration();
+            LoadCurrent();
+            // Only this exact owner's single refresh may transfer the view
+            // generation after preprojection currentness has been proven.
+            if (postAction && postAction->action.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
+                postAction->action.sourceViewGeneration == before &&
+                imageLoad_.CurrentGeneration() == before + 1u &&
+                postCommitActionAuthority_.Matches(postAction->authority) &&
+                SamePath(CurrentSourcePath(), result->sourcePath) &&
+                SameFileIdentity(result->committedIdentity, QueryFileIdentity(result->sourcePath)))
+                postAction->action.sourceViewGeneration = imageLoad_.CurrentGeneration();
+        };
         // Disk commit is complete; free the potentially hundreds-of-MiB full
         // render before starting any UI reload or folder scan.
         result->rendered.reset();
@@ -51149,7 +51221,7 @@ void RefreshUiFeedbackTicker() {
                 const uint64_t scanGeneration = folderBrowse_.NextScanGeneration();
                 QueueFolderScan(output, scanGeneration);
             } else {
-                LoadCurrent();
+                reloadSavedSource();
             }
         } else if (stillCurrentSource && !editWorkspaceRuntime_.Session().Active() &&
             !dirty_ && editWorkspaceRuntime_.Recipe().Empty()) {
@@ -51158,12 +51230,13 @@ void RefreshUiFeedbackTicker() {
             // disk commit is complete, reload so the visible pixels cannot remain
             // stale relative to the newly saved file.
             ResetEditSession();
-            LoadCurrent();
+            reloadSavedSource();
         }
 
         PreserveCommittedRecipeCheckpoint(*result);
         if (result->notifyUser && !output.empty()) {
-            ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+            if (result->warning.empty()) ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+            else ShowActionToast(result->warning);
         }
         UpdateToolbarState();
         UpdateTitle();
@@ -51173,7 +51246,7 @@ void RefreshUiFeedbackTicker() {
             ExecutePostCommitActionIfCurrent(
                 postAction->action, postAction->authority, result->sourceToken,
                 result->generation, result->recipeRevision, result->sourcePath, output,
-                &result->committedIdentity);
+                &result->committedIdentity, controlledDelete);
         }
 
         if (toolbarPendingResult && toolbarPendingDisplayed) {
@@ -51295,11 +51368,19 @@ void RefreshUiFeedbackTicker() {
     fasticc::EditCommitPostAction MakePostCommitAction(
         fasticc::EditCommitPostActionKind kind,
         const std::wstring& path = {},
-        std::int64_t index = -1) const {
+        std::int64_t index = -1,
+        const std::vector<std::pair<std::wstring, FileIdentityRecord>>* capturedMembers = nullptr) const {
         fasticc::EditCommitPostAction action;
         action.kind = kind;
         action.path = path;
         action.index = index;
+        if (kind == fasticc::EditCommitPostActionKind::DeleteSource) {
+            action.path = path.empty() ? CurrentSourcePath() : path;
+            if (capturedMembers) action.deleteSourceMembers = *capturedMembers;
+            else if (PhotoAssetPaths(action.path, &action.deleteSourceMembers).empty())
+                action.deleteSourceMembers.clear();
+            action.sourceViewGeneration = imageLoad_.CurrentGeneration();
+        }
         return action;
     }
 
@@ -51398,6 +51479,10 @@ void RefreshUiFeedbackTicker() {
         const fasticc::EditCommitPostAction& action,
         const std::wstring& source,
         const std::wstring& output) const {
+        if (action.kind == fasticc::EditCommitPostActionKind::DeleteSource)
+            return action.path.empty() ? source : action.path;
+        if (action.kind == fasticc::EditCommitPostActionKind::OpenExternalEditor && !output.empty())
+            return output;
         if (!action.path.empty() && !SamePath(action.path, source)) return action.path;
         if (!output.empty() && !SamePath(output, source)) return output;
         return source;
@@ -51408,7 +51493,9 @@ void RefreshUiFeedbackTicker() {
         const std::wstring& source,
         const std::wstring& output,
         std::uint64_t authority = 0u,
-        const FileIdentityRecord* expectedDeleteIdentity = nullptr) {
+        const FileIdentityRecord* committedIdentity = nullptr,
+        const fasticc::SourceRevisionToken* sourceToken = nullptr,
+        const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>& controlledDelete = {}) {
         if (action.kind == fasticc::EditCommitPostActionKind::None) return;
         const std::wstring effectivePath = ResolvePostCommitActionPath(action, source, output);
         switch (action.kind) {
@@ -51416,14 +51503,44 @@ void RefreshUiFeedbackTicker() {
                 RequestExternalEditorLaunch(effectivePath);
                 break;
             case fasticc::EditCommitPostActionKind::DeleteSource: {
+                const auto retirePresentation = [&]() {
+                    if (pendingThumbnailDeletePresentation_ &&
+                        pendingThumbnailDeletePresentation_->authority == authority &&
+                        SamePath(pendingThumbnailDeletePresentation_->path, effectivePath))
+                        pendingThumbnailDeletePresentation_.reset();
+                };
+                // Capability refusal still applies to any retained continuation.
+                const bool simulateDelete = ControlledGuiValidationMode() && static_cast<bool>(controlledDelete);
+                if (!fasticc::OperationGate::NativeRecycleAvailable() && !simulateDelete) {
+                    retirePresentation();
+                    ShowToast(fasticc::OperationGate::NativeRecycleUnavailableReason());
+                    break;
+                }
+                if (!sourceToken) { retirePresentation(); return; }
+                const auto resolved = fasticc::ResolveDeleteSourcePostAction(
+                    action, *sourceToken, source, output, committedIdentity);
+                if (!resolved.Valid() || std::any_of(resolved.members.begin(), resolved.members.end(),
+                        [](const auto& member) { return !SameFileIdentity(member.second, QueryFileIdentity(member.first)); })) {
+                    ShowToast(L"新文件已保存，源文件集合已变化，已取消回收原文件");
+                    retirePresentation();
+                    return;
+                }
+                // An explicit local callback observes the fully validated source
+                // set. It cannot enable the production Shell adapter.
+                if (simulateDelete) {
+                    controlledDelete(resolved.members);
+                    retirePresentation();
+                    return;
+                }
                 const bool useThumbnailPresentation =
                     pendingThumbnailDeletePresentation_.has_value() &&
                     authority != 0u &&
                     pendingThumbnailDeletePresentation_->authority == authority &&
                     SamePath(pendingThumbnailDeletePresentation_->path, effectivePath);
                 DeletePhotoAsset(
-                    effectivePath, false, -1, CompareRole::Original, useThumbnailPresentation, expectedDeleteIdentity);
-                pendingThumbnailDeletePresentation_.reset();
+                    effectivePath, false, -1, CompareRole::Original, useThumbnailPresentation,
+                    &resolved.members.front().second, &resolved.members);
+                retirePresentation();
                 break;
             }
             case fasticc::EditCommitPostActionKind::Navigate:
@@ -51448,9 +51565,20 @@ void RefreshUiFeedbackTicker() {
         std::uint64_t revision,
         const std::wstring& source,
         const std::wstring& output,
-        const FileIdentityRecord* committedIdentity = nullptr) {
+        const FileIdentityRecord* committedIdentity = nullptr,
+        const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>& controlledDelete = {}) {
         if (action.kind == fasticc::EditCommitPostActionKind::None) return;
         if (authority == 0u || !postCommitActionAuthority_.Matches(authority)) return;
+        if (action.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
+            (action.sourceViewGeneration == 0u ||
+             action.sourceViewGeneration != imageLoad_.CurrentGeneration() ||
+             (!SamePath(CurrentSourcePath(), source) &&
+              !(committedIdentity && committedIdentity->valid && !output.empty() &&
+                SamePath(CurrentSourcePath(), output) &&
+                SameFileIdentity(*committedIdentity, QueryFileIdentity(output)))))) {
+            RetirePostCommitActionAuthority(authority);
+            return;
+        }
         if (!sourceToken.MatchesSubmission(generation, revision, source)) {
             // This exact continuation is still the active authority, but its
             // source/revision token can no longer authorize execution. Retire it
@@ -51458,17 +51586,8 @@ void RefreshUiFeedbackTicker() {
             RetirePostCommitActionAuthority(authority);
             return;
         }
-        const std::wstring effective = ResolvePostCommitActionPath(action, source, output);
-        const FileIdentityRecord* expected = SamePath(effective, output) ? committedIdentity :
-            (SamePath(effective, source) ? &sourceToken.sourceIdentity : nullptr);
-        if (action.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
-            (!expected || !expected->valid || !SameFileIdentity(*expected, QueryFileIdentity(effective)))) {
-            RetirePostCommitActionAuthority(authority);
-            ShowToast(L"文件已被其他程序替换，已取消保存后的删除");
-            return;
-        }
         postCommitActionAuthority_.Complete(authority);
-        ExecutePostCommitAction(action, source, output, authority, expected);
+        ExecutePostCommitAction(action, source, output, authority, committedIdentity, &sourceToken, controlledDelete);
     }
 
     fasticc::EditCommitRequest MakeSessionSaveCommitRequest(bool overwriteRequested) const {
@@ -51485,6 +51604,11 @@ void RefreshUiFeedbackTicker() {
     }
 
     bool SaveCurrentEdits(const fasticc::ViewerSaveRequest& request = {}) {
+        if (request.postAction.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
+            !fasticc::OperationGate::NativeRecycleAvailable()) {
+            ShowToast(fasticc::OperationGate::NativeRecycleUnavailableReason());
+            return false;
+        }
         if (CaptureControlledInputAction(L"Save")) return true;
         const bool notifyUser = request.notifyUser;
         if (!dirty_) return true;
@@ -51493,6 +51617,7 @@ void RefreshUiFeedbackTicker() {
 
         const std::wstring source = CurrentSourcePath();
         if (source.empty()) return false;
+        const auto synchronousViewGeneration = imageLoad_.CurrentGeneration();
         FileIdentityRecord expectedSourceIdentity = QueryFileIdentity(
             source, fasticc::FileIdentityQuerySite::WriteBoundary);
         if (!expectedSourceIdentity.valid) {
@@ -51502,11 +51627,29 @@ void RefreshUiFeedbackTicker() {
             }
             return false;
         }
+        const FileIdentityRecord originalSourceIdentity = expectedSourceIdentity;
+        if (request.postAction.kind == fasticc::EditCommitPostActionKind::DeleteSource) {
+            const auto& members = request.postAction.deleteSourceMembers;
+            if (request.postAction.sourceViewGeneration != synchronousViewGeneration ||
+                !SamePath(request.postAction.path, source) || members.empty() ||
+                !SamePath(members.front().first, source) ||
+                !SameFileIdentity(members.front().second, originalSourceIdentity)) return false;
+            for (std::size_t i = 0u; i < members.size(); ++i) {
+                if (members[i].first.empty() || !members[i].second.valid ||
+                    !SameFileIdentity(members[i].second, QueryFileIdentity(members[i].first))) return false;
+                for (std::size_t j = 0u; j < i; ++j)
+                    if (SamePath(members[i].first, members[j].first)) return false;
+            }
+        }
         saveStatusWarning_.clear();
 
         const SaveWriteChoice writeChoice = ChooseSaveWriteMode(notifyUser, source);
         if (writeChoice == SaveWriteChoice::Cancel) return false;
         const bool overwriteRequested = writeChoice == SaveWriteChoice::Overwrite;
+        if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
+            !fasticc::OperationGate::NativeRecycleAvailable()) {
+            ShowToast(L"当前版本暂不支持回收原文件；若保存为新格式，原文件将保留");
+        }
         const bool sessionSave = editWorkspaceRuntime_.Session().Active() &&
             !editWorkspaceRuntime_.SourcePath().empty() &&
             SamePath(editWorkspaceRuntime_.SourcePath(), source) &&
@@ -51584,7 +51727,25 @@ void RefreshUiFeedbackTicker() {
             fasticc::policy::kSavePreviewBesideSource});
 
         const std::shared_ptr<DecodedImage> preDiskImage = CurrentDiskBaselineImage();
+        if (imageLoad_.CurrentGeneration() != synchronousViewGeneration ||
+            !SamePath(CurrentSourcePath(), source) || !CurrentOperationGate().CanCommit().allowed)
+            return false;
+        const std::uint64_t synchronousActionAuthority =
+            request.postAction.kind == fasticc::EditCommitPostActionKind::None
+                ? 0u : postCommitActionAuthority_.Begin();
+        struct SynchronousActionRetirement {
+            ViewerApp& app;
+            std::uint64_t authority;
+            ~SynchronousActionRetirement() { app.RetirePostCommitActionAuthority(authority); }
+        } actionRetirement{*this, synchronousActionAuthority};
+        BindPendingThumbnailDeletePresentationAuthority(request.postAction, synchronousActionAuthority, source);
+        fasticc::SourceRevisionToken synchronousSourceToken;
+        synchronousSourceToken.sourcePath = source;
+        synchronousSourceToken.sourceIdentity = originalSourceIdentity;
+        synchronousSourceToken.sessionRevision = editWorkspaceRuntime_.Recipe().revision;
+        synchronousSourceToken.submissionGeneration = synchronousActionAuthority;
         std::wstring diskUndoBackup;
+        FileIdentityRecord committedIdentity{};
         bool saved = false;
         std::wstring output;
         if (decision.overwriteSource) {
@@ -51605,7 +51766,8 @@ void RefreshUiFeedbackTicker() {
                 return false;
             }
             expectedSourceIdentity = backupIdentity;
-            saved = SaveImageOverOriginal(*saveImage, &expectedSourceIdentity);
+            saved = SaveImageOverOriginal(*saveImage, &expectedSourceIdentity, &committedIdentity);
+            if (saved) output = source;
             if (!saved) {
                 DeleteUndoBackupFile(diskUndoBackup);
                 diskUndoBackup.clear();
@@ -51638,7 +51800,8 @@ void RefreshUiFeedbackTicker() {
             const std::wstring metadataSource = kind == fasticc::SaveSourceKind::StaticRaster
                 ? source : std::wstring{};
             if (decision.formatConversion && overwriteRequested &&
-                settings_.replaceSourceAfterFormatChange) {
+                settings_.replaceSourceAfterFormatChange &&
+                fasticc::OperationGate::NativeRecycleAvailable()) {
                 FileIdentityRecord backupIdentity{};
                 diskUndoBackup = CreateUndoBackup(
                     source, &backupIdentity, &expectedSourceIdentity);
@@ -51648,7 +51811,8 @@ void RefreshUiFeedbackTicker() {
                     expectedSourceIdentity = backupIdentity;
                 }
             }
-            saved = SaveImageToChosenPath(*saveImage, output, container, metadataSource);
+            saved = SaveImageToChosenPath(*saveImage, output, container, metadataSource,
+                nullptr, nullptr, nullptr, {}, nullptr, -1, false, 0u, {}, &committedIdentity);
         }
         if (!saved) return false;
 
@@ -51656,11 +51820,10 @@ void RefreshUiFeedbackTicker() {
         currentImageMatchesSource_ = decision.overwriteSource;
         editOutputKind_ = EditOutputKind::General;
         if (decision.overwriteSource) {
-            InstallDiskCommitUndoBoundary(preDiskImage, diskUndoBackup, source);
+            InstallDiskCommitUndoBoundary(preDiskImage, diskUndoBackup, source, {}, false, false, &committedIdentity);
             diskUndoBackup.clear();
             diskBaselineImage_ = currentImage_;
-            displayedSourceIdentity_ = QueryFileIdentity(
-                source, fasticc::FileIdentityQuerySite::WriteBoundary);
+            displayedSourceIdentity_ = committedIdentity;
             displayedSourceIdentityPath_ = source;
             InvalidateCachedPath(source);
             StoreCachedImage(source, currentImage_);
@@ -51671,6 +51834,12 @@ void RefreshUiFeedbackTicker() {
             bool sourceRecycled = false;
             bool sourceChangedAfterSave = false;
             if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
+                !fasticc::OperationGate::NativeRecycleAvailable()) {
+                saveStatusWarning_ = L"新文件已保存，原文件已保留：" + output + L"\n" +
+                    fasticc::OperationGate::NativeRecycleUnavailableReason();
+            }
+            if (overwriteRequested && settings_.replaceSourceAfterFormatChange &&
+                fasticc::OperationGate::NativeRecycleAvailable() &&
                 !diskUndoBackup.empty()) {
                 if (!SameFileIdentity(expectedSourceIdentity, QueryFileIdentity(
                         source, fasticc::FileIdentityQuerySite::WriteBoundary))) {
@@ -51697,8 +51866,7 @@ void RefreshUiFeedbackTicker() {
             if (!files_.empty() && currentIndex_ < files_.size()) files_[currentIndex_] = output;
             currentImageMatchesSource_ = true;
             diskBaselineImage_ = currentImage_;
-            displayedSourceIdentity_ = QueryFileIdentity(
-                output, fasticc::FileIdentityQuerySite::WriteBoundary);
+            displayedSourceIdentity_ = committedIdentity;
             displayedSourceIdentityPath_ = output;
             BeginImagePresentationEpoch(L"save-format-conversion");
             InvalidateCachedPath(output);
@@ -51709,7 +51877,7 @@ void RefreshUiFeedbackTicker() {
             // file and therefore does not claim ownership of it in Undo.
             if (overwriteRequested) {
                 InstallDiskCommitUndoBoundary(
-                    preDiskImage, diskUndoBackup, source, output, true, sourceRecycled);
+                    preDiskImage, diskUndoBackup, source, output, true, sourceRecycled, &committedIdentity);
                 diskUndoBackup.clear();
             } else {
                 // Exporting a copy is not a destructive disk commit. Preserve the
@@ -51726,9 +51894,18 @@ void RefreshUiFeedbackTicker() {
             diskUndoBackup.clear();
         }
         if (notifyUser && !output.empty()) {
-            ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+            if (saveStatusWarning_.empty()) ShowActionToast(L"已保存 " + std::filesystem::path(output).filename().wstring());
+            else ShowActionToast(saveStatusWarning_);
         }
-        ExecutePostCommitAction(request.postAction, source, output);
+        if (request.postAction.kind == fasticc::EditCommitPostActionKind::DeleteSource &&
+            (request.postAction.sourceViewGeneration != synchronousViewGeneration ||
+             synchronousViewGeneration != imageLoad_.CurrentGeneration())) {
+            RetirePostCommitActionAuthority(synchronousActionAuthority);
+        } else {
+            ExecutePostCommitActionIfCurrent(request.postAction, synchronousActionAuthority,
+                synchronousSourceToken, synchronousActionAuthority, synchronousSourceToken.sessionRevision,
+                source, output, &committedIdentity);
+        }
         return true;
     }
 
@@ -56670,6 +56847,9 @@ void StartCustomCompression() {
         const std::wstring temporary = compression_.temporaryPath;
         const std::wstring finalPath = compression_.finalPath;
         const FileIdentityRecord stagedIdentity = compression_.stagedIdentity;
+        if (!SamePath(source, finalPath) && !fasticc::OperationGate::NativeRecycleAvailable()) {
+            ShowToast(L"将保存压缩文件并保留原文件：当前版本暂不支持回收原文件");
+        }
         if (!SameFileIdentity(compression_.sourceIdentity, QueryFileIdentity(source))) {
             fasticc::FileCommitTransaction::DeleteOwnedFile(temporary, stagedIdentity);
             compression_.Clear();
@@ -56685,10 +56865,16 @@ void StartCustomCompression() {
         }
         const std::shared_ptr<DecodedImage> preCommitImage = currentImage_;
         const FileIdentityRecord expectedSourceIdentity = compression_.sourceIdentity;
-        FileIdentityRecord backupIdentity{};
-        const std::wstring undoBackup = CreateUndoBackup(
-            source, &backupIdentity, &expectedSourceIdentity);
-        if (undoBackup.empty()) {
+        // A retained source needs replacement-only Undo, whose existing owner
+        // removes the generated output without restoring a source checkpoint.
+        // In-place replacement still requires the full original checkpoint.
+        const bool requiresSourceCheckpoint = SamePath(source, finalPath) ||
+            fasticc::OperationGate::NativeRecycleAvailable();
+        FileIdentityRecord backupIdentity = expectedSourceIdentity;
+        const std::wstring undoBackup = requiresSourceCheckpoint
+            ? CreateUndoBackup(source, &backupIdentity, &expectedSourceIdentity)
+            : std::wstring{};
+        if (requiresSourceCheckpoint && undoBackup.empty()) {
             ShowCenteredMessageBox(
                 hwnd_,
                 L"无法建立压缩前的撤销备份；为避免覆盖后无法恢复，本次确认已取消。",
@@ -56721,7 +56907,10 @@ void StartCustomCompression() {
                 // Publishing the replacement path and removing the old source are
                 // one logical commit, but never recycle a source whose identity no
                 // longer matches the checkpoint created for this transaction.
-                if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source))) {
+                if (!fasticc::OperationGate::NativeRecycleAvailable()) {
+                    error = L"新文件已保存，原文件已保留：" + finalPath + L"\n" +
+                        fasticc::OperationGate::NativeRecycleUnavailableReason();
+                } else if (!SameFileIdentity(backupIdentity, QueryFileIdentity(source))) {
                     error = L"压缩文件已生成，但原文件随后发生变化；两份文件均已保留。";
                 } else if (!MovePathToRecycleBin(source)) {
                     error = L"压缩文件已生成；T05 BLOCKED：原生回收尚未验证，两份文件均已保留。";

@@ -1,4 +1,5 @@
 #include "tooltip_catalog.h"
+#include "operation_gate.h"
 
 namespace fasticc {
 
@@ -31,6 +32,9 @@ const wchar_t* TooltipText(TooltipId id) noexcept {
         case TooltipId::SettingsAutoSave:
             return L"切换图片时自动保存尚未保存的编辑。";
         case TooltipId::SettingsRecycleAfterConvert:
+            if (!OperationGate::NativeRecycleAvailable()) {
+                return OperationGate::NativeRecycleUnavailableReason();
+            }
             return L"仅当保存流程明确要求替换源文件且必须转换格式时，验证新文件成功后才把原文件移入回收站；“保存为副本”不会删除原文件。";
         case TooltipId::SettingsPreferRaster:
             return L"RAW 与同名 JPEG/PNG 同时存在时，优先浏览成片文件。";

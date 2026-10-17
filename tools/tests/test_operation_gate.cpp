@@ -1,6 +1,7 @@
 #include "operation_gate.h"
 
 #include <cassert>
+#include <cwchar>
 
 using fasticc::OperationGate;
 using fasticc::OperationGateBlock;
@@ -19,6 +20,11 @@ static OperationGateState NormalState() {
 }
 
 int main() {
+    assert(!OperationGate::NativeRecycleAvailable());
+    assert(std::wcscmp(
+        OperationGate::NativeRecycleUnavailableReason(),
+        L"当前版本暂不支持回收原文件") == 0);
+
     {
         const OperationGate gate(NormalState());
         assert(gate.CanNavigate().allowed);
@@ -26,7 +32,8 @@ int main() {
         assert(gate.CanEnterEdit().allowed);
         assert(gate.CanStartExternalEdit().allowed);
         assert(gate.CanCommit().allowed);
-        assert(gate.CanDelete().allowed);
+        assert(!gate.CanDelete().allowed);
+        assert(gate.CanDelete().block == OperationGateBlock::NativeRecycleUnavailable);
         assert(gate.CanPresentEditControls().allowed);
     }
 

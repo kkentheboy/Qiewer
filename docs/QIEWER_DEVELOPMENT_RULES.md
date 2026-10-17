@@ -167,6 +167,11 @@ retire gesture state. Other workspaces keep their own existing input policies.
 
 ## Validation timing
 
+Unavailable native recycle is projected from OperationGate into delete commands,
+settings and Split. Delete refusal precedes dirty/tool/OCR/save/task effects.
+Settings preserve their historical preference while projecting it as unavailable;
+source retention and successful output publication are reported independently.
+
 `tools/validation_policy.json` remains the machine authority for validation
 classification and soak scope; `tools/run_validation.ps1` is the execution entry.
 During development and PR iteration, `Auto` runs fast validation and reports

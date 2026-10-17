@@ -386,25 +386,233 @@
         photoAssets_ = full.assets;
         const auto originalDisplay = QueryFileIdentity(display);
         const auto originalRaw = QueryFileIdentity(raw);
-        for (int entry = 0; entry < 3; ++entry) {
-            photoAssets_ = full.assets;
-            const bool admitted = DeletePhotoAsset(display, false, entry == 2 ? 0 : -1,
-                CompareRole::Original, entry == 1, &originalDisplay);
-            check(admitted, entry == 0 ? L"ordinary delete production worker admitted" :
-                entry == 1 ? L"thumbnail delete production worker admitted" : L"Compare delete production worker admitted");
-            const auto started = GetTickCount64();
-            while (deletePhotoBusy_ && GetTickCount64() - started < 10000u) {
-                DrainUndeliveredRecipeSaves(false);
-                MSG message{};
-                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&message); DispatchMessageW(&message);
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto deleteGenerationBefore = deletePhotoGeneration_.load(std::memory_order_acquire);
+        const auto deletedUndoCountBefore = deletedAssetUndoStack_.size();
+        const auto recipePendingBefore = recipeSave_.PendingCount();
+        struct DeleteStateSnapshot {
+            bool sessionActive = false;
+            std::vector<fasticc::DocumentSession::HistoryItem> sessionHistory;
+            std::size_t sessionHistoryIndex = 0u;
+            std::uint64_t sessionRevision = 0u;
+            std::uint64_t sessionSavedRevision = 0u;
+            std::uint64_t sessionNode = 0u;
+            std::uint64_t sessionStateVersion = 0u;
+            bool sessionDirty = false;
+            WorkspaceMode workspaceMode = WorkspaceMode::Normal;
+            bool editWorkspaceActive = false;
+            fasticc::EditTool editTool = fasticc::EditTool::None;
+            bool dirty = false;
+            bool autoSave = false;
+            bool chromaMode = false;
+            bool chromaPending = false;
+            bool chromaBusy = false;
+            bool chromaSessionChanged = false;
+            bool ocrBusy = false;
+            bool ocrVisible = false;
+            bool ocrSplitWorkspace = false;
+            std::size_t undoCount = 0u;
+            std::size_t redoCount = 0u;
+            std::size_t deletedUndoCount = 0u;
+            std::size_t backupCount = 0u;
+            unsigned int recipePendingCount = 0u;
+            std::size_t recipeFailedCount = 0u;
+            bool recipeDrainPending = false;
+            bool editSaveBusy = false;
+            bool editCommitBusy = false;
+            unsigned int activeFileCommitCount = 0u;
+            std::uint64_t deleteGeneration = 0u;
+            std::uint64_t deletedUndoGeneration = 0u;
+            bool deleteBusy = false;
+            bool deletedUndoBusy = false;
+            std::size_t currentIndex = 0u;
+            std::wstring currentSource;
+            std::wstring displayedSourcePath;
+            FileIdentityRecord displayedSourceIdentity{};
+            FileIdentityRecord displayIdentity{};
+            FileIdentityRecord rawIdentity{};
+        };
+        const auto countUndoBackups = [&]() {
+            std::size_t count = 0u;
+            for (const auto& snapshot : undoStack_) if (!snapshot.backupPath.empty()) ++count;
+            for (const auto& snapshot : redoStack_) if (!snapshot.backupPath.empty()) ++count;
+            for (const auto& record : deletedAssetUndoStack_) {
+                for (const auto& file : record.files) if (!file.second.empty()) ++count;
             }
-            check(!deletePhotoBusy_ && SameFileIdentity(originalDisplay, QueryFileIdentity(display)) &&
-                SameFileIdentity(originalRaw, QueryFileIdentity(raw)),
-                L"actual paired delete T05 refusal retains both original objects");
+            return count;
+        };
+        const auto captureDeleteState = [&]() {
+            DeleteStateSnapshot snapshot;
+            const auto& session = editWorkspaceRuntime_.Session();
+            snapshot.sessionActive = session.Active();
+            snapshot.sessionHistory = session.History();
+            snapshot.sessionHistoryIndex = session.CurrentHistoryIndex();
+            snapshot.sessionRevision = session.Revision();
+            snapshot.sessionSavedRevision = session.SavedRevision();
+            snapshot.sessionNode = session.CurrentHistoryNodeId();
+            snapshot.sessionStateVersion = session.CurrentHistoryStateVersion();
+            snapshot.sessionDirty = session.HasUnsavedChanges();
+            snapshot.workspaceMode = workspaceMode_;
+            snapshot.editWorkspaceActive = editWorkspaceRuntime_.Active();
+            snapshot.editTool = editActiveTool_;
+            snapshot.dirty = dirty_;
+            snapshot.autoSave = settings_.autoSaveEdits;
+            snapshot.chromaMode = IsChromaMode();
+            snapshot.chromaPending = HasPendingChromaAction();
+            snapshot.chromaBusy = chromaBusy_;
+            snapshot.chromaSessionChanged = chromaSessionChanged_;
+            snapshot.ocrBusy = ocrBusy_;
+            snapshot.ocrVisible = ocrOverlay_.IsVisible();
+            snapshot.ocrSplitWorkspace = ocrOverlay_.UsesSplitWorkspace();
+            snapshot.undoCount = undoStack_.size();
+            snapshot.redoCount = redoStack_.size();
+            snapshot.deletedUndoCount = deletedAssetUndoStack_.size();
+            snapshot.backupCount = countUndoBackups();
+            snapshot.recipePendingCount = recipeSave_.PendingCount();
+            snapshot.recipeFailedCount = recipeSave_.FailedSaveCount();
+            snapshot.recipeDrainPending = recipeSave_.HasDrainPostAction();
+            snapshot.editSaveBusy = editWorkspaceRuntime_.SaveBusy();
+            snapshot.editCommitBusy = editCommitCoordinator_.Active();
+            snapshot.activeFileCommitCount = activeFileCommitCount_.load(std::memory_order_acquire);
+            snapshot.deleteGeneration = deletePhotoGeneration_.load(std::memory_order_acquire);
+            snapshot.deletedUndoGeneration = deletedAssetUndoGeneration_.load(std::memory_order_acquire);
+            snapshot.deleteBusy = deletePhotoBusy_;
+            snapshot.deletedUndoBusy = deletedAssetUndoBusy_;
+            snapshot.currentIndex = currentIndex_;
+            snapshot.currentSource = CurrentSourcePath();
+            snapshot.displayedSourcePath = displayedSourceIdentityPath_;
+            snapshot.displayedSourceIdentity = displayedSourceIdentity_;
+            snapshot.displayIdentity = QueryFileIdentity(display);
+            snapshot.rawIdentity = QueryFileIdentity(raw);
+            return snapshot;
+        };
+        const auto sameHistory = [](const auto& left, const auto& right) {
+            if (left.size() != right.size()) return false;
+            for (std::size_t index = 0u; index < left.size(); ++index) {
+                if (left[index].label != right[index].label ||
+                    left[index].revision != right[index].revision ||
+                    left[index].historyNodeId != right[index].historyNodeId) return false;
+            }
+            return true;
+        };
+        const auto sameIdentity = [](const FileIdentityRecord& left,
+                                     const FileIdentityRecord& right) {
+            return (!left.valid && !right.valid) || SameFileIdentity(left, right);
+        };
+        const auto sameDeleteState = [&](const DeleteStateSnapshot& before,
+                                         const DeleteStateSnapshot& after) {
+            return before.sessionActive == after.sessionActive &&
+                sameHistory(before.sessionHistory, after.sessionHistory) &&
+                before.sessionHistoryIndex == after.sessionHistoryIndex &&
+                before.sessionRevision == after.sessionRevision &&
+                before.sessionSavedRevision == after.sessionSavedRevision &&
+                before.sessionNode == after.sessionNode &&
+                before.sessionStateVersion == after.sessionStateVersion &&
+                before.sessionDirty == after.sessionDirty &&
+                before.workspaceMode == after.workspaceMode &&
+                before.editWorkspaceActive == after.editWorkspaceActive &&
+                before.editTool == after.editTool && before.dirty == after.dirty &&
+                before.autoSave == after.autoSave && before.chromaMode == after.chromaMode &&
+                before.chromaPending == after.chromaPending && before.chromaBusy == after.chromaBusy &&
+                before.chromaSessionChanged == after.chromaSessionChanged &&
+                before.ocrBusy == after.ocrBusy && before.ocrVisible == after.ocrVisible &&
+                before.ocrSplitWorkspace == after.ocrSplitWorkspace &&
+                before.undoCount == after.undoCount && before.redoCount == after.redoCount &&
+                before.deletedUndoCount == after.deletedUndoCount &&
+                before.backupCount == after.backupCount &&
+                before.recipePendingCount == after.recipePendingCount &&
+                before.recipeFailedCount == after.recipeFailedCount &&
+                before.recipeDrainPending == after.recipeDrainPending &&
+                before.editSaveBusy == after.editSaveBusy &&
+                before.editCommitBusy == after.editCommitBusy &&
+                before.activeFileCommitCount == after.activeFileCommitCount &&
+                before.deleteGeneration == after.deleteGeneration &&
+                before.deletedUndoGeneration == after.deletedUndoGeneration &&
+                before.deleteBusy == after.deleteBusy &&
+                before.deletedUndoBusy == after.deletedUndoBusy &&
+                before.currentIndex == after.currentIndex &&
+                before.currentSource == after.currentSource &&
+                before.displayedSourcePath == after.displayedSourcePath &&
+                sameIdentity(before.displayedSourceIdentity, after.displayedSourceIdentity) &&
+                sameIdentity(before.displayIdentity, after.displayIdentity) &&
+                sameIdentity(before.rawIdentity, after.rawIdentity);
+        };
+        const auto savedAutoSave = settings_.autoSaveEdits;
+        const auto savedWorkspaceMode = workspaceMode_;
+        const auto savedChromaSample = chromaSample_;
+        const auto savedChromaPendingPreview = chromaPendingPreview_;
+        const bool savedChromaBusy = chromaBusy_;
+        const bool savedChromaSessionChanged = chromaSessionChanged_;
+        const bool savedChromaSessionUsesDocument = chromaSessionUsesDocument_;
+        const bool savedOcrBusy = ocrBusy_;
+        const bool savedDirty = dirty_;
+        const auto savedPendingThumbnailDeletePresentation = pendingThumbnailDeletePresentation_;
+        for (int entry = 0; entry < 3; ++entry) {
+            for (int dirtyState = 0; dirtyState < 2; ++dirtyState) {
+                for (int autoSaveState = 0; autoSaveState < 2; ++autoSaveState) {
+                    for (int modalState = 0; modalState < 4; ++modalState) {
+                        const bool chromaPending = (modalState & 1) != 0;
+                        const bool ocrActive = (modalState & 2) != 0;
+                        photoAssets_ = full.assets;
+                        settings_.autoSaveEdits = autoSaveState != 0;
+                        dirty_ = dirtyState != 0;
+                        workspaceMode_ = chromaPending ? WorkspaceMode::Chroma : WorkspaceMode::Normal;
+                        chromaSample_ = chromaPending ? fasticc::ChromaKeySample{32u, 64u, 96u, true} :
+                            fasticc::ChromaKeySample{};
+                        chromaPendingPreview_ = chromaPending ? currentImage_ : nullptr;
+                        chromaBusy_ = false;
+                        chromaSessionChanged_ = chromaPending;
+                        chromaSessionUsesDocument_ = false;
+                        ocrBusy_ = ocrActive;
+                        pendingThumbnailDeletePresentation_.reset();
+                        const auto before = captureDeleteState();
+                        const bool admitted = DeletePhotoAsset(display, false, entry == 2 ? 0 : -1,
+                            CompareRole::Original, entry == 1, &originalDisplay);
+                        const auto after = captureDeleteState();
+                        const bool sourceIdentitiesUnchanged =
+                            sameIdentity(originalDisplay, QueryFileIdentity(display)) &&
+                            sameIdentity(originalRaw, QueryFileIdentity(raw)) &&
+                            sameIdentity(before.displayIdentity, after.displayIdentity) &&
+                            sameIdentity(before.rawIdentity, after.rawIdentity);
+                        const bool unchanged = !admitted && sameDeleteState(before, after) &&
+                            sourceIdentitiesUnchanged && !deletePhotoBusy_ &&
+                            deletePhotoGeneration_.load(std::memory_order_acquire) == deleteGenerationBefore &&
+                            deletedAssetUndoStack_.size() == deletedUndoCountBefore &&
+                            recipeSave_.PendingCount() == recipePendingBefore;
+                        const std::wstring label =
+                            std::wstring(entry == 0 ? L"ordinary" : entry == 1 ? L"thumbnail" : L"Compare") +
+                            L" delete rejects dirty=" + std::to_wstring(dirtyState) +
+                            L" autoSave=" + std::to_wstring(autoSaveState) +
+                            L" chromaPending=" + std::to_wstring(chromaPending ? 1 : 0) +
+                            L" ocrActive=" + std::to_wstring(ocrActive ? 1 : 0) +
+                            L" before any side effect";
+                        if (!unchanged) ++failures;
+                        fasticc::AppendDiagnosticLog(L"RAW_PAIR_SAFETY_TEST",
+                            std::wstring(unchanged ? L"PASS " : L"FAIL ") + label);
+                        settings_.autoSaveEdits = savedAutoSave;
+                        dirty_ = savedDirty;
+                        workspaceMode_ = savedWorkspaceMode;
+                        chromaSample_ = savedChromaSample;
+                        chromaPendingPreview_ = savedChromaPendingPreview;
+                        chromaBusy_ = savedChromaBusy;
+                        chromaSessionChanged_ = savedChromaSessionChanged;
+                        chromaSessionUsesDocument_ = savedChromaSessionUsesDocument;
+                        ocrBusy_ = savedOcrBusy;
+                        pendingThumbnailDeletePresentation_ = savedPendingThumbnailDeletePresentation;
+                    }
+                }
+            }
         }
+        settings_.autoSaveEdits = savedAutoSave;
+        dirty_ = savedDirty;
+        workspaceMode_ = savedWorkspaceMode;
+        chromaSample_ = savedChromaSample;
+        chromaPendingPreview_ = savedChromaPendingPreview;
+        chromaBusy_ = savedChromaBusy;
+        chromaSessionChanged_ = savedChromaSessionChanged;
+        chromaSessionUsesDocument_ = savedChromaSessionUsesDocument;
+        ocrBusy_ = savedOcrBusy;
+        pendingThumbnailDeletePresentation_ = savedPendingThumbnailDeletePresentation;
+        photoAssets_ = full.assets;
         // A rename of this test-owned RAW invalidates the old scan. Neither
         // path selection nor the already captured preparation request may adopt
         // the new occupant at the old path.
@@ -611,6 +819,134 @@
         return 0;
     }
 
+    int RunControlledPostActionIdentityTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
+            CurrentSourcePath().empty() || editWorkspaceRuntime_.Session().Active()) return -1;
+        struct DialogCapture {
+            bool previous = gControlledFileSafetyDialogCapture;
+            DialogCapture() { gControlledFileSafetyDialogCapture = true; }
+            ~DialogCapture() { gControlledFileSafetyDialogCapture = previous; }
+        } capture;
+        const auto source = CurrentSourcePath();
+        wchar_t rootText[32768]{};
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", rootText, static_cast<DWORD>(std::size(rootText)));
+        if (std::filesystem::path(source).parent_path().lexically_normal() !=
+            std::filesystem::path(rootText).lexically_normal()) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"POST_ACTION_IDENTITY_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto companion = (std::filesystem::path(rootText) / L"post-companion.png").wstring();
+        const auto output = (std::filesystem::path(rootText) / L"post-copy.png").wstring();
+        FileIdentityRecord copyIdentity{};
+        check(SaveImageToChosenPath(*currentImage_, companion, GUID_ContainerFormatPng, {}) &&
+            SaveImageToChosenPath(*currentImage_, output, GUID_ContainerFormatPng, {},
+                nullptr, nullptr, nullptr, {}, nullptr, -1, false, 0u, {}, &copyIdentity),
+            L"real source companion and copy fixtures publish through production encoder");
+        const auto initialSource = QueryFileIdentity(source);
+        const auto initialCompanion = QueryFileIdentity(companion);
+        auto action = MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, source);
+        action.deleteSourceMembers = {{source, initialSource}, {companion, initialCompanion}};
+        fasticc::SourceRevisionToken token{source, initialSource, 17u, 19u};
+        unsigned int callbacks = 0u;
+        std::vector<std::pair<std::wstring, FileIdentityRecord>> observed;
+        const std::function<void(const std::vector<std::pair<std::wstring, FileIdentityRecord>>&)>
+            simulate = [&](const auto& members) { ++callbacks; observed = members; };
+        const auto run = [&](const auto& requested, const auto& sourceToken,
+                             const std::wstring& committedPath, const FileIdentityRecord* identity) {
+            const auto authority = postCommitActionAuthority_.Begin();
+            pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{
+                source, std::filesystem::path(source).parent_path().wstring(), {}, 0u, authority};
+            ExecutePostCommitActionIfCurrent(requested, authority, sourceToken,
+                sourceToken.submissionGeneration, sourceToken.sessionRevision, source, committedPath, identity, simulate);
+        };
+        run(action, token, output, &copyIdentity);
+        check(callbacks == 1u && observed.size() == 2u && SamePath(observed.front().first, source) &&
+            SameFileIdentity(observed.front().second, initialSource) &&
+            SameFileIdentity(observed.back().second, initialCompanion) && !pendingThumbnailDeletePresentation_,
+            L"production copy continuation sends captured source pair to explicit local simulation, never output");
+        FileIdentityRecord committedSource{};
+        check(SaveImageOverPath(*currentImage_, source, false, nullptr, nullptr, nullptr, {},
+                &initialSource, {}, &committedSource), L"trusted in-place transaction returns committed primary identity");
+        run(action, token, source, &committedSource);
+        check(callbacks == 2u && observed.size() == 2u &&
+            SameFileIdentity(observed.front().second, committedSource) &&
+            SameFileIdentity(observed.back().second, initialCompanion),
+            L"production in-place continuation transfers only trusted primary identity and retains companion version");
+        run(action, token, output, &copyIdentity);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_,
+            L"copy continuation refuses replaced source and retires exact presentation");
+        auto malformed = action;
+        malformed.deleteSourceMembers.clear();
+        run(malformed, token, source, &committedSource);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_, L"empty captured source set refuses simulation");
+        auto staleView = action;
+        ++staleView.sourceViewGeneration;
+        run(staleView, token, source, &committedSource);
+        check(callbacks == 2u && !postCommitActionAuthority_.Active(), L"stale view generation cannot execute continuation");
+        FileIdentityRecord changedCompanion{};
+        check(SaveImageOverPath(*currentImage_, companion, false, nullptr, nullptr, nullptr, {},
+                &initialCompanion, {}, &changedCompanion), L"owned companion replacement fixture");
+        run(action, token, source, &committedSource);
+        check(callbacks == 2u && !pendingThumbnailDeletePresentation_, L"changed companion refuses entire captured set");
+        const auto oldAuthority = postCommitActionAuthority_.Begin();
+        const auto newAuthority = postCommitActionAuthority_.Begin();
+        pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{source, {}, {}, 0u, newAuthority};
+        ExecutePostCommitActionIfCurrent(action, oldAuthority, token, 19u, 17u, source, source, &committedSource, simulate);
+        check(callbacks == 2u && postCommitActionAuthority_.Matches(newAuthority) &&
+            pendingThumbnailDeletePresentation_ && pendingThumbnailDeletePresentation_->authority == newAuthority,
+            L"old completion preserves newer request and presentation authority");
+        RetirePostCommitActionAuthority(newAuthority);
+
+        fasticc::EditRecipe liveRecipe;
+        liveRecipe.revision = 2319u;
+        editWorkspaceRuntime_.ReplaceRecipe(liveRecipe);
+        dirty_ = true;
+        const auto submission = recipeSave_.BeginSubmission(source, liveRecipe.revision);
+        auto result = std::make_unique<RecipeSaveAsyncResult>();
+        result->sourcePath = source;
+        result->sourceFileIdentity = committedSource;
+        result->sourceToken = {source, committedSource, liveRecipe.revision, submission.generation};
+        result->generation = submission.generation;
+        result->recipeRevision = liveRecipe.revision;
+        result->latestGenerationToken = submission.token;
+        result->recipeSource = currentImage_;
+        result->undoPreview = currentImage_;
+        result->rendered = currentImage_;
+        result->overwriteRequested = true;
+        result->saveSettings = settings_;
+        result->notifyUser = false;
+        action = MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, source);
+        action.deleteSourceMembers = {{source, committedSource}, {companion, changedCompanion}};
+        const auto authority = postCommitActionAuthority_.Begin();
+        check(recipeSave_.AttachPostActionToLatest(source, liveRecipe.revision, action, authority),
+            L"legacy result continuation registers with existing save owner");
+        recipeSave_.EnqueueLatest(std::move(result), [](const auto& left, const auto& right) { return SamePath(left, right); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        std::wstring inPlaceOutput;
+        const bool saved = rendering && SaveRenderedRecipeResult(*rendering, inPlaceOutput, wicFactory_);
+        check(saved && SamePath(inPlaceOutput, source), L"legacy real in-place save reports logical source output");
+        if (rendering) {
+            rendering->outputPath = inPlaceOutput;
+            rendering->diskSaveAttempted = true;
+            rendering->diskSaved = saved;
+            const auto finalIdentity = rendering->committedIdentity;
+            const auto generationBeforeReload = imageLoad_.CurrentGeneration();
+            HandleRecipeSaveReadyResult(rendering.release(), true, simulate);
+            check(saved && callbacks == 3u && imageLoad_.CurrentGeneration() == generationBeforeReload + 1u &&
+                observed.size() == 2u && SameFileIdentity(observed.front().second, finalIdentity) &&
+                SameFileIdentity(observed.back().second, changedCompanion) &&
+                !postCommitActionAuthority_.Active() && recipeSave_.PendingCount() == 0u,
+                L"legacy real completion survives only its own reload and executes exact committed source pair");
+        }
+        check(!fasticc::OperationGate::NativeRecycleAvailable() && QueryFileIdentity(source).valid &&
+            QueryFileIdentity(companion).valid && QueryFileIdentity(output).valid,
+            L"all local simulations preserve files and keep production native recycle unavailable");
+        fasticc::AppendDiagnosticLog(L"POST_ACTION_IDENTITY_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
     int RunControlledFileSafetyTests() {
         if (!ControlledGuiValidationMode() || !currentImage_ || !wicFactory_ ||
             workspaceMode_ != WorkspaceMode::Normal) return -1;
@@ -718,6 +1054,136 @@
             L"real ConfirmCompression refuses foreign staged object without touching source");
         compression_.Clear();
         SetWorkspaceMode(WorkspaceMode::Normal);
+        const auto replacementStage = (root / L"compression-replacement-stage.jpg").wstring();
+        const auto replacementFinal = (root / L"compression-replacement-final.jpg").wstring();
+        FileIdentityRecord replacementStageIdentity{};
+        const HRESULT replacementEncodeHr = EncodeImageToFile(
+            replacementStage, GUID_ContainerFormatJpeg, *source, 92, {},
+            wicFactory_, false, 0u, &replacementStageIdentity);
+        check(SUCCEEDED(replacementEncodeHr) && replacementStageIdentity.valid,
+            L"compression replacement creates a creator-bound JPEG stage from the native PNG source");
+        const auto replacementSourceIdentity = QueryFileIdentity(nativeSource);
+        const auto savedCompressionFiles = files_;
+        const auto savedCompressionIndex = currentIndex_;
+        const auto savedCompressionMode = workspaceMode_;
+        if (SUCCEEDED(replacementEncodeHr) && replacementStageIdentity.valid &&
+            replacementSourceIdentity.valid) {
+            files_ = {nativeSource};
+            currentIndex_ = 0u;
+            compression_.sourcePath = nativeSource;
+            compression_.finalPath = replacementFinal;
+            compression_.temporaryPath = replacementStage;
+            compression_.sourceIdentity = replacementSourceIdentity;
+            compression_.stagedIdentity = replacementStageIdentity;
+            workspaceMode_ = WorkspaceMode::CompressionCompare;
+            ConfirmCompression();
+            const auto replacementFinalIdentity = QueryFileIdentity(replacementFinal);
+            const auto replacementSourceAfter = QueryFileIdentity(nativeSource);
+            const auto replacementSnapshot = std::find_if(
+                undoStack_.rbegin(), undoStack_.rend(), [&](const EditSnapshot& item) {
+                    return SamePath(item.originalPath, nativeSource) &&
+                        SamePath(item.replacementPath, replacementFinal);
+                });
+            check(replacementFinalIdentity.valid &&
+                VerifySavedImageFile(replacementFinal, source->width, source->height, false,
+                    &GUID_ContainerFormatJpeg, wicFactory_) &&
+                GetFileAttributesW(replacementStage.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                SameFileIdentity(replacementSourceIdentity, replacementSourceAfter),
+                L"different-format ConfirmCompression publishes the JPEG and preserves the PNG source identity");
+            check(replacementSnapshot != undoStack_.rend() &&
+                replacementSnapshot->backupPath.empty() &&
+                SamePath(replacementSnapshot->replacementPath, replacementFinal) &&
+                replacementSnapshot->removeReplacementOnUndo &&
+                !replacementSnapshot->originalRemovedByCommit &&
+                replacementSnapshot->committedIdentity.valid,
+                L"different-format ConfirmCompression retains replacement-only Undo without a source checkpoint");
+            HANDLE heldReplacement = CreateFileW(replacementFinal.c_str(), GENERIC_READ,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(heldReplacement != INVALID_HANDLE_VALUE, L"owned output lock fixture for replacement-only Undo");
+            UndoLastEdit();
+            check(QueryFileIdentity(replacementFinal).valid &&
+                std::any_of(undoStack_.begin(), undoStack_.end(), [&](const EditSnapshot& item) {
+                    return SamePath(item.replacementPath, replacementFinal) && item.removeReplacementOnUndo;
+                }) && SameFileIdentity(replacementSourceIdentity, QueryFileIdentity(nativeSource)),
+                L"busy generated output retains exact Undo ownership and both original files for retry");
+            if (heldReplacement != INVALID_HANDLE_VALUE) CloseHandle(heldReplacement);
+            const auto retryDeadline = GetTickCount64() + 10000u;
+            while (QueryFileIdentity(replacementFinal).valid && GetTickCount64() < retryDeadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                UndoLastEdit();
+                Sleep(5u);
+            }
+            check(!QueryFileIdentity(replacementFinal).valid &&
+                SameFileIdentity(replacementSourceIdentity, QueryFileIdentity(nativeSource)),
+                L"real replacement-only Undo removes generated JPEG and preserves retained PNG identity");
+        } else {
+            compression_.Clear();
+        }
+        files_ = savedCompressionFiles;
+        currentIndex_ = savedCompressionIndex;
+        workspaceMode_ = savedCompressionMode;
+        const auto recipeSourceJpeg = (root / L"recipe-alpha-source.jpg").wstring();
+        check(SaveImageToChosenPath(*source, recipeSourceJpeg, GUID_ContainerFormatJpeg, {}, &error,
+            wicFactory_), L"recipe conversion creates a real JPEG source fixture");
+        const auto recipeSourceIdentity = QueryFileIdentity(recipeSourceJpeg);
+        const auto alphaRendered = std::make_shared<DecodedImage>(*source);
+        alphaRendered->width = 2u;
+        alphaRendered->height = 2u;
+        alphaRendered->sourceWidth = 2u;
+        alphaRendered->sourceHeight = 2u;
+        alphaRendered->outputWidth = 0u;
+        alphaRendered->outputHeight = 0u;
+        alphaRendered->animationSrgbFrames.clear();
+        alphaRendered->animationDisplayFrames.clear();
+        alphaRendered->animationDelaysMs.clear();
+        alphaRendered->srgbPixels = {
+            255u, 0u, 0u, 128u, 0u, 255u, 0u, 255u,
+            0u, 0u, 255u, 255u, 255u, 255u, 255u, 255u};
+        alphaRendered->displayPixels = alphaRendered->srgbPixels;
+        const std::uint64_t recipeRevision = 2301u;
+        const auto recipeAuthority = recipeSave_.BeginSubmission(recipeSourceJpeg, recipeRevision);
+        auto recipeResult = std::make_unique<RecipeSaveAsyncResult>();
+        recipeResult->sourcePath = recipeSourceJpeg;
+        recipeResult->sourceFileIdentity = recipeSourceIdentity;
+        recipeResult->sourceToken = {
+            recipeSourceJpeg, recipeSourceIdentity, recipeRevision, recipeAuthority.generation};
+        recipeResult->generation = recipeAuthority.generation;
+        recipeResult->recipeRevision = recipeRevision;
+        recipeResult->latestGenerationToken = recipeAuthority.token;
+        recipeResult->recipeSource = std::make_shared<DecodedImage>(*source);
+        recipeResult->undoPreview = recipeResult->recipeSource;
+        recipeResult->rendered = alphaRendered;
+        recipeResult->overwriteRequested = true;
+        recipeResult->saveSettings = settings_;
+        recipeResult->saveSettings.overwriteOriginal = true;
+        recipeResult->saveSettings.replaceSourceAfterFormatChange = true;
+        recipeSave_.EnqueueLatest(std::move(recipeResult),
+            [](const auto& left, const auto& right) { return SamePath(left, right); });
+        auto rendering = recipeSave_.WaitTakeNext();
+        std::wstring recipeOutput;
+        const bool recipeSaved = rendering && SaveRenderedRecipeResult(
+            *rendering, recipeOutput, wicFactory_, &rendering->saveSettings);
+        const auto recipeOutputIdentity = recipeOutput.empty()
+            ? FileIdentityRecord{} : QueryFileIdentity(recipeOutput);
+        const auto recipeSourceAfter = QueryFileIdentity(recipeSourceJpeg);
+        const bool retainedWarning = rendering &&
+            rendering->warning.find(L"已保存") != std::wstring::npos &&
+            rendering->warning.find(L"已保留") != std::wstring::npos;
+        check(recipeSaved && !recipeOutput.empty() && recipeOutputIdentity.valid &&
+            VerifySavedImageFile(recipeOutput, alphaRendered->width, alphaRendered->height, true,
+                &GUID_ContainerFormatPng, wicFactory_) &&
+            SameFileIdentity(recipeSourceIdentity, recipeSourceAfter),
+            L"real recipe format conversion publishes verified alpha PNG output and preserves JPEG source identity");
+        check(rendering && rendering->backupPath.empty() && retainedWarning &&
+            !rendering->sourceRecycledAfterConversion,
+            L"recipe format conversion retains source when native recycle capability is unavailable");
+        const auto recipeAccounted = recipeSave_.AccountCompletion(
+            recipeSourceJpeg, recipeAuthority.generation, recipeRevision);
+        check(recipeAccounted.accounted && recipeAccounted.remaining == 0u,
+            L"real recipe conversion completion clears its exact pending request");
         const auto original = (root / L"ordinary-undo.png").wstring();
         check(SaveImageToChosenPath(*source, original, GUID_ContainerFormatPng, {}, &error, wicFactory_),
             L"ordinary Undo source created through production save");
@@ -2709,6 +3175,48 @@
         controlledSplitExportFailAfter_.store(-1);
         controlledSplitCaptureResult_ = false;
         controlledSplitOutputs_.clear();
+        const auto preservedSource = CurrentSourcePath();
+        const auto deleteGenerationBeforeChoices = deletePhotoGeneration_.load();
+        const auto deletedUndoBeforeChoices = deletedAssetUndoStack_.size();
+        const auto completeWithChoice = [&](bool openFirst) {
+            auto completed = std::make_unique<SplitExportAsyncResult>();
+            completed->requestId = splitExportRequest_ = ++splitRequestSequence_;
+            completed->generation = splitGeneration_.load();
+            completed->loadGeneration = imageLoad_.CurrentGeneration();
+            completed->contentRevision = contentMutationRevision_;
+            completed->sourcePath = preservedSource;
+            completed->sourceIdentity = sourceIdentity;
+            completed->outputs = completeOutputs;
+            completed->result = S_OK;
+            splitExporting_ = true;
+            HandleSplitExportReady(completed.release(), openFirst);
+        };
+        completeWithChoice(false);
+        check(!IsSplitMode() && SamePath(CurrentSourcePath(), preservedSource) &&
+            SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
+            deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
+            deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
+            L"production successful completion keep-and-stay preserves original and slices without delete admission");
+        EnterSplitMode();
+        const bool choiceDetectionReady = waitFor([&] { return splitDetectionMailbox_.PendingCount() != 0u; });
+        SendMessageW(hwnd_, WM_NULL, 0, 0);
+        check(choiceDetectionReady && IsSplitMode() && !splitPreparing_, L"second source-preserving choice reenters real Split owner");
+        if (choiceDetectionReady && IsSplitMode() && !completeOutputs.empty()) {
+            completeWithChoice(true);
+            const auto openDeadline = GetTickCount64() + 10000u;
+            while (!SamePath(CurrentSourcePath(), completeOutputs.front()) && GetTickCount64() < openDeadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            check(!IsSplitMode() && SamePath(CurrentSourcePath(), completeOutputs.front()) &&
+                SameFileIdentity(sourceIdentity, QueryFileIdentity(preservedSource)) && filesExist(completeOutputs) &&
+                deletePhotoGeneration_.load() == deleteGenerationBeforeChoices &&
+                deletedAssetUndoStack_.size() == deletedUndoBeforeChoices && !deletePhotoBusy_,
+                L"production successful completion keep-and-open opens first slice and retains all files without delete admission");
+        }
         CancelSplitMode();
         settings_.uiAnimations = originalAnimations;
         fasticc::AppendDiagnosticLog(L"SPLIT_PRODUCTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
