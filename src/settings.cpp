@@ -9,6 +9,7 @@
 #include "temporary_group.h"
 #include "thread_pool.h"
 #include "edit_control_centering.h"
+#include "operation_gate.h"
 
 #include <commctrl.h>
 #include <richedit.h>
@@ -1975,6 +1976,16 @@ void PopulateSettingsControls(SettingsWindowState& state) {
     setCheck(state.showModeHelpButton, state.edited.showModeHelpButton);
     setCheck(state.autoSaveEdits, state.edited.autoSaveEdits);
     setCheck(state.replaceSourceAfterFormatChange, state.edited.replaceSourceAfterFormatChange);
+    // Keep the persisted preference visible, but do not let the user enable a
+    // post-conversion action that the current native recycle capability cannot
+    // execute. The label and tooltip explain why this historical value is retained.
+    const bool nativeRecycleAvailable = fasticc::OperationGate::NativeRecycleAvailable();
+    SetWindowTextW(state.replaceSourceAfterFormatChange,
+        nativeRecycleAvailable
+            ? L"格式转换后回收原文件"
+            : L"格式转换后回收原文件（当前不可用，原文件保留）");
+    EnableWindow(state.replaceSourceAfterFormatChange,
+        nativeRecycleAvailable ? TRUE : FALSE);
     for (std::size_t index = 0; index < state.associationGroupChecks.size(); ++index) {
         // 4.5.5 exposed every extension separately. When migrating an old
         // partially-selected group, keep the group enabled if any of its formats
@@ -2033,8 +2044,13 @@ void ReadSettingsControls(SettingsWindowState& state) {
         state.edited.wheelBehavior = selected == CB_ERR ? 0 : std::clamp(static_cast<int>(selected), 0, 2);
     }
     state.edited.autoSaveEdits = isChecked(state.autoSaveEdits, false);
-    state.edited.replaceSourceAfterFormatChange = isChecked(
-        state.replaceSourceAfterFormatChange, false);
+    // A disabled control must not normalize or discard the user's historical
+    // value. It becomes writable again only when the shared capability source
+    // reports that native recycle is available.
+    if (fasticc::OperationGate::NativeRecycleAvailable()) {
+        state.edited.replaceSourceAfterFormatChange = isChecked(
+            state.replaceSourceAfterFormatChange, false);
+    }
     state.edited.associationExtensionMask = AssociationMaskFromGroupChecks(
         state.associationGroupChecks, state.edited.associationExtensionMask);
 

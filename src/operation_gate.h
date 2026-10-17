@@ -23,6 +23,7 @@ enum class OperationGateBlock {
     ForegroundLoad,
     RecipeSaveBusy,
     FileCommitBusy,
+    NativeRecycleUnavailable,
     SourceSavePending,
     EditSaveBusy,
     EditExitVisual,
@@ -106,6 +107,14 @@ public:
     explicit OperationGate(OperationGateState state) noexcept : state_(state) {}
 
     const OperationGateState& State() const noexcept { return state_; }
+
+    // The native Shell recycle/restore boundary is intentionally fail-closed
+    // until its object identity and native Restore semantics are validated.
+    // This is a production capability query, not a test or settings switch.
+    static constexpr bool NativeRecycleAvailable() noexcept { return false; }
+    static constexpr const wchar_t* NativeRecycleUnavailableReason() noexcept {
+        return L"当前版本暂不支持回收原文件";
+    }
 
     OperationGateDecision CanNavigate() const noexcept;
     OperationGateDecision CanMutateImage() const noexcept;

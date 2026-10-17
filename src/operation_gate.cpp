@@ -100,6 +100,7 @@ OperationGateDecision OperationGate::CanDelete() const noexcept {
     if (state_.folderRefreshBusy) return Block(OperationGateBlock::FolderRefresh);
     if (state_.recipeSaveBusy) return Block(OperationGateBlock::RecipeSaveBusy);
     if (state_.fileCommitBusy) return Block(OperationGateBlock::FileCommitBusy);
+    if (!NativeRecycleAvailable()) return Block(OperationGateBlock::NativeRecycleUnavailable);
     return Allow();
 }
 

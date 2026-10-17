@@ -197,6 +197,18 @@ Partial split success retains published outputs and reports the failing slice;
 source deletion/navigation actions require the complete successful batch.
 ## 5. PSD backend boundary
 
+Delete requests first consult OperationGate's native-recycle capability. The
+current unavailable capability leaves dirty/history, Chroma drafts, OCR and
+save/delete queues unchanged. A saved copy cannot become DeleteSource's target:
+the request carries its original source/member versions. In-place continuation
+uses only the trusted transaction's committed primary identity; companion
+versions remain unchanged. Save completion settles output/checkpoint obligations
+before retiring a stale continuation. Conversion/compression retain legitimate
+disk Undo checkpoints; a retained source needs replacement-only Undo and no
+pure-recycle backup. Split's current success choices retain the original and
+either open the first slice or stay on the source. The historical recycle setting
+remains persisted but disabled while the capability is unavailable.
+
 Current Final HEAD has:
 
 ```text

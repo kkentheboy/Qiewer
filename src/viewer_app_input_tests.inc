@@ -14,6 +14,18 @@
         const std::wstring a = (root / L"A.png").wstring();
         const std::wstring b = (root / L"B.png").wstring();
         const std::wstring c = (root / L"C.png").wstring();
+        const auto sameInputIdentity = [](const FileIdentityRecord& left,
+                                          const FileIdentityRecord& right) {
+            return (!left.valid && !right.valid) || SameFileIdentity(left, right);
+        };
+        const auto sameInputMembers = [&](const auto& left, const auto& right) {
+            if (left.size() != right.size()) return false;
+            for (std::size_t index = 0u; index < left.size(); ++index) {
+                if (!SamePath(left[index].first, right[index].first) ||
+                    !sameInputIdentity(left[index].second, right[index].second)) return false;
+            }
+            return true;
+        };
         const auto originalSettings = settings_;
         settings_ = fasticc::AppSettings{};
         settings_.uiAnimations = false;
@@ -380,8 +392,15 @@
         // Keep this suite's synchronous transition policy after resetting bindings.
         settings_.uiAnimations = false;
         normal(); normalThumbnailSelection_ = {b}; normalThumbnailBrowserState_.selectedPath = c;
+        const auto sourceAIdentityBeforeDelete = QueryFileIdentity(a);
+        const auto sourceBIdentityBeforeDelete = QueryFileIdentity(b);
+        const auto sourceCIdentityBeforeDelete = QueryFileIdentity(c);
         key(hwnd_, VK_DELETE);
-        check(controlledInputDeleteTarget_ == b && controlledInputActions_.size() == 1u, L"Delete uses explicit B while source A and hover C");
+        check(controlledInputDeleteTarget_.empty() && controlledInputActions_.empty() &&
+            sameInputIdentity(sourceAIdentityBeforeDelete, QueryFileIdentity(a)) &&
+            sameInputIdentity(sourceBIdentityBeforeDelete, QueryFileIdentity(b)) &&
+            sameInputIdentity(sourceCIdentityBeforeDelete, QueryFileIdentity(c)),
+            L"unavailable Delete capability rejects explicit B before the input sink and preserves source identities");
         for (const auto& selection : std::vector<std::vector<std::wstring>>{{}, {a,b}, {(root/L"stale.png").wstring()}}) {
             controlledInputActions_.clear(); normalThumbnailSelection_ = selection;
             key(openButton_, VK_DELETE);
@@ -408,9 +427,13 @@
         ApplyThumbnailDeletionSelection(deleted);
         check(normalThumbnailSelection_.empty(), L"changed candidate revision clears async delete selection");
         normal(); normalThumbnailSelection_ = {b};
+        const auto postCommitDeleteIdentity = QueryFileIdentity(b);
         pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
         ExecutePostCommitAction(MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, b), b, {});
-        check(controlledInputDeleteTarget_ == b && !pendingThumbnailDeletePresentation_, L"save-before-delete continuation retains and consumes selection presentation");
+        check(controlledInputDeleteTarget_.empty() && controlledInputActions_.empty() &&
+            !pendingThumbnailDeletePresentation_ &&
+            sameInputIdentity(postCommitDeleteIdentity, QueryFileIdentity(b)),
+            L"unavailable save-before-delete continuation is rejected before the input sink and preserves B");
         pendingThumbnailDeletePresentation_ = ThumbnailDeletePresentation{b, root.wstring(), c, normalThumbnailCandidateRevision_};
         CancelPendingPostCommitActions();
         check(!pendingThumbnailDeletePresentation_, L"existing post-action cancellation retires selection metadata");
@@ -432,22 +455,52 @@
         const std::uint64_t staleAuthority = postCommitActionAuthority_.Begin();
         pendingThumbnailDeletePresentation_->authority = staleAuthority;
         fasticc::SourceRevisionToken staleToken{};
+        const auto staleDeleteIdentity = QueryFileIdentity(b);
         ExecutePostCommitActionIfCurrent(
             MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, b),
             staleAuthority, staleToken, 1u, 1u, b, {});
         check(!postCommitActionAuthority_.Active() && !pendingThumbnailDeletePresentation_ &&
-              controlledInputActions_.empty() && controlledInputDeleteTarget_.empty(),
-            L"stale source token retires post-action authority without deleting");
+              controlledInputActions_.empty() && controlledInputDeleteTarget_.empty() &&
+              sameInputIdentity(staleDeleteIdentity, QueryFileIdentity(b)),
+            L"unavailable stale Delete continuation retires its authority before the input sink");
+
+        normal();
+        const auto savedPostActionFiles = files_;
+        const auto deleteCopyAction = MakePostCommitAction(
+            fasticc::EditCommitPostActionKind::DeleteSource, b);
+        const auto capturedSourceMembers = deleteCopyAction.deleteSourceMembers;
+        const std::wstring copyOutput = (root / L"input-post-action-copy.png").wstring();
+        const std::wstring editorOutput = (root / L"input-post-action-editor.png").wstring();
+        files_.push_back(copyOutput);
+        const auto deleteCopyPath = ResolvePostCommitActionPath(deleteCopyAction, b, copyOutput);
+        const auto editorAction = MakePostCommitAction(
+            fasticc::EditCommitPostActionKind::OpenExternalEditor, b);
+        const auto editorPath = ResolvePostCommitActionPath(editorAction, b, editorOutput);
+        const bool sourceMembersStayBound = !capturedSourceMembers.empty() &&
+            SamePath(capturedSourceMembers.front().first, b) &&
+            sameInputMembers(capturedSourceMembers, deleteCopyAction.deleteSourceMembers) &&
+            std::none_of(capturedSourceMembers.begin(), capturedSourceMembers.end(),
+                [&](const auto& member) { return SamePath(member.first, copyOutput); });
+        check(SamePath(deleteCopyPath, b) && sourceMembersStayBound &&
+            SamePath(files_.back(), copyOutput),
+            L"DeleteSource copy output still resolves to the captured source and keeps source members immutable");
+        check(SamePath(editorPath, editorOutput),
+            L"OpenExternalEditor resolves to the successful published output path");
+        files_ = savedPostActionFiles;
 
         normal(); normalThumbnailSelection_ = {a};
         settings_.autoSaveEdits = true; dirty_ = true;
+        const auto dirtyDeleteIdentity = QueryFileIdentity(a);
         key(hwnd_, VK_DELETE);
-        check(controlledInputActions_ == std::vector<std::wstring>{L"Save"} && pendingThumbnailDeletePresentation_,
-            L"dirty selected source enters existing save-before-delete path");
-        dirty_ = false;
+        check(controlledInputActions_.empty() && !pendingThumbnailDeletePresentation_ && dirty_ &&
+            sameInputIdentity(dirtyDeleteIdentity, QueryFileIdentity(a)),
+            L"unavailable dirty Delete capability rejects before the save actor and preserves source A");
         ExecutePostCommitAction(MakePostCommitAction(fasticc::EditCommitPostActionKind::DeleteSource, a), a, {});
-        check(controlledInputActions_ == std::vector<std::wstring>{L"Save", L"Delete"} &&
-            controlledInputDeleteTarget_ == a && !pendingThumbnailDeletePresentation_, L"accepted save continues same selected delete target");
+        check(controlledInputActions_.empty() && controlledInputDeleteTarget_.empty() &&
+            !pendingThumbnailDeletePresentation_ && dirty_ &&
+            sameInputIdentity(dirtyDeleteIdentity, QueryFileIdentity(a)),
+            L"unavailable save continuation remains before the delete sink and preserves dirty source A");
+        dirty_ = false;
         settings_.autoSaveEdits = false;
         normal();
         folderBrowse_.SetFolderRefreshInProgress(true); normalThumbnailSelection_ = {b};
