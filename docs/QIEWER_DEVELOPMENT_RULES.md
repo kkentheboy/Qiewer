@@ -125,6 +125,15 @@ surface until it finishes. Help text reads effective bindings and local tool
 routes; measured overflow scrolls inside the existing popup and cannot execute
 commands or write Session/history/settings state.
 
+Quick editing, AdvancedPreview and OCR split have a read-only F1 fallback on
+their parent canvas when no text/IME, configured binding, popup or pointer
+capture owns the key. Native PSD/AI canvas F1 uses each existing window's local
+help; native text controls retain key ownership. Recent notifications remain
+bounded display records accessible from the operations/context menu and cannot
+authorize recovery or replay a file action. Compression's committed summary
+reads the existing result's actual path, byte counts, dimensions and source
+retention outcome; unknown dimensions/format are displayed as unknown.
+
 Settings reflow uses its existing window owner and measured viewport. Native
 combo dropdowns close before controls move or hide; focus leaves fully hidden
 content for the active section navigation. The six navigation buttons compress
@@ -167,6 +176,15 @@ retire gesture state. Other workspaces keep their own existing input policies.
 
 ## Validation timing
 
+Auto includes committed changes and tracked index/working-tree changes. New
+candidate files are supplied explicitly with ChangedFiles; unrelated untracked
+outputs are not discovered automatically. Mixed scopes execute their union.
+Tool behavior commands are selected by validation_policy.json; an unmapped tool
+or unknown scope reports NOT_RUN as failure. Full builds both Qiewer and the
+existing validation aggregate before non-soak CTest. Installer scope invokes
+the effective-source checks and actual formal Inno compilation; missing compiler
+or package inputs cannot be reported as completed validation.
+
 Unavailable native recycle is projected from OperationGate into delete commands,
 settings and Split. Delete refusal precedes dirty/tool/OCR/save/task effects.
 Settings preserve their historical preference while projecting it as unavailable;
@@ -193,6 +211,24 @@ textures and environments; a filename cannot prove a change is 2D-only.
 The existing 15-minute duration and resource-growth assertions are unchanged.
 
 ## Dependency status
+
+PDFium preparation and local-cache import validate the upstream archive digest
+and the extracted DLL digest recorded by that verified installation in the
+existing REVISION.txt. This derived DLL value addresses the reproduced case
+where DLL bytes changed while the version marker remained intact; Git and a
+version string cannot identify those runtime bytes. Invalid/legacy cache
+evidence fails explicitly rather than being silently blessed or overwritten.
+OpenCV preparation always passes the existing pinned archive check before
+extraction; both Windows workflows reuse that preparation rather than accepting
+a tree solely because OpenCVConfig.cmake exists. These checks add no dependency
+version authority or automatic upgrade.
+
+Settings search is a read-only projection of existing native captions, nearby
+labels, sections, tooltips and shortcut definitions. It never indexes live
+credential/path inputs or writes settings while typing. Match selection uses
+the existing page, scroll and focus paths. Clearing search retires results
+without resetting configuration; default restoration retains the existing
+shortcut-group operation and its single default definition.
 
 Adopted/current:
 

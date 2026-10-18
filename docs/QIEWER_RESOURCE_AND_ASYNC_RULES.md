@@ -1,5 +1,23 @@
 # Qiewer Resource and Async Rules
 
+Explicit drop collections travel through the existing initial-path ticket and
+generation. The resolver checks ordered paths and deduplicates logical keys;
+explicit sources do not substitute RAW companions. Dirty cancellation or an
+empty/failed resolution leaves the previous source installed. Installation
+retires prior folder scan tickets and deferred order work, and directory scans
+do not expand an active collection after file operations. Shutdown retains the
+existing initial-path/folder cancellation and join ownership. Notification
+history is a bounded display projection; loading leases and exact completion
+currentness are unchanged.
+
+Temporary-group JPEG/meta publication and validation share the existing named
+mutex mechanism across instances. Metadata carries the existing physical file
+identity fingerprint of the published JPEG as well as the source fingerprint;
+an incomplete or mismatched pair is a cache miss. A complete pair remains a
+fallback while its source is unavailable. Resolve validates under the mutex but
+does not return a file-read lease, so later consumers still handle open/decode
+failure normally. Cache state remains rebuildable and is not recovery evidence.
+
 Toolbar glyph painting runs synchronously on the ViewerApp UI thread. It uses
 native GDI with a short-lived supersampled surface for antialiasing, so image
 workers using the existing GDI+ decoder fallback cannot serialize toolbar

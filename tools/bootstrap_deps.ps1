@@ -220,7 +220,6 @@ function Install-OpenCV {
     $runtime = Join-Path $root "build\x64\vc16\bin\opencv_world4130.dll"
     $face = Join-Path $root "sources\data\haarcascades\haarcascade_frontalface_alt2.xml"
     $eye = Join-Path $root "sources\data\haarcascades\haarcascade_eye.xml"
-    if ((Test-Path $header) -and (Test-Path $runtime) -and (Test-Path $face) -and (Test-Path $eye)) { return }
 
     $archive = Join-Path $DepsRoot "opencv-4.13.0-windows.exe"
     Get-PinnedLargeArchive `
@@ -300,7 +299,7 @@ try {
     Install-Zstd
     Install-OpenCV
 
-    if (-not $SkipPdfium -and -not (Test-Path (Join-Path $DepsRoot "pdfium\bin\pdfium.dll"))) {
+    if (-not $SkipPdfium) {
         if ($Offline) {
             & (Join-Path $PSScriptRoot "setup_pdfium_runtime.ps1") -Offline
         } else {

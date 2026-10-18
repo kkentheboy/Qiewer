@@ -24,7 +24,9 @@ function Get-Sha256Hex([string]$Path) {
 $root = Split-Path -Parent $PSScriptRoot
 $deps = Join-Path $root "_deps\pdfium"
 $bin = Join-Path $deps "bin"
-$work = Join-Path ([IO.Path]::GetTempPath()) ("QiewerPdfium_" + [Guid]::NewGuid().ToString("N"))
+$dllPath = Join-Path $bin "pdfium.dll"
+$revisionPath = Join-Path $deps "REVISION.txt"
+$work = Join-Path $deps (".pdfium-" + [Guid]::NewGuid().ToString("N"))
 $archive = Join-Path $work "pdfium-win-x64.tgz"
 $extract = Join-Path $work "extract"
 $tag = "chromium/$Revision"
@@ -32,12 +34,33 @@ $encodedTag = [Uri]::EscapeDataString($tag)
 $api = "https://api.github.com/repos/bblanchon/pdfium-binaries/releases/tags/$encodedTag"
 
 Write-Host "[Qiewer] PDFium runtime revision: $tag"
-if ($Offline -and -not (Test-Path -LiteralPath (Join-Path $bin "pdfium.dll"))) {
+$revisionText = if (Test-Path -LiteralPath $revisionPath) {
+    Get-Content -LiteralPath $revisionPath -Raw -ErrorAction Stop
+} else {
+    ""
+}
+$cacheHasAny = (Test-Path -LiteralPath $dllPath) -or (Test-Path -LiteralPath $revisionPath)
+$storedDllDigest = [regex]::Match($revisionText, '(?im)^dll_sha256=([0-9a-f]{64})\r?$')
+$cacheValid = (Test-Path -LiteralPath $dllPath) -and
+    ($revisionText -match "(?m)^tag=$([regex]::Escape($tag))\r?$") -and
+    ($revisionText -match '(?im)^digest=sha256:[0-9a-f]{64}\r?$') -and
+    $storedDllDigest.Success
+if ($cacheValid) {
+    try {
+        $cacheValid = (Get-Sha256Hex $dllPath) -eq $storedDllDigest.Groups[1].Value.ToLowerInvariant()
+    } catch {
+        $cacheValid = $false
+    }
+}
+if ($cacheHasAny -and -not $cacheValid) {
+    throw "PDFium cache identity is invalid; refusing to reuse or overwrite $dllPath. Re-run bootstrap from a validated source."
+}
+if ($Offline -and -not $cacheValid) {
     throw "PDFium chromium/$Revision runtime is missing in offline mode; bootstrap_core_archives.ps1 must import a validated local cache first."
 }
-if ($Offline -or (Test-Path -LiteralPath (Join-Path $bin "pdfium.dll"))) {
-    Write-Host "[OK] PDFium runtime already present: $(Join-Path $bin 'pdfium.dll')"
-    exit 0
+if ($Offline -or $cacheValid) {
+    Write-Host "[OK] PDFium runtime already present: $dllPath"
+    return
 }
 New-Item -ItemType Directory -Force -Path $work, $extract, $bin | Out-Null
 try {
@@ -70,12 +93,13 @@ try {
         Invoke-WebRequest -Headers $binaryHeaders -Uri $asset.url -OutFile $archive
     }
 
-    if ($asset.digest -and $asset.digest.StartsWith("sha256:")) {
-        $expected = $asset.digest.Substring(7).ToLowerInvariant()
-        $actual = Get-Sha256Hex $archive
-        if ($actual -ne $expected) { throw "PDFium archive SHA256 mismatch" }
-        Write-Host "[Qiewer] SHA256 verified: $actual"
+    if (-not ($asset.digest -and $asset.digest -match '^sha256:[0-9a-fA-F]{64}$')) {
+        throw "PDFium release asset has no supported SHA256 digest"
     }
+    $expected = $asset.digest.Substring(7).ToLowerInvariant()
+    $actual = Get-Sha256Hex $archive
+    if ($actual -ne $expected) { throw "PDFium archive SHA256 mismatch" }
+    Write-Host "[Qiewer] SHA256 verified: $actual"
 
     & tar.exe -xf $archive -C $extract
     if ($LASTEXITCODE -ne 0) { throw "tar.exe failed to extract PDFium" }
@@ -84,6 +108,7 @@ try {
         Select-Object -First 1
     if (-not $dll) { throw "pdfium.dll was not found in the extracted package" }
     Copy-Item -Force $dll.FullName (Join-Path $bin "pdfium.dll")
+    $dllDigest = Get-Sha256Hex $dllPath
 
     $license = Get-ChildItem -Path $extract -Recurse -File |
         Where-Object { $_.Name -match '^LICENSE(\.txt)?$' } | Select-Object -First 1
@@ -92,8 +117,10 @@ try {
         "source=https://github.com/bblanchon/pdfium-binaries",
         "tag=$tag",
         "asset=pdfium-win-x64.tgz",
+        "digest=sha256:$expected",
+        "dll_sha256=$dllDigest",
         "installed_utc=$([DateTime]::UtcNow.ToString('o'))"
-    ) | Set-Content -Encoding UTF8 (Join-Path $deps "REVISION.txt")
+    ) | Set-Content -Encoding UTF8 $revisionPath
     Write-Host "[OK] PDFium installed: $(Join-Path $bin 'pdfium.dll')"
 }
 finally {

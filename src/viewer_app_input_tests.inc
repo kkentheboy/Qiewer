@@ -1,4 +1,120 @@
 // A bounded, explicitly controlled test seam in the real ViewerApp window.
+    LRESULT RunControlledDropCollectionTests() {
+        if (!ControlledGuiValidationMode() || !currentImage_ || CurrentSourcePath().empty()) return -1;
+        const auto source = CurrentSourcePath();
+        const auto root = std::filesystem::path(source).parent_path();
+        const auto second = (root / L"drop-second.png").wstring();
+        if (!SaveImageToChosenPath(*currentImage_, second, GUID_ContainerFormatPng, {})) return -1;
+        int failures = 0;
+        const auto check = [&](bool ok, const wchar_t* label) {
+            if (!ok) ++failures;
+            fasticc::AppendDiagnosticLog(L"DROP_COLLECTION_TEST", std::wstring(ok ? L"PASS " : L"FAIL ") + label);
+        };
+        const auto pumpUntil = [&](const auto& predicate) {
+            const auto deadline = GetTickCount64() + 12000u;
+            while (!predicate() && GetTickCount64() < deadline) {
+                MSG message{};
+                while (PeekMessageW(&message, nullptr, 0u, 0u, PM_REMOVE)) {
+                    TranslateMessage(&message); DispatchMessageW(&message);
+                }
+                Sleep(5u);
+            }
+            return predicate();
+        };
+        const auto makeDrop = [&](const std::vector<std::wstring>& paths) {
+            std::wstring names;
+            for (const auto& path : paths) { names += path; names.push_back(L'\0'); }
+            names.push_back(L'\0');
+            HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + names.size() * sizeof(wchar_t));
+            auto* data = static_cast<DROPFILES*>(GlobalLock(memory));
+            if (!data) return static_cast<HDROP>(nullptr);
+            data->pFiles = sizeof(DROPFILES); data->fWide = TRUE; data->fNC = FALSE;
+            RECT rect{}; GetClientRect(hwnd_, &rect);
+            data->pt = {(rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2};
+            memcpy(reinterpret_cast<BYTE*>(data) + sizeof(DROPFILES), names.data(), names.size() * sizeof(wchar_t));
+            GlobalUnlock(memory);
+            return reinterpret_cast<HDROP>(memory);
+        };
+        PIDLIST_ABSOLUTE folderPidl = ILCreateFromPathW(root.c_str());
+        PIDLIST_ABSOLUTE firstPidl = ILCreateFromPathW(second.c_str());
+        PIDLIST_ABSOLUTE secondPidl = ILCreateFromPathW(source.c_str());
+        IDataObject* oleInput = nullptr;
+        if (folderPidl && firstPidl && secondPidl) {
+            PCUITEMID_CHILD children[]{ILFindLastID(firstPidl), ILFindLastID(secondPidl)};
+            check(SUCCEEDED(SHCreateDataObject(folderPidl, 2u, children, nullptr, IID_PPV_ARGS(&oleInput))),
+                L"real Shell data object supplies the OLE CF_HDROP input");
+        }
+        if (oleInput) {
+            std::wstring first;
+            UINT count = 0u;
+            std::vector<std::wstring> ordered;
+            check(ExtractFirstDroppedImagePath(oleInput, first, &count, &ordered) && count == 2u &&
+                ordered == std::vector<std::wstring>{second, source}, L"OLE transport retains the same ordered paths");
+            RECT client{}; GetClientRect(hwnd_, &client);
+            POINT center{client.right / 2, client.bottom / 2}; ClientToScreen(hwnd_, &center);
+            DWORD effect = DROPEFFECT_COPY;
+            HandleOleDrop(oleInput, 0u, POINTL{center.x, center.y}, &effect);
+            check(effect == DROPEFFECT_COPY && pumpUntil([&] { return folderBrowse_.ExplicitInputSource() == ordered; }),
+                L"real OLE Drop commits the source through the existing resolver");
+            oleInput->Release();
+            folderBrowse_.ClearExplicitInputSource();
+        } else check(false, L"OLE fixture must be available");
+        if (folderPidl) CoTaskMemFree(folderPidl);
+        if (firstPidl) CoTaskMemFree(firstPidl);
+        if (secondPidl) CoTaskMemFree(secondPidl);
+        for (const auto count : {2u, 4u, 20u, 100u}) {
+            std::vector<std::wstring> paths{second, source};
+            while (paths.size() < count) paths.push_back(second);
+            HDROP drop = makeDrop(paths);
+            check(drop && ExtractDroppedImagePaths(drop) == paths, L"shared HDROP extraction retains transport order and count");
+            HandleDropFiles(drop);
+            check(pumpUntil([&] { return folderBrowse_.HasExplicitInputSource() &&
+                folderBrowse_.ExplicitInputSource() == std::vector<std::wstring>{second, source}; }),
+                L"real WM_DROPFILES handler and resolver install deduplicated ordered source");
+            check(files_ == folderBrowse_.ExplicitInputSource() && !folderBrowse_.FolderScanPending(),
+                L"navigation is the owner projection and directory expansion is retired");
+            // Ensure a following iteration must observe a new request commit.
+            if (count != 100u) folderBrowse_.ClearExplicitInputSource();
+        }
+        StartInitialPathResolve(source, {source, second, source,
+            (root / L"absent.png").wstring(), (root / L"separate.pdf").wstring()}, 6u);
+        check(pumpUntil([&] { return folderBrowse_.ExplicitInputSource() == std::vector<std::wstring>{source, second}; }),
+            L"mixed input filters duplicate, missing, standalone and unsupported entries without extra windows");
+        check(toastText_.find(L"接纳 2") != std::wstring::npos && toastText_.find(L"重复 1") != std::wstring::npos &&
+            toastText_.find(L"路径/读取失败 1") != std::wstring::npos && toastText_.find(L"独立格式 1") != std::wstring::npos,
+            L"accepted and rejected input counts have explicit reasons");
+        const auto preserved = files_;
+        Navigate(1);
+        check(pumpUntil([&] { return SamePath(CurrentSourcePath(), second) && currentImageMatchesSource_; }) && files_ == preserved,
+            L"production Next remains inside the accepted ordered collection");
+        Navigate(-1);
+        check(pumpUntil([&] { return SamePath(CurrentSourcePath(), source) && currentImageMatchesSource_; }) && files_ == preserved,
+            L"production Previous returns within the same collection");
+        const auto oldCapture = gControlledFileSafetyDialogCapture;
+        gControlledFileSafetyDialogCapture = true;
+        dirty_ = true;
+        OpenResolvedPath(source, {}, nullptr, {source, second});
+        check(files_ == preserved && folderBrowse_.ExplicitInputSource() == preserved,
+            L"dirty cancel preserves committed collection and navigation");
+        dirty_ = false;
+        gControlledFileSafetyDialogCapture = oldCapture;
+        const auto oldRequest = folderBrowse_.BeginInitialPathAuthority(L"old-drop");
+        (void)folderBrowse_.BeginInitialPathAuthority(L"new-drop");
+        OpenResolvedPath(second, {}, nullptr, {second}, {}, &oldRequest);
+        check(files_ == preserved && folderBrowse_.ExplicitInputSource() == preserved,
+            L"obsolete initial ticket cannot install a collection after admission");
+        StartInitialPathResolve(source, {source, second}, 2u);
+        StartInitialPathResolve(second, {second}, 1u);
+        check(pumpUntil([&] { return folderBrowse_.ExplicitInputSource() == std::vector<std::wstring>{second}; }),
+            L"newest input request retires the older resolver result");
+        OpenResolvedPath(source);
+        check(!folderBrowse_.HasExplicitInputSource(), L"accepted ordinary Open retires explicit input source");
+        for (unsigned i = 0; i < 30u; ++i) ShowToast(L"bounded notification " + std::to_wstring(i));
+        check(recentNotifications_.size() == 20u, L"display-only notification history remains bounded");
+        fasticc::AppendDiagnosticLog(L"DROP_COLLECTION_TEST", L"COMPLETE failures=" + std::to_wstring(failures));
+        return failures;
+    }
+
 // It sends input through WndProc/subclasses; command-entry sinks prevent disk,
 // clipboard and navigation side effects. Ordinary runs cannot invoke this seam.
     LRESULT RunControlledInputRoutingTests() {

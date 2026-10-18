@@ -486,6 +486,7 @@ def main() -> int:
         31: "JPEG_CROP_ENCODING_TEST",
         32: "THUMBNAIL_TRANSITION_BADGE_TEST",
         33: "POST_ACTION_IDENTITY_TEST",
+        34: "DROP_COLLECTION_TEST",
     }
     structured_case = case in (18, 19, 20, 21, 25)
     if case not in tags and not structured_case:

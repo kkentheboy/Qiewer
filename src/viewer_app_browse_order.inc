@@ -126,6 +126,7 @@
     }
 
     void QueueExplorerOrderWork(fasticc::ExplorerOrderWork work) {
+        if (folderBrowse_.HasExplicitInputSource()) return;
         RetireStaleExplorerOrderPending();
         if (work.generation != folderBrowse_.CurrentScanGeneration() ||
             !folderBrowse_.CanCommitScan(work.ticket)) {
@@ -223,6 +224,7 @@
     }
 
     void HandleExplorerOrderReady(std::unique_ptr<ExplorerOrderAsyncResult> result) {
+        if (folderBrowse_.HasExplicitInputSource()) return;
         if (!result || result->work.serial == 0u ||
             result->work.serial != explorerOrderPendingSerial_ ||
             result->work.generation != folderBrowse_.CurrentScanGeneration() ||

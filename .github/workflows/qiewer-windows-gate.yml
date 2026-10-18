@@ -86,41 +86,7 @@ jobs:
             external/QiewerAdvancedPreview/_deps
             external/QiewerAdvancedPreview/third_party/ufbx
             external/QiewerAdvancedPreview/third_party/cgltf
-          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
-
-      - name: Seed OpenCV 4.13.0 from verified persistent cache
-        shell: powershell
-        run: |
-          $source = 'C:\actions-runner\_deps\restorecolor\opencv_prebuilt\opencv'
-          $target = Join-Path $PWD '_deps\opencv-4.13.0\opencv'
-          $required = @(
-            (Join-Path $source 'build\include\opencv2\core.hpp'),
-            (Join-Path $source 'build\x64\vc16\lib\OpenCVConfig.cmake'),
-            (Join-Path $source 'build\x64\vc16\bin\opencv_world4130.dll'),
-            (Join-Path $source 'sources\data\haarcascades\haarcascade_frontalface_alt2.xml'),
-            (Join-Path $source 'sources\data\haarcascades\haarcascade_eye.xml')
-          )
-          $cacheReady = $true
-          foreach ($path in $required) {
-            if (-not (Test-Path -LiteralPath $path)) {
-              $cacheReady = $false
-              break
-            }
-          }
-          if (-not $cacheReady) {
-            Write-Host '[INFO] Verified persistent OpenCV cache unavailable; pinned bootstrap will install OpenCV 4.13.0.'
-            exit 0
-          }
-          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
-          if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-          robocopy $source $target /MIR /NFL /NDL /NJH /NJS /NP
-          $copyExit = $LASTEXITCODE
-          if ($copyExit -gt 7) { throw "OpenCV cache copy failed with robocopy exit code $copyExit" }
-          if (-not (Test-Path -LiteralPath (Join-Path $target 'build\x64\vc16\lib\OpenCVConfig.cmake'))) {
-            throw 'Qiewer OpenCV seed verification failed'
-          }
-          Write-Host 'QIEWER_OPENCV_SEED=verified-persistent-4.13.0'
-          exit 0
+          key: qiewer-win-deps-v1-${{ hashFiles('tools/bootstrap_core_archives.ps1', 'tools/bootstrap_deps.ps1', 'tools/setup_pdfium_runtime.ps1', 'external/QiewerAdvancedPreview/tools/prepare_deps.ps1') }}
 
       - name: Bootstrap core pinned dependencies
         timeout-minutes: 20
@@ -151,6 +117,10 @@ jobs:
           "QIEWER_RESTORE_SDK_DLL=$(Join-Path $runtime 'restore_sdk.dll')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           "QIEWER_RESTORE_CASCADE_ROOT=$(Join-Path $runtime 'haarcascades')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           $runtime | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Preflight source references and tool syntax
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/run_validation.ps1 -Mode Preflight
 
       - name: Configure Release
         shell: powershell

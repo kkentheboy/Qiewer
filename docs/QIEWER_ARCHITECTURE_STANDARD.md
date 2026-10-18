@@ -196,6 +196,18 @@ recovery checks, including the native-recycle T05 refusal.
 
 ## 8. Color authority and fast-path protection
 
+External multi-file drops reuse FolderBrowseRuntime's initial-path request and
+scan authority. After the existing dirty confirmation accepts a resolved input,
+FolderBrowseRuntime owns its explicit ordered source; ViewerApp's existing file
+vector is a navigation/presentation projection. Installing it cancels old scan
+tickets and deferred Explorer/folder work. It does not create another load
+generation or automatically expand the collection into its containing directory.
+An accepted ordinary Open switches back to the existing folder source.
+Compare retains its existing pane/role admission; additional dropped files are
+explicitly reported instead of replacing other panes or spawning many windows.
+Recent notifications are bounded, window-local display records only; transaction
+recovery, Undo and save currentness retain their existing authorities.
+
 The only allowed color direction is:
 
 ```text

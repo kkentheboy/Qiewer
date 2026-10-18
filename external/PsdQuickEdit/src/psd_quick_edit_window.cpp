@@ -9120,6 +9120,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 ? g_controlledSaveCtrl : (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = g_controlledSaveSequenceActive && PsdControlledGuiValidationMode()
                 ? g_controlledSaveShift : (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_F1 && !ctrl && GetFocus() == hwnd && !GetCapture()) {
+                MessageBoxW(hwnd,
+                    L"PSD 编辑\n左侧选择工具，右侧查看图层与属性；历史面板撤销或重做。\nCtrl+Z 撤销；Ctrl+Y 或 Ctrl+Shift+Z 重做。\n使用文件菜单保存、保存副本或导出。Esc/关闭会保护尚未保存的修改；文本编辑请先完成或取消当前输入。",
+                    L"PSD 帮助", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
             if (wParam == VK_ESCAPE) {
                 if (g_textEditPending) { SendMessageW(hwnd,WM_CLOSE,0,0);return 0; }
                 if (g_workspaceTool == PsdWorkspaceTool::Batch) {

@@ -82,6 +82,16 @@ No settings commit is blindly retried after physical submission becomes uncertai
 
 Explorer order clarification:
 
+- FolderBrowseRuntime also owns the accepted explicit ordered input source for
+  multi-file drops. InitialPathResolveRequest transports the uncommitted paths;
+  ViewerApp confirms dirty edits before installation and copies the committed
+  owner source into its existing navigation projection. Installation cancels
+  old scan tickets, deferred scans and order work. Ordinary Open clears the
+  explicit source only when its replacement commits. File-result refresh keeps
+  the collection instead of expanding it into a directory.
+- Recent notification history is a maximum of 20 window-local presentation
+  records (2048 characters each). It is never recovery or file identity evidence.
+
 - `FolderBrowseRuntime` retains the transient bounded path/key/index window,
   derived local navigation index and independent order executor. The executor
   carries the existing folder scan ticket/generation; it creates no FolderModel
