@@ -230,6 +230,71 @@ int main(){
     runtime.SetFolderScanPending(true);
     Check(runtime.PendingFolderPath() == L"folder-A" && runtime.FolderScanPending(), "folder pending state is runtime-owned");
 
+    // An explicit external collection uses the existing folder scan ticket as
+    // its cancellation authority.  It does not mint a second generation or
+    // retain stale deferred/order/companion projections from the old source.
+    const auto oldScanTicket = runtime.BeginScanAuthority(L"folder-A-before-drop");
+    Check(runtime.CanCommitScan(oldScanTicket), "old scan ticket starts current before explicit source install");
+    runtime.SetDeferredFolderScan(L"folder-A", generation);
+    Check(runtime.MarkDeferredFolderScanMessageQueued(), "old deferred scan should be queued before explicit install");
+    runtime.SetOrderSource(77u);
+    runtime.SetDirectoryOrderSource(true);
+    fasticc::ExplorerOrderWork previousSourceOrder;
+    previousSourceOrder.generation = generation;
+    previousSourceOrder.ticket = oldScanTicket;
+    previousSourceOrder.request.currentPath = L"old-order.jpg";
+    runtime.SetOrderContext(previousSourceOrder);
+    runtime.QueueOrderWork(previousSourceOrder);
+    const auto staleKey = runtime.KeyForPath(L"C:\\old-drop\\old.jpg");
+    std::unordered_map<fasticc::LogicalPathKey, std::size_t> staleNavigation{
+        {staleKey, 3u}};
+    runtime.ReplaceNavigationIndex(std::move(staleNavigation));
+    runtime.RequestRawJpegGroupProjectionRefresh();
+    const auto staleRawKey = runtime.KeyForPath(L"C:\\old-drop\\old.raw");
+    const auto staleRawStem = runtime.KeyForPath(L"C:\\old-drop\\old");
+    runtime.ReplaceCompanionIndex(
+        std::unordered_set<fasticc::LogicalPathKey>{staleRawKey},
+        std::unordered_map<fasticc::LogicalPathKey, std::wstring>{{staleRawStem, L"old.jpg"}});
+    const std::vector<std::wstring> explicitPaths{
+        L"C:\\drop\\third.jpg", L"C:\\drop\\first.png", L"C:\\drop\\second.webp"};
+    Check(runtime.InstallExplicitInputSource(explicitPaths),
+        "non-empty explicit input source should install");
+    Check(!runtime.CanCommitScan(oldScanTicket),
+        "explicit source install must cancel the previous scan ticket");
+    Check(runtime.HasExplicitInputSource() && runtime.ExplicitInputSource() == explicitPaths,
+        "explicit source preserves the accepted order");
+    Check(runtime.PendingFolderPath().empty() && !runtime.FolderScanPending() &&
+        !runtime.TakeDeferredFolderScan() && runtime.OrderContext().request.currentPath.empty() &&
+        runtime.OrderSource() == 0u && !runtime.TakeDirectoryOrderSource() &&
+        !runtime.FindNavigationIndex(staleKey) &&
+        !runtime.RawJpegGroupProjectionRefreshPending() &&
+        !runtime.IsRawRasterCompanion(staleRawKey),
+        "explicit source install clears stale scan/order/deferred/companion projections");
+    Check(!runtime.InstallExplicitInputSource(std::vector<std::wstring>{}),
+        "empty explicit source install must be rejected");
+    Check(runtime.ExplicitInputSource() == explicitPaths,
+        "empty explicit source install must preserve the committed source");
+    Check(runtime.ReplaceExplicitInputSourcePath(1u, L"C:\\drop\\first-replaced.png") &&
+        runtime.ExplicitInputSource()[1] == L"C:\\drop\\first-replaced.png",
+        "explicit source path replacement preserves collection position");
+    Check(!runtime.ReplaceExplicitInputSourcePath(1u, L""),
+        "empty explicit source replacement must be rejected");
+    Check(runtime.RemoveExplicitInputSourcePath(0u) && runtime.ExplicitInputSource().size() == 2u &&
+        runtime.ExplicitInputSource()[0] == L"C:\\drop\\first-replaced.png",
+        "explicit source path removal shifts the existing projection");
+    runtime.ClearExplicitInputSource();
+    Check(!runtime.HasExplicitInputSource() && runtime.ExplicitInputSource().empty(),
+        "explicit source clear removes only the committed collection projection");
+    Check(!runtime.RemoveExplicitInputSourcePath(0u),
+        "removing from an empty explicit source must be rejected");
+
+    fasticc::InitialPathResolveRequest inputRequest;
+    inputRequest.requestedPath = explicitPaths.front();
+    inputRequest.orderedInputPaths = explicitPaths;
+    inputRequest.inputCount = 5u;
+    Check(inputRequest.orderedInputPaths == explicitPaths && inputRequest.inputCount == 5u,
+        "initial path request carries ordered input paths and raw input count");
+
     // The RAW/JPEG browse projection is derived from one committed physical
     // order.  Keep this pure fixture independent from filesystem enumeration
     // so non-adjacent members, case policy, and ambiguous cardinality remain

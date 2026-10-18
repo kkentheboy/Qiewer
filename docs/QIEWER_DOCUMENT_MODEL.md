@@ -1,5 +1,11 @@
 # Qiewer Document Model
 
+Temporary-group user path state remains in its existing locked merge store.
+Successful publication now requests the existing AtomicFileWriter flush and
+write-through options. Busy/read-error/corrupt/unsupported admission and old
+version reading are unchanged. Process tests and flush requests do not establish
+a measured power-loss guarantee for the filesystem or storage hardware.
+
 Status: **Current**.
 
 ## 1. QiewerDocument = persistent content

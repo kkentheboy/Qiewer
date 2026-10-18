@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -107,6 +108,15 @@ struct InitialPathResolveRequest {
     bool preferRasterCompanion = true;
     std::wstring monitorProfilePath;
     UINT maximumEdge = 0u;
+    // A non-empty value represents one already-ordered external input source.
+    // The initial-path owner transports this collection; it does not create a
+    // second navigation or generation authority.  Empty means the legacy
+    // single-path request.
+    std::vector<std::wstring> orderedInputPaths;
+    // Raw transport count, including entries rejected before the accepted
+    // ordered source is installed.  This is presentation/diagnostic metadata,
+    // not a collection size authority.
+    std::size_t inputCount = 0u;
 };
 
 struct ExplorerOrderWork {
@@ -155,6 +165,73 @@ public:
     const std::wstring& PendingFolderPath() const noexcept { return pendingFolderPath_; }
     void SetPendingFolderPath(std::wstring path) { pendingFolderPath_ = std::move(path); }
     void ClearPendingFolderPath() noexcept { pendingFolderPath_.clear(); }
+
+    // An explicit source is a committed, ordered input projection (for
+    // example, a multi-file external drop).  FolderBrowseRuntime owns the
+    // projection; ViewerApp may copy it into its existing files_ presentation
+    // vector but must not create another source owner.  Installation reuses
+    // the existing scan/ticket authority and does not mint a generation.
+    // Empty installation is rejected so a failed/empty input cannot erase the
+    // currently committed source.
+    bool InstallExplicitInputSource(std::vector<std::wstring> orderedPaths) {
+        if (orderedPaths.empty()) return false;
+
+        // Retire any scan/order result that was admitted for the previous
+        // source.  The caller may still advance the existing scan generation
+        // when starting the next normal source; this owner-level cancellation
+        // is sufficient to make the old ticket non-committable without
+        // introducing a second generation.
+        CancelScanAuthority();
+        explicitInputSource_ = std::move(orderedPaths);
+
+        pendingFolderPath_.clear();
+        deferredFolderScanPath_.clear();
+        deferredFolderScanGeneration_ = 0u;
+        deferredFolderScanMessageQueued_ = false;
+        folderScanPending_ = false;
+
+        // The Explorer order worker may already have taken a request.  Its
+        // copied ticket is retired above; clear only the still-queued request
+        // and the retained owner projection here.  ViewerApp's serial and
+        // mailbox state remain its responsibility.
+        {
+            std::lock_guard<std::mutex> lock(orderMutex_);
+            orderPending_.reset();
+        }
+        orderWindow_ = {};
+        orderContext_ = {};
+        orderSource_ = 0u;
+        directoryOrderSource_ = false;
+        navigationIndex_.clear();
+
+        // An explicit source has no trusted folder companion/group evidence.
+        // Keep the folder fingerprint owner intact, but retire these derived
+        // projections until a complete folder scan rebuilds them.
+        ClearCompanionIndex();
+        rawJpegGroupProjectionRefreshPending_ = false;
+        return true;
+    }
+
+    void ClearExplicitInputSource() noexcept { explicitInputSource_.clear(); }
+    bool HasExplicitInputSource() const noexcept { return !explicitInputSource_.empty(); }
+    const std::vector<std::wstring>& ExplicitInputSource() const noexcept {
+        return explicitInputSource_;
+    }
+
+    // These mutations keep a committed external collection aligned with an
+    // already-existing result or removal.  They mutate only the owner source
+    // projection; scan generation and UI current-index authority stay with
+    // their existing owners.
+    bool ReplaceExplicitInputSourcePath(std::size_t index, std::wstring path) {
+        if (path.empty() || index >= explicitInputSource_.size()) return false;
+        explicitInputSource_[index] = std::move(path);
+        return true;
+    }
+    bool RemoveExplicitInputSourcePath(std::size_t index) {
+        if (index >= explicitInputSource_.size()) return false;
+        explicitInputSource_.erase(explicitInputSource_.begin() + static_cast<std::ptrdiff_t>(index));
+        return true;
+    }
 
     // ---- Deferred scan message bookkeeping ----
     const std::wstring& DeferredFolderScanPath() const noexcept { return deferredFolderScanPath_; }
@@ -916,6 +993,7 @@ private:
     bool stopInitialPathResolveWorker_ = false;
 
     std::wstring pendingFolderPath_;
+    std::vector<std::wstring> explicitInputSource_;
     std::wstring deferredFolderScanPath_;
     std::uint64_t deferredFolderScanGeneration_ = 0u;
     bool deferredFolderScanMessageQueued_ = false;

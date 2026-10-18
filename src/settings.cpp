@@ -25,6 +25,7 @@
 #include <cwctype>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <map>
 #include <string>
@@ -92,6 +93,10 @@ constexpr UINT kIdShowModeHelpButton = 2087;
 constexpr UINT kIdRawJpegGroupBrowse = 2088;
 constexpr UINT kIdShortcutBase = 2200;
 constexpr UINT kIdShortcutReset = 2215;
+constexpr UINT kIdSettingsSearch = 2220;
+constexpr UINT kIdSettingsSearchClear = 2221;
+constexpr UINT kIdSettingsSearchCount = 2222;
+constexpr UINT kIdSettingsSearchResults = 2223;
 constexpr int kSettingsGeneralTab = 0;
 constexpr int kSettingsViewingTab = 1;
 constexpr int kSettingsEditingOcrTab = 2;
@@ -328,6 +333,14 @@ struct SectionCard {
     int tab = 0;
 };
 
+struct SettingsSearchEntry {
+    HWND target = nullptr;
+    int tab = 0;
+    std::wstring section;
+    std::wstring label;
+    std::wstring indexedText;
+};
+
 struct SettingsWindowState;
 
 LRESULT CALLBACK SettingsOwnerDrawSubclassProc(
@@ -386,6 +399,15 @@ struct SettingsWindowState {
     // this bit separate from scrollY avoids rebuilding every card and control
     // for each wheel tick; WM_SIZE/WM_DPICHANGED force a fresh pass.
     bool layoutDirty = true;
+
+    // Search is a presentation-only index over the existing native controls.
+    // It never owns an AppSettings value or participates in persistence.
+    HWND searchEdit = nullptr;
+    HWND searchClear = nullptr;
+    HWND searchCount = nullptr;
+    HWND searchResults = nullptr;
+    std::vector<SettingsSearchEntry> searchEntries;
+    std::vector<std::size_t> searchMatches;
 
     HWND jpegQuality = nullptr;
     HWND quickJpegQuality = nullptr;
@@ -837,6 +859,10 @@ void RaiseSettingsFixedShell(SettingsWindowState& state, bool redraw) {
     raise(state.footerBackdrop);
     raise(state.tabSeparator);
     for (HWND tab : state.tabs) raise(tab);
+    raise(state.searchEdit);
+    raise(state.searchCount);
+    raise(state.searchClear);
+    raise(state.searchResults);
     raise(state.cancelButton);
     raise(state.saveButton);
 }
@@ -1087,8 +1113,17 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     const RECT contentViewport = SettingsContentViewport(state, client);
     const UINT moveFlags = SWP_NOZORDER | SWP_NOACTIVATE |
         (redrawChildren ? 0u : SWP_NOREDRAW);
-    const int navigationStride = std::clamp(
-        (logicalClientHeight - 58 - 16 - 8) / static_cast<int>(state.tabs.size()), 1, 44);
+    const int footerTopLogical = MulDiv(footerTopPx, 96,
+        std::max<UINT>(96u, state.dpi));
+    // Search replaces only the navigation rail while a query is active. This
+    // leaves the existing settings page visible and avoids compressing all six
+    // categories to unreadable slivers on a short high-DPI window.
+    const bool searchActive = state.searchEdit && !ControlText(state.searchEdit).empty();
+    const int navigationTop = 54;
+    const int navigationStride = std::clamp((footerTopLogical - navigationTop - 8) /
+        static_cast<int>(state.tabs.size()), 1, 44);
+    const int searchTop = 16;
+    const int searchResultsTop = 100;
     const int navigationButtonHeight = std::max(1, std::min(38, navigationStride - 2));
     bool retireHiddenFocus = false;
 
@@ -1130,12 +1165,40 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
                 logicalY = 16;
                 logicalWidth = 1;
                 logicalHeight = std::max(100, logicalClientHeight - 16 - 58);
+            } else if (placement.hwnd == state.searchEdit ||
+                       placement.hwnd == state.searchCount ||
+                       placement.hwnd == state.searchClear ||
+                       placement.hwnd == state.searchResults) {
+                const int searchWidth = std::max(1, state.navigationWidthLogical - 28);
+                logicalX = 16;
+                logicalWidth = searchWidth;
+                if (placement.hwnd == state.searchEdit) {
+                    logicalY = searchTop;
+                    logicalHeight = 26;
+                } else if (placement.hwnd == state.searchCount) {
+                    logicalY = searchTop + 30;
+                    logicalHeight = 22;
+                } else if (placement.hwnd == state.searchClear) {
+                    logicalY = searchTop + 54;
+                    logicalHeight = 24;
+                } else {
+                    logicalY = searchResultsTop;
+                    logicalHeight = std::max(1, footerTopLogical - logicalY - 10);
+                }
+                // On very short clients the fixed footer wins over the
+                // optional search projection.  Keep the edit and clear
+                // button focus-safe, and hide only controls that cannot fit.
+                const bool fits = logicalY + logicalHeight <= footerTopLogical - 4 && logicalHeight > 0;
+                if (!fits && SettingsControlHasFocus(placement.hwnd, focused)) {
+                    retireHiddenFocus = true;
+                }
+                if (!fits) logicalHeight = 1;
             } else {
                 const auto iterator = std::find(state.tabs.begin(), state.tabs.end(), placement.hwnd);
                 if (iterator != state.tabs.end()) {
                     const int index = static_cast<int>(std::distance(state.tabs.begin(), iterator));
                     logicalX = 16;
-                    logicalY = 16 + index * navigationStride;
+                    logicalY = navigationTop + index * navigationStride;
                     logicalWidth = state.navigationWidthLogical - 28;
                     logicalHeight = navigationButtonHeight;
                 }
@@ -1192,6 +1255,18 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
 
         UINT flags = moveFlags;
         bool visible = true;
+        if (tab == -2 && (placement.hwnd == state.searchEdit ||
+                          placement.hwnd == state.searchCount ||
+                          placement.hwnd == state.searchClear ||
+                          placement.hwnd == state.searchResults)) {
+            visible = (placement.hwnd == state.searchEdit || searchActive) &&
+                logicalY + logicalHeight <= footerTopLogical - 4 && logicalHeight > 1;
+            flags |= visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        } else if (tab == -2 && std::find(state.tabs.begin(), state.tabs.end(), placement.hwnd) != state.tabs.end()) {
+            visible = !searchActive;
+            if (!visible && SettingsControlHasFocus(placement.hwnd, focused)) retireHiddenFocus = true;
+            flags |= visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW;
+        }
         bool verticalFullyVisible = true;
         bool horizontalIntersection = true;
         if (tab >= 0) {
@@ -1224,7 +1299,7 @@ void LayoutSettingsControls(SettingsWindowState& state, bool redrawChildren = tr
     }
 
     if (retireHiddenFocus) {
-        HWND fallback = state.tabs[static_cast<std::size_t>(std::clamp(
+        HWND fallback = searchActive ? state.searchEdit : state.tabs[static_cast<std::size_t>(std::clamp(
             state.activeTab, 0, static_cast<int>(state.tabs.size()) - 1))];
         if (!fallback) fallback = state.saveButton ? state.saveButton : state.cancelButton;
         if (fallback) SetFocus(fallback);
@@ -1622,6 +1697,192 @@ std::wstring LowerSettingsText(std::wstring value) {
         return static_cast<wchar_t>(towlower(ch));
     });
     return value;
+}
+
+bool IsSettingsSearchControl(const SettingsWindowState& state, HWND control) {
+    return control && (control == state.searchEdit || control == state.searchClear ||
+        control == state.searchCount || control == state.searchResults);
+}
+
+bool IsSettingsSearchPathDisplay(const SettingsWindowState& state, HWND control) {
+    return control == state.staticEditorPath || control == state.rawEditorPath ||
+        control == state.psdEditorPath || control == state.aiEditorPath;
+}
+
+bool IsSettingsSearchClass(HWND control, const wchar_t* expected) {
+    if (!control || !expected) return false;
+    wchar_t className[64]{};
+    GetClassNameW(control, className, static_cast<int>(std::size(className)));
+    return _wcsicmp(className, expected) == 0;
+}
+
+bool IsSettingsSearchTarget(const SettingsWindowState& state, HWND control) {
+    if (!control || IsSettingsSearchControl(state, control) ||
+        IsSettingsSearchPathDisplay(state, control) || control == state.helpText ||
+        std::find(state.tabs.begin(), state.tabs.end(), control) != state.tabs.end() ||
+        std::find(state.helpNavButtons.begin(), state.helpNavButtons.end(), control) !=
+            state.helpNavButtons.end()) {
+        return false;
+    }
+    return IsSettingsSearchClass(control, L"BUTTON") ||
+        IsSettingsSearchClass(control, L"EDIT") ||
+        IsSettingsSearchClass(control, L"COMBOBOX") ||
+        IsSettingsSearchClass(control, L"msctls_hotkey32");
+}
+
+std::wstring SettingsSearchSection(const SettingsWindowState& state,
+    const ControlPlacement& placement) {
+    for (const SectionCard& card : state.sectionCards) {
+        if (card.tab == placement.tab && placement.y >= card.y &&
+            placement.y < card.y + card.height) {
+            return card.title;
+        }
+    }
+    return {};
+}
+
+std::wstring SettingsSearchNearbyLabel(const SettingsWindowState& state,
+    const ControlPlacement& target) {
+    const std::wstring targetSection = SettingsSearchSection(state, target);
+    const int targetCenterY = target.y + target.height / 2;
+    int bestScore = std::numeric_limits<int>::max();
+    std::wstring best;
+    for (const ControlPlacement& candidate : state.controls) {
+        if (!candidate.hwnd || candidate.hwnd == target.hwnd || candidate.tab != target.tab ||
+            IsSettingsSearchPathDisplay(state, candidate.hwnd) ||
+            IsSettingsSearchControl(state, candidate.hwnd)) {
+            continue;
+        }
+        if (SettingsSearchSection(state, candidate) != targetSection) continue;
+        const bool staticLabel = IsSettingsSearchClass(candidate.hwnd, L"STATIC");
+        const bool buttonLabel = IsSettingsSearchClass(candidate.hwnd, L"BUTTON");
+        if (!staticLabel && !buttonLabel) continue;
+        const std::wstring text = ControlText(candidate.hwnd);
+        if (text.empty() || text == L"更换…") continue;
+
+        const int candidateCenterY = candidate.y + candidate.height / 2;
+        const int verticalDistance = std::abs(candidateCenterY - targetCenterY);
+        const bool toLeft = candidate.x + candidate.width <= target.x + 4;
+        const bool toRight = candidate.x >= target.x + target.width - 4;
+        // Prefer a caption immediately to the left.  This keeps the existing
+        // "秒" suffix from winning over the toolbar switch caption, while
+        // still allowing a right-side suffix when no row label exists.
+        const int directionPenalty = toLeft ? 0 : (toRight ? 800 : 1600);
+        const int score = verticalDistance * 1000 + directionPenalty +
+            std::abs(candidate.x - target.x);
+        if (score < bestScore) {
+            bestScore = score;
+            best = text;
+        }
+    }
+    return best;
+}
+
+std::wstring SettingsSearchLabel(const SettingsWindowState& state, HWND control) {
+    if (IsSettingsSearchPathDisplay(state, control)) return {};
+    for (std::size_t index = 0; index < state.shortcutControls.size(); ++index) {
+        if (control == state.shortcutControls[index]) return kShortcutLabels[index];
+    }
+
+    const auto placement = std::find_if(state.controls.begin(), state.controls.end(),
+        [&](const ControlPlacement& item) { return item.hwnd == control; });
+    if (placement == state.controls.end()) return {};
+    const bool input = IsSettingsSearchClass(control, L"EDIT") ||
+        IsSettingsSearchClass(control, L"COMBOBOX") ||
+        IsSettingsSearchClass(control, L"msctls_hotkey32");
+    const std::wstring nearby = SettingsSearchNearbyLabel(state, *placement);
+    if (input) {
+        // Never index the live contents of edits or combos.  In particular,
+        // OCR credentials and editor paths stay outside the search metadata.
+        return nearby;
+    }
+
+    const std::wstring text = ControlText(control);
+    if (text == L"更换…" && !nearby.empty()) return nearby + L" " + text;
+    return text;
+}
+
+std::wstring SettingsSearchTab(const SettingsWindowState& state, int tab) {
+    if (tab < 0 || tab >= static_cast<int>(state.tabs.size())) return {};
+    return ControlText(state.tabs[static_cast<std::size_t>(tab)]);
+}
+
+void BuildSettingsSearchIndex(SettingsWindowState& state) {
+    state.searchEntries.clear();
+    for (const ControlPlacement& placement : state.controls) {
+        if (placement.tab < 0 || !IsSettingsSearchTarget(state, placement.hwnd)) continue;
+        std::wstring label = SettingsSearchLabel(state, placement.hwnd);
+        if (label.empty()) continue;
+        const std::wstring section = SettingsSearchSection(state, placement);
+        const std::wstring tab = SettingsSearchTab(state, placement.tab);
+        std::wstring indexed = label + L" " + section + L" " + tab;
+        const auto tooltip = state.tooltipTexts.find(placement.hwnd);
+        if (tooltip != state.tooltipTexts.end()) indexed += L" " + tooltip->second;
+        state.searchEntries.push_back(SettingsSearchEntry{
+            placement.hwnd, placement.tab, section, std::move(label), LowerSettingsText(std::move(indexed))});
+    }
+}
+
+std::wstring SettingsSearchResultLabel(const SettingsSearchEntry& entry) {
+    if (entry.section.empty()) return entry.label;
+    return entry.label + L" · " + entry.section;
+}
+
+void UpdateSettingsSearchResults(SettingsWindowState& state) {
+    if (!state.searchEdit || !state.searchResults) return;
+    const std::wstring query = LowerSettingsText(ControlText(state.searchEdit));
+    state.searchMatches.clear();
+    SendMessageW(state.searchResults, LB_RESETCONTENT, 0, 0);
+    if (query.empty()) {
+        SetControlText(state.searchCount, L"输入关键词搜索设置");
+        LayoutSettingsControls(state);
+        InvalidateRect(state.hwnd, nullptr, FALSE);
+        return;
+    }
+    for (std::size_t index = 0; index < state.searchEntries.size(); ++index) {
+        const SettingsSearchEntry& entry = state.searchEntries[index];
+        if (entry.indexedText.find(query) == std::wstring::npos) continue;
+        const std::wstring display = SettingsSearchResultLabel(entry);
+        const LRESULT row = SendMessageW(state.searchResults, LB_ADDSTRING, 0,
+            reinterpret_cast<LPARAM>(display.c_str()));
+        if (row == LB_ERR || row == LB_ERRSPACE) continue;
+        state.searchMatches.push_back(index);
+    }
+    if (state.searchMatches.empty()) {
+        SetControlText(state.searchCount, L"无匹配设置");
+    } else {
+        SetControlText(state.searchCount, L"匹配 " +
+            std::to_wstring(state.searchMatches.size()) + L" 项");
+    }
+    LayoutSettingsControls(state);
+    InvalidateRect(state.hwnd, nullptr, FALSE);
+}
+
+void FocusSettingsSearchResult(SettingsWindowState& state, std::size_t matchIndex) {
+    if (matchIndex >= state.searchMatches.size()) return;
+    const std::size_t entryIndex = state.searchMatches[matchIndex];
+    if (entryIndex >= state.searchEntries.size()) return;
+    const SettingsSearchEntry& entry = state.searchEntries[entryIndex];
+    SetSettingsTab(state, entry.tab);
+    const auto placement = std::find_if(state.measuredControls.begin(), state.measuredControls.end(),
+        [&](const ControlPlacement& item) { return item.hwnd == entry.target; });
+    if (placement == state.measuredControls.end()) return;
+
+    const int targetTop = ScaleForSettings(state, 16 + placement->y);
+    const int topContent = ScaleForSettings(state, 16);
+    ScrollSettingsTo(state, std::max(0, targetTop - topContent - ScaleForSettings(state, 48)));
+
+    RECT client{};
+    GetClientRect(state.hwnd, &client);
+    const int logicalLeft = ScaleForSettings(state, placement->x);
+    const int contentStart = ScaleForSettings(state, state.navigationWidthLogical + 16);
+    const int contentWidth = std::max(1, static_cast<int>(client.right) -
+        ScaleForSettings(state, state.navigationWidthLogical + 32));
+    if (logicalLeft - state.scrollX < contentStart ||
+        logicalLeft - state.scrollX >= contentStart + contentWidth) {
+        ScrollSettingsHorizontalTo(state, logicalLeft - contentStart);
+    }
+    SetFocus(entry.target);
 }
 
 std::wstring EditorDisplayName(const std::wstring& executable) {
@@ -2342,6 +2603,24 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 SetWindowLongPtrW(backdrop, GWL_STYLE, style | WS_CLIPSIBLINGS);
             }
 
+            // Settings search lives in the fixed navigation rail.  The result
+            // list is an independent projection; it never hides or filters
+            // the existing setting controls.
+            state->creationTab = -2;
+            state->searchEdit = AddControl(*state, L"EDIT", L"",
+                WS_TABSTOP | ES_AUTOHSCROLL, 0, 16, 0, 136, 26, kIdSettingsSearch);
+            state->searchCount = AddControl(*state, L"STATIC", L"输入关键词搜索设置",
+                SS_LEFT | SS_CENTERIMAGE, 0, 16, 0, 136, 22, kIdSettingsSearchCount);
+            state->searchClear = AddControl(*state, L"BUTTON", L"清空",
+                WS_TABSTOP | BS_PUSHBUTTON, 0, 16, 0, 136, 24, kIdSettingsSearchClear);
+            state->searchResults = AddControl(*state, L"LISTBOX", L"",
+                WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                WS_EX_CLIENTEDGE, 16, 0, 136, 180, kIdSettingsSearchResults);
+            if (state->searchEdit) {
+                SendMessageW(state->searchEdit, 0x1501u /* EM_SETCUEBANNER */, TRUE,
+                    reinterpret_cast<LPARAM>(L"搜索设置"));
+            }
+
             state->creationTab = -1;
             state->cancelButton = AddControl(*state, L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON,
                 0, 700, 650, 72, 34, kIdCancel);
@@ -2382,6 +2661,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
                 L"在工具栏左侧显示“?”帮助按钮，可查看当前模式的关键操作和快捷键。");
 
             PopulateSettingsControls(*state);
+            BuildSettingsSearchIndex(*state);
+            UpdateSettingsSearchResults(*state);
             const int startTab = state->ocrFocus != OcrConfigFocus::None
                 ? kSettingsEditingOcrTab
                 : state->activeTab;
@@ -2665,6 +2946,27 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM 
             if (reinterpret_cast<HWND>(lParam) == state->helpText &&
                 HIWORD(wParam) == EN_VSCROLL) {
                 UpdateHelpNavigationFromScroll(*state);
+                return 0;
+            }
+            if (id == kIdSettingsSearch && HIWORD(wParam) == EN_CHANGE) {
+                // Native EDIT processing remains responsible for IME
+                // composition and Esc/Enter/F1.  EN_CHANGE only refreshes a
+                // read-only result projection and never reads or saves draft
+                // AppSettings values.
+                UpdateSettingsSearchResults(*state);
+                return 0;
+            }
+            if (id == kIdSettingsSearchClear && HIWORD(wParam) == BN_CLICKED) {
+                SetControlText(state->searchEdit, L"");
+                SetFocus(state->searchEdit);
+                return 0;
+            }
+            if (id == kIdSettingsSearchResults &&
+                (HIWORD(wParam) == LBN_SELCHANGE || HIWORD(wParam) == LBN_DBLCLK)) {
+                const LRESULT selected = SendMessageW(state->searchResults, LB_GETCURSEL, 0, 0);
+                if (selected != LB_ERR) {
+                    FocusSettingsSearchResult(*state, static_cast<std::size_t>(selected));
+                }
                 return 0;
             }
             if (HIWORD(wParam) == BN_CLICKED) {

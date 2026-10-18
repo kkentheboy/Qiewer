@@ -32,14 +32,20 @@ bool CopyTemporaryGroupFileCancelable(
 namespace {
 
 constexpr wchar_t kTemporaryGroupMutexName[] = L"Local\\Qiewer.TemporaryGroupStore.v1";
+constexpr wchar_t kTemporaryGroupThumbnailCacheMutexName[] =
+    L"Local\\Qiewer.TemporaryGroupThumbnailCache.v1";
 constexpr char kTemporaryGroupHeader[] = "QIEWER_TEMP_GROUP_V1\n";
 constexpr char kTemporaryGroupThumbnailHeader[] = "QIEWER_TEMP_THUMB_V1\n";
+
+bool IsControlledGuiTestEnvironment() noexcept {
+    return GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u &&
+        GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", nullptr, 0u) > 0u;
+}
 
 class ScopedNamedMutex final {
 public:
     explicit ScopedNamedMutex(const TemporaryGroupStoreOptions& options) {
-        const bool controlled = GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST", nullptr, 0u) > 0u &&
-            GetEnvironmentVariableW(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", nullptr, 0u) > 0u;
+        const bool controlled = IsControlledGuiTestEnvironment();
         const std::wstring testName = std::wstring(kTemporaryGroupMutexName) + L".controlled." +
             std::to_wstring(GetCurrentProcessId());
         const wchar_t* mutexName = options.mutexName.empty()
@@ -160,7 +166,9 @@ bool ReadSmallFile(const std::wstring& path, std::string& bytes, std::size_t max
 
 bool WriteSmallFileAtomically(const std::wstring& path, const std::string& bytes) {
     AtomicWriteOptions options;
-    options.fileAttributes = FILE_ATTRIBUTE_TEMPORARY;
+    options.fileAttributes = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH;
+    options.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    options.flushFileBuffers = true;
     return WriteFileAtomically(path, std::string_view(bytes), options);
 }
 
@@ -193,6 +201,22 @@ std::wstring ThumbnailCacheDirectoryPath() {
     const std::wstring root = StateDirectoryPath();
     if (root.empty()) return {};
     return (std::filesystem::path(root) / L"temporary-group-thumbs").wstring();
+}
+
+std::wstring ThumbnailCacheMutexName() {
+    std::wstring name(kTemporaryGroupThumbnailCacheMutexName);
+    if (!IsControlledGuiTestEnvironment()) return name;
+    const std::wstring controlledRoot = StateDirectoryPath();
+    if (controlledRoot.empty()) return name;
+    // Reuse the existing path hash only to isolate controlled fixture roots.
+    // The cache identity remains the source-path hash and has no new manifest.
+    return name + L".controlled." + HexHash(HashPathCaseInsensitive(controlledRoot));
+}
+
+TemporaryGroupStoreOptions ThumbnailCacheMutexOptions() {
+    TemporaryGroupStoreOptions options;
+    options.mutexName = ThumbnailCacheMutexName();
+    return options;
 }
 
 std::wstring ThumbnailCacheImagePathInternal(const std::wstring& sourcePath) {
@@ -365,7 +389,9 @@ bool SaveUnlocked(const std::wstring& path, const TemporaryGroupState& state) {
     if (error) return false;
     const std::string bytes = SerializeState(state);
     AtomicWriteOptions options;
-    options.fileAttributes = FILE_ATTRIBUTE_TEMPORARY;
+    options.fileAttributes = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH;
+    options.moveFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    options.flushFileBuffers = true;
     return WriteFileAtomically(path, std::string_view(bytes), options);
 }
 
@@ -437,6 +463,8 @@ bool ResolveTemporaryGroupThumbnailCache(
     if (sourceFingerprint) sourceFingerprint->clear();
     const std::wstring canonical = CanonicalPathForCache(sourcePath);
     if (canonical.empty()) return false;
+    ScopedNamedMutex cacheLock(ThumbnailCacheMutexOptions());
+    if (!cacheLock.acquired()) return false;
     const std::string currentFingerprint = QuerySourceFingerprint(canonical);
     if (sourceFingerprint) *sourceFingerprint = currentFingerprint;
     const std::wstring imagePath = ThumbnailCacheImagePathInternal(canonical);
@@ -445,12 +473,16 @@ bool ResolveTemporaryGroupThumbnailCache(
         GetFileAttributesW(imagePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return false;
     }
+    const std::string currentImageFingerprint = FileIdentityFingerprintString(
+        QueryFileIdentity(imagePath, false));
+    if (currentImageFingerprint.empty()) return false;
     std::string meta;
     if (!ReadSmallFile(metaPath, meta) || meta.rfind(kTemporaryGroupThumbnailHeader, 0u) != 0u) {
         return false;
     }
     std::string encodedPath;
     std::string storedFingerprint;
+    std::string storedImageFingerprint;
     std::size_t cursor = sizeof(kTemporaryGroupThumbnailHeader) - 1u;
     while (cursor < meta.size()) {
         const std::size_t end = meta.find('\n', cursor);
@@ -459,21 +491,28 @@ bool ResolveTemporaryGroupThumbnailCache(
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.rfind("path=", 0u) == 0u) encodedPath = line.substr(5u);
         else if (line.rfind("fingerprint=", 0u) == 0u) storedFingerprint = line.substr(12u);
+        else if (line.rfind("image_fingerprint=", 0u) == 0u)
+            storedImageFingerprint = line.substr(18u);
         if (end == std::string::npos) break;
         cursor = end + 1u;
     }
     const std::wstring storedPath = Utf8ToWide(encodedPath);
-    if (storedPath.empty() || _wcsicmp(storedPath.c_str(), canonical.c_str()) != 0) return false;
+    if (storedPath.empty() || _wcsicmp(storedPath.c_str(), canonical.c_str()) != 0 ||
+        storedFingerprint.empty() || storedImageFingerprint.empty()) {
+        return false;
+    }
 
-    if (!currentFingerprint.empty() &&
-        (storedFingerprint.empty() || storedFingerprint != currentFingerprint)) {
+    if (storedImageFingerprint != currentImageFingerprint ||
+        (!currentFingerprint.empty() && storedFingerprint != currentFingerprint)) {
         DeleteFileW(imagePath.c_str());
         DeleteFileW(metaPath.c_str());
         return false;
     }
     // When the source is temporarily unavailable (detached drive/network path),
-    // keep the last known fallback thumbnail. The UI overlays the missing-file
-    // state but does not turn the cell blank.
+    // keep the last known fallback thumbnail, provided both fingerprints still
+    // describe a complete pair. The UI overlays the missing-file state but does
+    // not turn the cell blank. The mutex covers this validation only; returning
+    // the path does not provide a read lease for a later consumer.
     cachedImagePath = imagePath;
     return true;
 }
@@ -484,6 +523,11 @@ bool CommitTemporaryGroupThumbnailCache(
     const std::wstring& temporaryImagePath) {
     const std::wstring canonical = CanonicalPathForCache(sourcePath);
     if (canonical.empty() || expectedFingerprint.empty() || temporaryImagePath.empty()) return false;
+    ScopedNamedMutex cacheLock(ThumbnailCacheMutexOptions());
+    if (!cacheLock.acquired()) {
+        DeleteFileW(temporaryImagePath.c_str());
+        return false;
+    }
     const std::string currentFingerprint = QuerySourceFingerprint(canonical);
     if (currentFingerprint.empty() || std::string_view(currentFingerprint) != expectedFingerprint) {
         DeleteFileW(temporaryImagePath.c_str());
@@ -504,17 +548,28 @@ bool CommitTemporaryGroupThumbnailCache(
         DeleteFileW(temporaryImagePath.c_str());
         return false;
     }
+    const std::string imageFingerprint = FileIdentityFingerprintString(
+        QueryFileIdentity(imagePath, false));
+    if (imageFingerprint.empty()) {
+        DeleteFileW(imagePath.c_str());
+        DeleteFileW(metaPath.c_str());
+        return false;
+    }
     std::string meta(kTemporaryGroupThumbnailHeader);
     meta += "path=" + WideToUtf8(canonical) + "\n";
     meta += "fingerprint=" + currentFingerprint + "\n";
+    meta += "image_fingerprint=" + imageFingerprint + "\n";
     if (!WriteSmallFileAtomically(metaPath, meta)) {
         DeleteFileW(imagePath.c_str());
+        DeleteFileW(metaPath.c_str());
         return false;
     }
     return true;
 }
 
 void RemoveTemporaryGroupThumbnailCache(const std::wstring& sourcePath) {
+    ScopedNamedMutex cacheLock(ThumbnailCacheMutexOptions());
+    if (!cacheLock.acquired()) return;
     const std::wstring imagePath = ThumbnailCacheImagePathInternal(sourcePath);
     const std::wstring metaPath = ThumbnailCacheMetaPathInternal(sourcePath);
     if (!imagePath.empty()) DeleteFileW(imagePath.c_str());
@@ -524,6 +579,8 @@ void RemoveTemporaryGroupThumbnailCache(const std::wstring& sourcePath) {
 void ClearTemporaryGroupThumbnailCache() {
     const std::wstring directory = ThumbnailCacheDirectoryPath();
     if (directory.empty()) return;
+    ScopedNamedMutex cacheLock(ThumbnailCacheMutexOptions());
+    if (!cacheLock.acquired()) return;
     std::error_code error;
     std::filesystem::remove_all(directory, error);
 }

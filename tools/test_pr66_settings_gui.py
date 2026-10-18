@@ -40,12 +40,19 @@ WM_COMMAND = 0x0111
 WM_CLOSE = 0x0010
 WM_GETTEXT = 0x000D
 WM_GETTEXTLENGTH = 0x000E
+WM_SETTEXT = 0x000C
 WM_VSCROLL = 0x0115
 WM_HSCROLL = 0x0114
 WM_MOUSEWHEEL = 0x020A
 WM_NEXTDLGCTL = 0x0028
 WM_SETREDRAW = 0x000B
 BN_CLICKED = 0
+EN_CHANGE = 0x0300
+LBN_SELCHANGE = 1
+LB_ADDSTRING = 0x0180
+LB_SETCURSEL = 0x0186
+LB_GETCOUNT = 0x018B
+LB_RESETCONTENT = 0x0184
 CB_SHOWDROPDOWN = 0x014F
 CB_GETDROPPEDSTATE = 0x0157
 SB_PAGERIGHT = 3
@@ -132,6 +139,8 @@ user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
 user32.ScreenToClient.restype = wintypes.BOOL
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
+user32.SetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPCWSTR]
+user32.SetWindowTextW.restype = wintypes.BOOL
 user32.SetWindowPos.argtypes = [
     wintypes.HWND,
     wintypes.HWND,
@@ -551,6 +560,10 @@ def verified_source_ids() -> dict[str, int]:
         "jpeg_quality": "kIdJpegQuality",
         "shortcut_base": "kIdShortcutBase",
         "help_nav_base": "kIdHelpNavBase",
+        "settings_search": "kIdSettingsSearch",
+        "settings_search_clear": "kIdSettingsSearchClear",
+        "settings_search_count": "kIdSettingsSearchCount",
+        "settings_search_results": "kIdSettingsSearchResults",
     }
     values: dict[str, int] = {"settings_command": command_id}
     lines: dict[str, tuple[Path, int]] = {
@@ -856,6 +869,116 @@ def post_settings_button(settings: int, control_id: int, control_hwnd: int,
     send_message_timeout(settings, WM_COMMAND, make_wparam(control_id), control_hwnd, 3000)
     wait_until(lambda: not user32.IsWindow(settings) or gui.responsive(settings, 1200), "Settings message drain",
                timeout=3.0, process=process, deadline=deadline)
+
+
+def listbox_count(hwnd: int) -> int:
+    return int(send_message_timeout(hwnd, LB_GETCOUNT, 0, 0, 1200))
+
+
+def set_control_text(hwnd: int, text: str) -> None:
+    # Send WM_SETTEXT to the foreign native Edit buffer. SetWindowTextW's
+    # cross-process caption path need not deliver the Edit's change notification.
+    buffer = ctypes.create_unicode_buffer(text)
+    if not send_message_timeout(hwnd, 0x000C, 0, ctypes.cast(buffer, ctypes.c_void_p).value, 3000):
+        raise AssertionError(f"could not set text on {hwnd_string(hwnd)}")
+
+
+def check_settings_search(settings: int, ids: dict[str, int], controlled_root: Path,
+                          process, deadline: float) -> None:
+    """Exercise the read-only Settings search projection through native HWNDs."""
+    search = direct_child_for_id(settings, ids["settings_search"])
+    clear = direct_child_for_id(settings, ids["settings_search_clear"])
+    count = direct_child_for_id(settings, ids["settings_search_count"])
+    results = direct_child_for_id(settings, ids["settings_search_results"])
+    jpeg_quality = direct_child_for_id(settings, ids["jpeg_quality"])
+    raw_group = direct_child_for_id(settings, ids["raw_jpeg_group"])
+    initial_values = (
+        window_text(jpeg_quality),
+        switch_state(raw_group),
+        read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse"),
+        read_ini_value(controlled_root / "settings.ini", "Editing", "JpegQuality"),
+    )
+
+    set_control_text(search, "JPEG 保存质量")
+    wait_until(
+        lambda: listbox_count(results) > 0 and "匹配" in window_text(count),
+        "Settings search matches",
+        timeout=4.0,
+        process=process,
+        deadline=deadline,
+    )
+    dpi = int(_get_dpi_for_window(settings) or 96) if _get_dpi_for_window else 96
+    footer_top = client_rect(settings)[3] - round(58 * dpi / 96)
+    rail_controls = (search, count, clear, results)
+    rectangles = []
+    for control in rail_controls:
+        if not user32.IsWindowVisible(control):
+            raise AssertionError("active Settings search rail contains an inaccessible control")
+        rectangle = window_rect_in_parent(control, settings)
+        if rectangle[0] < 0 or rectangle[1] < 0 or rectangle[3] > footer_top:
+            raise AssertionError(f"Settings search rail crosses fixed bounds: {rectangle}")
+        rectangles.append(rectangle)
+    if any(a[3] > b[1] for a, b in zip(rectangles, rectangles[1:])):
+        raise AssertionError("Settings search rail controls overlap")
+    bounds = client_rect(settings)
+    capture_settings(settings, controlled_root.parent / f"settings-search-{bounds[2]}x{bounds[3]}.png", process.pid)
+    if (
+        window_text(jpeg_quality),
+        switch_state(raw_group),
+        read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse"),
+        read_ini_value(controlled_root / "settings.ini", "Editing", "JpegQuality"),
+    ) != initial_values:
+        raise AssertionError("Settings search changed a draft control or persisted value")
+
+    # Selecting the first matching result must reuse the production tab,
+    # scroll, and focus path.  The exact result order is source-derived; the
+    # exact query identifies the JPEG quality entry.
+    send_message_timeout(results, LB_SETCURSEL, 0, 0, 1200)
+    send_message_timeout(
+        settings,
+        WM_COMMAND,
+        make_wparam(ids["settings_search_results"], LBN_SELCHANGE),
+        results,
+        3000,
+    )
+    wait_until(
+        lambda: bool(user32.IsWindowVisible(jpeg_quality)) and
+        get_thread_focus(settings) == jpeg_quality,
+        "Settings search result location",
+        timeout=4.0,
+        process=process,
+        deadline=deadline,
+    )
+
+    set_control_text(search, "没有这个设置")
+    wait_until(
+        lambda: listbox_count(results) == 0 and "无匹配" in window_text(count),
+        "Settings search no-result state",
+        timeout=4.0,
+        process=process,
+        deadline=deadline,
+    )
+
+    post_settings_button(settings, ids["settings_search_clear"], clear, process, deadline)
+    wait_until(
+        lambda: window_text(search) == "" and listbox_count(results) == 0 and
+        "输入关键词" in window_text(count),
+        "Settings search clear state",
+        timeout=4.0,
+        process=process,
+        deadline=deadline,
+    )
+    if (
+        window_text(jpeg_quality),
+        switch_state(raw_group),
+        read_ini_value(controlled_root / "settings.ini", "General", "RawJpegGroupBrowse"),
+        read_ini_value(controlled_root / "settings.ini", "Editing", "JpegQuality"),
+    ) != initial_values:
+        raise AssertionError("clearing Settings search changed a draft control or persisted value")
+    for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab", "shortcuts_tab", "help_tab"):
+        if not user32.IsWindowVisible(direct_child_for_id(settings, ids[name])):
+            raise AssertionError("clearing search did not restore Settings navigation")
+    print("[PASS] Settings search matches, no-result, clear, location, and read-only draft checks")
 
 
 def check_footer(settings: int, ids: dict[str, int], label: str) -> None:
@@ -1403,7 +1526,8 @@ def check_no_visible_content_outside_viewport(settings: int, ids: dict[str, int]
     footer_top = max(content_top + round(80 * dpi / 96), client[3] - round(58 * dpi / 96))
     fixed = {
         direct_child_for_id(settings, ids[name])
-        for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab", "shortcuts_tab", "help_tab", "save", "cancel")
+        for name in ("general_tab", "viewing_tab", "editing_tab", "files_tab", "shortcuts_tab", "help_tab", "save", "cancel",
+                     "settings_search", "settings_search_clear", "settings_search_count", "settings_search_results")
     }
     violations: list[tuple[int, str, tuple[int, int, int, int]]] = []
     considered = 0
@@ -1834,7 +1958,8 @@ def run(exe: Path, artifact_root: Path,
                 "shortcuts_tab", "help_tab", "save", "cancel", "wheel_combo",
                 "ocr_combo", "ocr_secret_id", "ocr_secret_key",
                 "show_mode_help", "shortcut_base", "help_nav_base", "start_maximized", "prefer_raster",
-                "raw_jpeg_group",
+                "raw_jpeg_group", "settings_search", "settings_search_clear",
+                "settings_search_count", "settings_search_results",
             ):
                 direct_child_for_id(settings, ids[key])
             check_footer(settings, ids, "initial")
@@ -1859,6 +1984,7 @@ def run(exe: Path, artifact_root: Path,
             wide_width = max(1000, round(940 * actual_dpi / 96))
             wide_height = max(700, round(700 * actual_dpi / 96))
             resize_settings(settings, wide_width, wide_height, process, deadline)
+            check_settings_search(settings, ids, controlled_root, process, deadline)
             check_files_system_layout(settings, ids, process, deadline, "wide initial",
                                       capture_path=case / "settings-files-wide.png")
             help_metrics = check_help_layout_and_navigation(settings, ids, process, deadline)
@@ -1909,6 +2035,7 @@ def run(exe: Path, artifact_root: Path,
             check_fixed_button_paint(settings, ids, case, process)
             considered = check_no_visible_content_outside_viewport(settings, ids)
             print(f"[PASS] small-client resize, hidden OCR focus retirement, viewport scan ({considered} children)")
+            check_settings_search(settings, ids, controlled_root, process, deadline)
             capture_settings(settings, case / "settings-narrow.png", process.pid)
 
             # Native combo popups must close before a page switch and before a

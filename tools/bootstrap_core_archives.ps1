@@ -82,13 +82,21 @@ foreach ($root in $SourceRoots) { Write-Host "[INFO]   $root" }
 
 function Copy-LocalTree(
     [string]$RelativePath,
-    [string[]]$Required) {
+    [string[]]$Required,
+    [scriptblock]$Validator = $null) {
     $destination = Join-Path $ProjectRoot $RelativePath
-    if (Test-RequiredPaths $destination $Required) { return $true }
+    if (Test-RequiredPaths $destination $Required) {
+        if (-not $Validator -or [bool](& $Validator $destination)) { return $true }
+        Write-Warning "Rejecting invalid local dependency tree: $destination"
+    }
 
     foreach ($root in $SourceRoots) {
         $candidate = Join-Path $root $RelativePath
         if (-not (Test-RequiredPaths $candidate $Required)) { continue }
+        if ($Validator -and -not [bool](& $Validator $candidate)) {
+            Write-Warning "Skipping invalid local dependency source: $candidate"
+            continue
+        }
         Write-Host "[INFO] Reusing local pinned dependency tree: $candidate"
         $parent = Split-Path -Parent $destination
         if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
@@ -97,9 +105,28 @@ function Copy-LocalTree(
         if (-not (Test-RequiredPaths $destination $Required)) {
             throw "Local dependency copy was incomplete: $RelativePath"
         }
+        if ($Validator -and -not [bool](& $Validator $destination)) {
+            throw "Local dependency identity validation failed after copy: $RelativePath"
+        }
         return $true
     }
     return $false
+}
+
+function Test-PdfiumTree([string]$Root) {
+    $required = @('bin\pdfium.dll', 'REVISION.txt')
+    if (-not (Test-RequiredPaths $Root $required)) { return $false }
+    try {
+        $marker = Get-Content -LiteralPath (Join-Path $Root 'REVISION.txt') -Raw -ErrorAction Stop
+        if ($marker -notmatch '(?im)^tag=chromium/8009\r?$') { return $false }
+        if ($marker -notmatch '(?im)^digest=sha256:[0-9a-f]{64}\r?$') { return $false }
+        $stored = [regex]::Match($marker, '(?im)^dll_sha256=([0-9a-f]{64})\r?$')
+        if (-not $stored.Success) { return $false }
+        $dll = Join-Path $Root 'bin\pdfium.dll'
+        return ((Get-Sha256Lower $dll) -eq $stored.Groups[1].Value.ToLowerInvariant())
+    } catch {
+        return $false
+    }
 }
 
 function Copy-LocalArchive(
@@ -133,13 +160,9 @@ $rawReady = Copy-LocalTree '_deps\libraw-0.22.2-win64' @('LibRaw-0.22.2\bin\libr
 $jpegInstalled = Copy-LocalTree '_deps\libjpeg-turbo-install' @('include\jpeglib.h', 'lib\jpeg-static.lib')
 $nasmInstalled = Copy-LocalTree '_deps\nasm' @('src\fasticc_nasm_external\nasm.exe')
 $zstdReady = Copy-LocalTree '_deps\zstd-1.5.7-win64' @('include\zstd.h', 'lib\libzstd_static.lib', 'libzstd.dll')
-$opencvReady = Copy-LocalTree '_deps\opencv-4.13.0' @(
-    'opencv\build\include\opencv2\core.hpp',
-    'opencv\build\x64\vc16\lib\OpenCVConfig.cmake',
-    'opencv\build\x64\vc16\bin\opencv_world4130.dll',
-    'opencv\sources\data\haarcascades\haarcascade_frontalface_alt2.xml',
-    'opencv\sources\data\haarcascades\haarcascade_eye.xml')
-$pdfiumReady = Copy-LocalTree '_deps\pdfium' @('bin\pdfium.dll', 'REVISION.txt')
+$opencvReady = $false
+$pdfiumValidator = { param([string]$Root) Test-PdfiumTree $Root }
+$pdfiumReady = Copy-LocalTree '_deps\pdfium' @('bin\pdfium.dll', 'REVISION.txt') $pdfiumValidator
 $previewReady = Copy-LocalTree 'external\QiewerAdvancedPreview\_deps\openexr-install' @(
     'lib\cmake\OpenEXR\OpenEXRConfig.cmake', 'lib\cmake\Imath\ImathConfig.cmake',
     '.qiewer-preview-openexr-3.3.12-imath-3.1.12-deflate-1.18')
@@ -168,12 +191,7 @@ if (-not $opencvReady) {
 }
 
 if ($pdfiumReady) {
-    $revisionText = Get-Content -LiteralPath (Join-Path $DepsRoot 'pdfium\REVISION.txt') -Raw -ErrorAction SilentlyContinue
-    if (-not $revisionText -or $revisionText -notmatch 'tag=chromium/8009') {
-        Write-Warning 'Discarding PDFium cache with unexpected revision marker.'
-        Remove-Item -LiteralPath (Join-Path $DepsRoot 'pdfium') -Recurse -Force
-        $pdfiumReady = $false
-    }
+    $pdfiumReady = Test-PdfiumTree (Join-Path $DepsRoot 'pdfium')
 }
 
 $missing = New-Object 'System.Collections.Generic.List[string]'

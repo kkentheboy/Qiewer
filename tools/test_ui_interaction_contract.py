@@ -280,7 +280,8 @@ require('area * aspect' in block(main, 'void SetCropAspectPreset(CropAspectPrese
         'crop aspect switching still resets composition instead of preserving center/area')
 require('DragQueryPoint(drop, &dropPoint)' in main and
         'ComparePaneAtPoint(point.x, point.y)' in main and
-        'HandleDroppedImagePath(selected, dropPoint, hasClientDropPoint, count)' in main,
+        'HandleDroppedImagePaths(paths, dropPoint, hasClientDropPoint, count)' in main and
+        'HandleDroppedImagePath(paths.front(), point, hasPoint, 1u)' in main,
         'Explorer compare drop does not honor the actual pane under the pointer')
 require('bool CanReplaceCompareRole(CompareRole role) const noexcept' in main and
         'if (role == CompareRole::Original)' in main and

@@ -4018,6 +4018,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_KEYDOWN: {
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wParam == VK_F1 && !ctrl && GetFocus() == hwnd && !GetCapture()) {
+                MessageBoxW(hwnd,
+                    L"AI 元素编辑\nV 选择/移动；C 单色选择；Shift+C 颜色簇；T 变换；按住 Space 漫游。\nCtrl+Z 撤销；Ctrl+Y 或 Ctrl+Shift+Z 重做；Ctrl+0 适应窗口；Ctrl+1 实际大小。\n使用面板切换页码与导出比例。Esc 取消当前拖动或按未保存保护流程关闭。文本框中的输入由原生控件处理。",
+                    L"AI 帮助", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
             if (wParam == VK_SPACE) { s->spaceDown = true; return 0; }
             if (!ctrl && (s->toolMode == ToolMode::SelectMove || s->toolMode == ToolMode::Transform) &&
                 !s->selection.empty()) {

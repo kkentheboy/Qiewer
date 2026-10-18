@@ -1,10 +1,12 @@
 #include "temporary_group_runtime.h"
+#include "file_identity.h"
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <atomic>
+#include <string>
 #include <thread>
 #include <windows.h>
 
@@ -18,6 +20,58 @@ void Check(bool value, const char* message) {
 
 bool SamePath(const std::wstring& left, const std::wstring& right) {
     return left == right;
+}
+
+class ScopedEnvironmentVariable final {
+public:
+    ScopedEnvironmentVariable(const wchar_t* name, const std::wstring& value)
+        : name_(name) {
+        const DWORD required = GetEnvironmentVariableW(name, nullptr, 0u);
+        if (required > 0u) {
+            previous_.resize(static_cast<std::size_t>(required));
+            const DWORD written = GetEnvironmentVariableW(
+                name, previous_.data(), required);
+            if (written > 0u) {
+                previous_.resize(static_cast<std::size_t>(written));
+                hadPrevious_ = true;
+            } else {
+                previous_.clear();
+            }
+        }
+        SetEnvironmentVariableW(name, value.c_str());
+    }
+
+    ~ScopedEnvironmentVariable() {
+        SetEnvironmentVariableW(name_.c_str(), hadPrevious_ ? previous_.c_str() : nullptr);
+    }
+
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
+
+private:
+    std::wstring name_;
+    std::wstring previous_;
+    bool hadPrevious_ = false;
+};
+
+std::wstring FinalImagePathFromTemporary(const std::wstring& temporaryPath) {
+    const std::size_t marker = temporaryPath.find(L".write.");
+    return marker == std::wstring::npos ? std::wstring{} : temporaryPath.substr(0u, marker);
+}
+
+std::string AsciiPath(const std::filesystem::path& path) {
+    const std::wstring wide = path.wstring();
+    std::string result;
+    result.reserve(wide.size());
+    for (const wchar_t value : wide) result.push_back(static_cast<char>(value));
+    return result;
+}
+
+void WriteFixtureBytes(const std::filesystem::path& path, const std::string& bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    Check(file.good(), "fixture file should open for writing");
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    Check(file.good(), "fixture file should be written");
 }
 }
 
@@ -251,6 +305,124 @@ int main() {
     Check(!fasticc::CopyTemporaryGroupFileCancelable(copySource.wstring(), cancelledTarget.wstring(), cancelled),
         "progress cancellation must stop copy");
     Check(!fs::exists(cancelledTarget), "CopyFileEx must remove its own cancelled partial copy");
+
+    // Cache-pair fault fixtures stay under the repository's test_artifacts root.
+    // They are intentionally not run against the production LocalAppData cache.
+    const fs::path cacheRoot = fs::current_path() / L"test_artifacts" /
+        (L"temporary_group_cache_runtime_test_" + std::to_wstring(GetCurrentProcessId()) +
+         L"_" + std::to_wstring(GetTickCount64()));
+    fs::create_directories(cacheRoot, error);
+    Check(!error, "temporary group cache fixture directory should be created");
+    ScopedEnvironmentVariable controlled(L"QIEWER_CONTROLLED_GUI_TEST", L"1");
+    ScopedEnvironmentVariable controlledRoot(L"QIEWER_CONTROLLED_GUI_TEST_ROOT", cacheRoot.wstring());
+
+    const auto commitFixture = [](const fs::path& source, const std::string& imageBytes) {
+        WriteFixtureBytes(source, "source");
+        const std::string fingerprint = fasticc::FileIdentityFingerprintString(
+            fasticc::QueryFileIdentity(source.wstring(), false));
+        Check(!fingerprint.empty(), "cache source fixture must have a physical identity");
+        const std::wstring temporary = fasticc::TemporaryGroupThumbnailCacheTemporaryPath(source.wstring());
+        Check(!temporary.empty(), "cache fixture temporary path should be available");
+        WriteFixtureBytes(fs::path(temporary), imageBytes);
+        Check(fasticc::CommitTemporaryGroupThumbnailCache(
+            source.wstring(), fingerprint, temporary), "cache fixture pair should commit");
+        return FinalImagePathFromTemporary(temporary);
+    };
+
+    // A legacy meta file lacks image_fingerprint. Replacing the image while
+    // retaining that meta must be a cache miss, so it can be rebuilt safely.
+    const fs::path legacySource = cacheRoot / L"legacy-source.jpg";
+    const std::wstring legacyImage = commitFixture(legacySource, "legacy-image");
+    const std::wstring legacyMeta = legacyImage + L".meta";
+    const std::string legacyFingerprint = fasticc::FileIdentityFingerprintString(
+        fasticc::QueryFileIdentity(legacySource.wstring(), false));
+    WriteFixtureBytes(fs::path(legacyImage), "replacement-image");
+    WriteFixtureBytes(fs::path(legacyMeta),
+        "QIEWER_TEMP_THUMB_V1\npath=" + AsciiPath(legacySource) +
+        "\nfingerprint=" + legacyFingerprint + "\n");
+    std::wstring resolved;
+    Check(!fasticc::ResolveTemporaryGroupThumbnailCache(legacySource.wstring(), resolved),
+        "legacy meta without image identity must miss after image replacement");
+
+    // A source fingerprint is required even when the image identity is valid.
+    const fs::path emptyFingerprintSource = cacheRoot / L"empty-fingerprint-source.jpg";
+    const std::wstring emptyFingerprintImage = commitFixture(emptyFingerprintSource, "image");
+    const std::wstring emptyFingerprintMeta = emptyFingerprintImage + L".meta";
+    const std::string imageFingerprint = fasticc::FileIdentityFingerprintString(
+        fasticc::QueryFileIdentity(emptyFingerprintImage, false));
+    WriteFixtureBytes(fs::path(emptyFingerprintMeta),
+        "QIEWER_TEMP_THUMB_V1\npath=" + AsciiPath(emptyFingerprintSource) +
+        "\nfingerprint=\nimage_fingerprint=" + imageFingerprint + "\n");
+    Check(!fasticc::ResolveTemporaryGroupThumbnailCache(
+              emptyFingerprintSource.wstring(), resolved),
+        "empty source fingerprint must miss even with a valid image identity");
+
+    // A complete pair remains usable when its source is temporarily missing.
+    const fs::path missingSource = cacheRoot / L"missing-source.jpg";
+    const std::wstring missingImage = commitFixture(missingSource, "fallback-image");
+    std::error_code cacheError;
+    fs::remove(missingSource, cacheError);
+    Check(!cacheError, "owned missing-source fixture should be removed");
+    std::string missingFingerprint;
+    Check(fasticc::ResolveTemporaryGroupThumbnailCache(
+              missingSource.wstring(), resolved, &missingFingerprint) &&
+        resolved == missingImage && missingFingerprint.empty(),
+        "valid cache pair should remain a fallback when its source is missing");
+
+    // Force only the metadata publication to fail with an owned directory at
+    // the metadata target. The final image must not survive as an orphan.
+    const fs::path failedMetaSource = cacheRoot / L"failed-meta-source.jpg";
+    WriteFixtureBytes(failedMetaSource, "source");
+    const std::string failedMetaFingerprint = fasticc::FileIdentityFingerprintString(
+        fasticc::QueryFileIdentity(failedMetaSource.wstring(), false));
+    const std::wstring failedMetaTemporary =
+        fasticc::TemporaryGroupThumbnailCacheTemporaryPath(failedMetaSource.wstring());
+    const std::wstring failedMetaImage = FinalImagePathFromTemporary(failedMetaTemporary);
+    const std::wstring failedMetaPath = failedMetaImage + L".meta";
+    WriteFixtureBytes(fs::path(failedMetaTemporary), "image");
+    fs::create_directories(failedMetaPath, cacheError);
+    Check(!cacheError, "owned metadata failure fixture should be created");
+    Check(!fasticc::CommitTemporaryGroupThumbnailCache(
+              failedMetaSource.wstring(), failedMetaFingerprint, failedMetaTemporary),
+        "metadata publication failure must reject the cache commit");
+    Check(!fs::exists(fs::path(failedMetaImage)),
+        "failed metadata commit must remove its image pair member");
+    fs::remove_all(fs::path(failedMetaPath), cacheError);
+
+    // Two independent writers for one source must leave a pair whose image and
+    // metadata agree. The source and all outputs remain inside this fixture.
+    const fs::path twoWriterSource = cacheRoot / L"two-writer-source.jpg";
+    WriteFixtureBytes(twoWriterSource, "source");
+    const std::string twoWriterFingerprint = fasticc::FileIdentityFingerprintString(
+        fasticc::QueryFileIdentity(twoWriterSource.wstring(), false));
+    const std::wstring twoWriterTemporaryA =
+        fasticc::TemporaryGroupThumbnailCacheTemporaryPath(twoWriterSource.wstring());
+    std::wstring twoWriterTemporaryB =
+        fasticc::TemporaryGroupThumbnailCacheTemporaryPath(twoWriterSource.wstring());
+    if (twoWriterTemporaryB == twoWriterTemporaryA) twoWriterTemporaryB += L".second";
+    WriteFixtureBytes(fs::path(twoWriterTemporaryA), "writer-a");
+    WriteFixtureBytes(fs::path(twoWriterTemporaryB), "writer-b");
+    std::atomic<bool> twoWriterStart{false};
+    bool writerA = false;
+    bool writerB = false;
+    std::thread writerThreadA([&] {
+        while (!twoWriterStart.load(std::memory_order_acquire)) std::this_thread::yield();
+        writerA = fasticc::CommitTemporaryGroupThumbnailCache(
+            twoWriterSource.wstring(), twoWriterFingerprint, twoWriterTemporaryA);
+    });
+    std::thread writerThreadB([&] {
+        while (!twoWriterStart.load(std::memory_order_acquire)) std::this_thread::yield();
+        writerB = fasticc::CommitTemporaryGroupThumbnailCache(
+            twoWriterSource.wstring(), twoWriterFingerprint, twoWriterTemporaryB);
+    });
+    twoWriterStart.store(true, std::memory_order_release);
+    writerThreadA.join();
+    writerThreadB.join();
+    Check(writerA && writerB, "both cache writers should publish under the cache mutex");
+    Check(fasticc::ResolveTemporaryGroupThumbnailCache(twoWriterSource.wstring(), resolved),
+        "two cache writers must leave a readable image/meta pair");
+
+    fs::remove_all(cacheRoot, cacheError);
     fs::remove_all(storeRoot, error);
 
     std::cout << "PASS: temporary group runtime behavior\n";
