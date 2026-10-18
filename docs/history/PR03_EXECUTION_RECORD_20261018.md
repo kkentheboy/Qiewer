@@ -34,3 +34,5 @@
 **HUMAN_REVIEW_REQUIRED / NOT_RUN：**从固定 QiewerDev 运行包完成完整 A2/B1/C1/U1 人工交互与视觉矩阵，包括专业混合格式、Compare 各落点/同步/捕获、各专业模式 F1/IME、100%/200% 和跨显示器；本轮自动 GUI 只有实际 150% 的证据。OCR 直接配置/认证入口未触发。真实系统/注册表、安装/卸载、Explorer 视觉、T05/T08 未执行且未开放。依赖 mock 不冒充完整 bootstrap 或 OpenCV 实际解包；已有完整 fingerprint 的缺源缓存仍 fallback，旧的无 image identity 元数据按 cache miss 重建。
 
 本轮代码与受影响 Current Authority 同批保留。后续只能基于本轮最终候选/提交继续；未提交候选不能作为后续独立分支已继承的证明。人工复核应运行上述固定 dev EXE，不能换用早期 Candidate/build EXE。
+
+提交阶段补充：PR #75 初始提交 `f17b1c6` 的 Run `39086107849` 在 OpenCV SFX 图形解包入口 20 分钟超时，未编译。修复为既有 7-Zip console 解包，archive SHA 校验不变；同一真实 archive 解出 8,131 文件并核对 header/runtime，native success/failure 行为测试 PASS。证据 `out/pr03/opencv-console-extract.log`、`out/pr03/dependency-inputs-ci-fix.log`。该修复只影响依赖准备，不改变已交付主 EXE；最终远端结果以 PR 检查记录为准。

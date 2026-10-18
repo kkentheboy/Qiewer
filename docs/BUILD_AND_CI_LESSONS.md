@@ -178,3 +178,9 @@
 
 - 当前顶层使用 `enable_testing()`，部分既有 Python 契约另以 `BUILD_TESTING AND Python3_Interpreter_FOUND` 登记；`enable_testing()` 不会定义 `BUILD_TESTING`。本地 cache 中该值为 ON，而全新 Runner configure 未传该值，导致同一候选本地 Full 156 项、CI 仅 149 项，且 CI 仍为成功。
 - CI 的 Release configure 显式传入 `-DBUILD_TESTING=ON`，与本地完整验证配置一致。比较实际 CTest 名称和日志确认全部既有测试登记；不能只凭 Job 绿色推定条件测试已执行。
+
+## 已踩坑 18：在服务 Runner 执行 OpenCV 图形自解包入口
+
+- PR03 首次远端 Run `39086107849` 已成功导入 pinned archive，但随后直接执行 OpenCV SFX 的步骤 20 分钟超时，未进入 configure。`-y` 不能作为该图形入口在服务会话中可完成的证据。
+- 保留现有 archive SHA256 校验，用 Runner 已有的 `7z.exe x <archive> -o<stage> -y -bd` 读取其 7z payload，不执行 SFX 图形 stub。缺少 console extractor 或原生返回非零均失败；不恢复 path-only cache 早返，也不延长超时掩盖问题。
+- 本地同一 verified archive 真实 console 解包成功（8,131 文件），并验证成功/失败退出码与非交互参数。解包后仍按原布局检查再发布 staging。

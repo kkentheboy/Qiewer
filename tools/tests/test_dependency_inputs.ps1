@@ -45,6 +45,7 @@ $requiredPathsText = Get-AstFunctionText $bootstrapPath 'Test-RequiredPaths'
 $copyLocalTreeText = Get-AstFunctionText $bootstrapPath 'Copy-LocalTree'
 $pdfiumValidatorText = Get-AstFunctionText $bootstrapPath 'Test-PdfiumTree' -Optional
 $installOpenCvText = Get-AstFunctionText $depsBootstrapPath 'Install-OpenCV'
+$expandOpenCvText = Get-AstFunctionText $depsBootstrapPath 'Expand-OpenCvArchive'
 Invoke-Expression $setupHelperText
 Invoke-Expression $requiredPathsText
 Invoke-Expression $copyLocalTreeText
@@ -371,3 +372,30 @@ Assert-True ($restoreWorkflow.Contains('-File tools/bootstrap_deps.ps1 -SkipPdfi
     'Restore workflow must reuse the pinned preparation entry'
 Assert-True (-not $restoreWorkflow.Contains('opencv_prebuilt')) 'Restore workflow still bypasses archive validation'
 Write-Host 'DEPENDENCY CALLERS: PASS (entry-point and workflow wiring; remote workflow execution not simulated)'
+
+# Exercise the console extraction boundary without launching the SFX or
+# changing any dependency tree. A failing native exit must remain a failure.
+& {
+    $nativeProbe = Join-Path $fixture 'console-extractor.cmd'
+    $probeArgs = Join-Path $fixture 'console-extractor-args.txt'
+    function Get-Command {
+        param([string]$Name, [string]$ErrorAction)
+        Assert-True ($Name -eq '7z.exe') 'OpenCV must select the console extractor'
+        return [pscustomobject]@{ Source = $nativeProbe }
+    }
+    Invoke-Expression $expandOpenCvText
+    $probeLines = @('@echo off', ('echo %* > "' + $probeArgs + '"'))
+    ($probeLines + 'exit /b 7') | Set-Content -LiteralPath $nativeProbe -Encoding ASCII
+    $nativeFailureRejected = $false
+    try { Expand-OpenCvArchive 'fixture.exe' 'fixture-output' } catch {
+        $nativeFailureRejected = $_.Exception.Message -like '*7-Zip exit 7*'
+    }
+    Assert-True $nativeFailureRejected 'OpenCV console extraction swallowed native failure'
+    $arguments = Get-Content -LiteralPath $probeArgs -Raw
+    Assert-True ($arguments -match '^x fixture\.exe -ofixture-output -y -bd') `
+        'OpenCV extraction must use console x/output/noninteractive flags'
+    ($probeLines + 'exit /b 0') | Set-Content -LiteralPath $nativeProbe -Encoding ASCII
+    Expand-OpenCvArchive 'fixture.exe' 'fixture-output'
+    Assert-True ($LASTEXITCODE -eq 0) 'OpenCV successful console extraction did not complete'
+}
+Write-Host 'OPENCV CONSOLE EXTRACTION: PASS (native success/failure and noninteractive arguments)'
