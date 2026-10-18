@@ -397,8 +397,8 @@ enum class OcrConfigFocus : std::uint8_t {
 
 std::wstring SettingsFilePath();
 AppSettings LoadSettings();
-bool SaveSettings(AppSettings& settings);
-bool SaveSettings(const AppSettings& settings);
+bool SaveSettings(AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
+bool SaveSettings(const AppSettings& settings, bool ocrSecretExplicitlyEdited = false);
 // Fast, independent persistence for the last real normal-window rectangle.
 // This deliberately bypasses the heavier merged settings writer so window
 // move/resize never waits on DPAPI/INI merge/cross-process settings retries.

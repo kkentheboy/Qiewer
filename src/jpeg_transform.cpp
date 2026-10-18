@@ -141,20 +141,26 @@ bool CopyAndPatchExifOrientation(
                     const bool big = tiff[0] == 'M' && tiff[1] == 'M';
                     if ((little || big) && Read16(tiff + 2, little) == 42) {
                         const std::uint32_t ifdOffset = Read32(tiff + 4, little);
-                        if (ifdOffset + 2 <= tiffBytes) {
-                            BYTE* ifd = tiff + ifdOffset;
-                            const std::uint16_t count = Read16(ifd, little);
-                            for (std::uint16_t index = 0; index < count; ++index) {
-                                BYTE* entry = ifd + 2u + static_cast<std::size_t>(index) * 12u;
-                                if (entry + 12 > tiff + tiffBytes) break;
-                                const std::uint16_t tag = Read16(entry, little);
-                                const std::uint16_t type = Read16(entry + 2, little);
-                                const std::uint32_t itemCount = Read32(entry + 4, little);
-                                if (tag == 0x0112 && type == 3 && itemCount >= 1) {
-                                    const std::uint16_t oldOrientation = Read16(entry + 8, little);
-                                    Write16(entry + 8, RotatedOrientation(oldOrientation, clockwise), little);
-                                    patched = true;
-                                    break;
+                        const std::size_t ifdOffsetSize = static_cast<std::size_t>(ifdOffset);
+                        if (ifdOffsetSize <= tiffBytes) {
+                            const std::size_t ifdRemaining = tiffBytes - ifdOffsetSize;
+                            if (ifdRemaining >= 2u) {
+                                BYTE* ifd = tiff + ifdOffsetSize;
+                                const std::uint16_t count = Read16(ifd, little);
+                                const std::size_t entryBytes = static_cast<std::size_t>(count) * 12u;
+                                if (entryBytes <= ifdRemaining - 2u) {
+                                    for (std::uint16_t index = 0; index < count; ++index) {
+                                        BYTE* entry = ifd + 2u + static_cast<std::size_t>(index) * 12u;
+                                        const std::uint16_t tag = Read16(entry, little);
+                                        const std::uint16_t type = Read16(entry + 2, little);
+                                        const std::uint32_t itemCount = Read32(entry + 4, little);
+                                        if (tag == 0x0112 && type == 3 && itemCount >= 1) {
+                                            const std::uint16_t oldOrientation = Read16(entry + 8, little);
+                                            Write16(entry + 8, RotatedOrientation(oldOrientation, clockwise), little);
+                                            patched = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

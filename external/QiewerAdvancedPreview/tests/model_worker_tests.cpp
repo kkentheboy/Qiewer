@@ -237,6 +237,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
     // A complete, correlated domain error is consumed and leaves the worker
     // usable for the next request.
     {
+        std::cerr << "PHASE fake domain error\n";
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for domain error")) return false;
         const std::vector<std::uint8_t> errorResponse = TextResponse(
@@ -270,6 +271,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
     // A response for another request is a protocol fault.  The unread channel
     // is retired immediately so it cannot desynchronise the next request.
     {
+        std::cerr << "PHASE fake correlation fault\n";
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for correlation fault")) return false;
         const std::vector<std::uint8_t> response = TextResponse(
@@ -291,6 +293,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             PrintError(error);
             return false;
         }
+        std::cerr << "PHASE consume recovered surface\n";
         if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
                    "recovered surface was not consumed after protocol reset")) return false;
         error.clear();
@@ -305,6 +308,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
     // A malformed result is a protocol fault and must retire the channel. The
     // next request proves the client can launch a fresh worker after reset.
     {
+        std::cerr << "PHASE fake malformed result\n";
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for malformed result")) return false;
         const std::vector<std::uint8_t> response = TextResponse(
@@ -325,6 +329,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             PrintError(error);
             return false;
         }
+        std::cerr << "PHASE consume recovered surface\n";
         if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
                    "recovered surface was not consumed after malformed result")) return false;
         error.clear();
@@ -339,18 +344,22 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
     // A malformed surface descriptor follows the same retirement path and is
     // followed by a real worker request to prove recovery is functional.
     {
+        std::cerr << "PHASE fake malformed surface\n";
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for malformed surface")) return false;
         const std::vector<std::uint8_t> response = MalformedSurfaceResponse(generation, 1u);
         if (!Check(channel.WriteResponse(response.data(), response.size()),
                    "could not write malformed fake surface")) return false;
         channel.CloseResponse();
+        std::cerr << "PHASE malformed written\n";
         SurfaceReply surface;
         std::wstring error;
         if (!Check(!channel.client.ActivateStagedModel(generation, surface, error),
                    "malformed surface unexpectedly succeeded")) return false;
+        std::cerr << "PHASE malformed rejected\n";
         if (!Check(!channel.client.WorkerAlive(), "malformed surface left worker alive")) return false;
         error.clear();
+        std::cerr << "PHASE malformed relaunch\n";
         SurfaceReply recoveredSurface;
         if (!Check(channel.client.LoadModel(recoveryModel.wstring(), generation + 1u, 320u, 240u, false,
                                             &recoveredSurface, error),
@@ -358,6 +367,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             PrintError(error);
             return false;
         }
+        std::cerr << "PHASE consume recovered surface\n";
         if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
                    "recovered surface was not consumed after malformed surface")) return false;
         error.clear();
@@ -372,6 +382,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
     // The result reader has the same transport boundary: an incomplete
     // response is not a domain error and forces a clean reset.
     {
+        std::cerr << "PHASE fake truncated result\n";
         FakeClientChannel channel;
         if (!Check(channel.Start(), "could not start fake worker for truncated result")) return false;
         MessageHeader partial{};
@@ -393,6 +404,7 @@ bool TestResponseCorrelationAndReset(const fs::path& recoveryModel, const fs::pa
             PrintError(error);
             return false;
         }
+        std::cerr << "PHASE consume recovered surface\n";
         if (!Check(OpenAndConsumeSharedSurface(recoveredSurface),
                    "recovered surface was not consumed after truncated result")) return false;
         error.clear();
@@ -657,6 +669,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(fasticc::ipc::model3d::ValidateHeader(malformed) == ErrorCode::InvalidMessageType,
                "unknown protocol message was not rejected")) return 1;
 
+    std::cerr << "PHASE response correlation/reset\n";
     if (!Check(TestResponseCorrelationAndReset(models.front(), environmentHdr),
                "response correlation/reset checks failed")) return 1;
 
@@ -666,6 +679,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // OBJ / FBX / glTF / GLB all traverse the actual worker PreviewCore loader.
     for (const auto& model : models) {
+        std::cerr << "PHASE real model " << ToUtf8(model.filename().wstring()) << "\n";
         error.clear();
         if (!Check(client.LoadModel(model.wstring(), generation++, 320u, 240u, true, nullptr, error),
                    "worker failed a supported model format")) {
@@ -697,6 +711,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // Real shared-output proof: receive the worker's DXGI NT handle and open it
     // on a second D3D11 device in this host process, then consume keyed frame #1.
+    std::cerr << "PHASE shared surface\n";
     SurfaceReply frame;
     error.clear();
     if (!Check(client.LoadModel(models.front().wstring(), generation++, 320u, 240u, false, &frame, error),
@@ -707,6 +722,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(fasticc::ipc::ValidateSurfaceDescriptor(frame.surface) == ErrorCode::None &&
                fasticc::ipc::ValidateLease(frame.lease) == ErrorCode::None && frame.transferredHandle,
                "worker returned invalid shared-surface lease")) return 1;
+    std::cerr << "PHASE consume shared surface\n";
     if (!Check(OpenAndConsumeSharedSurface(frame), "host could not open/consume worker DXGI surface")) return 1;
 
     // Generation authority remains host-owned: a staged scene cannot be activated

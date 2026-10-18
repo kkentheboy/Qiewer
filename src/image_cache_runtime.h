@@ -856,6 +856,11 @@ public:
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return currentCachePath_;
     }
+    // Caller holds CacheMutex(). Worker reclaim must use these synchronized
+    // owner projections, never a mutable ViewerApp presentation string.
+    bool IsPresentationProtectedLocked(const LogicalPathKey& path) const noexcept {
+        return !path.empty() && (path == currentCachePath_ || path == activePresentationPath_);
+    }
     std::size_t CpuCacheBytesSnapshot() const {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         return cacheBytes_;

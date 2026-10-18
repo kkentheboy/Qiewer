@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][ValidateSet('Enable','Disable','Status')][string]$Mode
 )
 
@@ -53,6 +53,38 @@ function Get-ProgIdState([string]$ProgId) {
         CommandExists = $hasCmd
         Command = $cmdVal
         IsDevOverride = $isDev
+    }
+}
+
+# Prune only empty nodes. External values and subkeys are never ours to remove.
+function Remove-EmptyDevRegistryKey([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+    if (@($key.GetValueNames()).Count -eq 0 -and
+        @(Get-ChildItem -LiteralPath $Path -ErrorAction Stop).Count -eq 0) {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    }
+}
+
+function Restore-DevProgIdEntry($Entry) {
+    $baseKey = "HKCU:\Software\Classes\$([string]$Entry.ProgId)"
+    $shellKey = Join-Path $baseKey 'shell'
+    $openKey = Join-Path $shellKey 'open'
+    $cmdKey = Join-Path $openKey 'command'
+    if (-not (Test-Path -LiteralPath $cmdKey)) { return }
+    $command = Get-ItemProperty -LiteralPath $cmdKey -ErrorAction Stop
+    $current = [string]$command.'(default)'
+    # Enable owns exactly one value. A new external command, even at an
+    # originally existing ProgID, is never replaced with our stale backup.
+    if (-not $current.Equals($openCommand, [StringComparison]::Ordinal)) { return }
+    if ($Entry.CommandExisted) {
+        Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value ([string]$Entry.OriginalCommand) -Type String -ErrorAction Stop
+    } else {
+        Remove-ItemProperty -LiteralPath $cmdKey -Name '(default)' -ErrorAction Stop
+        Remove-EmptyDevRegistryKey $cmdKey
+        if (-not $Entry.OpenExisted) { Remove-EmptyDevRegistryKey $openKey }
+        if (-not $Entry.ShellExisted) { Remove-EmptyDevRegistryKey $shellKey }
+        if (-not $Entry.BaseExisted) { Remove-EmptyDevRegistryKey $baseKey }
     }
 }
 
@@ -174,50 +206,19 @@ if ($Mode -eq 'Disable') {
     if (Test-Path -LiteralPath $backupPath -PathType Leaf) {
         $backup = Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json
         foreach ($entry in @($backup.Entries)) {
-            $id = [string]$entry.ProgId
-            $baseKey = "HKCU:\Software\Classes\$id"
-            $shellKey = Join-Path $baseKey 'shell'
-            $openKey = Join-Path $shellKey 'open'
-            $cmdKey = Join-Path $openKey 'command'
-
-            if (-not $entry.BaseExisted) {
-                # Entire key was created by us: only remove if it contains solely our created structure
-                if (Test-Path -LiteralPath $baseKey) {
-                    $cmdVal = if (Test-Path -LiteralPath $cmdKey) {
-                        [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue).'(default)'
-                    } else { '' }
-                    if ($cmdVal -eq $openCommand -or -not $cmdVal) {
-                        Remove-Item -LiteralPath $baseKey -Recurse -Force -ErrorAction SilentlyContinue
-                    }
-                }
-            } else {
-                # Key originally existed: strictly restore original state, never delete the root ProgID key
-                if ($entry.CommandExisted) {
-                    Set-ItemProperty -LiteralPath $cmdKey -Name '(default)' -Value ([string]$entry.OriginalCommand) -Type String
-                } else {
-                    if (Test-Path -LiteralPath $cmdKey) {
-                        Remove-Item -LiteralPath $cmdKey -Force -ErrorAction SilentlyContinue
-                    }
-                    if (-not $entry.OpenExisted -and (Test-Path -LiteralPath $openKey)) {
-                        $sub = @(Get-ChildItem -LiteralPath $openKey -ErrorAction SilentlyContinue)
-                        if ($sub.Count -eq 0) { Remove-Item -LiteralPath $openKey -Force -ErrorAction SilentlyContinue }
-                    }
-                    if (-not $entry.ShellExisted -and (Test-Path -LiteralPath $shellKey)) {
-                        $sub = @(Get-ChildItem -LiteralPath $shellKey -ErrorAction SilentlyContinue)
-                        if ($sub.Count -eq 0) { Remove-Item -LiteralPath $shellKey -Force -ErrorAction SilentlyContinue }
-                    }
-                }
-            }
+            Restore-DevProgIdEntry $entry
         }
-        Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        # Stop-on-error above retains the complete backup for a safe retry.
+        Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
     } else {
-        # Fallback if no backup file: safely remove only keys where command matches $openCommand
+        # Without historical key ownership, remove only our exact command
+        # value. Even an otherwise empty ProgID key may have another owner.
         foreach ($id in $formalProgIds) {
             $cmdKey = "HKCU:\Software\Classes\$id\shell\open\command"
             if (Test-Path -LiteralPath $cmdKey) {
-                $cmdVal = [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction SilentlyContinue).'(default)'
-                if ($cmdVal -eq $openCommand) {
-                    Remove-Item -LiteralPath "HKCU:\Software\Classes\$id" -Recurse -Force -ErrorAction SilentlyContinue
+                $cmdVal = [string](Get-ItemProperty -LiteralPath $cmdKey -ErrorAction Stop).'(default)'
+                if ($cmdVal.Equals($openCommand, [StringComparison]::Ordinal)) {
+                    Remove-ItemProperty -LiteralPath $cmdKey -Name '(default)' -ErrorAction Stop
                 }
             }
         }

@@ -1,0 +1,327 @@
+#include "../../src/jpeg_fast_decoder.h"
+#include "../../src/jpeg_transform.h"
+
+#include <cstdint>
+#include <cwchar>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace {
+
+void Check(bool condition, const char* expression, int line) {
+    if (!condition) {
+        std::cerr << "CHECK failed: " << expression << " at line " << line << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+#define CHECK(expression) Check(static_cast<bool>(expression), #expression, __LINE__)
+
+enum class ByteOrder {
+    Little,
+    Big,
+};
+
+bool IsLittle(ByteOrder order) noexcept {
+    return order == ByteOrder::Little;
+}
+
+void Append16(std::vector<BYTE>& bytes, std::uint16_t value, ByteOrder order) {
+    if (IsLittle(order)) {
+        bytes.push_back(static_cast<BYTE>(value & 0xffu));
+        bytes.push_back(static_cast<BYTE>(value >> 8u));
+    } else {
+        bytes.push_back(static_cast<BYTE>(value >> 8u));
+        bytes.push_back(static_cast<BYTE>(value & 0xffu));
+    }
+}
+
+void Append32(std::vector<BYTE>& bytes, std::uint32_t value, ByteOrder order) {
+    if (IsLittle(order)) {
+        bytes.push_back(static_cast<BYTE>(value & 0xffu));
+        bytes.push_back(static_cast<BYTE>((value >> 8u) & 0xffu));
+        bytes.push_back(static_cast<BYTE>((value >> 16u) & 0xffu));
+        bytes.push_back(static_cast<BYTE>(value >> 24u));
+    } else {
+        bytes.push_back(static_cast<BYTE>(value >> 24u));
+        bytes.push_back(static_cast<BYTE>((value >> 16u) & 0xffu));
+        bytes.push_back(static_cast<BYTE>((value >> 8u) & 0xffu));
+        bytes.push_back(static_cast<BYTE>(value & 0xffu));
+    }
+}
+
+std::uint16_t Read16(const BYTE* bytes, ByteOrder order) {
+    return IsLittle(order)
+        ? static_cast<std::uint16_t>(bytes[0] | (bytes[1] << 8u))
+        : static_cast<std::uint16_t>((bytes[0] << 8u) | bytes[1]);
+}
+
+std::uint32_t Read32(const BYTE* bytes, ByteOrder order) {
+    if (IsLittle(order)) {
+        return static_cast<std::uint32_t>(bytes[0]) |
+            (static_cast<std::uint32_t>(bytes[1]) << 8u) |
+            (static_cast<std::uint32_t>(bytes[2]) << 16u) |
+            (static_cast<std::uint32_t>(bytes[3]) << 24u);
+    }
+    return (static_cast<std::uint32_t>(bytes[0]) << 24u) |
+        (static_cast<std::uint32_t>(bytes[1]) << 16u) |
+        (static_cast<std::uint32_t>(bytes[2]) << 8u) |
+        static_cast<std::uint32_t>(bytes[3]);
+}
+
+std::vector<BYTE> MakeExifPayload(
+    ByteOrder order,
+    std::uint32_t ifdOffset,
+    std::uint16_t count,
+    bool includeOrientation) {
+    std::vector<BYTE> payload{'E', 'x', 'i', 'f', 0u, 0u};
+    payload.push_back(IsLittle(order) ? 'I' : 'M');
+    payload.push_back(IsLittle(order) ? 'I' : 'M');
+    Append16(payload, 42u, order);
+    Append32(payload, ifdOffset, order);
+    if (ifdOffset == 8u) {
+        Append16(payload, count, order);
+        if (includeOrientation) {
+            Append16(payload, 0x0112u, order);
+            Append16(payload, 3u, order);
+            Append32(payload, 1u, order);
+            Append16(payload, 6u, order);
+            Append16(payload, 0u, order);
+        }
+    }
+    return payload;
+}
+
+std::vector<BYTE> AddExifApp1(
+    const std::vector<BYTE>& jpeg,
+    const std::vector<BYTE>& exifPayload) {
+    CHECK(jpeg.size() >= 2u);
+    CHECK(jpeg[0] == 0xffu && jpeg[1] == 0xd8u);
+    CHECK(exifPayload.size() <= 65533u);
+    const std::size_t segmentLength = exifPayload.size() + 2u;
+    CHECK(segmentLength <= 65535u);
+
+    std::vector<BYTE> result;
+    result.reserve(jpeg.size() + exifPayload.size() + 4u);
+    result.insert(result.end(), jpeg.begin(), jpeg.begin() + 2);
+    result.push_back(0xffu);
+    result.push_back(0xe1u);
+    result.push_back(static_cast<BYTE>(segmentLength >> 8u));
+    result.push_back(static_cast<BYTE>(segmentLength));
+    result.insert(result.end(), exifPayload.begin(), exifPayload.end());
+    result.insert(result.end(), jpeg.begin() + 2, jpeg.end());
+    return result;
+}
+
+std::filesystem::path SourceRoot() {
+    const std::filesystem::path sourceFile = std::filesystem::absolute(__FILE__);
+    return sourceFile.parent_path().parent_path().parent_path();
+}
+
+std::filesystem::path FindJpegFixture() {
+    wchar_t configured[32768]{};
+    const DWORD configuredLength = GetEnvironmentVariableW(L"QIEWER_JPEG_FIXTURE", configured, 32768u);
+    if (configuredLength > 0u && configuredLength < 32768u) {
+        const std::filesystem::path path(configured);
+        if (std::filesystem::is_regular_file(path)) return path;
+    }
+
+    const std::filesystem::path root = SourceRoot();
+    const std::vector<std::filesystem::path> directCandidates = {
+        root / "_deps" / "jpeg-source" / "libjpeg-turbo-3.2.0" /
+            "testimages" / "testorig.jpg",
+        root / "build" / "repair-temp" / "fasticc_fast_jpeg_test.jpg",
+    };
+    for (const auto& candidate : directCandidates) {
+        if (std::filesystem::is_regular_file(candidate)) return candidate;
+    }
+
+    const std::filesystem::path deps = root / "_deps";
+    std::error_code error;
+    if (std::filesystem::is_directory(deps, error)) {
+        std::filesystem::recursive_directory_iterator it(
+            deps, std::filesystem::directory_options::skip_permission_denied, error);
+        const std::filesystem::recursive_directory_iterator end;
+        for (; it != end; it.increment(error)) {
+            if (error) {
+                error.clear();
+                continue;
+            }
+            if (it->is_regular_file(error) &&
+                _wcsicmp(it->path().filename().c_str(), L"testorig.jpg") == 0) {
+                return it->path();
+            }
+        }
+    }
+    return {};
+}
+
+std::vector<BYTE> ReadBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    CHECK(input.good());
+    return std::vector<BYTE>(
+        std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+void WriteBytes(const std::filesystem::path& path, const std::vector<BYTE>& bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    CHECK(output.good());
+    output.write(reinterpret_cast<const char*>(bytes.data()),
+        static_cast<std::streamsize>(bytes.size()));
+    CHECK(output.good());
+}
+
+std::optional<std::uint16_t> FindOrientation(const std::vector<BYTE>& jpeg) {
+    static constexpr BYTE kExif[] = {'E', 'x', 'i', 'f', 0u, 0u};
+    for (std::size_t index = 0u; index + sizeof(kExif) + 8u <= jpeg.size(); ++index) {
+        if (std::memcmp(jpeg.data() + index, kExif, sizeof(kExif)) != 0) continue;
+        const std::size_t tiffStart = index + sizeof(kExif);
+        const bool little = jpeg[tiffStart] == 'I' && jpeg[tiffStart + 1u] == 'I';
+        const bool big = jpeg[tiffStart] == 'M' && jpeg[tiffStart + 1u] == 'M';
+        if (!little && !big) continue;
+        const ByteOrder order = little ? ByteOrder::Little : ByteOrder::Big;
+        if (Read16(jpeg.data() + tiffStart + 2u, order) != 42u) continue;
+        const std::size_t tiffBytes = jpeg.size() - tiffStart;
+        const std::uint32_t rawOffset = Read32(jpeg.data() + tiffStart + 4u, order);
+        const std::size_t ifdOffset = static_cast<std::size_t>(rawOffset);
+        if (ifdOffset > tiffBytes || tiffBytes - ifdOffset < 2u) continue;
+        const std::size_t ifdRemaining = tiffBytes - ifdOffset;
+        const std::size_t ifdStart = tiffStart + ifdOffset;
+        const std::uint16_t count = Read16(jpeg.data() + ifdStart, order);
+        const std::size_t entryBytes = static_cast<std::size_t>(count) * 12u;
+        if (entryBytes > ifdRemaining - 2u) continue;
+        for (std::uint16_t entryIndex = 0u; entryIndex < count; ++entryIndex) {
+            const std::size_t entryStart = ifdStart + 2u +
+                static_cast<std::size_t>(entryIndex) * 12u;
+            if (Read16(jpeg.data() + entryStart, order) != 0x0112u ||
+                Read16(jpeg.data() + entryStart + 2u, order) != 3u ||
+                Read32(jpeg.data() + entryStart + 4u, order) < 1u) {
+                continue;
+            }
+            return Read16(jpeg.data() + entryStart + 8u, order);
+        }
+    }
+    return std::nullopt;
+}
+
+fasticc::DecodedImage MakeImage() {
+    fasticc::DecodedImage image;
+    image.width = 2u;
+    image.height = 2u;
+    image.sourceWidth = image.width;
+    image.sourceHeight = image.height;
+    image.srgbPixels = {
+        0u, 0u, 0u, 255u,
+        255u, 0u, 0u, 255u,
+        0u, 255u, 0u, 255u,
+        0u, 0u, 255u, 255u,
+    };
+    return image;
+}
+
+void CheckFastEncode(
+    const std::filesystem::path& fixture,
+    const std::filesystem::path& root,
+    const std::string& name,
+    ByteOrder order,
+    std::uint32_t ifdOffset,
+    std::uint16_t count,
+    bool includeOrientation,
+    std::optional<std::uint16_t> expectedOrientation) {
+    const auto source = root / (name + "_source.jpg");
+    const auto output = root / (name + "_encoded.jpg");
+    const auto jpeg = AddExifApp1(ReadBytes(fixture),
+        MakeExifPayload(order, ifdOffset, count, includeOrientation));
+    WriteBytes(source, jpeg);
+
+    fasticc::FastJpegEncodeOptions options;
+    options.metadataSource = source.wstring();
+    std::wstring error;
+    CHECK(fasticc::EncodeJpegFast(output.wstring(), MakeImage(), options, {}, &error));
+    CHECK(error.empty());
+    CHECK(std::filesystem::is_regular_file(output));
+    if (expectedOrientation) {
+        const auto orientation = FindOrientation(ReadBytes(output));
+        CHECK(orientation.has_value());
+        CHECK(orientation.value() == expectedOrientation.value());
+    }
+}
+
+void CheckLosslessRotate(
+    const std::filesystem::path& fixture,
+    const std::filesystem::path& root,
+    const std::string& name,
+    ByteOrder order,
+    std::uint32_t ifdOffset,
+    std::uint16_t count,
+    bool includeOrientation,
+    bool validOrientation) {
+    const auto source = root / (name + "_rotate_source.jpg");
+    const auto output = root / (name + "_rotated.jpg");
+    WriteBytes(source, AddExifApp1(ReadBytes(fixture),
+        MakeExifPayload(order, ifdOffset, count, includeOrientation)));
+
+    const HRESULT result = fasticc::RotateJpegLosslessly(
+        source.wstring(), output.wstring(), true);
+    if (!validOrientation) {
+        // Malformed metadata may still be accepted by the fallback encoder;
+        // the regression is that the production path returns without a fault.
+        return;
+    }
+    CHECK(result == S_OK);
+    CHECK(std::filesystem::is_regular_file(output));
+    const auto orientation = FindOrientation(ReadBytes(output));
+    CHECK(orientation.has_value());
+    CHECK(orientation.value() == 3u);  // clockwise map: EXIF 6 -> 3
+}
+
+}  // namespace
+
+int main() {
+#if !defined(FASTICC_HAVE_LIBJPEG)
+    std::cout << "[SKIP] JPEG EXIF bounds requires libjpeg\n";
+    return 0;
+#else
+    const auto fixture = FindJpegFixture();
+    CHECK(!fixture.empty());
+    const auto fixtureBytes = ReadBytes(fixture);
+    CHECK(fixtureBytes.size() >= 2u);
+    CHECK(fixtureBytes[0] == 0xffu && fixtureBytes[1] == 0xd8u);
+
+    const auto root = SourceRoot() / "test_artifacts" / "jpeg_exif_bounds";
+    std::error_code error;
+    std::filesystem::create_directories(root, error);
+    CHECK(!error);
+
+    for (const ByteOrder order : {ByteOrder::Little, ByteOrder::Big}) {
+        const std::string suffix = IsLittle(order) ? "le" : "be";
+        CheckFastEncode(fixture, root, "max_offset_" + suffix, order,
+            0xffffffffu, 0u, false, std::nullopt);
+        CheckFastEncode(fixture, root, "truncated_ifd_" + suffix, order,
+            8u, 1u, false, std::nullopt);
+        CheckFastEncode(fixture, root, "large_count_" + suffix, order,
+            8u, 6000u, false, std::nullopt);
+        CheckFastEncode(fixture, root, "valid_orientation_" + suffix, order,
+            8u, 1u, true, std::uint16_t{1u});
+
+        CheckLosslessRotate(fixture, root, "max_offset_" + suffix, order,
+            0xffffffffu, 0u, false, false);
+        CheckLosslessRotate(fixture, root, "truncated_ifd_" + suffix, order,
+            8u, 1u, false, false);
+        CheckLosslessRotate(fixture, root, "large_count_" + suffix, order,
+            8u, 6000u, false, false);
+        CheckLosslessRotate(fixture, root, "valid_orientation_" + suffix, order,
+            8u, 1u, true, true);
+    }
+
+    std::cout << "[PASS] JPEG EXIF bounds and endian regression\n";
+    return 0;
+#endif
+}

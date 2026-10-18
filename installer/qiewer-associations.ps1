@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory = $true)]
   [ValidateSet('Apply', 'Reconcile', 'Restore')]
   [string]$Mode,
@@ -95,13 +95,9 @@ function Set-ClassChoice([string]$Extension, [bool]$Present, [string]$ProgId) {
 }
 
 function Get-CurrentChoice([string]$Extension) {
-  $uclProgKey = Join-Path (Join-Path $userChoiceRoot $Extension) 'UserChoiceLatest\ProgId'
-  if (Test-Path -LiteralPath $uclProgKey) {
-    $ucl = Get-ItemProperty -LiteralPath $uclProgKey -ErrorAction SilentlyContinue
-    if ($null -ne $ucl -and -not [string]::IsNullOrWhiteSpace([string]$ucl.ProgId)) {
-      return [pscustomobject]@{ Present = $true; ProgId = [string]$ucl.ProgId }
-    }
-  }
+  # UserChoice is the actual explicit choice. Latest is a compatibility
+  # cleanup source only and must never override this authority. Class defaults
+  # remain separately captured by Get-CurrentClassChoice for exact restoration.
   $choiceKey = Join-Path (Join-Path $userChoiceRoot $Extension) 'UserChoice'
   $choice = Get-ItemProperty -LiteralPath $choiceKey -ErrorAction SilentlyContinue
   if ($null -ne $choice -and -not [string]::IsNullOrWhiteSpace([string]$choice.ProgId)) {

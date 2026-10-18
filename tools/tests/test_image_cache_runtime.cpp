@@ -902,11 +902,22 @@ int main() {
             cache.StoreCpuImage(K(L"old-visible"), MakeImage(100u, true), identity, true);
             cache.SetActivePresentationPath(K(L"old-visible"));
             cache.StoreCpuImage(K(L"new-target"), MakeImage(100u, true), identity, true);
+            {
+                std::lock_guard<std::mutex> lock(cache.CacheMutex());
+                assert(cache.IsPresentationProtectedLocked(K(L"old-visible")));
+                assert(cache.IsPresentationProtectedLocked(K(L"new-target")));
+                assert(!cache.IsPresentationProtectedLocked(K(L"other")));
+            }
             const auto protectedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
             assert(cache.PeekCpuImage(K(L"old-visible")) != nullptr);
             assert(cache.PeekCpuImage(K(L"new-target")) != nullptr);
             assert(protectedOutcome.stillOverBytes == 100u);
             cache.ClearActivePresentationPath();
+            {
+                std::lock_guard<std::mutex> lock(cache.CacheMutex());
+                assert(!cache.IsPresentationProtectedLocked(K(L"old-visible")));
+                assert(cache.IsPresentationProtectedLocked(K(L"new-target")));
+            }
             const auto releasedOutcome = cache.TrimCpuCache(10u, 100u, fasticc::TrimPressureMode::Soft);
             assert(cache.PeekCpuImage(K(L"old-visible")) == nullptr);
             assert(releasedOutcome.afterBytes <= 100u);

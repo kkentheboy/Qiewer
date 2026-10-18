@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai_element_document.h"
+#include "../../../src/file_identity.h"
 
 #include <windows.h>
 #include <atomic>
@@ -60,8 +61,21 @@ struct AiExportResult {
     std::uint64_t sessionGeneration = 0;
     bool photoshop = false;
     std::wstring tempDirectory;
+    std::wstring warning;
     std::wstring error;
     std::vector<std::wstring> paths;
+};
+
+// The UI owns the export decision. The worker receives the exact source
+// object and, for a user-selected destination, the exact object that the UI
+// allowed to be replaced. An absent target is represented by targetExists =
+// false and must remain absent until PublishNew claims it.
+struct AiExportAuthorization {
+    std::wstring sourcePath;
+    fasticc::FileIdentityRecord sourceIdentity{};
+    std::wstring targetPath;
+    fasticc::FileIdentityRecord targetIdentity{};
+    bool targetExists = false;
 };
 
 struct AiIndexResult {
@@ -98,11 +112,12 @@ public:
         std::uint32_t pagePixelHeight, std::uint32_t viewX, std::uint32_t viewY,
         std::uint32_t viewWidth, std::uint32_t viewHeight);
     void ExportMerged(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi, std::wstring outputPath);
+        std::uint32_t dpi, AiExportAuthorization authorization);
     void ExportSeparate(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi, std::wstring outputDirectory);
+        std::uint32_t dpi, std::wstring outputDirectory,
+        AiExportAuthorization sourceAuthorization);
     void PreparePhotoshop(std::uint32_t pageIndex, std::vector<std::uint64_t> ids,
-        std::uint32_t dpi);
+        std::uint32_t dpi, AiExportAuthorization sourceAuthorization);
 
 private:
     enum class JobKind : std::uint8_t { Normal, Preview };

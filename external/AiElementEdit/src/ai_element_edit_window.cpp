@@ -11,6 +11,7 @@
 #include <objbase.h>
 
 #include "../../../src/editor_shell_theme.h"
+#include "../../../src/file_identity.h"
 #include "../../../src/performance_metrics.h"
 
 #include <algorithm>
@@ -241,6 +242,7 @@ struct WorkspaceState {
     HWND parent = nullptr;
     HINSTANCE instance = nullptr;
     std::wstring path;
+    fasticc::FileIdentityRecord sourceIdentity{};
     std::uint64_t generation = 0;
     bool forceClose = false;
     bool closeAnimate = true;
@@ -2550,6 +2552,51 @@ std::uint32_t ExportDpi(const WorkspaceState& s) {
     return index == 2 ? 288u : (index == 1 ? 144u : 72u);
 }
 
+bool CaptureSourceExportAuthorization(const WorkspaceState& s,
+    detail::AiExportAuthorization& authorization, std::wstring& error) {
+    authorization = {};
+    authorization.sourcePath = s.path;
+    authorization.sourceIdentity = s.sourceIdentity;
+    if (!authorization.sourceIdentity.valid || !authorization.sourceIdentity.hasStableFileId) {
+        error = L"无法确认 AI 源文件身份，未导出";
+        return false;
+    }
+    return true;
+}
+
+bool CaptureExportAuthorization(const WorkspaceState& s, const std::wstring& targetPath,
+    detail::AiExportAuthorization& authorization, std::wstring& error) {
+    if (!CaptureSourceExportAuthorization(s, authorization, error)) return false;
+    authorization.targetPath = targetPath;
+    authorization.targetIdentity = fasticc::QueryFileIdentity(
+        targetPath, fasticc::FileIdentityQuerySite::Ui, false);
+    if (authorization.targetIdentity.valid) {
+        if (!authorization.targetIdentity.hasStableFileId) {
+            error = L"无法确认 PNG 覆盖目标身份，未导出";
+            return false;
+        }
+        if (fasticc::SameFileIdentity(
+                authorization.sourceIdentity, authorization.targetIdentity)) {
+            error = L"不能将 AI 元素导出到源文件或其物理别名";
+            return false;
+        }
+        authorization.targetExists = true;
+        return true;
+    }
+    const DWORD attributes = GetFileAttributesW(targetPath.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) {
+        error = L"PNG 导出目标不是可写的普通文件，未导出";
+        return false;
+    }
+    const DWORD code = GetLastError();
+    if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND) {
+        error = L"无法确认 PNG 导出目标状态，未导出";
+        return false;
+    }
+    authorization.targetExists = false;
+    return true;
+}
+
 std::optional<std::wstring> SavePngPath(HWND owner, const std::wstring& sourcePath) {
     std::vector<wchar_t> buffer(32768, L'\0');
     std::wstring initial = (std::filesystem::path(sourcePath).parent_path() /
@@ -2586,13 +2633,24 @@ void BeginExportIds(WorkspaceState& s, std::vector<std::uint64_t> ids) {
         if (choice == IDCANCEL) return;
         if (choice == IDNO) {
             auto folder = ChooseFolder(s.hwnd); if (!folder) return;
+            detail::AiExportAuthorization sourceAuthorization;
+            std::wstring authorizationError;
+            if (!CaptureSourceExportAuthorization(s, sourceAuthorization, authorizationError)) {
+                SetStatus(s, authorizationError); return;
+            }
             s.busy = true; SetStatus(s, L"正在分别导出元素…"); UpdateButtons(s);
-            s.worker->ExportSeparate(s.pageIndex, std::move(ids), dpi, *folder); return;
+            s.worker->ExportSeparate(s.pageIndex, std::move(ids), dpi, *folder,
+                std::move(sourceAuthorization)); return;
         }
     }
     auto path = SavePngPath(s.hwnd, s.path); if (!path) return;
+    detail::AiExportAuthorization authorization;
+    std::wstring authorizationError;
+    if (!CaptureExportAuthorization(s, *path, authorization, authorizationError)) {
+        SetStatus(s, authorizationError); return;
+    }
     s.busy = true; SetStatus(s, L"正在导出透明 PNG…"); UpdateButtons(s);
-    s.worker->ExportMerged(s.pageIndex, std::move(ids), dpi, *path);
+    s.worker->ExportMerged(s.pageIndex, std::move(ids), dpi, std::move(authorization));
 }
 
 void BeginExport(WorkspaceState& s) {
@@ -2611,17 +2669,29 @@ void BeginExportGroupChildren(WorkspaceState& s) {
     }
     auto folder = ChooseFolder(s.hwnd);
     if (!folder) return;
+    detail::AiExportAuthorization sourceAuthorization;
+    std::wstring authorizationError;
+    if (!CaptureSourceExportAuthorization(s, sourceAuthorization, authorizationError)) {
+        SetStatus(s, authorizationError); return;
+    }
     s.busy = true;
     SetStatus(s, L"正在分别导出组内子元素…");
     UpdateButtons(s);
-    s.worker->ExportSeparate(s.pageIndex, std::move(children), ExportDpi(s), *folder);
+    s.worker->ExportSeparate(s.pageIndex, std::move(children), ExportDpi(s), *folder,
+        std::move(sourceAuthorization));
 }
 
 void BeginPhotoshop(WorkspaceState& s) {
     FlushPendingColorEdit(s);
     if (!s.worker || s.selection.empty() || s.busy) return;
+    detail::AiExportAuthorization sourceAuthorization;
+    std::wstring authorizationError;
+    if (!CaptureSourceExportAuthorization(s, sourceAuthorization, authorizationError)) {
+        SetStatus(s, authorizationError); return;
+    }
     s.busy = true; SetStatus(s, L"正在准备 300 DPI 元素并发送 Photoshop…"); UpdateButtons(s);
-    s.worker->PreparePhotoshop(s.pageIndex, s.selection, 300u);
+    s.worker->PreparePhotoshop(s.pageIndex, s.selection, 300u,
+        std::move(sourceAuthorization));
 }
 
 AiElementAdjustment ControlsAdjustment(const WorkspaceState& s) {
@@ -3746,18 +3816,26 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 fasticc::PerformanceStage::AiResultReceive, receiveContext,
                 result->error.empty() ? L"success" : L"failure");
             s->busy = false; UpdateButtons(*s);
-            if (!result->error.empty()) { SetStatus(*s, result->error); return 0; }
+            if (!result->error.empty()) {
+                std::wstring status = result->error;
+                if (!result->paths.empty())
+                    status += L" 已发布 " + std::to_wstring(result->paths.size()) + L" 个文件。";
+                SetStatus(*s, status); return 0;
+            }
+            std::wstring status;
             if (result->photoshop) {
                 auto request = std::make_unique<PhotoshopSendRequest>();
                 request->generation = s->generation; request->sourcePath = s->path;
                 request->tempDirectory = std::move(result->tempDirectory); request->paths = std::move(result->paths);
                 if (!request->paths.empty() && PostMessageW(s->parent, kMessageAiSendToPhotoshop,
                     static_cast<WPARAM>(s->generation), reinterpret_cast<LPARAM>(request.get()))) {
-                    request.release(); SetStatus(*s, L"已交给 Photoshop 启动链");
-                } else SetStatus(*s, L"无法发送到 Photoshop");
+                    request.release(); status = L"已交给 Photoshop 启动链";
+                } else status = L"无法发送到 Photoshop";
             } else {
-                SetStatus(*s, L"已导出 " + std::to_wstring(result->paths.size()) + L" 个文件");
+                status = L"已导出 " + std::to_wstring(result->paths.size()) + L" 个文件";
             }
+            if (!result->warning.empty()) status += L" · " + result->warning;
+            SetStatus(*s, status);
             return 0;
         }
         case detail::kMessageAiTransformReady: {
@@ -3891,7 +3969,9 @@ HWND Open(const OpenOptions& options) {
     HINSTANCE instance = options.instance ? options.instance : reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(options.parent, GWLP_HINSTANCE));
     if (!EnsureClass(instance)) return nullptr;
     auto state = std::make_unique<WorkspaceState>(); state->parent = options.parent; state->instance = instance;
-    state->path = options.path; state->generation = options.generation;
+    state->path = options.path; state->sourceIdentity = fasticc::QueryFileIdentity(
+        options.path, fasticc::FileIdentityQuerySite::Ui, false);
+    state->generation = options.generation;
     state->animateEntry=options.animateEntry;
     state->hostImageRect = options.hostImageRect;
     state->hostImageRectValid = options.hostImageRectValid &&

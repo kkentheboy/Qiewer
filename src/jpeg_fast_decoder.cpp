@@ -961,10 +961,14 @@ void NormalizeExifOrientation(std::vector<unsigned char>& payload) {
     if (!little && !big) return;
     if (Read16(tiff + 2u, little) != 42u) return;
     const std::uint32_t ifdOffset = Read32(tiff + 4u, little);
-    if (ifdOffset + 2u > tiffSize) return;
-    unsigned char* ifd = tiff + ifdOffset;
+    const std::size_t ifdOffsetSize = static_cast<std::size_t>(ifdOffset);
+    if (ifdOffsetSize > tiffSize) return;
+    const std::size_t ifdRemaining = tiffSize - ifdOffsetSize;
+    if (ifdRemaining < 2u) return;
+    unsigned char* ifd = tiff + ifdOffsetSize;
     const std::uint16_t count = Read16(ifd, little);
-    if (ifdOffset + 2u + static_cast<std::size_t>(count) * 12u > tiffSize) return;
+    const std::size_t entryBytes = static_cast<std::size_t>(count) * 12u;
+    if (entryBytes > ifdRemaining - 2u) return;
     for (std::uint16_t i = 0u; i < count; ++i) {
         unsigned char* entry = ifd + 2u + static_cast<std::size_t>(i) * 12u;
         if (Read16(entry, little) == 0x0112u && Read16(entry + 2u, little) == 3u &&

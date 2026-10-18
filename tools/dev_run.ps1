@@ -49,7 +49,15 @@ function Assert-NotRunning {
                 [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
             $stream.Dispose()
         } catch {
-            throw "$target is locked. Close Qiewer and retry; no files were changed."
+            $cause = $_.Exception.GetBaseException()
+            $win32Code = $cause.HResult -band 0xffff
+            if ($cause -is [UnauthorizedAccessException] -or $win32Code -eq 5) {
+                throw "Write access denied for fixed runtime: $target. Allow this directory in the execution permissions; no files were changed."
+            }
+            if ($win32Code -eq 32 -or $win32Code -eq 33) {
+                throw "$target is locked. Close Qiewer and retry; no files were changed."
+            }
+            throw "Cannot access fixed runtime: $target. $($cause.Message) No files were changed."
         }
     }
 }

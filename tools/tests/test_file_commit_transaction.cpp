@@ -248,6 +248,68 @@ int main() {
     assert(!missingResult.recycled && !missingCallback);
     assert(!std::filesystem::exists(missingSource));
 
+    // A multi-member delete keeps each member's object and checkpoint
+    // independent. The first member can be recycled while a later member
+    // fails with a newly occupied source name; undo may restore the first
+    // member, but must refuse to overwrite the third-party object at the
+    // second member's name.
+    const auto batchRecycle = root / L"batch-recycle";
+    std::filesystem::create_directories(batchRecycle);
+    const auto batchFirst = makeSource(L"batch-first.bin", "batch-first-original");
+    const auto batchSecond = makeSource(L"batch-second.bin", "batch-second-original");
+    const auto batchFirstIdentity = fasticc::QueryFileIdentity(batchFirst.wstring());
+    const auto batchSecondIdentity = fasticc::QueryFileIdentity(batchSecond.wstring());
+    const auto batchFirstBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        batchFirst.wstring(), fallbackUndo.wstring(), &batchFirstIdentity);
+    const auto batchSecondBackup = fasticc::FileCommitTransaction::CreateUndoCheckpoint(
+        batchSecond.wstring(), fallbackUndo.wstring(), &batchSecondIdentity);
+    assert(batchFirstBackup.Succeeded() && batchSecondBackup.Succeeded());
+
+    const auto batchFirstRecycle = batchRecycle / L"batch-first.bin";
+    const auto batchFirstResult = fasticc::FileCommitTransaction::RecycleSource(
+        batchFirst.wstring(), &batchFirstIdentity,
+        [&](const std::wstring& stagingPath) {
+            return MoveFileExW(
+                stagingPath.c_str(), batchFirstRecycle.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
+        });
+    assert(batchFirstResult.recycled && batchFirstResult.recoveryPath.empty());
+    assert(!std::filesystem::exists(batchFirst));
+    assert(ReadBytes(batchFirstRecycle) == "batch-first-original");
+    assert(ReadBytes(batchFirstBackup.backupPath) == "batch-first-original");
+
+    const auto batchSecondResult = fasticc::FileCommitTransaction::RecycleSource(
+        batchSecond.wstring(), &batchSecondIdentity,
+        [&](const std::wstring&) {
+            WriteBytes(batchSecond, "batch-second-third-party");
+            return false;
+        });
+    assert(!batchSecondResult.recycled && !batchSecondResult.recoveryPath.empty());
+    assert(ReadBytes(batchSecond) == "batch-second-third-party");
+    assert(ReadBytes(batchSecondResult.recoveryPath) == "batch-second-original");
+    assert(ReadBytes(batchSecondBackup.backupPath) == "batch-second-original");
+
+    const auto batchFirstUndoStage = root / L"batch-first-undo.tmp";
+    assert(CopyFileW(batchFirstBackup.backupPath.c_str(), batchFirstUndoStage.c_str(), TRUE));
+    const auto batchFirstUndoIdentity = fasticc::QueryFileIdentity(batchFirstUndoStage.wstring());
+    const auto batchFirstUndo = fasticc::FileCommitTransaction::PublishNew(
+        batchFirstUndoStage.wstring(), batchFirst.wstring(), &batchFirstUndoIdentity);
+    assert(batchFirstUndo.committed);
+    assert(ReadBytes(batchFirst) == "batch-first-original");
+
+    const auto batchSecondUndoStage = root / L"batch-second-undo.tmp";
+    assert(CopyFileW(batchSecondBackup.backupPath.c_str(), batchSecondUndoStage.c_str(), TRUE));
+    const auto batchSecondUndoIdentity = fasticc::QueryFileIdentity(batchSecondUndoStage.wstring());
+    const auto batchSecondUndo = fasticc::FileCommitTransaction::PublishNew(
+        batchSecondUndoStage.wstring(), batchSecond.wstring(), &batchSecondUndoIdentity);
+    assert(!batchSecondUndo.committed);
+    assert(ReadBytes(batchSecond) == "batch-second-third-party");
+    assert(ReadBytes(batchSecondBackup.backupPath) == "batch-second-original");
+
+    fasticc::FileCommitTransaction::DeleteUndoCheckpoint(batchFirstBackup.backupPath);
+    fasticc::FileCommitTransaction::DeleteUndoCheckpoint(batchSecondBackup.backupPath);
+    std::error_code batchRecoveryError;
+    std::filesystem::remove(batchSecondResult.recoveryPath, batchRecoveryError);
+
     fasticc::FileCommitTransaction::DeleteUndoCheckpoint(backup.backupPath);
     std::error_code error;
     std::filesystem::remove_all(root, error);

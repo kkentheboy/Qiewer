@@ -14,6 +14,10 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
+struct ComApartment {
+    bool owned = false;
+    ~ComApartment() { if (owned) CoUninitialize(); }
+};
 void CheckHr(HRESULT hr, const char* what) {
     if (FAILED(hr)) throw std::runtime_error(what);
 }
@@ -29,7 +33,7 @@ std::vector<uint8_t> EncodeJpegRgbWic(
     }
 
     HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninit = SUCCEEDED(initHr);
+    ComApartment apartment{SUCCEEDED(initHr)};
     if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) {
         CheckHr(initHr, "CoInitializeEx failed.");
     }
@@ -103,10 +107,8 @@ std::vector<uint8_t> EncodeJpegRgbWic(
             static_cast<const uint8_t*>(ptr) + size);
         GlobalUnlock(hglobal);
 
-        if (uninit) CoUninitialize();
         return out;
     } catch (...) {
-        if (uninit) CoUninitialize();
         throw;
     }
 }
@@ -123,7 +125,7 @@ void SaveRgbImageWic(
     }
 
     HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninit = SUCCEEDED(initHr);
+    ComApartment apartment{SUCCEEDED(initHr)};
     if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) {
         CheckHr(initHr, "CoInitializeEx failed.");
     }
@@ -187,9 +189,8 @@ void SaveRgbImageWic(
                 "Cannot write export image pixels.");
         CheckHr(frame->Commit(), "Cannot commit export image frame.");
         CheckHr(encoder->Commit(), "Cannot commit export image.");
-        if (uninit) CoUninitialize();
+        CheckHr(stream->Commit(STGC_DEFAULT), "Cannot commit export image stream.");
     } catch (...) {
-        if (uninit) CoUninitialize();
         throw;
     }
 }
@@ -209,7 +210,7 @@ void SaveRgbaImageWic(
     }
 
     HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool uninit = SUCCEEDED(initHr);
+    ComApartment apartment{SUCCEEDED(initHr)};
     if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) {
         CheckHr(initHr, "CoInitializeEx failed.");
     }
@@ -301,9 +302,8 @@ void SaveRgbaImageWic(
 
         CheckHr(frame->Commit(), "Cannot commit image export frame.");
         CheckHr(encoder->Commit(), "Cannot commit image export.");
-        if (uninit) CoUninitialize();
+        CheckHr(stream->Commit(STGC_DEFAULT), "Cannot commit image export stream.");
     } catch (...) {
-        if (uninit) CoUninitialize();
         throw;
     }
 }

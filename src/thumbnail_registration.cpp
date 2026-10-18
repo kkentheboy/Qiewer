@@ -701,7 +701,9 @@ bool SuppressShellTypeOverlay(const std::wstring& extension, const wchar_t* pref
     const ThumbnailRegistryReadResult currentRead = ReadRegistryNamedStringValue(
         HKEY_CURRENT_USER, userPath, L"TypeOverlay", current);
     if (currentRead == ThumbnailRegistryReadResult::Error) return false;
-    if (currentRead == ThumbnailRegistryReadResult::Present && current.empty()) return true;
+    // Nonempty external overlays always take precedence; existing empty values
+    // also need no write or new ownership claim.
+    if (currentRead == ThumbnailRegistryReadResult::Present) return true;
     if (!BackupTypeOverlayOnce(extension, prefix, userPath)) return false;
     const bool ok = WriteRegistryStringValue(HKEY_CURRENT_USER, userPath, L"TypeOverlay", L"");
     if (ok && changed) *changed = true;
@@ -746,12 +748,6 @@ bool RestoreManagedTypeOverlay(const std::wstring& extension, const wchar_t* pre
     return ok;
 }
 
-bool IsQiewerDefaultProgId(const std::wstring& progId) {
-    if (progId.empty()) return false;
-    return _wcsnicmp(progId.c_str(), L"Qiewer.", 7) == 0 ||
-           _wcsicmp(progId.c_str(), L"Qiewer") == 0;
-}
-
 bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
     bool* changed = nullptr) {
     const std::wstring directPath = std::wstring(L"Software\\Classes\\") + extension;
@@ -762,30 +758,9 @@ bool SynchronizeShellTypeOverlayWithActualDefault(const std::wstring& extension,
 
     const std::wstring actualDefault = ActualDefaultProgIdForExtension(extension);
 
-    // Rule 1: Under NO circumstances use Qiewer's own application logo as a Shell
-    // corner overlay. When Qiewer is the default application, suppress TypeOverlay
-    // so the bottom-right corner remains clean.
-    if (IsQiewerDefaultProgId(actualDefault)) {
-        const bool direct = SuppressShellTypeOverlay(
-            extension, L"ActualDefaultDirect", directPath, &directChanged);
-        const bool system = SuppressShellTypeOverlay(
-            extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-        if (changed && (directChanged || systemChanged)) *changed = true;
-        return direct && system;
-    }
-
-    // Rule 2: If a third-party application is the default application (e.g. Photoshop
-    // for PSD/AI/EXR, Acrobat for PDF, etc.), restore and preserve the native
-    // third-party TypeOverlay corner badge.
+    // A real default application owns its program overlay. Only restore our
+    // exact managed suppression, never clear an external nonempty value.
     if (!actualDefault.empty()) {
-        if (extension == L".hdr" || extension == L".pic") {
-            const bool direct = SuppressShellTypeOverlay(
-                extension, L"ActualDefaultDirect", directPath, &directChanged);
-            const bool system = SuppressShellTypeOverlay(
-                extension, L"ActualDefaultSystem", systemPath, &systemChanged);
-            if (changed && (directChanged || systemChanged)) *changed = true;
-            return direct && system;
-        }
         const bool direct = RestoreManagedTypeOverlay(
             extension, L"ActualDefaultDirect", directPath, &directChanged);
         const bool system = RestoreManagedTypeOverlay(
@@ -1509,11 +1484,11 @@ bool SetThumbnailFormatEnabled(HWND, ThumbnailFormat format, bool enabled, bool 
         if (!ClassRegistrationMatches(HKEY_CLASSES_ROOT, dllPath) &&
             !WritePerUserClassRegistration()) return false;
         if (format == ThumbnailFormat::Psd || format == ThumbnailFormat::Psb) {
-            WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerPsdProgIdThumbnailKey, kThumbnailClsid);
+            if (!WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerPsdProgIdThumbnailKey, kThumbnailClsid)) return false;
         } else if (format == ThumbnailFormat::Ai) {
-            WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerAiProgIdThumbnailKey, kThumbnailClsid);
+            if (!WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerAiProgIdThumbnailKey, kThumbnailClsid)) return false;
         } else if (format == ThumbnailFormat::Pdf) {
-            WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerPdfProgIdThumbnailKey, kThumbnailClsid);
+            if (!WriteRegistryDefaultValue(HKEY_CURRENT_USER, kUserQiewerPdfProgIdThumbnailKey, kThumbnailClsid)) return false;
         }
         const bool changed = ForceTakeoverExtension(extension, kThumbnailClsid);
         if (changed && refreshShell) RefreshExplorerAssociationOverlays();

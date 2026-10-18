@@ -12,6 +12,7 @@
 
 #include "../../../src/editor_shell_theme.h"
 #include "../../../src/performance_metrics.h"
+#include "psd_output_stage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -288,6 +289,9 @@ std::vector<PsdHistoryNode> g_undoHistory;
 std::vector<PsdHistoryNode> g_redoHistory;
 std::uint64_t g_currentRevision = 0;
 std::uint64_t g_savedRevision = 0;
+// Session-owned node identity allocator. Undo/Redo move the cursor but never
+// rewind this allocator, including across a new branch after a saved node.
+std::uint64_t g_revisionSequence = 0;
 // Monotonic identity for the document currently occupying this workspace.
 // Revisions restart at zero for every newly opened PSD, so revision alone is not
 // sufficient to reject thumbnail work started for the previous document.
@@ -313,6 +317,7 @@ size_t g_pendingTextLayerIndex = 0;
 
 
 std::wstring g_openPath;
+fasticc::FileIdentityRecord g_openIdentity{};
 int g_selectedLayer = -1;
 int g_selectedImageLayer = -1;
 int g_editorMode = 0; // 0 text editor, 1 image editor, 2 read-only PSD layer
@@ -1764,6 +1769,7 @@ private:
 std::shared_ptr<ITextDocument> g_doc;
 
 struct PsdOpenAsyncResult {
+    fasticc::FileIdentityRecord openedIdentity{};
     std::uint64_t sessionGeneration = 0;
     std::uint64_t documentGeneration = 0;
     std::uint64_t requestGeneration = 0;
@@ -2529,9 +2535,7 @@ void UpdateDirtyStatus() {
     if (g_textEditPending) {
         text = L"文字修改待确定";
     } else if (g_doc && g_currentRevision != g_savedRevision) {
-        const std::uint64_t delta = g_currentRevision > g_savedRevision
-            ? g_currentRevision - g_savedRevision : g_savedRevision - g_currentRevision;
-        text = L"未保存 · 操作 " + std::to_wstring(delta);
+        text = L"有未保存修改";
     }
     if (g_dirtyStatus) SetWindowTextW(g_dirtyStatus, text.c_str());
     if (g_saveOriginalButton) EnableWindow(g_saveOriginalButton,
@@ -2894,7 +2898,7 @@ void CommitOperationFromBaseline(std::shared_ptr<ITextDocument> baseline, const 
     g_undoHistory.push_back(PsdHistoryNode{std::move(baseline), g_currentRevision,
         label ? std::wstring(label) : std::wstring(L"编辑")});
     g_redoHistory.clear();
-    ++g_currentRevision;
+    g_currentRevision = ++g_revisionSequence;
     UpdateDirtyStatus();
 }
 
@@ -6027,6 +6031,30 @@ LRESULT CALLBACK ImagePreviewSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
+bool ConfirmPsdOutputTarget(const std::filesystem::path& target,
+    fasticc::FileIdentityRecord& expected) {
+    expected = fasticc::QueryFileIdentity(target.wstring(), false);
+    const DWORD attributes = GetFileAttributesW(target.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return true;
+        MessageBoxW(g_hwnd, L"无法确认导出目标状态。", L"PSD 编辑", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    if (!expected.valid || !expected.hasStableFileId) {
+        MessageBoxW(g_hwnd, L"无法确认覆盖目标身份。", L"PSD 编辑", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    const auto currentSource = fasticc::QueryFileIdentity(g_openPath, false);
+    if (currentSource.valid && currentSource.hasStableFileId &&
+        currentSource.volumeSerialNumber == expected.volumeSerialNumber && currentSource.fileIndex == expected.fileIndex) {
+        MessageBoxW(g_hwnd, L"导出或另存副本不能覆盖源文件及其物理别名，请使用保存原文档。", L"PSD 编辑", MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    const auto message = L"确定覆盖以下最终目标吗？\n\n" + target.wstring();
+    return MessageBoxW(g_hwnd, message.c_str(), L"确认覆盖", MB_YESNO | MB_ICONWARNING) == IDYES;
+}
+
 void ExportImageModulePreview() {
     if (!g_doc) return;
     StoreCurrentLayerEdits();
@@ -6084,24 +6112,21 @@ void ExportImageModulePreview() {
     ofn.lpstrFilter = filter;
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_EXPLORER;
     ofn.lpstrDefExt = L"png";
     if (!GetSaveFileNameW(&ofn)) return;
-    std::filesystem::path exportPath(fileBuf);
-    const auto exportExt = Lower(exportPath.extension().wstring());
-    if (ofn.nFilterIndex == 2 && exportExt != L".jpg" && exportExt != L".jpeg") {
-        exportPath.replace_extension(L".jpg");
-    } else if (ofn.nFilterIndex == 3 && exportExt != L".tif" && exportExt != L".tiff") {
-        exportPath.replace_extension(L".tif");
-    } else if (ofn.nFilterIndex == 1 && exportExt != L".png") {
-        exportPath.replace_extension(L".png");
-    }
+    const auto exportPath = qiewer::psdedit::detail::NormalizePreviewExportPath(fileBuf, ofn.nFilterIndex);
+    fasticc::FileIdentityRecord targetIdentity{};
+    if (!ConfirmPsdOutputTarget(exportPath, targetIdentity)) return;
     try {
+        qiewer::psdedit::detail::PsdOutputStage stage(exportPath);
         if (full->alpha.size() == static_cast<size_t>(full->width) * full->height) {
-            SaveRgbaImageWic(exportPath, full->rgb, full->alpha, full->width, full->height);
+            SaveRgbaImageWic(stage.Path(), full->rgb, full->alpha, full->width, full->height);
         } else {
-            SaveRgbImageWic(exportPath, full->rgb, full->width, full->height);
+            SaveRgbImageWic(stage.Path(), full->rgb, full->width, full->height);
         }
+        const auto commit = stage.Publish(exportPath, targetIdentity.valid ? &targetIdentity : nullptr);
+        if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
         MessageBoxW(g_hwnd,
             L"渲染导出完成。\n\n已包含当前可安全栅格化的文字修改和图像替换。\n"
             L"复杂 Photoshop FX/蒙版/特殊混合效果仍不做伪 1:1 复刻。",
@@ -6532,6 +6557,9 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
     result->layer = job.layer;
     result->path = job.path;
     try {
+        result->openedIdentity = fasticc::QueryFileIdentity(job.path, false);
+        if (!result->openedIdentity.valid || !result->openedIdentity.hasStableFileId)
+            throw std::runtime_error("Cannot establish the opened PSD file version.");
         const auto h = [&]() {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdOpen, headerContext);
@@ -6553,6 +6581,8 @@ void ProcessPsdOpenJob(const PsdOpenAsyncJob& job) {
                 fasticc::PerformanceStage::PsdOpen, parseContext);
             result->document = std::make_shared<TextDocument>(job.path);
         }
+        if (!fasticc::SameFileIdentity(result->openedIdentity, fasticc::QueryFileIdentity(job.path, false)))
+            throw std::runtime_error("PSD source changed while opening the document.");
         if (stale()) {
             markStale();
             return;
@@ -6719,6 +6749,7 @@ void OpenPsd(const std::wstring& path) {
     g_doc.reset();
     ClearDocumentUi();
     g_openPath = path;
+    g_openIdentity = {};
     g_psdOpenBusy = true;
     SetWindowTextW(g_pathLabel, path.c_str());
     SetWindowTextW(g_infoLabel, L"正在解析 PSD / PSB…");
@@ -6917,14 +6948,6 @@ void RenderAsImageAndEdit() {
     }
 }
 
-std::filesystem::path TransactionTempPath(const std::filesystem::path& target) {
-    const std::wstring stem = target.stem().wstring();
-    const std::wstring ext = target.extension().wstring();
-    const std::wstring unique = L"." + stem + L".qiewer-psdedit-" +
-        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + ext;
-    return target.parent_path() / unique;
-}
-
 void SaveDocument() {
     StoreCurrentImageEdits();
     StoreCurrentLayerEdits();
@@ -6942,16 +6965,19 @@ void SaveDocument() {
     ofn.lpstrFilter = filter;
     ofn.lpstrFile = fileBuf;
     ofn.nMaxFile = static_cast<DWORD>(std::size(fileBuf));
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_EXPLORER;
     ofn.lpstrDefExt = L"psd";
     if (!GetSaveFileNameW(&ofn)) return;
 
     const std::filesystem::path target(fileBuf);
-    const std::filesystem::path temp = TransactionTempPath(target);
+    fasticc::FileIdentityRecord targetIdentity{};
+    if (!ConfirmPsdOutputTarget(target, targetIdentity)) return;
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     try {
+        qiewer::psdedit::detail::PsdOutputStage stage(target);
+        const auto& temp = stage.Path();
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
@@ -6971,7 +6997,6 @@ void SaveDocument() {
             if (verify.width() != g_doc->documentWidth() ||
                 verify.height() != g_doc->documentHeight() ||
                 verify.layerRecordCount() != g_doc->rawLayerCount()) {
-                DeleteFileW(temp.c_str());
                 throw std::runtime_error("Saved PSD copy structure verification failed.");
             }
         }
@@ -6979,20 +7004,8 @@ void SaveDocument() {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
-            bool replaced = false;
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
-            }
-            if (!replaced) {
-                replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-            }
-            if (!replaced) {
-                const DWORD error = GetLastError();
-                DeleteFileW(temp.c_str());
-                throw std::runtime_error("Atomic PSD copy save failed, Win32 error " + std::to_string(error));
-            }
+            const auto commit = stage.Publish(target, targetIdentity.valid ? &targetIdentity : nullptr);
+            if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, fileBuf, nullptr);
         NotifyQuickEditSaved(false);
@@ -7000,7 +7013,6 @@ void SaveDocument() {
                     L"PSD 编辑", MB_OK | MB_ICONINFORMATION);
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
-        DeleteFileW(temp.c_str());
         MessageBoxW(g_hwnd, (L"保存副本失败：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
@@ -7011,11 +7023,16 @@ void SaveOriginalDocument() {
     StoreCurrentLayerEdits();
     if (!g_doc || g_openPath.empty() || !ValidateFontsBeforeSave()) return;
     const std::filesystem::path target(g_openPath);
-    const std::filesystem::path temp = TransactionTempPath(target);
+    if (!g_openIdentity.valid || !g_openIdentity.hasStableFileId) {
+        MessageBoxW(g_hwnd, L"打开时的源文件身份不可用，未执行保存。", L"PSD 编辑", MB_OK | MB_ICONERROR);
+        return;
+    }
     const auto metricsContext = CurrentPsdMetricsContextWithBytes(
         g_psdOpenGeneration.load(std::memory_order_relaxed), g_selectedLayer, 0);
     fasticc::PerformanceStage savePhase = fasticc::PerformanceStage::PsdSaveTotal;
     try {
+        qiewer::psdedit::detail::PsdOutputStage stage(target);
+        const auto& temp = stage.Path();
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSaveTotal, metricsContext);
@@ -7037,7 +7054,6 @@ void SaveOriginalDocument() {
             if (verify.width() != g_doc->documentWidth() ||
                 verify.height() != g_doc->documentHeight() ||
                 verify.layerRecordCount() != g_doc->rawLayerCount()) {
-                DeleteFileW(temp.c_str());
                 throw std::runtime_error("Saved PSD structure verification failed.");
             }
         }
@@ -7045,20 +7061,9 @@ void SaveOriginalDocument() {
         {
             fasticc::ScopedPerformanceStage timing(
                 fasticc::PerformanceStage::PsdSavePublish, verifyContext);
-            bool replaced = false;
-            if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                replaced = ReplaceFileW(target.c_str(), temp.c_str(), nullptr,
-                                        REPLACEFILE_WRITE_THROUGH, nullptr, nullptr) != FALSE;
-            }
-            if (!replaced) {
-                replaced = MoveFileExW(temp.c_str(), target.c_str(),
-                                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
-            }
-            if (!replaced) {
-                const DWORD error = GetLastError();
-                DeleteFileW(temp.c_str());
-                throw std::runtime_error("Atomic PSD replacement failed, Win32 error " + std::to_string(error));
-            }
+            const auto commit = stage.Publish(target, &g_openIdentity);
+            if (!commit.committed) throw std::runtime_error(WideToUtf8(commit.error));
+            g_openIdentity = commit.committedIdentity;
         }
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, target.c_str(), nullptr);
         NotifyQuickEditSaved(true);
@@ -7069,8 +7074,7 @@ void SaveOriginalDocument() {
         UpdateDirtyStatus();
     } catch (const std::exception& e) {
         EmitPsdMetricsOutcome(savePhase, metricsContext, L"failed");
-        DeleteFileW(temp.c_str());
-        MessageBoxW(g_hwnd, (L"保存原 PSD 失败，原文件未被替换：\n" + Utf8ToWide(e.what())).c_str(),
+        MessageBoxW(g_hwnd, (L"保存原 PSD 未完成，当前编辑已保留：\n" + Utf8ToWide(e.what())).c_str(),
                     L"PSD 编辑", MB_OK | MB_ICONERROR);
     }
 }
@@ -8164,6 +8168,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
             g_doc = std::move(result->document);
             g_openPath = result->path;
+            g_openIdentity = result->openedIdentity;
             g_undoHistory.clear();
             g_redoHistory.clear();
             g_currentRevision = 0;
@@ -9298,6 +9303,30 @@ LRESULT RunControlledTextEditSequence(HWND workspace) {
                     g_doc->info(0).editedText == edited &&
                     GetWindowTextString(g_textEdit) == edited;
                 if (!redoRestored) ++failures;
+
+                // Model the successful-save marker without writing the test
+                // source, then branch through the real UI/history handlers.
+                const std::uint64_t savedNodeA = g_currentRevision;
+                g_savedRevision = savedNodeA;
+                if (SessionDirty()) ++failures;
+                sendCommand(IDC_UNDO, g_undoButton);
+                if (!SessionDirty()) ++failures;
+                const std::wstring branchText = edited + L"BranchB";
+                SendMessageW(g_textEdit, EM_SETSEL, 0, -1);
+                SendMessageW(g_textEdit, EM_REPLACESEL, TRUE,
+                    reinterpret_cast<LPARAM>(branchText.c_str()));
+                sendCommand(IDC_TEXT_CONFIRM, g_textConfirmButton);
+                const std::uint64_t branchNodeB = g_currentRevision;
+                if (!SessionDirty() || branchNodeB == savedNodeA || !g_redoHistory.empty() ||
+                    g_doc->info(0).editedText != branchText) ++failures;
+                sendCommand(IDC_UNDO, g_undoButton);
+                if (!SessionDirty() || g_doc->info(0).editedText != original) ++failures;
+                sendCommand(IDC_REDO, g_redoButton);
+                if (!SessionDirty() || g_currentRevision != branchNodeB ||
+                    g_doc->info(0).editedText != branchText) ++failures;
+                // Restore only the simulated marker. The ordinary final Undo
+                // below still has to restore the actual document and controls.
+                g_savedRevision = initialSavedRevision;
 
                 sendCommand(IDC_UNDO, g_undoButton);
                 const bool undoAgainRestored =

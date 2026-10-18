@@ -460,10 +460,11 @@ def main() -> int:
         13: "PREFETCH_ALIAS_TEST",
         14: "PREFETCH_HANDOFF_TEST",
         22: "SPLIT_PRODUCTION_TEST",
+        23: "DELETE_RECOVERY_TEST",
     }
     structured_case = case in (18, 19, 20, 21)
     if case not in tags and not structured_case:
-        print(f"NOT RUN case={case} reason=supported cases are 8-14 and 18-21")
+        print(f"NOT RUN case={case} reason=supported cases are 8-15, 18-23")
         return 2
     if args.sample is not None and case not in (13, 14, 18, 19, 20, 21):
         print(f"NOT RUN case={case} reason=an explicit sample is unsupported for this case")

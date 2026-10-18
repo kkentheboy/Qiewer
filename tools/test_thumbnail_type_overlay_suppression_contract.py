@@ -9,23 +9,19 @@ MAIN = (ROOT / "src/main.cpp").read_text(encoding="utf-8-sig")
 ISS = read_effective_installer(ROOT)
 AGENTS = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig")
 
-# PSD/PSB/AI and EXR preserve Windows native program overlays (e.g. Photoshop)
-# and never own the overlay slot. Qiewer suppresses TypeOverlay when Qiewer is
-# the default application to ensure Qiewer's own logo is NEVER used as a corner badge.
+# A real default owns the overlay slot. Suppression is restricted to the
+# existing no-default policy; nonempty third-party values always win.
 assert 'BakedBadgeOwnsProgramOverlay' in POLICY
 assert 'IsStableProfessionalFormatBadge' in POLICY
-assert 'IsQiewerDefaultProgId' in CPP
 assert '#include "thumbnail_badge_policy.h"' in CPP
 assert 'MustPreserveWindowsProgramOverlay' not in CPP
-
-# When Qiewer is default, it suppresses TypeOverlay. When third-party is default,
-# it restores and preserves the third-party program overlay.
-qiewer_default_branch = CPP.index('if (IsQiewerDefaultProgId(actualDefault)) {')
-suppress_direct = CPP.index('SuppressShellTypeOverlay(', qiewer_default_branch)
-suppress_system = CPP.index('SuppressShellTypeOverlay(', suppress_direct + 1)
-assert suppress_direct < suppress_system
-assert 'L"ActualDefaultDirect"' in CPP[suppress_direct:suppress_system]
-assert 'L"ActualDefaultSystem"' in CPP[suppress_system:suppress_system + 500]
+sync = CPP[CPP.index('bool SynchronizeShellTypeOverlayWithActualDefault('):
+           CPP.index('bool RestoreActualDefaultOverlayState(')]
+actual_branch = sync[sync.index('if (!actualDefault.empty()) {'):sync.index('// Rule 3:')]
+assert 'RestoreManagedTypeOverlay(' in actual_branch
+assert 'SuppressShellTypeOverlay(' not in actual_branch
+suppress = CPP[CPP.index('bool SuppressShellTypeOverlay('):CPP.index('bool RestoreManagedTypeOverlay(')]
+assert 'if (currentRead == ThumbnailRegistryReadResult::Present) return true;' in suppress
 assert 'ReadRegistryDword(HKEY_CURRENT_USER, backup, capturedName.c_str(), captured)' in CPP
 assert 'currentRead == ThumbnailRegistryReadResult::Present && current.empty()' in CPP
 assert 'if (hadPrevious == 0)' in CPP
@@ -83,4 +79,4 @@ assert 'thumbcache_*.db' not in CPP
 assert 'Provider 像素、Explorer 缓存、文件关联、ProgID、Thumbnail Handler、Icon Handler、叠加层必须分层取证' in AGENTS
 assert '`DefaultIcon`、`IconHandler`、Thumbnail Handler、`TypeOverlay`、`Treatment` 职责独立' in AGENTS
 
-print('PASS: PSD/PSB/AI use stable baked badges independent of default-app state; legacy overlay writes remain ownership-safe')
+print('PASS: actual defaults and nonempty overlays retain ownership; no-default suppression remains bounded')

@@ -210,30 +210,41 @@ bool ProtectSecretForStorage(const std::wstring& secret, std::wstring& stored) {
     return true;
 }
 
-std::wstring UnprotectSecretFromStorage(const std::wstring& stored, bool* legacyPlaintext) {
+std::wstring UnprotectSecretFromStorage(const std::wstring& stored, bool* legacyPlaintext,
+    bool* decodeFailed) {
     if (legacyPlaintext) *legacyPlaintext = false;
+    if (decodeFailed) *decodeFailed = false;
     if (stored.empty()) return {};
     constexpr std::wstring_view prefix = L"DPAPI:";
     if (stored.compare(0u, prefix.size(), prefix) != 0) {
         if (legacyPlaintext) *legacyPlaintext = true;
         return stored;
     }
+    const auto failed = [&]() {
+        if (decodeFailed) *decodeFailed = true;
+        return std::wstring{};
+    };
     const std::wstring_view hex(stored.c_str() + prefix.size(), stored.size() - prefix.size());
-    if (hex.empty() || (hex.size() & 1u) != 0u) return {};
+    if (hex.empty() || (hex.size() & 1u) != 0u) return failed();
     std::vector<BYTE> encrypted(hex.size() / 2u);
     for (std::size_t index = 0; index < encrypted.size(); ++index) {
         const int high = HexValue(hex[index * 2u]);
         const int low = HexValue(hex[index * 2u + 1u]);
-        if (high < 0 || low < 0) return {};
+        if (high < 0 || low < 0) return failed();
         encrypted[index] = static_cast<BYTE>((high << 4) | low);
     }
     DATA_BLOB input{};
     input.pbData = encrypted.data(); input.cbData = static_cast<DWORD>(encrypted.size());
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
-            CRYPTPROTECT_UI_FORBIDDEN, &output)) return {};
+            CRYPTPROTECT_UI_FORBIDDEN, &output)) return failed();
     std::wstring secret;
-    if (output.pbData && output.cbData % sizeof(wchar_t) == 0u) {
+    if (output.cbData % sizeof(wchar_t) != 0u || (output.cbData != 0u && !output.pbData)) {
+        if (output.pbData && output.cbData) SecureZeroMemory(output.pbData, output.cbData);
+        LocalFree(output.pbData);
+        return failed();
+    }
+    if (output.pbData && output.cbData) {
         secret.assign(reinterpret_cast<const wchar_t*>(output.pbData), output.cbData / sizeof(wchar_t));
     }
     if (output.pbData && output.cbData) SecureZeroMemory(output.pbData, output.cbData);
@@ -588,10 +599,12 @@ AppSettings SettingsPersistenceStore::Load() {
                 std::filesystem::copy_options::skip_existing, error);
         }
     }
-    AppSettings settings = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath),
+    const SettingsIniDocument document = ReadProfileDocument(options_.settingsPath);
+    AppSettings settings = DecodeSettingsIni(document,
         &shortcutGroupFallbackOnLastLoad_);
     bool legacyPlaintext = false;
-    settings.ocrSecretKey = UnprotectSecretFromStorage(settings.ocrSecretKey, &legacyPlaintext);
+    settings.ocrSecretKey = UnprotectSecretFromStorage(
+        document.Get(L"OCR", L"SecretKey"), &legacyPlaintext, nullptr);
     ReadWindowStateFile(options_.windowStatePath, settings);
     baseline_ = settings;
     if (acquired && legacyPlaintext && !settings.ocrSecretKey.empty()) {
@@ -612,7 +625,7 @@ AppSettings SettingsPersistenceStore::Load() {
     return settings;
 }
 
-bool SettingsPersistenceStore::Save(AppSettings& settings) {
+bool SettingsPersistenceStore::Save(AppSettings& settings, bool ocrSecretExplicitlyEdited) {
     std::lock_guard<std::mutex> lock(mutex_);
     lastError_ = ERROR_SUCCESS;
     HANDLE namedMutex = CreateMutexW(nullptr, FALSE, options_.mutexName.c_str());
@@ -623,14 +636,23 @@ bool SettingsPersistenceStore::Save(AppSettings& settings) {
         CloseHandle(namedMutex); return false;
     }
     const auto release = [&] { ReleaseMutex(namedMutex); CloseHandle(namedMutex); };
-    const AppSettings disk = [&] {
-        AppSettings loaded = DecodeSettingsIni(ReadProfileDocument(options_.settingsPath));
-        loaded.ocrSecretKey = UnprotectSecretFromStorage(loaded.ocrSecretKey, nullptr);
-        return loaded;
-    }();
-    const AppSettings merged = MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
+    const SettingsIniDocument diskDocument = ReadProfileDocument(options_.settingsPath);
+    AppSettings disk = DecodeSettingsIni(diskDocument);
+    const std::wstring rawDiskSecret = diskDocument.Get(L"OCR", L"SecretKey");
+    bool diskSecretDecodeFailed = false;
+    disk.ocrSecretKey = UnprotectSecretFromStorage(
+        rawDiskSecret, nullptr, &diskSecretDecodeFailed);
+    AppSettings merged = MergeSettings(settings, baseline_ ? &*baseline_ : nullptr, disk);
+    if (ocrSecretExplicitlyEdited) merged.ocrSecretKey = settings.ocrSecretKey;
     std::wstring protectedSecret;
-    if (!ProtectSecretForStorage(merged.ocrSecretKey, protectedSecret)) {
+    const bool secretUnchanged = baseline_
+        ? settings.ocrSecretKey == baseline_->ocrSecretKey
+        : settings.ocrSecretKey.empty();
+    const bool preserveUndecodableSecret = !ocrSecretExplicitlyEdited &&
+        diskSecretDecodeFailed && secretUnchanged;
+    if (preserveUndecodableSecret) {
+        protectedSecret = rawDiskSecret;
+    } else if (!ProtectSecretForStorage(merged.ocrSecretKey, protectedSecret)) {
         lastError_ = GetLastError(); release(); return false;
     }
     SettingsIniDocument document = EncodeSettingsIni(merged);

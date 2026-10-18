@@ -1089,13 +1089,13 @@ bool AiElementDocument::SavePng(const AiBitmap& bitmap, const std::wstring& outp
         static_cast<UINT>(bitmap.bgra.size()), const_cast<BYTE*>(bitmap.bgra.data()));
     if (SUCCEEDED(hr)) hr = frame->Commit();
     if (SUCCEEDED(hr)) hr = encoder->Commit();
+    if (SUCCEEDED(hr)) hr = stream->Commit(STGC_DEFAULT);
     if (props) props->Release();
     if (frame) frame->Release();
     if (encoder) encoder->Release();
     if (stream) stream->Release();
     if (factory) factory->Release();
     if (FAILED(hr)) {
-        DeleteFileW(outputPath.c_str());
         wchar_t code[32]{}; swprintf_s(code, L"0x%08X", static_cast<unsigned>(hr));
         error = L"PNG 导出失败：" + std::wstring(code);
         return false;

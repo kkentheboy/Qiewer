@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
 errors = []
@@ -121,9 +122,31 @@ check('needNativeRecovery = !doc->HasPageObjects();' in doc and 'BuildNativeIllu
       'Empty PDF-compatible AI pages are not recovered from native Illustrator data')
 check('AiRectF initialArtworkBounds{};' in model and 'page->initialArtworkBounds' in ui,
       'Recovered outside-artboard artwork cannot drive the first viewport')
+
+# F8: PNG export must encode only into a request-owned sibling and publish
+# through the shared object-bound transaction. A failed WIC operation must not
+# delete a pre-existing user destination by path.
+save_png = doc[doc.index('bool AiElementDocument::SavePng'):doc.index('bool AiElementDocument::SaveSelectionPng')]
+check('DeleteFileW' not in save_png,
+      'PNG encoder still deletes an output path after failure')
+for token in ('CREATE_NEW', 'CleanupOwnedPngStage', 'QueryFileIdentity',
+              'SameFileIdentity', 'FileCommitTransaction::ReplaceSource',
+              'FileCommitTransaction::PublishNew', 'stage->path'):
+    check(token in worker, f'AI PNG export transaction token missing: {token}')
+check('AiExportAuthorization' in worker_h and 'sourceIdentity' in worker_h and
+      'targetIdentity' in worker_h and 'targetExists' in worker_h,
+      'AI worker does not carry the UI export authorization')
+check('CaptureSourceExportAuthorization' in ui and
+      'CaptureExportAuthorization' in ui and
+      'FileIdentityQuerySite::Ui' in ui and
+      '不能将 AI 元素导出到源文件或其物理别名' in ui,
+      'AI UI does not capture/reject source and target physical identities')
 if errors:
     print('AiElementEdit static P0 contract: FAILED')
     for e in errors:
         print(' -', e)
     sys.exit(1)
 print('AiElementEdit static P0 contract: OK')
+
+# Keep the focused export checks inside the existing CTest entrypoint.
+runpy.run_path(str(Path(__file__).with_name("test_png_export_commit_contract.py")))

@@ -21,6 +21,13 @@ struct FileCommitPublishResult {
     bool committed = false;
     unsigned long errorCode = 0ul;
     std::wstring committedPath;
+    // Nonempty when the old source object remains under its private recovery
+    // name after a publication failure or post-commit cleanup failure.
+    std::wstring recoveryPath;
+    // Nonempty when the supplied stage could not be consumed or safely cleaned.
+    // Callers must compare their own expected stage identity before cleanup;
+    // this field is never permission to delete the path by name.
+    std::wstring stagedPath;
     FileIdentityRecord committedIdentity{};
     std::wstring error;
 };
@@ -47,11 +54,13 @@ public:
         const std::wstring& source,
         const std::wstring& stagedPath,
         const FileIdentityRecord* expectedIdentity,
-        bool preserveTimes);
+        bool preserveTimes,
+        const FileIdentityRecord* expectedStageIdentity = nullptr);
 
     static FileCommitPublishResult PublishNew(
         const std::wstring& stagedPath,
-        const std::wstring& destination);
+        const std::wstring& destination,
+        const FileIdentityRecord* expectedStageIdentity = nullptr);
 
     // Move the exact file object identified by expectedIdentity to a private
     // sibling staging path, then let the caller hand that path to its

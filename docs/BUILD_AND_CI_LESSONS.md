@@ -173,3 +173,8 @@
 - `.gitattributes` 的 `*.bat text eol=crlf` 要求 Git blob 保存 LF，Windows 工作文件使用 CRLF。已提交的 CRLF blob 可在 checkout/刷新文件状态后被 Git 的 clean 转换判为修改，导致正确 SHA 的干净 Runner checkout 仍报 tracked dirty。
 - 已在未改字节的本地 BAT 上刷新时间戳复现：`git ls-files --eol` 显示 `i/crlf w/crlf attr/text eol=crlf`，随后 status 为 modified。仅对具体文件执行 `git add --renormalize -- <file>`，确认 `i/lf w/crlf`，并用忽略行尾差异的 diff 证明命令内容未变。
 - 提交规范化后的 blob，再验证 checkout 清洁和原 CI；不能删除 dirty 检查、忽略 BAT 的真实修改或修改 Runner 系统配置。
+
+## 已踩坑 17：Release 子构建仍使用 Debug 编译器探针
+
+- NMake 的 `CMAKE_BUILD_TYPE=Release` 不会自动让 `try_compile` 使用 Release。本轮隔离候选及 Restore SDK 子构建均在默认 `/Zi` 探针中复现 C1902（程序数据库管理器不匹配），而正常 Release 编译可用。
+- 对这类纯 Release 子构建显式传入 `-DCMAKE_TRY_COMPILE_CONFIGURATION=Release`，实际执行编译器 ABI/链接探针，再继续构建。不能用 `CMAKE_CXX_COMPILER_WORKS` 或跳过探针伪造工具链可用，也不因此修改系统安装。

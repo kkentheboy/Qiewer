@@ -109,6 +109,34 @@ integration_text=''
 if mainline.is_file(): integration_text=mainline.read_text(encoding='utf-8',errors='replace')
 if integration_text:
     check('advancedPreviewButton_' in integration_text,'Qiewer integration missing advanced preview button')
+# PBR export is owned by AdvancedPreviewHost, so keep its publication boundary
+# in this existing PBR contract even though the preview-module unit target does
+# not compile the application host.  This catches regressions back to writing
+# the final path directly or allowing a worker-time target re-query to replace
+# the UI's overwrite/new-file authorization.
+hostline=ROOT.parent.parent.parent/'src'/'advanced_preview_host.cpp'
+host_text=''
+if hostline.is_file(): host_text=hostline.read_text(encoding='utf-8',errors='replace')
+if host_text:
+    for token in [
+        'PbrExportAuthorization',
+        'FileIdentityQuerySite::Ui',
+        'targetIdentity',
+        'targetExists',
+        'CreatePbrExportStage',
+        'CREATE_NEW',
+        'WriteFile',
+        'FlushFileBuffers',
+        'QueryFileHandleIdentity',
+        'FileCommitTransaction::PublishNew',
+        'FileCommitTransaction::ReplaceSource',
+        'stage->identity',
+    ]:
+        check(token in host_text, f'PBR host export boundary missing {token}')
+    check('std::ios::trunc' not in host_text,
+          'PBR host must not truncate the final output directly')
+    check('WriteBytes(outputPath' not in host_text,
+          'PBR host must not write bytes to the final path directly')
 prep=text('tools/prepare_deps.ps1')
 for token in ["$OpenExrVersion = '3.3.12'","$ImathVersion = '3.1.12'","$UfbxRevision = 'fcc5d6ba444cfd3eb80677dba5e37e493941abe5'","$CgltfRevision = '85cd62382dfea638278962690cf515023f33ed00'"]:
     check(token in prep,f'Dependency pin missing: {token}')

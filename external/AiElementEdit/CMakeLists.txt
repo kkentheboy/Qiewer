@@ -2,6 +2,9 @@ cmake_minimum_required(VERSION 3.20)
 
 add_library(QiewerAiElementEdit STATIC
     ../../src/performance_metrics.cpp
+    ../../src/file_commit_transaction.cpp
+    ../../src/file_identity.cpp
+    ../../src/path_utils.cpp
     ../../src/embedded_preview_decode.cpp
     ../../src/ipc/pdf_worker_client_win.cpp
     ../../src/pdf_document_worker_proxy.cpp

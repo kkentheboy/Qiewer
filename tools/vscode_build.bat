@@ -166,10 +166,11 @@ for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll ope
   )
 )
 if not exist "dist" mkdir "dist" >nul 2>&1
-rem 如果 dist\Qiewer.exe 正在运行，先关掉它再覆盖
+rem Refuse to modify outputs while a user instance is running.
 set "QIEWER_DIST_EXE=%CD%\dist\Qiewer.exe"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$target=$env:QIEWER_DIST_EXE; Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host '[INFO] Closed running dist\Qiewer.exe' } } catch {} }; Start-Sleep -Milliseconds 200"
+  "if (Get-Process -Name Qiewer -ErrorAction SilentlyContinue) { Write-Host '[ERROR] Close Qiewer before modifying build outputs.'; exit 23 }"
+if errorlevel 1 exit /b 23
 for %%F in (Qiewer.exe QiewerPdfWorker.exe libraw.dll pdfium.dll libzstd.dll opencv_world4130.dll QiewerThumbnail.dll QiewerCmykThumbnail.dll QiewerAiPreviewHost.exe QiewerModelPreviewHost.exe QiewerModelWorker.exe) do (
   copy /y "%BUILD_DIR%\%%F" "dist\%%F" >nul
   if errorlevel 1 (
@@ -301,7 +302,7 @@ echo.
 echo ============================================================
 echo  Qiewer CLEAN BUILD + INSTALLER PACKAGE ^(NO TESTS^)
 echo ============================================================
-call :force_close_all_qiewer
+call :check_running_qiewer
 if errorlevel 1 exit /b 1
 rem Validate/bootstrap dependencies before deleting the existing clean-build tree.
 rem This avoids destroying a usable build just because a local dependency was not initialized yet.
@@ -383,9 +384,10 @@ if not exist "!PACKAGE_STAGE!\haarcascades" mkdir "!PACKAGE_STAGE!\haarcascades"
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_frontalface_alt2.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_frontalface_alt2.xml" >nul || exit /b 1
 copy /y "%BUILD_DIR%\haarcascades\haarcascade_eye.xml" "!PACKAGE_STAGE!\haarcascades\haarcascade_eye.xml" >nul || exit /b 1
 
-rem 如果 dist\Qiewer_Setup_*.exe 正在运行，先关掉它再清理
+rem A running installer belongs to the user; stop packaging until it is closed.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' } | ForEach-Object { try { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host ('[INFO] Closed running installer: ' + $_.ProcessName) } catch {} }; Start-Sleep -Milliseconds 200"
+  "if (Get-Process | Where-Object { $_.ProcessName -like 'Qiewer_Setup*' }) { Write-Host '[ERROR] Close the running installer and retry.'; exit 23 }"
+if errorlevel 1 exit /b 23
 del /q "dist\Qiewer_Setup_*.exe" >nul 2>&1
 if exist "dist\Qiewer_Setup_*.exe" (
   echo [ERROR] Existing installer is still in use. Close Qiewer_Setup_*.exe and retry.
@@ -402,10 +404,11 @@ if not exist "dist\Qiewer_Setup_*.exe" (
   exit /b 1
 )
 
-rem 如果 dist\Qiewer.exe 正在运行，先关掉它再覆盖
+rem Refuse to modify outputs while a user instance is running.
 set "QIEWER_DIST_EXE=%CD%\dist\Qiewer.exe"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$target=$env:QIEWER_DIST_EXE; Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop; Write-Host '[INFO] Closed running dist\Qiewer.exe' } } catch {} }; Start-Sleep -Milliseconds 200"
+  "if (Get-Process -Name Qiewer -ErrorAction SilentlyContinue) { Write-Host '[ERROR] Close Qiewer before modifying build outputs.'; exit 23 }"
+if errorlevel 1 exit /b 23
 rem Keep the traditional raw dist artifacts when possible, but do not let a
 rem running dist\Qiewer.exe or a mapped DLL invalidate an otherwise valid
 rem installer build. The installer has already consumed the private stage.
@@ -441,12 +444,10 @@ if not "%RELEASE_EXIT%"=="0" (
 echo [OK] Full Release validation completed.
 exit /b 0
 
-:force_close_all_qiewer
-echo [INFO] Closing any running Qiewer.exe before build/package...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ErrorActionPreference='Stop'; $procs=@(Get-Process -Name Qiewer -ErrorAction SilentlyContinue); if($procs.Count -eq 0){ Write-Host '[OK] No running Qiewer.exe'; exit 0 }; foreach($proc in $procs){ try { $path=$proc.Path } catch { $path='<unavailable>' }; try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop; Write-Host ('[OK] Force-closed Qiewer.exe PID=' + $proc.Id + ' PATH=' + $path) } catch { Write-Host ('[ERROR] Failed to close Qiewer.exe PID=' + $proc.Id + ': ' + $_.Exception.Message); exit 23 } }; Start-Sleep -Milliseconds 150; if(Get-Process -Name Qiewer -ErrorAction SilentlyContinue){ Write-Host '[ERROR] Qiewer.exe is still running after forced close.'; exit 23 }"
-if errorlevel 1 exit /b 1
-exit /b 0
+:check_running_qiewer
+echo [INFO] Checking for running Qiewer instances before build/package...
+python tools\check_qiewer_instance_preflight.py
+exit /b %ERRORLEVEL%
 
 :remove_vscode_build_dir
 if not exist "%BUILD_DIR%" (
@@ -457,10 +458,10 @@ if not exist "%BUILD_DIR%" (
 set "QIEWER_CLEAN_DIR=%CD%\%BUILD_DIR%"
 set "QIEWER_CLEAN_EXE=%CD%\%BUILD_DIR%\Qiewer.exe"
 echo [INFO] Clean build: removing %QIEWER_CLEAN_DIR%
-echo [INFO] If the previous build Qiewer.exe is running, only that build copy will be closed.
+echo [INFO] Close running Qiewer instances before cleaning the build tree.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference='Stop'; $dir=$env:QIEWER_CLEAN_DIR; $target=$env:QIEWER_CLEAN_EXE; " ^
-  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { try { if ($_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath($target))) { Stop-Process -Id $_.Id -Force -ErrorAction Stop } } catch {} }; " ^
+  "Get-Process -Name Qiewer -ErrorAction SilentlyContinue | ForEach-Object { throw ('Close Qiewer before modifying build outputs. PID=' + $_.Id) }; " ^
   "Start-Sleep -Milliseconds 150; " ^
   "1..5 | ForEach-Object { try { if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Stop }; break } catch { if ($_ -eq 5) { throw }; Start-Sleep -Milliseconds 500 } }"
 if errorlevel 1 (

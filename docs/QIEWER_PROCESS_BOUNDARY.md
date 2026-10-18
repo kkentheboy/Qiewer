@@ -236,3 +236,11 @@ A new worker proposal must specify:
 - shutdown ordering.
 
 If the proposal also moves business authority, it is not a worker-only change and requires a separate architecture decision.
+
+
+The 3D client validates a transferred local handle before adoption. Windows
+`STATUS_INVALID_HANDLE` raised by that probe is translated into the existing
+protocol-failure/reset path; other exceptions are not swallowed. A malformed
+envelope or invalid numeric payload never grants permission to close that
+number as a client-owned resource. This does not establish ownership of a
+handle whose transfer message was never fully delivered.
